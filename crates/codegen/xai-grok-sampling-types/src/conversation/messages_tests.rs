@@ -3,7 +3,7 @@ use super::*;
 
 use super::messages::{
     clean_orphaned_blocks_by_adjacency, clean_orphaned_items, hoist_tool_results_to_front,
-    repair_trailing_assistant,
+    repair_trailing_assistant, strip_thinking_blocks,
 };
 
 fn messages_test_request(reasoning_effort: Option<crate::ReasoningEffort>) -> ConversationRequest {
@@ -1239,7 +1239,7 @@ fn mk_reasoning(text: &str, signature: Option<&str>) -> ConversationItem {
 fn test_thinking_stripped_from_earlier_assistant_messages() {
     // Turn 1: user -> thinking + tool_use -> tool_result
     // Turn 2: user -> thinking + text (latest)
-    let req = ConversationRequest::from_items(vec![
+    let mut req = ConversationRequest::from_items(vec![
         ConversationItem::user("First question"),
         mk_reasoning("Old thinking", Some("old_sig")),
         ConversationItem::assistant_tool_calls(vec![mk_call("toolu_01")]),
@@ -1248,6 +1248,7 @@ fn test_thinking_stripped_from_earlier_assistant_messages() {
         mk_reasoning("Latest thinking", Some("latest_sig")),
         ConversationItem::assistant("Final answer"),
     ]);
+    req.thinking_replay = Some("off".to_string());
     let msgs = build_messages_request(&req);
 
     // First assistant message: thinking stripped, only tool_use remains
@@ -1485,6 +1486,439 @@ fn test_verbatim_pair_survives_but_unsigned_dropped_in_latest() {
     };
     assert_eq!(thinking, "RAW verbatim thinking");
     assert_eq!(signature, "RawSignature==");
+}
+
+// ============================================================================
+// (b-2) .108.1 (apex-ayl.108.1) — thinking REPLAY (all-older verbatim,
+//       msgw-108.1-sdd.md §4.1) + R8 look-ahead (ADJ-2). Unit RED lane:
+//       A6 tests 1-4, 6, 11. Staged (compile-RED on the 2-arg
+//       strip_thinking_blocks + `thinking_replay` field): 5, 8-10. Test 7
+//       (re-pin) keeps its current body pre-cut per §5 step 1.
+// ============================================================================
+
+fn replay_json_messages(req: &ConversationRequest) -> Vec<serde_json::Value> {
+    let json = serde_json::to_value(build_messages_request(req)).unwrap();
+    json["messages"].as_array().cloned().unwrap_or_default()
+}
+
+fn replay_assistant_blocks(messages: &[serde_json::Value]) -> Vec<Vec<serde_json::Value>> {
+    messages
+        .iter()
+        .filter(|m| m["role"] == "assistant")
+        .map(|m| m["content"].as_array().cloned().unwrap_or_default())
+        .collect()
+}
+
+// Direct-strip test helpers (A6 tests 8-10): build `Message`/`ContentBlock`
+// values to exercise `strip_thinking_blocks` in isolation (no
+// ConversationRequest).
+fn replay_msg(
+    role: crate::messages::MessageRole,
+    blocks: Vec<crate::messages::ContentBlock>,
+) -> crate::messages::Message {
+    crate::messages::Message {
+        role,
+        content: crate::messages::MessageContent::Blocks(blocks),
+    }
+}
+fn rtext(s: &str) -> crate::messages::ContentBlock {
+    crate::messages::ContentBlock::Text {
+        text: s.to_string(),
+        cache_control: None,
+    }
+}
+fn rthink(thinking: &str, signature: &str) -> crate::messages::ContentBlock {
+    crate::messages::ContentBlock::Thinking {
+        thinking: thinking.to_string(),
+        signature: signature.to_string(),
+    }
+}
+fn rredact(data: &str) -> crate::messages::ContentBlock {
+    crate::messages::ContentBlock::RedactedThinking {
+        data: data.to_string(),
+    }
+}
+
+/// .108.1 A6 test 1 (RED pre-cut — the signed older pair is stripped today):
+/// default (`thinking_replay` unset = None) replays the OLDER assistant's
+/// signed (thinking, signature) pair VERBATIM — content[0] = the stored pair
+/// byte-identical, content[1] = the text, order preserved; the latest arm is
+/// unchanged.
+#[test]
+fn test_older_signed_thinking_replayed_verbatim() {
+    let req = ConversationRequest::from_items(vec![
+        ConversationItem::user("q1"),
+        mk_reasoning("old-think-A", Some("sig-A")),
+        ConversationItem::assistant("a1"),
+        ConversationItem::user("q2"),
+        mk_reasoning("latest-think-B", Some("sig-B")),
+        ConversationItem::assistant("a2"),
+    ]);
+    let msgs = replay_assistant_blocks(&replay_json_messages(&req));
+    assert_eq!(msgs.len(), 2, "two assistant messages expected");
+    let (older, latest) = (&msgs[0], &msgs[1]);
+    assert_eq!(
+        older.len(),
+        2,
+        "older assistant keeps the verbatim thinking pair + text: {older:?}"
+    );
+    assert_eq!(
+        older[0]["type"], "thinking",
+        "older content[0] must be the verbatim pair: {older:?}"
+    );
+    assert_eq!(older[0]["thinking"], "old-think-A");
+    assert_eq!(older[0]["signature"], "sig-A");
+    assert_eq!(older[1]["type"], "text");
+    assert_eq!(older[1]["text"], "a1");
+    let thinking = latest
+        .iter()
+        .find(|b| b["type"] == "thinking")
+        .expect("latest arm keeps its thinking: {latest:?}");
+    assert_eq!(thinking["thinking"], "latest-think-B");
+    assert_eq!(thinking["signature"], "sig-B");
+}
+
+/// .108.1 A6 test 2 (GUARD — the cap branch output identity): an older signed
+/// pair whose item estimate exceeds the 100k cap (450,000-char signature ≈
+/// 112.5k, C9) is DROPPED at the older position while the message itself is
+/// retained (it has a non-thinking block); the latest arm is unchanged.
+#[test]
+fn test_older_thinking_over_cap_dropped() {
+    let over_cap_sig = "x".repeat(450_000);
+    let req = ConversationRequest::from_items(vec![
+        ConversationItem::user("q1"),
+        mk_reasoning("old-think-A", Some(over_cap_sig.as_str())),
+        ConversationItem::assistant("a1"),
+        ConversationItem::user("q2"),
+        mk_reasoning("latest-think-B", Some("sig-B")),
+        ConversationItem::assistant("a2"),
+    ]);
+    let msgs = replay_assistant_blocks(&replay_json_messages(&req));
+    assert_eq!(msgs.len(), 2, "two assistant messages expected");
+    let (older, latest) = (&msgs[0], &msgs[1]);
+    assert!(
+        older.iter().all(|b| b["type"] != "thinking"),
+        "over-cap older pair must be dropped: {older:?}"
+    );
+    assert!(
+        older.iter().any(|b| b["type"] == "text" && b["text"] == "a1"),
+        "the older message is retained (non-thinking block): {older:?}"
+    );
+    let thinking = latest
+        .iter()
+        .find(|b| b["type"] == "thinking")
+        .expect("latest arm keeps its thinking: {latest:?}");
+    assert_eq!(thinking["signature"], "sig-B");
+}
+
+/// .108.1 A6 test 3 (GUARD — regression pin): an UNSIGNED older thinking
+/// block is dropped at the older position (replay requires the signed
+/// verbatim pair); the text survives; the latest arm is unchanged.
+#[test]
+fn test_older_thinking_unsigned_dropped() {
+    let req = ConversationRequest::from_items(vec![
+        ConversationItem::user("q1"),
+        mk_reasoning("old-think-A", None),
+        ConversationItem::assistant("a1"),
+        ConversationItem::user("q2"),
+        mk_reasoning("latest-think-B", Some("sig-B")),
+        ConversationItem::assistant("a2"),
+    ]);
+    let msgs = replay_assistant_blocks(&replay_json_messages(&req));
+    assert_eq!(msgs.len(), 2, "two assistant messages expected");
+    let (older, latest) = (&msgs[0], &msgs[1]);
+    assert!(
+        older.iter().all(|b| b["type"] != "thinking"),
+        "unsigned older thinking must be dropped: {older:?}"
+    );
+    assert!(
+        older.iter().any(|b| b["type"] == "text" && b["text"] == "a1"),
+        "the older message is retained: {older:?}"
+    );
+    assert!(
+        latest.iter().any(|b| b["type"] == "thinking" && b["signature"] == "sig-B"),
+        "latest arm unchanged: {latest:?}"
+    );
+}
+
+/// .108.1 A6 test 4 (GUARD — regression pin, the opus47 shape at the older
+/// position): a signature-only block (empty thinking text, signature present)
+/// is dropped — there is nothing to replay; the text survives; the latest arm
+/// is unchanged.
+#[test]
+fn test_older_thinking_signature_only_dropped() {
+    let req = ConversationRequest::from_items(vec![
+        ConversationItem::user("q1"),
+        mk_reasoning("", Some("sig-A")),
+        ConversationItem::assistant("a1"),
+        ConversationItem::user("q2"),
+        mk_reasoning("latest-think-B", Some("sig-B")),
+        ConversationItem::assistant("a2"),
+    ]);
+    let msgs = replay_assistant_blocks(&replay_json_messages(&req));
+    assert_eq!(msgs.len(), 2, "two assistant messages expected");
+    let (older, latest) = (&msgs[0], &msgs[1]);
+    assert!(
+        older.iter().all(|b| b["type"] != "thinking"),
+        "signature-only older block must be dropped: {older:?}"
+    );
+    assert!(
+        older.iter().any(|b| b["type"] == "text" && b["text"] == "a1"),
+        "the older message is retained: {older:?}"
+    );
+    assert!(
+        latest.iter().any(|b| b["type"] == "thinking" && b["signature"] == "sig-B"),
+        "latest arm unchanged: {latest:?}"
+    );
+}
+
+/// .108.1 A6 test 6 (GUARD — ADJ-2): an older Reasoning whose OWNING (forward)
+/// assistant carries a mismatched model_id is suppressed at translation and
+/// replay must never resurrect it. The shape is suppressed under BOTH the
+/// carried-flag (preceding-assistant) and the forward-owner semantics: the
+/// preceding assistant is mismatched too.
+#[test]
+fn test_r8_suppressed_thinking_not_replayed() {
+    let req = ConversationRequest::from_items(vec![
+        ConversationItem::user("q1"),
+        ConversationItem::assistant_with_model("a0", "old-model"),
+        ConversationItem::user("q2"),
+        mk_reasoning("old-think-R", Some("sig-R")),
+        ConversationItem::assistant_with_model("a1", "old-model"),
+        ConversationItem::user("q3"),
+        mk_reasoning("latest-think-L", Some("sig-L")),
+        ConversationItem::assistant("a2"),
+    ])
+    .with_model("new-model");
+    let msgs = replay_assistant_blocks(&replay_json_messages(&req));
+    let a1 = msgs
+        .iter()
+        .find(|blocks| blocks.iter().any(|b| b["type"] == "text" && b["text"] == "a1"))
+        .expect("the owning (a1) assistant message");
+    assert!(
+        a1.iter().all(|b| b["type"] != "thinking"),
+        "mismatched-owner reasoning must stay suppressed (replay never resurrects it): {a1:?}"
+    );
+    assert!(
+        a1.iter().any(|b| b["type"] == "text" && b["text"] == "a1"),
+        "the portable text stands: {a1:?}"
+    );
+}
+
+/// .108.1 A6 test 11 (RED pre-cut on BOTH faces — ADJ-2): (i) the
+/// era-leading foreign Reasoning (NO preceding assistant; forward owner = an
+/// old-model assistant) escapes the carried flag's init today ⇒ present on
+/// the latest verbatim arm — post-cut the forward-owner rule suppresses it;
+/// (ii) the new-era-first Reasoning (preceding assistant = old model, forward
+/// owner = the request model) is over-suppressed by the stale carried flag
+/// today ⇒ absent — post-cut it rides.
+#[test]
+fn test_r8_lookahead_era_boundaries() {
+    // Face (i) — era-leading foreign (no preceding assistant).
+    let req_i = ConversationRequest::from_items(vec![
+        ConversationItem::user("q1"),
+        mk_reasoning("era-foreign", Some("sig-F")),
+        ConversationItem::assistant_with_model("a-old", "old-model"),
+    ])
+    .with_model("new-model");
+    let msgs_i = replay_assistant_blocks(&replay_json_messages(&req_i));
+    assert_eq!(msgs_i.len(), 1, "one assistant message expected");
+
+    // Face (ii) — new-era-first (preceding = old model, forward owner = request model).
+    let req_ii = ConversationRequest::from_items(vec![
+        ConversationItem::user("q1"),
+        mk_reasoning("era-foreign-2", Some("sig-F2")),
+        ConversationItem::assistant_with_model("a-old-2", "old-model"),
+        ConversationItem::user("q2"),
+        mk_reasoning("new-era-first", Some("sig-N")),
+        ConversationItem::assistant_with_model("a-new-2", "new-model"),
+    ])
+    .with_model("new-model");
+    let msgs_ii = replay_assistant_blocks(&replay_json_messages(&req_ii));
+    assert_eq!(msgs_ii.len(), 2, "two assistant messages expected");
+    let latest_ii = msgs_ii.last().expect("latest assistant message");
+
+    let mut failures = Vec::new();
+    if msgs_i[0].iter().any(|b| b["type"] == "thinking") {
+        failures.push(format!(
+            "face (i): era-leading foreign reasoning (forward owner = old model) must be suppressed: {:?}",
+            msgs_i[0]
+        ));
+    }
+    match latest_ii.iter().find(|b| b["type"] == "thinking") {
+        None => failures.push(format!(
+            "face (ii): new-era-first reasoning (forward owner = request model) must ride: {latest_ii:?}"
+        )),
+        Some(thinking) => {
+            assert_eq!(thinking["thinking"], "new-era-first");
+            assert_eq!(thinking["signature"], "sig-N");
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "R8 look-ahead era boundaries violated:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// .108.1 A6 test 5 (the `thinking_replay = "off"` operator switch): the
+/// explicit knob re-arms the LEGACY one-request strip — the OLDER signed pair
+/// is DROPPED (not replayed); the message is retained (non-thinking block);
+/// the latest arm keeps its verbatim pair.
+#[test]
+fn test_thinking_replay_off_switch() {
+    let mut req = ConversationRequest::from_items(vec![
+        ConversationItem::user("q1"),
+        mk_reasoning("old-think-A", Some("sig-A")),
+        ConversationItem::assistant("a1"),
+        ConversationItem::user("q2"),
+        mk_reasoning("latest-think-B", Some("sig-B")),
+        ConversationItem::assistant("a2"),
+    ]);
+    req.thinking_replay = Some("off".to_string());
+    let msgs = replay_assistant_blocks(&replay_json_messages(&req));
+    assert_eq!(msgs.len(), 2, "two assistant messages expected");
+    let (older, latest) = (&msgs[0], &msgs[1]);
+    assert!(
+        older.iter().all(|b| b["type"] != "thinking"),
+        "off switch drops the older signed pair (legacy strip): {older:?}"
+    );
+    assert!(
+        older.iter().any(|b| b["type"] == "text" && b["text"] == "a1"),
+        "the older message text survives the strip: {older:?}"
+    );
+    let thinking = latest
+        .iter()
+        .find(|b| b["type"] == "thinking")
+        .expect("latest arm keeps its thinking: {latest:?}");
+    assert_eq!(thinking["signature"], "sig-B");
+}
+
+/// .108.1 A6 test 8 (direct strip, replay arm): an OLDER assistant carrying a
+/// signed pair + a non-empty `RedactedThinking` rides BOTH verbatim — the
+/// redacted `data` is byte-identical (ADJ-1: the docs mandate the echo; never
+/// dropped). The latest arm is unchanged.
+#[test]
+fn test_older_redacted_thinking_replayed_verbatim() {
+    let mut msgs = vec![
+        replay_msg(crate::messages::MessageRole::User, vec![rtext("q1")]),
+        replay_msg(
+            crate::messages::MessageRole::Assistant,
+            vec![rthink("old-think-A", "sig-A"), rredact("redacted-X"), rtext("a1")],
+        ),
+        replay_msg(crate::messages::MessageRole::User, vec![rtext("q2")]),
+        replay_msg(
+            crate::messages::MessageRole::Assistant,
+            vec![rthink("latest-think-B", "sig-B"), rtext("a2")],
+        ),
+    ];
+    strip_thinking_blocks(&mut msgs, true);
+    let older = msgs
+        .iter()
+        .find(|m| {
+            matches!(
+                &m.content,
+                crate::messages::MessageContent::Blocks(b)
+                    if b.iter().any(|x| matches!(x, crate::messages::ContentBlock::Text { text, .. } if text.as_str() == "a1"))
+            )
+        })
+        .expect("older assistant retained");
+    let crate::messages::MessageContent::Blocks(blocks) = &older.content else {
+        panic!();
+    };
+    let crate::messages::ContentBlock::RedactedThinking { data } = blocks
+        .iter()
+        .find(|b| matches!(b, crate::messages::ContentBlock::RedactedThinking { .. }))
+        .expect("older redacted block must ride (ADJ-1): {blocks:?}")
+    else {
+        panic!();
+    };
+    assert_eq!(data, "redacted-X", "redacted data rides byte-identical");
+    assert!(
+        blocks.iter().any(|b| matches!(b, crate::messages::ContentBlock::Thinking { signature, .. } if signature.as_str() == "sig-A")),
+        "older signed pair rides via the replay arm: {blocks:?}"
+    );
+}
+
+/// .108.1 A6 test 9 (direct strip, latest arm — the ADJ-1 `:298` flip): the
+/// LATEST assistant's non-empty `RedactedThinking` rides verbatim (pre-108.1
+/// it was dropped at every position); an empty-`data` V1 dead shape is still
+/// dropped at the latest arm.
+#[test]
+fn test_latest_redacted_thinking_replayed_verbatim() {
+    let mut msgs = vec![
+        replay_msg(crate::messages::MessageRole::User, vec![rtext("q1")]),
+        replay_msg(
+            crate::messages::MessageRole::Assistant,
+            vec![rredact("redacted-L"), rredact(""), rtext("a1")],
+        ),
+    ];
+    strip_thinking_blocks(&mut msgs, true);
+    let latest = msgs
+        .iter()
+        .rfind(|m| matches!(m.role, crate::messages::MessageRole::Assistant))
+        .expect("latest assistant retained");
+    let crate::messages::MessageContent::Blocks(blocks) = &latest.content else {
+        panic!();
+    };
+    let redacted: Vec<&str> = blocks
+        .iter()
+        .filter_map(|b| match b {
+            crate::messages::ContentBlock::RedactedThinking { data } => Some(data.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        redacted,
+        vec!["redacted-L"],
+        "non-empty latest redacted rides; the empty-`data` V1 dead shape is dropped: {blocks:?}"
+    );
+}
+
+/// .108.1 A6 test 10 (direct strip, cap-gate else-branch): an OLDER assistant
+/// whose signed pair pushes the item estimate over the 100k cap (450,000-char
+/// signature ≈ 112.5k, C9) has the PAIR dropped by the cap branch, but its
+/// non-empty `RedactedThinking` STILL rides (no cap branch for redacted — ADJ-1).
+#[test]
+fn test_older_redacted_thinking_over_cap_retained() {
+    let over_cap_sig = "x".repeat(450_000);
+    let mut msgs = vec![
+        replay_msg(crate::messages::MessageRole::User, vec![rtext("q1")]),
+        replay_msg(
+            crate::messages::MessageRole::Assistant,
+            vec![rthink("old-think-A", &over_cap_sig), rredact("redacted-X"), rtext("a1")],
+        ),
+        replay_msg(
+            crate::messages::MessageRole::Assistant,
+            vec![rtext("a2")],
+        ),
+    ];
+    strip_thinking_blocks(&mut msgs, true);
+    let older = msgs
+        .iter()
+        .find(|m| {
+            matches!(
+                &m.content,
+                crate::messages::MessageContent::Blocks(b)
+                    if b.iter().any(|x| matches!(x, crate::messages::ContentBlock::Text { text, .. } if text.as_str() == "a1"))
+            )
+        })
+        .expect("older assistant retained");
+    let crate::messages::MessageContent::Blocks(blocks) = &older.content else {
+        panic!();
+    };
+    assert!(
+        blocks.iter().all(|b| !matches!(b, crate::messages::ContentBlock::Thinking { .. })),
+        "over-cap older pair must be dropped by the cap branch: {blocks:?}"
+    );
+    let crate::messages::ContentBlock::RedactedThinking { data } = blocks
+        .iter()
+        .find(|b| matches!(b, crate::messages::ContentBlock::RedactedThinking { .. }))
+        .expect("over-cap older redacted must STILL ride (no cap branch for redacted): {blocks:?}")
+    else {
+        panic!();
+    };
+    assert_eq!(data, "redacted-X");
 }
 
 // ============================================================================
@@ -3010,4 +3444,665 @@ p4_system_boundary_flush	{"model":"claude-sonnet-5","messages":[{"role":"user","
 "#,
         "a non-CM projection drifted from its pre-cut bytes (I1 parity, apex-ayl.89)"
     );
+}
+
+// ============================================================================
+// MGW F2 (apex-ayl.113) — top_k / stop_sequences / metadata.user_id on the
+// Messages wire (typed-unread class): producer threading + gate parity.
+// ============================================================================
+
+#[test]
+fn mgw_f2_top_k_threads_to_the_wire() {
+    // U-RED-1 (producer half): ConversationRequest.top_k reaches the
+    // MessagesRequest and serializes.
+    let mut req = messages_test_request(None);
+    req.top_k = Some(40);
+    let msgs = build_messages_request(&req);
+    assert_eq!(msgs.top_k(), Some(40), "top_k must thread producer -> wire");
+    let json = serde_json::to_value(&msgs).unwrap();
+    assert_eq!(
+        json.pointer("/top_k").and_then(|v| v.as_u64()),
+        Some(40),
+        "top_k must serialize on the wire: {json:#}"
+    );
+}
+
+#[test]
+fn mgw_f2_stop_sequences_thread_to_the_wire() {
+    // U-RED-2 (producer half): the split Vec<String> (config layer owns the
+    // split) threads through unchanged.
+    let mut req = messages_test_request(None);
+    req.stop_sequences = Some(vec!["MGW-STOPSEQ-END".to_owned()]);
+    let msgs = build_messages_request(&req);
+    assert_eq!(
+        msgs.stop_sequences(),
+        Some(std::slice::from_ref(&"MGW-STOPSEQ-END".to_owned())),
+        "stop_sequences must thread producer -> wire"
+    );
+    let json = serde_json::to_value(&msgs).unwrap();
+    assert_eq!(
+        json.pointer("/stop_sequences/0").and_then(|v| v.as_str()),
+        Some("MGW-STOPSEQ-END"),
+        "stop_sequences must serialize on the wire: {json:#}"
+    );
+}
+
+#[test]
+fn mgw_f2_default_request_keeps_new_keys_absent() {
+    // U-PARITY-2 (default-off byte parity, green both sides): none of the
+    // three new params set ⇒ no top_k / stop_sequences / metadata keys in
+    // the projected body (standalone builder use stays pre-cut-identical).
+    let req = messages_test_request(None);
+    let msgs = build_messages_request(&req);
+    assert!(msgs.top_k().is_none());
+    assert!(msgs.stop_sequences().is_none());
+    assert!(msgs.metadata().is_none());
+    let json = serde_json::to_value(&msgs).unwrap();
+    assert!(json.get("top_k").is_none(), "no top_k key: {json:#}");
+    assert!(
+        json.get("stop_sequences").is_none(),
+        "no stop_sequences key: {json:#}"
+    );
+    assert!(json.get("metadata").is_none(), "no metadata key: {json:#}");
+}
+
+#[test]
+fn mgw_f2_thinking_top_k_gate_still_live() {
+    // U-PARITY-1 (gate regression pin, green both sides): Gate 4/5 already
+    // rejects thinking × top_k locally pre-HTTP (closed-set obligations).
+    use crate::messages::{MessageContent, MessageRole, ThinkingConfig};
+    use crate::request_builder::{
+        DraftMessagesRequest, MessagesRequestBuilder,
+    };
+    use crate::request_validation::RequestValidationError;
+    for thinking in [
+        ThinkingConfig::Enabled { budget_tokens: 500 },
+        ThinkingConfig::Adaptive { display: None },
+    ] {
+        let mut sequence = crate::request_builder::DraftMessageSequence::new();
+        sequence
+            .push_message(crate::messages::Message {
+                role: MessageRole::User,
+                content: MessageContent::Text("hi".to_owned()),
+            })
+            .expect("user-first message is legal");
+        let request = MessagesRequestBuilder::new()
+            .model("test-model".to_owned())
+            .message_sequence(sequence)
+            .max_tokens(1000)
+            .thinking(thinking)
+            .top_k(Some(40))
+            .build()
+            .expect("builder is pre-validate");
+        let err = DraftMessagesRequest::new(request)
+            .validate()
+            .expect_err("Gate 4 must fire pre-HTTP");
+        assert_eq!(
+            err,
+            RequestValidationError::MutuallyExclusiveFields {
+                a: "thinking",
+                b: "top_k",
+            },
+            "Gate 4 must reject thinking x top_k pre-HTTP"
+        );
+    }
+}
+
+// ============================================================================
+// MGW F5 (apex-ayl.114) — tool control: disable_parallel_tool_use +
+// ToolChoice none + per-tool cache_control (typed-unread class, F5 cut).
+// ============================================================================
+
+#[test]
+fn mgw_f5_u_red_3_none_choice_maps_to_none_param() {
+    // U-RED-3 (true runtime RED): ConversationToolChoice::None must map to
+    // ToolChoiceParam::None and serialize {"type":"none"} — the None->Auto
+    // fallback dies (SDD §3.5; docs GA L1372-1376). Pre-cut the fallback
+    // emits {"type":"auto"} ⇒ this assert FAILS on a pre-cut build.
+    let mut req = messages_test_request(None);
+    req.tool_choice = Some(ConversationToolChoice::None);
+    let msgs = build_messages_request(&req);
+    let json = serde_json::to_value(&msgs).unwrap();
+    assert_eq!(
+        json.pointer("/tool_choice"),
+        Some(&serde_json::json!({"type": "none"})),
+        "None choice must serialize type=none (fallback dies): {json:#}"
+    );
+}
+
+#[test]
+fn mgw_f5_u_parity_2_compaction_shape_carries_type_none() {
+    // U-PARITY-2 (SDD §3.6, binding): the compaction summary call
+    // (session_compact.rs:517) emits ConversationToolChoice::None. Pre-cut
+    // the wire carried {"type":"auto"} (the fallback); post-cut
+    // {"type":"none"} — STRICTER and docs-correct (a summary call must not
+    // invoke tools). Compaction-shaped conversation (tool round-trip +
+    // system boundary) so the pin exercises the real projection path.
+    let mut req = ConversationRequest::from_items(vec![
+        ConversationItem::user("q1"),
+        assistant_with_calls(&[("c1", "read_file")]),
+        ConversationItem::tool_result("c1", "ok"),
+        ConversationItem::system("mid"),
+        ConversationItem::user("summarize"),
+    ])
+    .with_model("test-model");
+    req.tool_choice = Some(ConversationToolChoice::None);
+    let json = serde_json::to_value(&build_messages_request(&req)).unwrap();
+    assert_eq!(
+        json.pointer("/tool_choice"),
+        Some(&serde_json::json!({"type": "none"})),
+        "compaction shape must carry {{\"type\":\"none\"}} post-cut: {json:#}"
+    );
+}
+
+#[test]
+fn mgw_f5_u_parity_1_default_row_serialization_neutral() {
+    // U-PARITY-1 (green BOTH sides — the MW-2 byte-parity proof): a default
+    // row (no F5 keys set) serializes byte-identically pre/post cut.
+    // (a) Auto choice: the pre-cut unit variant serializes {"type":"auto"};
+    // post-cut Auto { disable_parallel_tool_use: None } must too (the
+    // unit->struct variant change is serialization-neutral for None dptu).
+    // (b) No choice + no toggle: the tool_choice key stays ABSENT.
+    let mut req = messages_test_request(None);
+    req.tool_choice = Some(ConversationToolChoice::Auto);
+    let json = serde_json::to_value(&build_messages_request(&req)).unwrap();
+    assert_eq!(
+        json.pointer("/tool_choice"),
+        Some(&serde_json::json!({"type": "auto"})),
+        "Auto must stay type=auto with no toggle (byte parity): {json:#}"
+    );
+    let req_none = messages_test_request(None);
+    let json_none = serde_json::to_value(&build_messages_request(&req_none)).unwrap();
+    assert!(
+        json_none.get("tool_choice").is_none(),
+        "no choice + no toggle ⇒ tool_choice key absent (pre-cut parity): {json_none:#}"
+    );
+}
+
+#[test]
+fn mgw_f5_u_red_1_dptu_with_no_choice_emits_explicit_auto() {
+    // U-RED-1 (compile RED pre-cut): operator declared the toggle with no
+    // explicit choice ⇒ emit explicit auto (behavior-preserving — auto is
+    // the default) carrying the toggle (SDD §3.5 None arm).
+    let mut req = messages_test_request(None);
+    req.disable_parallel_tool_use = Some(true);
+    let msgs = build_messages_request(&req);
+    let json = serde_json::to_value(&msgs).unwrap();
+    assert_eq!(
+        json.pointer("/tool_choice"),
+        Some(&serde_json::json!({
+            "type": "auto",
+            "disable_parallel_tool_use": true
+        })),
+        "dptu with no choice must emit explicit auto carrying the toggle: {json:#}"
+    );
+}
+
+#[test]
+fn mgw_f5_u_red_2_function_threads_dptu_including_explicit_false() {
+    // U-RED-2 (compile RED pre-cut): the toggle threads onto an explicit
+    // Tool choice; dptu = Some(false) emits explicit false (config
+    // fidelity — a false the operator set is NOT the same as absent).
+    for (dptu, expected) in [
+        (
+            Some(true),
+            serde_json::json!({
+                "type": "tool",
+                "name": "x",
+                "disable_parallel_tool_use": true
+            }),
+        ),
+        (
+            Some(false),
+            serde_json::json!({
+                "type": "tool",
+                "name": "x",
+                "disable_parallel_tool_use": false
+            }),
+        ),
+    ] {
+        let mut req = messages_test_request(None);
+        req.tool_choice = Some(ConversationToolChoice::Function("x".to_owned()));
+        req.disable_parallel_tool_use = dptu;
+        let msgs = build_messages_request(&req);
+        let json = serde_json::to_value(&msgs).unwrap();
+        assert_eq!(
+            json.pointer("/tool_choice"),
+            Some(&expected),
+            "dptu must thread onto the Tool choice (explicit false included): {json:#}"
+        );
+    }
+}
+
+#[test]
+fn mgw_f5_u_red_4_last_tool_carries_the_breakpoint() {
+    // U-RED-4 (compile RED pre-cut; FIX-PASS R1 assertion shape): 3 client
+    // tools + tool_cache_breakpoint = Last ⇒ the LAST tool carries
+    // cache_control ephemeral (ttl-less — the free 4th marker slot), the
+    // others None; the gate returns Ok with internal marker_count == 3
+    // (tool markers are invisible to the gate) and the request-wide WIRE
+    // marker total == 4 (3 message/system + 1 tool) ≤ the API 4-marker cap.
+    // Off/None ⇒ all None.
+    use crate::request_builder::DraftMessagesRequest;
+    use crate::request_validation::RequestValidationError;
+
+    let tools = vec![
+        ToolSpec {
+            name: "t0".to_owned(),
+            description: None,
+            parameters: serde_json::json!({"type": "object"}),
+        },
+        ToolSpec {
+            name: "t1".to_owned(),
+            description: None,
+            parameters: serde_json::json!({"type": "object"}),
+        },
+        ToolSpec {
+            name: "t2".to_owned(),
+            description: None,
+            parameters: serde_json::json!({"type": "object"}),
+        },
+    ];
+    let items = vec![
+        ConversationItem::user("q1"),
+        assistant_with_calls(&[("r4_1", "t0")]),
+        ConversationItem::tool_result("r4_1", "ok"),
+        ConversationItem::system("mid"),
+        ConversationItem::user("q2"),
+    ];
+
+    // Last: the final tool carries the ttl-less ephemeral marker.
+    let mut req = ConversationRequest::from_items(items.clone())
+        .with_model("test-model")
+        .with_tools(tools.clone());
+    req.tool_cache_breakpoint = Some(ToolCacheBreakpoint::Last);
+    let msgs = build_messages_request(&req);
+    let tool_params = msgs.tools().expect("tools projected");
+    let json = serde_json::to_value(&msgs).unwrap();
+    assert_eq!(
+        json.pointer("/tools/2/cache_control"),
+        Some(&serde_json::json!({"type": "ephemeral"})),
+        "tools[2] (last) must carry the ttl-less ephemeral marker: {json:#}"
+    );
+    // MGW F1 (apex-ayl.115): union-forced — the marker field now lives on
+    // the Custom variant of the untagged ToolParam union.
+    let cc = |tp: &ToolParam| match tp {
+        ToolParam::Custom(c) => c.cache_control.is_none(),
+        ToolParam::Server(_) => false,
+    };
+    assert!(cc(&tool_params[0]), "tools[0] stays None");
+    assert!(cc(&tool_params[1]), "tools[1] stays None");
+    assert!(json.pointer("/tools/0/cache_control").is_none());
+    assert!(json.pointer("/tools/1/cache_control").is_none());
+    // WIRE marker total == 4 (head + tip + system head + the tool marker);
+    // the gate counts only system+message blocks (3) ⇒ Ok.
+    let wire = serde_json::to_string(&msgs).unwrap();
+    let wire_markers = wire.matches("\"cache_control\"").count();
+    assert_eq!(
+        wire_markers, 4,
+        "wire marker total must be 4 (3 system/message + 1 tool): {wire}"
+    );
+    DraftMessagesRequest::new(msgs)
+        .validate()
+        .expect("gate must pass: 3 system+message markers, tool marker invisible to the gate");
+
+    // Off/None control: no tool marker at all (wire total back to 3).
+    for bp in [Some(ToolCacheBreakpoint::Off), None] {
+        let mut req_off = ConversationRequest::from_items(items.clone())
+            .with_model("test-model")
+            .with_tools(tools.clone());
+        req_off.tool_cache_breakpoint = bp;
+        let msgs_off = build_messages_request(&req_off);
+        for (i, t) in msgs_off.tools().expect("tools projected").iter().enumerate() {
+            let none_cc = match t {
+                ToolParam::Custom(c) => c.cache_control.is_none(),
+                ToolParam::Server(_) => false,
+            };
+            assert!(none_cc, "bp={bp:?}: tools[{i}] must stay None");
+        }
+        let wire_off = serde_json::to_string(&msgs_off).unwrap();
+        assert_eq!(
+            wire_off.matches("\"cache_control\"").count(),
+            3,
+            "bp={bp:?}: wire marker total back to 3: {wire_off}"
+        );
+        let _ = DraftMessagesRequest::new(msgs_off)
+            .validate()
+            .expect("gate passes without the tool marker");
+    }
+}
+
+// ============================================================================
+// MGW F1 (apex-ayl.115) — server-tool surface: untagged ToolParam union
+// (21 dated GA + BETA mcp_toolset members) + mcp_servers decl surface.
+// ============================================================================
+
+use crate::messages::{
+    server_tool_from_type, McpServerDecl, ToolParam, ToolServer,
+};
+
+#[test]
+fn mgw_f1_u_red_1_family_default_member_projects() {
+    // U-RED-1 (SDD §4): the canonical dated slug at the producer level
+    // (config-layer family resolution `web_search → web_search_20250305`
+    // is covered at the shell layer, U-RED-4 sibling) projects
+    // Server(WebSearch20250305 { name: "web_search", …all-None }); the
+    // serialized body carries the landed live grep's needle.
+    // PRE-CUT: the union + member do not exist ⇒ compile RED.
+    let mut req = messages_test_request(None);
+    req.server_tools = Some(vec!["web_search_20250305".to_string()]);
+    let msgs = build_messages_request(&req);
+    let json = serde_json::to_value(&msgs).unwrap();
+    let tools = json
+        .pointer("/tools")
+        .expect("a server-tools-only row must project a tools array");
+    let arr = tools.as_array().expect("tools is an array");
+    assert_eq!(arr.len(), 1, "exactly the selected member: {json:#}");
+    assert_eq!(
+        arr[0].get("type").and_then(|t| t.as_str()),
+        Some("web_search_20250305"),
+        "the canonical dated slug is the wire contract: {json:#}"
+    );
+    assert_eq!(
+        arr[0].get("name").and_then(|n| n.as_str()),
+        Some("web_search"),
+        "the fixed docs name literal rides with the member: {json:#}"
+    );
+    // Typed half: the member is the right variant, all knob fields None.
+    let params = msgs.tools().expect("tools projected");
+    match &params[0] {
+        ToolParam::Server(ToolServer::WebSearch20250305 {
+            name,
+            allowed_callers,
+            allowed_domains,
+            blocked_domains,
+            cache_control,
+            defer_loading,
+            max_uses,
+            strict,
+            user_location,
+        }) => {
+            assert_eq!(name, "web_search");
+            assert!(
+                allowed_callers.is_none()
+                    && allowed_domains.is_none()
+                    && blocked_domains.is_none()
+                    && cache_control.is_none()
+                    && defer_loading.is_none()
+                    && max_uses.is_none()
+                    && strict.is_none()
+                    && user_location.is_none(),
+                "all non-required member knobs stay None: {json:#}"
+            );
+        }
+        other => panic!("expected Server(WebSearch20250305), got: {other:?}"),
+    }
+}
+
+#[test]
+fn mgw_f1_u_red_2_variant_table_goldens() {
+    // U-RED-2 (SDD §4, 21-variant table + byte-pinned default-form
+    // goldens): 20 dated GA slugs via the compile-checked
+    // server_tool_from_type map + mcp_toolset constructed directly
+    // (its required mcp_server_name is producer-filled; the config
+    // layer hard-refuses a bare selection upstream). 18 named members
+    // pin the docs name literal; the 3 nameless (browser/computer
+    // toolset, mcp_toolset) assert NO name key.
+    // PRE-CUT: the union + map do not exist ⇒ compile RED.
+    let cases: &[(&str, Option<&str>, serde_json::Value)] = &[
+        ("bash_20250124", Some("bash"), serde_json::json!({"type": "bash_20250124", "name": "bash"})),
+        ("code_execution_20250522", Some("code_execution"), serde_json::json!({"type": "code_execution_20250522", "name": "code_execution"})),
+        ("code_execution_20250825", Some("code_execution"), serde_json::json!({"type": "code_execution_20250825", "name": "code_execution"})),
+        ("code_execution_20260120", Some("code_execution"), serde_json::json!({"type": "code_execution_20260120", "name": "code_execution"})),
+        ("code_execution_20260521", Some("code_execution"), serde_json::json!({"type": "code_execution_20260521", "name": "code_execution"})),
+        ("browser_toolset_20260801", None, serde_json::json!({"type": "browser_toolset_20260801"})),
+        ("memory_20250818", Some("memory"), serde_json::json!({"type": "memory_20250818", "name": "memory"})),
+        ("computer_toolset_20260801", None, serde_json::json!({"type": "computer_toolset_20260801"})),
+        ("text_editor_20250124", Some("str_replace_editor"), serde_json::json!({"type": "text_editor_20250124", "name": "str_replace_editor"})),
+        ("text_editor_20250429", Some("str_replace_based_edit_tool"), serde_json::json!({"type": "text_editor_20250429", "name": "str_replace_based_edit_tool"})),
+        ("text_editor_20250728", Some("str_replace_based_edit_tool"), serde_json::json!({"type": "text_editor_20250728", "name": "str_replace_based_edit_tool"})),
+        ("web_search_20250305", Some("web_search"), serde_json::json!({"type": "web_search_20250305", "name": "web_search"})),
+        ("web_fetch_20250910", Some("web_fetch"), serde_json::json!({"type": "web_fetch_20250910", "name": "web_fetch"})),
+        ("web_search_20260209", Some("web_search"), serde_json::json!({"type": "web_search_20260209", "name": "web_search"})),
+        ("web_fetch_20260209", Some("web_fetch"), serde_json::json!({"type": "web_fetch_20260209", "name": "web_fetch"})),
+        ("web_fetch_20260309", Some("web_fetch"), serde_json::json!({"type": "web_fetch_20260309", "name": "web_fetch"})),
+        ("web_search_20260318", Some("web_search"), serde_json::json!({"type": "web_search_20260318", "name": "web_search"})),
+        ("web_fetch_20260318", Some("web_fetch"), serde_json::json!({"type": "web_fetch_20260318", "name": "web_fetch"})),
+        ("tool_search_tool_bm25_20251119", Some("tool_search_tool_bm25"), serde_json::json!({"type": "tool_search_tool_bm25_20251119", "name": "tool_search_tool_bm25"})),
+        ("tool_search_tool_regex_20251119", Some("tool_search_tool_regex"), serde_json::json!({"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"})),
+    ];
+    for (slug, name_literal, golden) in cases {
+        let name_literal: Option<&str> = *name_literal;
+        let member = server_tool_from_type(slug)
+            .unwrap_or_else(|| panic!("server_tool_from_type({slug:?}) must be known"));
+        let bytes = serde_json::to_string(&member).unwrap();
+        assert_eq!(
+            bytes,
+            golden.to_string(),
+            "byte-pinned default form for {slug:?}"
+        );
+        let value: serde_json::Value = serde_json::from_str(&bytes).unwrap();
+        match name_literal {
+            Some(lit) => assert_eq!(
+                value.get("name").and_then(|n| n.as_str()),
+                Some(lit),
+                "{slug:?} must carry the fixed docs name literal"
+            ),
+            None => assert!(
+                value.get("name").is_none(),
+                "{slug:?} is a nameless member — NO name key: {bytes}"
+            ),
+        }
+    }
+    assert_eq!(cases.len(), 20, "20 dated GA slugs (the 21st is mcp_toolset below)");
+
+    // mcp_toolset (BETA): required mcp_server_name (producer-filled), NO
+    // name key; default form = {type, mcp_server_name}.
+    let mcp = ToolServer::McpToolset {
+        mcp_server_name: "search".to_string(),
+        cache_control: None,
+        configs: None,
+        default_config: None,
+    };
+    let bytes = serde_json::to_string(&mcp).unwrap();
+    assert_eq!(
+        bytes,
+        r#"{"type":"mcp_toolset","mcp_server_name":"search"}"#,
+        "mcp_toolset default form byte pin"
+    );
+    let value: serde_json::Value = serde_json::from_str(&bytes).unwrap();
+    assert!(value.get("name").is_none(), "mcp_toolset is nameless: {bytes}");
+}
+
+#[test]
+fn mgw_f1_u_red_3_mcp_servers_and_toolset_pairing() {
+    // U-RED-3 (SDD §4): a declared mcp_servers entry + the mcp_toolset
+    // member + the pairing name ⇒ the body carries the BETA
+    // mcp_servers[0] ({type:"url",…}) AND the tools entry with the
+    // producer-filled mcp_server_name. PRE-CUT: compile RED.
+    let mut req = messages_test_request(None);
+    req.mcp_servers = Some(vec![McpServerDecl {
+        name: "search".to_string(),
+        url: "https://mcp.example/sse".to_string(),
+        authorization_token: None,
+        tool_configuration: None,
+    }]);
+    req.server_tools = Some(vec!["mcp_toolset".to_string()]);
+    req.mcp_toolset_server = Some("search".to_string());
+    let msgs = build_messages_request(&req);
+    let json = serde_json::to_value(&msgs).unwrap();
+    assert_eq!(
+        json.pointer("/mcp_servers/0"),
+        Some(&serde_json::json!({
+            "type": "url",
+            "name": "search",
+            "url": "https://mcp.example/sse"
+        })),
+        "mcp_servers decl maps to the wire param (r#type \"url\"): {json:#}"
+    );
+    let tools = json
+        .pointer("/tools")
+        .expect("the mcp_toolset member must project");
+    let arr = tools.as_array().expect("tools is an array");
+    assert_eq!(
+        arr,
+        &[serde_json::json!({"type": "mcp_toolset", "mcp_server_name": "search"})],
+        "the producer fills mcp_server_name from mcp_toolset_server: {json:#}"
+    );
+}
+
+#[test]
+fn mgw_f1_u_parity_1_default_row_byte_identical() {
+    // U-PARITY-1 (green BOTH sides — the byte-parity proof): a default
+    // row (no server keys) serializes byte-identically pre/post cut —
+    // the untagged Custom variant IS the pre-cut flat struct.
+    let tools = vec![
+        ToolSpec {
+            name: "t0".to_owned(),
+            description: None,
+            parameters: serde_json::json!({"type": "object"}),
+        },
+        ToolSpec {
+            name: "t1".to_owned(),
+            description: Some("d1".to_owned()),
+            parameters: serde_json::json!({"type": "object", "properties": {}}),
+        },
+    ];
+    let req = ConversationRequest::from_items(vec![ConversationItem::user("hi")])
+        .with_model("test-model")
+        .with_tools(tools);
+    let json = serde_json::to_value(&build_messages_request(&req)).unwrap();
+    assert_eq!(
+        json.pointer("/tools"),
+        Some(&serde_json::json!([
+            {"name": "t0", "input_schema": {"type": "object"}},
+            {"name": "t1", "description": "d1", "input_schema": {"type": "object", "properties": {}}}
+        ])),
+        "client tools stay byte-identical (untagged Custom parity): {json:#}"
+    );
+    assert!(
+        json.get("mcp_servers").is_none(),
+        "no mcp_servers key on a default row: {json:#}"
+    );
+}
+
+#[test]
+fn mgw_f1_u_parity_2_client_then_server_order() {
+    // U-PARITY-2 (ordering, binding cache-stability rule): 3 client
+    // tools + 2 server members ⇒ [c1, c2, c3, s1, s2] — client order
+    // preserved, server members appended in config order.
+    let tools = vec![
+        ToolSpec {
+            name: "c1".to_owned(),
+            description: None,
+            parameters: serde_json::json!({"type": "object"}),
+        },
+        ToolSpec {
+            name: "c2".to_owned(),
+            description: None,
+            parameters: serde_json::json!({"type": "object"}),
+        },
+        ToolSpec {
+            name: "c3".to_owned(),
+            description: None,
+            parameters: serde_json::json!({"type": "object"}),
+        },
+    ];
+    let mut req = ConversationRequest::from_items(vec![ConversationItem::user("hi")])
+        .with_model("test-model")
+        .with_tools(tools);
+    req.server_tools = Some(vec![
+        "web_fetch_20250910".to_string(),
+        "web_search_20250305".to_string(),
+    ]);
+    let json = serde_json::to_value(&build_messages_request(&req)).unwrap();
+    let arr = json
+        .pointer("/tools")
+        .and_then(|t| t.as_array())
+        .expect("5 members projected");
+    assert_eq!(arr.len(), 5, "{json:#}");
+    assert_eq!(
+        arr.iter().map(|t| t.get("name").and_then(|n| n.as_str())).collect::<Vec<_>>(),
+        vec![
+            Some("c1"),
+            Some("c2"),
+            Some("c3"),
+            Some("web_fetch"),
+            Some("web_search"),
+        ],
+        "client order preserved, server members appended in config order: {json:#}"
+    );
+    assert_eq!(
+        arr[3].get("type").and_then(|t| t.as_str()),
+        Some("web_fetch_20250910"),
+        "server member 1 keeps its config-order slot: {json:#}"
+    );
+    assert_eq!(
+        arr[4].get("type").and_then(|t| t.as_str()),
+        Some("web_search_20250305"),
+        "server member 2 keeps its config-order slot: {json:#}"
+    );
+}
+
+#[test]
+fn mgw_f1_u_parity_3_marker_budget_with_server_members() {
+    // U-PARITY-3 (marker budget): a Last-breakpoint row + server
+    // members ⇒ the F5 marker stays on the LAST CLIENT tool (server
+    // members carry no cc by config), request-wide wire marker total
+    // ≤ 4, and the gate (system+message count only) passes.
+    use crate::request_builder::DraftMessagesRequest;
+
+    let tools = vec![
+        ToolSpec {
+            name: "t0".to_owned(),
+            description: None,
+            parameters: serde_json::json!({"type": "object"}),
+        },
+        ToolSpec {
+            name: "t1".to_owned(),
+            description: None,
+            parameters: serde_json::json!({"type": "object"}),
+        },
+        ToolSpec {
+            name: "t2".to_owned(),
+            description: None,
+            parameters: serde_json::json!({"type": "object"}),
+        },
+    ];
+    let items = vec![
+        ConversationItem::user("q1"),
+        assistant_with_calls(&[("r1_1", "t0")]),
+        ConversationItem::tool_result("r1_1", "ok"),
+        ConversationItem::system("mid"),
+        ConversationItem::user("q2"),
+    ];
+    let mut req = ConversationRequest::from_items(items)
+        .with_model("test-model")
+        .with_tools(tools);
+    req.tool_cache_breakpoint = Some(ToolCacheBreakpoint::Last);
+    req.server_tools = Some(vec![
+        "web_search_20250305".to_string(),
+        "web_fetch_20250910".to_string(),
+    ]);
+    let msgs = build_messages_request(&req);
+    let json = serde_json::to_value(&msgs).unwrap();
+    assert_eq!(
+        json.pointer("/tools/2/cache_control"),
+        Some(&serde_json::json!({"type": "ephemeral"})),
+        "the F5 marker stays on the LAST CLIENT tool: {json:#}"
+    );
+    assert!(
+        json.pointer("/tools/3/cache_control").is_none()
+            && json.pointer("/tools/4/cache_control").is_none(),
+        "server members carry no marker: {json:#}"
+    );
+    let wire = serde_json::to_string(&msgs).unwrap();
+    assert_eq!(
+        wire.matches("\"cache_control\"").count(),
+        4,
+        "wire marker total stays 4 (3 system/message + 1 tool) ≤ the API cap: {wire}"
+    );
+    DraftMessagesRequest::new(msgs)
+        .validate()
+        .expect("gate must pass: tool + server-member markers invisible to the gate");
 }

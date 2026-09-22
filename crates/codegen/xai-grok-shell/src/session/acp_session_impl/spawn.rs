@@ -574,6 +574,16 @@ pub(crate) async fn spawn_session_actor(
         ultra_wire_effort: sampling_config.ultra_wire_effort,
         stream_tool_calls: Some(sampling_config.stream_tool_calls),
         cache_ttl: sampling_config.cache_ttl.clone(),
+        thinking_replay: sampling_config.thinking_replay.clone(),
+        top_k: sampling_config.top_k,
+        stop_sequences: sampling_config.stop_sequences.clone(),
+        disable_parallel_tool_use: sampling_config.disable_parallel_tool_use,
+        tool_cache_breakpoint: sampling_config.tool_cache_breakpoint,
+        // MGW F1 (apex-ayl.115): the config-selected server-tool surface
+        // rides the sampler carrier (F2 carrier precedent).
+        server_tools: sampling_config.server_tools.clone(),
+        mcp_servers: sampling_config.mcp_servers.clone(),
+        mcp_toolset_server: sampling_config.mcp_toolset_server.clone(),
     };
     let actor_pruning_config = xai_chat_state::PruningConfig {
         enabled: session_pruning_config.enabled,

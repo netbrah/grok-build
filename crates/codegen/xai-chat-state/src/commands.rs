@@ -471,6 +471,14 @@ mod tests {
                 ultra_wire_effort: None,
                 stream_tool_calls: None,
                 cache_ttl: None,
+                thinking_replay: None,
+                top_k: None,
+                stop_sequences: None,
+                disable_parallel_tool_use: None,
+                tool_cache_breakpoint: None,
+                server_tools: None,
+                mcp_servers: None,
+                mcp_toolset_server: None,
             }),
         };
         let _ = ChatStateCommand::RecordAgentEditedPath {

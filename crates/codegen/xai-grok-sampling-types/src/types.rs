@@ -1077,6 +1077,36 @@ pub struct SamplingConfig {
     pub max_completion_tokens: Option<u32>,
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
+    /// Top-k sampling (docs GA L3060); row key `top_k` (u32 scalar). Mutually
+    /// exclusive with `thinking` locally (Gate 4/5) — see ConversationRequest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<u32>,
+    /// Custom stop strings (docs GA L1246); row key `stop_sequences` is a
+    /// comma-separated string, split + trimmed here (empty → None).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_sequences: Option<Vec<String>>,
+    /// Row opt-in: disable parallel tool use (F5, apex-ayl.114); row key
+    /// `disable_parallel_tool_use` (bool). Nested into `tool_choice` on the
+    /// messages wire (the producer owns the nesting).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_parallel_tool_use: Option<bool>,
+    /// Row opt-in: per-tool cache breakpoint (F5, apex-ayl.114); row key is
+    /// the PLURAL string `tools_cache_breakpoint` (`off` | `last`,
+    /// case-insensitive; unknown values soft-refused at the config layer).
+    /// Resolved here to `Option<ToolCacheBreakpoint>` (`off`/absent ⇒ None).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_cache_breakpoint: Option<crate::conversation::ToolCacheBreakpoint>,
+    /// Config-selected server-tool union members (canonical dated type
+    /// strings; the shell row key is the comma-separated STRING
+    /// `server_tools`, resolved at config resolution) (MSGW F1, apex-ayl.115).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_tools: Option<Vec<String>>,
+    /// Remote MCP server declarations (BETA shape, pre-wire form).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_servers: Option<Vec<crate::messages::McpServerDecl>>,
+    /// Names an `mcp_servers` entry; pairs with the "mcp_toolset" member.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_toolset_server: Option<String>,
     /// Model-resolved general retry budget paired with the rate-limit ceiling below.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_retries: Option<u32>,
@@ -1119,6 +1149,11 @@ pub struct SamplingConfig {
     /// `None` = the wire default 5m (no ttl field).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_ttl: Option<String>,
+    /// Messages-wire older-assistant thinking replay policy
+    /// (apex-ayl.108.1); `None` = all-older cap-aware verbatim replay,
+    /// `"off"` = the legacy one-request strip (xli S-031 parity).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_replay: Option<String>,
 }
 
 // ============ Responses API wrapper ============

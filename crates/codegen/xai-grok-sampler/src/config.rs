@@ -133,6 +133,14 @@ pub struct SamplerConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_ttl: Option<String>,
 
+    /// Messages-wire older-assistant thinking replay policy
+    /// (apex-ayl.108.1); `None` (default) = all-older cap-aware verbatim
+    /// replay, `"off"` = the legacy one-request strip (xli S-031 parity).
+    /// Validated at the config layer (the closed value set {None, "off"} —
+    /// unknown values are refused and mapped to None there).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_replay: Option<String>,
+
     /// Server-side doom-loop check policy; `None` disables it.
     /// It also absorbs the reported trigger events (unlike environment headers in [`Self::extra_headers`], this gates the client's decode behavior).
     #[serde(default)]
@@ -141,6 +149,41 @@ pub struct SamplerConfig {
     /// Per-request header injector (e.g. OTel traceparent). Called in `post()`.
     #[serde(skip)]
     pub header_injector: Option<SharedHeaderInjector>,
+
+    /// Top-k sampling (docs GA L3060); row key `top_k` (u32 scalar),
+    /// resolved by the shell (MGW F2, apex-ayl.113). `None` = absent on the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<u32>,
+    /// Custom stop strings (docs GA L1246); row key `stop_sequences` is a
+    /// comma-separated string, split + trimmed at config resolution
+    /// (empty/whitespace → `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_sequences: Option<Vec<String>>,
+    /// Row opt-in: disable parallel tool use (F5, apex-ayl.114); row key
+    /// `disable_parallel_tool_use` (bool). Nested into `tool_choice` on the
+    /// messages wire by the producer. `None` = toggle absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_parallel_tool_use: Option<bool>,
+    /// Row opt-in: per-tool cache breakpoint (F5, apex-ayl.114); the PLURAL
+    /// row key `tools_cache_breakpoint` (`off` | `last`) resolves to
+    /// `Option<ToolCacheBreakpoint>` at config resolution
+    /// (`off`/absent ⇒ `None`). SINGULAR field — do not unify.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_cache_breakpoint: Option<xai_grok_sampling_types::conversation::ToolCacheBreakpoint>,
+    /// Config-selected server-tool union members (canonical dated type
+    /// strings; the shell row key is the comma-separated STRING
+    /// `server_tools`, resolved at config resolution) (MSGW F1, apex-ayl.115).
+    /// `None` = no members (absent on the wire).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_tools: Option<Vec<String>>,
+    /// Remote MCP server declarations (BETA shape, pre-wire form; the ST
+    /// `McpServerDecl` type rides the carrier — no mirror type).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_servers: Option<Vec<xai_grok_sampling_types::messages::McpServerDecl>>,
+    /// Names an `mcp_servers` entry; pairs with the "mcp_toolset" member
+    /// (the config layer hard-refuses a pairing violation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_toolset_server: Option<String>,
 }
 
 impl Default for SamplerConfig {
@@ -179,12 +222,20 @@ impl Default for SamplerConfig {
             compactions_remaining: None,
             compaction_at_tokens: None,
             cache_ttl: None,
+            thinking_replay: None,
             doom_loop_recovery: None,
             header_injector: None,
             model_family: None,
             strict_responses_input: false,
             normalize_content_types: false,
             ultra_wire_effort: None,
+            top_k: None,
+            stop_sequences: None,
+            disable_parallel_tool_use: None,
+            tool_cache_breakpoint: None,
+            server_tools: None,
+            mcp_servers: None,
+            mcp_toolset_server: None,
         }
     }
 }
