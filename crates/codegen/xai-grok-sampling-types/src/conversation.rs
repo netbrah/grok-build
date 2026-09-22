@@ -51,6 +51,7 @@ fn sanitize_tool_arguments(id: &str, name: &str, arguments: Arc<str>) -> Arc<str
 }
 
 use serde::{Deserialize, Serialize};
+use schemars::JsonSchema;
 
 use crate::rs;
 use crate::tool_overrides::{ToolOverrides, WebSearchOptions, XSearchOptions, drop_empty};
@@ -954,8 +955,23 @@ pub struct ConversationRequest {
     /// Backend-hosted tools (sent as native Responses API tool types).
     /// These are executed server-side by the agentic sampler during inference.
     pub hosted_tools: Vec<HostedTool>,
+    /// Config-selected server-tool union members (canonical dated type
+    /// strings, validated at the config layer; "mcp_toolset" requires
+    /// `mcp_toolset_server`) (MSGW F1, apex-ayl.115).
+    pub server_tools: Option<Vec<String>>,
+    /// Remote MCP server declarations (BETA shape, pre-wire form).
+    pub mcp_servers: Option<Vec<crate::messages::McpServerDecl>>,
+    /// Names an `mcp_servers` entry; pairs with the "mcp_toolset" member
+    /// selection (the config layer hard-refuses a pairing violation).
+    pub mcp_toolset_server: Option<String>,
     /// Tool choice behavior
     pub tool_choice: Option<ConversationToolChoice>,
+    /// Row opt-in: disable parallel tool use (docs GA; nested into `tool_choice` on the wire).
+    pub disable_parallel_tool_use: Option<bool>,
+    /// Row opt-in: per-tool cache breakpoint placement ("off" default | "last").
+    /// SINGULAR field; the row key is PLURAL `tools_cache_breakpoint` (intentional —
+    /// do not unify the spelling).
+    pub tool_cache_breakpoint: Option<ToolCacheBreakpoint>,
     /// Model to use (if not using client default)
     pub model: Option<String>,
     /// Sampling temperature
@@ -966,8 +982,27 @@ pub struct ConversationRequest {
     /// `None` (default) = the wire default 5m (no ttl field). Only "1h"
     /// touches the wire; unknown values are refused at the config layer.
     pub cache_ttl: Option<String>,
+    /// Messages-wire older-assistant thinking replay policy (apex-ayl.108.1).
+    /// `None` (default) = all-older cap-aware verbatim replay; `"off"` = the
+    /// legacy one-request strip (xli S-031 parity — the true rollback).
+    /// Closed value set; unknown values are refused at the config layer.
+    pub thinking_replay: Option<String>,
     /// Top-p sampling
     pub top_p: Option<f32>,
+    /// Top-k sampling (docs GA L3060). DEPRECATED on models released after Opus 4.6
+    /// (API 400s any value there) and mutually exclusive with `thinking` locally
+    /// (request_builder.rs Gate 4/5, :703-750) — so on this fleet it is a live knob
+    /// only on pre-4.6, non-thinking rows (e.g. claude-haiku-4-5). None = absent (default).
+    pub top_k: Option<u32>,
+    /// Custom stop strings (docs GA L1246). Row value is a comma-separated string
+    /// (scalar-safe for config_patch); split + trimmed, empty → None.
+    pub stop_sequences: Option<Vec<String>>,
+    /// Opaque per-USER id for wire `metadata.user_id` (docs GA L1196: uuid/hash/
+    /// opaque, ≤512, abuse detection; L1199–1201: NO names/identifying info).
+    /// apex-ayl.109 as AMENDED (FIX-PASS 4): deterministic SHA-256 hash of the OS
+    /// user identity (process-global, msgw_user_id_hash) — NOT the session id,
+    /// NOT a model-row attribute.
+    pub user_id: Option<String>,
     /// Custom headers for xAI tracking
     pub x_grok_conv_id: Option<String>,
     pub x_grok_req_id: Option<String>,
@@ -1361,6 +1396,18 @@ pub enum ConversationToolChoice {
     Required,
     /// Model must use a specific tool
     Function(String),
+}
+
+/// Per-tool cache breakpoint placement (F5, apex-ayl.114): `Last` marks the
+/// final tool with a ttl-less ephemeral cache_control (spends the free 4th
+/// marker slot); `Off` (and `None` on resolved configs) = no tool marker.
+/// Row key `tools_cache_breakpoint` (plural) takes the string `off` | `last`
+/// (case-insensitive; unknown values are soft-refused at the config layer).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolCacheBreakpoint {
+    Off,
+    Last,
 }
 
 // ============================================================================

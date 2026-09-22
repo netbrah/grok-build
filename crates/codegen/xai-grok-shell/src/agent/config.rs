@@ -16,6 +16,8 @@ use xai_grok_agent::prompt::skills::SkillsConfig;
 use xai_grok_login::{AuthManager, GrokComConfig, OidcAuthConfig};
 use xai_grok_sampler::{AuthScheme, SamplerConfig};
 use xai_grok_sampling_types::{
+    conversation::ToolCacheBreakpoint,
+    messages::McpServerDecl,
     CatalogFamily, CompactionAtTokens, CompactionsRemaining, REASONING_EFFORT_META_KEY,
     REASONING_EFFORTS_META_KEY, ReasoningEffort, ReasoningEffortOption,
     SamplingError,
@@ -49,7 +51,25 @@ pub const DEFAULT_AGENT_TYPE: &str = "grok-build-plan";
 pub(crate) fn default_agent_type() -> String {
     DEFAULT_AGENT_TYPE.to_owned()
 }
+/// ZC-APEX-FEATURE-1 (apex-ayl.127): the APEX zero-config deploy build
+/// repoints the built-in cli-chat-proxy base at the Netapp LLM proxy, so
+/// the baked catalog rows (and every proxy-defaulted auxiliary endpoint)
+/// target the proxy with no config at all. Stock builds keep the public
+/// endpoint.
+#[cfg(feature = "apex-deploy")]
+pub const CLI_CHAT_PROXY_BASE_URL_DEFAULT: &str = "https://llm-proxy-api.ai.eng.netapp.com/v1";
+#[cfg(not(feature = "apex-deploy"))]
 pub const CLI_CHAT_PROXY_BASE_URL_DEFAULT: &str = "https://cli-chat-proxy.grok.com/v1";
+/// ZC-APEX-FEATURE-1 (apex-ayl.127, checkpoint 5 / DISAGREE-1): the
+/// first-party inference base is repointed the same way. Bundled rows
+/// (including the PRE_BAKE_SEED_KEYS rows exempt from the row-aware
+/// fills) carry `api_base_url = endpoints.xai_api_base_url`, and the
+/// no-config credential fall-through (`read_xai_api_key_env` arm 3)
+/// rides it — without this gate the APEX key would be sent to `api.x.ai`
+/// in the deploy build (S-a `creds.base_url` assertion pins it).
+#[cfg(feature = "apex-deploy")]
+pub const XAI_API_BASE_URL_DEFAULT: &str = "https://llm-proxy-api.ai.eng.netapp.com/v1";
+#[cfg(not(feature = "apex-deploy"))]
 pub const XAI_API_BASE_URL_DEFAULT: &str = "https://api.x.ai/v1";
 const NO_INLINE_CITATIONS_RESPONSE_INCLUDE: &str = "no_inline_citations";
 /// One or more environment variable names that may hold a model API key.
@@ -547,7 +567,19 @@ impl Default for EndpointsConfig {
             management_api_key: None,
             gcs_service_account_key: None,
             default_api_backend: None,
+            #[cfg(not(feature = "apex-deploy"))]
             default_env_key: None,
+            // ZC-APEX-FEATURE-1 (apex-ayl.127): the built-in default env
+            // key for the APEX zero-config deploy build — legacy priority
+            // (CODEX first, APEX second), so existing CODEX-named
+            // deployments keep working and zero-config users set only
+            // APEX_LLM_PROXY_KEY. Per-field layering: any config/managed
+            // `default_env_key` still wins (deep merge over this base).
+            #[cfg(feature = "apex-deploy")]
+            default_env_key: Some(EnvKeys::new([
+                "CODEX_LLM_PROXY_KEY",
+                "APEX_LLM_PROXY_KEY",
+            ])),
             default_context_window: None,
             default_model_family: None,
             default_agent_type: None,
@@ -1063,6 +1095,45 @@ pub struct ModelsConfig {
     /// "1h"); per-model `[model.<id>]` values win. `None` = unset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_ttl: Option<String>,
+    /// Global older-assistant thinking replay policy
+    /// (MSGW-THINKREPLAY-1, apex-ayl.108.1); per-model `[model.<id>]`
+    /// values win. `None` = unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_replay: Option<String>,
+    /// Global top-k sampling (docs GA L3060); per-model `[model.<id>]`
+    /// values win. `None` = unset (absent on the wire).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<u32>,
+    /// Global custom stop strings (docs GA L1246), comma-separated;
+    /// per-model `[model.<id>]` values win. Split + trimmed at config
+    /// resolution (empty → unset). `None` = unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_sequences: Option<String>,
+    /// Global disable-parallel-tool-use toggle (F5, apex-ayl.114); per-model
+    /// `[model.<id>]` values win. `None` = unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disable_parallel_tool_use: Option<bool>,
+    /// Global per-tool cache breakpoint (F5, apex-ayl.114), `off` | `last`
+    /// (case-insensitive; unknown values soft-refused at resolution);
+    /// per-model `[model.<id>]` values win. `None` = unset (Off).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools_cache_breakpoint: Option<String>,
+    /// Global server-tool member selection (F1, apex-ayl.115): a
+    /// comma-separated STRING of family names or dated slugs (scalar-safe
+    /// for config_patch); resolved to canonical dated type strings at
+    /// config resolution (unknown slugs soft-refused — warn + skip).
+    /// Per-model `[model.<id>]` values win. `None` = unset (no members).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_tools: Option<String>,
+    /// Global remote MCP server declarations (F1, apex-ayl.115, BETA
+    /// shape); per-model `[model.<id>]` values win. `None` = unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp_servers: Option<Vec<McpServerDecl>>,
+    /// Global `mcp_toolset_server` pairing key (F1, apex-ayl.115); names
+    /// an `mcp_servers` entry. Per-model `[model.<id>]` values win.
+    /// `None` = unset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp_toolset_server: Option<String>,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -1930,6 +2001,13 @@ impl Config {
         let (mut auth_providers, auth_provider_warnings) = parse_auth_providers(raw_config);
         let (model_providers, mut model_provider_warnings) = parse_model_providers(raw_config);
         for (model_id, model) in &config_models {
+            // MGW F1 (apex-ayl.115): server-tool pairing violations are
+            // structurally invalid requests — a loud config-load
+            // rejection naming the value (FIX-PASS R4; the
+            // mtls_cert_dir check below is the precedent).
+            if let Err(e) = validate_server_tool_pairing(model_id, model) {
+                return Err(e);
+            }
             let Some(cert_dir) = model.mtls_cert_dir.as_deref() else {
                 continue;
             };
@@ -3794,6 +3872,33 @@ fn apply_global_scalar_defaults(
         if let Some(v) = models.cache_ttl.clone() {
             info.cache_ttl.get_or_insert(v);
         }
+        if let Some(v) = models.thinking_replay.clone() {
+            info.thinking_replay.get_or_insert(v);
+        }
+        if let Some(v) = models.top_k {
+            info.top_k.get_or_insert(v);
+        }
+        if let Some(v) = models.stop_sequences.clone() {
+            info.stop_sequences.get_or_insert(v);
+        }
+        if let Some(v) = models.disable_parallel_tool_use {
+            info.disable_parallel_tool_use.get_or_insert(v);
+        }
+        if let Some(v) = models.tools_cache_breakpoint.clone() {
+            info.tools_cache_breakpoint.get_or_insert(v);
+        }
+        // MGW F1 (apex-ayl.115): the F2/F5 chain verbatim (the row layer
+        // carries the RAW comma-string / decl list; resolution happens in
+        // sampling_config_for_model).
+        if let Some(v) = models.server_tools.clone() {
+            info.server_tools.get_or_insert(v);
+        }
+        if let Some(v) = models.mcp_servers.clone() {
+            info.mcp_servers.get_or_insert(v);
+        }
+        if let Some(v) = models.mcp_toolset_server.clone() {
+            info.mcp_toolset_server.get_or_insert(v);
+        }
     }
 }
 /// Built-in default models. Prefer `resolve_model_list()`.
@@ -3857,6 +3962,17 @@ pub(crate) struct ModelAuthorityView {
     pub max_completion_tokens: FieldAuthority<Option<u32>>,
     pub reasoning_efforts: FieldAuthority<Vec<ReasoningEffortOption>>,
     pub cache_ttl: FieldAuthority<Option<String>>,
+    pub thinking_replay: FieldAuthority<Option<String>>,
+    pub top_k: FieldAuthority<Option<u32>>,
+    pub stop_sequences: FieldAuthority<Option<String>>,
+    pub disable_parallel_tool_use: FieldAuthority<Option<bool>>,
+    pub tools_cache_breakpoint: FieldAuthority<Option<String>>,
+    /// MGW F1 (apex-ayl.115): the raw shell-row forms (the resolver keeps
+    /// the comma-string / decl list — resolution to canonical slugs
+    /// happens in `sampling_config_for_model`).
+    pub server_tools: FieldAuthority<Option<String>>,
+    pub mcp_servers: FieldAuthority<Option<Vec<McpServerDecl>>>,
+    pub mcp_toolset_server: FieldAuthority<Option<String>>,
     pub inference_branches: Vec<InferenceBranch>,
 }
 
@@ -4265,6 +4381,260 @@ fn model_authority_view(
         "cache_ttl replay diverged from the resolver for {key:?}"
     );
 
+    // ---- thinking_replay: MSGW-THINKREPLAY-1 (apex-ayl.108.1) — explicit
+    // row field -> [model.<key>] -> [models] global (config-file
+    // authority); no seam touches this field (the `cache_ttl` chain
+    // verbatim). The bundled leg reads the shell ModelInfo (the models
+    // crate is off-scope — the bundled constructor sets it to None).
+    let mut thinking_replay = bundled_entry
+        .map(|b| b.info.thinking_replay.clone())
+        .unwrap_or_default();
+    let mut thinking_replay_source = if !is_prefetched
+        && bundled_entry.is_some_and(|b| b.info.thinking_replay.is_some())
+    {
+        FieldSource::BundledRow
+    } else {
+        FieldSource::BuiltIn
+    };
+    if let Some(row) = row {
+        thinking_replay = row.info.thinking_replay.clone();
+        if row.info.thinking_replay.is_some() {
+            thinking_replay_source = FieldSource::ProxyRow;
+        }
+    }
+    if let Some(tr) = override_cfg.and_then(|ov| ov.thinking_replay.as_ref()) {
+        thinking_replay = Some(tr.clone());
+        thinking_replay_source = FieldSource::Config;
+    } else if thinking_replay.is_none()
+        && let Some(tr) = &cfg.models.thinking_replay
+    {
+        thinking_replay = Some(tr.clone());
+        thinking_replay_source = FieldSource::Config;
+    }
+    debug_assert_eq!(
+        thinking_replay,
+        info.thinking_replay,
+        "thinking_replay replay diverged from the resolver for {key:?}"
+    );
+
+    // ---- top_k / stop_sequences: MGW F2 (apex-ayl.113) — explicit row
+    // field -> [model.<key>] -> [models] global (config-file authority);
+    // no seam touches these fields (the `cache_ttl` chain verbatim).
+    let mut top_k = bundled_entry
+        .map(|b| b.info.top_k)
+        .unwrap_or_default();
+    let mut top_k_source = if !is_prefetched && bundled_entry.is_some_and(|b| b.info.top_k.is_some())
+    {
+        FieldSource::BundledRow
+    } else {
+        FieldSource::BuiltIn
+    };
+    if let Some(row) = row {
+        top_k = row.info.top_k;
+        if row.info.top_k.is_some() {
+            top_k_source = FieldSource::ProxyRow;
+        }
+    }
+    if let Some(v) = override_cfg.and_then(|ov| ov.top_k) {
+        top_k = Some(v);
+        top_k_source = FieldSource::Config;
+    } else if top_k.is_none() && let Some(v) = cfg.models.top_k {
+        top_k = Some(v);
+        top_k_source = FieldSource::Config;
+    }
+    debug_assert_eq!(
+        top_k,
+        info.top_k,
+        "top_k replay diverged from the resolver for {key:?}"
+    );
+
+    let mut stop_sequences = bundled_entry
+        .map(|b| b.info.stop_sequences.clone())
+        .unwrap_or_default();
+    let mut stop_sequences_source =
+        if !is_prefetched
+            && bundled_entry.is_some_and(|b| b.info.stop_sequences.is_some())
+        {
+            FieldSource::BundledRow
+        } else {
+            FieldSource::BuiltIn
+        };
+    if let Some(row) = row {
+        stop_sequences = row.info.stop_sequences.clone();
+        if row.info.stop_sequences.is_some() {
+            stop_sequences_source = FieldSource::ProxyRow;
+        }
+    }
+    if let Some(v) = override_cfg.and_then(|ov| ov.stop_sequences.as_ref()) {
+        stop_sequences = Some(v.clone());
+        stop_sequences_source = FieldSource::Config;
+    } else if stop_sequences.is_none() && let Some(v) = &cfg.models.stop_sequences {
+        stop_sequences = Some(v.clone());
+        stop_sequences_source = FieldSource::Config;
+    }
+    debug_assert_eq!(
+        stop_sequences,
+        info.stop_sequences,
+        "stop_sequences replay diverged from the resolver for {key:?}"
+    );
+
+    // ---- disable_parallel_tool_use / tools_cache_breakpoint: MGW F5
+    // (apex-ayl.114) — the `cache_ttl`/F2 chain verbatim (bool is Copy;
+    // the PLURAL row key stays a string here — resolution to
+    // Option<ToolCacheBreakpoint> happens in sampling_config_for_model).
+    let mut disable_parallel_tool_use = bundled_entry
+        .map(|b| b.info.disable_parallel_tool_use)
+        .unwrap_or_default();
+    let mut disable_parallel_tool_use_source = if !is_prefetched
+        && bundled_entry.is_some_and(|b| b.info.disable_parallel_tool_use.is_some())
+    {
+        FieldSource::BundledRow
+    } else {
+        FieldSource::BuiltIn
+    };
+    if let Some(row) = row {
+        disable_parallel_tool_use = row.info.disable_parallel_tool_use;
+        if row.info.disable_parallel_tool_use.is_some() {
+            disable_parallel_tool_use_source = FieldSource::ProxyRow;
+        }
+    }
+    if let Some(v) = override_cfg.and_then(|ov| ov.disable_parallel_tool_use) {
+        disable_parallel_tool_use = Some(v);
+        disable_parallel_tool_use_source = FieldSource::Config;
+    } else if disable_parallel_tool_use.is_none()
+        && let Some(v) = cfg.models.disable_parallel_tool_use
+    {
+        disable_parallel_tool_use = Some(v);
+        disable_parallel_tool_use_source = FieldSource::Config;
+    }
+    debug_assert_eq!(
+        disable_parallel_tool_use,
+        info.disable_parallel_tool_use,
+        "disable_parallel_tool_use replay diverged from the resolver for {key:?}"
+    );
+
+    let mut tools_cache_breakpoint = bundled_entry
+        .map(|b| b.info.tools_cache_breakpoint.clone())
+        .unwrap_or_default();
+    let mut tools_cache_breakpoint_source =
+        if !is_prefetched
+            && bundled_entry.is_some_and(|b| b.info.tools_cache_breakpoint.is_some())
+        {
+            FieldSource::BundledRow
+        } else {
+            FieldSource::BuiltIn
+        };
+    if let Some(row) = row {
+        tools_cache_breakpoint = row.info.tools_cache_breakpoint.clone();
+        if row.info.tools_cache_breakpoint.is_some() {
+            tools_cache_breakpoint_source = FieldSource::ProxyRow;
+        }
+    }
+    if let Some(v) = override_cfg.and_then(|ov| ov.tools_cache_breakpoint.as_ref()) {
+        tools_cache_breakpoint = Some(v.clone());
+        tools_cache_breakpoint_source = FieldSource::Config;
+    } else if tools_cache_breakpoint.is_none() && let Some(v) = &cfg.models.tools_cache_breakpoint
+    {
+        tools_cache_breakpoint = Some(v.clone());
+        tools_cache_breakpoint_source = FieldSource::Config;
+    }
+    debug_assert_eq!(
+        tools_cache_breakpoint,
+        info.tools_cache_breakpoint,
+        "tools_cache_breakpoint replay diverged from the resolver for {key:?}"
+    );
+
+    // ---- server_tools / mcp_servers / mcp_toolset_server: MGW F1
+    // (apex-ayl.115) — the `cache_ttl`/F2/F5 chain verbatim (the row
+    // layer keeps the RAW forms; canonical-slug resolution happens in
+    // sampling_config_for_model).
+    let mut server_tools = bundled_entry
+        .map(|b| b.info.server_tools.clone())
+        .unwrap_or_default();
+    let mut server_tools_source = if !is_prefetched
+        && bundled_entry.is_some_and(|b| b.info.server_tools.is_some())
+    {
+        FieldSource::BundledRow
+    } else {
+        FieldSource::BuiltIn
+    };
+    if let Some(row) = row {
+        server_tools = row.info.server_tools.clone();
+        if row.info.server_tools.is_some() {
+            server_tools_source = FieldSource::ProxyRow;
+        }
+    }
+    if let Some(v) = override_cfg.and_then(|ov| ov.server_tools.as_ref()) {
+        server_tools = Some(v.clone());
+        server_tools_source = FieldSource::Config;
+    } else if server_tools.is_none() && let Some(v) = &cfg.models.server_tools {
+        server_tools = Some(v.clone());
+        server_tools_source = FieldSource::Config;
+    }
+    debug_assert_eq!(
+        server_tools,
+        info.server_tools,
+        "server_tools replay diverged from the resolver for {key:?}"
+    );
+
+    let mut mcp_servers = bundled_entry
+        .map(|b| b.info.mcp_servers.clone())
+        .unwrap_or_default();
+    let mut mcp_servers_source = if !is_prefetched
+        && bundled_entry.is_some_and(|b| b.info.mcp_servers.is_some())
+    {
+        FieldSource::BundledRow
+    } else {
+        FieldSource::BuiltIn
+    };
+    if let Some(row) = row {
+        mcp_servers = row.info.mcp_servers.clone();
+        if row.info.mcp_servers.is_some() {
+            mcp_servers_source = FieldSource::ProxyRow;
+        }
+    }
+    if let Some(v) = override_cfg.and_then(|ov| ov.mcp_servers.as_ref()) {
+        mcp_servers = Some(v.clone());
+        mcp_servers_source = FieldSource::Config;
+    } else if mcp_servers.is_none() && let Some(v) = &cfg.models.mcp_servers {
+        mcp_servers = Some(v.clone());
+        mcp_servers_source = FieldSource::Config;
+    }
+    debug_assert_eq!(
+        mcp_servers,
+        info.mcp_servers,
+        "mcp_servers replay diverged from the resolver for {key:?}"
+    );
+
+    let mut mcp_toolset_server = bundled_entry
+        .map(|b| b.info.mcp_toolset_server.clone())
+        .unwrap_or_default();
+    let mut mcp_toolset_server_source = if !is_prefetched
+        && bundled_entry.is_some_and(|b| b.info.mcp_toolset_server.is_some())
+    {
+        FieldSource::BundledRow
+    } else {
+        FieldSource::BuiltIn
+    };
+    if let Some(row) = row {
+        mcp_toolset_server = row.info.mcp_toolset_server.clone();
+        if row.info.mcp_toolset_server.is_some() {
+            mcp_toolset_server_source = FieldSource::ProxyRow;
+        }
+    }
+    if let Some(v) = override_cfg.and_then(|ov| ov.mcp_toolset_server.as_ref()) {
+        mcp_toolset_server = Some(v.clone());
+        mcp_toolset_server_source = FieldSource::Config;
+    } else if mcp_toolset_server.is_none() && let Some(v) = &cfg.models.mcp_toolset_server {
+        mcp_toolset_server = Some(v.clone());
+        mcp_toolset_server_source = FieldSource::Config;
+    }
+    debug_assert_eq!(
+        mcp_toolset_server,
+        info.mcp_toolset_server,
+        "mcp_toolset_server replay diverged from the resolver for {key:?}"
+    );
+
     // ---- m-2: enumerate every inference branch that can produce a
     // Messages backend, with honest reachability/fired flags.
     // AUTHORITY-47B-1: the row the resolver's inference seams actually
@@ -4334,6 +4704,38 @@ fn model_authority_view(
         cache_ttl: FieldAuthority {
             value: cache_ttl,
             source: cache_ttl_source,
+        },
+        thinking_replay: FieldAuthority {
+            value: thinking_replay,
+            source: thinking_replay_source,
+        },
+        top_k: FieldAuthority {
+            value: top_k,
+            source: top_k_source,
+        },
+        stop_sequences: FieldAuthority {
+            value: stop_sequences,
+            source: stop_sequences_source,
+        },
+        disable_parallel_tool_use: FieldAuthority {
+            value: disable_parallel_tool_use,
+            source: disable_parallel_tool_use_source,
+        },
+        tools_cache_breakpoint: FieldAuthority {
+            value: tools_cache_breakpoint,
+            source: tools_cache_breakpoint_source,
+        },
+        server_tools: FieldAuthority {
+            value: server_tools,
+            source: server_tools_source,
+        },
+        mcp_servers: FieldAuthority {
+            value: mcp_servers,
+            source: mcp_servers_source,
+        },
+        mcp_toolset_server: FieldAuthority {
+            value: mcp_toolset_server,
+            source: mcp_toolset_server_source,
         },
         inference_branches,
     }
@@ -4474,6 +4876,24 @@ pub(crate) fn entry_config_from_default_row(
         stream_tool_calls: None,
         laziness_detector: LazinessDetectorPerModelConfig::default(),
         cache_ttl: row.cache_ttl.clone(),
+        // MSGW-THINKREPLAY-1 (apex-ayl.108.1): same ruling for the
+        // thinking_replay row key (xai-grok-models is off-scope; the
+        // operator surface is config.toml).
+        thinking_replay: None,
+        // MGW F2 (apex-ayl.113): the bundled catalog rows carry no top_k /
+        // stop_sequences keys (xai-grok-models is off-scope; the operator
+        // surface is config.toml).
+        // MGW F5 (apex-ayl.114): same ruling for the two tool-control keys
+        // (disable_parallel_tool_use / tools_cache_breakpoint).
+        // MGW F1 (apex-ayl.115): same ruling for the three server-tool keys
+        // (server_tools / mcp_servers / mcp_toolset_server).
+        top_k: None,
+        stop_sequences: None,
+        disable_parallel_tool_use: None,
+        tools_cache_breakpoint: None,
+        server_tools: None,
+        mcp_servers: None,
+        mcp_toolset_server: None,
     }
 }
 fn default_models(endpoints: &EndpointsConfig) -> IndexMap<String, ModelEntryConfig> {
@@ -4651,6 +5071,49 @@ pub struct ModelEntryConfig {
     /// in `sampling_config_for_model` and map to the 5m default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_ttl: Option<String>,
+    /// Older-assistant thinking replay policy (MSGW-THINKREPLAY-1,
+    /// apex-ayl.108.1); `None` = all-older cap-aware verbatim replay.
+    /// Unknown values are refused (warned) in `sampling_config_for_model`
+    /// and map to the default (replay ON).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_replay: Option<String>,
+    /// Top-k sampling (docs GA L3060); `None` = absent on the wire.
+    /// Mutually exclusive with `thinking` locally (Gate 4/5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<u32>,
+    /// Custom stop strings (docs GA L1246), comma-separated; split +
+    /// trimmed in `sampling_config_for_model` (empty → `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_sequences: Option<String>,
+    /// Disable parallel tool use (F5, apex-ayl.114); row key
+    /// `disable_parallel_tool_use` (bool). `None` = unset (absent on the
+    /// wire).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_parallel_tool_use: Option<bool>,
+    /// Per-tool cache breakpoint (F5, apex-ayl.114); PLURAL row key
+    /// `tools_cache_breakpoint`, `off` | `last` (case-insensitive; unknown
+    /// values soft-refused in `sampling_config_for_model`). SINGULAR struct
+    /// field — intentional, do not unify. `None` = unset (Off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_cache_breakpoint: Option<String>,
+    /// Server-tool member selection (F1, apex-ayl.115); the row key
+    /// `server_tools` is a comma-separated STRING of family names or dated
+    /// slugs; resolved to canonical dated type strings in
+    /// `sampling_config_for_model` (unknown slugs soft-refused — warn +
+    /// skip). `None` = unset (no members).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_tools: Option<String>,
+    /// Remote MCP server declarations (F1, apex-ayl.115, BETA shape); the
+    /// row key `mcp_servers` is the cut's one structured (array-of-tables)
+    /// key — the `extra_headers` object-row precedent. The row layer
+    /// carries the raw ST decl form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_servers: Option<Vec<McpServerDecl>>,
+    /// Names an `mcp_servers` entry; pairs with the "mcp_toolset" member
+    /// (F1, apex-ayl.115). Pairing violations are HARD-refused at config
+    /// load. `None` = unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_toolset_server: Option<String>,
 }
 /// Derives `PartialEq` on `f32`, which is fine for the current shape. Both `f32` fields default to `None`, so there's no parsed-vs-literal `0.7` float equality footgun.
 /// If a future default introduces `Some(0.7)`, this helper must be reworked (e.g. compare on tolerance, or switch to a bit-pattern compare).
@@ -4727,6 +5190,27 @@ pub struct ConfigModelOverride {
     /// Absent = inherit (donor/prefetched, else `[models]` global, else
     /// the wire default 5m).
     pub cache_ttl: Option<String>,
+    /// Older-assistant thinking replay policy (apex-ayl.108.1).
+    /// Absent = inherit.
+    pub thinking_replay: Option<String>,
+    /// Top-k sampling (docs GA L3060). Absent = inherit.
+    pub top_k: Option<u32>,
+    /// Custom stop strings (docs GA L1246), comma-separated. Absent = inherit.
+    pub stop_sequences: Option<String>,
+    /// Disable parallel tool use (F5, apex-ayl.114). Absent = inherit.
+    pub disable_parallel_tool_use: Option<bool>,
+    /// Per-tool cache breakpoint (F5, apex-ayl.114), `off` | `last`.
+    /// Absent = inherit.
+    pub tools_cache_breakpoint: Option<String>,
+    /// Server-tool member selection (F1, apex-ayl.115), comma-separated
+    /// family names or dated slugs. Absent = inherit.
+    pub server_tools: Option<String>,
+    /// Remote MCP server declarations (F1, apex-ayl.115, BETA shape),
+    /// array-of-tables row value. Absent = inherit.
+    pub mcp_servers: Option<Vec<McpServerDecl>>,
+    /// Names an `mcp_servers` entry; pairs with the "mcp_toolset" member
+    /// (F1, apex-ayl.115). Absent = inherit.
+    pub mcp_toolset_server: Option<String>,
 }
 impl ConfigModelOverride {
     pub(crate) fn apply(
@@ -4878,6 +5362,30 @@ impl ConfigModelOverride {
         if self.cache_ttl.is_some() {
             entry.info.cache_ttl = self.cache_ttl.clone();
         }
+        if self.thinking_replay.is_some() {
+            entry.info.thinking_replay = self.thinking_replay.clone();
+        }
+        if self.top_k.is_some() {
+            entry.info.top_k = self.top_k;
+        }
+        if self.stop_sequences.is_some() {
+            entry.info.stop_sequences = self.stop_sequences.clone();
+        }
+        if self.disable_parallel_tool_use.is_some() {
+            entry.info.disable_parallel_tool_use = self.disable_parallel_tool_use;
+        }
+        if self.tools_cache_breakpoint.is_some() {
+            entry.info.tools_cache_breakpoint = self.tools_cache_breakpoint.clone();
+        }
+        if self.server_tools.is_some() {
+            entry.info.server_tools = self.server_tools.clone();
+        }
+        if self.mcp_servers.is_some() {
+            entry.info.mcp_servers = self.mcp_servers.clone();
+        }
+        if self.mcp_toolset_server.is_some() {
+            entry.info.mcp_toolset_server = self.mcp_toolset_server.clone();
+        }
         if self.api_key.is_some() {
             entry.api_key.clone_from(&self.api_key);
         }
@@ -5009,6 +5517,41 @@ pub struct ModelInfo {
     /// `None` = the wire default 5m.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_ttl: Option<String>,
+    /// Older-assistant thinking replay policy (MSGW-THINKREPLAY-1,
+    /// apex-ayl.108.1); `None` = all-older cap-aware verbatim replay,
+    /// `"off"` = the legacy one-request strip (xli S-031 parity).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_replay: Option<String>,
+    /// Top-k sampling (docs GA L3060); `None` = absent on the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<u32>,
+    /// Custom stop strings (docs GA L1246), comma-separated; split +
+    /// trimmed in `sampling_config_for_model` (empty → `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_sequences: Option<String>,
+    /// Disable parallel tool use (F5, apex-ayl.114); `None` = absent on the
+    /// wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_parallel_tool_use: Option<bool>,
+    /// Per-tool cache breakpoint (F5, apex-ayl.114); PLURAL row key
+    /// `tools_cache_breakpoint` (`off` | `last`), resolved to
+    /// `Option<ToolCacheBreakpoint>` in `sampling_config_for_model`
+    /// (`off`/absent ⇒ `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_cache_breakpoint: Option<String>,
+    /// Server-tool member selection (F1, apex-ayl.115): the RAW
+    /// comma-separated family/dated-slug string (scalar form); resolved
+    /// to canonical dated type strings in `sampling_config_for_model`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_tools: Option<String>,
+    /// Remote MCP server declarations (F1, apex-ayl.115, BETA shape): the
+    /// raw ST decl form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_servers: Option<Vec<McpServerDecl>>,
+    /// Names an `mcp_servers` entry; pairs with the "mcp_toolset" member
+    /// (F1, apex-ayl.115).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_toolset_server: Option<String>,
 }
 impl ModelInfo {
     /// Minimal fallback descriptor for an unknown model slug.
@@ -5057,6 +5600,14 @@ impl ModelInfo {
             stream_tool_calls: None,
             laziness_detector: LazinessDetectorPerModelConfig::default(),
             cache_ttl: None,
+            thinking_replay: None,
+            top_k: None,
+            stop_sequences: None,
+            disable_parallel_tool_use: None,
+            tools_cache_breakpoint: None,
+            server_tools: None,
+            mcp_servers: None,
+            mcp_toolset_server: None,
         }
     }
     pub(crate) fn from_config(entry: &ModelEntryConfig) -> Self {
@@ -5103,6 +5654,14 @@ impl ModelInfo {
             stream_tool_calls: entry.stream_tool_calls,
             laziness_detector: entry.laziness_detector.clone(),
             cache_ttl: entry.cache_ttl.clone(),
+            thinking_replay: entry.thinking_replay.clone(),
+            top_k: entry.top_k,
+            stop_sequences: entry.stop_sequences.clone(),
+            disable_parallel_tool_use: entry.disable_parallel_tool_use,
+            tools_cache_breakpoint: entry.tools_cache_breakpoint.clone(),
+            server_tools: entry.server_tools.clone(),
+            mcp_servers: entry.mcp_servers.clone(),
+            mcp_toolset_server: entry.mcp_toolset_server.clone(),
         }
     }
     /// Whether `id` is one of the ids this model sends: its own, or the one it uses at some effort.
@@ -5869,6 +6428,14 @@ pub(crate) fn resolve_aux_model_sampling_config(
                 stream_tool_calls: None,
             laziness_detector: LazinessDetectorPerModelConfig::default(),
             cache_ttl: None,
+            thinking_replay: None,
+            top_k: None,
+            stop_sequences: None,
+            disable_parallel_tool_use: None,
+            tools_cache_breakpoint: None,
+            server_tools: None,
+            mcp_servers: None,
+            mcp_toolset_server: None,
         },
         mtls_cert_dir: None,
         api_key: Some(bearer),
@@ -5963,6 +6530,113 @@ pub(crate) fn response_include_extensions(
         Vec::new()
     }
 }
+/// MGW F1 (apex-ayl.115): the family→dated default map (binding, SDD §3.4).
+/// Family names resolve to their dated default; a token that is not a
+/// family name passes through as a dated slug only if it is a canonical
+/// `ToolServer` type string (the ST `server_tool_from_type` map is the
+/// single source of truth for the whitelist — the docs' undated
+/// `tool_search_tool_bm25`/`tool_search_tool_regex` aliases are
+/// intentionally NOT canonical and soft-skip, FIX-PASS 2 R7).
+const SERVER_TOOL_FAMILY_DEFAULTS: &[(&str, &str)] = &[
+    ("bash", "bash_20250124"),
+    ("code_execution", "code_execution_20250825"),
+    ("browser", "browser_toolset_20260801"),
+    ("computer", "computer_toolset_20260801"),
+    ("memory", "memory_20250818"),
+    ("text_editor", "text_editor_20250728"),
+    ("web_search", "web_search_20250305"),
+    ("web_fetch", "web_fetch_20250910"),
+    ("tool_search", "tool_search_tool_bm25_20251119"),
+    ("mcp_toolset", "mcp_toolset"),
+];
+
+/// Canonical-slug resolution for one `server_tools` token (no side
+/// effects — the warning-free form shared by the config-load pairing
+/// check and the resolver).
+fn canonical_server_tool_slug<'a>(token: &'a str) -> Option<&'a str> {
+    let canonical: &'a str = SERVER_TOOL_FAMILY_DEFAULTS
+        .iter()
+        .find(|(family, _)| *family == token)
+        .map(|(_, dated)| *dated)
+        .unwrap_or(token);
+    if xai_grok_sampling_types::messages::server_tool_from_type(canonical).is_some() {
+        Some(canonical)
+    } else {
+        None
+    }
+}
+
+/// MGW F1 (apex-ayl.115): resolve a `server_tools` row value
+/// (comma-separated family names or dated slugs) to canonical dated type
+/// strings (SDD §3.4). Unknown slugs are SOFT-refused: `tracing::warn!`
+/// names the value and the member is skipped (the `cache_ttl`/F5
+/// precedent — no wire-type guessing; the request proceeds without the
+/// member). Order preserved; empty/whitespace tokens dropped.
+fn resolve_server_tool_slugs(model_name: &str, raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|part| part.trim())
+        .filter(|part| !part.is_empty())
+        .filter_map(|token| match canonical_server_tool_slug(token) {
+            Some(canonical) => Some(canonical.to_owned()),
+            None => {
+                tracing::warn!(
+                    model = %model_name,
+                    server_tool = token,
+                    "unrecognized server_tools slug (expected a family name or a \
+                     canonical dated type string); skipping member"
+                );
+                None
+            }
+        })
+        .collect()
+}
+
+/// MGW F1 (apex-ayl.115): the row-level pairing validation behind the
+/// config-load HARD refusal (SDD §3.4, FIX-PASS R4 — a structurally
+/// invalid request must not degrade silently):
+/// (1) a selected "mcp_toolset" member (family or dated spelling) without
+/// `mcp_toolset_server` → Err naming the member;
+/// (2) `mcp_toolset_server` naming an undeclared `mcp_servers` entry →
+/// Err naming the value.
+/// Unknown slugs are NOT rejected here (the resolver soft-refuses them);
+/// an empty/whitespace `mcp_toolset_server` is unset (the F2
+/// stop_sequences precedent).
+fn validate_server_tool_pairing(
+    model_id: &str,
+    model: &ConfigModelOverride,
+) -> Result<(), String> {
+    let selects_mcp_toolset = model
+        .server_tools
+        .as_deref()
+        .is_some_and(|raw| {
+            raw.split(',')
+                .any(|part| canonical_server_tool_slug(part.trim()) == Some("mcp_toolset"))
+        });
+    if selects_mcp_toolset && model.mcp_toolset_server.is_none() {
+        return Err(format!(
+            "model.{model_id}.server_tools selects \"mcp_toolset\" but mcp_toolset_server \
+             is not set (the mcp_toolset member requires the pairing key)"
+        ));
+    }
+    if let Some(name) = model
+        .mcp_toolset_server
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        let declared = model
+            .mcp_servers
+            .as_deref()
+            .is_some_and(|decls| decls.iter().any(|d| d.name == name));
+        if !declared {
+            return Err(format!(
+                "model.{model_id}.mcp_toolset_server names \"{name}\" which is not a \
+                 declared mcp_servers entry"
+            ));
+        }
+    }
+    Ok(())
+}
 pub(crate) fn sampling_config_for_model(
     model: &ModelEntry,
     credentials: ResolvedCredentials,
@@ -5998,11 +6672,88 @@ pub(crate) fn sampling_config_for_model(
         }
         None => None,
     };
+    // MSGW-THINKREPLAY-1 (apex-ayl.108.1): the closed value set
+    // {None, "off"}; any other value is a config typo — refuse it (warn)
+    // and fall back to the default (None = replay ON). NOT a parse error;
+    // precedent = the cache_ttl match above.
+    let thinking_replay = match info.thinking_replay.as_deref() {
+        Some("off") => info.thinking_replay.clone(),
+        Some(other) => {
+            tracing::warn!(
+                model = %model_name,
+                thinking_replay = other,
+                "unrecognized thinking_replay (expected \"off\"); using the default (replay ON)"
+            );
+            None
+        }
+        None => None,
+    };
+    // MGW F2 (apex-ayl.113): the `stop_sequences` row key is a
+    // comma-separated string (scalar-safe for config_patch); split + trim +
+    // drop-empty → Vec<String>; empty/whitespace-only → None (absent on the
+    // wire).
+    let stop_sequences = match info.stop_sequences.as_deref() {
+        Some(raw) => {
+            let split: Vec<String> = raw
+                .split(',')
+                .map(|part| part.trim().to_owned())
+                .filter(|part| !part.is_empty())
+                .collect();
+            if split.is_empty() {
+                None
+            } else {
+                Some(split)
+            }
+        }
+        None => None,
+    };
+    // MGW F5 (apex-ayl.114): the PLURAL `tools_cache_breakpoint` row key
+    // (string) resolves to Option<ToolCacheBreakpoint>; `off`/absent ⇒ None;
+    // an unknown value is SOFT-refused (tracing::warn! + fall back to Off —
+    // NOT a parse error; precedent = the cache_ttl match above).
+    let tool_cache_breakpoint = match info.tools_cache_breakpoint.as_deref() {
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "off" => None,
+            "last" => Some(ToolCacheBreakpoint::Last),
+            other => {
+                tracing::warn!(
+                    model = %model_name,
+                    tools_cache_breakpoint = other,
+                    "unrecognized tools_cache_breakpoint (expected \"off\" or \"last\"); using off (no tool marker)"
+                );
+                None
+            }
+        },
+        None => None,
+    };
     let extra_response_includes = response_include_extensions(
         info.supports_backend_search,
         &api_backend,
         &credentials.base_url,
     );
+    // MGW F1 (apex-ayl.115): the `server_tools` row key is a
+    // comma-separated STRING (scalar-safe for config_patch); split +
+    // family-map + whitelist here → canonical dated type strings
+    // (unknown slugs soft-refused above). Empty/all-unknown → None
+    // (the F2 stop_sequences empty→None precedent).
+    let server_tools = match info.server_tools.as_deref() {
+        Some(raw) => {
+            let slugs = resolve_server_tool_slugs(&model_name, raw);
+            if slugs.is_empty() {
+                None
+            } else {
+                Some(slugs)
+            }
+        }
+        None => None,
+    };
+    // `mcp_toolset_server`: trim; empty/whitespace → unset (None).
+    let mcp_toolset_server = info
+        .mcp_toolset_server
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned);
     SamplerConfig {
         api_key: credentials.api_key,
         model: model_name,
@@ -6011,8 +6762,16 @@ pub(crate) fn sampling_config_for_model(
         max_completion_tokens,
         temperature,
         top_p,
+        top_k: info.top_k,
         api_backend,
         cache_ttl,
+        thinking_replay,
+        stop_sequences,
+        disable_parallel_tool_use: info.disable_parallel_tool_use,
+        tool_cache_breakpoint,
+        server_tools,
+        mcp_servers: info.mcp_servers.clone(),
+        mcp_toolset_server,
         auth_scheme: credentials.auth_scheme,
         extra_headers,
         extra_response_includes,
@@ -6117,6 +6876,14 @@ fn resolve_hidden_default_web_search_sampling_config(
             stream_tool_calls: None,
             laziness_detector: LazinessDetectorPerModelConfig::default(),
             cache_ttl: None,
+            thinking_replay: None,
+            top_k: None,
+            stop_sequences: None,
+            disable_parallel_tool_use: None,
+            tools_cache_breakpoint: None,
+            server_tools: None,
+            mcp_servers: None,
+            mcp_toolset_server: None,
         },
         mtls_cert_dir: None,
         api_key: None,

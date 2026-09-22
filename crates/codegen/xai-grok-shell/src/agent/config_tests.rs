@@ -519,7 +519,10 @@ fn session_resolver_is_not_stamped_onto_third_party_samplers() {
         Some("root-group")
     );
     let mut first_party = SamplerConfig {
-        base_url: EndpointsConfig::default().resolve_inference_base_url(),
+        // A literal first-party URL: first-party under every build (the built-in
+        // default is the prod grok.com proxy in stock and the BYOK APEX proxy
+        // under `apex-deploy`, which this test must not depend on).
+        base_url: "https://cli-chat-proxy.grok.com/v1".to_string(),
         ..SamplerConfig::default()
     };
     stamp_session_local_sampler_fields(&mut first_party, &session_cfg, None, None);
@@ -903,6 +906,12 @@ async fn static_key_shadows_defined_provider_through_pipeline() {
 }
 #[test]
 fn undefined_auth_provider_fails_closed() {
+    // Hermetic: the apex-deploy build's built-in `default_env_key` would let
+    // an ambient APEX/CODEX proxy key resolve a credential here.
+    let _kxai = xai_grok_test_support::EnvGuard::unset("XAI_API_KEY");
+    let _klegacy = xai_grok_test_support::EnvGuard::unset("GROK_CODE_XAI_API_KEY");
+    let _kcodex = xai_grok_test_support::EnvGuard::unset("CODEX_LLM_PROXY_KEY");
+    let _kapex = xai_grok_test_support::EnvGuard::unset("APEX_LLM_PROXY_KEY");
     let raw_config: toml::Value = toml::from_str(
         r#"
             [model.orphan]
@@ -1093,6 +1102,14 @@ fn test_model_entry(
             stream_tool_calls: None,
             laziness_detector: LazinessDetectorPerModelConfig::default(),
             cache_ttl: None,
+            thinking_replay: None,
+            top_k: None,
+            stop_sequences: None,
+            disable_parallel_tool_use: None,
+            tools_cache_breakpoint: None,
+            server_tools: None,
+            mcp_servers: None,
+            mcp_toolset_server: None,
             variants: Vec::new(),
         },
         mtls_cert_dir: None,
@@ -1785,7 +1802,7 @@ fn user_override_adds_api_key_to_default_model() {
     assert_eq!(model.api_key, Some("user-custom-api-key".to_string()));
     assert_eq!(model.info.model, dm);
     assert_eq!(
-        model.info.base_url, "https://cli-chat-proxy.grok.com/v1",
+        model.info.base_url, CLI_CHAT_PROXY_BASE_URL_DEFAULT,
         "base_url should inherit from default, not be stale"
     );
 }
@@ -2256,6 +2273,14 @@ fn model_info_from_config_propagates_use_concise() {
         stream_tool_calls: None,
         laziness_detector: LazinessDetectorPerModelConfig::default(),
         cache_ttl: None,
+        thinking_replay: None,
+        top_k: None,
+        stop_sequences: None,
+        disable_parallel_tool_use: None,
+        tools_cache_breakpoint: None,
+        server_tools: None,
+        mcp_servers: None,
+        mcp_toolset_server: None,
         variants: Vec::new(),
     };
     let info = ModelInfo::from_config(&entry);
@@ -2425,6 +2450,14 @@ fn model_info_from_config_propagates_agent_type() {
         stream_tool_calls: None,
         laziness_detector: LazinessDetectorPerModelConfig::default(),
         cache_ttl: None,
+        thinking_replay: None,
+        top_k: None,
+        stop_sequences: None,
+        disable_parallel_tool_use: None,
+        tools_cache_breakpoint: None,
+        server_tools: None,
+        mcp_servers: None,
+        mcp_toolset_server: None,
         variants: Vec::new(),
     };
     let info = ModelInfo::from_config(&entry);
@@ -2886,6 +2919,14 @@ fn inference_idle_timeout_propagates_to_model_info() {
         stream_tool_calls: None,
         laziness_detector: LazinessDetectorPerModelConfig::default(),
         cache_ttl: None,
+        thinking_replay: None,
+        top_k: None,
+        stop_sequences: None,
+        disable_parallel_tool_use: None,
+        tools_cache_breakpoint: None,
+        server_tools: None,
+        mcp_servers: None,
+        mcp_toolset_server: None,
         variants: Vec::new(),
     };
     let info = ModelInfo::from_config(&entry);
@@ -3340,7 +3381,7 @@ fn e2e_default_model_with_session_routes_to_proxy() {
     let sampling = resolve_sampling(model, Some("session-token-123"));
     assert_eq!(sampling.api_key.as_deref(), Some("session-token-123"));
     assert_eq!(
-        sampling.base_url, "https://cli-chat-proxy.grok.com/v1",
+        sampling.base_url, CLI_CHAT_PROXY_BASE_URL_DEFAULT,
         "session auth should route to cli-chat-proxy, not api.x.ai"
     );
 }
@@ -3355,8 +3396,9 @@ fn e2e_default_model_with_external_api_key_routes_to_api_xai() {
     let sampling = resolve_sampling(model, None);
     assert_eq!(sampling.api_key.as_deref(), Some("xai-external-key"));
     assert_eq!(
-        sampling.base_url, "https://api.x.ai/v1",
-        "external API key should route to api.x.ai via api_base_url"
+        sampling.base_url, XAI_API_BASE_URL_DEFAULT,
+        "external API key should route to the first-party inference base via \
+         api_base_url (api.x.ai in stock; the Netapp proxy under apex-deploy)"
     );
     unsafe { std::env::remove_var("XAI_API_KEY") };
 }
@@ -3403,7 +3445,14 @@ fn e2e_credential_priority_model_key_beats_session_beats_env() {
         None,
         None,
     );
-    unsafe { std::env::set_var("XAI_API_KEY", "env-key") };
+    let _prev_codex = std::env::var("CODEX_LLM_PROXY_KEY").ok();
+    let _prev_apex = std::env::var("APEX_LLM_PROXY_KEY").ok();
+    unsafe {
+        std::env::set_var("XAI_API_KEY", "env-key");
+        std::env::remove_var("GROK_CODE_XAI_API_KEY");
+        std::env::remove_var("CODEX_LLM_PROXY_KEY");
+        std::env::remove_var("APEX_LLM_PROXY_KEY");
+    }
     let sampling = resolve_sampling(&model_with_key, Some("session-key"));
     assert_eq!(
         sampling.api_key.as_deref(),
@@ -3447,6 +3496,12 @@ fn e2e_credential_priority_model_key_beats_session_beats_env() {
         sampling.api_key.is_none(),
         "no credentials available → api_key should be None"
     );
+    if let Some(v) = _prev_codex {
+        unsafe { std::env::set_var("CODEX_LLM_PROXY_KEY", v) };
+    }
+    if let Some(v) = _prev_apex {
+        unsafe { std::env::set_var("APEX_LLM_PROXY_KEY", v) };
+    }
 }
 #[test]
 fn e2e_duplicate_model_field_both_entries_survive() {
@@ -3480,7 +3535,7 @@ fn e2e_duplicate_model_field_both_entries_survive() {
     assert_eq!(sampling.base_url, "https://inference.example.com/v1");
     let sampling = resolve_sampling(default, Some("session-key"));
     assert_eq!(sampling.api_key.as_deref(), Some("session-key"));
-    assert_eq!(sampling.base_url, "https://cli-chat-proxy.grok.com/v1",);
+    assert_eq!(sampling.base_url, CLI_CHAT_PROXY_BASE_URL_DEFAULT,);
 }
 #[test]
 fn e2e_enterprise_custom_endpoint_skips_xai_defaults() {
@@ -7548,6 +7603,14 @@ fn prefetch_model_entry(slug: &str, context_window: u64, api_backend: ApiBackend
             stream_tool_calls: None,
             laziness_detector: LazinessDetectorPerModelConfig::default(),
             cache_ttl: None,
+            thinking_replay: None,
+            top_k: None,
+            stop_sequences: None,
+            disable_parallel_tool_use: None,
+            tools_cache_breakpoint: None,
+            server_tools: None,
+            mcp_servers: None,
+            mcp_toolset_server: None,
             auto_compact_threshold_percent: None,
             system_prompt_label: None,
             variants: Vec::new(),
@@ -7864,7 +7927,11 @@ fn resolve_model_list_config_reasoning_efforts_beats_remote() {
 #[test]
 fn resolve_model_list_inherits_context_window_from_default_when_prefetched_has_fallback() {
     let cfg = Config::default();
-    let dm = crate::models::default_model();
+    // Operator ruling 2026-09-22 (mid apex-ayl.129): the default role
+    // pin moved to gpt-5.6-terra (a NON-pre-bake key — donor cw
+    // inheritance is pre-bake-only). Pin the pre-bake seed key so the
+    // donor-cw inheritance contract keeps its representative.
+    let dm = "grok-4.6";
     let default_cw = DEFAULT_CONTEXT_WINDOW;
     let entry = prefetch_model_entry(dm, default_cw, ApiBackend::default());
     let mut prefetched = IndexMap::new();
@@ -8323,6 +8390,13 @@ fn mcp_recursive_config_watch_feature_flag_used_when_no_higher_layer() {
 #[test]
 #[serial_test::serial(remote_sig_disarm)]
 fn remote_settings_disarm_managed_config_signatures() {
+    // Pin the fleet origin explicitly: the built-in default proxy repoints to
+    // the non-fleet APEX proxy under `apex-deploy`, which would block the
+    // remote disarm this test exercises as a mechanism.
+    let _prod_proxy = xai_grok_test_support::EnvGuard::set(
+        "GROK_CLI_CHAT_PROXY_BASE_URL",
+        "https://cli-chat-proxy.grok.com/v1",
+    );
     xai_grok_config::signed_policy::apply_remote_managed_config_signature_verification(
         Some(true),
         true,
@@ -8397,9 +8471,15 @@ fn remote_settings_disarm_requires_prod_proxy_when_keys_embedded() {
         std::env::remove_var("GROK_CLI_CHAT_PROXY_BASE_URL");
     }
     apply_remote_settings_side_effects(Some(&settings));
+    #[cfg(not(feature = "apex-deploy"))]
     assert!(
         !xai_grok_config::signed_policy::verification_active(),
         "prod proxy origin must allow disarm when keys are embedded"
+    );
+    #[cfg(feature = "apex-deploy")]
+    assert!(
+        xai_grok_config::signed_policy::verification_active(),
+        "the apex-deploy built-in proxy is not the prod origin, so remote disarm stays blocked (fail-closed)"
     );
     xai_grok_config::signed_policy::apply_remote_managed_config_signature_verification(
         Some(true),
@@ -8471,6 +8551,8 @@ async fn process_key_from_model_env_key() {
     const TOKEN: &str = "model-env-token";
     let _xai = EnvGuard::unset("XAI_API_KEY");
     let _legacy = EnvGuard::unset("GROK_CODE_XAI_API_KEY");
+    let _codex = EnvGuard::unset("CODEX_LLM_PROXY_KEY");
+    let _apex = EnvGuard::unset("APEX_LLM_PROXY_KEY");
     let _tok = EnvGuard::set(ENV, TOKEN);
     let dm = xai_grok_models::default_model();
     let cfg = Config::new_from_toml_cfg(
@@ -8519,10 +8601,15 @@ fn p1_route_matrix_baked_model_unchanged_without_endpoint_defaults() {
     let cfg = Config::default();
     assert!(!cfg.endpoints.has_custom_endpoint());
     let resolved = resolve_model_list(&cfg, None);
-    let dm = crate::models::default_model();
+    // Operator ruling 2026-09-22 (mid apex-ayl.129): the default role
+    // pin moved grok-4.6 -> gpt-5.6-terra. This matrix item is about
+    // the baked xAI row (family xai + ambient XAI key last resort), so
+    // it pins that row explicitly; the caps re-pin to the 2026-09-22
+    // recapture proxy truth (500000 -> 524288).
+    let dm = "grok-4.6";
     let entry = resolved.get(dm).expect("baked model must exist");
     assert_eq!(entry.info.api_backend, ApiBackend::Responses);
-    assert_eq!(entry.info.context_window.get(), 500_000);
+    assert_eq!(entry.info.context_window.get(), 524_288);
     assert_eq!(entry.info.model_family.as_deref(), Some("xai"));
     assert!(entry.env_key.is_none(), "baked model carries no env_key");
     let creds = resolve_credentials(entry, None);
@@ -8782,7 +8869,11 @@ fn p1_route_matrix_donor_wins_over_endpoint_defaults() {
     )
     .unwrap();
     let cfg = Config::new_from_toml_cfg(&raw).expect("config should parse");
-    let dm = crate::models::default_model();
+    // Operator ruling 2026-09-22 (mid apex-ayl.129): the default role
+    // pin moved to gpt-5.6-terra (a NON-pre-bake key — no donor). The
+    // donor matrix item pins the pre-bake seed key explicitly so the
+    // donor-inheritance contract keeps its representative.
+    let dm = "grok-4.6";
     let mut prefetched = IndexMap::new();
     // Stock mode (no custom endpoint), so the baked donor for `dm` exists.
     prefetched.insert(
@@ -8793,7 +8884,7 @@ fn p1_route_matrix_donor_wins_over_endpoint_defaults() {
     let entry = resolved.get(dm).expect("model must exist");
     assert_eq!(
         entry.info.context_window.get(),
-        500_000,
+        524_288,
         "donor (baked) context_window wins over the endpoint default"
     );
     assert_eq!(
@@ -8969,7 +9060,19 @@ fn p1_route_matrix_endpoints_defaults_serde() {
     let cfg =
         Config::new_from_toml_cfg(&toml::from_str("").unwrap()).expect("empty config should parse");
     assert!(cfg.endpoints.default_api_backend.is_none());
-    assert!(cfg.endpoints.default_env_key.is_none());
+    // ZC-APEX-FEATURE-1 (apex-ayl.127): under `apex-deploy` the built-in
+    // default_env_key is CODEX (legacy) -> APEX; stock stays `None`.
+    #[cfg(not(feature = "apex-deploy"))]
+    {
+        assert!(cfg.endpoints.default_env_key.is_none());
+    }
+    #[cfg(feature = "apex-deploy")]
+    {
+        assert_eq!(
+            cfg.endpoints.default_env_key.as_ref().map(EnvKeys::names),
+            Some(vec!["CODEX_LLM_PROXY_KEY", "APEX_LLM_PROXY_KEY"])
+        );
+    }
     assert!(cfg.endpoints.default_context_window.is_none());
     assert!(cfg.endpoints.default_model_family.is_none());
     assert!(cfg.endpoints.default_agent_type.is_none());
@@ -9015,10 +9118,30 @@ fn p1_route_matrix_endpoints_defaults_serde() {
     // Empty defaults must not appear in the serialized `[endpoints]` base that
     // `from_config_value` layers user config over (stock output stays byte-identical).
     let serialized = toml::to_string(&EndpointsConfig::default()).expect("serialize");
-    assert!(
-        !serialized.contains("default_"),
-        "empty provider defaults must not serialize"
-    );
+    #[cfg(not(feature = "apex-deploy"))]
+    {
+        assert!(
+            !serialized.contains("default_"),
+            "empty provider defaults must not serialize"
+        );
+    }
+    // ZC-APEX-FEATURE-1 (apex-ayl.127): under `apex-deploy` exactly one
+    // default serializes — the built-in `default_env_key` base layer.
+    #[cfg(feature = "apex-deploy")]
+    {
+        assert!(
+            serialized.contains("default_env_key"),
+            "the built-in default_env_key must serialize as the base layer: {serialized}"
+        );
+        assert!(
+            !serialized.contains("default_api_backend")
+                && !serialized.contains("default_context_window")
+                && !serialized.contains("default_model_family")
+                && !serialized.contains("default_agent_type")
+                && !serialized.contains("default_extra_headers"),
+            "all other provider defaults must stay empty: {serialized}"
+        );
+    }
 }
 /// Route matrix #9: fail-closed — a custom-endpoint model with no resolvable
 /// credential is a hard configuration error naming the model and both fixes; a
@@ -9923,6 +10046,393 @@ mod catalog_hydrate_ceiling {
             !warns.iter().any(|f| f.contains("row_context_window")
                 || f.contains("row_max_completion_tokens")),
             "no feed ceiling = unjudgeable: no warning: {warns:?}"
+        );
+    }
+}
+
+// ============================================================================
+// MGW F2 (apex-ayl.113) — row keys `top_k` (u32 scalar) and
+// `stop_sequences` (comma-string, split at config resolution).
+// ============================================================================
+
+#[test]
+fn mgw_f2_top_k_row_key_resolves() {
+    // U-RED-1 (row half): a `[model.<id>]` row wins for its model and the
+    // `[models]` global fills the rest (the `cache_ttl` chain verbatim);
+    // the row-resolved value reaches the sampler-side SamplingConfig.
+    let raw: toml::Value = toml::from_str(
+        r#"
+            [models]
+            top_k = 7
+
+            [model.claude-opus-4-6]
+            context_window = 200000
+            top_k = 40
+        "#,
+    )
+    .unwrap();
+    let cfg = Config::new_from_toml_cfg(&raw).expect("config should parse");
+    let mut prefetched = IndexMap::new();
+    prefetched.insert(
+        "claude-opus-4-7".to_owned(),
+        prefetch_model_entry("claude-opus-4-7", DEFAULT_CONTEXT_WINDOW, ApiBackend::Messages),
+    );
+    let resolved = resolve_model_list(&cfg, Some(prefetched));
+    let row = resolved
+        .get("claude-opus-4-6")
+        .expect("the [model.<id>] row must exist");
+    assert_eq!(
+        row.info.top_k,
+        Some(40),
+        "the per-model row beats the [models] global"
+    );
+    let filled = resolved
+        .get("claude-opus-4-7")
+        .expect("the prefetched row must exist");
+    assert_eq!(
+        filled.info.top_k,
+        Some(7),
+        "the [models] global fills rows without a value"
+    );
+    let sampler = sampling_config_for_model(
+        row,
+        resolve_credentials(row, None),
+        None,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(
+        sampler.top_k,
+        Some(40),
+        "the row-resolved top_k must reach the sampler SamplingConfig"
+    );
+}
+
+#[test]
+fn mgw_f2_stop_sequences_row_key_carries_the_raw_string() {
+    // The row surface is scalar-driven: the key is a comma-string; the
+    // split happens at config resolution, not in the row struct.
+    let raw: toml::Value = toml::from_str(
+        r#"
+            [model.claude-opus-4-6]
+            context_window = 200000
+            stop_sequences = "MGW-STOPSEQ-END"
+        "#,
+    )
+    .unwrap();
+    let cfg = Config::new_from_toml_cfg(&raw).expect("config should parse");
+    let resolved = resolve_model_list(&cfg, None);
+    let row = resolved
+        .get("claude-opus-4-6")
+        .expect("the [model.<id>] row must exist");
+    assert_eq!(
+        row.info.stop_sequences.as_deref(),
+        Some("MGW-STOPSEQ-END"),
+        "row struct carries the raw comma-string"
+    );
+}
+
+#[test]
+fn mgw_f2_sampling_config_splits_stop_sequences() {
+    // U-RED-2 (row half): comma-split + trim + drop-empty → Vec<String>;
+    // empty/whitespace-only → None.
+    for (row, expected) in [
+        (
+            Some("MGW-STOPSEQ-END"),
+            Some(vec!["MGW-STOPSEQ-END".to_owned()]),
+        ),
+        (
+            Some("a, b ,c"),
+            Some(vec!["a".to_owned(), "b".to_owned(), "c".to_owned()]),
+        ),
+        (
+            Some("a,,b"),
+            Some(vec!["a".to_owned(), "b".to_owned()]),
+        ),
+        (Some("   "), None),
+        (Some(""), None),
+        (None, None),
+    ] {
+        let mut model = test_model_entry("test-model", "https://test.api/v1", None, None, None);
+        model.info.stop_sequences = row.map(|s| s.to_owned());
+        let config = sampling_config_for_model(
+            &model,
+            resolve_credentials(&model, None),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            config.stop_sequences, expected,
+            "row {row:?} must split to {expected:?}"
+        );
+    }
+}
+
+// ============================================================================
+// MGW F1 (apex-ayl.115) — config-layer server-tools validation (U-RED-4,
+// FIX-PASS R4 semantics: unknown slugs SOFT-refused — warn + skip, the
+// cache_ttl precedent; pairing violations HARD-refused — loud config-layer
+// rejection naming the value; a structurally invalid request must not
+// degrade silently).
+// ============================================================================
+
+#[test]
+fn mgw_f1_u_red_4_unknown_slug_is_soft_refused() {
+    // U-RED-4 (soft arm; green BOTH sides — the no-hard-Err pin): a row
+    // declaring an unknown slug must never hard-fail config load
+    // (pre-cut the lenient parser drops the key; post-cut the resolver
+    // soft-skips the member, tracing::warn! names the value, and the
+    // request proceeds without it).
+    let raw: toml::Value = toml::from_str(
+        r#"
+            [model.claude-opus-4-6]
+            context_window = 200000
+            server_tools = "bogus_tool"
+        "#,
+    )
+    .unwrap();
+    Config::new_from_toml_cfg(&raw).expect(
+        "unknown server_tools slug must be SOFT-refused (warn + skip), never a hard Err",
+    );
+}
+
+#[test]
+fn mgw_f1_u_red_4_bare_mcp_toolset_is_hard_refused() {
+    // U-RED-4 (hard arm 1; TRUE runtime RED pre-cut): `mcp_toolset`
+    // without `mcp_toolset_server` is a structurally invalid request —
+    // a loud config-layer rejection naming the value. Pre-cut the
+    // lenient parser drops the key ⇒ no Err ⇒ expect_err panics (RED).
+    let raw: toml::Value = toml::from_str(
+        r#"
+            [model.claude-opus-4-6]
+            context_window = 200000
+            server_tools = "mcp_toolset"
+        "#,
+    )
+    .unwrap();
+    let err = Config::new_from_toml_cfg(&raw).expect_err(
+        "bare mcp_toolset without mcp_toolset_server must be HARD-refused at the config layer",
+    );
+    assert!(
+        err.contains("mcp_toolset"),
+        "the rejection must name the value: {err}"
+    );
+}
+
+#[test]
+fn mgw_f1_u_red_4_undeclared_mcp_toolset_server_is_hard_refused() {
+    // U-RED-4 (hard arm 2; TRUE runtime RED pre-cut): `mcp_toolset_server`
+    // MUST name a declared `mcp_servers` entry — an undeclared name is a
+    // loud config-layer rejection naming the value. Pre-cut the lenient
+    // parser drops the keys ⇒ no Err (RED).
+    let raw: toml::Value = toml::from_str(
+        r#"
+            [model.claude-opus-4-6]
+            context_window = 200000
+            server_tools = "mcp_toolset"
+            mcp_toolset_server = "ghost"
+
+            [[model.claude-opus-4-6.mcp_servers]]
+            name = "search"
+            url = "https://mcp.example/sse"
+        "#,
+    )
+    .unwrap();
+    let err = Config::new_from_toml_cfg(&raw).expect_err(
+        "mcp_toolset_server naming an undeclared mcp_servers entry must be HARD-refused",
+    );
+    assert!(
+        err.contains("ghost"),
+        "the rejection must name the undeclared server value: {err}"
+    );
+}
+
+/// ZC-APEX-FEATURE-1 (apex-ayl.127): the `apex-deploy` zero-config
+/// acceptance matrix (S-a/S-b/S-d/S4). These tests compile only under the
+/// `apex-deploy` cargo feature; the stock build keeps byte-identical
+/// behavior (the plain-build pins elsewhere in this file assert it).
+#[cfg(feature = "apex-deploy")]
+mod zc_apex_feature {
+    use super::*;
+
+    /// The Netapp LLM proxy base baked into the `apex-deploy` build.
+    const APEX_PROXY_BASE: &str = "https://llm-proxy-api.ai.eng.netapp.com/v1";
+
+    /// Hermetic zero-config env: no config-tier endpoint overrides and no
+    /// credential env of any kind (XAI-native, legacy, or APEX).
+    /// Callers MUST be `#[serial]`.
+    fn zero_config_env() -> Vec<EnvGuard> {
+        [
+            "GROK_CLI_CHAT_PROXY_BASE_URL",
+            "GROK_XAI_API_BASE_URL",
+            "GROK_MODELS_BASE_URL",
+            "GROK_MODELS_LIST_URL",
+            "XAI_API_KEY",
+            "GROK_CODE_XAI_API_KEY",
+            "CODEX_LLM_PROXY_KEY",
+            "APEX_LLM_PROXY_KEY",
+        ]
+        .iter()
+        .map(|key| EnvGuard::unset(key))
+        .collect()
+    }
+
+    /// S-a: NO config.toml at all — built-ins apply (base = Netapp LLM
+    /// proxy, env keys CODEX -> APEX), and with ONLY `APEX_LLM_PROXY_KEY`
+    /// set, `resolve_credentials` succeeds via the no-config fall-through
+    /// (`read_xai_api_key_env` arm 3).
+    #[test]
+    #[serial]
+    fn zc_apex_s_a_no_config_builtins_apply_and_key_fallthrough() {
+        let _guards = zero_config_env();
+        let cfg = Config::new_from_toml_cfg(&toml::Value::Table(Default::default()))
+            .expect("empty config should parse");
+        assert_eq!(
+            cfg.endpoints.proxy_url(),
+            APEX_PROXY_BASE,
+            "no-config built-in base must be the Netapp LLM proxy"
+        );
+        assert_eq!(
+            cfg.endpoints.default_env_key.as_ref().map(EnvKeys::names),
+            Some(vec!["CODEX_LLM_PROXY_KEY", "APEX_LLM_PROXY_KEY"]),
+            "no-config built-in env keys must be CODEX (legacy) first, APEX second"
+        );
+
+        let models = resolve_model_list(&cfg, None);
+        let model = models
+            .get(crate::models::default_model())
+            .expect("default model must exist");
+        assert_eq!(
+            model.info.base_url,
+            APEX_PROXY_BASE,
+            "baked row wire base_url must carry the built-in proxy base"
+        );
+        assert!(
+            !model.has_own_credentials(),
+            "the default model must have no own credential (no-config fall-through path)"
+        );
+
+        let apex_guard = EnvGuard::set("APEX_LLM_PROXY_KEY", "apex-zero-config-key");
+        let creds = resolve_credentials(model, None);
+        assert_eq!(
+            creds.api_key.as_deref(),
+            Some("apex-zero-config-key"),
+            "with ONLY APEX_LLM_PROXY_KEY set, resolve_credentials must succeed \
+             via the no-config fall-through"
+        );
+        assert_eq!(creds.auth_type, xai_chat_state::AuthType::ApiKey);
+        assert_eq!(
+            creds.base_url,
+            APEX_PROXY_BASE,
+            "the fall-through credential base must be the Netapp proxy, not the \
+             first-party inference const"
+        );
+        drop(apex_guard);
+    }
+
+    /// S-b: config with an unrelated partial `[endpoints]` table (the user
+    /// sets only `default_context_window`) — the built-ins still apply
+    /// per-field for every field the user did not set.
+    #[test]
+    #[serial]
+    fn zc_apex_s_b_partial_endpoints_table_keeps_builtins_per_field() {
+        let _guards = zero_config_env();
+        let raw: toml::Value = toml::from_str(
+            r#"
+                [endpoints]
+                default_context_window = 256000
+            "#,
+        )
+        .unwrap();
+        let cfg = Config::new_from_toml_cfg(&raw).expect("config should parse");
+        assert_eq!(
+            cfg.endpoints.default_context_window,
+            Some(256_000),
+            "the user-set field must be preserved"
+        );
+        assert_eq!(
+            cfg.endpoints.proxy_url(),
+            APEX_PROXY_BASE,
+            "an unrelated partial [endpoints] table must not displace the built-in base"
+        );
+        assert_eq!(
+            cfg.endpoints.default_env_key.as_ref().map(EnvKeys::names),
+            Some(vec!["CODEX_LLM_PROXY_KEY", "APEX_LLM_PROXY_KEY"]),
+            "an unrelated partial [endpoints] table must not displace the built-in env keys"
+        );
+    }
+
+    /// S-d: config sets `default_env_key` -> config wins over the built-in
+    /// (string form and array form).
+    #[test]
+    #[serial]
+    fn zc_apex_s_d_config_default_env_key_wins_over_builtin() {
+        let _guards = zero_config_env();
+        let scalar: toml::Value = toml::from_str(
+            r#"
+                [endpoints]
+                default_env_key = "MY_DEPLOY_KEY"
+            "#,
+        )
+        .unwrap();
+        let cfg = Config::new_from_toml_cfg(&scalar).expect("config should parse");
+        assert_eq!(
+            cfg.endpoints.default_env_key.as_ref().map(EnvKeys::names),
+            Some(vec!["MY_DEPLOY_KEY"]),
+            "config default_env_key (string) must win over the built-in"
+        );
+
+        let array: toml::Value = toml::from_str(
+            r#"
+                [endpoints]
+                default_env_key = ["MY_DEPLOY_KEY_A", "MY_DEPLOY_KEY_B"]
+            "#,
+        )
+        .unwrap();
+        let cfg = Config::new_from_toml_cfg(&array).expect("config should parse");
+        assert_eq!(
+            cfg.endpoints.default_env_key.as_ref().map(EnvKeys::names),
+            Some(vec!["MY_DEPLOY_KEY_A", "MY_DEPLOY_KEY_B"]),
+            "config default_env_key (array) must win over the built-in array"
+        );
+    }
+
+    /// S4 (savvy opt-in): the user sets `models_base_url` ->
+    /// `has_custom_endpoint()` = true -> the baked base + donor machinery is
+    /// skipped and runtime fetch is live; the built-in base must NOT hijack
+    /// this path.
+    #[test]
+    #[serial]
+    fn zc_apex_s4_custom_models_base_url_not_hijacked_by_builtin_base() {
+        let _guards = zero_config_env();
+        let raw: toml::Value = toml::from_str(
+            r#"
+                [endpoints]
+                models_base_url = "https://enterprise.acme.com/v1"
+            "#,
+        )
+        .unwrap();
+        let cfg = Config::new_from_toml_cfg(&raw).expect("config should parse");
+        assert!(
+            cfg.endpoints.has_custom_endpoint(),
+            "models_base_url must enable custom endpoint mode"
+        );
+        assert_eq!(
+            cfg.endpoints.resolve_inference_base_url(),
+            "https://enterprise.acme.com/v1",
+            "the built-in base must not hijack the user's models_base_url"
+        );
+        let resolved = resolve_model_list(&cfg, None);
+        assert!(
+            !resolved.contains_key(crate::models::default_model()),
+            "custom endpoint mode must skip the baked catalog rows"
+        );
+        assert!(
+            resolved.is_empty(),
+            "no built-in rows may leak into custom endpoint mode"
         );
     }
 }
