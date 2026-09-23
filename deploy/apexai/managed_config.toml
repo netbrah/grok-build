@@ -1,13 +1,5 @@
-[model."grok-4.6"]
-base_url = "https://llm-proxy-api.ai.eng.netapp.com/v1"
-api_backend = "responses"
-env_key = "APEX_LLM_PROXY_KEY"
-context_window = 500000
-supports_backend_search = false
-
 [models]
-default = "grok-4.6"
-default_reasoning_effort = "xhigh"
+default = "gpt-5.6-terra"
 
 [skills]
 paths = ["/x/eng/apex/apexai/bundled"]

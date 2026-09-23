@@ -232,6 +232,7 @@ export GROK_XAI_API_BASE_URL=https://llm-proxy-api.ai.eng.netapp.com/v1
 export GROK_CLIENT_NAME=Apex
 export GROK_CLIENT_VERSION=apexai
 export XAI_API_KEY=$APEX_LLM_PROXY_KEY
+export APEX_UA=true
 
 _apx_binary=$_apx_root/bin/apexai
 if [[ ! -r "$GROK_MANAGED_CONFIG_PATH" ]]; then
