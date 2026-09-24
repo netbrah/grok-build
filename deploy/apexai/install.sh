@@ -62,3 +62,14 @@ for _apx_file in "$HOME/.cshrc" "$HOME/.tcshrc"; do
 done
 
 printf 'ApexAI installed: %s -> %s\n' "$install_dir/apexai" "$nfs_launcher"
+
+# The installer is a child process: it cannot source the caller's rc files
+# (a child's environment dies with it). New shells are automatic; for the
+# CURRENT shell the caller pastes the one line for their shell.
+cat <<'EOF'
+
+To use 'apexai' in THIS shell, run the line for your shell (new shells need nothing):
+  csh/tcsh : source ~/.cshrc
+  bash     : source ~/.bashrc
+  zsh      : source ~/.zshrc
+EOF
