@@ -1,0 +1,132 @@
+{
+  "schema_version": 1,
+  "id": "MGW-COMPACTV2-02",
+  "title": "REMOTE-COMPACTION-ENABLE-1 (apex-576): FLEET-SHAPE pin for the v2 remote arm - NO config_patch. The live ~/.grok/config.toml carries features/remote_compaction_v2=true (flipped 2026-09-24, operator sign-off; REMOTE-COMPACTION-1 .139 verified the arm), and the hermetic home inherits it verbatim - so this case proves the flag rides from the LIVE CONFIG tier end-to-end, the shape the fleet runs in. Same wire contract as MGW-COMPACTV2-01: streaming POST /v1/responses (NOT a unary /responses/compact route - that route exists upstream but the harness never calls it; probes: 400 contract error on terra naming input|previous_response_id, 500 'COMPACT responses is not supported for vertex_ai' for gemini, 401 unrecognized path for glm/qwen vLLM) advertising x-codex-beta-features: remote_compaction_v2 with the trailing compaction_trigger item; exactly one compaction output item (cmp_*/encitem_ lineage) + response.completed; post-compact turn clean. SELECTOR: the v2 compact request carries NO x-grok-req-id (the xai-compact- tag is the LOCAL self-summarize arm, session_compact.rs) - the beta-features header is the unique v2-arm discriminator and the where-filter. PREDICTED: PASS = one beta-advertising request, both protocol markers, HTTP 200, compaction item in the stream, no acp_error. RED = 0 beta-advertising requests (live-config flip did not ride - the point of this case) or 2+ (the .82 strip-retry storm class).",
+  "bead": "apex-576",
+  "suite": "compaction",
+  "tier": "slim",
+  "driver": "acp",
+  "model": "gpt-5.6-terra",
+  "wire": "responses",
+  "wirecap": true,
+  "cwd": "/Users/palanisd/Projects/upstream/wt/grok-build-responses",
+  "env": {
+    "store": false
+  },
+  "steps": [
+    {
+      "op": "turn",
+      "prompt": "Think step by step: why does a hash table degrade toward a linked list as the load factor climbs past 1? Show the collision math, then the answer.",
+      "timeout_s": 300
+    },
+    {
+      "op": "compact",
+      "timeout_s": 300
+    },
+    {
+      "op": "turn",
+      "prompt": "Reply with exactly: MGW-COMPACTV2-OK",
+      "timeout_s": 300
+    }
+  ],
+  "watchdog_s": 600,
+  "est_calls": 6,
+  "assert": {
+    "ndjson": [
+      {
+        "op": "absent",
+        "event": "acp_error",
+        "id": "liveness",
+        "label": "LIVENESS: the /compact step and the post-compact turn both completed — the collector consumed the compaction item, history was replaced, and the session continued. An acp_error here = the collapse class (01a09be2 lineage) -> report-and-stop."
+      }
+    ],
+    "wire": [
+      {
+        "kind": "count",
+        "id": "compact_count",
+        "file": "req-*.json",
+        "where": {
+          "path": "/v1/responses",
+          "headers.x-codex-beta-features": "remote_compaction_v2"
+        },
+        "min": 1,
+        "max": 1,
+        "label": "ONE COMPACT ATTEMPT: exactly one /v1/responses request advertising x-codex-beta-features: remote_compaction_v2 rode the wire. 0 = the remote v2 arm did not fire (flag/row/fusion premise failure); 2+ = the .82 strip-retry storm class (the live probe showed the proxy accepts the trigger, so a clean 1 is expected)."
+      },
+      {
+        "kind": "field",
+        "id": "compact_beta_header",
+        "file": "req-*.json",
+        "where": {
+          "path": "/v1/responses",
+          "headers.x-codex-beta-features": "remote_compaction_v2"
+        },
+        "path": "headers.x-codex-beta-features",
+        "eq": "remote_compaction_v2",
+        "label": "REMOTE ARM (header): the compact request advertises exactly x-codex-beta-features: remote_compaction_v2 (codex_remote_compaction_v2_beta_header, client.rs — idempotent merge over the row's default header; no other request in this deployment carries the marker)."
+      },
+      {
+        "kind": "grep",
+        "id": "compact_trigger",
+        "file": "req-*.json",
+        "where": {
+          "path": "/v1/responses",
+          "headers.x-codex-beta-features": "remote_compaction_v2"
+        },
+        "any": true,
+        "grep": "compaction_trigger",
+        "label": "REMOTE ARM (body marker): the compact request carries the trailing {\"type\": \"compaction_trigger\"} input item (COMPACT-BOUNDARM-1, apex-ayl.82). The live probe proved the proxy models it."
+      },
+      {
+        "kind": "field",
+        "id": "compact_ptc",
+        "file": "req-*.json",
+        "where": {
+          "path": "/v1/responses",
+          "headers.x-codex-beta-features": "remote_compaction_v2"
+        },
+        "path": "body.parallel_tool_calls",
+        "eq": true,
+        "label": "V2 BODY CONTRACT: parallel_tool_calls=true — set unconditionally by codex_compaction_request_body (ordinary turn requests carry it as null/absent: run-1 req-005 vs req-007 delta)."
+      },
+      {
+        "kind": "resp_status",
+        "id": "compact_status",
+        "file": "req-*.json",
+        "where": {
+          "path": "/v1/responses",
+          "headers.x-codex-beta-features": "remote_compaction_v2"
+        },
+        "status_in": [
+          200
+        ],
+        "label": "PROXY ACCEPTED: the remote compaction request returned HTTP 200 — no 403 (routing/authorization) and no Family-9 400 'Unsupported Responses API input item type: compaction_trigger'."
+      },
+      {
+        "kind": "grep",
+        "id": "compact_item",
+        "file": "resp-*.jsonl",
+        "any": true,
+        "grep": "compaction",
+        "label": "COMPACTION ITEM: a response stream carried a compaction output item (item.type=compaction) — the v2 contract's terminal payload (response.output_item.done + response.completed consumed by CodexRemoteCompactionV2Collector). Turn streams never carry it, so a hit identifies the compact response."
+      },
+      {
+        "kind": "recon",
+        "id": "compact_marker_reqs",
+        "file": "req-*.json",
+        "grep": "x-codex-beta-features",
+        "label": "MARKER RIDE RECORD (recon, non-scoring): which request(s) advertised the v2 beta feature (expected: exactly the compact request)."
+      },
+      {
+        "kind": "recon",
+        "id": "compact_cmp_id",
+        "file": "resp-*.jsonl",
+        "grep": "cmp_",
+        "label": "COMPACTION ITEM ID (recon, non-scoring): the cmp_* item id the proxy minted (encitem_ affinity-class lineage, kiloecho matrix row AZ)."
+      }
+    ]
+  },
+  "scoring": {
+    "require_wire_evidence": true
+  }
+}
