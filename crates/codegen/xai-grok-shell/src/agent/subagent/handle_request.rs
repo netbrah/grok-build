@@ -928,28 +928,13 @@ pub(crate) async fn run_shell_child(
     )
     .await;
     let subagent_max_turns = resolve_subagent_max_turns(definition.max_turns, ctx.parent_max_turns);
-    {
-        let model_str = &effective_sampling_config.model;
-        let model_unknown = !model_str.is_empty()
-            && !ctx.available_models.is_empty()
-            && !ctx.available_models.contains_key(model_str)
-            && !ctx
-                .available_models
-                .values()
-                .any(|e| e.info().has_model_id(model_str));
-        if model_unknown {
-            let (parent_config, parent_mid) = read_parent_sampling_config(&ctx).await;
-            tracing::warn!(
-                subagent_id = %request.id,
-                resolved_model = %model_str,
-                parent_model = %parent_config.model,
-                "Resolved subagent model not found in available models — \
-                 falling back to parent model"
-            );
-            effective_sampling_config = parent_config;
-            effective_model_id = parent_mid;
-        }
-    }
+    apply_parent_model_fallback(
+        &request.id,
+        &mut effective_sampling_config,
+        &mut effective_model_id,
+        &ctx,
+    )
+    .await;
     // Q2 (item 9, MA-2): observe the fail-closed credential guard on a v2
     // explicit-model spawn; the notice rides the terminal result. The pinned
     // parent-route fall-through (D-2) is untouched — see

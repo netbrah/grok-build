@@ -2144,6 +2144,20 @@ impl SamplingClient {
         if request.inner.model.is_none() {
             request.inner.model = Some(self.defaults.model.clone());
         }
+        // Fail-closed on an empty model (apex-1r8 model=None RCA): the
+        // responses wire has no post-default validation (unlike the
+        // messages path), so a request with no model AND an empty sampler
+        // default would otherwise serialize model=null and 400 at the
+        // proxy. The typed error is non-retryable by construction and
+        // matches the messages-wire require_model_non_empty gate.
+        if request.inner.model.as_deref().map_or(true, str::is_empty) {
+            tracing::warn!(
+                "responses request has no routable model: request.model unset and sampler defaults.model empty"
+            );
+            return Err(SamplingError::RequestValidation(
+                xai_grok_sampling_types::request_validation::RequestValidationError::MissingRequiredField { field: "model" },
+            ));
+        }
 
         if request.inner.temperature.is_none() {
             request.inner.temperature = self.defaults.temperature;
@@ -3797,6 +3811,32 @@ mod tests {
         let mut body = serde_json::json!({ "tools": [{ "type": "function" }] });
         splice_extra_tool_entries(&mut body, vec![]);
         assert_eq!(body["tools"], serde_json::json!([{ "type": "function" }]));
+    }
+
+    /// An EMPTY resolved model must never leave the responses wire
+    /// (apex-1r8 model=None RCA): with no request model and an empty
+    /// sampler default, `apply_response_defaults` must fail closed with
+    /// the typed non-retryable missing-field error instead of
+    /// serializing model=null to the proxy.
+    #[test]
+    fn responses_defaults_fail_closed_on_empty_model() {
+        let config = SamplerConfig {
+            api_key: Some("test-key".to_string()),
+            base_url: "http://127.0.0.1:1".to_string(),
+            model: String::new(),
+            ..SamplerConfig::default()
+        };
+        let client = SamplingClient::new(config).expect("client builds");
+        let mut request = CreateResponseWrapper::default();
+        let result = client.apply_response_defaults(&mut request);
+        match result {
+            Err(SamplingError::RequestValidation(
+                xai_grok_sampling_types::request_validation::RequestValidationError::MissingRequiredField {
+                    field,
+                },
+            )) => assert_eq!(field, "model"),
+            other => panic!("expected missing-model RequestValidation, got {other:?}"),
+        }
     }
 
     #[test]
