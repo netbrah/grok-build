@@ -481,9 +481,10 @@ impl ProfileName {
 
             Self::Custom(name) => {
                 let profile_config = config.profiles.get(name).ok_or_else(|| {
+                    let user_config = xai_dirs::display_grok_home_path("sandbox.toml");
                     anyhow::anyhow!(
                         "Custom sandbox profile '{name}' not found. \
-                         Define it in ~/.grok/sandbox.toml or .grok/sandbox.toml:\n\n\
+                         Define it in {user_config} or .grok/sandbox.toml:\n\n\
                          [profiles.{name}]\n\
                          extends = \"workspace\"\n\
                          read_only = [\"/data\"]\n"

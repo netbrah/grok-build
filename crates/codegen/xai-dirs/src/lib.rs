@@ -94,11 +94,83 @@ pub fn user_grok_home() -> Option<PathBuf> {
     resolve_grok_home().is_some().then(grok_home)
 }
 
+/// Pure core of [`display_grok_home_path`]: render `grok_home/relative` with a
+/// `~/` prefix when the path sits under `home` (both the raw and the
+/// canonicalized home are tried, so a symlinked `$HOME` still tilde-renders),
+/// else the absolute path. `relative` may be empty to render the home itself.
+fn display_path_under_home(grok_home: &Path, home: Option<&Path>, relative: &str) -> String {
+    let full = grok_home.join(relative);
+    if let Some(home) = home {
+        for candidate in [
+            home,
+            dunce::canonicalize(home).as_deref().unwrap_or(home),
+        ] {
+            if let Ok(stripped) = full.strip_prefix(candidate)
+                && !stripped.as_os_str().is_empty()
+            {
+                return format!("~/{}", stripped.display());
+            }
+        }
+    }
+    full.display().to_string()
+}
+
+/// User-facing render of a path under the resolved grok home:
+/// `~/.grok/<rel>` for the default home, `~/<dir>/<rel>` when the home sits
+/// under the home directory (e.g. a fleet `~/.apexai`), else the absolute
+/// path. `relative` may be empty to render the home directory itself.
+pub fn display_grok_home_path(relative: &str) -> String {
+    display_path_under_home(&grok_home(), home_dir().as_deref(), relative)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
     use std::ffi::OsString;
+
+    #[test]
+    fn display_path_under_home_tilde_for_default_and_fleet_homes() {
+        let home = Path::new("/u/user");
+        assert_eq!(
+            display_path_under_home(home.join(".grok").as_path(), Some(home), "config.toml"),
+            "~/.grok/config.toml"
+        );
+        assert_eq!(
+            display_path_under_home(home.join(".apexai").as_path(), Some(home), "config.toml"),
+            "~/.apexai/config.toml"
+        );
+        assert_eq!(
+            display_path_under_home(home.join(".grok").as_path(), Some(home), ""),
+            "~/.grok"
+        );
+    }
+
+    #[test]
+    fn display_path_under_home_absolute_when_outside_home() {
+        assert_eq!(
+            display_path_under_home(
+                Path::new("/opt/grok-home"),
+                Some(Path::new("/u/user")),
+                "config.toml"
+            ),
+            "/opt/grok-home/config.toml"
+        );
+        assert_eq!(
+            display_path_under_home(Path::new("/u/user/.grok"), None, "config.toml"),
+            "/u/user/.grok/config.toml"
+        );
+    }
+
+    #[test]
+    fn display_path_under_home_tilde_for_real_tempdir_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let grok_home = tmp.path().join(".apexai");
+        assert_eq!(
+            display_path_under_home(&grok_home, Some(tmp.path()), "auth.json"),
+            "~/.apexai/auth.json"
+        );
+    }
 
     #[test]
     fn env_wins_over_os_home() {

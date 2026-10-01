@@ -1056,17 +1056,18 @@ fn deserialize_mcp_server_config(
 fn diagnose_invalid_entry(name: &str, value: &TomlValue, error: &str) -> McpServerConfigProblem {
     let has_command = value.get("command").is_some();
     let has_url = value.get("url").is_some();
+    let doc = xai_dirs::display_grok_home_path("docs/user-guide/07-mcp-servers.md");
     let message = if !has_command && !has_url {
         format!(
             "`mcp_servers.{name}` has no transport. To run it, set `command = \"...\"` or \
              `url = \"...\"`. To turn it off, add \"{name}\" to `disabled_mcp_servers` instead of \
              leaving an entry with no transport. \
-             See ~/.grok/docs/user-guide/07-mcp-servers.md"
+             See {doc}"
         )
     } else {
         format!(
             "`mcp_servers.{name}` has an invalid transport: {error}. \
-             See ~/.grok/docs/user-guide/07-mcp-servers.md"
+             See {doc}"
         )
     };
     McpServerConfigProblem {
@@ -1086,6 +1087,7 @@ pub(crate) struct ParsedMcpServers {
 pub(crate) fn parse_mcp_servers_with_problems(root: &TomlValue) -> ParsedMcpServers {
     let mut servers = IndexMap::new();
     let mut problems = Vec::new();
+    let doc = xai_dirs::display_grok_home_path("docs/user-guide/07-mcp-servers.md");
 
     let entries = match root {
         TomlValue::Table(table) => match table.get("mcp_servers") {
@@ -1105,7 +1107,7 @@ pub(crate) fn parse_mcp_servers_with_problems(root: &TomlValue) -> ParsedMcpServ
                         severity: McpServerProblemSeverity::Warning,
                         message: format!(
                             "`mcp_servers.{name}` has an unrecognized field `{field}`; it is \
-                             ignored. See ~/.grok/docs/user-guide/07-mcp-servers.md"
+                             ignored. See {doc}"
                         ),
                     });
                 }
@@ -1119,7 +1121,7 @@ pub(crate) fn parse_mcp_servers_with_problems(root: &TomlValue) -> ParsedMcpServ
                         message: format!(
                             "`mcp_servers.{name}` is enabled but its `{field}` is blank. \
                              Set a value, or add \"{name}\" to `disabled_mcp_servers` to turn it \
-                             off. See ~/.grok/docs/user-guide/07-mcp-servers.md"
+                             off. See {doc}"
                         ),
                     });
                     continue;

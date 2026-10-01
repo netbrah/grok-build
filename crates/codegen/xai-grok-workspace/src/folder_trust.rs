@@ -199,7 +199,8 @@ impl fmt::Display for GrantRefuse {
             Self::Unreadable => write!(
                 f,
                 "error: folder trust was not saved (trust store could not be read). \
-                 Fix or delete ~/.grok/trusted_folders.toml, then start Grok again and press y."
+                 Fix or delete {}, then start Grok again and press y.",
+                xai_dirs::display_grok_home_path("trusted_folders.toml")
             ),
             Self::KeyMoved => write!(
                 f,
@@ -246,8 +247,9 @@ impl fmt::Display for GrantOutcome {
             } => write!(
                 f,
                 "error: folder trust was not saved ({error}). \
-                 Check that ~/.grok is writable and that trusted_folders.toml.lock is a file, \
-                 then run `grok --trust` in this folder."
+                 Check that {} is writable and that trusted_folders.toml.lock is a file, \
+                 then run `grok --trust` in this folder.",
+                xai_dirs::display_grok_home_path("")
             ),
             Self::Refused { reason } => write!(f, "{reason}"),
             Self::Granted { .. } | Self::AlreadyDurable { .. } => {
@@ -1451,7 +1453,7 @@ mod tests {
         let text = unread.to_string();
         assert!(text.contains("trust store could not be read"), "{text}");
         assert!(
-            text.contains("Fix or delete ~/.grok/trusted_folders.toml"),
+            text.contains("Fix or delete") && text.contains("trusted_folders.toml"),
             "{text}"
         );
         let no_home = GrantOutcome::Refused {

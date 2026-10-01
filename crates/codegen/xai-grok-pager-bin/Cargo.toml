@@ -26,6 +26,7 @@ xai-grok-pager = { path = "../xai-grok-pager" }
 xai-grok-pager-minimal = { path = "../xai-grok-pager-minimal" }
 
 # Agent runtime + leader/stdio/headless entry points.
+xai-dirs = { workspace = true }
 xai-grok-login = { workspace = true }
 xai-grok-shell = { workspace = true }
 xai-grok-update = { path = "../xai-grok-update" }

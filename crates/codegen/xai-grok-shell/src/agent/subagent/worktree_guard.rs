@@ -777,9 +777,10 @@ pub(crate) fn validate_subagent_worktree_path(
         };
         return Err(format!(
             "subagent worktree '{}' is outside managed worktree bases \
-             (expected under ~/.grok/worktrees/... or per-UID temp \
+             (expected under {worktrees}/... or per-UID temp \
              grok-subagent-worktrees-<uid>): {detail}",
-            canonical.display()
+            canonical.display(),
+            worktrees = xai_dirs::display_grok_home_path("worktrees")
         ));
     }
 
