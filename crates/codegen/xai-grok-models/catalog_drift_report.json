@@ -1,24 +1,21 @@
 {
  "schema_version": 1,
- "generated_at": "2026-09-24T16:52:42Z",
+ "generated_at": "2026-10-01T08:26:29Z",
  "gate": "scripts/catalog_gate.py (apex-ayl.128 ZC-SUBSET-DRIFT-1)",
  "inputs": {
   "generated": {
-   "path": "/Users/palanisd/Projects/upstream/wt/grok-build-responses/crates/codegen/xai-grok-models/catalog_generated.json",
-   "generated_at": "2026-09-22T19:21:54.296168+00:00"
+   "path": "/x/eng/apex/build/apexai-src-1f23dac8/crates/codegen/xai-grok-models/catalog_generated.json",
+   "generated_at": "2026-10-01T08:25:45.716729+00:00"
   },
-  "overlay": "/Users/palanisd/Projects/upstream/wt/grok-build-responses/crates/codegen/xai-grok-models/catalog_overlay.json",
-  "schema": "/Users/palanisd/Projects/upstream/wt/grok-build-responses/crates/codegen/xai-grok-shell/config.schema.json",
-  "digest": {
-   "path": "/Users/palanisd/Projects/upstream/grok/plans/model/data/catalog-digest.json",
-   "captured_at": "2026-09-18T23:37:16.832488+00:00"
-  }
+  "overlay": "/x/eng/apex/build/apexai-src-1f23dac8/crates/codegen/xai-grok-models/catalog_overlay.json",
+  "schema": "/x/eng/apex/build/apexai-src-1f23dac8/crates/codegen/xai-grok-shell/config.schema.json",
+  "digest": null
  },
  "counts": {
-  "on_proxy": 76,
+  "on_proxy": 81,
   "overlay_rows": 12,
   "curated": 8,
-  "skipped": 68,
+  "skipped": 73,
   "new_unlisted": 0,
   "removed_but_curated": 0,
   "skip_stale": 0,
@@ -26,13 +23,13 @@
  },
  "classification": {
   "curated": [
-   "claude-opus-5",
+   "claude-opus-5.5",
    "claude-sonnet-5",
    "gemini-3.1-pro-preview",
    "gemini-3.8-flash",
-   "gpt-5.6-luna",
-   "gpt-5.6-sol",
    "gpt-5.6-terra",
+   "gpt-6-luna",
+   "gpt-6-sol",
    "grok-4.6"
   ],
   "skipped": [
@@ -87,6 +84,14 @@
    {
     "model": "claude-opus-4.8",
     "reason": "superseded \u2014 frontier row kept"
+   },
+   {
+    "model": "claude-opus-5",
+    "reason": "superseded \u2014 5.5 row kept (operator ruling 2026-10-01)"
+   },
+   {
+    "model": "claude-opus-5-5",
+    "reason": "alias spelling of curated claude-opus-5.5 (proxy lists both; dot-spelling kept)"
    },
    {
     "model": "claude-sonnet-4-5",
@@ -269,6 +274,14 @@
     "reason": "superseded legacy"
    },
    {
+    "model": "gpt-5.6-luna",
+    "reason": "superseded \u2014 6-luna row kept (operator ruling 2026-10-01)"
+   },
+   {
+    "model": "gpt-5.6-sol",
+    "reason": "superseded \u2014 6-sol row kept (operator ruling 2026-10-01)"
+   },
+   {
     "model": "o1",
     "reason": "superseded legacy"
    },
@@ -297,6 +310,10 @@
     "reason": "power-user path (endpoint + [model.*] config entries); excluded from zero-config menu \u2014 operator ruling 2026-09-22"
    },
    {
+    "model": "qwen3.8-flash-next",
+    "reason": "qwen row \u2014 not in the fleet menu (operator curation)"
+   },
+   {
     "model": "text-embedding-3-large",
     "reason": "embedding/non-chat \u2014 not a harness menu row"
    },
@@ -315,155 +332,15 @@
   "bake_listed_off_proxy": []
  },
  "effort_advisory": {
-  "status": "ok",
-  "source": "/Users/palanisd/Projects/upstream/grok/plans/model/data/catalog-digest.json",
-  "skip_reason": null,
-  "advisories": [
-   {
-    "model": "claude-opus-5",
-    "live_hint": [
-     "high",
-     "low",
-     "max",
-     "medium",
-     "minimal",
-     "none",
-     "xhigh"
-    ],
-    "curated": [
-     "high",
-     "low",
-     "max",
-     "medium",
-     "xhigh"
-    ],
-    "live_only": [
-     "minimal",
-     "none"
-    ],
-    "curated_only": []
-   },
-   {
-    "model": "claude-sonnet-5",
-    "live_hint": [
-     "high",
-     "low",
-     "max",
-     "medium",
-     "minimal",
-     "none",
-     "xhigh"
-    ],
-    "curated": [
-     "high",
-     "low",
-     "max",
-     "medium",
-     "xhigh"
-    ],
-    "live_only": [
-     "minimal",
-     "none"
-    ],
-    "curated_only": []
-   },
-   {
-    "model": "gemini-3.8-flash",
-    "live_hint": [
-     "high",
-     "low",
-     "medium",
-     "none"
-    ],
-    "curated": [
-     "high",
-     "low",
-     "medium",
-     "ultra"
-    ],
-    "live_only": [
-     "none"
-    ],
-    "curated_only": [
-     "ultra"
-    ]
-   },
-   {
-    "model": "gpt-5.6-luna",
-    "live_hint": [
-     "high",
-     "low",
-     "medium",
-     "none",
-     "xhigh"
-    ],
-    "curated": [
-     "high",
-     "low",
-     "max",
-     "medium",
-     "ultra"
-    ],
-    "live_only": [
-     "none",
-     "xhigh"
-    ],
-    "curated_only": [
-     "max",
-     "ultra"
-    ]
-   },
-   {
-    "model": "gpt-5.6-sol",
-    "live_hint": [
-     "high",
-     "low",
-     "medium",
-     "none",
-     "xhigh"
-    ],
-    "curated": [
-     "high",
-     "low",
-     "max",
-     "medium",
-     "ultra"
-    ],
-    "live_only": [
-     "none",
-     "xhigh"
-    ],
-    "curated_only": [
-     "max",
-     "ultra"
-    ]
-   },
-   {
-    "model": "gpt-5.6-terra",
-    "live_hint": [
-     "high",
-     "low",
-     "medium",
-     "none",
-     "xhigh"
-    ],
-    "curated": [
-     "high",
-     "low",
-     "max",
-     "medium",
-     "ultra"
-    ],
-    "live_only": [
-     "none",
-     "xhigh"
-    ],
-    "curated_only": [
-     "max",
-     "ultra"
-    ]
-   }
-  ]
+  "status": "skipped",
+  "source": null,
+  "skip_reason": "catalog-digest.json not found (searched the documented candidate paths) \u2014 effort advisory skipped; the bake proceeds without it",
+  "searched": [
+   "/x/eng/apex/build/apexai-src-1f23dac8/grok/plans/model/data/catalog-digest.json",
+   "/x/eng/apex/build/grok/plans/model/data/catalog-digest.json",
+   "/u/palanisd/.grok/catalog-digest.json"
+  ],
+  "advisories": []
  },
  "scaffolds": []
 }

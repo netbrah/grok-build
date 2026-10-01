@@ -1,14 +1,14 @@
 {
  "capture_note": "3 calls total (all-or-nothing). /v1/model/info ?model= parameter is a verified no-op on this deployment (all deployments returned regardless); single liveness call only, never a per-model loop.",
- "deployment_count": 164,
+ "deployment_count": 171,
  "endpoints": [
   "/model_group/info",
   "/v1/models",
   "/v1/model/info"
  ],
- "generated_at": "2026-09-22T19:21:54.296168+00:00",
+ "generated_at": "2026-10-01T08:25:45.716729+00:00",
  "groups_missing": [],
- "model_count": 76,
+ "model_count": 81,
  "models": {
   "Qwen3-Embedding-8B": {
    "id": "Qwen3-Embedding-8B",
@@ -229,6 +229,46 @@
    "max_output_tokens": 128000,
    "mode": "chat",
    "output_cost_per_token": 2.5e-05,
+   "providers": [
+    "vertex_ai"
+   ],
+   "supported_reasoning_efforts": [
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+   ]
+  },
+  "claude-opus-5-5": {
+   "id": "claude-opus-5-5",
+   "input_cost_per_token": 4e-06,
+   "max_input_tokens": 1000000,
+   "max_output_tokens": 128000,
+   "mode": "chat",
+   "output_cost_per_token": 2e-05,
+   "providers": [
+    "vertex_ai"
+   ],
+   "supported_reasoning_efforts": [
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+   ]
+  },
+  "claude-opus-5.5": {
+   "id": "claude-opus-5.5",
+   "input_cost_per_token": 4e-06,
+   "max_input_tokens": 1000000,
+   "max_output_tokens": 128000,
+   "mode": "chat",
+   "output_cost_per_token": 2e-05,
    "providers": [
     "vertex_ai"
    ],
@@ -682,13 +722,14 @@
   "gpt-5-chat": {
    "id": "gpt-5-chat",
    "input_cost_per_token": 1.75e-06,
-   "max_input_tokens": 128000,
+   "max_input_tokens": 111616,
    "max_output_tokens": 16384,
    "mode": "chat",
    "output_cost_per_token": 1.4e-05,
    "providers": [
     "azure"
-   ]
+   ],
+   "supported_reasoning_efforts": []
   },
   "gpt-5-codex": {
    "id": "gpt-5-codex",
@@ -764,13 +805,14 @@
   "gpt-5.1-chat": {
    "id": "gpt-5.1-chat",
    "input_cost_per_token": 1.75e-06,
-   "max_input_tokens": 128000,
+   "max_input_tokens": 111616,
    "max_output_tokens": 16384,
    "mode": "chat",
    "output_cost_per_token": 1.4e-05,
    "providers": [
     "azure"
-   ]
+   ],
+   "supported_reasoning_efforts": []
   },
   "gpt-5.1-codex": {
    "id": "gpt-5.1-codex",
@@ -844,13 +886,14 @@
   "gpt-5.2-chat": {
    "id": "gpt-5.2-chat",
    "input_cost_per_token": 1.75e-06,
-   "max_input_tokens": 128000,
+   "max_input_tokens": 111616,
    "max_output_tokens": 16384,
    "mode": "chat",
    "output_cost_per_token": 1.4e-05,
    "providers": [
     "azure"
-   ]
+   ],
+   "supported_reasoning_efforts": []
   },
   "gpt-5.2-codex": {
    "id": "gpt-5.2-codex",
@@ -872,13 +915,14 @@
   "gpt-5.3-chat": {
    "id": "gpt-5.3-chat",
    "input_cost_per_token": 1.75e-06,
-   "max_input_tokens": 128000,
+   "max_input_tokens": 111616,
    "max_output_tokens": 16384,
    "mode": "chat",
    "output_cost_per_token": 1.4e-05,
    "providers": [
     "azure"
-   ]
+   ],
+   "supported_reasoning_efforts": []
   },
   "gpt-5.3-codex": {
    "id": "gpt-5.3-codex",
@@ -900,7 +944,7 @@
   "gpt-5.4": {
    "id": "gpt-5.4",
    "input_cost_per_token": 2.5e-06,
-   "max_input_tokens": 1050000,
+   "max_input_tokens": 922000,
    "max_output_tokens": 128000,
    "mode": "chat",
    "output_cost_per_token": 1.5e-05,
@@ -955,7 +999,7 @@
   "gpt-5.5": {
    "id": "gpt-5.5",
    "input_cost_per_token": 5e-06,
-   "max_input_tokens": 1050000,
+   "max_input_tokens": 922000,
    "max_output_tokens": 128000,
    "mode": "chat",
    "output_cost_per_token": 3e-05,
@@ -1024,6 +1068,44 @@
     "xhigh"
    ]
   },
+  "gpt-6-luna": {
+   "id": "gpt-6-luna",
+   "input_cost_per_token": 1e-07,
+   "max_input_tokens": 922000,
+   "max_output_tokens": 128000,
+   "mode": "chat",
+   "output_cost_per_token": 5e-07,
+   "providers": [
+    "azure"
+   ],
+   "supported_reasoning_efforts": [
+    "none",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+   ]
+  },
+  "gpt-6-sol": {
+   "id": "gpt-6-sol",
+   "input_cost_per_token": 2e-06,
+   "max_input_tokens": 922000,
+   "max_output_tokens": 128000,
+   "mode": "chat",
+   "output_cost_per_token": 1e-05,
+   "providers": [
+    "azure"
+   ],
+   "supported_reasoning_efforts": [
+    "none",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+   ]
+  },
   "grok-4.6": {
    "id": "grok-4.6",
    "input_cost_per_token": 2e-06,
@@ -1038,7 +1120,7 @@
   "o1": {
    "id": "o1",
    "input_cost_per_token": 2.5e-06,
-   "max_input_tokens": 1050000,
+   "max_input_tokens": 922000,
    "max_output_tokens": 128000,
    "mode": "chat",
    "output_cost_per_token": 1.5e-05,
@@ -1075,7 +1157,7 @@
   "o1-preview": {
    "id": "o1-preview",
    "input_cost_per_token": 2.5e-06,
-   "max_input_tokens": 1050000,
+   "max_input_tokens": 922000,
    "max_output_tokens": 128000,
    "mode": "chat",
    "output_cost_per_token": 1.5e-05,
@@ -1094,7 +1176,7 @@
   "o3": {
    "id": "o3",
    "input_cost_per_token": 2.5e-06,
-   "max_input_tokens": 1050000,
+   "max_input_tokens": 922000,
    "max_output_tokens": 128000,
    "mode": "chat",
    "output_cost_per_token": 1.5e-05,
@@ -1148,6 +1230,17 @@
   },
   "qwen3.8-27b": {
    "id": "qwen3.8-27b",
+   "input_cost_per_token": 0,
+   "max_input_tokens": 262144,
+   "max_output_tokens": 128000,
+   "mode": "chat",
+   "output_cost_per_token": 0,
+   "providers": [
+    "openai"
+   ]
+  },
+  "qwen3.8-flash-next": {
+   "id": "qwen3.8-flash-next",
    "input_cost_per_token": 0,
    "max_input_tokens": 262144,
    "max_output_tokens": 128000,
