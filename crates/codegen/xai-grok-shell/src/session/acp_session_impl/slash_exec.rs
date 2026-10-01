@@ -144,8 +144,12 @@ impl SessionActor {
             }
             BuiltinAction::HooksAdd { path } => {
                 if path.is_empty() {
+                    let usage = format!(
+                        "Usage: /hooks add <path>\nProvide a path to a hook JSON file or directory under {home}/.",
+                        home = xai_dirs::display_grok_home_path("")
+                    );
                     self.send_host_turn_slash_command_output(
-                        "Usage: /hooks add <path>\nProvide a path to a hook JSON file or directory under ~/.grok/.",
+                        &usage,
                     )
                     .await;
                 } else {

@@ -189,17 +189,18 @@ fn discover_servers(cwd: &Path) -> (Vec<ConfigSourceStatus>, Vec<DiscoveredServe
     }
 
     let mut sources = Vec::new();
+    let user_config_label = xai_dirs::display_grok_home_path("config.toml");
 
     if user_config.is_file() {
         sources.push(ConfigSourceStatus {
-            path: "~/.grok/config.toml".to_string(),
+            path: user_config_label.clone(),
             status: ConfigSourceState::Found {
                 server_count: toml_counts.get(&user_config).copied().unwrap_or(0),
             },
         });
     } else {
         sources.push(ConfigSourceStatus {
-            path: "~/.grok/config.toml".to_string(),
+            path: user_config_label,
             status: ConfigSourceState::NotFound,
         });
     }

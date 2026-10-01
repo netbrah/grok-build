@@ -3792,7 +3792,7 @@ fn validate_hooks_path_rejects_outside_grok_home() {
     assert!(result.is_err());
     let msg = result.unwrap_err().to_string();
     assert!(
-            msg.contains("must be under ~/.grok/"),
+            msg.contains("must be under the grok home"),
             "should mention ~/.grok/ restriction, got: {msg}"
         );
 }
@@ -3804,7 +3804,7 @@ fn validate_hooks_path_rejects_traversal_attack() {
     assert!(result.is_err());
     let msg = result.unwrap_err().to_string();
     assert!(
-            msg.contains("must be under ~/.grok/"),
+            msg.contains("must be under the grok home"),
             "traversal should be rejected, got: {msg}"
         );
 }
