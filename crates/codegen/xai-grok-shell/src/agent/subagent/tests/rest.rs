@@ -2573,6 +2573,46 @@ async fn read_parent_sampling_config_fallback_resolves_compactions_remaining_fro
             "fallback path should also resolve compactions-remaining capability from the catalog"
         );
 }
+/// An EMPTY resolved subagent model must fall back to the parent model
+/// (non-empty), not emit `model=null` on the wire. Regression guard for the
+/// model=None funnel: the pre-fix fallback condition short-circuited on
+/// `!model_str.is_empty()`, so an empty resolved model bypassed the
+/// parent-model fallback entirely and reached the proxy as model=null.
+#[tokio::test]
+async fn empty_resolved_model_falls_back_to_parent_model() {
+    let mut models = indexmap::IndexMap::new();
+    models.insert("parent-model".to_string(), test_model_entry("parent-model"));
+    let mut ctx = ctx_with_toggle(HashMap::new());
+    ctx.model_id = acp::ModelId::new("parent-model");
+    ctx.parent_chat_state = None;
+    ctx.sampling_config.model = "parent-model".to_string();
+    ctx.available_models = models.clone();
+    ctx.models_manager = crate::agent::remote_config::ModelsManager::new(
+        None,
+        models,
+        acp::ModelId::new("parent-model"),
+        ctx.auth_manager.clone(),
+        crate::agent::config::Config::default(),
+    );
+
+    // The buggy channel state: a resolved config whose model is empty.
+    let mut resolved = ctx.sampling_config.clone();
+    resolved.model = String::new();
+    let mut resolved_id = acp::ModelId::new("");
+
+    apply_parent_model_fallback("test-subagent", &mut resolved, &mut resolved_id, &ctx).await;
+
+    assert_eq!(
+        resolved.model,
+        "parent-model",
+        "an empty resolved subagent model must fall back to the parent model, not stay empty"
+    );
+    assert_eq!(
+        resolved_id.0.as_ref(),
+        "parent-model",
+        "the parent-model fallback must also carry the parent model id"
+    );
+}
 /// Drive the real precedence path (`resolve_effective_model_config`, which `run_shell_child` calls).
 /// With both an explicit `runtime_override_model` and a `[subagents.models]` pin for the same agent present, the runtime override wins.
 /// With `None` (inherit) the pin wins, and an unknown override falls through to the pin.

@@ -921,6 +921,42 @@ async fn read_parent_sampling_config(
         .model_compaction_at_tokens(catalog_model_id.0.as_ref());
     (fallback, ctx.model_id.clone())
 }
+
+/// Apply the parent-model fallback when a subagent's resolved model is empty
+/// or not present in the available catalog. An empty or unresolvable slug
+/// can't route, so the child falls back to the parent model, which is always
+/// non-empty (the `/model` path fails closed). Extracted from
+/// `run_shell_child` so the fallback is unit-testable without spawning a
+/// child session.
+#[tracing::instrument(level = "debug", skip_all)]
+async fn apply_parent_model_fallback(
+    subagent_id: &str,
+    effective_sampling_config: &mut xai_grok_sampler::SamplerConfig,
+    effective_model_id: &mut acp::ModelId,
+    ctx: &SubagentSpawnContext,
+) {
+    let model_str = effective_sampling_config.model.as_str();
+    let model_needs_parent_fallback = model_str.is_empty()
+        || (!ctx.available_models.is_empty()
+            && !ctx.available_models.contains_key(model_str)
+            && !ctx
+                .available_models
+                .values()
+                .any(|e| e.info().has_model_id(model_str)));
+    if model_needs_parent_fallback {
+        let (parent_config, parent_mid) = read_parent_sampling_config(ctx).await;
+        tracing::warn!(
+            subagent_id = %subagent_id,
+            resolved_model = %model_str,
+            parent_model = %parent_config.model,
+            "Resolved subagent model empty or not in available models — \
+             falling back to parent model"
+        );
+        *effective_sampling_config = parent_config;
+        *effective_model_id = parent_mid;
+    }
+}
+
 /// `AuthType` for a subagent: BYOK gets `ApiKey` (don't overwrite the BYOK key).
 /// A session-based ACP method gets `SessionToken` (keep refresh wired); otherwise `ApiKey`.
 fn subagent_auth_type(

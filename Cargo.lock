@@ -14208,6 +14208,7 @@ dependencies = [
  "tracing-subscriber",
  "xai-acp-lib",
  "xai-crash-handler",
+ "xai-dirs",
  "xai-grok-active-sessions",
  "xai-grok-config",
  "xai-grok-extra-ca",
