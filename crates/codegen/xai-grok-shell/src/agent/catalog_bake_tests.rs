@@ -46,11 +46,9 @@ use crate::sampling::ApiBackend;
 /// (curated overlay rows only; the `bake` list is empty — grok-4.5 was
 /// cut); CTXWIN-1M-1M (apex-ayl.136, 2026-09-23) adds four 1M
 /// context-window twin rows (id = twin key, model = base wire slug,
-/// riding the base slug's generated caps): 8 base + 4 twin = 12.
-/// Drift is the gate's job, not a constant bump: a different model
-/// count fails the python suite's `generated: 76 models` check at
-/// exfil time.
-const BUNDLED_ROW_COUNT: usize = 12;
+/// riding the base slug's generated caps). The 2026-10-12 refresh
+/// upgrades Sol to 6.1 and adds Flash-Lite: nine bases plus four twins.
+const BUNDLED_ROW_COUNT: usize = 13;
 
 /// A synthetic prefetched (live) row: the proxy omitted `context_window`
 /// (the fetch hydration placeholder — seam-eligible for donor inheritance)
@@ -78,7 +76,7 @@ fn bundled_catalog_parses_rich_rows() {
     );
 
     // Overlay (O/H) values ride the rows — overlay wins over generated.
-    let sol = &entries["gpt-5.6-sol"].info;
+    let sol = &entries["gpt-6.1-sol"].info;
     assert_eq!(sol.api_backend, ApiBackend::Responses);
     assert!(sol.strict_responses_input, "sol: strict responses pin from the overlay");
     assert_eq!(sol.multi_agent_v2, Some(true), "sol: v2 multi-agent gate");
@@ -107,7 +105,7 @@ fn bundled_catalog_parses_rich_rows() {
     // ... while the generated output cap survives (the overlay is
     // C-class-free by design).
     assert_eq!(sol.max_completion_tokens, Some(128_000));
-    assert_eq!(sol.name.as_deref(), Some("GPT-5.6 Sol"), "sol: seed name migrated");
+    assert_eq!(sol.name.as_deref(), Some("GPT-6.1 Sol"), "sol: seed name migrated");
     assert_eq!(sol.auto_compact_threshold_percent, Some(80), "sol: seed compaction curation");
 
     // grok-4.6: the overlay cures what the old seed did not own —
@@ -161,6 +159,12 @@ fn bundled_catalog_parses_rich_rows() {
     assert_eq!(gem.model_family.as_deref(), Some("google"));
     assert_eq!(gem.context_window, NonZeroU64::new(1_048_576).unwrap());
     assert_eq!(gem.max_completion_tokens, Some(65_536));
+    let lite = &entries["gemini-3.5-flash-lite"].info;
+    assert_eq!(lite.api_backend, ApiBackend::Responses);
+    assert_eq!(lite.model_family.as_deref(), Some("google"));
+    assert_eq!(lite.context_window, NonZeroU64::new(1_048_576).unwrap());
+    assert_eq!(lite.max_completion_tokens, Some(65_536));
+    assert_eq!(lite.name.as_deref(), Some("Gemini 3.5 Flash-Lite"));
 }
 
 #[test]
@@ -172,45 +176,41 @@ fn pre_bake_seed_rows_keep_the_head_donor_contract() {
     // nothing).
     for key in PRE_BAKE_SEED_KEYS {
         match key {
-            "grok-4.5" => assert!(
+            "grok-4.5" | "gpt-5.6-sol" => assert!(
                 !entries.contains_key(key),
-                "{key}: cut from the zero-config menu (apex-ayl.129)"
+                "{key}: historical donor no longer ships in the curated menu"
             ),
             _ => assert!(entries.contains_key(key), "{key}: pre-bake key rides the catalog"),
         }
     }
-    // The donor fields (context_window / api_backend): grok-4.6's cw is
-    // the generated (proxy-truth) 524288 post the 2026-09-22 recapture
-    // (no curated overlay cw); sol's cw is the curated fleet window
-    // 262144 (v6 / apex-1k7: the overlay beats the generated 922000). A
-    // future curation drift that changes what a pre-bake row donates to
-    // a live row must fail here.
+    // Grok is the remaining historical donor. New Sol rows ride the
+    // curated fallback without changing the historical donation set.
     let donor_fields = |key: &str| {
         let info = &entries[key].info;
         (info.api_backend.clone(), info.context_window.get())
     };
     assert_eq!(donor_fields("grok-4.6"), (ApiBackend::Responses, 524_288));
-    assert_eq!(donor_fields("gpt-5.6-sol"), (ApiBackend::Responses, 262_144));
+    assert!(!PRE_BAKE_SEED_KEYS.contains(&"gpt-6.1-sol"), "new Sol is not a historical donor");
 }
 
 #[test]
 fn donor_map_is_pre_bake_seed_keys_only() {
     let mut prefetched = IndexMap::new();
-    prefetched.insert("gpt-5.6-sol".to_string(), live_row("gpt-5.6-sol"));
+    prefetched.insert("grok-4.6".to_string(), live_row("grok-4.6"));
     prefetched.insert("claude-sonnet-5".to_string(), live_row("claude-sonnet-5"));
     let resolved = resolve_model_list(&Config::default(), Some(prefetched));
 
-    // The pre-bake key donates the bundled row's values: the live sol row
-    // at the hydration placeholder inherits the curated fleet window
-    // cw 262144 (v6 / apex-1k7) + the responses wire.
-    let sol = &resolved["gpt-5.6-sol"];
+    // The pre-bake key donates the bundled row's values: the live Grok row
+    // at the hydration placeholder inherits the proxy window
+    // cw 524288 (v6 / apex-1k7) + the responses wire.
+    let grok = &resolved["grok-4.6"];
     assert_eq!(
-        sol.info.context_window,
-        NonZeroU64::new(262_144).unwrap(),
+        grok.info.context_window,
+        NonZeroU64::new(524_288).unwrap(),
         "pre-bake donor inherits the generated context_window"
     );
     assert_eq!(
-        sol.info.api_backend,
+        grok.info.api_backend,
         ApiBackend::Responses,
         "pre-bake donor inherits the api_backend"
     );
@@ -279,17 +279,17 @@ fn fallback_path_seams_run_on_all_bundled_rows() {
 /// rows — the `PRE_BAKE_SEED_KEYS` seam exemption is retired (operator
 /// ruling 2026-09-24: the mechanism is taken wholesale upon the feature
 /// gate). Under the retired exemption a no-endpoint env's
-/// `endpoints.default_env_key` (apex-deploy: the built-in CODEX -> APEX
-/// pair) silently skipped the pre-bake seed rows, so `gpt-5.6-sol`
+/// `endpoints.default_env_key` (apex-deploy: the APEX credential)
+/// silently skipped the pre-bake seed rows, so `gpt-5.6-sol`
 /// failed closed on model switch in the no-endpoint baked-catalog
 /// situation while `gpt-5.6-sol-1m` (non-pre-bake, fill-receiving)
 /// worked. The donor contract stays pre-bake-only (separate pin).
 #[test]
-fn fallback_path_seams_run_on_pre_bake_rows_too() {
+fn fallback_path_seams_run_on_current_sol_and_pre_bake_rows() {
     let mut cfg = Config::default();
     cfg.endpoints.default_env_key = Some(EnvKeys::single("PROXY_TEST_KEY"));
     let resolved = resolve_model_list(&cfg, None);
-    for key in ["gpt-5.6-sol", "grok-4.6"] {
+    for key in ["gpt-6.1-sol", "grok-4.6"] {
         let entry = resolved
             .get(key)
             .unwrap_or_else(|| panic!("{key} must ride the bundled fallback"));
