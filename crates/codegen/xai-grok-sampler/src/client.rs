@@ -199,7 +199,7 @@ fn normalize_response_event_for_dialect(
     if !event_type.starts_with("response.")
         || !matches!(
             dialect,
-            ResponsesWireDialect::Xai | ResponsesWireDialect::Codex
+            ResponsesWireDialect::Xai | ResponsesWireDialect::Codex | ResponsesWireDialect::Google
         )
     {
         return;
@@ -244,6 +244,11 @@ fn normalize_response_event_for_dialect(
                 .and_then(serde_json::Value::as_str)
                 == Some("reasoning_text")
                 && !part.contains_key("text")
+                // Google repairs an omitted text field, but must not erase a
+                // malformed supplied reasoning value. Legacy dialects retain
+                // their existing absent-field behavior.
+                && (dialect != ResponsesWireDialect::Google
+                    || part.get("reasoning").is_none_or(serde_json::Value::is_string))
             {
                 let text = part
                     .get("reasoning")
@@ -283,7 +288,7 @@ fn normalize_response_event_for_dialect(
             .or_insert_with(|| serde_json::json!({"type": "text"}));
     }
 
-    // Both compatible dialects may omit token-detail buckets from otherwise
+    // Compatible dialects may omit token-detail buckets from otherwise
     // complete usage. Populate only missing fields; supplied values (including
     // invalid nulls) remain untouched and therefore fail typed decoding.
     if let Some(usage) = response
@@ -770,7 +775,9 @@ fn replay_dialect_for(dialect: ResponsesWireDialect) -> xai_grok_sampling_types:
             xai_grok_sampling_types::ResponsesReplayDialect::Codex
         }
         ResponsesWireDialect::Xai => xai_grok_sampling_types::ResponsesReplayDialect::Xai,
-        ResponsesWireDialect::Strict => xai_grok_sampling_types::ResponsesReplayDialect::Other,
+        ResponsesWireDialect::Strict | ResponsesWireDialect::Google => {
+            xai_grok_sampling_types::ResponsesReplayDialect::Other
+        }
     }
 }
 
@@ -5864,10 +5871,73 @@ mod tests {
     }
 
     #[test]
+    fn google_decoder_accepts_recorded_gemini_proxy_stream() {
+        let dialect = responses_wire_dialect_for_model_family(Some("google"));
+        let data = include_str!("../tests/fixtures/gemini_proxy_responses.sse");
+        let mut answer = String::new();
+        let mut completed = false;
+        for line in data.lines().filter_map(|line| line.strip_prefix("data: ")) {
+            if line == "[DONE]" {
+                continue;
+            }
+            let decoded = decode_responses_sse_frame_for_model(
+                "", line, dialect, "gemini-3.5-flash-lite",
+            ).expect("Google proxy frame must parse without sequence_number");
+            match decoded {
+                ResponsesStreamItem::Event(rs::ResponseStreamEvent::ResponseOutputTextDelta(event)) => {
+                    answer.push_str(&event.delta);
+                }
+                ResponsesStreamItem::Event(rs::ResponseStreamEvent::ResponseCompleted(event)) => {
+                    completed = true;
+                    assert_eq!(event.response.model, "gemini-3.5-flash-lite");
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(answer, "ACK");
+        assert!(completed, "recorded stream must reach completion");
+        assert_eq!(replay_dialect_for(dialect), xai_grok_sampling_types::ResponsesReplayDialect::Other);
+        let reasoning = decode_responses_sse_frame(
+            "",
+            r#"{"type":"response.content_part.done","item_id":"rs_fixture","output_index":0,"content_index":0,"part":{"type":"reasoning_text","reasoning":"thinking"}}"#,
+            dialect,
+        ).expect("Google reasoning parts use the gateway repair");
+        let ResponsesStreamItem::Event(rs::ResponseStreamEvent::ResponseContentPartDone(event)) = reasoning else {
+            panic!("expected a reasoning content part");
+        };
+        assert!(matches!(event.part, rs::OutputContent::ReasoningText(rs::ReasoningTextContent { text }) if text == "thinking"));
+        for malformed in [
+            r#"{"type":"response.future_semantic_event","sequence_number":9}"#,
+            r#"{"type":"response.output_text.delta","sequence_number":9}"#,
+            r#"{"type":"error","code":"server_error","message":"boom","param":null}"#,
+        ] {
+            assert!(matches!(
+                decode_responses_sse_frame("", malformed, dialect),
+                Err(SamplingError::Serialization(_))
+            ), "Google compatibility must not swallow invalid frames");
+        }
+    }
+
+    #[test]
+    fn google_decoder_rejects_non_string_reasoning_alias() {
+        let dialect = responses_wire_dialect_for_model_family(Some("google"));
+        for alias in ["null", "42", "{}"] {
+            let data = format!(
+                r#"{{"type":"response.content_part.done","item_id":"rs_fixture","output_index":0,"content_index":0,"part":{{"type":"reasoning_text","reasoning":{alias}}}}}"#,
+            );
+            assert!(matches!(
+                decode_responses_sse_frame("", &data, dialect),
+                Err(SamplingError::Serialization(_))
+            ), "Google must reject a malformed supplied reasoning field");
+        }
+    }
+
+    #[test]
     fn all_decoders_reject_missing_or_invalid_sequence_number_on_error_events() {
         for dialect in [
             ResponsesWireDialect::Xai,
             ResponsesWireDialect::Codex,
+            ResponsesWireDialect::Google,
             ResponsesWireDialect::Strict,
         ] {
             for data in [
@@ -5889,6 +5959,7 @@ mod tests {
         for dialect in [
             ResponsesWireDialect::Xai,
             ResponsesWireDialect::Codex,
+            ResponsesWireDialect::Google,
             ResponsesWireDialect::Strict,
         ] {
             let decoded = decode_responses_sse_frame(
@@ -6036,6 +6107,7 @@ mod tests {
         for dialect in [
             ResponsesWireDialect::Xai,
             ResponsesWireDialect::Codex,
+            ResponsesWireDialect::Google,
             ResponsesWireDialect::Strict,
         ] {
             let decoded = decode_responses_sse_frame(
@@ -6052,7 +6124,7 @@ mod tests {
 
     #[test]
     fn decoder_preserves_supplied_sequence_number_for_compatible_dialects() {
-        for dialect in [ResponsesWireDialect::Xai, ResponsesWireDialect::Codex] {
+        for dialect in [ResponsesWireDialect::Xai, ResponsesWireDialect::Codex, ResponsesWireDialect::Google] {
             let decoded = decode_responses_sse_frame(
                 "",
                 r#"{"type":"response.output_text.delta","sequence_number":42,"item_id":"item_test","output_index":0,"content_index":0,"delta":"OK","logprobs":[]}"#,

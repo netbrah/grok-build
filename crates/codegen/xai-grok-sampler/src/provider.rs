@@ -88,6 +88,9 @@ pub(crate) enum ResponsesWireDialect {
     /// Codex Responses permits sparse lifecycle envelopes and ignores future
     /// top-level event types as liveness-only frames.
     Codex,
+    /// Google's Responses proxy omits sequence and reasoning-part fields.
+    /// Unknown semantic events remain fatal, and replay stays provider-neutral.
+    Google,
     /// No compatibility normalization beyond recognized auxiliary frames.
     Strict,
 }
@@ -98,6 +101,7 @@ pub(crate) fn responses_wire_dialect_for_model_family(
     match model_family {
         Some(family) if family.eq_ignore_ascii_case("codex") => ResponsesWireDialect::Codex,
         Some(family) if family.eq_ignore_ascii_case("xai") => ResponsesWireDialect::Xai,
+        Some(family) if family.eq_ignore_ascii_case("google") => ResponsesWireDialect::Google,
         // Existing uncatalogued/default configurations are xAI-native.
         None => ResponsesWireDialect::Xai,
         Some(_) => ResponsesWireDialect::Strict,
@@ -503,6 +507,10 @@ mod tests {
         assert_eq!(
             responses_wire_dialect_for_model_family(Some("xai")),
             ResponsesWireDialect::Xai
+        );
+        assert_eq!(
+            responses_wire_dialect_for_model_family(Some("GOOGLE")),
+            ResponsesWireDialect::Google
         );
         assert_eq!(
             responses_wire_dialect_for_model_family(None),

@@ -241,4 +241,74 @@ if [[ ! -x "$_apx_binary" ]]; then
     exit 1
 fi
 
+# Keep the homes separate while exposing the extracted APEX docs to Grok.
+# The subshell releases the filesystem lock before the binary is executed.
+_apx_prepare_docs_link() (
+    local grok_home="$HOME/.grok" docs="$HOME/.grok/docs"
+    local target="$GROK_HOME/docs" backup='' was_empty=false
+
+    if ! command -v flock >/dev/null 2>&1; then
+        printf 'apexai: docs link setup skipped; flock is unavailable\n' >&2
+        return 0
+    fi
+    if ! { exec 9>>"$GROK_HOME/.docs-link.lock"; } || ! flock -w 5 9; then
+        printf 'apexai: docs link setup skipped; another launch may be updating it\n' >&2
+        return 0
+    fi
+    if [[ -L "$grok_home" || ( -e "$grok_home" && ! -d "$grok_home" ) ]]; then
+        printf 'apexai: preserving existing %s; docs link setup skipped\n' "$grok_home" >&2
+        return 0
+    fi
+    if ! mkdir -p "$grok_home" "$target"; then
+        printf 'apexai: docs link setup skipped; docs directory is unavailable\n' >&2
+        return 0
+    fi
+    if [[ -L "$docs" ]]; then
+        [[ "$(readlink "$docs")" == "$target" ]] && return 0
+        printf 'apexai: preserving existing docs link at %s\n' "$docs" >&2
+        return 0
+    fi
+    if [[ -e "$docs" && ! -d "$docs" ]]; then
+        printf 'apexai: preserving existing docs file at %s\n' "$docs" >&2
+        return 0
+    fi
+    [[ -d "$docs" && "$docs" -ef "$target" ]] && return 0
+
+    if [[ -d "$docs" ]]; then
+        if rmdir "$docs" 2>/dev/null; then
+            was_empty=true
+        else
+            backup=$(mktemp -d "$grok_home/docs.before-apexai.XXXXXXXX") || {
+                printf 'apexai: cannot save previous docs; leaving them in place\n' >&2
+                return 0
+            }
+            if ! mv -T -n -- "$docs" "$backup/docs"; then
+                rmdir "$backup" 2>/dev/null || true
+                printf 'apexai: cannot save previous docs; leaving them in place\n' >&2
+                return 0
+            fi
+        fi
+    fi
+    # -T prevents ln from placing a link inside a directory created concurrently.
+    if ! ln -sT -- "$target" "$docs"; then
+        if [[ -n "$backup" ]]; then
+            mv -T -n -- "$backup/docs" "$docs" || true
+            if [[ -e "$backup/docs" || -L "$backup/docs" ]]; then
+                printf 'apexai: previous docs remain saved at %s/docs\n' "$backup" >&2
+            else
+                rmdir "$backup" 2>/dev/null || true
+            fi
+        elif "$was_empty"; then
+            mkdir "$docs" 2>/dev/null || true
+        fi
+        printf 'apexai: could not create docs link; continuing with existing docs\n' >&2
+        return 0
+    fi
+    if [[ -n "$backup" ]]; then
+        printf 'apexai: saved previous docs at %s/docs\n' "$backup" >&2
+    fi
+)
+_apx_prepare_docs_link
+unset -f _apx_prepare_docs_link
+
 exec "$_apx_binary" "$@"
