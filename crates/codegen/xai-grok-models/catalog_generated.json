@@ -1,14 +1,14 @@
 {
  "capture_note": "3 calls total (all-or-nothing). /v1/model/info ?model= parameter is a verified no-op on this deployment (all deployments returned regardless); single liveness call only, never a per-model loop.",
- "deployment_count": 171,
+ "deployment_count": 176,
  "endpoints": [
   "/model_group/info",
   "/v1/models",
   "/v1/model/info"
  ],
- "generated_at": "2026-10-01T08:25:45.716729+00:00",
+ "generated_at": "2026-10-12T18:43:29.686931+00:00",
  "groups_missing": [],
- "model_count": 81,
+ "model_count": 85,
  "models": {
   "Qwen3-Embedding-8B": {
    "id": "Qwen3-Embedding-8B",
@@ -64,11 +64,11 @@
   },
   "claude-opus-4-5": {
    "id": "claude-opus-4-5",
-   "input_cost_per_token": 5e-06,
+   "input_cost_per_token": 4e-06,
    "max_input_tokens": 1000000,
    "max_output_tokens": 128000,
    "mode": "chat",
-   "output_cost_per_token": 2.5e-05,
+   "output_cost_per_token": 2e-05,
    "providers": [
     "vertex_ai"
    ],
@@ -84,11 +84,11 @@
   },
   "claude-opus-4-6": {
    "id": "claude-opus-4-6",
-   "input_cost_per_token": 5e-06,
+   "input_cost_per_token": 4e-06,
    "max_input_tokens": 1000000,
    "max_output_tokens": 128000,
    "mode": "chat",
-   "output_cost_per_token": 2.5e-05,
+   "output_cost_per_token": 2e-05,
    "providers": [
     "vertex_ai"
    ],
@@ -104,11 +104,11 @@
   },
   "claude-opus-4-7": {
    "id": "claude-opus-4-7",
-   "input_cost_per_token": 5e-06,
+   "input_cost_per_token": 4e-06,
    "max_input_tokens": 1000000,
    "max_output_tokens": 128000,
    "mode": "chat",
-   "output_cost_per_token": 2.5e-05,
+   "output_cost_per_token": 2e-05,
    "providers": [
     "vertex_ai"
    ],
@@ -124,11 +124,11 @@
   },
   "claude-opus-4-8": {
    "id": "claude-opus-4-8",
-   "input_cost_per_token": 5e-06,
+   "input_cost_per_token": 4e-06,
    "max_input_tokens": 1000000,
    "max_output_tokens": 128000,
    "mode": "chat",
-   "output_cost_per_token": 2.5e-05,
+   "output_cost_per_token": 2e-05,
    "providers": [
     "vertex_ai"
    ],
@@ -144,11 +144,11 @@
   },
   "claude-opus-4.5": {
    "id": "claude-opus-4.5",
-   "input_cost_per_token": 5e-06,
+   "input_cost_per_token": 4e-06,
    "max_input_tokens": 1000000,
    "max_output_tokens": 128000,
    "mode": "chat",
-   "output_cost_per_token": 2.5e-05,
+   "output_cost_per_token": 2e-05,
    "providers": [
     "vertex_ai"
    ],
@@ -164,11 +164,11 @@
   },
   "claude-opus-4.6": {
    "id": "claude-opus-4.6",
-   "input_cost_per_token": 5e-06,
+   "input_cost_per_token": 4e-06,
    "max_input_tokens": 1000000,
    "max_output_tokens": 128000,
    "mode": "chat",
-   "output_cost_per_token": 2.5e-05,
+   "output_cost_per_token": 2e-05,
    "providers": [
     "vertex_ai"
    ],
@@ -184,11 +184,11 @@
   },
   "claude-opus-4.7": {
    "id": "claude-opus-4.7",
-   "input_cost_per_token": 5e-06,
+   "input_cost_per_token": 4e-06,
    "max_input_tokens": 1000000,
    "max_output_tokens": 128000,
    "mode": "chat",
-   "output_cost_per_token": 2.5e-05,
+   "output_cost_per_token": 2e-05,
    "providers": [
     "vertex_ai"
    ],
@@ -204,11 +204,11 @@
   },
   "claude-opus-4.8": {
    "id": "claude-opus-4.8",
-   "input_cost_per_token": 5e-06,
+   "input_cost_per_token": 4e-06,
    "max_input_tokens": 1000000,
    "max_output_tokens": 128000,
    "mode": "chat",
-   "output_cost_per_token": 2.5e-05,
+   "output_cost_per_token": 2e-05,
    "providers": [
     "vertex_ai"
    ],
@@ -224,11 +224,11 @@
   },
   "claude-opus-5": {
    "id": "claude-opus-5",
-   "input_cost_per_token": 5e-06,
+   "input_cost_per_token": 4e-06,
    "max_input_tokens": 1000000,
    "max_output_tokens": 128000,
    "mode": "chat",
-   "output_cost_per_token": 2.5e-05,
+   "output_cost_per_token": 2e-05,
    "providers": [
     "vertex_ai"
    ],
@@ -364,6 +364,46 @@
   },
   "claude-sonnet-5": {
    "id": "claude-sonnet-5",
+   "input_cost_per_token": 2e-06,
+   "max_input_tokens": 1000000,
+   "max_output_tokens": 128000,
+   "mode": "chat",
+   "output_cost_per_token": 1e-05,
+   "providers": [
+    "vertex_ai"
+   ],
+   "supported_reasoning_efforts": [
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+   ]
+  },
+  "claude-sonnet-5-5": {
+   "id": "claude-sonnet-5-5",
+   "input_cost_per_token": 2e-06,
+   "max_input_tokens": 1000000,
+   "max_output_tokens": 128000,
+   "mode": "chat",
+   "output_cost_per_token": 1e-05,
+   "providers": [
+    "vertex_ai"
+   ],
+   "supported_reasoning_efforts": [
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+   ]
+  },
+  "claude-sonnet-5.5": {
+   "id": "claude-sonnet-5.5",
    "input_cost_per_token": 2e-06,
    "max_input_tokens": 1000000,
    "max_output_tokens": 128000,
@@ -1106,8 +1146,38 @@
     "max"
    ]
   },
+  "gpt-6.1-sol": {
+   "id": "gpt-6.1-sol",
+   "input_cost_per_token": 2e-06,
+   "max_input_tokens": 922000,
+   "max_output_tokens": 128000,
+   "mode": "chat",
+   "output_cost_per_token": 1e-05,
+   "providers": [
+    "azure"
+   ],
+   "supported_reasoning_efforts": [
+    "none",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+   ]
+  },
   "grok-4.6": {
    "id": "grok-4.6",
+   "input_cost_per_token": 2e-06,
+   "max_input_tokens": 524288,
+   "max_output_tokens": 524288,
+   "mode": "chat",
+   "output_cost_per_token": 6e-06,
+   "providers": [
+    "vertex_ai"
+   ]
+  },
+  "grok-4.7": {
+   "id": "grok-4.7",
    "input_cost_per_token": 2e-06,
    "max_input_tokens": 524288,
    "max_output_tokens": 524288,
@@ -1253,7 +1323,7 @@
   "text-embedding-3-large": {
    "id": "text-embedding-3-large",
    "input_cost_per_token": 1.3e-07,
-   "max_input_tokens": 8191,
+   "max_input_tokens": 8192,
    "mode": "embedding",
    "output_cost_per_token": 0,
    "providers": [
@@ -1264,7 +1334,7 @@
   "text-embedding-3-small": {
    "id": "text-embedding-3-small",
    "input_cost_per_token": 2e-08,
-   "max_input_tokens": 8191,
+   "max_input_tokens": 8192,
    "mode": "embedding",
    "output_cost_per_token": 0,
    "providers": [
@@ -1275,7 +1345,7 @@
   "text-embedding-ada-002": {
    "id": "text-embedding-ada-002",
    "input_cost_per_token": 2e-08,
-   "max_input_tokens": 8191,
+   "max_input_tokens": 8192,
    "mode": "embedding",
    "output_cost_per_token": 0,
    "providers": [

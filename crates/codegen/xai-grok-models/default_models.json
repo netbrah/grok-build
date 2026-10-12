@@ -267,6 +267,52 @@
    "system_prompt_label": "Gemini 3.1 Pro Preview"
   },
   {
+   "id": "gemini-3.5-flash-lite",
+   "model": "gemini-3.5-flash-lite",
+   "context_window": 1048576,
+   "max_completion_tokens": 65536,
+   "api_backend": "responses",
+   "auto_compact_threshold_percent": 80,
+   "cache_ttl": null,
+   "compaction_at_tokens": true,
+   "compactions_remaining": 1,
+   "extra_headers": {},
+   "model_family": "google",
+   "multi_agent_v2": false,
+   "name": "Gemini 3.5 Flash-Lite",
+   "reasoning_effort": "medium",
+   "reasoning_efforts": [
+    {
+     "id": "low",
+     "value": "low",
+     "label": "Low Effort",
+     "default": false
+    },
+    {
+     "id": "medium",
+     "value": "medium",
+     "label": "Medium Effort",
+     "default": true
+    },
+    {
+     "id": "high",
+     "value": "high",
+     "label": "High Effort",
+     "default": false
+    },
+    {
+     "id": "ultra",
+     "value": "ultra",
+     "label": "Ultra Effort",
+     "default": false
+    }
+   ],
+   "strict_responses_input": false,
+   "supports_backend_search": false,
+   "supports_reasoning_effort": true,
+   "system_prompt_label": "Gemini 3.5 Flash-Lite"
+  },
+  {
    "id": "gemini-3.8-flash",
    "model": "gemini-3.8-flash",
    "context_window": 1048576,
@@ -469,8 +515,8 @@
    "system_prompt_label": "GPT-6 Luna"
   },
   {
-   "id": "gpt-6-sol",
-   "model": "gpt-6-sol",
+   "id": "gpt-6.1-sol",
+   "model": "gpt-6.1-sol",
    "context_window": 262144,
    "max_completion_tokens": 128000,
    "api_backend": "responses",
@@ -482,7 +528,7 @@
    "extra_headers": {},
    "model_family": "codex",
    "multi_agent_v2": true,
-   "name": "GPT-6 Sol",
+   "name": "GPT-6.1 Sol",
    "reasoning_effort": "low",
    "reasoning_efforts": [
     {
@@ -519,11 +565,11 @@
    "strict_responses_input": true,
    "supports_backend_search": false,
    "supports_reasoning_effort": true,
-   "system_prompt_label": "GPT-6 Sol"
+   "system_prompt_label": "GPT-6.1 Sol"
   },
   {
-   "id": "gpt-6-sol-1m",
-   "model": "gpt-6-sol",
+   "id": "gpt-6.1-sol-1m",
+   "model": "gpt-6.1-sol",
    "context_window": 1048576,
    "max_completion_tokens": 128000,
    "api_backend": "responses",
@@ -535,7 +581,7 @@
    "extra_headers": {},
    "model_family": "codex",
    "multi_agent_v2": true,
-   "name": "GPT-6 Sol (1M)",
+   "name": "GPT-6.1 Sol (1M)",
    "reasoning_effort": "low",
    "reasoning_efforts": [
     {
@@ -572,7 +618,7 @@
    "strict_responses_input": true,
    "supports_backend_search": false,
    "supports_reasoning_effort": true,
-   "system_prompt_label": "GPT-6 Sol"
+   "system_prompt_label": "GPT-6.1 Sol"
   },
   {
    "id": "grok-4.6",

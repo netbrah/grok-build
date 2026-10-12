@@ -421,8 +421,8 @@ def test_d_committed_artifacts():
     gen = json.load(open(os.path.join(MODELS_DIR, "catalog_generated.json")))
     ov = json.load(open(os.path.join(MODELS_DIR, "catalog_overlay.json")))
     merged = json.load(open(os.path.join(MODELS_DIR, "default_models.json")))
-    check("generated: 76 models",
-          gen["model_count"] == 76 and len(gen["models"]) == 76)
+    check("generated: 85 models (2026-10-12 proxy capture)",
+          gen["model_count"] == 85 and len(gen["models"]) == 85)
     # D1 upstream shape: four role pins + a models array.
     check("merged carries the four role pins",
           all(merged.get(p) == "gpt-5.6-terra" for p in
@@ -431,30 +431,29 @@ def test_d_committed_artifacts():
     check("merged models is an array", isinstance(rows, list))
     by_id = {r["id"]: r for r in rows}
     # apex-ayl.136 (CTXWIN-1M-1M): the menu is now 8 base rows + 4
-    # 1M-twin rows (claude-opus-5-1m / claude-sonnet-5-1m /
-    # gpt-5.6-sol-1m / gpt-5.6-terra-1m) — 12 merged rows.
-    check("12 merged rows (the 8-row curated menu, apex-ayl.129, + the "
-          "four 1M twin rows, apex-ayl.136)",
-          len(rows) == 12, f"got {len(rows)}")
+    # 1M-twin rows; the 2026-10-12 refresh adds Flash-Lite and upgrades
+    # Sol to 6.1: nine base models plus four twins = 13 merged rows.
+    check("13 merged rows (nine base models and four 1M twins)",
+          len(rows) == 13, f"got {len(rows)}")
     check("row set = bake_row_ids (F1 product ruling ∪ twin rows: the "
           "curated menu rides; unlisted/skipped on-proxy models do not)",
           set(by_id) == gate.bake_row_ids(gen["models"], ov["models"],
                                           ov.get("bake", [])))
     check("twin rows ride: id = row key, model = base wire slug",
-          by_id["claude-opus-5-1m"]["model"] == "claude-opus-5"
+          by_id["claude-opus-5.5-1m"]["model"] == "claude-opus-5.5"
           and by_id["claude-sonnet-5-1m"]["model"] == "claude-sonnet-5"
-          and by_id["gpt-5.6-sol-1m"]["model"] == "gpt-5.6-sol"
+          and by_id["gpt-6.1-sol-1m"]["model"] == "gpt-6.1-sol"
           and by_id["gpt-5.6-terra-1m"]["model"] == "gpt-5.6-terra")
     check("twin rows carry the curated fleet window (v6 / apex-1k7: "
           "1048576; the 1M pair is only meaningful if the windows "
           "differ; mct stays the generated proxy truth 128000)",
-          by_id["claude-opus-5-1m"]["context_window"] == 1048576
+          by_id["claude-opus-5.5-1m"]["context_window"] == 1048576
           and by_id["claude-sonnet-5-1m"]["context_window"] == 1048576
-          and by_id["gpt-5.6-sol-1m"]["context_window"] == 1048576
+          and by_id["gpt-6.1-sol-1m"]["context_window"] == 1048576
           and by_id["gpt-5.6-terra-1m"]["context_window"] == 1048576
           and all(by_id[t]["max_completion_tokens"] == 128000
-                  for t in ("claude-opus-5-1m", "claude-sonnet-5-1m",
-                            "gpt-5.6-sol-1m", "gpt-5.6-terra-1m")))
+                  for t in ("claude-opus-5.5-1m", "claude-sonnet-5-1m",
+                            "gpt-6.1-sol-1m", "gpt-5.6-terra-1m")))
     check("rows sorted by id", [r["id"] for r in rows] == sorted(by_id))
     check("gemma-4-31b absent from the menu (its overlay row was cut "
           "with the 8-row curation)",
@@ -494,7 +493,7 @@ def test_d_committed_artifacts():
           "overlay row and the bake-list entry are gone)",
           "grok-4.5" not in by_id
           and "grok-4.5" not in set(ov["models"]) | set(ov.get("bake", [])))
-    sol = by_id["gpt-5.6-sol"]
+    sol = by_id["gpt-6.1-sol"]
     check("sol: cw 262144 from the curated overlay (v6 / apex-1k7: the "
           "fleet runtime window beats the generated 922000 — the baked "
           "no-endpoint tier is the fleet's only config surface)",
@@ -503,7 +502,7 @@ def test_d_committed_artifacts():
           "(apex-1k7: sol/opus 262144, terra/sonnet 500000)",
           by_id["gpt-5.6-terra"]["context_window"] == 500000
           and by_id["claude-sonnet-5"]["context_window"] == 500000
-          and by_id["claude-opus-5"]["context_window"] == 262144)
+          and by_id["claude-opus-5.5"]["context_window"] == 262144)
     check("sol: generated mct 128000 survives",
           sol["max_completion_tokens"] == 128000)
     check("sol: overlay menu wins (5 items, no xhigh)",
@@ -525,6 +524,17 @@ def test_d_committed_artifacts():
     check("gemini 3.8-flash: responses + google",
           by_id["gemini-3.8-flash"]["api_backend"] == "responses"
           and by_id["gemini-3.8-flash"]["model_family"] == "google")
+    check("Flash-Lite: google Responses, proxy caps, medium default, full effort menu",
+          by_id["gemini-3.5-flash-lite"]["api_backend"] == "responses"
+          and by_id["gemini-3.5-flash-lite"]["model_family"] == "google"
+          and by_id["gemini-3.5-flash-lite"]["context_window"] == 1048576
+          and by_id["gemini-3.5-flash-lite"]["max_completion_tokens"] == 65536
+          and by_id["gemini-3.5-flash-lite"]["reasoning_effort"] == "medium"
+          and [m["value"] for m in by_id["gemini-3.5-flash-lite"]["reasoning_efforts"]]
+              == ["low", "medium", "high", "ultra"])
+    check("old Sol rows retired and existing Luna preserved",
+          "gpt-6-sol" not in by_id and "gpt-6-sol-1m" not in by_id
+          and "gpt-6-luna" in by_id)
     check("xai frontier grok-4.6: responses + xai",
           by_id["grok-4.6"]["api_backend"] == "responses"
           and by_id["grok-4.6"]["model_family"] == "xai")
@@ -564,8 +574,8 @@ def test_d_committed_artifacts():
         last = proc.stderr.splitlines()[-1] if proc.stderr else ""
         check("F1 baseline invariant: the exact baseline OK line",
               last.startswith(
-                  "OK merged=12 overlay_entries=12 schema_errors=0 warns=0 "
-                  "drift=curated:8/skipped:68/unlisted:0/removed:0/"
+                  "OK merged=13 overlay_entries=13 schema_errors=0 warns=0 "
+                  "drift=curated:9/skipped:76/unlisted:0/removed:0/"
                   "skip_stale:0 out="),
               last)
         with open(os.path.join(MODELS_DIR, "default_models.json"), "rb") as f:
@@ -576,9 +586,8 @@ def test_d_committed_artifacts():
               "committed default_models.json (cmp)",
               baked == committed,
               f"baked={len(baked)}B committed={len(committed)}B")
-        check("F1 baseline invariant: merged row count is 12 (8 base + 4 "
-              "twin rows, apex-ayl.136)",
-              len(json.load(open(base_out))["models"]) == 12)
+        check("F1 baseline invariant: merged row count is 13 (nine base + four twins)",
+              len(json.load(open(base_out))["models"]) == 13)
     # v4: the drift report bakes with every bake (committed alongside).
     drift_p = os.path.join(MODELS_DIR, "catalog_drift_report.json")
     check("drift report committed with the bake", os.path.isfile(drift_p))
@@ -1176,10 +1185,10 @@ def test_m_effort_advisory():
     finally:
         os.path.isfile = real_isfile
     check("discover_digest -> (None, searched) when nothing is found",
-          found is None and len(searched) >= 4, str(searched))
-    check("searched order: worktree, main checkout, upstream plans root, ~/.grok",
-          any("/wt/grok-build-responses/grok/" in c for c in searched)
-          and any(c.startswith(os.path.expanduser("~/.grok/")) for c in searched[-1:]),
+          found is None and len(searched) >= 3, str(searched))
+    check("searched order: current checkout first, ~/.grok last",
+          searched[0] == os.path.join(ROOT, "grok", "plans", "model", "data", "catalog-digest.json")
+          and searched[-1].startswith(os.path.expanduser("~/.grok/")),
           str(searched))
     # unit: the report builder records the graceful skip
     cls = {"curated": ["m1"], "skipped": [], "new_unlisted": [],
