@@ -570,16 +570,12 @@ impl Default for EndpointsConfig {
             #[cfg(not(feature = "apex-deploy"))]
             default_env_key: None,
             // ZC-APEX-FEATURE-1 (apex-ayl.127): the built-in default env
-            // key for the APEX zero-config deploy build — legacy priority
-            // (CODEX first, APEX second), so existing CODEX-named
-            // deployments keep working and zero-config users set only
-            // APEX_LLM_PROXY_KEY. Per-field layering: any config/managed
+            // key for the APEX zero-config deploy build. Other harness keys
+            // must not shadow the fleet credential (apex-1r8.12).
+            // Per-field layering: any config/managed
             // `default_env_key` still wins (deep merge over this base).
             #[cfg(feature = "apex-deploy")]
-            default_env_key: Some(EnvKeys::new([
-                "CODEX_LLM_PROXY_KEY",
-                "APEX_LLM_PROXY_KEY",
-            ])),
+            default_env_key: Some(EnvKeys::single("APEX_LLM_PROXY_KEY")),
             default_context_window: None,
             default_model_family: None,
             default_agent_type: None,
@@ -3613,7 +3609,7 @@ fn fill_from_endpoint_defaults(entry: &mut ModelEntry, endpoints: &EndpointsConf
 /// they are the ONLY donors for prefetched rows. ZC-PREBAKE-SEAM-1
 /// (apex-b0f, operator ruling 2026-09-24): the resolution-seam
 /// exemption is RETIRED — the row-aware seams run on every bundled row,
-/// so the apex-deploy built-in `default_env_key` (CODEX -> APEX pair)
+/// so the apex-deploy built-in `default_env_key` (APEX fleet credential)
 /// reaches `gpt-5.6-sol` and no no-endpoint model switch fails closed
 /// while its non-pre-bake sibling (`gpt-5.6-sol-1m`) works. Every other
 /// bundled row is a generated+overlay addition — fallback + drift
