@@ -1,0 +1,19 @@
+data: {"type":"response.created","response":{"id":"resp_gemini_fixture","created_at":0,"model":"gemini-3.5-flash-lite","object":"response","output":[],"parallel_tool_calls":true,"tool_choice":"auto","tools":[],"top_p":1.0,"reasoning":{"effort":null,"summary":null},"status":"in_progress","store":true},"model":"gemini-3.5-flash-lite"}
+
+data: {"type":"response.in_progress","response":{"id":"resp_gemini_fixture","created_at":0,"model":"gemini-3.5-flash-lite","object":"response","output":[],"parallel_tool_calls":true,"tool_choice":"auto","tools":[],"top_p":1.0,"reasoning":{"effort":null,"summary":null},"status":"in_progress","store":true},"model":"gemini-3.5-flash-lite"}
+
+data: {"type":"response.output_item.added","output_index":0,"item":{"id":"msg_gemini_fixture","type":"message","role":"assistant","status":"in_progress","content":[]},"model":"gemini-3.5-flash-lite"}
+
+data: {"type":"response.content_part.added","item_id":"msg_gemini_fixture","output_index":0,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]},"model":"gemini-3.5-flash-lite"}
+
+data: {"type":"response.output_text.delta","item_id":"msg_gemini_fixture","output_index":0,"content_index":0,"delta":"ACK","model":"gemini-3.5-flash-lite"}
+
+data: {"type":"response.output_text.done","item_id":"msg_gemini_fixture","output_index":0,"content_index":0,"text":"ACK","model":"gemini-3.5-flash-lite"}
+
+data: {"type":"response.content_part.done","item_id":"msg_gemini_fixture","output_index":0,"content_index":0,"part":{"type":"output_text","text":"ACK","annotations":[]},"model":"gemini-3.5-flash-lite"}
+
+data: {"type":"response.output_item.done","output_index":0,"sequence_number":1,"item":{"id":"msg_gemini_fixture","status":"completed","type":"message","role":"assistant","content":[{"type":"output_text","text":"ACK","annotations":[]}]},"model":"gemini-3.5-flash-lite"}
+
+data: {"type":"response.completed","response":{"id":"resp_gemini_fixture","created_at":0,"metadata":{},"model":"gemini-3.5-flash-lite","object":"response","output":[{"type":"message","id":"msg_gemini_fixture","status":"completed","role":"assistant","content":[{"type":"output_text","text":"ACK","annotations":[]}]}],"parallel_tool_calls":false,"temperature":0.0,"tool_choice":"auto","tools":[],"status":"completed","text":{},"usage":{"input_tokens":5,"input_tokens_details":{"cached_tokens":0,"text_tokens":5},"output_tokens":88,"output_tokens_details":{"reasoning_tokens":87,"text_tokens":1},"total_tokens":93,"cost":0.00022150000000000004},"provider_specific_fields":{"traffic_type":"ON_DEMAND","thought_signatures":["synthetic-thought-signature"]}},"model":"gemini-3.5-flash-lite"}
+
+data: [DONE]
