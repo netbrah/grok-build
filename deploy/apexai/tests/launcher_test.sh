@@ -76,6 +76,9 @@ capture=${APEXAI_TEST_CAPTURE:?}
     printf 'GROK_CLIENT_NAME=%s\n' "${GROK_CLIENT_NAME:-}"
     printf 'GROK_CLIENT_VERSION=%s\n' "${GROK_CLIENT_VERSION:-}"
     printf 'XAI_API_KEY=%s\n' "${XAI_API_KEY:-}"
+    printf 'APEX_UA=%s\n' "${APEX_UA:-}"
+    printf 'APEX_LLM_PROXY_KEY=%s\n' "${APEX_LLM_PROXY_KEY:-}"
+    printf 'CODEX_LLM_PROXY_KEY=%s\n' "${CODEX_LLM_PROXY_KEY:-}"
     printf 'APEX_MCP_PREDECODED=%s\n' "${APEX_MCP_PREDECODED:-}"
     printf 'CIT_MCP_BIN=%s\n' "${CIT_MCP_BIN:-}"
     printf 'JIRA_TOKEN=%s\n' "${JIRA_TOKEN:-}"
@@ -106,8 +109,11 @@ EOF
 
 ln -s "$deployment/apexai.sh" "$tmp_root/apexai"
 run_output="$tmp_root/run-output"
+env -u GROK_XAI_API_BASE_URL -u GROK_CLIENT_NAME -u GROK_CLIENT_VERSION \
+    -u XAI_API_KEY -u APEX_UA \
 HOME="$fake_home" \
 APEX_LLM_PROXY_KEY= \
+CODEX_LLM_PROXY_KEY=unrelated-codex-key \
 JIRA_TOKEN= \
 CONFLUENCE_TOKEN= \
 CONFLUENCE_USERNAME= \
@@ -125,10 +131,13 @@ APEXAI_SKIP_KEY_VALIDATE=1 \
 
 assert_file_contains "$capture/env" "GROK_HOME=$fake_home/.apexai"
 assert_file_contains "$capture/env" "GROK_MANAGED_CONFIG_PATH=$deployment/managed_config.toml"
-assert_file_contains "$capture/env" 'GROK_XAI_API_BASE_URL=https://llm-proxy-api.ai.eng.netapp.com/v1'
-assert_file_contains "$capture/env" 'GROK_CLIENT_NAME=Apex'
-assert_file_contains "$capture/env" 'GROK_CLIENT_VERSION=apexai'
-assert_file_contains "$capture/env" 'XAI_API_KEY=fake-proxy-key'
+assert_file_contains "$capture/env" 'GROK_XAI_API_BASE_URL='
+assert_file_contains "$capture/env" 'GROK_CLIENT_NAME='
+assert_file_contains "$capture/env" 'GROK_CLIENT_VERSION='
+assert_file_contains "$capture/env" 'XAI_API_KEY='
+assert_file_contains "$capture/env" 'APEX_UA='
+assert_file_contains "$capture/env" 'APEX_LLM_PROXY_KEY=fake-proxy-key'
+assert_file_contains "$capture/env" 'CODEX_LLM_PROXY_KEY=unrelated-codex-key'
 assert_file_contains "$capture/env" 'APEX_MCP_PREDECODED=1'
 assert_file_contains "$capture/env" 'CIT_MCP_BIN=/fleet/bin/cit-mcp'
 assert_file_contains "$capture/env" 'JIRA_TOKEN=fake-jira-token'
@@ -142,6 +151,24 @@ assert_file_contains "$capture/env" "SSL_CERT_FILE=$apex_root/ca-bundle.pem"
 
 printf '%s\n' '--alpha' 'two words' > "$tmp_root/expected-args"
 cmp -s "$tmp_root/expected-args" "$capture/args" || fail 'launcher did not preserve argv'
+
+HOME="$fake_home" \
+GROK_XAI_API_BASE_URL=https://user.example.test/v1 \
+GROK_CLIENT_NAME=user-client \
+GROK_CLIENT_VERSION=user-version \
+XAI_API_KEY=unrelated-user-key \
+APEX_UA=false \
+APEX_LLM_PROXY_KEY=fake-proxy-key \
+APEXAI_SHARED_APEX_ROOT="$apex_root" \
+APEXAI_TEST_CAPTURE="$capture" \
+APEXAI_SKIP_KEY_VALIDATE=1 \
+    "$tmp_root/apexai" >"$run_output" 2>&1
+assert_file_contains "$capture/env" 'GROK_XAI_API_BASE_URL=https://user.example.test/v1'
+assert_file_contains "$capture/env" 'GROK_CLIENT_NAME=user-client'
+assert_file_contains "$capture/env" 'GROK_CLIENT_VERSION=user-version'
+assert_file_contains "$capture/env" 'XAI_API_KEY=unrelated-user-key'
+assert_file_contains "$capture/env" 'APEX_UA=false'
+assert_file_contains "$capture/env" 'APEX_LLM_PROXY_KEY=fake-proxy-key'
 
 validation_home="$tmp_root/validation-home"
 fake_bin="$tmp_root/fake-bin"
@@ -168,7 +195,7 @@ if ! HOME="$validation_home" \
     fail 'launcher did not recover a stale proxy key from ~/.bashrc'
 fi
 [[ -f "$capture/invoked" ]] || fail 'fleet binary was not invoked after proxy-key refresh'
-assert_file_contains "$capture/env" 'XAI_API_KEY=fresh-proxy-key'
+assert_file_contains "$capture/env" 'APEX_LLM_PROXY_KEY=fresh-proxy-key'
 grep -Fq 'refreshed stale APEX_LLM_PROXY_KEY from ~/.bashrc' "$tmp_root/key-refresh-output" \
     || fail 'launcher did not report the proxy-key refresh'
 [[ -f "$validation_home/.apexai/.llm-key-validated" ]] \
