@@ -228,11 +228,8 @@ export NO_PROXY=$_apx_no_proxy
 export no_proxy=$_apx_no_proxy
 
 export GROK_MANAGED_CONFIG_PATH="$_apx_root/managed_config.toml"
-export GROK_XAI_API_BASE_URL=https://llm-proxy-api.ai.eng.netapp.com/v1
-export GROK_CLIENT_NAME=Apex
-export GROK_CLIENT_VERSION=apexai
-export XAI_API_KEY=$APEX_LLM_PROXY_KEY
-export APEX_UA=true
+# The apex-deploy binary supplies the proxy endpoint, APEX credential default,
+# and fleet User-Agent. Preserve explicit environment overrides from the user.
 
 _apx_binary=$_apx_root/bin/apexai
 if [[ ! -r "$GROK_MANAGED_CONFIG_PATH" ]]; then

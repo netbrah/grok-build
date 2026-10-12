@@ -3307,7 +3307,7 @@ fn e2e_user_overrides_default_model_with_api_key() {
     assert_eq!(model.info.base_url, "https://my-proxy.example.com/v1");
     assert_eq!(model.api_key.as_deref(), Some("my-custom-api-key"));
     // ZC-APEX-FEATURE-1 (apex-ayl.127): under `apex-deploy` the built-in
-    // default_env_key (legacy CODEX -> APEX priority) fills the hydrated
+    // default_env_key (APEX fleet credential) fills the hydrated
     // default row via the endpoint-defaults seam; stock stays env_key-less.
     // The user's own api_key still wins at resolve time in both builds
     // (asserted below).
@@ -3319,7 +3319,7 @@ fn e2e_user_overrides_default_model_with_api_key() {
     {
         assert_eq!(
             model.env_key.as_ref().map(EnvKeys::names),
-            Some(vec!["CODEX_LLM_PROXY_KEY", "APEX_LLM_PROXY_KEY"])
+            Some(vec!["APEX_LLM_PROXY_KEY"])
         );
     }
     let sampling = resolve_sampling(model, Some("session-token"));
@@ -9185,7 +9185,7 @@ fn p1_route_matrix_endpoints_defaults_serde() {
         Config::new_from_toml_cfg(&toml::from_str("").unwrap()).expect("empty config should parse");
     assert!(cfg.endpoints.default_api_backend.is_none());
     // ZC-APEX-FEATURE-1 (apex-ayl.127): under `apex-deploy` the built-in
-    // default_env_key is CODEX (legacy) -> APEX; stock stays `None`.
+    // default_env_key is the APEX fleet credential; stock stays `None`.
     #[cfg(not(feature = "apex-deploy"))]
     {
         assert!(cfg.endpoints.default_env_key.is_none());
@@ -9194,7 +9194,7 @@ fn p1_route_matrix_endpoints_defaults_serde() {
     {
         assert_eq!(
             cfg.endpoints.default_env_key.as_ref().map(EnvKeys::names),
-            Some(vec!["CODEX_LLM_PROXY_KEY", "APEX_LLM_PROXY_KEY"])
+            Some(vec!["APEX_LLM_PROXY_KEY"])
         );
     }
     assert!(cfg.endpoints.default_context_window.is_none());
@@ -10429,8 +10429,78 @@ mod zc_apex_feature {
         .collect()
     }
 
+    #[test]
+    #[serial]
+    fn zc_apex_baked_rows_use_apex_key_with_conflicting_legacy_keys() {
+        let _guards = zero_config_env();
+        let _apex = EnvGuard::set("APEX_LLM_PROXY_KEY", "apex-fleet-key");
+        let _codex = EnvGuard::set("CODEX_LLM_PROXY_KEY", "stale-codex-key");
+        let _xai = EnvGuard::set("XAI_API_KEY", "unrelated-xai-key");
+        let _legacy = EnvGuard::set("GROK_CODE_XAI_API_KEY", "unrelated-legacy-key");
+        let cfg = Config::new_from_toml_cfg(&toml::Value::Table(Default::default()))
+            .expect("empty config should parse");
+        let models = resolve_model_list(&cfg, None);
+        assert!(!models.is_empty(), "the baked catalog must be exercised");
+        for (id, model) in &models {
+            assert_eq!(
+                resolve_credentials(model, None).api_key.as_deref(),
+                Some("apex-fleet-key"),
+                "baked row {id} must use the APEX key despite other credentials"
+            );
+            assert_eq!(
+                model.env_key.as_ref().map(EnvKeys::names),
+                Some(vec!["APEX_LLM_PROXY_KEY"]),
+                "baked row {id} must bind only the APEX default key"
+            );
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn zc_apex_codex_key_is_not_a_builtin_credential() {
+        let _guards = zero_config_env();
+        let _codex = EnvGuard::set("CODEX_LLM_PROXY_KEY", "codex-only-key");
+        let cfg = Config::new_from_toml_cfg(&toml::Value::Table(Default::default()))
+            .expect("empty config should parse");
+        let models = resolve_model_list(&cfg, None);
+        assert!(!models.is_empty(), "the baked catalog must be exercised");
+        for (id, model) in &models {
+            assert!(
+                resolve_credentials(model, None).api_key.is_none(),
+                "baked row {id} must not silently authenticate with the CODEX key"
+            );
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn zc_apex_explicit_codex_env_key_override_still_works() {
+        let _guards = zero_config_env();
+        let _apex = EnvGuard::set("APEX_LLM_PROXY_KEY", "apex-fleet-key");
+        let _codex = EnvGuard::set("CODEX_LLM_PROXY_KEY", "configured-codex-key");
+        let raw: toml::Value = toml::from_str(
+            r#"
+                [model."explicit-proxy-model"]
+                model = "explicit-proxy-model"
+                base_url = "https://enterprise.example.com/v1"
+                env_key = "CODEX_LLM_PROXY_KEY"
+            "#,
+        )
+        .unwrap();
+        let cfg = Config::new_from_toml_cfg(&raw).expect("config should parse");
+        let models = resolve_model_list(&cfg, None);
+        let model = models
+            .get("explicit-proxy-model")
+            .expect("configured model");
+        assert_eq!(
+            resolve_credentials(model, None).api_key.as_deref(),
+            Some("configured-codex-key"),
+            "an explicitly configured credential must retain precedence"
+        );
+    }
+
     /// S-a: NO config.toml at all — built-ins apply (base = Netapp LLM
-    /// proxy, env keys CODEX -> APEX), and with ONLY `APEX_LLM_PROXY_KEY`
+    /// proxy, env key APEX), and with ONLY `APEX_LLM_PROXY_KEY`
     /// set, `resolve_credentials` succeeds via the no-config fall-through
     /// (`read_xai_api_key_env` arm 3).
     #[test]
@@ -10446,8 +10516,8 @@ mod zc_apex_feature {
         );
         assert_eq!(
             cfg.endpoints.default_env_key.as_ref().map(EnvKeys::names),
-            Some(vec!["CODEX_LLM_PROXY_KEY", "APEX_LLM_PROXY_KEY"]),
-            "no-config built-in env keys must be CODEX (legacy) first, APEX second"
+            Some(vec!["APEX_LLM_PROXY_KEY"]),
+            "no-config built-in env key must be the APEX fleet credential"
         );
 
         let models = resolve_model_list(&cfg, None);
@@ -10509,7 +10579,7 @@ mod zc_apex_feature {
         );
         assert_eq!(
             cfg.endpoints.default_env_key.as_ref().map(EnvKeys::names),
-            Some(vec!["CODEX_LLM_PROXY_KEY", "APEX_LLM_PROXY_KEY"]),
+            Some(vec!["APEX_LLM_PROXY_KEY"]),
             "an unrelated partial [endpoints] table must not displace the built-in env keys"
         );
     }

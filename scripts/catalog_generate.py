@@ -28,8 +28,8 @@ bare hex) and ANY hit aborts before the artifact is written.
 
 Usage (from the worktree root, or anywhere — paths are CWD-independent
 unless overridden):
-  CODEX_LLM_PROXY_KEY=<key> scripts/catalog_generate.py
-  CODEX_LLM_PROXY_KEY=<key> scripts/catalog_generate.py \
+  APEX_LLM_PROXY_KEY=<key> scripts/catalog_generate.py
+  APEX_LLM_PROXY_KEY=<key> scripts/catalog_generate.py \
       --out crates/codegen/xai-grok-models/catalog_generated.json
 
 Exit codes: 0 = ok; 2 = secret-sweep hit (artifact NOT written);
@@ -48,7 +48,7 @@ import urllib.parse
 import urllib.request
 
 DEFAULT_BASE = "https://llm-proxy-api.ai.eng.netapp.com"
-DEFAULT_KEY_ENV = "CODEX_LLM_PROXY_KEY"
+DEFAULT_KEY_ENV = "APEX_LLM_PROXY_KEY"
 SCHEMA_VERSION = 1
 
 KEY_PATTERNS = [

@@ -11,8 +11,7 @@ dhat-heap = ["dep:dhat"]
 # OFF by default; stock/dogfood builds stay byte-identical in behavior.
 # Under this feature the built-in defaults ship the Netapp LLM proxy
 # (cli-chat-proxy base repoint), `remote_fetch = false`, and the
-# `[endpoints] default_env_key` built-in
-# `["CODEX_LLM_PROXY_KEY", "APEX_LLM_PROXY_KEY"]`, so a bare binary with
+# `[endpoints] default_env_key = "APEX_LLM_PROXY_KEY"`, so a bare binary with
 # only `APEX_LLM_PROXY_KEY` in env is fully operational. No new deps.
 # UA-DEFAULT-1 (apex-ayl.126.3): forwards to `xai-grok-http/apex-deploy` so
 # the wire User-Agent defaults to the Apex form (proxy application gate);
