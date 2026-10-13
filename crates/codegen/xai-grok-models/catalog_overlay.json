@@ -300,12 +300,12 @@
    "reason": "Retired Sol generation; the curated menu uses GPT-6.1 Sol."
   },
   {
-   "model": "claude-sonnet-5.5",
-   "reason": "New Sonnet generation outside this approved GPT/Gemini catalog refresh."
+   "model": "claude-sonnet-5",
+   "reason": "Legacy alias of Sonnet 5.5; the curated menu uses claude-sonnet-5.5."
   },
   {
    "model": "claude-sonnet-5-5",
-   "reason": "Alias of new Sonnet generation outside this approved GPT/Gemini refresh."
+   "reason": "Alternate Sonnet 5.5 alias; the curated menu uses claude-sonnet-5.5."
   },
   {
    "model": "grok-4.7",
@@ -416,12 +416,12 @@
    "reasoning_effort": "medium",
    "model": "claude-opus-5.5"
   },
-  "claude-sonnet-5": {
+  "claude-sonnet-5.5": {
    "api_backend": "messages",
    "model_family": "anthropic",
    "context_window": 500000,
-   "name": "Claude Sonnet 5",
-   "system_prompt_label": "Claude Sonnet 5",
+   "name": "Claude Sonnet 5.5",
+   "system_prompt_label": "Claude Sonnet 5.5",
    "cache_ttl": "1h",
    "multi_agent_v2": true,
    "supports_backend_search": false,
@@ -467,12 +467,12 @@
    "supports_reasoning_effort": true,
    "reasoning_effort": "medium"
   },
-  "claude-sonnet-5-1m": {
+  "claude-sonnet-5.5-1m": {
    "api_backend": "messages",
    "model_family": "anthropic",
    "context_window": 1048576,
-   "name": "Claude Sonnet 5 (1M)",
-   "system_prompt_label": "Claude Sonnet 5",
+   "name": "Claude Sonnet 5.5 (1M)",
+   "system_prompt_label": "Claude Sonnet 5.5",
    "cache_ttl": "1h",
    "multi_agent_v2": true,
    "supports_backend_search": false,
@@ -517,7 +517,7 @@
    ],
    "supports_reasoning_effort": true,
    "reasoning_effort": "medium",
-   "model": "claude-sonnet-5"
+   "model": "claude-sonnet-5.5"
   },
   "gemini-3.1-pro-preview": {
    "api_backend": "responses",

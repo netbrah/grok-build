@@ -7841,10 +7841,10 @@ fn offline_resolution_keeps_bundled_extra_headers_intact() {
     let (cfg, resolved) = resolve_models_from_toml("", None);
     let seed = default_model_entries(&cfg.endpoints);
     for key in [
-        "claude-sonnet-5",
-        "claude-sonnet-5-1m",
-        "claude-opus-5",
-        "claude-opus-5-1m",
+        "claude-sonnet-5.5",
+        "claude-sonnet-5.5-1m",
+        "claude-opus-5.5",
+        "claude-opus-5.5-1m",
     ] {
         let seed_row = seed.get(key).expect("bundled row must exist: {key}");
         let resolved_row =

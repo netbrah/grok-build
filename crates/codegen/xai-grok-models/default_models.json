@@ -113,8 +113,8 @@
    "system_prompt_label": "Claude Opus 5.5"
   },
   {
-   "id": "claude-sonnet-5",
-   "model": "claude-sonnet-5",
+   "id": "claude-sonnet-5.5",
+   "model": "claude-sonnet-5.5",
    "context_window": 500000,
    "max_completion_tokens": 128000,
    "api_backend": "messages",
@@ -127,7 +127,7 @@
    },
    "model_family": "anthropic",
    "multi_agent_v2": true,
-   "name": "Claude Sonnet 5",
+   "name": "Claude Sonnet 5.5",
    "reasoning_effort": "medium",
    "reasoning_efforts": [
     {
@@ -164,11 +164,11 @@
    "strict_responses_input": false,
    "supports_backend_search": false,
    "supports_reasoning_effort": true,
-   "system_prompt_label": "Claude Sonnet 5"
+   "system_prompt_label": "Claude Sonnet 5.5"
   },
   {
-   "id": "claude-sonnet-5-1m",
-   "model": "claude-sonnet-5",
+   "id": "claude-sonnet-5.5-1m",
+   "model": "claude-sonnet-5.5",
    "context_window": 1048576,
    "max_completion_tokens": 128000,
    "api_backend": "messages",
@@ -181,7 +181,7 @@
    },
    "model_family": "anthropic",
    "multi_agent_v2": true,
-   "name": "Claude Sonnet 5 (1M)",
+   "name": "Claude Sonnet 5.5 (1M)",
    "reasoning_effort": "medium",
    "reasoning_efforts": [
     {
@@ -218,7 +218,7 @@
    "strict_responses_input": false,
    "supports_backend_search": false,
    "supports_reasoning_effort": true,
-   "system_prompt_label": "Claude Sonnet 5"
+   "system_prompt_label": "Claude Sonnet 5.5"
   },
   {
    "id": "gemini-3.1-pro-preview",
