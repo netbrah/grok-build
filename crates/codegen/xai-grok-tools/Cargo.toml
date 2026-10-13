@@ -128,6 +128,7 @@ zstd = { workspace = true }
 workspace = true
 
 [features]
+apex-deploy = []
 default-bazel = ["serde"]
 default = ["serde"]
 serde = []

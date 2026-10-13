@@ -35,7 +35,7 @@ xai-tool-types.workspace = true
 [features]
 default = []
 default-bazel = []
-apex-deploy = []
+apex-deploy = ["xai-grok-tools/apex-deploy"]
 
 [dev-dependencies]
 tempfile = { workspace = true }

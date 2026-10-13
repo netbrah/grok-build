@@ -1875,6 +1875,11 @@ pub(super) async fn run_session(
                                 child_tool_projection::ChildToolProjection::VerbatimMirror,
                                 |name| bridge.tool_kind(name),
                             );
+                            #[cfg(feature = "apex-deploy")]
+                            let specs = child_tool_projection::apex_fork_tool_snapshot(
+                                specs,
+                                |name| bridge.tool_kind(name),
+                            );
                             let _ = respond_to.send(specs);
                         }
                         SessionCommand::SetClientHooks { hooks } => {

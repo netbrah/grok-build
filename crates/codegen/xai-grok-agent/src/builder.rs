@@ -619,6 +619,12 @@ impl AgentBuilder {
                 definition.name
             )));
         }
+        // Restore MCP access for narrow/rebuilt APEX children before explicit
+        // author/session filters; those filters remain authoritative below.
+        #[cfg(feature = "apex-deploy")]
+        if self.prompt_audience == PromptAudience::Subagent {
+            crate::config::ensure_apex_mcp_gateway_tools(&mut tool_config);
+        }
         let is_parent_grok_build = matches!(
             definition.builtin_name,
             Some(
@@ -1930,6 +1936,116 @@ mod tests {
         .into_iter()
         .map(|definition| definition.function.name)
         .collect()
+    }
+    #[cfg(feature = "apex-deploy")]
+    #[tokio::test]
+    async fn apex_subagents_receive_only_missing_mcp_gateways() {
+        use crate::prompt::context::PromptAudience;
+        use xai_grok_tools::computer::local::LocalTerminalBackend;
+        use xai_grok_tools::notification::ToolNotificationHandle;
+        async fn names(definition: AgentDefinition, audience: PromptAudience) -> Vec<String> {
+            AgentBuilder::new(
+                std::env::temp_dir(),
+                Arc::new(LocalTerminalBackend::new()),
+                ToolNotificationHandle::noop(),
+            )
+            .from_definition(definition)
+            .with_subagents_enabled(true)
+            .with_background_workflows_enabled(true)
+            .with_ask_user_question_enabled(true)
+            .with_active_agent_messages_enabled(true)
+            .with_prompt_audience(audience)
+            .build()
+            .await
+            .expect("agent should build")
+            .tool_definitions()
+            .await
+            .into_iter()
+            .map(|definition| definition.function.name)
+            .collect()
+        }
+        let mut custom = AgentDefinition::general_purpose();
+        custom.tool_config.tools =
+            vec![(&xai_grok_tools::implementations::grok_build::ReadFileTool).into()];
+        custom.inject_default_tools = false;
+        custom.tools = vec!["Read".into()];
+        custom.disallowed_tools = vec!["Agent".into()];
+        for definition in [
+            AgentDefinition::general_purpose(),
+            AgentDefinition::explore(),
+            AgentDefinition::plan(),
+            custom,
+        ] {
+            let label = definition.name.clone();
+            let actual = names(definition, PromptAudience::Subagent).await;
+            for name in ["search_tool", "use_tool"] {
+                assert!(
+                    actual.iter().any(|tool| tool == name),
+                    "{label} lost {name}; actual={actual:?}"
+                );
+            }
+            for excluded in [
+                "workflow",
+                "ask_user_question",
+                "send_feedback",
+                "send_subagent_message",
+                "list_agents",
+            ] {
+                assert!(
+                    !actual.iter().any(|tool| tool == excluded),
+                    "{label} added {excluded}; actual={actual:?}"
+                );
+            }
+            let unique: std::collections::HashSet<&String> = actual.iter().collect();
+            assert_eq!(
+                unique.len(),
+                actual.len(),
+                "duplicate tool names in {label}"
+            );
+        }
+    }
+    #[cfg(feature = "apex-deploy")]
+    #[tokio::test]
+    async fn apex_child_mcp_gateways_honor_explicit_tool_filters() {
+        use crate::prompt::context::PromptAudience;
+        use xai_grok_tools::computer::local::LocalTerminalBackend;
+        use xai_grok_tools::notification::ToolNotificationHandle;
+        for session_filter in [false, true] {
+            let mut definition = AgentDefinition::general_purpose();
+            definition.tool_config.tools =
+                vec![(&xai_grok_tools::implementations::grok_build::ReadFileTool).into()];
+            definition.inject_default_tools = false;
+            definition.tools = vec!["Read".into()];
+            if session_filter {
+                definition.session_tools_allowlist =
+                    Some(vec!["read_file".into(), "search_tool".into()]);
+                definition.session_tools_denylist = Some(vec!["use_tool".into()]);
+            } else {
+                definition.disallowed_tools = vec!["use_tool".into()];
+            }
+            let agent = AgentBuilder::new(
+                std::env::temp_dir(),
+                Arc::new(LocalTerminalBackend::new()),
+                ToolNotificationHandle::noop(),
+            )
+            .from_definition(definition)
+            .with_prompt_audience(PromptAudience::Subagent)
+            .build()
+            .await
+            .unwrap();
+            let mut names: Vec<_> = agent
+                .tool_definitions()
+                .await
+                .into_iter()
+                .map(|tool| tool.function.name)
+                .collect();
+            names.sort();
+            assert_eq!(
+                names,
+                ["read_file", "search_tool"],
+                "session_filter={session_filter}"
+            );
+        }
     }
     #[tokio::test]
     async fn top_level_session_still_receives_workflow() {

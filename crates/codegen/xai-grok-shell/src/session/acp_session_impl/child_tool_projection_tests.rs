@@ -1,5 +1,111 @@
 use super::*;
 
+#[cfg(feature = "apex-deploy")]
+#[test]
+fn apex_fork_snapshot_removes_renamed_denied_gateways() {
+    let ordinary = specs();
+    let gateways = vec![
+        tool("discover_mcp", Some("discover"), serde_json::json!({})),
+        tool("invoke_mcp", Some("invoke"), serde_json::json!({})),
+    ];
+    let parent_kinds = |name: &str| match name {
+        "discover_mcp" => Some(ToolKind::SearchTool),
+        "invoke_mcp" => Some(ToolKind::UseTool),
+        _ => None,
+    };
+    let mut parent = ordinary.clone();
+    parent.extend(gateways.clone());
+    let captured = apex_fork_tool_snapshot(parent, parent_kinds);
+    // The child no longer knows the renamed gateways after explicit denies.
+    let projected = restore_apex_mcp_gateway_specs(captured, &[], |_| None);
+    assert_eq!(
+        serde_json::to_vec(&projected).unwrap(),
+        serde_json::to_vec(&ordinary).unwrap()
+    );
+
+    // A gateways-only parent contributes zero non-MCP specs. Restore only child
+    // gateways, even when the rebuilt child definition contains ordinary tools.
+    let captured = apex_fork_tool_snapshot(gateways, parent_kinds);
+    assert!(captured.is_empty());
+    let available = vec![
+        tool("search_tool", None, serde_json::json!({})),
+        tool("use_tool", None, serde_json::json!({})),
+        tool("run_terminal_command", None, serde_json::json!({})),
+        tool("list_agents", None, serde_json::json!({})),
+    ];
+    let projected = restore_apex_mcp_gateway_specs(captured, &available, |_| None);
+    assert_eq!(
+        projected
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        ["search_tool", "use_tool"]
+    );
+}
+
+#[cfg(feature = "apex-deploy")]
+#[test]
+fn apex_fork_restores_only_mcp_gateways_exposed_by_child_bridge() {
+    let parent = specs();
+    let available = vec![
+        tool("read_file", Some("new description"), serde_json::json!({})),
+        tool(
+            "search_tool",
+            Some("discover MCP"),
+            serde_json::json!({"required": ["query"]}),
+        ),
+        tool(
+            "use_tool",
+            Some("call MCP"),
+            serde_json::json!({"required": ["tool_name", "tool_input"]}),
+        ),
+        tool(
+            "run_terminal_command",
+            Some("execute"),
+            serde_json::json!({}),
+        ),
+        tool("list_agents", Some("list"), serde_json::json!({})),
+    ];
+    let kinds = |name: &str| match name {
+        "search_tool" => Some(ToolKind::SearchTool),
+        "use_tool" => Some(ToolKind::UseTool),
+        _ => None,
+    };
+    let projected = restore_apex_mcp_gateway_specs(parent.clone(), &available, kinds);
+    assert_eq!(
+        serde_json::to_vec(&projected[..parent.len()]).unwrap(),
+        serde_json::to_vec(&parent).unwrap()
+    );
+    assert_eq!(
+        projected
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "read_file",
+            "relay_to_subagent",
+            "grep",
+            "search_tool",
+            "use_tool"
+        ]
+    );
+    let again = restore_apex_mcp_gateway_specs(projected.clone(), &available, kinds);
+    assert_eq!(
+        serde_json::to_vec(&again).unwrap(),
+        serde_json::to_vec(&projected).unwrap()
+    );
+
+    // Explicit child denies stay effective even when the parent had the tool.
+    let filtered = restore_apex_mcp_gateway_specs(projected, &available[..2], kinds);
+    assert_eq!(
+        filtered
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        ["read_file", "relay_to_subagent", "grep", "search_tool"]
+    );
+}
+
 fn tool(name: &str, description: Option<&str>, parameters: serde_json::Value) -> ToolSpec {
     ToolSpec {
         name: name.into(),
@@ -223,18 +329,19 @@ fn v2_collaboration_tools_survive_child_projection() {
             "wait_agent",
             "interrupt_agent",
         ];
-        (V2.contains(&name) || name == "relay_to_subagent")
-            .then_some(ToolKind::ActiveAgentMessage)
+        (V2.contains(&name) || name == "relay_to_subagent").then_some(ToolKind::ActiveAgentMessage)
     };
 
     for projection in [
         ChildToolProjection::Rebuilt,
         ChildToolProjection::VerbatimMirror,
     ] {
-        let projected =
-            child_safe_tool_specs(parent.clone(), projection, &v2_kind_for_name);
+        let projected = child_safe_tool_specs(parent.clone(), projection, &v2_kind_for_name);
         assert_eq!(
-            projected.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            projected
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
             vec![
                 "read_file",
                 "send_message",
