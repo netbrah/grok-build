@@ -15,9 +15,11 @@ instruction. The existing fleet rule already specified the APEX identity.
 The `apex-deploy` feature supplies an explicit Git attribution instruction
 through built-in prompt composition. The fleet shell forwards the feature
 to the agent crate. Primary, subagent, apply-patch, and compact prompts carry
-the same identity. Stock builds and caller-supplied full/custom prompts keep
-their existing behavior. Other co-authors are retained; the APEX trailer is
-included once. Existing commit history is preserved.
+the same identity. Stock builds keep their existing behavior. Initial
+full/custom prompt rendering preserves the caller's prompt; sessions that
+switch to the built-in compact prompt receive the APEX instruction.
+Other co-authors are retained; the APEX trailer is included once. Existing
+commit history is preserved.
 
 Validation covers built-in and custom prompt rendering with and without the
 deployment feature, then actual harness-authored commits in temporary homes
