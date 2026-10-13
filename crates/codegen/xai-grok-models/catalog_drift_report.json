@@ -1,6 +1,6 @@
 {
  "schema_version": 1,
- "generated_at": "2026-10-12T19:11:44Z",
+ "generated_at": "2026-10-13T18:32:33Z",
  "gate": "scripts/catalog_gate.py (apex-ayl.128 ZC-SUBSET-DRIFT-1)",
  "inputs": {
   "generated": {
@@ -10,7 +10,7 @@
   "overlay": "/x/eng/ai_engineering/APEX/grok-build/crates/codegen/xai-grok-models/catalog_overlay.json",
   "schema": "/x/eng/ai_engineering/APEX/grok-build/crates/codegen/xai-grok-shell/config.schema.json",
   "digest": {
-   "path": "/tmp/apex-catalog-refresh-kl761epr/catalog-digest.json",
+   "path": "/tmp/apex-subagent-tools-1r8-15-m4cy5v8l/catalog-digest.json",
    "captured_at": "2026-10-12T18:43:29.686931+00:00"
   }
  },
@@ -27,7 +27,7 @@
  "classification": {
   "curated": [
    "claude-opus-5.5",
-   "claude-sonnet-5",
+   "claude-sonnet-5.5",
    "gemini-3.1-pro-preview",
    "gemini-3.5-flash-lite",
    "gemini-3.8-flash",
@@ -114,12 +114,12 @@
     "reason": "superseded \u2014 frontier row kept"
    },
    {
-    "model": "claude-sonnet-5-5",
-    "reason": "Alias of new Sonnet generation outside this approved GPT/Gemini refresh."
+    "model": "claude-sonnet-5",
+    "reason": "Legacy alias of Sonnet 5.5; the curated menu uses claude-sonnet-5.5."
    },
    {
-    "model": "claude-sonnet-5.5",
-    "reason": "New Sonnet generation outside this approved GPT/Gemini catalog refresh."
+    "model": "claude-sonnet-5-5",
+    "reason": "Alternate Sonnet 5.5 alias; the curated menu uses claude-sonnet-5.5."
    },
    {
     "model": "gemini-3-flash-preview",
@@ -349,7 +349,7 @@
  },
  "effort_advisory": {
   "status": "ok",
-  "source": "/tmp/apex-catalog-refresh-kl761epr/catalog-digest.json",
+  "source": "/tmp/apex-subagent-tools-1r8-15-m4cy5v8l/catalog-digest.json",
   "skip_reason": null,
   "advisories": [
    {
@@ -377,7 +377,7 @@
     "curated_only": []
    },
    {
-    "model": "claude-sonnet-5",
+    "model": "claude-sonnet-5.5",
     "live_hint": [
      "high",
      "low",

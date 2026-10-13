@@ -130,7 +130,7 @@ fn bundled_catalog_parses_rich_rows() {
 
     // Anthropic pinned to messages + 1h cache + family — never left to
     // inference.
-    let sonnet5 = &entries["claude-sonnet-5"].info;
+    let sonnet5 = &entries["claude-sonnet-5.5"].info;
     assert_eq!(sonnet5.api_backend, ApiBackend::Messages);
     assert_eq!(sonnet5.cache_ttl.as_deref(), Some("1h"));
     assert_eq!(sonnet5.multi_agent_v2, Some(true));
@@ -197,7 +197,7 @@ fn pre_bake_seed_rows_keep_the_head_donor_contract() {
 fn donor_map_is_pre_bake_seed_keys_only() {
     let mut prefetched = IndexMap::new();
     prefetched.insert("grok-4.6".to_string(), live_row("grok-4.6"));
-    prefetched.insert("claude-sonnet-5".to_string(), live_row("claude-sonnet-5"));
+    prefetched.insert("claude-sonnet-5.5".to_string(), live_row("claude-sonnet-5.5"));
     let resolved = resolve_model_list(&Config::default(), Some(prefetched));
 
     // The pre-bake key donates the bundled row's values: the live Grok row
@@ -220,7 +220,7 @@ fn donor_map_is_pre_bake_seed_keys_only() {
     // placeholder keeps its client values (no endpoint defaults in
     // Config::default, and the anthropic catalog inference is silent on
     // the backend).
-    let claude = &resolved["claude-sonnet-5"];
+    let claude = &resolved["claude-sonnet-5.5"];
     assert_eq!(
         claude.info.context_window,
         NonZeroU64::new(256_000).unwrap(),
@@ -249,7 +249,7 @@ fn fallback_path_seams_run_on_all_bundled_rows() {
         "curated responses pin survives the seams"
     );
     assert_eq!(g5c.info.model_family.as_deref(), Some("codex"));
-    let gpt4 = resolved.get("claude-sonnet-5").expect("claude-sonnet-5 rides the fallback");
+    let gpt4 = resolved.get("claude-sonnet-5.5").expect("claude-sonnet-5.5 rides the fallback");
     assert_eq!(
         gpt4.info.api_backend,
         ApiBackend::Messages,
