@@ -17,7 +17,7 @@ dhat-heap = ["dep:dhat"]
 # the wire User-Agent defaults to the Apex form (proxy application gate);
 # `xai-grok-sampler/apex-deploy` gates the per-request sampling wire UA
 # mirror (the sole UA source for LLM requests).
-apex-deploy = ["xai-grok-http/apex-deploy", "xai-grok-sampler/apex-deploy"]
+apex-deploy = ["xai-grok-http/apex-deploy", "xai-grok-sampler/apex-deploy", "xai-grok-agent/apex-deploy"]
 # Session synthesis + in-process e2e harness (`session::testkit`) for soak,
 # load, and bench tests. Off by default; the tests/benches that use it declare
 # it via `required-features`. Forwards `xai-grok-login/test-support` for downstream test builds.
