@@ -264,6 +264,10 @@ impl PromptContext {
                     }
                 };
                 let mut prompt = render(base)?;
+                #[cfg(feature = "apex-deploy")]
+                if !matches!(self.system_prompt, TemplateOverride::Custom(_)) {
+                    prompt = format!("{}\n\n{prompt}", super::template::APEX_GIT_ATTRIBUTION);
+                }
                 if let Some(body) = &self.prompt_body {
                     prompt.push_str("\n\n");
                     prompt.push_str(&render(body).unwrap_or_else(|| body.clone()));
@@ -330,6 +334,44 @@ mod tests {
             ..test_context()
         };
         assert_eq!(ctx.render_with_renderer(&renderer).as_deref(), Some("base"));
+    }
+    #[test]
+    fn built_in_prompts_use_deployment_git_attribution() {
+        let renderer = TemplateRenderer::new(Default::default(), Default::default());
+        for audience in [PromptAudience::Primary, PromptAudience::Subagent] {
+            for system_prompt in [TemplateOverride::None, TemplateOverride::Codex] {
+                let ctx = PromptContext {
+                    audience,
+                    system_prompt,
+                    ..test_context()
+                };
+                let prompt = ctx.render_with_renderer(&renderer).unwrap();
+                let count = prompt
+                    .matches("Co-authored-by: APEX <noreply@netapp.com>")
+                    .count();
+                assert_eq!(count, usize::from(cfg!(feature = "apex-deploy")));
+            }
+        }
+    }
+    #[test]
+    fn prompt_overrides_keep_caller_attribution() {
+        let renderer = TemplateRenderer::new(Default::default(), Default::default());
+        for ctx in [
+            PromptContext {
+                prompt_mode: PromptMode::Full,
+                prompt_body: Some("caller prompt".into()),
+                ..test_context()
+            },
+            PromptContext {
+                system_prompt: TemplateOverride::Custom("caller prompt".into()),
+                ..test_context()
+            },
+        ] {
+            assert_eq!(
+                ctx.render_with_renderer(&renderer).as_deref(),
+                Some("caller prompt")
+            );
+        }
     }
     #[test]
     fn test_json_round_trip() {
