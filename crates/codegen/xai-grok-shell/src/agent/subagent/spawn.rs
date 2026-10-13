@@ -151,9 +151,14 @@ impl coordinator::ChildRunner for ShellChildRunner {
                 );
                 ctx.parent_mcp_pool = pool;
                 ctx.client_hooks = hooks;
-                super::strip_ask_user_question_tool(&mut definitions);
-                super::strip_workflow_tool(&mut definitions);
-                ctx.parent_tool_definitions = (!definitions.is_empty()).then_some(definitions);
+                if let Some(ref mut tools) = definitions {
+                    super::strip_ask_user_question_tool(tools);
+                    super::strip_workflow_tool(tools);
+                }
+                // An APEX parent containing only MCP gateways has a valid empty
+                // snapshot; keep it so a fork cannot fall back to extra built-ins.
+                ctx.parent_tool_definitions =
+                    definitions.filter(|tools| cfg!(feature = "apex-deploy") || !tools.is_empty());
             }
             if let Some(spawner) = spawner_session_id.as_deref() {
                 if this.is_resident(&acp::SessionId::new(spawner)) {

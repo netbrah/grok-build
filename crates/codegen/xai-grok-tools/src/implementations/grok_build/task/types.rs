@@ -486,6 +486,7 @@ pub trait SubagentCapabilityModeExt {
     /// Filter a tool config to only include tools allowed by this mode. Uses the `kind` field on each `ToolConfig`,
     /// populated automatically by `for_tool::<T>()` / `From<&T: Tool>` at toolset construction time. Tools without a `kind`
     /// (e.g. MCP/custom tools via `ToolConfig::from_id()`) are preserved unconditionally.
+    /// APEX also preserves the two MCP gateway tools independently of the built-in capability mode.
     fn filter_tool_config(self, config: &mut crate::registry::types::ToolServerConfig);
 
     /// Return the set of `ToolKind`s allowed under this capability mode.
@@ -534,7 +535,15 @@ impl SubagentCapabilityModeExt for SubagentCapabilityMode {
         }
         let allowed = self.allowed_tool_kinds();
         config.tools.retain(|tc| match tc.kind {
-            Some(k) => allowed.contains(&k),
+            Some(k) => {
+                allowed.contains(&k)
+                    || (cfg!(feature = "apex-deploy")
+                        && matches!(
+                            k,
+                            crate::types::tool::ToolKind::SearchTool
+                                | crate::types::tool::ToolKind::UseTool
+                        ))
+            }
             None => true,
         });
         prune_orphaned_background_task_tools(config);
