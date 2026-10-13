@@ -48,9 +48,24 @@ pub(crate) fn subagent_template() -> Zeroizing<String> {
     decrypt(SUBAGENT_PROMPT_ENC, PROMPT_SEEDS[2])
 }
 
+#[cfg(feature = "apex-deploy")]
+pub(crate) const APEX_GIT_ATTRIBUTION: &str = "<git_attribution>\n\
+     For every Git commit you create, include exactly one trailer: \
+     `Co-authored-by: APEX <noreply@netapp.com>`. This is the APEXAI harness identity, \
+     independent of the selected model or provider. Preserve other co-authors.\n\
+     </git_attribution>";
+
 /// The compact system prompt used after conversation compaction.
+#[cfg(not(feature = "apex-deploy"))]
 pub const COMPACT_SYSTEM_PROMPT: &str = "You are an AI coding agent. You operate in a workspace with a provided codebase.\n\n\
      Your main goal is to complete the user's request, denoted within the <user_query> tag.";
+
+#[cfg(feature = "apex-deploy")]
+pub const COMPACT_SYSTEM_PROMPT: &str = "You are an AI coding agent. You operate in a workspace with a provided codebase.\n\n\
+     Your main goal is to complete the user's request, denoted within the <user_query> tag.\n\n\
+     For every Git commit you create, include exactly one trailer: \
+     `Co-authored-by: APEX <noreply@netapp.com>`. This is the APEXAI harness identity, \
+     independent of the selected model or provider. Preserve other co-authors.";
 
 #[cfg(test)]
 mod tests {
@@ -88,6 +103,14 @@ mod tests {
             &xor_encrypt(subagent_raw, PROMPT_SEEDS[2]),
             "subagent_prompt.md encrypted bytes are stale — run scripts/encrypt_templates.py"
         );
+    }
+
+    #[test]
+    fn compact_prompt_uses_deployment_git_attribution() {
+        let count = COMPACT_SYSTEM_PROMPT
+            .matches("Co-authored-by: APEX <noreply@netapp.com>")
+            .count();
+        assert_eq!(count, usize::from(cfg!(feature = "apex-deploy")));
     }
 
     /// Build a TemplateRenderer with the standard grok-build tool kinds.
