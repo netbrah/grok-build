@@ -15,6 +15,24 @@ use xai_grok_tools::implementations::opencode;
 use xai_grok_tools::implementations::search_tool;
 use xai_grok_tools::implementations::use_tool;
 use xai_grok_tools::registry::types::{ToolConfig, ToolServerConfig};
+/// Add only missing MCP gateways to an APEX child toolset. Existing configuration,
+/// capability metadata, MCP inheritance and explicit tool filters are preserved.
+#[cfg(feature = "apex-deploy")]
+pub fn ensure_apex_mcp_gateway_tools(config: &mut ToolServerConfig) {
+    for gateway in [
+        ToolConfig::for_tool::<search_tool::SearchTool>(),
+        ToolConfig::for_tool::<use_tool::UseTool>(),
+    ] {
+        if !config
+            .tools
+            .iter()
+            .any(|tool| tool.kind == gateway.kind || tool.id == gateway.id)
+        {
+            config.tools.push(gateway);
+        }
+    }
+}
+
 /// Process-global registry of externally-provided toolset presets.
 /// Public presets are enumerated; internal presets resolve only via [`toolset_for_preset`] and never appear in the manifest.
 /// Register before the first preset resolution — earlier-resolved configs will not see later registrations.

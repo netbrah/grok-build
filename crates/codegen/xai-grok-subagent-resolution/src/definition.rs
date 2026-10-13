@@ -236,6 +236,8 @@ pub fn apply_child_tool_policy(
     definition.tool_config.tools.retain(|tool| {
         !xai_grok_tools::implementations::grok_build::is_workflow_tool(tool.kind, &tool.id)
     });
+    #[cfg(feature = "apex-deploy")]
+    xai_grok_agent::config::ensure_apex_mcp_gateway_tools(&mut definition.tool_config);
 }
 /// Resolve runtime overrides and definition defaults in the production order.
 pub fn resolve_runtime_config(
