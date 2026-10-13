@@ -35,6 +35,7 @@ xai-tool-types.workspace = true
 [features]
 default = []
 default-bazel = []
+apex-deploy = []
 
 [dev-dependencies]
 tempfile = { workspace = true }
