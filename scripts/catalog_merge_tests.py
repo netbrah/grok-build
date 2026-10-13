@@ -441,18 +441,18 @@ def test_d_committed_artifacts():
                                           ov.get("bake", [])))
     check("twin rows ride: id = row key, model = base wire slug",
           by_id["claude-opus-5.5-1m"]["model"] == "claude-opus-5.5"
-          and by_id["claude-sonnet-5-1m"]["model"] == "claude-sonnet-5"
+          and by_id["claude-sonnet-5.5-1m"]["model"] == "claude-sonnet-5.5"
           and by_id["gpt-6.1-sol-1m"]["model"] == "gpt-6.1-sol"
           and by_id["gpt-5.6-terra-1m"]["model"] == "gpt-5.6-terra")
     check("twin rows carry the curated fleet window (v6 / apex-1k7: "
           "1048576; the 1M pair is only meaningful if the windows "
           "differ; mct stays the generated proxy truth 128000)",
           by_id["claude-opus-5.5-1m"]["context_window"] == 1048576
-          and by_id["claude-sonnet-5-1m"]["context_window"] == 1048576
+          and by_id["claude-sonnet-5.5-1m"]["context_window"] == 1048576
           and by_id["gpt-6.1-sol-1m"]["context_window"] == 1048576
           and by_id["gpt-5.6-terra-1m"]["context_window"] == 1048576
           and all(by_id[t]["max_completion_tokens"] == 128000
-                  for t in ("claude-opus-5.5-1m", "claude-sonnet-5-1m",
+                  for t in ("claude-opus-5.5-1m", "claude-sonnet-5.5-1m",
                             "gpt-6.1-sol-1m", "gpt-5.6-terra-1m")))
     check("rows sorted by id", [r["id"] for r in rows] == sorted(by_id))
     check("gemma-4-31b absent from the menu (its overlay row was cut "
@@ -501,7 +501,7 @@ def test_d_committed_artifacts():
     check("v6: paired base rows carry the config-tier fleet windows "
           "(apex-1k7: sol/opus 262144, terra/sonnet 500000)",
           by_id["gpt-5.6-terra"]["context_window"] == 500000
-          and by_id["claude-sonnet-5"]["context_window"] == 500000
+          and by_id["claude-sonnet-5.5"]["context_window"] == 500000
           and by_id["claude-opus-5.5"]["context_window"] == 262144)
     check("sol: generated mct 128000 survives",
           sol["max_completion_tokens"] == 128000)
@@ -515,9 +515,17 @@ def test_d_committed_artifacts():
     check("sol: seed single-effort survives (low)", sol["reasoning_effort"] == "low")
     # Curation spot-checks (the D3 ruling table).
     check("claude pinned messages + anthropic + 1h cache",
-          by_id["claude-sonnet-5"]["api_backend"] == "messages"
-          and by_id["claude-sonnet-5"]["model_family"] == "anthropic"
-          and by_id["claude-sonnet-5"]["cache_ttl"] == "1h")
+          by_id["claude-sonnet-5.5"]["api_backend"] == "messages"
+          and by_id["claude-sonnet-5.5"]["model_family"] == "anthropic"
+          and by_id["claude-sonnet-5.5"]["cache_ttl"] == "1h")
+    check("Sonnet 5.5 labels and wire alias match for base and 1M rows",
+          by_id["claude-sonnet-5.5"]["name"] == "Claude Sonnet 5.5"
+          and by_id["claude-sonnet-5.5-1m"]["name"] == "Claude Sonnet 5.5 (1M)"
+          and all(by_id[key]["model"] == "claude-sonnet-5.5"
+                  and by_id[key]["system_prompt_label"] == "Claude Sonnet 5.5"
+                  for key in ("claude-sonnet-5.5", "claude-sonnet-5.5-1m"))
+          and "claude-sonnet-5" not in by_id
+          and "claude-sonnet-5-1m" not in by_id)
     check("frontier gpt-5.6-terra: responses + codex",
           by_id["gpt-5.6-terra"]["api_backend"] == "responses"
           and by_id["gpt-5.6-terra"]["model_family"] == "codex")
