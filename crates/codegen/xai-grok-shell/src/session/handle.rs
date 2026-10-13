@@ -453,8 +453,11 @@ impl SessionHandle {
         })
     }
     /// Snapshot the session's resolved tool schema for verbatim-fork inheritance.
-    /// A dead actor or dropped reply fails open to an empty list (child then builds its own toolset, same as a non-fork spawn).
-    pub(crate) async fn snapshot_tool_definitions(&self) -> Vec<xai_grok_sampling_types::ToolSpec> {
+    /// A dead actor or dropped reply returns None (the child builds its own toolset).
+    /// A successful empty snapshot remains distinguishable from snapshot failure.
+    pub(crate) async fn snapshot_tool_definitions(
+        &self,
+    ) -> Option<Vec<xai_grok_sampling_types::ToolSpec>> {
         let (tx, rx) = oneshot::channel();
         if self
             .cmd_tx
@@ -464,13 +467,13 @@ impl SessionHandle {
             tracing::warn!(
                 "snapshot_tool_definitions: session actor gone; fork child inherits no parent tools"
             );
-            return Vec::new();
+            return None;
         }
-        rx.await.unwrap_or_else(|_| {
+        rx.await.map(Some).unwrap_or_else(|_| {
             tracing::warn!(
                 "snapshot_tool_definitions: reply dropped; fork child inherits no parent tools"
             );
-            Vec::new()
+            None
         })
     }
     pub(crate) async fn workflow_catalog_state(&self) -> (bool, bool) {

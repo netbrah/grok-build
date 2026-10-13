@@ -2341,14 +2341,10 @@ impl SessionActor {
                 ));
             return StructuredOutputStep::Retry;
         }
-        self.chat_state_handle
-            .push_tool_result(match &validated {
-                Ok(_) => ConversationItem::tool_result(
-                    call_id,
-                    "Structured output accepted.",
-                ),
-                Err(err) => ConversationItem::tool_result_error(call_id, err.clone()),
-            });
+        self.chat_state_handle.push_tool_result(match &validated {
+            Ok(_) => ConversationItem::tool_result(call_id, "Structured output accepted."),
+            Err(err) => ConversationItem::tool_result_error(call_id, err.clone()),
+        });
         StructuredOutputStep::Complete(validated)
     }
     /// Single shell tool call whose parsed command is `true` (via ToolBridge).
@@ -2790,6 +2786,15 @@ impl SessionActor {
                     if self.startup_hints.is_subagent {
                         crate::agent::subagent::strip_ask_user_question_tool(&mut tools);
                         crate::agent::subagent::strip_workflow_tool(&mut tools);
+                        #[cfg(feature = "apex-deploy")]
+                        {
+                            let available = self.turn_base_tool_specs(&tool_definitions);
+                            tools = child_tool_projection::restore_apex_mcp_gateway_specs(
+                                tools,
+                                &available,
+                                |name| bridge.tool_kind(name),
+                            );
+                        }
                     }
                     tools
                 } else {
@@ -3433,9 +3438,7 @@ impl SessionActor {
                     tools_called: turn_tools_called,
                     structured_output: None,
                     stop: if turn_refused {
-                        CompletedStop::Refusal(
-                            refusal_explanation.clone().unwrap_or_default(),
-                        )
+                        CompletedStop::Refusal(refusal_explanation.clone().unwrap_or_default())
                     } else {
                         CompletedStop::ContextWindowExceeded
                     },
