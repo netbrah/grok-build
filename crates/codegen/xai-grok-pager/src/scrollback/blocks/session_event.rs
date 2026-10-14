@@ -9,7 +9,7 @@ use ratatui::text::{Line, Span};
 
 use crate::app::actions::PermissionLabel;
 use crate::appearance::AppearanceConfig;
-use crate::render::wrapping::word_wrap_lines;
+use crate::render::wrapping::{word_wrap_lines, word_wrap_lines_with_joiners};
 use crate::scrollback::block::BlockContent;
 use crate::scrollback::types::{
     AccentStyle, BlockContext, BlockLine, BlockOutput, DisplayMode, Selectable,
@@ -23,7 +23,7 @@ const RECAP_BODY_RANGE: u16 = 0;
 
 /// A session-level event with structured data.
 /// Each variant carries the information needed to render a concise, informational message in the scrollback.
-/// These are non-interactive: unselectable, unfoldable, no accent.
+/// Recaps and multiline hook notes support folding; other events are informational.
 #[derive(Debug, Clone)]
 pub enum SessionEvent {
     /// Agent turn completed normally.
@@ -116,7 +116,8 @@ pub enum SessionEvent {
         /// Wall-clock elapsed time for the command.
         elapsed: Duration,
     },
-    /// Hook annotation, displayed inline after a tool call.
+    /// Hook note, displayed after the hook's trigger (a tool call or response).
+    /// Multiline notes fold under their first nonblank line.
     /// The message comes from the agent via `XaiSessionUpdate::HookAnnotation`.
     HookAnnotation { message: String },
     /// A hook's verdict on the tool call above it (deny, failure, timeout); this block draws the tool-row bullet.
@@ -314,6 +315,24 @@ impl SessionEvent {
         }
     }
 
+    /// A note's first nonblank line and nonempty detail, borrowing the original message.
+    /// Single-line or whitespace-only notes retain their plain informational display.
+    fn hook_note_parts(&self) -> Option<(&str, &str)> {
+        let Self::HookAnnotation { message } = self else {
+            return None;
+        };
+        let mut remaining = message.as_str();
+        while let Some((line, rest)) = remaining.split_once('\n') {
+            let header = line.trim();
+            if header.is_empty() {
+                remaining = rest;
+                continue;
+            }
+            return (!rest.trim().is_empty()).then_some((header, rest));
+        }
+        None
+    }
+
     /// Failures and actionable prompts stand out (warning color and accent bar).
     fn is_warning_banner(&self) -> bool {
         matches!(
@@ -351,8 +370,7 @@ fn format_tokens(tokens: u64) -> String {
     }
 }
 
-/// Visually identical to [`super::SystemMessageBlock`] (muted text, compact, unselectable).
-/// The structured `event` field is available for future styling differentiation (e.g., red text for failures).
+/// Compact informational rows, with folding for recaps and multiline hook notes.
 #[derive(Debug, Clone)]
 pub struct SessionEventBlock {
     pub event: SessionEvent,
@@ -369,6 +387,95 @@ impl SessionEventBlock {
         self.event
             .recap_summary()
             .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    fn hook_note_output(&self, ctx: &BlockContext, header: &str, body: &str) -> BlockOutput {
+        let theme = Theme::current();
+        let collapsed = ctx.mode == DisplayMode::Collapsed;
+        let muted = ctx.mute_when_collapsed(ctx.appearance.scrollback.blocks.tool.muted_collapsed);
+        let header_style = if collapsed && muted {
+            theme.muted()
+        } else {
+            theme.primary()
+        }
+        .add_modifier(Modifier::BOLD);
+        let arrow = if collapsed {
+            crate::glyphs::disclosure_closed()
+        } else {
+            crate::glyphs::disclosure_open()
+        };
+        let header_line = Line::from(vec![
+            Span::styled(format!("{arrow} "), theme.muted()),
+            Span::styled(header.to_string(), header_style),
+        ]);
+        let width = (ctx.width as usize).max(1);
+        if collapsed {
+            return BlockOutput {
+                lines: vec![BlockLine {
+                    content: crate::render::line_utils::truncate_line(header_line, width),
+                    selectable: Selectable::Spans(1..2),
+                    selection_range: Some(0),
+                    selection_text: Some(header.to_string()),
+                    ..Default::default()
+                }],
+            };
+        }
+
+        let (wrapped, joiners) = word_wrap_lines_with_joiners(std::iter::once(header_line), width);
+        let mut lines: Vec<_> = wrapped
+            .into_iter()
+            .zip(joiners)
+            .enumerate()
+            .map(|(index, (line, joiner))| {
+                // The disclosure is chrome, but the header is hook content and remains copyable.
+                let selectable = if index == 0 {
+                    if line.spans.len() > 1 {
+                        Selectable::Spans(1..line.spans.len())
+                    } else {
+                        Selectable::None
+                    }
+                } else {
+                    Selectable::All
+                };
+                BlockLine {
+                    content: line,
+                    joiner,
+                    selection_range: (!matches!(selectable, Selectable::None)).then_some(0),
+                    selectable,
+                    ..Default::default()
+                }
+            })
+            .collect();
+        lines.push(BlockLine::separator(Line::from("")));
+        let options = textwrap::Options::new(width)
+            .wrap_algorithm(textwrap::WrapAlgorithm::FirstFit)
+            .word_splitter(textwrap::WordSplitter::NoHyphenation);
+        for source in body.split('\n').map(|line| line.trim_end_matches('\r')) {
+            // Notes are literal text. The shared styled wrapper clips table-like rows and repeats quote prefixes.
+            let wrapped = textwrap::wrap(source, options.clone());
+            let mut previous_end = 0;
+            for (index, fragment) in wrapped.iter().enumerate() {
+                let text = fragment.as_ref();
+                let start = previous_end + source[previous_end..].find(text).unwrap_or(0);
+                let end = start + text.len();
+                let mut selection_text = text.to_string();
+                if index == 0 {
+                    selection_text.insert_str(0, &source[..start]);
+                }
+                if index + 1 == wrapped.len() {
+                    selection_text.push_str(&source[end..]);
+                }
+                lines.push(BlockLine {
+                    content: Line::from(Span::styled(text.to_string(), theme.muted())),
+                    joiner: (index > 0).then(|| source[previous_end..start].to_string()),
+                    selection_text: Some(selection_text),
+                    selection_range: Some(0),
+                    ..Default::default()
+                });
+                previous_end = end;
+            }
+        }
+        BlockOutput { lines }
     }
 
     /// Render a recap event in the tool-call visual style. While the recap is still being generated the entry is
@@ -455,6 +562,9 @@ impl BlockContent for SessionEventBlock {
         if let Some(summary) = self.event.recap_summary() {
             return self.recap_output(ctx, summary);
         }
+        if let Some((header, body)) = self.event.hook_note_parts() {
+            return self.hook_note_output(ctx, header, body);
+        }
 
         let theme = Theme::current();
         // Failures and re-auth / context-overflow prompts are actionable, not informational; render them in the warning color rather than muted
@@ -499,6 +609,10 @@ impl BlockContent for SessionEventBlock {
             return (ctx.mode != DisplayMode::Collapsed)
                 .then(|| AccentStyle::static_color(theme.accent_tool));
         }
+        if self.event.hook_note_parts().is_some() {
+            return (ctx.mode != DisplayMode::Collapsed)
+                .then(|| AccentStyle::static_color(theme.accent_tool));
+        }
         if self.event.is_warning_banner() {
             Some(AccentStyle::static_color(theme.warning))
         } else {
@@ -528,18 +642,20 @@ impl BlockContent for SessionEventBlock {
     }
 
     fn is_foldable(&self) -> bool {
-        // A recap with body content folds; other events are single informational lines with nothing to collapse
-        self.recap_has_body()
+        self.recap_has_body() || self.event.hook_note_parts().is_some()
     }
 
     fn is_selectable(&self) -> bool {
-        // Recap is tool-like: navigable so it can be folded, but only once it has body content (mirrors `is_foldable`)
-        // That way j/k never lands on the loading spinner or an empty recap. Other events stay non-interactive.
-        self.recap_has_body()
+        // Navigation stops only on events that offer a fold interaction.
+        self.is_foldable()
     }
 
     fn default_display_mode(&self) -> DisplayMode {
-        DisplayMode::Expanded
+        if self.event.hook_note_parts().is_some() {
+            DisplayMode::Collapsed
+        } else {
+            DisplayMode::Expanded
+        }
     }
 
     fn has_bullet(&self, ctx: &BlockContext) -> bool {
@@ -557,7 +673,7 @@ impl BlockContent for SessionEventBlock {
     }
 
     fn is_groupable(&self) -> bool {
-        true
+        self.event.hook_note_parts().is_none()
     }
 }
 
@@ -1132,5 +1248,184 @@ mod tests {
         assert!(!block.is_selectable());
         assert!(!block.has_bullet(&ctx()));
         assert_eq!(block.accent(&ctx()), None);
+    }
+
+    #[test]
+    fn hook_note_multiline_defaults_collapsed_and_toggles_full_body() {
+        use crate::scrollback::{block::RenderBlock, entry::ScrollbackEntry};
+
+        let message = format!(
+            "Investigation complete\n{}\nNOTE_DETAIL_TAIL",
+            "é".repeat(500)
+        );
+        let block = SessionEventBlock::new(SessionEvent::HookAnnotation {
+            message: message.clone(),
+        });
+        assert!(block.is_foldable());
+        assert!(block.is_selectable());
+        assert_eq!(block.default_display_mode(), DisplayMode::Collapsed);
+        assert!(
+            !block.is_groupable(),
+            "each note must retain its own header"
+        );
+        let out = block.output(&recap_ctx(DisplayMode::Collapsed, false));
+        assert_eq!(out.lines.len(), 1);
+        assert_eq!(
+            plain(&out.lines[0]),
+            format!(
+                "{} Investigation complete",
+                crate::glyphs::disclosure_closed()
+            )
+        );
+        assert_eq!(
+            out.lines[0].selection_text.as_deref(),
+            Some("Investigation complete")
+        );
+        assert!(matches!(out.lines[0].selectable, Selectable::Spans(ref r) if *r == (1..2)));
+
+        let mut entry = ScrollbackEntry::new(RenderBlock::session_event(block.event.clone()));
+        assert_eq!(entry.display_mode, DisplayMode::Collapsed);
+        entry.toggle_fold();
+        assert_eq!(entry.display_mode, DisplayMode::Expanded);
+        let out = block.output(&recap_ctx(entry.display_mode, true));
+        assert_eq!(
+            plain(&out.lines[0]),
+            format!(
+                "{} Investigation complete",
+                crate::glyphs::disclosure_open()
+            )
+        );
+        let rendered = out.lines.iter().map(plain).collect::<Vec<_>>().join("\n");
+        assert!(rendered.contains("NOTE_DETAIL_TAIL"));
+        assert_eq!(rendered.matches('é').count(), 500);
+        for line in out.lines.iter().skip(1).filter(|l| !plain(l).is_empty()) {
+            assert_eq!(line.selection_range, Some(0));
+            assert!(matches!(line.selectable, Selectable::All));
+        }
+        entry.toggle_fold();
+        assert_eq!(entry.display_mode, DisplayMode::Collapsed);
+        assert!(
+            !plain(&block.output(&recap_ctx(entry.display_mode, false)).lines[0])
+                .contains("NOTE_DETAIL_TAIL")
+        );
+        assert_eq!(
+            block.event.message(),
+            message,
+            "folding never mutates note text"
+        );
+    }
+
+    #[test]
+    fn hook_note_handles_blank_prefix_crlf_and_narrow_header() {
+        let block = SessionEventBlock::new(SessionEvent::HookAnnotation {
+            message: " \r\n Investigation complete \r\n detail remains readable".into(),
+        });
+        assert!(block.is_foldable());
+        let out = block.output(&recap_ctx(DisplayMode::Collapsed, false));
+        assert_eq!(
+            plain(&out.lines[0]),
+            format!(
+                "{} Investigation complete",
+                crate::glyphs::disclosure_closed()
+            )
+        );
+        let out = block.output(&BlockContext {
+            width: 12,
+            mode: DisplayMode::Collapsed,
+            ..ctx()
+        });
+        assert_eq!(out.lines.len(), 1, "collapsed header stays on one row");
+        assert!(out.lines[0].content.width() <= 12);
+        let expanded = block.output(&recap_ctx(DisplayMode::Expanded, false));
+        assert!(
+            expanded
+                .lines
+                .iter()
+                .map(plain)
+                .any(|s| s.contains("detail remains readable"))
+        );
+    }
+
+    #[test]
+    fn hook_note_short_empty_and_outcome_keep_original_display() {
+        for message in ["heads up", "", " \n ", "heads up\n   "] {
+            let block = SessionEventBlock::new(SessionEvent::HookAnnotation {
+                message: message.into(),
+            });
+            assert!(!block.is_foldable(), "{message:?}");
+            assert!(!block.is_selectable(), "{message:?}");
+            assert_eq!(block.default_display_mode(), DisplayMode::Expanded);
+            assert_eq!(block.accent(&ctx()), None);
+        }
+        let outcome = SessionEventBlock::new(SessionEvent::HookOutcome {
+            message: "failed\ndetail".into(),
+        });
+        assert!(!outcome.is_foldable());
+        assert!(!outcome.is_selectable());
+        assert!(outcome.has_bullet(&ctx()));
+    }
+
+    #[test]
+    fn hook_note_wrapped_copy_retains_header_and_body_without_disclosure() {
+        use crate::scrollback::block::RenderBlock;
+
+        let header = "Investigation complete: café evidence checked";
+        let message = format!(
+            "{header}\nChecked the relevant source and retained all details.\nSecond detail line."
+        );
+        let block = RenderBlock::session_event(SessionEvent::HookAnnotation {
+            message: message.clone(),
+        });
+        for width in [1, 2, 3, 12, 24, 80, 160] {
+            let context = BlockContext { width, ..ctx() };
+            assert_eq!(
+                block.copy_visible_text_in_state(&context).as_deref(),
+                Some(message.as_str()),
+                "expanded copy must retain source lines across soft wraps at width {width}"
+            );
+            assert_eq!(
+                block
+                    .copy_visible_text_in_state(&BlockContext {
+                        mode: DisplayMode::Collapsed,
+                        ..context
+                    })
+                    .as_deref(),
+                Some(header),
+                "collapsed copy must retain the full header without the arrow"
+            );
+        }
+    }
+
+    #[test]
+    fn hook_note_literal_tables_and_quote_prefixes_retain_full_detail() {
+        use crate::scrollback::block::RenderBlock;
+
+        for prefix in ["|", "│", "┌", "─"] {
+            let body = format!(
+                "{prefix} {}NOTE_LITERAL_DETAIL_TAIL {prefix}",
+                "café evidence ".repeat(40)
+            );
+            let message = format!("Investigation complete\n{body}");
+            let block = RenderBlock::session_event(SessionEvent::HookAnnotation {
+                message: message.clone(),
+            });
+            let context = BlockContext { width: 24, ..ctx() };
+            let rendered = block
+                .output(&context)
+                .lines
+                .iter()
+                .map(plain)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                rendered.contains("NOTE_LITERAL_DETAIL_TAIL"),
+                "a literal {prefix:?} prefix must not clip retained detail"
+            );
+            assert_eq!(
+                block.copy_visible_text_in_state(&context).as_deref(),
+                Some(message.as_str()),
+                "copy must not drop a table suffix or inject quote prefixes"
+            );
+        }
     }
 }

@@ -13,7 +13,7 @@ use xai_grok_pager::app::app_view::{ActiveView, AppView};
 use xai_grok_pager::appearance::AppearanceConfig;
 use xai_grok_pager::minimal_api;
 use xai_grok_pager::render::Renderable;
-use xai_grok_pager::scrollback::block::RenderBlock;
+use xai_grok_pager::scrollback::block::{BlockContent, RenderBlock};
 use xai_grok_pager::scrollback::blocks::ToolCallBlock;
 use xai_grok_pager::scrollback::entry::{EntryId, ScrollbackEntry};
 use xai_grok_pager::scrollback::state::ScrollbackState;
@@ -84,6 +84,7 @@ pub fn minimal_commit_display_mode(
         RenderBlock::ToolCall(_) => DisplayMode::Truncated,
         RenderBlock::Thinking(_) if collapse_thinking => DisplayMode::Collapsed,
         RenderBlock::Thinking(_) => DisplayMode::Expanded,
+        RenderBlock::SessionEvent(_) => block.default_display_mode(),
         _ => DisplayMode::Expanded,
     }
 }
