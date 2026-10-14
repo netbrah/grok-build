@@ -62,6 +62,36 @@
         HookRunEntryDto { name: name.into(), status, output: None }
     }
 
+    #[test]
+    fn hook_note_notification_keeps_full_text_after_answer_and_folds() {
+        let mut app = make_app_with_agent("sess-hooks");
+        let answer = app.agents.get_mut(&AgentId(0)).unwrap().scrollback
+            .push_block(RenderBlock::agent_message("FINAL_ANSWER"));
+        let message = format!("Investigation complete\n{}\nNOTE_DETAIL_TAIL", "é".repeat(500));
+        let payload = SessionNotification {
+            session_id: acp::SessionId::new("sess-hooks"),
+            update: XaiSessionUpdate::HookAnnotation {
+                message: message.clone(),
+                kind: xai_grok_shell::extensions::notification::HookAnnotationKind::Note,
+            },
+            meta: None,
+        };
+        let notification = acp::ExtNotification::new(
+            "x.ai/session/update",
+            serde_json::value::to_raw_value(&payload).unwrap().into(),
+        );
+        assert!(handle_ext_notification(&notification, &mut app));
+        let scrollback = &mut app.agents.get_mut(&AgentId(0)).unwrap().scrollback;
+        let entry = scrollback.get(scrollback.len() - 1).expect("note after answer");
+        assert!(entry.id.value() > answer.value());
+        assert!(entry.is_foldable());
+        assert_eq!(entry.display_mode, crate::scrollback::types::DisplayMode::Collapsed);
+        match &entry.block {
+            RenderBlock::SessionEvent(block) => assert_eq!(block.event.message(), message),
+            other => panic!("expected note, got {other:?}"),
+        }
+    }
+
     /// Every failed-hook line; a plain `HookAnnotation` here would mean the line lost its tool-row bullet.
     fn annotation_lines(sb: &ScrollbackState) -> Vec<String> {
         (0..sb.len())

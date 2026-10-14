@@ -243,6 +243,9 @@ pub fn clip_stop_entry_text(text: &str) -> String {
 // Cap on hook-influenced strings so one huge line can't flood the model or logs.
 pub const MAX_REASON_CHARS: usize = 256;
 
+/// Display-only hook notes have their own budget so folded detail is retained.
+pub const MAX_HOOK_SYSTEM_MESSAGE_CHARS: usize = 10_000;
+
 pub const MAX_HOOK_FEEDBACK_CHARS: usize = 10_000;
 
 pub const MAX_HOOK_OUTPUT_REPLACEMENT_CHARS: usize = 64 * 1024;

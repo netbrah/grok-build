@@ -203,7 +203,7 @@ fn non_empty(text: Option<&str>) -> Option<&str> {
     (!trimmed.is_empty()).then_some(trimmed)
 }
 
-/// Extract a hook's top-level `systemMessage` warning from its stdout JSON.
+/// Extract a hook's display-only `systemMessage`, independently of policy reasons.
 pub(crate) fn extract_system_message(stdout: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(stdout.trim()).ok()?;
     non_empty(
@@ -211,7 +211,7 @@ pub(crate) fn extract_system_message(stdout: &str) -> Option<String> {
             .get("systemMessage")
             .and_then(serde_json::Value::as_str),
     )
-    .map(crate::event::clip_reason)
+    .map(|message| clip_text(message, crate::event::MAX_HOOK_SYSTEM_MESSAGE_CHARS))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -600,6 +600,34 @@ mod tests {
         assert_eq!(extract_system_message(r#"{"systemMessage":"   "}"#), None);
         assert_eq!(extract_system_message(""), None);
         assert_eq!(extract_system_message("not json"), None);
+    }
+
+    #[test]
+    fn hook_note_retains_multiline_body_beyond_reason_limit() {
+        let note = format!(
+            "Investigation complete\n{}\nNOTE_DETAIL_TAIL",
+            "é".repeat(500)
+        );
+        let output = serde_json::json!({"systemMessage": note}).to_string();
+        assert_eq!(
+            extract_system_message(&output).as_deref(),
+            Some(note.as_str())
+        );
+        assert_eq!(
+            clip_reason(&"é".repeat(300)),
+            format!("{}… [+44 chars]", "é".repeat(256)),
+            "display notes must not widen policy reasons"
+        );
+    }
+
+    #[test]
+    fn hook_note_has_separate_unicode_safe_display_limit() {
+        let note = "é".repeat(10_050);
+        let output = serde_json::json!({"systemMessage": note}).to_string();
+        assert_eq!(
+            extract_system_message(&output),
+            Some(format!("{}… [+50 chars]", "é".repeat(10_000)))
+        );
     }
 
     #[test]
