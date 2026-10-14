@@ -284,6 +284,29 @@ A `defer` neither blocks the call nor approves it: the call takes the normal per
 
 `additionalContext` is a note for the model. It arrives after the call has run — never before — with the results of the batch the call belongs to, wrapped in your harness's reminder tag (`<system-reminder>` by default) and naming the hook that wrote it, so the model can tell your text from the user's. Every hook that sends one is delivered, in the order the hooks ran (unlike `updatedInput`, where the last writer wins). A `deny` drops all of it, since the call never runs, and names the drop in the log. Text over 10,000 characters is clipped, the same ceiling `Stop` feedback carries.
 
+### Display Notes
+
+A command or HTTP hook can return a top-level `systemMessage` to show a note
+in the terminal. A `Stop` hook's note appears after the assistant's response:
+
+```json
+{
+  "systemMessage": "Investigation complete\nChecked the linked evidence.\nThe detailed results are available here."
+}
+```
+
+Multiline notes start collapsed with an arrow and the first nonblank line as
+their header. Double-click the header to expand or collapse the detail, or
+focus scrollback and use its normal fold keys. Expanded notes wrap to the
+terminal width and retain up to 10,000 characters, with a visible clipping
+notice for longer output. Short single-line notes keep their inline display.
+Minimal mode prints the collapsed header; `/transcript` provides the expanded
+note in its full view.
+
+`systemMessage` is display-only: it does not enter the conversation sent to
+the model or replace a tool result. Use `additionalContext` for model feedback.
+Hook decisions, policy reasons, and their existing limits are independent.
+
 ### PostToolUse Output
 
 `PostToolUse` runs after the tool finished, so it blocks nothing. Its stdout is still read, because it decides what the model sees next. Write JSON to **stdout**:
