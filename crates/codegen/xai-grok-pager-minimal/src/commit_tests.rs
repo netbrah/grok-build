@@ -1073,6 +1073,33 @@ fn commit_display_mode_lookups_collapse_on_success_only() {
 }
 
 #[test]
+fn hook_note_minimal_commit_keeps_multiline_note_collapsed() {
+    use xai_grok_pager::scrollback::blocks::SessionEvent;
+    let note = RenderBlock::session_event(SessionEvent::HookAnnotation {
+        message: "Investigation complete\nDetail body".into(),
+    });
+    assert_eq!(
+        minimal_commit_display_mode(&note, &default_appearance()),
+        DisplayMode::Collapsed
+    );
+    let short = RenderBlock::session_event(SessionEvent::HookAnnotation {
+        message: "heads up".into(),
+    });
+    assert_eq!(
+        minimal_commit_display_mode(&short, &default_appearance()),
+        DisplayMode::Expanded
+    );
+    let recap = RenderBlock::session_event(SessionEvent::Recap {
+        summary: "recap body".into(),
+        auto: false,
+    });
+    assert_eq!(
+        minimal_commit_display_mode(&recap, &default_appearance()),
+        DisplayMode::Expanded
+    );
+}
+
+#[test]
 fn collapse_thinking_toggle_flips_only_reasoning() {
     assert_eq!(
         minimal_commit_display_mode(&RenderBlock::thinking("reasoning"), &default_appearance()),

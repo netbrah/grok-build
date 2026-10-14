@@ -31,6 +31,8 @@ mod drag_select_autoscroll_full_scrollout_copy_pty;
 mod drag_select_wheel_scroll_extends_pty;
 #[path = "pty_e2e/forced_wheel_mode_env_scrolls_exact_rows.rs"]
 mod forced_wheel_mode_env_scrolls_exact_rows;
+#[path = "pty_e2e/hook_note_after_turn_folds_pty.rs"]
+mod hook_note_after_turn_folds_pty;
 #[path = "pty_e2e/keep_text_selection_settings_visible_pty.rs"]
 mod keep_text_selection_settings_visible_pty;
 #[path = "pty_e2e/misclassified_wheel_flood_does_not_teleport_viewport.rs"]
