@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Attach to a named persistent zellij session, creating it if it does not exist.
+#
+#   zellij-session [NAME] [LAYOUT_FILE]
+#
+# NAME defaults to $APEXAI_ZJ_SESSION, then "main". LAYOUT_FILE is only used when
+# the session is created. Called by the login block in ~/.bashrc / ~/.cshrc and
+# by apexai-zj.
+#
+# Exit 0 = zellij ran and has returned (detached or exited). Login callers then exit.
+# Exit 3 = could not start (nothing ran). Login callers keep their normal shell.
+# Any other non-zero is zellij's own exit status.
+
+kit=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
+zj=$kit/zellij
+name=${1:-${APEXAI_ZJ_SESSION:-main}}
+layout=${2:-}
+
+[[ -x $zj ]] || { echo "zellij-session: $zj is not executable" >&2; exit 3; }
+[[ -t 0 && -t 1 ]] || exit 3
+
+# The session must outlive the ssh connection. Lingering keeps user@.service
+# (and the scope below) alive after logout. Users may enable it for themselves.
+if command -v loginctl >/dev/null 2>&1 &&
+   [[ $(loginctl show-user "$USER" -p Linger --value 2>/dev/null) != yes ]]; then
+    loginctl enable-linger "$USER" 2>/dev/null || true
+fi
+
+if "$zj" list-sessions -s -n 2>/dev/null | grep -qx -- "$name"; then
+    exec "$zj" attach "$name"
+fi
+
+if [[ -n $layout ]]; then
+    create=("$zj" --session "$name" --new-session-with-layout "$layout")
+else
+    create=("$zj" attach --create "$name")
+fi
+
+# First launch on this host: put the session-creating client in a transient
+# systemd --user scope so logout does not reap it.
+if systemd-run --user --scope --quiet true 2>/dev/null; then
+    exec systemd-run --user --scope --quiet --unit="zellij-$name-$$" \
+        -p OOMPolicy=continue -- "${create[@]}"
+fi
+exec "${create[@]}"
