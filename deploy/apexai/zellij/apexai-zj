@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# Run ApexAI inside its own persistent zellij session named apex-YYYYmmdd-HHMMSS.
+# All arguments are passed through to apexai. When apex exits, the pane drops to
+# your shell; exit that shell to end the session.
+#
+# Two ways in:
+#   apexai-zj [args]       you run it: always wraps when a terminal is attached.
+#   APEXAI_ZJ_AUTO=1       apexai.sh calls it on every launch: wraps only for an
+#                          interactive run, and exits 3 ("not wrapped") otherwise
+#                          so the launcher carries on as before.
+#
+# Never wraps: no terminal (pipes, scripts), headless or informational flags
+# (-p, --help, --version, ...), subcommands (models, mcp, ...), APEXAI_NO_ZELLIJ=1,
+# or a ~/.no-zellij file. Inside an existing zellij it nests a new session.
+set -euo pipefail
+
+NOT_WRAPPED=3
+auto=${APEXAI_ZJ_AUTO:-}
+kit=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
+launcher=$(readlink -f "$kit/../apexai.sh")
+
+run_direct() {
+    [[ -n $auto ]] && exit "$NOT_WRAPPED"
+    APEXAI_ZJ_ACTIVE=1 exec "$launcher" "$@"
+}
+
+[[ -x $launcher ]] || { printf 'apexai-zj: launcher not found at %s\n' "$launcher" >&2; exit 1; }
+
+# Allow-list: success only for a plain interactive start. A bare `apexai`, known
+# interactive flags (with their values), or a prompt containing a space. Anything
+# else, including every subcommand and any flag not listed here, is left alone, so
+# a subcommand added later can never be wrapped by accident.
+interactive_args() {
+    while [[ $# -gt 0 ]]; do
+        case $1 in
+            -c|--continue|--always-approve|--debug) shift ;;
+            -m|--model|--cwd|--worktree-ref|--agent|--agents)
+                [[ $# -ge 2 ]] || return 1; shift 2 ;;
+            --model=*|--cwd=*|--worktree-ref=*|--agent=*|--agents=*|--resume=*|--worktree=*) shift ;;
+            -r|--resume|-w|--worktree)
+                # Optional value. Take it only when it looks like an id or branch name
+                # (has a digit, dash, dot or slash), so `-r models` is not read as a
+                # session called "models"; it falls through and is left alone.
+                shift; [[ $# -gt 0 && $1 == *[0-9.\/_-]* && $1 != -* ]] && shift ;;
+            -*) return 1 ;;
+            *' '*) shift ;;
+            *) return 1 ;;
+        esac
+    done
+    return 0
+}
+
+# Test hook: print the decision for these arguments and stop.
+if [[ -n ${APEXAI_ZJ_DECIDE:-} ]]; then
+    if interactive_args "$@"; then echo WRAP; else echo NO_WRAP; fi
+    exit 0
+fi
+
+if [[ -n ${APEXAI_ZJ_ACTIVE:-} || -n ${APEXAI_NO_ZELLIJ:-} || -e $HOME/.no-zellij \
+      || ! -t 0 || ! -t 1 ]]; then
+    run_direct "$@"
+fi
+
+# zellij must be runnable here (static binary on NFS; guards a hiccup or noexec mount).
+"$kit/zellij" --version >/dev/null 2>&1 || run_direct "$@"
+
+if [[ -n $auto ]]; then
+    interactive_args "$@" || exit "$NOT_WRAPPED"
+fi
+
+# Quote a string as a KDL string literal.
+kdl() {
+    local s=${1//\\/\\\\}
+    s=${s//\"/\\\"}
+    s=${s//$'\n'/\\n}
+    printf '"%s"' "$s"
+}
+
+name=apex-$(date +%Y%m%d-%H%M%S)
+layout=$(mktemp --suffix=.kdl "${TMPDIR:-/tmp}/apexai-zj.XXXXXX")
+trap 'rm -f "$layout"' EXIT
+
+# $1 = launcher, remaining args go to apexai. Keeps user args out of shell parsing.
+# The launcher runs inside the pane, so credentials it decodes never enter the
+# zellij server's environment.
+script='l=$1; shift; APEXAI_ZJ_ACTIVE=1 "$l" "$@"; printf "\n[apexai exited. This is your shell; exit it to end the session.]\n"; exec "${SHELL:-/bin/bash}"'
+
+{
+    echo 'layout {'
+    echo '    pane size=1 borderless=true {'
+    echo '        plugin location="tab-bar"'
+    echo '    }'
+    printf '    pane command="bash" cwd=%s {\n' "$(kdl "$PWD")"
+    printf '        args "-c" %s "_" %s' "$(kdl "$script")" "$(kdl "$launcher")"
+    for a in "$@"; do printf ' %s' "$(kdl "$a")"; done
+    echo
+    echo '    }'
+    echo '    pane size=1 borderless=true {'
+    echo '        plugin location="status-bar"'
+    echo '    }'
+    echo '}'
+} > "$layout"
+
+printf 'apexai: persistent session %s (reattach: zellij attach %s; opt out: APEXAI_NO_ZELLIJ=1)\n' "$name" "$name" >&2
+rc=0
+"$kit/zellij-session" "$name" "$layout" || rc=$?
+# zellij-session returns 3 only when it could not start; fall back to a plain launch.
+if [[ $rc -eq "$NOT_WRAPPED" ]]; then
+    run_direct "$@"
+fi
+exit "$rc"

@@ -1,0 +1,29 @@
+{
+  "clangd": {
+    "command": "/x/eng/apex/apexai/lsp/clangd.sh",
+    "args": [],
+    "extensionToLanguage": {
+      ".c": "c",
+      ".h": "c",
+      ".cpp": "cpp",
+      ".cxx": "cpp",
+      ".cc": "cpp",
+      ".hpp": "cpp",
+      ".hxx": "cpp"
+    },
+    "startupTimeout": 60000,
+    "restartOnCrash": true
+  },
+  "python": {
+    "command": "/x/eng/apex/apexai/pyrefly/pyrefly",
+    "args": [
+      "lsp"
+    ],
+    "extensionToLanguage": {
+      ".py": "python",
+      ".pyw": "python"
+    },
+    "startupTimeout": 30000,
+    "restartOnCrash": true
+  }
+}

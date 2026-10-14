@@ -1,0 +1,60 @@
+preset = "off"
+skip-interpreter-query = true
+disable-search-path-heuristics = true
+skip-lsp-config-indexing = true
+
+project-includes = ["test/**"]
+
+project-excludes = [
+  "**/node_modules/**",
+  "**/__pycache__/**",
+  "**/bedrock/**",
+]
+
+search-path = [
+  "test/lib",
+  "test/tools/bitbucket/nate-bb/pynate-accounting/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-callback/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-cloud/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-config/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-connection/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-connectrec/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-ctl/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-database/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-data_size/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-decorators/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-encode/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-enums/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-eventloop/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-exceptions/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-filesystem/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-hostrec/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-job/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-kubernetes/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-location/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-log/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-mail/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-messenger/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-nxtest/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-operators/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-parameters/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-paramset/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-paths/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-process/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-pytest/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-qtest/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-result/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-secret/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-serviceapi/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-signals/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-singleton/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-smbmap/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-sockets/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-subtest/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-svc/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-thread/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-time/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-user/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-util/pypackage",
+  "test/tools/bitbucket/nate-bb/pynate-workflow/pypackage",
+]

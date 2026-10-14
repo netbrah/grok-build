@@ -1,0 +1,50 @@
+# perl-lsp project configuration for the ONTAP monorepo.
+#
+# This file is read by the Rust perl-lsp server on startup.
+# See: third_party/open_source/perl-lsp/README.md
+
+[perl]
+# Perl @INC roots for NATE harness + NetApp test libraries.
+# Relative paths are resolved against the workspace root.
+include_paths = [
+  "test/nate/lib",
+  "test/lib",
+  "test/cider/lib",
+  "test/Bard/lib",
+  "test/DPSAS/lib",
+  "test/inferno/lib",
+  "test/intf/lib",
+  "test/MIG/lib",
+  "test/NDST/lib",
+  "test/network/lib",
+  "test/nic/lib",
+  "test/platval/lib",
+  "test/PSTE/lib",
+  "test/quota/lib",
+  "test/sdx/lib",
+  "test/smtools/lib",
+  "test/STEP/lib",
+  "test/sysmanager/lib",
+  "test/tools/lib",
+  "test/unate/lib",
+  "test/vsa_sdot_offtap_install/lib",
+  "test/vvv/lib",
+  "test/xplat/lib",
+  "test/tools/code_coverage/lib",
+  "test/tools/CTECheck/lib",
+  "test/tools/jams/lib",
+  "test/tools/metawafl/lib",
+  "test_center/lib",
+  "brenv/src/lib",
+  "zapidoc/src/lib",
+  "offtap/lib",
+  "ontap/test/lib",
+  "perlcriticconfig/src/lib",
+  "build_checkers/src/lib",
+]
+
+[diagnostics]
+perlcritic = false
+
+[formatting]
+enabled = false

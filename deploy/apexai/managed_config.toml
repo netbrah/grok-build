@@ -1,5 +1,29 @@
+# Project .mcp.json phantom suppression (fleet ruling 2026-10-01):
+# ONTAP checkouts (e.g. /x/eng/rlse/DOT/devN, ~/git/*) carry a .mcp.json that
+# adds 11 servers. disabled_mcp_servers is the native disable list and blocks
+# lower layers (plugins, ~/.claude.json, .mcp.json) per-name:
+#  - jira_oss / confluence_oss / github_onprem: 403 - headers key on
+#    CLAUDE_CODE_LLM_PROXY_KEY which the apexai launcher does not export
+#  - opengrok-search / code-coverage: docker-pull banners leak into stdio
+#    (mcp_transport_decode_error floods)
+#  - brmaker: hardcoded /u/malcolmp/... path, broken for every other user
+#  - clangd (stdio ./tools/...), ontap-dev-tools, mcp-vsim: duplicate the
+#    managed set or point at ad-hoc localtest paths
+# cit/reviewboard need no entry: the managed stdio defs already win the merge.
+disabled_mcp_servers = [
+    "jira_oss",
+    "confluence_oss",
+    "github_onprem",
+    "opengrok-search",
+    "code-coverage",
+    "brmaker",
+    "clangd",
+    "ontap-dev-tools",
+    "mcp-vsim",
+]
+
 [skills]
-paths = ["/x/eng/apex/apexai/bundled"]
+paths = ["/x/eng/apex/apexai/bundled", "~/.apex/skills"]
 
 [paths]
 extra_rule_dirs = ["/x/eng/apex/apexai/rules"]
@@ -17,6 +41,7 @@ tool_timeout_sec = 300
 RUST_LOG = "warn"
 GH_TOKEN = "${GHE_TOKEN}"
 GHE_MCP_GH_HOST = "github.eng.netapp.com"
+GHE_MCP_REPO_SLUG = "streamline/DOT"
 DOT_PREPUSH = "check:skip"
 
 [mcp_servers.ontap-cluster]
@@ -140,16 +165,17 @@ SSL_CERT_FILE = "/etc/pki/tls/certs/ca-bundle.crt"
 NODE_EXTRA_CA_CERTS = "/etc/pki/tls/certs/ca-bundle.crt"
 HTTPS_PROXY = "http://svc-proxy.cls.eng.netapp.com:3128/"
 
-[mcp_servers.activeiq]
-command = "/x/eng/apex/activeiq_mcp_proxy/activeiq-mcp-proxy"
-startup_timeout_sec = 90
-tool_timeout_sec = 90
+# ActiveIQ temporarily disabled at the operator's request.
+# [mcp_servers.activeiq]
+# command = "/x/eng/apex/activeiq_mcp_proxy/activeiq-mcp-proxy"
+# startup_timeout_sec = 90
+# tool_timeout_sec = 90
 
-[mcp_servers.activeiq.env]
-AIQ_REMOTE_MCP_URL = "https://gql.aiq.netapp.com/mcp"
-AIQ_TOKEN_COMMAND = "/x/eng/apex/apex-cse/refresh-aiq-token.sh"
-AIQ_CA_BUNDLE = "/x/eng/apex/activeiq_mcp_proxy/ca-bundle.pem"
-AIQ_HTTPS_PROXY = "http://svc-proxy.cls.eng.netapp.com:3128/"
+# [mcp_servers.activeiq.env]
+# AIQ_REMOTE_MCP_URL = "https://gql.aiq.netapp.com/mcp"
+# AIQ_TOKEN_COMMAND = "/x/eng/apex/apex-cse/refresh-aiq-token.sh"
+# AIQ_CA_BUNDLE = "/x/eng/apex/activeiq_mcp_proxy/ca-bundle.pem"
+# AIQ_HTTPS_PROXY = "http://svc-proxy.cls.eng.netapp.com:3128/"
 
 [mcp_servers.cit]
 command = "${CIT_MCP_BIN}"
@@ -211,3 +237,16 @@ cit = [
     "cross_release_regression_runbook",
 ]
 fleet-skills = ["recall"]
+
+# Disable the bundled `explore` subagent. It ships read/list/grep only and
+# cannot reach the indexed-search MCP servers, which the fleet doctrine
+# requires on a 1.35M-file tree. general-purpose has full capability and MCP
+# access, so research tasking goes there instead.
+[subagents.toggle]
+explore = false
+
+[features]
+remote_compaction_v2 = true
+multi_agent_v2 = true
+# Start language servers from $GROK_HOME/lsp.json (linked by apexai.sh to lsp/lsp.json).
+lsp_tools = true
