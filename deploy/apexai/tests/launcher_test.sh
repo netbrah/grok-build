@@ -150,7 +150,9 @@ assert_file_contains "$capture/env" 'JIRA_TOKEN=fake-jira-token'
 assert_file_contains "$capture/env" 'CONFLUENCE_USERNAME=engineer@netapp.com'
 assert_file_contains "$capture/env" 'MASTRA_SSO=fake-proxy-key'
 assert_file_contains "$capture/env" 'MASTRA_CREDENTIAL=Bearer fake-proxy-key'
-assert_file_contains "$capture/env" 'AIQ_ACCESS_TOKEN=fake-aiq-access-token'
+if grep -Fqx 'AIQ_ACCESS_TOKEN=fake-aiq-access-token' "$capture/env"; then
+    fail 'disabled AIQ refresh helper was invoked'
+fi
 assert_file_contains "$capture/env" 'GH_HOST=github.eng.netapp.com'
 assert_file_contains "$capture/env" 'GH_ENTERPRISE_TOKEN=fake-ghe-token'
 assert_file_contains "$capture/env" "SSL_CERT_FILE=$apex_root/ca-bundle.pem"

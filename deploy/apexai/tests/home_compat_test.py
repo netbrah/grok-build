@@ -731,6 +731,40 @@ class HomeCompatibilityTest(unittest.TestCase):
         self.assertEqual(self.capture.read_text().splitlines()[2:], ["--via-path"])
         self.assertEqual(result.stdout.split(":").count(str(self.canonical / "bin")), 1)
 
+    def test_disabled_token_refresh_never_runs_and_keeps_inherited_token(self):
+        directory = self.shared / "apex-cse"
+        directory.mkdir()
+        helper = directory / "refresh-aiq-token.sh"
+        helper.write_text(
+            "#!/usr/bin/env bash\n"
+            'touch "$HOME/refresh-invoked"\n'
+            "printf '%s\\n' unexpected-refreshed-token\n"
+        )
+        helper.chmod(0o755)
+        token_capture = self.root / "token-capture"
+        with (self.deployment / "bin/apexai").open("a") as stream:
+            stream.write('printf "%s" "${AIQ_ACCESS_TOKEN:-}" > "$APEXAI_TEST_TOKEN_CAPTURE"\n')
+        env = dict(self.env, AIQ_ACCESS_TOKEN="inherited-token-fixture",
+                   APEXAI_TEST_TOKEN_CAPTURE=str(token_capture))
+        process = subprocess.Popen([str(self.launcher), "--version"], env=env,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   text=True, start_new_session=True)
+        try:
+            try:
+                stdout, stderr = process.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.fail("disabled AIQ refresh must not delay startup")
+            self.assertEqual(process.returncode, 0, stderr)
+            self.assertFalse((self.home / "refresh-invoked").exists(),
+                             "disabled AIQ refresh helper was invoked")
+            self.assertEqual(token_capture.read_text(), "inherited-token-fixture")
+            self.assertTrue(self.legacy.is_symlink())
+            self.assertNotIn("inherited-token-fixture", stdout + stderr)
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.communicate(timeout=5)
+
     def test_signal_rollback_and_kill_recovery(self):
         for sig in (signal.SIGTERM, signal.SIGKILL):
             with self.subTest(signal=sig):

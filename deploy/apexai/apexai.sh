@@ -185,14 +185,14 @@ _apx_prepare_confluence_username() {
 _apx_prepare_confluence_username
 unset -f _apx_prepare_confluence_username
 
-_apx_aiq_refresh=$_apx_shared_apex_root/apex-cse/refresh-aiq-token.sh
-if [[ -x "$_apx_aiq_refresh" ]]; then
-    _apx_aiq_token=$(bash "$_apx_aiq_refresh" 2>/dev/null) || _apx_aiq_token=
-    if [[ -n "$_apx_aiq_token" ]]; then
-        export AIQ_ACCESS_TOKEN=$_apx_aiq_token
-    fi
-    unset _apx_aiq_token
-fi
+#_apx_aiq_refresh=$_apx_shared_apex_root/apex-cse/refresh-aiq-token.sh
+#if [[ -x "$_apx_aiq_refresh" ]]; then
+#    _apx_aiq_token=$(bash "$_apx_aiq_refresh" 2>/dev/null) || _apx_aiq_token=
+#    if [[ -n "$_apx_aiq_token" ]]; then
+#        export AIQ_ACCESS_TOKEN=$_apx_aiq_token
+#    fi
+#    unset _apx_aiq_token
+#fi
 
 export GH_HOST=github.eng.netapp.com
 if [[ -n "${GHE_TOKEN:-}" ]]; then
