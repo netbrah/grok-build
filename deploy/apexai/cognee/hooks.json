@@ -1,0 +1,53 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /x/eng/apex/apexai/cognee/grok-hook.py session-start.py",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /x/eng/apex/apexai/cognee/grok-hook.py session-context-lookup.py",
+            "timeout": 15
+          },
+          {
+            "type": "command",
+            "command": "python3 /x/eng/apex/apexai/cognee/grok-hook.py store-user-prompt.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /x/eng/apex/apexai/cognee/grok-hook.py store-to-session.py --stop",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /x/eng/apex/apexai/cognee/grok-hook.py --mark-compacted",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
