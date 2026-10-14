@@ -10,10 +10,12 @@ fail() {
 test_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 repo_root=$(cd "$test_dir/../../.." && pwd)
 config="$repo_root/deploy/apexai/managed_config.toml"
-source_json=${APEXAI_APEX_SETTINGS:-/u/palanisd/tools/apex/system-settings.json}
+# The other APEX harness has its own moving MCP configuration. Compare with
+# an explicit snapshot when requested; normal checks validate this artifact.
+source_json=${APEXAI_APEX_SETTINGS:-}
 
 [[ -f "$config" ]] || fail "managed config does not exist: $config"
-[[ -f "$source_json" ]] || fail "APEX settings snapshot does not exist: $source_json"
+[[ -z "$source_json" || -f "$source_json" ]] || fail "APEX settings snapshot does not exist: $source_json"
 
 python_bin=${APEXAI_PYTHON:-}
 if [[ -z "$python_bin" ]]; then
@@ -33,18 +35,19 @@ import tomllib
 config_path, source_path = sys.argv[1:]
 with open(config_path, "rb") as fh:
     config = tomllib.load(fh)
-with open(source_path, encoding="utf-8") as fh:
-    source = json.load(fh)
+source = None
+if source_path:
+    with open(source_path, encoding="utf-8") as fh:
+        source = json.load(fh)
 
 expected_names = {
-    "activeiq", "asup", "brewbot", "cit", "clangd-rs", "confluence",
+    "asup", "brewbot", "cit", "clangd-rs", "confluence",
     "coretool", "coverage-rs", "fleet-skills", "ghe", "jira-ngage", "lore",
     "mastra-search", "ontap-cluster", "ontap-dev", "ontap-sdk",
     "presubmit-validate", "pyrefly", "reviewboard", "smartsolve",
 }
 actual = config.get("mcp_servers", {})
 assert set(actual) == expected_names, (sorted(actual), sorted(expected_names))
-assert set(source["mcpServers"]) == expected_names
 
 def env_ref(value):
     if isinstance(value, str):
@@ -53,7 +56,13 @@ def env_ref(value):
             return "${" + match.group(1) + "}"
     return value
 
-for name in sorted(expected_names):
+for name, server in actual.items():
+    assert bool(server.get("command")) != bool(server.get("url")), name
+    assert server["startup_timeout_sec"] > 0, name
+    assert server["tool_timeout_sec"] > 0, name
+    assert "trust" not in server and "description" not in server, name
+
+for name in sorted(expected_names if source else []):
     src = source["mcpServers"][name]
     got = actual[name]
     for field in ("command", "url"):
@@ -70,30 +79,35 @@ for name in sorted(expected_names):
     assert got.get("tool_timeout_sec") == timeout, name
     assert "trust" not in got and "description" not in got, name
 
-expected_disabled = {
-    name: entry["excludeTools"]
-    for name, entry in source["mcpServers"].items()
-    if entry.get("excludeTools")
-}
-assert config.get("disabled_mcp_tools", {}) == expected_disabled
+if source:
+    expected_disabled = {
+        name: entry["excludeTools"]
+        for name, entry in source["mcpServers"].items()
+        if name in actual and entry.get("excludeTools")
+    }
+    assert config.get("disabled_mcp_tools", {}) == expected_disabled
 
-model = config["model"]["grok-4.6"]
-assert model == {
-    "base_url": "https://llm-proxy-api.ai.eng.netapp.com/v1",
-    "api_backend": "responses",
-    "env_key": "APEX_LLM_PROXY_KEY",
-    "context_window": 500000,
-    "supports_backend_search": False,
-}
-assert config["models"]["default"] == "grok-4.6"
-assert config["models"]["default_reasoning_effort"] == "xhigh"
-assert config["skills"]["paths"] == ["/x/eng/apex/apexai/bundled"]
+# Fleet endpoints, credentials, default model and model rows are baked into
+# the apex-deploy binary, rather than pinned by this MCP/skills overlay.
+assert not config.get("model") and not config.get("models")
+assert config["skills"]["paths"] == ["/x/eng/apex/apexai/bundled", "~/.apex/skills"]
 assert config["paths"]["extra_rule_dirs"] == ["/x/eng/apex/apexai/rules"]
 assert config["hints"] == {
     "new_session_worktree_mode": "never",
     "fork_worktree_mode": "never",
 }
-assert config["features"] == {"remote_compaction_v2": False}
+# Preserve the existing live fleet policy while disabling ActiveIQ.
+assert config["features"] == {
+    "remote_compaction_v2": True,
+    "multi_agent_v2": True,
+    "lsp_tools": True,
+}
+assert config["subagents"]["toggle"] == {"explore": False}
+assert config["disabled_mcp_servers"] == [
+    "jira_oss", "confluence_oss", "github_onprem", "opengrok-search",
+    "code-coverage", "brmaker", "clangd", "ontap-dev-tools", "mcp-vsim",
+]
+assert actual["ghe"]["env"]["GHE_MCP_REPO_SLUG"] == "streamline/DOT"
 
 credential_name = re.compile(r"TOKEN|KEY|SECRET|PASSWORD|AUTH|COOKIE", re.I)
 allowed_literal_paths = {"AIQ_TOKEN_COMMAND", "SMARTSOLVE_COOKIE_PATH"}
@@ -103,7 +117,7 @@ for name, server in actual.items():
             if credential_name.search(key) and key not in allowed_literal_paths:
                 assert isinstance(value, str) and value.startswith("${"), (name, key)
 
-print("structured config parity: 20 MCPs, timeouts, env, headers, and deny lists")
+print("structured config contract: 19 MCPs, ActiveIQ disabled, timeouts and credential references")
 PY
 
 tmp_root=$(mktemp -d "${TMPDIR:-/tmp}/apexai-config-test.XXXXXX")
@@ -145,13 +159,12 @@ export CLANGD_MCP_URL=http://127.0.0.1:5/mcp
 export PYREFLY_MCP_URL=http://127.0.0.1:1/mcp
 
 inspect_json="$tmp_root/inspect.json"
-if [[ -n "${APEXAI_TEST_BIN:-}" ]]; then
-    "$APEXAI_TEST_BIN" inspect --json > "$inspect_json"
-else
-    cargo run --quiet -p xai-grok-pager-bin -- inspect --json > "$inspect_json"
-fi
+test_binary=${APEXAI_TEST_BIN:-/x/eng/apex/apexai/bin/apexai}
+[[ -x "$test_binary" ]] || fail "runtime binary not found: $test_binary (set APEXAI_TEST_BIN to a built harness)"
+"$test_binary" inspect --json > "$inspect_json"
 
-jq -e '.mcpServers | length == 20' "$inspect_json" >/dev/null || fail 'runtime did not load 20 MCP servers'
+jq -e '.mcpServers | length == 19' "$inspect_json" >/dev/null || fail 'runtime did not load 19 MCP servers'
+jq -e 'all(.mcpServers[]; .name != "activeiq")' "$inspect_json" >/dev/null || fail 'runtime still registered ActiveIQ'
 jq -e '.mcpConfigProblems // [] | length == 0' "$inspect_json" >/dev/null || fail 'runtime reported invalid MCP configuration'
 jq -e --arg path "$config" '.configSources.layers[] | select(.role == "managed-path" and .path == $path)' "$inspect_json" >/dev/null \
     || fail 'inspect did not report the launcher-selected managed config'

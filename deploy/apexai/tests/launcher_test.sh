@@ -38,6 +38,9 @@ mkdir -p "$deployment/bin" "$apex_root/opsec/bin" "$apex_root/apex-cse" "$fake_h
 
 cp "$launcher" "$deployment/apexai.sh"
 chmod +x "$deployment/apexai.sh"
+if [[ -f "$repo_root/deploy/apexai/home-compat.sh" ]]; then
+    cp "$repo_root/deploy/apexai/home-compat.sh" "$deployment/home-compat.sh"
+fi
 : > "$deployment/managed_config.toml"
 : > "$apex_root/opsec/bin/.apex-mcp-env.dat"
 : > "$apex_root/ca-bundle.pem"
@@ -128,9 +131,8 @@ APEXAI_SKIP_KEY_VALIDATE=1 \
 [[ -f "$capture/invoked" ]] || fail 'fleet binary was not invoked'
 [[ ! -e "$fake_home/bashrc-was-sourced" ]] || fail '.bashrc was sourced instead of selectively imported'
 [[ ! -s "$run_output" ]] || fail 'successful launcher printed unexpected output'
-[[ -d "$fake_home/.grok" && ! -L "$fake_home/.grok" ]] || fail 'launcher must keep the Grok home separate'
-[[ -L "$fake_home/.grok/docs" ]] || fail 'launcher did not create the docs compatibility link'
-[[ "$(readlink "$fake_home/.grok/docs")" == "$fake_home/.apexai/docs" ]] || fail 'docs link does not point to the APEX docs'
+[[ -L "$fake_home/.grok" ]] || fail 'launcher did not link the compatibility home'
+[[ "$(readlink "$fake_home/.grok")" == "$fake_home/.apexai" ]] || fail 'Grok home does not point to the APEX home'
 [[ ! -L "$fake_home/.apexai" ]] || fail 'launcher replaced the primary APEX home'
 
 assert_file_contains "$capture/env" "GROK_HOME=$fake_home/.apexai"
@@ -174,148 +176,8 @@ assert_file_contains "$capture/env" 'XAI_API_KEY=unrelated-user-key'
 assert_file_contains "$capture/env" 'APEX_UA=false'
 assert_file_contains "$capture/env" 'APEX_LLM_PROXY_KEY=fake-proxy-key'
 
-[[ -L "$fake_home/.grok/docs" ]] || fail 'repeat launch removed the docs link'
-[[ "$(readlink "$fake_home/.grok/docs")" == "$fake_home/.apexai/docs" ]] || fail 'repeat launch changed the docs link'
-
-for path_kind in absent empty populated file symlink dangling-symlink; do
-    path_home="$tmp_root/home-$path_kind"
-    mkdir -p "$path_home/.apexai/docs/user-guide" "$path_home/.grok"
-    printf 'primary APEX state\n' > "$path_home/.apexai/primary-state"
-    printf 'separate Grok state\n' > "$path_home/.grok/config.toml"
-    printf 'APEX guide\n' > "$path_home/.apexai/docs/user-guide/guide.md"
-    case "$path_kind" in
-        absent) ;;
-        empty) mkdir "$path_home/.grok/docs" ;;
-        populated)
-            mkdir "$path_home/.grok/docs"
-            printf 'existing custom doc\n' > "$path_home/.grok/docs/custom.md"
-            ;;
-        file) printf 'existing docs file\n' > "$path_home/.grok/docs" ;;
-        symlink)
-            mkdir "$path_home/other-docs"
-            printf 'other docs\n' > "$path_home/other-docs/custom.md"
-            ln -s "$path_home/other-docs" "$path_home/.grok/docs"
-            ;;
-        dangling-symlink) ln -s "$path_home/absent-docs" "$path_home/.grok/docs" ;;
-    esac
-    for launch in first second; do
-        HOME="$path_home" APEX_LLM_PROXY_KEY=fake-proxy-key \
-        APEXAI_SHARED_APEX_ROOT="$apex_root" APEXAI_TEST_CAPTURE="$capture" \
-        APEXAI_SKIP_KEY_VALIDATE=1 \
-            "$deployment/apexai.sh" >"$run_output" 2>&1
-        assert_file_contains "$capture/env" "GROK_HOME=$path_home/.apexai"
-        assert_file_contains "$path_home/.apexai/primary-state" 'primary APEX state'
-        assert_file_contains "$path_home/.grok/config.toml" 'separate Grok state'
-        [[ ! -L "$path_home/.grok" ]] || fail 'launcher linked the whole Grok home'
-        [[ ! -L "$path_home/.apexai" ]] || fail 'launcher linked the whole APEX home'
-        case "$path_kind" in
-            absent|empty|populated)
-                [[ -L "$path_home/.grok/docs" ]] || fail "$path_kind docs directory was not linked"
-                [[ "$(readlink "$path_home/.grok/docs")" == "$path_home/.apexai/docs" ]] || fail 'docs alias points to the wrong directory'
-                assert_file_contains "$path_home/.grok/docs/user-guide/guide.md" 'APEX guide'
-                if [[ "$path_kind" == populated ]]; then
-                    backups=("$path_home/.grok"/docs.before-apexai.*/docs/custom.md)
-                    [[ ${#backups[@]} == 1 && -f "${backups[0]}" ]] || fail 'populated docs were not preserved in one backup'
-                    assert_file_contains "${backups[0]}" 'existing custom doc'
-                    if [[ "$launch" == first ]]; then
-                        grep -Fq 'saved previous docs' "$run_output" || fail 'docs backup was not reported'
-                    else
-                        [[ ! -s "$run_output" ]] || fail 'repeat launch unexpectedly changed docs'
-                    fi
-                else
-                    [[ ! -s "$run_output" ]] || fail "$path_kind docs setup printed unexpected output"
-                fi
-                ;;
-            file)
-                [[ -f "$path_home/.grok/docs" && ! -L "$path_home/.grok/docs" ]] || fail 'existing docs file replaced'
-                assert_file_contains "$path_home/.grok/docs" 'existing docs file'
-                ;;
-            symlink)
-                [[ "$(readlink "$path_home/.grok/docs")" == "$path_home/other-docs" ]] || fail 'existing docs link changed'
-                assert_file_contains "$path_home/.grok/docs/custom.md" 'other docs'
-                ;;
-            dangling-symlink)
-                [[ "$(readlink "$path_home/.grok/docs")" == "$path_home/absent-docs" ]] || fail 'dangling docs link changed'
-                [[ ! -e "$path_home/absent-docs" ]] || fail 'dangling docs target was created'
-                ;;
-        esac
-    done
-done
-
-concurrent_home="$tmp_root/concurrent-home"
-mkdir -p "$concurrent_home/.grok/docs" "$tmp_root/concurrent-captures"
-printf 'concurrent custom docs\n' > "$concurrent_home/.grok/docs/custom.md"
-launch_pids=()
-for launch in 1 2 3 4; do
-    launch_capture="$tmp_root/concurrent-captures/$launch"
-    mkdir "$launch_capture"
-    HOME="$concurrent_home" APEX_LLM_PROXY_KEY=fake-proxy-key \
-    APEXAI_SHARED_APEX_ROOT="$apex_root" APEXAI_TEST_CAPTURE="$launch_capture" \
-    APEXAI_SKIP_KEY_VALIDATE=1 \
-        "$deployment/apexai.sh" >"$launch_capture/output" 2>&1 &
-    launch_pids+=("$!")
-done
-for pid in "${launch_pids[@]}"; do
-    wait "$pid" || fail 'concurrent launcher failed'
-done
-[[ "$(readlink "$concurrent_home/.grok/docs")" == "$concurrent_home/.apexai/docs" ]] \
-    || fail 'concurrent launches did not create the docs link'
-backups=("$concurrent_home/.grok"/docs.before-apexai.*/docs/custom.md)
-[[ ${#backups[@]} == 1 && -f "${backups[0]}" ]] || fail 'concurrent launches did not preserve one docs backup'
-assert_file_contains "${backups[0]}" 'concurrent custom docs'
-for launch in 1 2 3 4; do
-    [[ -f "$tmp_root/concurrent-captures/$launch/invoked" ]] || fail 'concurrent launcher did not invoke binary'
-done
-
-rollback_home="$tmp_root/docs-rollback-home"
-link_fail_bin="$tmp_root/link-fail-bin"
-mkdir -p "$rollback_home/.grok/docs" "$link_fail_bin"
-printf 'rollback custom docs\n' > "$rollback_home/.grok/docs/custom.md"
-cat > "$link_fail_bin/ln" <<'FAKE_LN'
-#!/usr/bin/env bash
-exit 1
-FAKE_LN
-chmod +x "$link_fail_bin/ln"
-HOME="$rollback_home" PATH="$link_fail_bin:$PATH" APEX_LLM_PROXY_KEY=fake-proxy-key \
-APEXAI_SHARED_APEX_ROOT="$apex_root" APEXAI_TEST_CAPTURE="$capture" \
-APEXAI_SKIP_KEY_VALIDATE=1 \
-    "$deployment/apexai.sh" >"$run_output" 2>&1
-[[ -d "$rollback_home/.grok/docs" && ! -L "$rollback_home/.grok/docs" ]] \
-    || fail 'failed link did not restore the previous docs directory'
-assert_file_contains "$rollback_home/.grok/docs/custom.md" 'rollback custom docs'
-grep -Fq 'could not create docs link' "$run_output" || fail 'failed docs link was not reported'
-backups=("$rollback_home/.grok"/docs.before-apexai.*)
-[[ ! -e "${backups[0]}" ]] || fail 'successful docs rollback left an empty backup'
-
-for path_kind in file symlink dangling-symlink; do
-    path_home="$tmp_root/grok-home-$path_kind"
-    mkdir -p "$path_home"
-    case "$path_kind" in
-        file) printf 'custom Grok home file\n' > "$path_home/.grok" ;;
-        symlink)
-            mkdir "$path_home/custom-grok-home"
-            printf 'custom Grok state\n' > "$path_home/custom-grok-home/state"
-            ln -s "$path_home/custom-grok-home" "$path_home/.grok"
-            ;;
-        dangling-symlink) ln -s "$path_home/absent-grok-home" "$path_home/.grok" ;;
-    esac
-    HOME="$path_home" APEX_LLM_PROXY_KEY=fake-proxy-key \
-    APEXAI_SHARED_APEX_ROOT="$apex_root" APEXAI_TEST_CAPTURE="$capture" \
-    APEXAI_SKIP_KEY_VALIDATE=1 \
-        "$deployment/apexai.sh" >"$run_output" 2>&1
-    case "$path_kind" in
-        file) assert_file_contains "$path_home/.grok" 'custom Grok home file' ;;
-        symlink)
-            [[ "$(readlink "$path_home/.grok")" == "$path_home/custom-grok-home" ]] || fail 'custom Grok home link changed'
-            [[ ! -e "$path_home/custom-grok-home/docs" ]] || fail 'launcher modified a custom Grok home'
-            assert_file_contains "$path_home/custom-grok-home/state" 'custom Grok state'
-            ;;
-        dangling-symlink)
-            [[ "$(readlink "$path_home/.grok")" == "$path_home/absent-grok-home" ]] || fail 'dangling Grok home link changed'
-            [[ ! -e "$path_home/absent-grok-home" ]] || fail 'launcher created the dangling home target'
-            ;;
-    esac
-done
+[[ -L "$fake_home/.grok" ]] || fail 'repeat launch removed the home link'
+[[ "$(readlink "$fake_home/.grok")" == "$fake_home/.apexai" ]] || fail 'repeat launch changed the home link'
 
 validation_home="$tmp_root/validation-home"
 fake_bin="$tmp_root/fake-bin"
@@ -355,7 +217,7 @@ missing_home="$tmp_root/missing-key-home"
 mkdir -p "$missing_home"
 : > "$missing_home/.bashrc"
 rm -f "$capture/invoked"
-if APEX_LLM_PROXY_KEY= HOME="$missing_home" \
+if APEX_LLM_PROXY_KEY='' HOME="$missing_home" \
     APEXAI_SHARED_APEX_ROOT="$apex_root" \
     APEXAI_TEST_CAPTURE="$capture" \
         "$deployment/apexai.sh" >"$tmp_root/missing-key-output" 2>&1; then
@@ -379,9 +241,10 @@ HOME="$install_home" APEXAI_NFS_LAUNCHER="$deployment/apexai.sh" \
 installed_link="$install_home/.apexai/bin/apexai"
 [[ -L "$installed_link" ]] || fail 'installer did not create the launcher symlink'
 [[ "$(readlink "$installed_link")" == "$deployment/apexai.sh" ]] || fail 'installer symlink target is wrong'
-assert_count 1 '# ApexAI CLI' "$install_home/.bashrc"
-assert_count 1 '.apexai/bin' "$install_home/.bashrc"
+assert_count 1 '# >>> APEXAI grok compatibility >>>' "$install_home/.bashrc"
+[[ -L "$install_home/.apexai/bin/grok" ]] || fail 'installer did not create grok command link'
+assert_count 1 '# >>> APEXAI grok compatibility >>>' "$install_home/.bashrc"
 assert_count 1 '# ApexAI CLI' "$install_home/.bash_profile"
 assert_count 2 '.apexai/bin' "$install_home/.cshrc"
 
-printf 'PASS: ApexAI launcher docs preservation, concurrency, rollback, hydration, identity, key gate, argv, and installer\n'
+printf 'PASS: ApexAI launcher hydration, identity, key gate, argv, home compatibility, and installer\n'

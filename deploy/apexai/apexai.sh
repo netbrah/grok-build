@@ -19,7 +19,7 @@ _apx_shared_apex_root=${APEXAI_SHARED_APEX_ROOT:-/u/palanisd/tools/apex}
 export GROK_HOME="$HOME/.apexai"
 mkdir -p "$GROK_HOME"
 
-if [[ -r "$HOME/.bashrc" ]]; then
+if [[ -f "$HOME/.bashrc" && -r "$HOME/.bashrc" ]]; then
     _apx_credential_names=(
         APEX_LLM_PROXY_KEY GITHUB_TOKEN GHE_TOKEN JIRA_TOKEN
         CONFLUENCE_TOKEN CONFLUENCE_USERNAME REVIEWBOARD_API_TOKEN
@@ -31,7 +31,7 @@ if [[ -r "$HOME/.bashrc" ]]; then
         _apx_export=$(grep -E "^[[:space:]]*(export[[:space:]]+)?${_apx_name}=" "$HOME/.bashrc" 2>/dev/null | tail -1 || true)
         if [[ -n "$_apx_export" ]]; then
             eval "$_apx_export"
-            export "$_apx_name"
+            export "${_apx_name?}"
         fi
     done
     unset _apx_credential_names _apx_name _apx_export
@@ -110,7 +110,10 @@ _apx_key_selfheal() {
     fi
 
     local fresh_line fresh
-    fresh_line=$(grep -E '^[[:space:]]*export[[:space:]]+APEX_LLM_PROXY_KEY=' "$HOME/.bashrc" 2>/dev/null | tail -1 || true)
+    fresh_line=
+    if [[ -f "$HOME/.bashrc" && -r "$HOME/.bashrc" ]]; then
+        fresh_line=$(grep -E '^[[:space:]]*export[[:space:]]+APEX_LLM_PROXY_KEY=' "$HOME/.bashrc" 2>/dev/null | tail -1 || true)
+    fi
     fresh=
     if [[ -n "$fresh_line" ]]; then
         fresh=$(
@@ -241,74 +244,40 @@ if [[ ! -x "$_apx_binary" ]]; then
     exit 1
 fi
 
-# Keep the homes separate while exposing the extracted APEX docs to Grok.
-# The subshell releases the filesystem lock before the binary is executed.
-_apx_prepare_docs_link() (
-    local grok_home="$HOME/.grok" docs="$HOME/.grok/docs"
-    local target="$GROK_HOME/docs" backup='' was_empty=false
+# The compatibility helper is installed beside this launcher and is shared with
+# install.sh so simultaneous launches and reinstalls use the same home lock.
+if [[ ! -r "$_apx_root/home-compat.sh" ]]; then
+    printf 'apexai: home compatibility helper is unavailable at %s\n' "$_apx_root/home-compat.sh" >&2
+    exit 1
+fi
+# shellcheck source=deploy/apexai/home-compat.sh
+source "$_apx_root/home-compat.sh"
+_apx_prepare_home_compat "$GROK_HOME" "$_apx_root/apexai.sh"
+unset -f _apx_prepare_home_compat _apx_bashrc_block
 
-    if ! command -v flock >/dev/null 2>&1; then
-        printf 'apexai: docs link setup skipped; flock is unavailable\n' >&2
-        return 0
-    fi
-    if ! { exec 9>>"$GROK_HOME/.docs-link.lock"; } || ! flock -w 5 9; then
-        printf 'apexai: docs link setup skipped; another launch may be updating it\n' >&2
-        return 0
-    fi
-    if [[ -L "$grok_home" || ( -e "$grok_home" && ! -d "$grok_home" ) ]]; then
-        printf 'apexai: preserving existing %s; docs link setup skipped\n' "$grok_home" >&2
-        return 0
-    fi
-    if ! mkdir -p "$grok_home" "$target"; then
-        printf 'apexai: docs link setup skipped; docs directory is unavailable\n' >&2
-        return 0
-    fi
-    if [[ -L "$docs" ]]; then
-        [[ "$(readlink "$docs")" == "$target" ]] && return 0
-        printf 'apexai: preserving existing docs link at %s\n' "$docs" >&2
-        return 0
-    fi
-    if [[ -e "$docs" && ! -d "$docs" ]]; then
-        printf 'apexai: preserving existing docs file at %s\n' "$docs" >&2
-        return 0
-    fi
-    [[ -d "$docs" && "$docs" -ef "$target" ]] && return 0
+# Link the fleet language-server definitions to $GROK_HOME/lsp.json. A user's own file or link
+# is never replaced; only a dangling link into this install is repaired. Each step is a single
+# atomic filesystem operation, so concurrent launches need no lock.
+_apx_prepare_lsp_link() {
+    local fleet="$_apx_root/lsp/lsp.json" link="$GROK_HOME/lsp.json" current tmp
 
-    if [[ -d "$docs" ]]; then
-        if rmdir "$docs" 2>/dev/null; then
-            was_empty=true
-        else
-            backup=$(mktemp -d "$grok_home/docs.before-apexai.XXXXXXXX") || {
-                printf 'apexai: cannot save previous docs; leaving them in place\n' >&2
-                return 0
-            }
-            if ! mv -T -n -- "$docs" "$backup/docs"; then
-                rmdir "$backup" 2>/dev/null || true
-                printf 'apexai: cannot save previous docs; leaving them in place\n' >&2
-                return 0
-            fi
+    [[ -r "$fleet" ]] || return 0
+    if [[ -L "$link" ]]; then
+        current=$(readlink -- "$link") || return 0
+        [[ "$current" == "$fleet" ]] && return 0
+        [[ -e "$link" || "$current" != "$_apx_root"/* ]] && return 0
+        tmp="$link.apexai.$$"
+        if ln -sfn -- "$fleet" "$tmp" 2>/dev/null && mv -fT -- "$tmp" "$link" 2>/dev/null; then
+            return 0
         fi
-    fi
-    # -T prevents ln from placing a link inside a directory created concurrently.
-    if ! ln -sT -- "$target" "$docs"; then
-        if [[ -n "$backup" ]]; then
-            mv -T -n -- "$backup/docs" "$docs" || true
-            if [[ -e "$backup/docs" || -L "$backup/docs" ]]; then
-                printf 'apexai: previous docs remain saved at %s/docs\n' "$backup" >&2
-            else
-                rmdir "$backup" 2>/dev/null || true
-            fi
-        elif "$was_empty"; then
-            mkdir "$docs" 2>/dev/null || true
-        fi
-        printf 'apexai: could not create docs link; continuing with existing docs\n' >&2
+        rm -f -- "$tmp" 2>/dev/null
         return 0
     fi
-    if [[ -n "$backup" ]]; then
-        printf 'apexai: saved previous docs at %s/docs\n' "$backup" >&2
-    fi
-)
-_apx_prepare_docs_link
-unset -f _apx_prepare_docs_link
+    [[ -e "$link" ]] && return 0
+    ln -sT -- "$fleet" "$link" 2>/dev/null
+    return 0
+}
+_apx_prepare_lsp_link || true
+unset -f _apx_prepare_lsp_link
 
 exec "$_apx_binary" "$@"
