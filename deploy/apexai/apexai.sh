@@ -280,4 +280,12 @@ _apx_prepare_lsp_link() {
 _apx_prepare_lsp_link || true
 unset -f _apx_prepare_lsp_link
 
+# Cognee session memory (on by default; APEXAI_COGNEE=0 disables); see cognee/cognee.sh.
+if [[ -r "$_apx_root/cognee/cognee.sh" ]]; then
+    # shellcheck source=deploy/apexai/cognee/cognee.sh
+    source "$_apx_root/cognee/cognee.sh"
+    _apx_cognee_hydrate || true
+    unset -f _apx_cognee_hydrate _apx_cognee_link
+fi
+
 exec "$_apx_binary" "$@"

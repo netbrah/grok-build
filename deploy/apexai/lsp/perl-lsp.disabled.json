@@ -1,0 +1,73 @@
+{
+  "perl-lsp": {
+    "command": "/x/eng/apex/apexai/perl-lsp/perl-lsp-bin",
+    "args": [
+      "--stdio",
+      "--eager-workspace-indexing=false",
+      "--file-watchers=false",
+      "--diagnostic-mode",
+      "syntax-only"
+    ],
+    "extensionToLanguage": {
+      ".pl": "perl",
+      ".pm": "perl",
+      ".t": "perl",
+      ".thpl": "perl",
+      ".cgi": "perl"
+    },
+    "startupTimeout": 30000,
+    "restartOnCrash": true,
+    "settings": {
+      "perl": {
+        "workspace": {
+          "includePaths": [
+            "test/nate/lib",
+            "test/lib",
+            "test/cider/lib",
+            "test/Bard/lib",
+            "test/DPSAS/lib",
+            "test/inferno/lib",
+            "test/intf/lib",
+            "test/MIG/lib",
+            "test/NDST/lib",
+            "test/network/lib",
+            "test/nic/lib",
+            "test/platval/lib",
+            "test/PSTE/lib",
+            "test/quota/lib",
+            "test/sdx/lib",
+            "test/smtools/lib",
+            "test/STEP/lib",
+            "test/sysmanager/lib",
+            "test/tools/lib",
+            "test/unate/lib",
+            "test/vsa_sdot_offtap_install/lib",
+            "test/vvv/lib",
+            "test/xplat/lib",
+            "test/tools/code_coverage/lib",
+            "test/tools/CTECheck/lib",
+            "test/tools/jams/lib",
+            "test/tools/metawafl/lib",
+            "test_center/lib",
+            "brenv/src/lib",
+            "zapidoc/src/lib",
+            "offtap/lib",
+            "ontap/test/lib",
+            "perlcriticconfig/src/lib",
+            "build_checkers/src/lib"
+          ],
+          "useSystemInc": false
+        },
+        "perlcritic": {
+          "enabled": false
+        },
+        "formatting": {
+          "enabled": false
+        },
+        "inlayHints": {
+          "enabled": false
+        }
+      }
+    }
+  }
+}
