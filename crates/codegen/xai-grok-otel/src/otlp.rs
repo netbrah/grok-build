@@ -66,6 +66,21 @@ pub fn build_blocking_client_with_identity(
     extra_ca_pem_files: &[&str],
     client_identity: Option<ClientIdentityPaths<'_>>,
 ) -> Result<BlockingOtlpClient, String> {
+    build_blocking_client_inner(timeout, extra_ca_pem_files, client_identity, true)
+}
+
+pub(crate) fn build_private_blocking_client(
+    timeout: std::time::Duration,
+) -> Result<BlockingOtlpClient, String> {
+    build_blocking_client_inner(timeout, &[], None, false)
+}
+
+fn build_blocking_client_inner(
+    timeout: std::time::Duration,
+    extra_ca_pem_files: &[&str],
+    client_identity: Option<ClientIdentityPaths<'_>>,
+    follow_redirects: bool,
+) -> Result<BlockingOtlpClient, String> {
     let mut extra_roots = Vec::new();
     for path in extra_ca_pem_files {
         let pem = std::fs::read(path)
@@ -123,6 +138,9 @@ pub fn build_blocking_client_with_identity(
 
             xai_grok_extra_ca::build_blocking_reqwest_client(|builder| {
                 let mut builder = builder.timeout(timeout).connect_timeout(timeout);
+                if !follow_redirects {
+                    builder = builder.redirect(reqwest::redirect::Policy::none());
+                }
                 for cert in &extra_roots {
                     builder = builder.add_root_certificate(cert.clone());
                 }

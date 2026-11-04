@@ -271,9 +271,64 @@ impl opentelemetry_sdk::trace::SpanExporter for RefreshableSpanExporter {
 
 fn build_server_provider(
     client: OtelClientInfo,
-    config: OtelLayerConfig,
+    mut config: OtelLayerConfig,
     session_metrics_gate: SessionMetricsGate,
 ) -> SdkTracerProvider {
+    let mut provider =
+        SdkTracerProvider::builder().with_resource(crate::config::build_base_resource(client));
+    match crate::langsmith::select(
+        &config.exporter.traces_url,
+        &config.exporter.extra_headers,
+        |name| std::env::var(name).ok(),
+    ) {
+        crate::langsmith::Selection::Export(headers) => {
+            if !config.exporter.enabled {
+                return provider.build();
+            }
+            let timeout = config
+                .exporter
+                .timeout
+                .unwrap_or(crate::config::DEFAULT_EXPORT_TIMEOUT);
+            let http_client = match crate::otlp::build_private_blocking_client(timeout) {
+                Ok(client) => client,
+                Err(_) => {
+                    tracing::warn!("langsmith: HTTP client build failed; span export disabled");
+                    return provider.build();
+                }
+            };
+            let exporter = match crate::langsmith::build_exporter(
+                &config.exporter.traces_url,
+                headers,
+                http_client,
+            ) {
+                Ok(exporter) => exporter,
+                Err(_) => {
+                    tracing::warn!("langsmith: exporter build failed; span export disabled");
+                    return provider.build();
+                }
+            };
+            let mut batch = opentelemetry_sdk::trace::BatchConfigBuilder::default()
+                .with_max_export_batch_size(crate::config::MAX_EXPORT_BATCH_SIZE)
+                .with_max_queue_size(crate::config::MAX_QUEUE_SIZE);
+            if let Some(interval) = config.exporter.export_interval {
+                batch = batch.with_scheduled_delay(interval);
+            }
+            let processor = opentelemetry_sdk::trace::BatchSpanProcessor::builder(exporter)
+                .with_batch_config(batch.build())
+                .build();
+            tracing::info!("langsmith: private span exporter enabled");
+            return provider.with_span_processor(processor).build();
+        }
+        crate::langsmith::Selection::Disabled(reason) => {
+            tracing::debug!(reason, "langsmith: private span exporter disabled");
+            return provider.build();
+        }
+        crate::langsmith::Selection::Native => {}
+    }
+    crate::langsmith::remove_private_headers(
+        &mut config.exporter.extra_headers,
+        std::env::var("LANGSMITH_API_KEY").ok().as_deref(),
+    );
     let snapshot = config.credentials.snapshot();
     let initial_token = snapshot.token.unwrap_or_default();
     if initial_token.is_empty() {
@@ -281,9 +336,6 @@ fn build_server_provider(
             "No authentication credentials found at init. OTLP exporter will retry after auth."
         );
     }
-
-    let mut provider =
-        SdkTracerProvider::builder().with_resource(crate::config::build_base_resource(client));
 
     if config.exporter.enabled {
         let traces_url = config.exporter.traces_url;
@@ -357,3 +409,7 @@ pub fn shutdown_provider() {
         started.elapsed().as_millis()
     );
 }
+
+#[cfg(test)]
+#[path = "provider_tests.rs"]
+mod tests;
