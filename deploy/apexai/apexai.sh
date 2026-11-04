@@ -288,4 +288,13 @@ if [[ -r "$_apx_root/cognee/cognee.sh" ]]; then
     unset -f _apx_cognee_hydrate _apx_cognee_link
 fi
 
+# Apply LangSmith settings after all credential hydration.
+if [[ -n "${LANGSMITH_API_KEY:-}" ]]; then
+    export LANGSMITH_TRACING="${LANGSMITH_TRACING:-true}"
+    export LANGSMITH_ENDPOINT=https://langsmith.ai.eng.netapp.com/api/v1
+    export LANGSMITH_PROJECT=ApeXAI
+    export OTEL_EXPORTER_OTLP_ENDPOINT=https://langsmith.ai.eng.netapp.com/api/v1/otel
+    export OTEL_EXPORTER_OTLP_HEADERS="x-api-key=$LANGSMITH_API_KEY,Langsmith-Project=ApeXAI,Langsmith-Agent-Id=apexai,Langsmith-Agent-Environment=local"
+fi
+
 exec "$_apx_binary" "$@"

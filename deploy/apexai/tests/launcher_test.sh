@@ -57,7 +57,8 @@ _opsec_mcp_env_decode() {
         'export APEX_MCP_PREDECODED=1' \
         'export CIT_MCP_BIN=/fleet/bin/cit-mcp' \
         'export MASTRA_HTTP_URL=https://mastra.example.test/mcp' \
-        'export LORE_HTTP_URL=https://lore.example.test/mcp'
+        'export LORE_HTTP_URL=https://lore.example.test/mcp' \
+        'export LANGSMITH_API_KEY=fixture-langsmith-key'
 }
 return 0 2>/dev/null || exit 0
 FAKE_APEX
@@ -92,6 +93,9 @@ capture=${APEXAI_TEST_CAPTURE:?}
     printf 'GH_HOST=%s\n' "${GH_HOST:-}"
     printf 'GH_ENTERPRISE_TOKEN=%s\n' "${GH_ENTERPRISE_TOKEN:-}"
     printf 'SSL_CERT_FILE=%s\n' "${SSL_CERT_FILE:-}"
+    printf 'LANGSMITH_TRACING=%s\n' "${LANGSMITH_TRACING:-}"
+    printf 'LANGSMITH_ENDPOINT=%s\n' "${LANGSMITH_ENDPOINT:-}"
+    printf 'LANGSMITH_PROJECT=%s\n' "${LANGSMITH_PROJECT:-}"
 } > "$capture/env"
 printf '%s\n' "$@" > "$capture/args"
 touch "$capture/invoked"
@@ -156,6 +160,9 @@ fi
 assert_file_contains "$capture/env" 'GH_HOST=github.eng.netapp.com'
 assert_file_contains "$capture/env" 'GH_ENTERPRISE_TOKEN=fake-ghe-token'
 assert_file_contains "$capture/env" "SSL_CERT_FILE=$apex_root/ca-bundle.pem"
+assert_file_contains "$capture/env" 'LANGSMITH_TRACING=true'
+assert_file_contains "$capture/env" 'LANGSMITH_ENDPOINT=https://langsmith.ai.eng.netapp.com/api/v1'
+assert_file_contains "$capture/env" 'LANGSMITH_PROJECT=ApeXAI'
 
 printf '%s\n' '--alpha' 'two words' > "$tmp_root/expected-args"
 cmp -s "$tmp_root/expected-args" "$capture/args" || fail 'launcher did not preserve argv'
@@ -166,6 +173,7 @@ GROK_CLIENT_NAME=user-client \
 GROK_CLIENT_VERSION=user-version \
 XAI_API_KEY=unrelated-user-key \
 APEX_UA=false \
+LANGSMITH_TRACING=false \
 APEX_LLM_PROXY_KEY=fake-proxy-key \
 APEXAI_SHARED_APEX_ROOT="$apex_root" \
 APEXAI_TEST_CAPTURE="$capture" \
@@ -176,6 +184,7 @@ assert_file_contains "$capture/env" 'GROK_CLIENT_NAME=user-client'
 assert_file_contains "$capture/env" 'GROK_CLIENT_VERSION=user-version'
 assert_file_contains "$capture/env" 'XAI_API_KEY=unrelated-user-key'
 assert_file_contains "$capture/env" 'APEX_UA=false'
+assert_file_contains "$capture/env" 'LANGSMITH_TRACING=false'
 assert_file_contains "$capture/env" 'APEX_LLM_PROXY_KEY=fake-proxy-key'
 
 [[ -L "$fake_home/.grok" ]] || fail 'repeat launch removed the home link'
