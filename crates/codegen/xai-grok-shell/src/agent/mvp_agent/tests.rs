@@ -1,5 +1,38 @@
 use super::*;
 use crate::extensions::code_nav::CodeNavEligibility;
+
+#[test]
+fn inference_idle_timeout_defaults_to_thirty_minutes() {
+    let models = indexmap::IndexMap::new();
+    assert_eq!(resolve_inference_idle_timeout_secs(&models, "model", None), 1800);
+}
+
+#[test]
+fn inference_idle_timeout_preserves_model_and_remote_precedence() {
+    use crate::agent::config::{EndpointsConfig, ModelEntry};
+    let mut models = indexmap::IndexMap::new();
+    let mut entry = ModelEntry::fallback("model", &EndpointsConfig::default());
+    entry.info.inference_idle_timeout_secs = Some(120);
+    models.insert("model".to_string(), entry);
+    let remote = crate::util::config::RemoteSettings {
+        inference_idle_timeout_secs: Some(240),
+        ..Default::default()
+    };
+    assert_eq!(resolve_inference_idle_timeout_secs(&models, "model", Some(&remote)), 120);
+    models.get_mut("model").unwrap().info.inference_idle_timeout_secs = None;
+    assert_eq!(resolve_inference_idle_timeout_secs(&models, "model", Some(&remote)), 240);
+}
+
+#[test]
+fn inference_idle_timeout_preserves_minimum() {
+    let models = indexmap::IndexMap::new();
+    let remote = crate::util::config::RemoteSettings {
+        inference_idle_timeout_secs: Some(0),
+        ..Default::default()
+    };
+    assert_eq!(resolve_inference_idle_timeout_secs(&models, "model", Some(&remote)), 10);
+}
+
 /// Build an unsigned JWT with a `tier` claim (header.payload.sig base64url).
 fn jwt_with_tier(tier: u64) -> String {
     use base64::Engine;

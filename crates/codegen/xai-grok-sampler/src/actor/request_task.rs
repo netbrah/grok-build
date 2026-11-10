@@ -37,9 +37,8 @@ use crate::stream::{stream_chat_completions, stream_messages};
 use crate::types::RequestId;
 
 /// Default per-chunk idle timeout when neither config nor caller supplies one.
-/// Matches the shell's session-level default of 5 minutes.
-/// That is long enough for cold-start reasoning and short enough to detect dead streams before the user gives up.
-const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
+/// Matches the shell's session-level default of 30 minutes.
+const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 30 * 60;
 
 /// Public result returned by `SamplerHandle::submit_and_collect`.
 pub type CompletionResult = Result<(ConversationResponse, InferenceLatencyStats), SamplingError>;
@@ -1183,6 +1182,11 @@ mod tests {
     use futures_util::stream;
     use reqwest::StatusCode;
     use xai_grok_sampling_types::ApiErrorCode;
+
+    #[test]
+    fn default_idle_timeout_is_thirty_minutes() {
+        assert_eq!(DEFAULT_IDLE_TIMEOUT_SECS, 1800);
+    }
 
     #[test]
     fn strip_reason_invalid_image_is_server_rejected_on_api_and_stream() {
