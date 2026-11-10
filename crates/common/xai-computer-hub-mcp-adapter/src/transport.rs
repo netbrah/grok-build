@@ -31,6 +31,16 @@ pub trait McpTransport: Send + Sync {
     /// input schema.
     async fn call_tool(&self, name: &str, arguments: Value) -> Result<McpCallResult, McpError>;
 
+    /// Per-call context is optional; legacy transports retain their existing behavior.
+    async fn call_tool_with_context(
+        &self,
+        name: &str,
+        arguments: Value,
+        _context: Option<&xai_tool_runtime::TraceContext>,
+    ) -> Result<McpCallResult, McpError> {
+        self.call_tool(name, arguments).await
+    }
+
     /// Gracefully shut down the transport (close pipes, drop connections).
     /// Implementations must be idempotent — a second call after a
     /// successful close must return `Ok(())` without error.

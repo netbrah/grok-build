@@ -6,7 +6,7 @@ import { HOOK_EVENTS, type HookPayload, type SessionState, type Span, type Turn 
 import { allocateTurnNumber, hash, canonicalJson, stableId, withState, refreshTurnState, publishSubagentLineage, subagentSpawnsFor, subagentMetaFor, type SubagentSpawn } from './state.js';
 import { transcriptPath } from './security.js';
 
-export const VERSION = '0.1.0';
+export const VERSION = '0.1.1';
 type Session = Pick<TracingEngineSession, 'capture' | 'queueReconstruction'>;
 const snake = (value: string): string => value.replace(/([a-z])([A-Z])/g, '$1_$2').toLowerCase();
 const aliases: Record<string, string> = {

@@ -3238,11 +3238,11 @@ impl SessionActor {
             );
             self.clear_auth_compact_suppression();
             let model_duration_ms = model_timer.elapsed().as_millis() as u64;
+            let model_id = self.current_model_id().await;
             {
-                let model_id = self.current_model_id().await;
                 xai_grok_telemetry::session_ctx::log_event(
                     xai_grok_telemetry::events::ModelResponseReceived {
-                        model_id,
+                        model_id: model_id.clone(),
                         duration_ms: model_duration_ms,
                         stop_reason: response
                             .stop_reason
@@ -3264,7 +3264,8 @@ impl SessionActor {
                 );
             }
             self.record_response_token_usage(&response, Some(model_duration_ms));
-            let response_completed = self.response_completed_update(&response);
+            let response_completed =
+                Self::response_completed_update(&response, model_id, model_duration_ms);
             if let Some(mut pt) = prompt_timing.take() {
                 pt.record_stream_latency(latency.time_to_last_byte_ms);
                 pt.record_model_result(

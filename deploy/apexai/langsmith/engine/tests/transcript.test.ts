@@ -54,6 +54,60 @@ function fixture() {
   return { root, path, captures, jobs, hook, record, append, job, cleanup };
 }
 
+for (const privacyMode of ['full', 'metadata'] as const) test(`observed native responses settle once with exact usage, redaction and ${privacyMode} privacy`, async () => {
+  const f = fixture();
+  try {
+    await f.hook('UserPromptSubmit', { prompt: 'fixture prompt' });
+    await f.hook('Stop', { reason: 'end_turn' });
+    const at = (ms: number) => new Date(Date.parse(START) + ms).toISOString();
+    const record = (kind: string, update: Record<string, unknown>, ms: number, eventId: string) => {
+      const row = f.record(kind, update, at(ms));
+      return { ...row, params: { ...row.params, _meta: { ...row.params._meta, eventId } } };
+    };
+    const usage = { input_tokens: 10, output_tokens: 25, cache_read_input_tokens: 70,
+      cache_creation_input_tokens: 20, reasoning_tokens: 5 };
+    f.append(record('agent_message_chunk', { content: { type: 'text', text: 'first fixture-secret-value response' } }, 300, 'session-1-40'),
+      record('response_completed', { model: 'observed-model-1', elapsed_ms: 200, usage, cost_usd_ticks: 2_000_000,
+        signature: 'fixture-secret-value encrypted field' }, 500, 'session-1-41'),
+      record('agent_message_chunk', { content: { type: 'text', text: 'second response' } }, 800, 'session-1-42'),
+      record('response_completed', { model: 'observed-model-2', elapsed_ms: 200, usage, stop_reason: 'end_turn' }, 1000, 'session-1-43'),
+      f.record('turn_completed', { prompt_id: 'prompt-1', stop_reason: 'end_turn', agent_result: 'whole prompt answer',
+        usage: { inputTokens: 1000, outputTokens: 500, costUsdTicks: 99999999 } }));
+    const priorChildren = loadState(f.root, 'session-1')!.turns['prompt-1']!.children.length;
+    const job = { ...f.job(), privacyMode };
+    const result = await reconstructTurn(f.root, job, redact);
+    assert.equal(result.status, 'ready');
+    if (result.status !== 'ready') return;
+    const llms = result.outputs.filter(output => output.submission.run.run_type === 'llm');
+    assert.equal(llms.length, 2);
+    const root = result.outputs.at(-1)!;
+    for (const child of llms) {
+      assert.equal(child.submission.operation, 'post');
+      assert.equal(child.submission.privacyMode, privacyMode);
+      assert.equal(child.submission.run.parent_run_id, root.submission.run.id);
+      assert.equal(child.submission.run.trace_id, root.submission.run.trace_id);
+      assert.deepEqual(child.dependencies, [{ integration: 'grok', sessionId: 'session-1', turnId: 'prompt-1',
+        eventId: `run:${root.submission.run.id}:post` }]);
+      assert.ok(child.turnEvidence!.childRunIds.includes(child.submission.run.id));
+      assert.equal(child.submission.metadata.usageMetadata!.input_tokens, 100);
+      assert.equal(child.submission.metadata.runSpecific!.grok_response_output_partial, false);
+      assert.equal(child.submission.metadata.runSpecific!.grok_model_request_available, false);
+    }
+    assert.equal(llms[0]!.submission.metadata.usageMetadata!.total_cost, 0.0002);
+    assert.equal(llms[1]!.submission.metadata.usageMetadata!.total_cost, null);
+    assert.equal(root.submission.metadata.usageMetadata, undefined);
+    assert.equal(root.submission.metadata.runSpecific!.grok_llm_run_count, 2);
+    assert.equal(root.submission.metadata.runSpecific!.grok_prompt_usage_scope, 'prompt_including_subagents');
+    assert.equal(JSON.stringify(result).includes('fixture-secret-value'), false);
+    assert.equal(JSON.stringify(llms).includes('encrypted field'), false);
+    assert.equal(JSON.stringify(llms).includes('whole prompt answer'), false);
+    assert.deepEqual(await reconstructTurn(f.root, job, redact), result);
+    const children = loadState(f.root, 'session-1')!.turns['prompt-1']!.children;
+    assert.equal(children.length, priorChildren + 2);
+    assert.equal(new Set(children).size, children.length);
+  } finally { f.cleanup(); }
+});
+
 test('Stop gate and partial JSONL cannot establish authoritative completion', async () => {
   const f = fixture();
   try {

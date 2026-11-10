@@ -7,6 +7,7 @@ import { transcriptPath, privateDirectory, readPrivateJson } from './security.js
 import { atomicJson, hash, loadState, withState, subagentSpawnsFor, publishSubagentLineage } from './state.js';
 import { readTranscriptTail, recordTime } from './transcript-reader.js';
 import type { HookPayload } from './types.js';
+import { reconstructResponseRuns } from './response-runs.js';
 
 export { readTranscriptTail, recordTime } from './transcript-reader.js';
 function chunkText(update: Record<string, unknown>): string | undefined {
@@ -109,10 +110,17 @@ export async function reconstructTurn(root: string, job: ReconstructionJob, reda
     const turn = state.turns[job.turnId];
     const rootRun = turn?.run ?? snapshot.run;
     const children = turn?.children ?? [...job.turnEvidence.childRunIds];
-    const turnEvidence = { rootRunId: rootRun.id, childRunIds: [...children], closureState: 'authoritative' as const };
-    const outputs: ReconstructionOutput[] = [];
     const promptRecords = owned.filter(record => record.params._meta?.promptId === job.turnId
       && Date.parse(recordTime(record)) <= Date.parse(timestamp));
+    const responses = reconstructResponseRuns(promptRecords, rootRun, turn?.metadata ?? snapshot.metadata,
+      job.sessionId, job.turnId, timestamp, truncated);
+    for (const post of responses.posts) if (!children.includes(post.run.id)) children.push(post.run.id);
+    const turnEvidence = { rootRunId: rootRun.id, childRunIds: [...children], closureState: 'authoritative' as const };
+    const outputs: ReconstructionOutput[] = responses.posts.map(post => ({
+      eventId: `run:${post.run.id}:post`, turnEvidence,
+      dependencies: [{ integration: 'grok', sessionId: job.sessionId, turnId: job.turnId, eventId: `run:${rootRun.id}:post` }],
+      submission: { ...post, privacyMode: job.privacyMode },
+    }));
     const prompt = promptRecords.filter(record => record.params.update.sessionUpdate === 'user_message_chunk')
       .map(record => chunkText(record.params.update) ?? '').join('');
     const assistant = promptRecords.filter(record => record.params.update.sessionUpdate === 'agent_message_chunk')
@@ -123,9 +131,14 @@ export async function reconstructTurn(root: string, job: ReconstructionJob, reda
       ? String(completed.error_kind ?? reason) : undefined;
     const metadata = structuredClone(turn?.metadata ?? snapshot.metadata);
     const usage = scrubUsage(completed.usage);
+    delete metadata.usageMetadata;
     metadata.runSpecific = { ...metadata.runSpecific,
       grok_completion_source: 'durable_turn_completed', grok_stop_reason: reason,
       grok_transcript_tail_truncated: truncated,
+      grok_observed_response_count: responses.observed, grok_llm_run_count: responses.posts.length,
+      grok_response_omitted_count: responses.omitted, grok_response_duplicate_count: responses.duplicates,
+      grok_response_conflict_count: responses.conflicts,
+      grok_response_chunk_duplicate_count: responses.chunkDuplicates, grok_response_chunk_conflict_count: responses.chunkConflicts,
       ...(usage ? { grok_prompt_usage: usage, grok_prompt_usage_scope: 'prompt_including_subagents' } : {}),
       ...(typeof completed.elapsed_ms === 'number' ? { grok_elapsed_ms: completed.elapsed_ms } : {}) };
 

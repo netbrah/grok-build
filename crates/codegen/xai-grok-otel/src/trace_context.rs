@@ -16,6 +16,26 @@ pub fn current_traceparent() -> Option<String> {
     span_traceparent(&tracing::Span::current())
 }
 
+pub fn is_valid_traceparent(value: &str) -> bool {
+    use opentelemetry::propagation::TextMapPropagator;
+    use opentelemetry::trace::TraceContextExt;
+    use opentelemetry_sdk::propagation::TraceContextPropagator;
+
+    if value.len() > 512
+        || value
+            .bytes()
+            .any(|byte| byte.is_ascii_uppercase() || !(byte.is_ascii_hexdigit() || byte == b'-'))
+    {
+        return false;
+    }
+    let carrier = std::collections::HashMap::from([("traceparent".to_string(), value.to_string())]);
+    TraceContextPropagator::new()
+        .extract(&carrier)
+        .span()
+        .span_context()
+        .is_valid()
+}
+
 pub fn span_traceparent(span: &tracing::Span) -> Option<String> {
     if span.is_none() {
         return None;
@@ -127,6 +147,25 @@ fn extract_context(traceparent: &str) -> Option<opentelemetry::Context> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w3c_request_context_validation_preserves_sampling_and_rejects_invalid_ids() {
+        for flags in ["00", "01"] {
+            assert!(is_valid_traceparent(&format!(
+                "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-{flags}"
+            )));
+        }
+        for value in [
+            "",
+            "not-a-traceparent",
+            "00-00000000000000000000000000000000-b7ad6b7169203331-01",
+            "00-0af7651916cd43dd8448eb211c80319c-0000000000000000-01",
+            "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01\n",
+            "00-0AF7651916CD43DD8448EB211C80319C-b7ad6b7169203331-01",
+        ] {
+            assert!(!is_valid_traceparent(value));
+        }
+    }
 
     #[test]
     fn test_inject_trace_context_no_active_span() {

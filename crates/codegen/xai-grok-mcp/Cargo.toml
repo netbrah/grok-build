@@ -59,6 +59,7 @@ tempfile = { workspace = true }
 # from the binary crate, matching the other consumers.
 xai-grok-sandbox = { path = "../xai-grok-sandbox", default-features = false }
 xai-grok-tools = { workspace = true }
+xai-grok-otel = { workspace = true }
 xai-grok-telemetry = { workspace = true }
 xai-grok-workspace-types = { workspace = true }
 xai-tool-protocol = { workspace = true }
@@ -77,6 +78,11 @@ xai-computer-hub-sdk = { workspace = true }
 # `test-util` enables `tokio::time::pause` / `advance`, required by
 # the deterministic timing tests in `liveness.rs`.
 tokio = { workspace = true, features = ["test-util"] }
+
+opentelemetry = { workspace = true }
+opentelemetry_sdk = { workspace = true }
+tracing-opentelemetry = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 [lints]
 workspace = true
