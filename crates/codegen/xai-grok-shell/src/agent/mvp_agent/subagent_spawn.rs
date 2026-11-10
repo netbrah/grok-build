@@ -196,7 +196,7 @@ impl MvpAgent {
                 .remote_settings
                 .as_ref()
                 .and_then(|s| s.inference_idle_timeout_secs);
-            per_model.or(remote).unwrap_or(600).max(10)
+            per_model.or(remote).unwrap_or(30 * 60).max(10)
         };
         let parent_hook_registry = parent_handle.as_ref().and_then(|h| h.hook_registry.clone());
         let parent_max_turns = parent_handle.as_ref().and_then(|h| h.max_turns);
