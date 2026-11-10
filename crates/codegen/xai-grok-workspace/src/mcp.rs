@@ -137,6 +137,15 @@ impl McpTransport for McpClientTransportAdapter {
         name: &str,
         arguments: Value,
     ) -> Result<McpCallResult, xai_computer_hub_mcp_adapter::McpError> {
+        self.call_tool_with_context(name, arguments, None).await
+    }
+
+    async fn call_tool_with_context(
+        &self,
+        name: &str,
+        arguments: Value,
+        trace_context: Option<&xai_tool_runtime::TraceContext>,
+    ) -> Result<McpCallResult, xai_computer_hub_mcp_adapter::McpError> {
         let service = self
             .client
             .ensure_initialized()
@@ -156,7 +165,10 @@ impl McpTransport for McpClientTransportAdapter {
             .call_tool({
                 let mut params = rmcp::model::CallToolRequestParams::new(name.to_string());
                 params.arguments = args_object;
-                params
+                xai_grok_mcp::servers::with_request_trace_context(
+                    params,
+                    trace_context.map(|value| value.0.as_str()),
+                )
             })
             .await
             .map_err(|e| xai_computer_hub_mcp_adapter::McpError::Transport(e.to_string()))?;
@@ -1131,6 +1143,91 @@ async fn owned_tool_owners(session: &WorkspaceSession) -> HashMap<ToolId, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TraceTransport {
+        seen: Arc<tokio::sync::Mutex<Vec<Option<String>>>>,
+    }
+
+    #[async_trait]
+    impl McpTransport for TraceTransport {
+        async fn initialize(
+            &self,
+        ) -> Result<McpServerInfo, xai_computer_hub_mcp_adapter::McpError> {
+            Ok(McpServerInfo {
+                name: "synthetic".into(),
+                version: "1".into(),
+                capabilities: Value::Null,
+            })
+        }
+        async fn list_tools(
+            &self,
+        ) -> Result<Vec<McpToolDefinition>, xai_computer_hub_mcp_adapter::McpError> {
+            Ok(vec![McpToolDefinition {
+                name: "lookup".into(),
+                description: None,
+                input_schema: None,
+            }])
+        }
+        async fn call_tool(
+            &self,
+            _name: &str,
+            _args: Value,
+        ) -> Result<McpCallResult, xai_computer_hub_mcp_adapter::McpError> {
+            panic!("context-capable path must be used")
+        }
+        async fn call_tool_with_context(
+            &self,
+            _name: &str,
+            _args: Value,
+            ctx: Option<&xai_tool_runtime::TraceContext>,
+        ) -> Result<McpCallResult, xai_computer_hub_mcp_adapter::McpError> {
+            self.seen
+                .lock()
+                .await
+                .push(ctx.map(|value| value.0.clone()));
+            Ok(McpCallResult {
+                content: vec![],
+                is_error: false,
+            })
+        }
+        async fn close(&self) -> Result<(), xai_computer_hub_mcp_adapter::McpError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn initial_and_reloaded_workspace_handlers_preserve_per_call_context() {
+        let seen = Arc::new(tokio::sync::Mutex::new(vec![]));
+        let bridge = McpBridge::connect(
+            Arc::new(TraceTransport { seen: seen.clone() }),
+            &McpBridgeConfig {
+                session_id: SessionId::new("synthetic").unwrap(),
+                namespace: Some("server".into()),
+            },
+        )
+        .await
+        .unwrap();
+        let initial = bridge.bridge.handlers()[0].clone();
+        let reloaded = QualifiedMcpToolHandler::from_namespaced(initial.clone()).unwrap();
+        let a = "00-11111111111111111111111111111111-1111111111111111-01";
+        let b = "00-22222222222222222222222222222222-2222222222222222-01";
+        let mut first = ToolCallContext::default();
+        let mut second = ToolCallContext::default();
+        first.insert(xai_tool_runtime::TraceContext(a.into()));
+        second.insert(xai_tool_runtime::TraceContext(b.into()));
+        let (first, second) = tokio::join!(
+            initial.handle_call(first, Value::Null),
+            reloaded.handle_call(second, Value::Null)
+        );
+        drop((first, second));
+        drop(
+            reloaded
+                .handle_call(ToolCallContext::default(), Value::Null)
+                .await,
+        );
+        let recorded = seen.lock().await;
+        assert_eq!(*recorded, vec![Some(a.into()), Some(b.into()), None]);
+    }
 
     struct TestHandler;
 

@@ -1,6 +1,99 @@
 //! Outbound updates for `SessionActor`: `send_update` and its buffered/transient/direct variants.
 //! Also xAI-notification handling and the gateway-bridge dispatch shims.
 use super::*;
+
+fn with_response_prompt_id(
+    mut meta: serde_json::Value,
+    prompt_id: Option<String>,
+) -> serde_json::Value {
+    if let (Some(object), Some(prompt_id)) = (meta.as_object_mut(), prompt_id) {
+        object.insert("promptId".to_string(), prompt_id.into());
+    }
+    meta
+}
+
+#[cfg(test)]
+mod response_completion_tests {
+    use super::*;
+
+    fn response(cost: Option<i64>, usage: bool) -> xai_grok_sampling_types::ConversationResponse {
+        xai_grok_sampling_types::ConversationResponse {
+            items: vec![],
+            stop_reason: None,
+            usage: usage.then_some(xai_grok_sampling_types::TokenUsage {
+                prompt_tokens: 100,
+                completion_tokens: 20,
+                cached_prompt_tokens: 10,
+                cache_creation_prompt_tokens: 5,
+                ..Default::default()
+            }),
+            cost_usd_ticks: cost,
+            message_chunks_emitted: 0,
+            doom_loop_signals: vec![],
+            stop_message: None,
+            message_id: Some("synthetic-message".into()),
+            raw_stop_reason: Some("end_turn".into()),
+            stop_sequence: None,
+        }
+    }
+
+    #[test]
+    fn response_completed_reports_observed_model_duration_and_positive_cost() {
+        let update = SessionActor::response_completed_update(
+            &response(Some(1234), true),
+            "observed-model".into(),
+            17,
+        );
+        let value = serde_json::to_value(update).unwrap();
+        assert_eq!(value["message_id"], "synthetic-message");
+        assert_eq!(value["model"], "observed-model");
+        assert_eq!(value["elapsed_ms"], 17);
+        assert_eq!(value["cost_usd_ticks"], 1234);
+        assert_eq!(value["usage"]["input_tokens"], 85);
+        assert_eq!(value["usage"]["output_tokens"], 20);
+        assert_eq!(value["usage"]["cache_read_input_tokens"], 10);
+        assert_eq!(value["usage"]["cache_creation_input_tokens"], 5);
+    }
+
+    #[test]
+    fn response_completed_unknown_cost_is_absent_not_free_or_estimated() {
+        for (cost, usage) in [
+            (None, true),
+            (Some(0), true),
+            (Some(-1), true),
+            (Some(1234), false),
+        ] {
+            let value = serde_json::to_value(SessionActor::response_completed_update(
+                &response(cost, usage),
+                "unknown".into(),
+                0,
+            ))
+            .unwrap();
+            assert!(value.get("cost_usd_ticks").is_none());
+            assert!(value.get("model").is_none());
+            assert_eq!(value["elapsed_ms"], 0);
+        }
+    }
+
+    #[test]
+    fn response_completed_meta_preserves_event_identity_and_optional_actual_prompt() {
+        let standard = serde_json::json!({"eventId":"synthetic-event", "agentTimestampMs":17});
+        let linked = with_response_prompt_id(standard.clone(), Some("synthetic-prompt".into()));
+        assert_eq!(linked["eventId"], standard["eventId"]);
+        assert_eq!(linked["agentTimestampMs"], standard["agentTimestampMs"]);
+        assert_eq!(linked["promptId"], "synthetic-prompt");
+        assert_eq!(with_response_prompt_id(standard.clone(), None), standard);
+    }
+
+    #[test]
+    fn legacy_response_completed_serde_preserves_message_and_usage() {
+        let legacy = serde_json::json!({"sessionUpdate":"response_completed", "message_id":"synthetic-message",
+            "usage":{"input_tokens":85,"output_tokens":20,"cache_read_input_tokens":10,"cache_creation_input_tokens":5,"reasoning_tokens":0}});
+        let parsed: XaiSessionUpdate = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), legacy);
+    }
+}
+
 /// Hook / image-intake diagnostics and background_tasks snapshots leave the no-output rewind window open; every other variant closes it.
 /// `HookRunStarted` fires for the prompt gate before any output, so a Ctrl+C during a slow gate must still rewind the prompt.
 pub(super) fn closes_cancel_rewind_window(update: &XaiSessionUpdate) -> bool {
@@ -328,10 +421,19 @@ impl SessionActor {
     /// The frequency-based split (`send_buffered_xai_update` vs `send_xai_notification`) mirrors the ACP-side split.
     pub(super) async fn send_buffered_xai_update(&self, update: XaiSessionUpdate) {
         self.close_rewind_window().await;
+        let meta = matches!(&update, XaiSessionUpdate::ResponseCompleted { .. }).then(|| {
+            with_response_prompt_id(
+                self.build_notification_meta(),
+                self.current_prompt_id
+                    .lock()
+                    .ok()
+                    .and_then(|value| value.clone()),
+            )
+        });
         let notification = XaiSessionNotification {
             session_id: self.session_info.id.clone(),
             update,
-            meta: None,
+            meta,
         };
         let _ = self
             .event_tx
@@ -993,8 +1095,9 @@ impl SessionActor {
     /// Build the per-response boundary update, projecting the response's usage
     /// into the Messages API `message.usage` shape (uncached `input_tokens`).
     pub(super) fn response_completed_update(
-        &self,
         response: &xai_grok_sampling_types::ConversationResponse,
+        model_id: String,
+        model_duration_ms: u64,
     ) -> XaiSessionUpdate {
         let usage =
             response
@@ -1015,6 +1118,11 @@ impl SessionActor {
             .reasoning_items()
             .find_map(|r| r.encrypted_content.clone());
         XaiSessionUpdate::ResponseCompleted {
+            model: (!model_id.is_empty() && model_id != "unknown").then_some(model_id),
+            elapsed_ms: Some(model_duration_ms),
+            cost_usd_ticks: response.usage.as_ref().and_then(|_| {
+                xai_grok_sampling_types::reported_cost_ticks(response.cost_usd_ticks)
+            }),
             message_id: response.message_id.clone(),
             stop_reason: response.raw_stop_reason.clone(),
             usage,

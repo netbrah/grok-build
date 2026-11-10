@@ -56,7 +56,7 @@ function files(root: string): string[] {
     ? files(join(root, entry.name)) : [join(root, entry.name)]);
 }
 
-test('shared engine posts readable Grok roots/tools to the sole configured sink and settles durable completion', async () => {
+test('shared engine posts readable roots, tools and observed responses to the sole configured sink and settles durable completion', async () => {
   const sink = await api();
   const root = mkdtempSync(join(tmpdir(), 'grok-delivery-test-'));
   const oldHome = process.env.GROK_HOME;
@@ -87,9 +87,21 @@ test('shared engine posts readable Grok roots/tools to the sole configured sink 
       toolResult: { output: Array.from(Buffer.from('readable output fixture-content-secret')) }, durationMs: 100,
       timestamp: toolEnd });
     await hook('Stop', { reason: 'end_turn', lastAssistantMessage: 'readable final answer' });
-    appendFileSync(transcript, JSON.stringify({ timestamp: 1794254401, method: '_x.ai/session/update',
-      params: { sessionId: 'session-1', update: { sessionUpdate: 'turn_completed', prompt_id: 'prompt-1',
-        stop_reason: 'end_turn', agent_result: 'readable final answer' }, _meta: { agentTimestampMs: Date.parse(end) } } }) + '\n');
+    const responseEnd = Date.parse(start) + 750;
+    appendFileSync(transcript, [
+      { timestamp: responseEnd / 1000, method: 'session/update', params: { sessionId: 'session-1',
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'observed fixture-content-secret response' } },
+        _meta: { promptId: 'prompt-1', eventId: 'session-1-41', agentTimestampMs: responseEnd - 100 } } },
+      { timestamp: responseEnd / 1000, method: '_x.ai/session/update', params: { sessionId: 'session-1',
+        update: { sessionUpdate: 'response_completed', model: 'fixture-response-model', elapsed_ms: 250,
+          usage: { input_tokens: 10, output_tokens: 25, cache_read_input_tokens: 70, cache_creation_input_tokens: 20, reasoning_tokens: 5 },
+          cost_usd_ticks: 2_000_000, signature: 'fixture encrypted field', stop_reason: 'end_turn' },
+        _meta: { promptId: 'prompt-1', eventId: 'session-1-42', agentTimestampMs: responseEnd } } },
+      { timestamp: Date.parse(end) / 1000, method: '_x.ai/session/update',
+        params: { sessionId: 'session-1', update: { sessionUpdate: 'turn_completed', prompt_id: 'prompt-1',
+          stop_reason: 'end_turn', agent_result: 'readable final answer', usage: { inputTokens: 1000, outputTokens: 500, costUsdTicks: 99999999 } },
+          _meta: { agentTimestampMs: Date.parse(end) } } },
+    ].map(row => JSON.stringify(row)).join('\n') + '\n');
     const result = await plugin.session.drain();
     assert.equal(result, 'completed');
     assert.ok(sink.requests.length > 0);
@@ -104,6 +116,25 @@ test('shared engine posts readable Grok roots/tools to the sole configured sink 
     assert.equal(metadata.ls_agent_runtime, 'Grok');
     assert.equal(metadata.ls_agent_purpose, 'coding');
     assert.equal(metadata.thread_id, 'session-1');
+    assert.equal(metadata.usage_metadata, undefined, 'inclusive prompt usage must not be indexed twice');
+    assert.equal(metadata.grok_prompt_usage_scope, 'prompt_including_subagents');
+    const llms = runs.filter(run => run.run_type === 'llm');
+    assert.equal(llms.length, 1);
+    assert.equal(llms[0]!.name, 'fixture-response-model');
+    assert.equal(llms[0]!.parent_run_id, rootId);
+    const llmMetadata = (llms[0]!.extra as { metadata: Record<string, unknown> }).metadata;
+    const usage = llmMetadata.usage_metadata as Record<string, unknown>;
+    assert.equal(usage.input_tokens, 100);
+    assert.equal(usage.output_tokens, 25);
+    assert.equal(usage.total_tokens, 125);
+    assert.equal(usage.total_cost, 0.0002);
+    assert.equal(usage.input_cost, null);
+    assert.equal(usage.output_cost, null);
+    assert.equal(llmMetadata.ls_provider, undefined);
+    assert.equal(llmMetadata.grok_native_response_event_id, 'session-1-42');
+    assert.equal(llmMetadata.grok_response_timing_reconstructed, true);
+    assert.match(JSON.stringify(llms[0]!.outputs), /observed/);
+    assert.equal(JSON.stringify(llms).includes('encrypted field'), false);
     assert.ok(runs.some(run => run.name === 'read_file' && run.parent_run_id));
     const toolId = stableId('session-1:turn:prompt-1:tool:tool-1');
     const toolRuns = runs.filter(run => run.id === toolId);

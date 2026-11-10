@@ -7,6 +7,17 @@ import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const dist = resolve(root, 'dist');
+const repository = resolve(root, '../../../..');
+const sourceCommit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repository, encoding: 'utf8' }).trim();
+function assertCleanSource() {
+  execFileSync('git', ['diff', '--quiet', 'HEAD', '--', 'deploy/apexai/langsmith'], { cwd: repository });
+  const untracked = execFileSync('git', ['ls-files', '--others', '--exclude-standard', '--', 'deploy/apexai/langsmith'],
+    { cwd: repository, encoding: 'utf8' }).trim();
+  if (untracked || execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repository, encoding: 'utf8' }).trim() !== sourceCommit)
+    throw new Error('Uncommitted or changing hook build source');
+}
+assertCleanSource();
+const packageVersion = JSON.parse(readFileSync(resolve(root, 'package.json'), 'utf8')).version;
 mkdirSync(resolve(dist, 'bin'), { recursive: true });
 const result = await build({ entryPoints: [resolve(root, 'src/cli.ts')],
   bundle: true, platform: 'node', target: 'node22', format: 'esm',
@@ -49,10 +60,11 @@ writeFileSync(resolve(dist, 'THIRD-PARTY-NOTICES.txt'), [...packages.values()]
   .map(item => `${item.name} ${item.version} (${item.license ?? 'see package license'})\n${item.text}\n`).join('\n'));
 const digest = path => createHash('sha256').update(readFileSync(resolve(dist, path))).digest('hex');
 const artifacts = ['bin/langsmith-grok', 'hook.sh', 'hook-engine.mjs', 'ENGINE-LICENSE', 'BUN-LICENSE.md', 'THIRD-PARTY-NOTICES.txt'];
-const manifest = { version: '0.1.0', integration: 'grok', compiler: `Bun ${version}`, target: 'bun-linux-x64-baseline',
+assertCleanSource();
+const manifest = { version: packageVersion, integration: 'grok', compiler: `Bun ${version}`, target: 'bun-linux-x64-baseline',
   upstream_engine_version: '0.6.2', upstream_engine_commit: 'd55ede3ed4d01b9ad6a8a3f20c4f405374a5b18f',
   archive_sha256: '309b74c722722655f18217d6cbf7c9bb3854e4ef240112bbe88ef5533969e976',
-  source_commit: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim(),
+  source_commit: sourceCommit,
   built_at: new Date().toISOString(), artifacts: Object.fromEntries(artifacts.map(path => [path, digest(path)])) };
 writeFileSync(resolve(dist, 'build-provenance.json'), JSON.stringify(manifest, null, 2) + '\n');
 writeFileSync(resolve(dist, 'SHA256SUMS'), [...artifacts, 'build-provenance.json'].map(path => `${digest(path)}  ${path}\n`).join(''));

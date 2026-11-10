@@ -230,12 +230,17 @@ impl xai_computer_hub_sdk::ToolServerHandler for McpToolHandler {
         self.definition.input_schema.clone()
     }
 
-    async fn handle_call(&self, _ctx: ToolCallContext, args: Value) -> ToolStream<TypedToolOutput> {
+    async fn handle_call(&self, ctx: ToolCallContext, args: Value) -> ToolStream<TypedToolOutput> {
         let _start = std::time::Instant::now();
         let tool_id = self.tool_id.clone();
+        let trace_context = ctx.get::<xai_tool_runtime::TraceContext>();
         let result = self
             .transport
-            .call_tool(self.definition.name.as_str(), args)
+            .call_tool_with_context(
+                self.definition.name.as_str(),
+                args,
+                trace_context.as_deref(),
+            )
             .await;
         crate::metrics::mcp_call_duration_observe(_start.elapsed().as_secs_f64());
 
@@ -397,6 +402,101 @@ mod tests {
             self.closed.store(true, Ordering::SeqCst);
             Ok(())
         }
+    }
+
+    struct ContextTransport {
+        inner: MockTransport,
+        seen: Mutex<Vec<Option<String>>>,
+    }
+
+    #[async_trait]
+    impl McpTransport for ContextTransport {
+        async fn initialize(&self) -> Result<McpServerInfo, McpError> {
+            self.inner.initialize().await
+        }
+        async fn list_tools(&self) -> Result<Vec<McpToolDefinition>, McpError> {
+            self.inner.list_tools().await
+        }
+        async fn call_tool(&self, name: &str, args: Value) -> Result<McpCallResult, McpError> {
+            self.inner.call_tool(name, args).await
+        }
+        async fn call_tool_with_context(
+            &self,
+            name: &str,
+            args: Value,
+            context: Option<&xai_tool_runtime::TraceContext>,
+        ) -> Result<McpCallResult, McpError> {
+            tokio::task::yield_now().await;
+            self.seen
+                .lock()
+                .await
+                .push(context.map(|value| value.0.clone()));
+            self.inner.call_tool(name, args).await
+        }
+        async fn close(&self) -> Result<(), McpError> {
+            self.inner.close().await
+        }
+    }
+
+    #[tokio::test]
+    async fn bridge_keeps_parallel_call_contexts_and_the_legacy_default() {
+        use xai_computer_hub_sdk::ToolServerHandler;
+        let response = McpCallResult {
+            content: vec![],
+            is_error: false,
+        };
+        let transport = Arc::new(ContextTransport {
+            inner: MockTransport::new(sample_server_info(), sample_tools())
+                .with_call_response(response.clone()),
+            seen: Mutex::new(vec![]),
+        });
+        let config = McpBridgeConfig {
+            session_id: SessionId::new("synthetic").unwrap(),
+            namespace: None,
+        };
+        let handle = McpBridge::connect(transport.clone(), &config)
+            .await
+            .unwrap();
+        let handler = &handle.bridge.handlers()[0];
+        let mut a = ToolCallContext::default();
+        let mut b = ToolCallContext::default();
+        a.insert(xai_tool_runtime::TraceContext(
+            "00-11111111111111111111111111111111-1111111111111111-01".into(),
+        ));
+        b.insert(xai_tool_runtime::TraceContext(
+            "00-22222222222222222222222222222222-2222222222222222-01".into(),
+        ));
+        let (first, second) = tokio::join!(
+            handler.handle_call(a, Value::Null),
+            handler.handle_call(b, Value::Null)
+        );
+        drop((first, second));
+        drop(
+            handler
+                .handle_call(ToolCallContext::default(), Value::Null)
+                .await,
+        );
+        let seen = transport.seen.lock().await.clone();
+        assert_eq!(seen.len(), 3);
+        assert!(seen.contains(&Some(
+            "00-11111111111111111111111111111111-1111111111111111-01".into()
+        )));
+        assert!(seen.contains(&Some(
+            "00-22222222222222222222222222222222-2222222222222222-01".into()
+        )));
+        assert_eq!(seen[2], None);
+        let legacy =
+            MockTransport::new(sample_server_info(), sample_tools()).with_call_response(response);
+        assert!(
+            legacy
+                .call_tool_with_context(
+                    "search",
+                    Value::Null,
+                    Some(&xai_tool_runtime::TraceContext("parent".into()))
+                )
+                .await
+                .is_ok()
+        );
     }
 
     fn sample_server_info() -> McpServerInfo {

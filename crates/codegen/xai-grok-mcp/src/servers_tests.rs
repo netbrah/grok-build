@@ -2,6 +2,53 @@ use super::*;
 use rmcp::ServiceExt;
 use std::path::PathBuf;
 
+#[test]
+fn request_trace_context_preserves_metadata_arguments_and_retry_clones() {
+    let mut params = CallToolRequestParams::new("synthetic");
+    params.arguments = Some(serde_json::from_value(serde_json::json!({"value": 1})).unwrap());
+    let mut meta = rmcp::model::RequestMetaObject::new();
+    meta.insert("custom".into(), serde_json::json!("retained"));
+    meta.set_progress_token(rmcp::model::ProgressToken(
+        rmcp::model::NumberOrString::Number(7),
+    ));
+    params.meta = Some(meta);
+    let traceparent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00";
+    let annotated = with_request_trace_context(params.clone(), Some(traceparent));
+    assert_eq!(annotated.arguments, params.arguments);
+    let meta = annotated.meta.as_ref().unwrap();
+    assert_eq!(meta.get_traceparent(), Some(traceparent));
+    assert_eq!(meta.get("custom"), Some(&serde_json::json!("retained")));
+    assert_eq!(
+        meta.get_progress_token().unwrap().0,
+        rmcp::model::NumberOrString::Number(7)
+    );
+    assert_eq!(annotated.clone().meta, annotated.meta);
+    assert!(params.meta.unwrap().get_traceparent().is_none());
+}
+
+#[tokio::test]
+async fn request_trace_context_is_parallel_and_absent_for_invalid_contexts() {
+    let a = "00-11111111111111111111111111111111-1111111111111111-01";
+    let b = "00-22222222222222222222222222222222-2222222222222222-01";
+    let build = |context| async move {
+        tokio::task::yield_now().await;
+        with_request_trace_context(CallToolRequestParams::new("synthetic"), context)
+    };
+    let (first, second) = tokio::join!(build(Some(a)), build(Some(b)));
+    assert_eq!(first.meta.unwrap().get_traceparent(), Some(a));
+    assert_eq!(second.meta.unwrap().get_traceparent(), Some(b));
+    for context in [
+        None,
+        Some("invalid"),
+        Some("00-00000000000000000000000000000000-1111111111111111-01"),
+    ] {
+        assert!(build(context).await.meta.is_none());
+    }
+    let value = serde_json::json!({"name": "synthetic", "arguments": {"traceparent": 7}});
+    let params: CallToolRequestParams = serde_json::from_value(value).unwrap();
+    assert!(with_request_trace_context(params, None).meta.is_none());
+}
+
 #[tokio::test]
 async fn resilient_transport_skips_undecodable_line_and_keeps_stream_alive() {
     let (mut server_out, client_in) = tokio::io::duplex(64 * 1024);
@@ -2047,6 +2094,62 @@ fn fake_http_client_with_overrides(
         Some(&overrides),
         None,
     ))
+}
+
+#[tokio::test]
+async fn main_and_direct_calls_propagate_actual_spans_through_wire_retries() {
+    use opentelemetry::trace::TracerProvider;
+    use tracing::Instrument;
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::prelude::*;
+
+    opentelemetry::global::set_text_map_propagator(
+        opentelemetry_sdk::propagation::TraceContextPropagator::new(),
+    );
+    let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
+    let subscriber = tracing_subscriber::registry()
+        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("synthetic")));
+    async {
+        let span = tracing::info_span!("synthetic.native.request");
+        let expected = xai_grok_otel::span_traceparent(&span).unwrap();
+        let (url, handles) = spawn_fake_mcp(CallToolBehavior::ErrorThenOk { code: -32603 }).await;
+        let client = fake_http_client(&url, 5);
+        let direct = client
+            .call_tool("echo", serde_json::json!({}))
+            .instrument(span.clone())
+            .await;
+        assert!(direct.is_err());
+        assert_eq!(
+            handles.call_bodies.lock()[0]["params"]["_meta"]["traceparent"],
+            expected
+        );
+
+        let (url, handles) = spawn_fake_mcp(CallToolBehavior::ErrorThenOk { code: -32603 }).await;
+        let client = fake_http_client(&url, 5);
+        let mut reconnected = false;
+        let mut timed_out = false;
+        let result = fake_echo_tool()
+            .try_call_tool(
+                &client,
+                &serde_json::json!({}),
+                &mut reconnected,
+                &mut timed_out,
+                &xai_grok_session_events::EventWriter::noop(),
+                &span,
+            )
+            .await;
+        assert!(result.is_ok());
+        assert!(reconnected);
+        let bodies = handles.call_bodies.lock();
+        assert!(bodies.len() >= 2);
+        assert!(
+            bodies
+                .iter()
+                .all(|body| body["params"]["_meta"]["traceparent"] == expected)
+        );
+    }
+    .with_subscriber(subscriber)
+    .await;
 }
 
 fn fake_echo_tool() -> McpErasedTool {

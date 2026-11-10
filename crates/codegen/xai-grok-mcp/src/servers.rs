@@ -1834,6 +1834,20 @@ fn mrtr_pending_poll_delay(pending_polls: u32) -> std::time::Duration {
     std::time::Duration::from_millis((250u64.saturating_mul(1 << pending_polls.min(5))).min(5_000))
 }
 
+/// Attach a validated per-call parent without replacing other request metadata.
+pub fn with_request_trace_context(
+    mut params: CallToolRequestParams,
+    traceparent: Option<&str>,
+) -> CallToolRequestParams {
+    if let Some(value) = traceparent.filter(|value| xai_grok_otel::is_valid_traceparent(value)) {
+        params
+            .meta
+            .get_or_insert_with(rmcp::model::RequestMetaObject::new)
+            .set_traceparent(value);
+    }
+    params
+}
+
 impl McpErasedTool {
     /// Dispatch one `tools/call`, driving SEP-2322 multi round-trip requests (protocol 2026-07-28).
     /// The user-facing input gathering between rounds is deliberately not on the clock
@@ -1851,6 +1865,8 @@ impl McpErasedTool {
         let timeout_duration = std::time::Duration::from_secs(tool_timeout);
         let mut params = CallToolRequestParams::new(self.tool.name.clone());
         params.arguments = raw.as_object().cloned();
+        let traceparent = xai_grok_otel::span_traceparent(call_span);
+        let mut params = with_request_trace_context(params, traceparent.as_deref());
 
         let mut input_rounds = 0usize;
         let mut pending_polls = 0u32;
@@ -4439,7 +4455,8 @@ impl McpClient {
             .call_tool({
                 let mut params = CallToolRequestParams::new(tool_name.to_string());
                 params.arguments = arguments.as_object().cloned();
-                params
+                let traceparent = xai_grok_otel::current_traceparent();
+                with_request_trace_context(params, traceparent.as_deref())
             })
             .await?;
         Ok(result)

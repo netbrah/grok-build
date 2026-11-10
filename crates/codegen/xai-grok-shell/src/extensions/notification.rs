@@ -1071,6 +1071,13 @@ pub enum SessionUpdate {
     /// Ordered with the response's chunks; a tool loop emits several.
     /// The durable outcome rides `TurnCompleted`.
     ResponseCompleted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        elapsed_ms: Option<u64>,
+        /// Reported positive cost for this response only; absent without token usage.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost_usd_ticks: Option<i64>,
         /// Provider message id (Messages `message.id`), when reported.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message_id: Option<String>,
