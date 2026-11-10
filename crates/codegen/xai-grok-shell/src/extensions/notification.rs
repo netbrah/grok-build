@@ -1069,7 +1069,8 @@ pub enum SessionUpdate {
     },
     /// One completed model response, so headless can emit a Messages API assistant frame per response.
     /// Ordered with the response's chunks; a tool loop emits several.
-    /// The durable outcome rides `TurnCompleted`.
+    /// Usage, model and timing persist; provider payload fields remain live-only.
+    /// The durable turn outcome rides `TurnCompleted`.
     ResponseCompleted {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
