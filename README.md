@@ -84,6 +84,11 @@ The binary artifact is named `xai-grok-pager`; official installs ship it as
 
 ## Documentation
 
+The NetApp Linux fleet fork is documented in the
+[ApexAI Linux source and deployment handoff](docs/apexai-linux-source-handoff.md),
+including shipping branches, deployed source and artifact pins, external dependencies,
+and upstream integration requirements.
+
 Full online documentation is available at
 [docs.x.ai/build/overview](https://docs.x.ai/build/overview).
 

@@ -14,3 +14,11 @@ smoke/**/derived-config.toml
 *.pyc
 smoke/runs.jsonl
 smoke/eval_harness/report/
+
+# Local Linux build inputs and generated output.
+/build.env.sh
+/build.log
+/build[0-9]*.log
+/build.pid
+/test-welcome.log
+/crates/codegen/xai-grok-models/catalog_overlay.json.bak.*
