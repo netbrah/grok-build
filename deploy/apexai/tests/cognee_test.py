@@ -328,6 +328,104 @@ m._ensure_key(Path(sys.argv[2]))
         readlink.assert_not_called()
 
     @contextlib.contextmanager
+    def legacy_writer(self):
+        releases = self.root / 'managed' / 'releases'
+        old = releases / 'old' / 'bin' / 'cognee-http-server'
+        new = releases / 'new' / 'bin' / 'cognee-http-server'
+        for binary in (old, new):
+            binary.parent.mkdir(parents=True)
+            binary.write_bytes(b'offline executable fixture')
+            binary.chmod(0o755)
+        legacy = '87d68c608f49e422fbbc6d5a54da288071ccbd77c3dbd74b30345179e54b2518'
+        document = {'schema_version': 1, 'pid': 101, 'process_start_id': 'offline-boot:100',
+                    'executable': {'path': str(old), 'sha256': legacy}, 'url': 'http://127.0.0.1:41000'}
+        self.module._write_ready(self.runtime / 'ready.json', document)
+        with patch.object(self.module, 'MANAGED_RELEASES_ROOT', releases), \
+                patch.object(self.module, '_identity', return_value=(101, str(old), legacy)) as identity, \
+                patch.object(self.module, '_process_digest', return_value=legacy) as digest, \
+                patch.object(self.module, '_process_runtime_matches', return_value=True) as runtime, \
+                patch.object(self.module, '_runtime_writer_present', return_value=True):
+            yield new, document, identity, digest, runtime
+
+    def test_pinned_existing_writer_keeps_pid_key_and_legacy_readiness(self):
+        with self.legacy_writer() as (new, document, _identity, digest, _runtime), \
+                patch.object(self.module, '_probe', return_value=True) as probe, \
+                patch.object(self.module, '_ensure_key') as provision, \
+                patch.object(self.module.subprocess, 'Popen') as spawn, \
+                patch.object(self.module.os, 'kill') as kill:
+            self.assertEqual(self.module.LEGACY_EXISTING_SHA256, document['executable']['sha256'])
+            key = (self.runtime / 'http-api.key').read_bytes()
+            for _ in range(2):
+                self.assertEqual(self.module.ensure_server(new, self.runtime, 'e' * 64, 1), document['url'])
+                self.assertEqual(self.module._read_ready(self.runtime / 'ready.json'), document)
+                self.assertEqual(self.module._read_ready(self.runtime / 'ready-backup.json'), document)
+                self.assertTrue((self.runtime / 'http-api.key').read_bytes() == key)
+            self.assertEqual(probe.call_args.args, (document['url'], FIXTURE_KEY))
+            self.assertEqual(digest.call_args.args, (document['pid'],))
+            provision.assert_not_called()
+            spawn.assert_not_called()
+            kill.assert_not_called()
+
+    def test_legacy_writer_rejects_unknown_digest_foreign_path_changed_hash_and_auth(self):
+        for failure in ('unknown_digest', 'foreign_path', 'changed_hash', 'auth', 'runtime'):
+            with self.subTest(failure=failure), self.legacy_writer() as (new, document, identity, digest, runtime), \
+                    patch.object(self.module, '_probe', return_value=failure != 'auth'), \
+                    patch.object(self.module, '_ensure_key') as provision, \
+                    patch.object(self.module.subprocess, 'Popen') as spawn, \
+                    patch.object(self.module.os, 'kill') as kill:
+                if failure == 'unknown_digest':
+                    identity.return_value = (101, document['executable']['path'], 'd' * 64)
+                elif failure == 'foreign_path':
+                    identity.return_value = (101, str(self.root / 'foreign/bin/cognee-http-server'),
+                                             document['executable']['sha256'])
+                elif failure == 'changed_hash':
+                    digest.return_value = 'd' * 64
+                elif failure == 'runtime':
+                    runtime.return_value = False
+                key = (self.runtime / 'http-api.key').read_bytes()
+                with self.assertRaises(self.module.SupervisorError):
+                    self.module.ensure_server(new, self.runtime, 'e' * 64, 0.2)
+                self.assertTrue((self.runtime / 'http-api.key').read_bytes() == key)
+                self.assertEqual(self.module._read_ready(self.runtime / 'ready.json'), document)
+                provision.assert_not_called()
+                spawn.assert_not_called()
+                kill.assert_not_called()
+            shutil.rmtree(self.root / 'managed')
+
+    def test_new_child_and_cleanup_never_accept_legacy_digest(self):
+        with self.legacy_writer() as (new, document, _identity, digest, _runtime), \
+                patch.object(self.module, '_existing_server', return_value=None), \
+                patch.object(self.module, '_runtime_writer_present', return_value=False), \
+                patch.object(self.module, '_read_ready', return_value=document), \
+                patch.object(self.module, '_open_log', return_value=contextlib.nullcontext(io.BytesIO())), \
+                patch.object(self.module, '_probe', return_value=True) as probe, \
+                patch.object(self.module, '_ensure_key') as provision, \
+                patch.object(self.module.subprocess, 'Popen') as spawn:
+            child = spawn.return_value
+            child.pid = document['pid']
+            child.poll.return_value = None
+            key = (self.runtime / 'http-api.key').read_bytes()
+            with self.assertRaises(self.module.SupervisorError):
+                self.module.ensure_server(new, self.runtime, 'e' * 64, 0.1)
+            self.assertEqual(spawn.call_args.args[0][0], str(new))
+            self.assertTrue(spawn.call_args.kwargs['pass_fds'])
+            child.terminate.assert_called_once()
+            child.wait.assert_called_once_with(timeout=1)
+            self.assertTrue((self.runtime / 'http-api.key').read_bytes() == key)
+            digest.assert_not_called()
+            probe.assert_not_called()
+            provision.assert_not_called()
+
+    def test_running_digest_hashes_process_image_with_a_deadline(self):
+        payload = b'offline process image'
+        with patch.object(self.module.Path, 'open', return_value=io.BytesIO(payload)) as opened:
+            self.assertEqual(self.module._process_digest(101), hashlib.sha256(payload).hexdigest())
+            opened.assert_called_once_with('rb')
+        with patch.object(self.module.Path, 'open', return_value=io.BytesIO(payload)):
+            with self.assertRaises(self.module.SupervisorError):
+                self.module._process_digest(101, deadline=time.monotonic() - 1)
+
+    @contextlib.contextmanager
     def fixture_server(self, binary):
         child = subprocess.Popen([str(binary), '30'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                  env=dict(os.environ, COGNEE_HTTP_READY_FILE=str(self.runtime / 'ready.json')))
@@ -385,7 +483,9 @@ m._ensure_key(Path(sys.argv[2]))
         old.parent.mkdir(parents=True)
         new.parent.mkdir(parents=True)
         old.write_text('not the expected binary')
-        with patch.object(self.module, '_identity', return_value=(100, str(old), self.digest)):
+        with patch.object(self.module, '_identity', return_value=(100, str(old), self.digest)), \
+                patch.object(self.module, '_process_digest',
+                             return_value=hashlib.sha256(old.read_bytes()).hexdigest()):
             with self.assertRaises(self.module.SupervisorError):
                 self.module._matches_release({'url': 'http://127.0.0.1:41000'}, new, self.digest)
 

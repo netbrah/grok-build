@@ -8,7 +8,7 @@ The fleet launcher enables these hooks automatically when the shared credential 
 - The immutable shared release is `/x/eng/apex/fleet/extensions/langsmith-grok/releases/<version>`; `current` selects the release for new launches.
 - Each launch checks the release manifest and copies the executable and handler into `/var/tmp/apex-langsmith-grok-${UID}/releases/<version>`. These are real private copies, not mutable shared-file symlinks. Directories are owner-only; executable files must have the expected digest, owner, mode, and single-link metadata. Damaged copies are replaced atomically with fresh verified files. Unsafe directories or links are preserved and a fresh private location is selected instead. Code and state stay host-local rather than on NFS home directories.
 - A private release receipt and last-good record allow a previously verified copy to run when the shared selection, manifest, or source is temporarily unavailable. Records are strictly parsed without evaluating shell text. Recovery requires at least one intact trusted source or previously verified private copy.
-- `managed_config.toml` adds command hooks for all 15 canonical events. Personal configuration and hooks, passive Cognee memory, language servers, and all 19 fleet MCP definitions are preserved. Legacy Cognee MCP names and manual memory skills are excluded separately.
+- `managed_config.toml` adds command hooks for all 15 canonical events. Personal configuration and unrelated hooks, passive Cognee memory, language servers, and all 19 fleet MCP definitions are preserved. The reserved `~/.apexai/hooks/cognee.json` manifest is copied privately and repaired at launch without following symlink targets. Legacy Cognee MCP names and manual memory skills are excluded separately.
 - Uploads are pinned to **`https://langsmith.ai.eng.netapp.com/api/v1`**, project **`ApeXAI`**. The exporter authenticates with `LANGSMITH_API_KEY`; it has no public destination or replicas. Redirects and requests outside the private API are rejected.
 - The hook exporter sends `Langsmith-Agent-Id: apexai` and `Langsmith-Agent-Environment: scs`. This does not change native OpenTelemetry headers.
 - Credentials remain in process memory. Capture files contain redacted content, never exporter configuration or the API key. Redaction covers known credential environment values, credential fields, and the shared engine's secret patterns; it is not a guarantee that every secret in arbitrary source text can be recognized. Prompt, final-answer, and tool content are intentionally sent to the private project.
@@ -66,6 +66,7 @@ python3.11 deploy/apexai/tests/langsmith_test.py
 python3.11 deploy/apexai/tests/langsmith_hydrator_test.py
 python3.11 deploy/apexai/tests/optional_hooks_test.py
 python3.11 deploy/apexai/tests/cognee_test.py
+python3.11 deploy/apexai/tests/cognee_hooks_copy_test.py
 bash deploy/apexai/tests/launcher_test.sh
 bash deploy/apexai/tests/config_test.sh
 python3 deploy/apexai/tests/home_compat_test.py

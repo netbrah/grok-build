@@ -12,27 +12,106 @@
 # On by default; APEXAI_COGNEE=0 disables it for a launch. Every failure leaves
 # memory disabled and returns 0: the launcher never aborts because of Cognee.
 
-_apx_cognee_link() {
-    # Point $2 at $1. A user's own file or link is never replaced; only a link that
-    # already points into the managed Cognee tree is retargeted.
-    local target=$1 link=$2 managed=$3 current tmp
-    if [[ -L "$link" ]]; then
-        current=$(readlink -- "$link") || return 0
-        [[ "$current" == "$target" ]] && return 0
-        case "$current" in
-            "$managed"/*) ;;
-            *) return 0 ;;
-        esac
-        tmp="$link.apexai.$$"
-        if ln -sfn -- "$target" "$tmp" 2>/dev/null && mv -fT -- "$tmp" "$link" 2>/dev/null; then
-            return 0
-        fi
-        rm -f -- "$tmp" 2>/dev/null
-        return 0
-    fi
-    [[ -e "$link" ]] && return 0
-    ln -sT -- "$target" "$link" 2>/dev/null
-    return 0
+_apx_cognee_copy_hooks() {
+    # This filename is managed; unrelated user hook files are left unchanged.
+    python3 - "$1" "$2" <<'PY'
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import stat
+import sys
+
+source = Path(sys.argv[1])
+target = Path(sys.argv[2]).absolute()
+uid = os.geteuid()
+flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+
+
+def identity(value):
+    return (value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns)
+
+
+source_metadata = source.lstat()
+if not stat.S_ISREG(source_metadata.st_mode) or source_metadata.st_size > 65536:
+    raise ValueError('invalid managed hook source')
+with os.fdopen(os.open(source, flags), 'rb') as stream:
+    before = os.fstat(stream.fileno())
+    if not stat.S_ISREG(before.st_mode) or identity(before) != identity(source_metadata):
+        raise ValueError('managed hook source changed')
+    content = stream.read(65537)
+    after = os.fstat(stream.fileno())
+    current = source.lstat()
+    if len(content) > 65536 or identity(before) != identity(after) or identity(before) != identity(current):
+        raise ValueError('managed hook source changed')
+    document = json.loads(content)
+    if not isinstance(document, dict) or not isinstance(document.get('hooks'), dict):
+        raise ValueError('invalid managed hook manifest')
+expected = hashlib.sha256(content).digest()
+directory_flags = flags | os.O_DIRECTORY
+parent_fd = os.open('/', directory_flags)
+opened_path = Path('/')
+temporary = None
+try:
+    for component in target.parent.parts[1:]:
+        opened_path /= component
+        try:
+            child_fd = os.open(component, directory_flags, dir_fd=parent_fd)
+        except FileNotFoundError:
+            if opened_path not in (target.parent.parent, target.parent):
+                raise
+            try:
+                os.mkdir(component, 0o700, dir_fd=parent_fd)
+            except FileExistsError:
+                pass
+            child_fd = os.open(component, directory_flags, dir_fd=parent_fd)
+        metadata = os.fstat(child_fd)
+        managed = opened_path in (target.parent.parent, target.parent)
+        shared_tmp = opened_path in (Path('/tmp'), Path('/var/tmp')) and metadata.st_uid == 0 and metadata.st_mode & stat.S_ISVTX
+        if (managed and metadata.st_uid != uid) or (metadata.st_mode & 0o022 and not shared_tmp):
+            os.close(child_fd)
+            raise ValueError('unsafe hook directory')
+        if opened_path == target.parent and stat.S_IMODE(metadata.st_mode) != 0o700:
+            os.fchmod(child_fd, 0o700)
+        os.close(parent_fd)
+        parent_fd = child_fd
+
+    def existing():
+        try:
+            metadata = os.stat(target.name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        if metadata.st_uid != uid or not (stat.S_ISREG(metadata.st_mode) or stat.S_ISLNK(metadata.st_mode)):
+            raise ValueError('unsafe managed hook destination')
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1 or stat.S_IMODE(metadata.st_mode) != 0o600:
+            return False
+        with os.fdopen(os.open(target.name, flags, dir_fd=parent_fd), 'rb') as stream:
+            opened = os.fstat(stream.fileno())
+            return identity(metadata) == identity(opened) and hashlib.sha256(stream.read(65537)).digest() == expected
+
+    if not existing():
+        temporary = '.cognee-hooks-' + secrets.token_hex(16)
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
+                             0o600, dir_fd=parent_fd)
+        with os.fdopen(descriptor, 'wb') as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.fchmod(stream.fileno(), 0o600)
+        existing()
+        os.replace(temporary, target.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        temporary = None
+        os.fsync(parent_fd)
+    opened_parent = os.fstat(parent_fd)
+    current_parent = target.parent.lstat()
+    if not existing() or (opened_parent.st_dev, opened_parent.st_ino) != (current_parent.st_dev, current_parent.st_ino):
+        raise ValueError('private hook publication failed')
+finally:
+    if temporary is not None:
+        os.unlink(temporary, dir_fd=parent_fd)
+    os.close(parent_fd)
+PY
 }
 
 _apx_cognee_hydrate() {
@@ -158,16 +237,14 @@ _apx_cognee_hydrate() {
         printf 'apexai: invalid Cognee API key file; memory disabled\n' >&2
         return 0
     fi
+    if ! _apx_cognee_copy_hooks "$_apx_root/cognee/hooks.json" "$GROK_HOME/hooks/cognee.json" 2>/dev/null; then
+        printf 'apexai: private Cognee hooks unavailable; memory disabled\n' >&2
+        return 0
+    fi
     export COGNEE_API_KEY=$api_key
     export COGNEE_BASE_URL=$service_url
     export APEXAI_COGNEE_RELEASE_DIR=$release
     export APEXAI_COGNEE_HOOK="$_apx_root/cognee/grok-hook.py"
     export APEXAI_COGNEE_ACTIVE=1
-
-    # Hooks are inert unless APEXAI_COGNEE_ACTIVE=1, so the link can stay in place
-    # across launches with memory disabled.
-    if install -d -m 700 "$GROK_HOME/hooks" 2>/dev/null; then
-        _apx_cognee_link "$_apx_root/cognee/hooks.json" "$GROK_HOME/hooks/cognee.json" "$_apx_root/cognee"
-    fi
     return 0
 }
