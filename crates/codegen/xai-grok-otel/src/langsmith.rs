@@ -80,6 +80,58 @@ pub(super) fn remove_private_headers(
     });
 }
 
+const IDENTITY_KEYS: &[&str] = &[
+    "session_id",
+    "prompt_id",
+    "request_id",
+    "req_id",
+    "tool_call_id",
+    "tool_use_id",
+    "parent_session_id",
+    "child_session_id",
+];
+
+fn add_identity_metadata(batch: &mut [opentelemetry_sdk::trace::SpanData]) {
+    for span in batch {
+        span.attributes.retain(|attribute| {
+            !attribute
+                .key
+                .as_str()
+                .strip_prefix("langsmith.metadata.")
+                .is_some_and(|key| IDENTITY_KEYS.contains(&key))
+        });
+        let mut aliases = Vec::new();
+        for key in IDENTITY_KEYS {
+            let mut values = span
+                .attributes
+                .iter()
+                .filter(|attribute| attribute.key.as_str() == *key);
+            let Some(first) = values.next() else {
+                continue;
+            };
+            let opentelemetry::Value::String(id) = &first.value else {
+                continue;
+            };
+            let id = id.as_str();
+            if id.is_empty()
+                || id.len() > 256
+                || !id.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':' | b'.')
+                })
+                || values.any(|attribute| attribute.value != first.value)
+            {
+                continue;
+            }
+            // LangSmith maps prefixed attributes into run metadata.
+            aliases.push(opentelemetry::KeyValue::new(
+                format!("langsmith.metadata.{key}"),
+                id.to_owned(),
+            ));
+        }
+        span.attributes.extend(aliases);
+    }
+}
+
 pub(super) struct LangSmithSpanExporter {
     inner: opentelemetry_otlp::SpanExporter,
 }
@@ -92,17 +144,89 @@ impl std::fmt::Debug for LangSmithSpanExporter {
     }
 }
 
+struct PrivateHttpClient<C> {
+    inner: C,
+    headers: http::HeaderMap,
+}
+
+impl<C> std::fmt::Debug for PrivateHttpClient<C> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PrivateHttpClient")
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait::async_trait]
+impl<C: opentelemetry_http::HttpClient + 'static> opentelemetry_http::HttpClient
+    for PrivateHttpClient<C>
+{
+    async fn send_bytes(
+        &self,
+        mut request: http::Request<bytes::Bytes>,
+    ) -> Result<http::Response<bytes::Bytes>, opentelemetry_http::HttpError> {
+        let encoding = request
+            .headers()
+            .get(http::header::CONTENT_ENCODING)
+            .filter(|value| matches!(value.as_bytes(), b"gzip" | b"zstd"))
+            .cloned();
+        // The OTLP SDK merges environment headers after programmatic headers.
+        *request.headers_mut() = self.headers.clone();
+        if let Some(encoding) = encoding {
+            request
+                .headers_mut()
+                .insert(http::header::CONTENT_ENCODING, encoding);
+        }
+        self.inner.send_bytes(request).await
+    }
+}
+
+fn private_http_headers(
+    headers: HashMap<String, String>,
+) -> Result<http::HeaderMap, opentelemetry_otlp::ExporterBuildError> {
+    let invalid = || opentelemetry_otlp::ExporterBuildError::InvalidConfig {
+        name: "private LangSmith headers".into(),
+        reason: "unapproved or invalid header".into(),
+    };
+    let mut selected = http::HeaderMap::new();
+    selected.insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("application/json"),
+    );
+    for (name, value) in headers {
+        if !matches!(
+            name.to_ascii_lowercase().as_str(),
+            "x-api-key"
+                | "langsmith-project"
+                | "langsmith-agent-id"
+                | "langsmith-agent-environment"
+        ) {
+            return Err(invalid());
+        }
+        let name = http::HeaderName::from_bytes(name.as_bytes()).map_err(|_| invalid())?;
+        let mut value = http::HeaderValue::from_str(&value).map_err(|_| invalid())?;
+        if name == "x-api-key" {
+            value.set_sensitive(true);
+        }
+        selected.insert(name, value);
+    }
+    Ok(selected)
+}
+
 pub(super) fn build_exporter<C: opentelemetry_http::HttpClient + 'static>(
     endpoint: &str,
     headers: HashMap<String, String>,
     client: C,
 ) -> Result<LangSmithSpanExporter, opentelemetry_otlp::ExporterBuildError> {
+    let client = PrivateHttpClient {
+        inner: client,
+        headers: private_http_headers(headers)?,
+    };
     let inner = opentelemetry_otlp::SpanExporter::builder()
         .with_http()
         .with_protocol(opentelemetry_otlp::Protocol::HttpJson)
         .with_http_client(client)
         .with_endpoint(endpoint)
-        .with_headers(headers)
         .build()?;
     Ok(LangSmithSpanExporter { inner })
 }
@@ -113,6 +237,7 @@ impl opentelemetry_sdk::trace::SpanExporter for LangSmithSpanExporter {
         mut batch: Vec<opentelemetry_sdk::trace::SpanData>,
     ) -> impl std::future::Future<Output = opentelemetry_sdk::error::OTelSdkResult> + Send {
         crate::redact::redact_batch(&mut batch);
+        add_identity_metadata(&mut batch);
         let span_count = batch.len();
         let trace_id = batch
             .first()
