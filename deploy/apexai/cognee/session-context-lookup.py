@@ -24,6 +24,14 @@ sha256 e8fa06f2...b5a6b87). Differences:
     were created by server-side completions, not by real turns.
   * At most QA_TOP_K entries; question and answer capped at TRUNCATE_QUESTION
     and TRUNCATE_ANSWER characters.
+  * A Q&A already injected since the latest compaction is skipped: that
+    injection is still in context. injected_qa/<session key>.json holds the
+    keys and resets when the compaction stamp changes.
+  * Candidates are ranked by recall order blended with recency
+    (QA_RECENCY_WEIGHT) and injected oldest first, so a later answer that
+    replaced an earlier decision reads last.
+  * The exact injected text is written to injection/<session key>.json with the
+    turn id, so the Stop hook can show it as an expandable display-only note.
 """
 
 from __future__ import annotations
@@ -33,6 +41,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 
 # Helper modules live in the release scripts dir, not next to this fork.
@@ -100,9 +109,11 @@ TRUNCATE_GRAPH_CTX = 1500
 RECENT_TRACE_FALLBACK_TOP_K = 5
 GRAPH_TOP_K = 3
 TRUNCATE_PASSAGE = 600
-# Over-fetch so the compaction and provenance filters still leave QA_TOP_K.
-QA_FETCH_K = 12
+# Over-fetch so the compaction, provenance and already-injected filters still
+# leave QA_TOP_K.
+QA_FETCH_K = 20
 QA_TOP_K = 3
+QA_RECENCY_WEIGHT = 0.4
 _QA_ID_LINE = re.compile(r"^Q&A ID: [^\n]*\n+", re.M)
 _BLANK_RUN = re.compile(r"[ \t]*\n(?:[ \t]*\n)+")
 _SPACE_RUN = re.compile(r"[ \t]{2,}")
@@ -135,6 +146,76 @@ def _compacted_at(session_key: str) -> str:
     except OSError:
         return ""
     return stamp if len(stamp) >= 19 else ""
+
+
+def _record_injection(session_key: str, turn_id: str, output) -> None:
+    """Overwrite this session's injection record; empty context when nothing was injected."""
+    state_dir = os.environ.get("COGNEE_PLUGIN_STATE_DIR", "")
+    if not state_dir or not session_key or "/" in session_key or session_key.startswith("."):
+        return
+    context = ""
+    if isinstance(output, dict):
+        context = str((output.get("hookSpecificOutput") or {}).get("additionalContext") or "")
+    record_dir = os.path.join(state_dir, "injection")
+    os.makedirs(record_dir, mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=record_dir)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump({"turn_id": turn_id, "context": context}, fh)
+    os.replace(tmp, os.path.join(record_dir, session_key + ".json"))
+
+
+def _qa_key(entry: dict) -> str:
+    return str(entry.get("created_at") or "")
+
+
+def _injected_qa_path(session_key: str) -> str:
+    state_dir = os.environ.get("COGNEE_PLUGIN_STATE_DIR", "")
+    if not state_dir or not session_key or "/" in session_key or session_key.startswith("."):
+        return ""
+    return os.path.join(state_dir, "injected_qa", session_key + ".json")
+
+
+def _injected_since_compaction(session_key: str, compacted_at: str) -> set:
+    """Keys of Q&A injected since ``compacted_at``; empty after a newer compaction."""
+    path = _injected_qa_path(session_key)
+    if not path:
+        return set()
+    try:
+        with open(path, encoding="utf-8") as fh:
+            record = json.load(fh)
+    except (OSError, ValueError):
+        return set()
+    if not isinstance(record, dict) or record.get("compacted_at") != compacted_at:
+        return set()
+    return {k for k in record.get("keys") or [] if isinstance(k, str)}
+
+
+def _remember_injected(session_key: str, compacted_at: str, keys: list) -> None:
+    path = _injected_qa_path(session_key)
+    if not path or not keys:
+        return
+    merged = sorted(_injected_since_compaction(session_key, compacted_at) | set(keys))
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump({"compacted_at": compacted_at, "keys": merged}, fh)
+    os.replace(tmp, path)
+
+
+def _select_qa(entries: list) -> list:
+    """Top QA_TOP_K by recall rank blended with recency, returned oldest first."""
+    n = len(entries)
+    if n <= 1:
+        return list(entries)
+    by_age = sorted(range(n), key=lambda i: _qa_key(entries[i]))
+    recency = {i: pos / (n - 1) for pos, i in enumerate(by_age)}
+    scored = sorted(
+        range(n),
+        key=lambda i: (1 - QA_RECENCY_WEIGHT) * (1 - i / (n - 1)) + QA_RECENCY_WEIGHT * recency[i],
+        reverse=True,
+    )
+    chosen = scored[:QA_TOP_K]
+    return [entries[i] for i in sorted(chosen, key=lambda i: _qa_key(entries[i]))]
 
 
 def _qa_before(entry: dict, cutoff: str) -> bool:
@@ -659,7 +740,12 @@ async def _run(prompt: str, cwd: str = "") -> dict | None:
         if not _has_entry_content(r):
             continue
         by_source.setdefault(src, []).append(r)
-    del by_source["session"][QA_TOP_K:]
+    already_injected = _injected_since_compaction(get_session_key(), compacted_at)
+    fresh = [e for e in by_source["session"] if _qa_key(e) not in already_injected]
+    if len(fresh) < len(by_source["session"]):
+        hook_log("recall_skipped_already_injected",
+                 {"skipped": len(by_source["session"]) - len(fresh)})
+    by_source["session"] = _select_qa(fresh)
 
     if not cloud_mode and not by_source.get("trace"):
         fallback_traces = await _recent_trace_fallback(
@@ -681,18 +767,23 @@ async def _run(prompt: str, cwd: str = "") -> dict | None:
     # the marker only when the marker is ours (codex keeps a single shared
     # file, so another terminal may have prompted last); keyed by host session,
     # so a new session starts over and a resumed one continues.
+    # apexai: one file per session (last_recall/<key>.json) so concurrent
+    # sessions keep their own counts; the shared file seeds a session once.
     _session_key = get_session_key()
     _totals = {"turns": 0, "turns_with_hits": 0}
     _state = None
     try:
         from pathlib import Path as _Path
 
-        _state = _Path(
+        _root = _Path(
             os.environ.get("COGNEE_PLUGIN_STATE_DIR")
             or (_Path.home() / ".apex" / "cognee" / "plugin-state")
-        ) / "last_recall.json"
-        if _state.exists():
-            _prev = json.loads(_state.read_text(encoding="utf-8"))
+        )
+        _safe_key = bool(_session_key) and "/" not in _session_key and not _session_key.startswith(".")
+        _state = (_root / "last_recall" / (_session_key + ".json")) if _safe_key else None
+        _seed = _state if _state is not None and _state.exists() else _root / "last_recall.json"
+        if _state is not None and _seed.exists():
+            _prev = json.loads(_seed.read_text(encoding="utf-8"))
             _prev_totals = _prev.get("session_totals") if isinstance(_prev, dict) else None
             if (
                 isinstance(_prev_totals, dict)
@@ -713,15 +804,11 @@ async def _run(prompt: str, cwd: str = "") -> dict | None:
     # Best-effort; failure here must not break the hook output.
     try:
         if _state is None:
-            from pathlib import Path as _Path
-
-            _state = _Path(
-                os.environ.get("COGNEE_PLUGIN_STATE_DIR")
-                or (_Path.home() / ".apex" / "cognee" / "plugin-state")
-            ) / "last_recall.json"
-        _state.parent.mkdir(parents=True, exist_ok=True)
-        _state.write_text(
-            json.dumps(
+            raise ValueError("no usable session key")
+        _state.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _fd, _tmp = tempfile.mkstemp(dir=str(_state.parent))
+        with os.fdopen(_fd, "w", encoding="utf-8") as _fh:
+            _fh.write(json.dumps(
                 {
                     "session_id": session_id,
                     "session_key": _session_key,
@@ -734,9 +821,8 @@ async def _run(prompt: str, cwd: str = "") -> dict | None:
                     "saves_last_turn": saves_last_turn,
                     "session_totals": _totals,
                 }
-            ),
-            encoding="utf-8",
-        )
+            ))
+        os.replace(_tmp, str(_state))
     except Exception as exc:
         hook_log("last_recall_write_failed", {"error": str(exc)[:200]})
 
@@ -781,9 +867,15 @@ async def _run(prompt: str, cwd: str = "") -> dict | None:
 
     if total > 0:
         full_context = (
-            f"{header}\n\nEarlier turns from this session, from before the last compaction:\n\n"
+            f"{header}\n\nEarlier turns from this session, from before the last compaction "
+            "(oldest first; a later answer supersedes an earlier one):\n\n"
             + "\n".join(section_lines).strip()
         )
+        try:
+            _remember_injected(get_session_key(), compacted_at,
+                               [_qa_key(e) for e in by_source.get("session") or []])
+        except Exception as exc:
+            hook_log("injected_qa_write_failed", {"error": str(exc)[:200]})
         hook_log(
             "context_lookup_hit",
             {
@@ -866,8 +958,12 @@ async def _run(prompt: str, cwd: str = "") -> dict | None:
     # memory for the model. systemMessage carries the short status for the
     # terminal (mirrors the claude-code integration); hosts that render
     # additionalContext directly will still show the full block.
+    # apexai: one line, because the host folds multiline notes behind their first line.
+    _summary = header.split("\n", 1)[-1]
+    if _summary.startswith("Session memory: "):
+        _summary = _summary[len("Session memory: "):]
     output = {
-        "systemMessage": header,
+        "systemMessage": f"{status_line} \u00b7 {_summary}" if "\n" in header else header,
         "hookSpecificOutput": {
             "hookEventName": "BeforeAgent",
             "additionalContext": full_context,
@@ -907,6 +1003,10 @@ def main():
             output = asyncio.run(_run(prompt, cwd))
     except Exception as exc:
         hook_log("context_lookup_exception", {"error": str(exc)[:200]})
+    try:
+        _record_injection(get_session_key(), str(payload.get("turn_id") or ""), output)
+    except Exception as exc:
+        hook_log("injection_record_failed", {"error": str(exc)[:200]})
     return output
 
 

@@ -20,13 +20,44 @@ disabled_mcp_servers = [
     "clangd",
     "ontap-dev-tools",
     "mcp-vsim",
+    "cognee",
+    "cognee-rs",
 ]
 
 [skills]
 paths = ["/x/eng/apex/apexai/bundled", "~/.apex/skills"]
+# Cognee is passive memory only; its manual memory skills are not exposed.
+ignore = [
+    "/x/eng/apex/apexai/bundled/cognee-memory",
+    "~/.apex/skills/remember-recall",
+    "~/.apex/extensions/cognee/skills",
+]
+disabled = ["cognee-memory", "remember-recall"]
 
 [paths]
 extra_rule_dirs = ["/x/eng/apex/apexai/rules"]
+
+# Fleet status line: language servers, memory, proxy cost and tokens, session id.
+# A user's own [ui.status_line] in config.toml overrides this layer.
+[ui.status_line]
+type = "command"
+command = "/x/eng/apex/apexai/lsp/statusline.py"
+
+# Client-side tool-result pruning rewrites the prompt cache on every new turn
+# past 50% of the context window and breaks cache reuse for side calls.
+# A user's own [compaction.pruning] in config.toml overrides this layer.
+[compaction.pruning]
+enabled = false
+
+[compaction.memory_flush]
+enabled = false
+
+# Fleet memory: full-text search only (no embedding model), no dream consolidation.
+[memory]
+enabled = true
+
+[memory.dream]
+enabled = false
 
 [hints]
 new_session_worktree_mode = "never"
@@ -254,32 +285,32 @@ lsp_tools = true
 # Additive telemetry hooks use a private, checksummed standalone release copied at launch.
 # Missing credentials or an opted-out launcher leave the fallback handler inert.
 [[hooks.SessionStart]]
-hooks = [{ type = "command", command = '"${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}"', timeout = 5 }]
+hooks = [{ type = "command", command = 'timeout --kill-after=0.5s 3s bash -- "${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}" >/dev/null 2>&1 || :; cat >/dev/null 2>&1 || :; exit 0', timeout = 5 }]
 [[hooks.UserPromptSubmit]]
-hooks = [{ type = "command", command = '"${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}"', timeout = 5 }]
+hooks = [{ type = "command", command = 'timeout --kill-after=0.5s 3s bash -- "${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}" >/dev/null 2>&1 || :; cat >/dev/null 2>&1 || :; exit 0', timeout = 5 }]
 [[hooks.PreToolUse]]
-hooks = [{ type = "command", command = '"${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}"', timeout = 5 }]
+hooks = [{ type = "command", command = 'timeout --kill-after=0.5s 3s bash -- "${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}" >/dev/null 2>&1 || :; cat >/dev/null 2>&1 || :; exit 0', timeout = 5 }]
 [[hooks.PostToolUse]]
-hooks = [{ type = "command", command = '"${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}"', timeout = 5 }]
+hooks = [{ type = "command", command = 'timeout --kill-after=0.5s 3s bash -- "${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}" >/dev/null 2>&1 || :; cat >/dev/null 2>&1 || :; exit 0', timeout = 5 }]
 [[hooks.PostToolUseFailure]]
-hooks = [{ type = "command", command = '"${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}"', timeout = 5 }]
+hooks = [{ type = "command", command = 'timeout --kill-after=0.5s 3s bash -- "${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}" >/dev/null 2>&1 || :; cat >/dev/null 2>&1 || :; exit 0', timeout = 5 }]
 [[hooks.PermissionDenied]]
-hooks = [{ type = "command", command = '"${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}"', timeout = 5 }]
+hooks = [{ type = "command", command = 'timeout --kill-after=0.5s 3s bash -- "${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}" >/dev/null 2>&1 || :; cat >/dev/null 2>&1 || :; exit 0', timeout = 5 }]
 [[hooks.Stop]]
-hooks = [{ type = "command", command = '"${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}"', timeout = 5 }]
+hooks = [{ type = "command", command = 'timeout --kill-after=0.5s 3s bash -- "${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}" >/dev/null 2>&1 || :; cat >/dev/null 2>&1 || :; exit 0', timeout = 5 }]
 [[hooks.StopFailure]]
-hooks = [{ type = "command", command = '"${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}"', timeout = 5 }]
+hooks = [{ type = "command", command = 'timeout --kill-after=0.5s 3s bash -- "${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}" >/dev/null 2>&1 || :; cat >/dev/null 2>&1 || :; exit 0', timeout = 5 }]
 [[hooks.StopCancelled]]
-hooks = [{ type = "command", command = '"${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}"', timeout = 5 }]
+hooks = [{ type = "command", command = 'timeout --kill-after=0.5s 3s bash -- "${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}" >/dev/null 2>&1 || :; cat >/dev/null 2>&1 || :; exit 0', timeout = 5 }]
 [[hooks.Notification]]
-hooks = [{ type = "command", command = '"${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}"', timeout = 5 }]
+hooks = [{ type = "command", command = 'timeout --kill-after=0.5s 3s bash -- "${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}" >/dev/null 2>&1 || :; cat >/dev/null 2>&1 || :; exit 0', timeout = 5 }]
 [[hooks.SubagentStart]]
-hooks = [{ type = "command", command = '"${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}"', timeout = 5 }]
+hooks = [{ type = "command", command = 'timeout --kill-after=0.5s 3s bash -- "${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}" >/dev/null 2>&1 || :; cat >/dev/null 2>&1 || :; exit 0', timeout = 5 }]
 [[hooks.SubagentStop]]
-hooks = [{ type = "command", command = '"${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}"', timeout = 5 }]
+hooks = [{ type = "command", command = 'timeout --kill-after=0.5s 3s bash -- "${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}" >/dev/null 2>&1 || :; cat >/dev/null 2>&1 || :; exit 0', timeout = 5 }]
 [[hooks.PreCompact]]
-hooks = [{ type = "command", command = '"${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}"', timeout = 5 }]
+hooks = [{ type = "command", command = 'timeout --kill-after=0.5s 3s bash -- "${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}" >/dev/null 2>&1 || :; cat >/dev/null 2>&1 || :; exit 0', timeout = 5 }]
 [[hooks.PostCompact]]
-hooks = [{ type = "command", command = '"${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}"', timeout = 5 }]
+hooks = [{ type = "command", command = 'timeout --kill-after=0.5s 3s bash -- "${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}" >/dev/null 2>&1 || :; cat >/dev/null 2>&1 || :; exit 0', timeout = 5 }]
 [[hooks.SessionEnd]]
-hooks = [{ type = "command", command = '"${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}"', timeout = 5 }]
+hooks = [{ type = "command", command = 'timeout --kill-after=0.5s 3s bash -- "${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}" >/dev/null 2>&1 || :; cat >/dev/null 2>&1 || :; exit 0', timeout = 5 }]

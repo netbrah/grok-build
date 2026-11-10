@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 /x/eng/apex/apexai/cognee/grok-hook.py session-start.py",
+            "command": "python3 \"${APEXAI_COGNEE_HOOK:-/x/eng/apex/apexai/cognee/grok-hook.py}\" session-start.py",
             "timeout": 15
           }
         ]
@@ -16,12 +16,12 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 /x/eng/apex/apexai/cognee/grok-hook.py session-context-lookup.py",
+            "command": "python3 \"${APEXAI_COGNEE_HOOK:-/x/eng/apex/apexai/cognee/grok-hook.py}\" session-context-lookup.py",
             "timeout": 15
           },
           {
             "type": "command",
-            "command": "python3 /x/eng/apex/apexai/cognee/grok-hook.py store-user-prompt.py",
+            "command": "python3 \"${APEXAI_COGNEE_HOOK:-/x/eng/apex/apexai/cognee/grok-hook.py}\" store-user-prompt.py",
             "timeout": 5
           }
         ]
@@ -32,7 +32,12 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 /x/eng/apex/apexai/cognee/grok-hook.py store-to-session.py --stop",
+            "command": "python3 \"${APEXAI_COGNEE_HOOK:-/x/eng/apex/apexai/cognee/grok-hook.py}\" store-to-session.py --stop",
+            "timeout": 5
+          },
+          {
+            "type": "command",
+            "command": "python3 \"${APEXAI_COGNEE_HOOK:-/x/eng/apex/apexai/cognee/grok-hook.py}\" --injection-note",
             "timeout": 5
           }
         ]
@@ -43,7 +48,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 /x/eng/apex/apexai/cognee/grok-hook.py --mark-compacted",
+            "command": "python3 \"${APEXAI_COGNEE_HOOK:-/x/eng/apex/apexai/cognee/grok-hook.py}\" --mark-compacted",
             "timeout": 5
           }
         ]
