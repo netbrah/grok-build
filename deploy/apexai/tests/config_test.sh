@@ -106,6 +106,13 @@ assert config["subagents"]["toggle"] == {"explore": False}
 assert config["disabled_mcp_servers"] == [
     "jira_oss", "confluence_oss", "github_onprem", "opengrok-search",
     "code-coverage", "brmaker", "clangd", "ontap-dev-tools", "mcp-vsim",
+    "cognee", "cognee-rs",
+]
+assert config["skills"]["disabled"] == ["cognee-memory", "remember-recall"]
+assert config["skills"]["ignore"] == [
+    "/x/eng/apex/apexai/bundled/cognee-memory",
+    "~/.apex/skills/remember-recall",
+    "~/.apex/extensions/cognee/skills",
 ]
 assert actual["ghe"]["env"]["GHE_MCP_REPO_SLUG"] == "streamline/DOT"
 
@@ -169,4 +176,30 @@ jq -e '.mcpConfigProblems // [] | length == 0' "$inspect_json" >/dev/null || fai
 jq -e --arg path "$config" '.configSources.layers[] | select(.role == "managed-path" and .path == $path)' "$inspect_json" >/dev/null \
     || fail 'inspect did not report the launcher-selected managed config'
 
-printf 'PASS: ApexAI managed config parity and runtime parsing\n'
+# Legacy user definitions remain on disk but must never reach MCP startup.
+cat > "$GROK_HOME/config.toml" <<'EOF'
+[mcp_servers.cognee]
+url = "http://127.0.0.1:1/mcp"
+[mcp_servers.cognee-rs]
+url = "http://127.0.0.1:2/mcp"
+EOF
+for server in cognee cognee-rs; do
+    if "$test_binary" mcp doctor "$server" --json > "$tmp_root/$server.json"; then
+        fail "$server was not disabled by managed config"
+    fi
+    jq -e '.servers | length == 1 and all(.[]; .checks | length == 1 and all(.[]; .label == "disabled in config" and .passed == false))' \
+        "$tmp_root/$server.json" >/dev/null || fail "$server attempted startup instead of stopping at the disable check"
+done
+mkdir -p "$GROK_HOME/skills/remember-recall"
+cat > "$GROK_HOME/skills/remember-recall/SKILL.md" <<'EOF'
+---
+name: remember-recall
+description: Fixture manual memory skill
+---
+Fixture
+EOF
+"$test_binary" inspect --json > "$inspect_json"
+jq -e 'all(.skills[]; if .name == "cognee-memory" or .name == "remember-recall" then .disabled == true else true end)' \
+    "$inspect_json" >/dev/null || fail 'manual Cognee memory skill remained active'
+
+printf 'PASS: ApexAI managed config parity, passive Cognee policy, and runtime parsing\n'

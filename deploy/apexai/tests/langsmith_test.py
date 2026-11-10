@@ -71,7 +71,7 @@ printf '%s\\n' "${APEXAI_LANGSMITH_ACTIVE:-0}" "${APEXAI_LANGSMITH_BIN:-}" "${AP
         self.assertEqual(len(config['mcp_servers']), 19)
         launcher = (DEPLOY / 'apexai.sh').read_text()
         self.assertIn('export OTEL_EXPORTER_OTLP_ENDPOINT=https://langsmith.ai.eng.netapp.com/api/v1/otel', launcher)
-        self.assertLess(launcher.index('export OTEL_EXPORTER_OTLP_HEADERS='), launcher.index('_apx_langsmith_hydrate || true'))
+        self.assertLess(launcher.index('export OTEL_EXPORTER_OTLP_HEADERS='), launcher.index('_apx_optional_hydrate langsmith _apx_langsmith_hydrate'))
 
     def test_hydration_copies_executable_and_handler_without_user_config_edits(self):
         home = self.root / 'home'
@@ -99,16 +99,21 @@ printf '%s\\n' "${APEXAI_LANGSMITH_ACTIVE:-0}" "${APEXAI_LANGSMITH_BIN:-}" "${AP
             self.assertEqual(lines[0], '0')
         self.assertFalse(self.runtime.exists())
 
-    def test_unsafe_runtime_and_symlinks_are_rejected_without_permissions_repair(self):
+    def test_unsafe_runtime_and_symlinks_use_safe_fallback_without_permissions_repair(self):
         self.runtime.mkdir(mode=0o777)
         self.runtime.chmod(0o777)
         lines, _ = self.hydrate()
-        self.assertEqual(lines[0], '0')
+        self.assertEqual(lines[0], '1')
+        fallback = lines[3]
+        self.assertNotEqual(Path(fallback), self.runtime)
+        self.assertEqual(Path(fallback).stat().st_mode & 0o777, 0o700)
         self.assertEqual(self.runtime.stat().st_mode & 0o777, 0o777)
         self.runtime.rmdir()
         self.runtime.symlink_to(self.root)
         lines, _ = self.hydrate()
-        self.assertEqual(lines[0], '0')
+        self.assertEqual(lines[0], '1')
+        self.assertEqual(lines[3], fallback)
+        self.assertTrue(self.runtime.is_symlink())
 
     def test_common_release_edits_do_not_change_a_verified_private_copy(self):
         lines, _ = self.hydrate()

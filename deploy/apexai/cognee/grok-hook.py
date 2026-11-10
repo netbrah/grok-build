@@ -4,11 +4,14 @@
 The release scripts expect the gemini/Claude snake_case payload. Grok sends
 camelCase keys, so this adds the snake_case aliases and then execs the release
 script with the adapted payload on stdin. ``--mark-compacted`` (PreCompact)
-instead records the compaction time that gates the recall fork. Inert unless
+instead records the compaction time that gates the recall fork, and
+``--injection-note`` (Stop) prints the text the recall fork injected this turn
+as an expandable display-only systemMessage. Inert unless
 the launcher hydrated Cognee for this process (APEXAI_COGNEE_ACTIVE=1).
 Always fails open.
 """
 
+import hashlib
 import json
 import os
 import sys
@@ -38,9 +41,8 @@ ALIASES = {
     "last_assistant_message": "lastAssistantMessage",
 }
 
-# apexai-owned forks of release scripts, used only with the release they were
-# forked from; any other release runs its own script.
-FORKS = {"session-context-lookup.py": "0.2.0-http.49ad48ee4867.4a42e0422d82"}
+# Match the unchanged base script across script-only release repackaging.
+FORKS = {"session-context-lookup.py": "e8fa06f28a0daade507b4b04cde8988c67e1478f3367ef314b2d23539b5a6b87"}
 
 # Grok also fires Stop at session teardown; only real turn ends are captured.
 TEARDOWN_STOP_REASONS = frozenset({"shutdown", "channel_closed"})
@@ -98,24 +100,62 @@ def mark_compacted(payload) -> int:
     return 0
 
 
+# The host retains 10,000 characters of a display note.
+NOTE_CHARS = 9800
+
+
+def injection_note(payload) -> int:
+    """Print this turn's injected memory: a one-line header, then the verbatim text."""
+    if not isinstance(payload, dict) or payload.get("stopHookActive"):
+        return 0
+    if str(payload.get("reason") or "") in TEARDOWN_STOP_REASONS:
+        return 0
+    state_dir = os.environ.get("COGNEE_PLUGIN_STATE_DIR", "")
+    session = str(payload.get("sessionId") or "")
+    turn = str(payload.get("promptId") or "")
+    if not state_dir or not session or not turn or "/" in session or session.startswith("."):
+        return 0
+    try:
+        with open(os.path.join(state_dir, "injection", session + ".json"), encoding="utf-8") as fh:
+            record = json.load(fh)
+    except (OSError, ValueError):
+        return 0
+    if not isinstance(record, dict) or record.get("turn_id") != turn:
+        return 0
+    context = str(record.get("context") or "").strip()
+    if not context:
+        return 0
+    pairs = sum(1 for line in context.splitlines() if line.startswith("Q: "))
+    header = "memory injected into this prompt \u00b7 %d Q&A \u00b7 %.1f KB" % (
+        pairs, len(context.encode("utf-8")) / 1024.0)
+    if len(context) > NOTE_CHARS:
+        context = context[:NOTE_CHARS] + "\n[clipped %d chars]" % (len(context) - NOTE_CHARS)
+    sys.stdout.write(json.dumps({"systemMessage": header + "\n" + context}) + "\n")
+    return 0
+
+
 def main() -> int:
     if os.environ.get("APEXAI_COGNEE_ACTIVE") != "1":
         return 0
     args = sys.argv[1:]
-    if args == ["--mark-compacted"]:
+    if args in (["--mark-compacted"], ["--injection-note"]):
+        handler = mark_compacted if args[0] == "--mark-compacted" else injection_note
         try:
-            return mark_compacted(json.loads(sys.stdin.buffer.read() or b"{}"))
+            return handler(json.loads(sys.stdin.buffer.read() or b"{}"))
         except ValueError:
             return 0
     release = os.environ.get("APEXAI_COGNEE_RELEASE_DIR", "")
     if not args or args[0] not in SCRIPTS or not release:
         return 0
     script = os.path.join(release, "scripts", args[0])
-    fork = os.path.join(os.path.dirname(os.path.abspath(__file__)), args[0])
-    if FORKS.get(args[0]) == os.path.basename(release.rstrip("/")) and os.path.isfile(fork):
-        script = fork
     if not os.path.isfile(script):
         return 0
+    fork = os.path.join(os.path.dirname(os.path.abspath(__file__)), args[0])
+    if args[0] in FORKS and os.path.isfile(fork):
+        with open(script, "rb") as source:
+            digest = hashlib.sha256(source.read()).hexdigest()
+        if digest == FORKS[args[0]]:
+            script = fork
 
     raw = sys.stdin.buffer.read()
     try:
@@ -140,5 +180,5 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except Exception as error:  # fail open: a memory hook must never break a turn
-        print(f"apexai cognee hook: {type(error).__name__}: {error}", file=sys.stderr)
+        print(f"apexai cognee hook: {type(error).__name__}", file=sys.stderr)
         sys.exit(0)

@@ -2,7 +2,7 @@
 # Cognee session memory for apexai, sourced by apexai.sh.
 #
 # Port of the APEX launcher's _apex_cognee_hydrate. The release (server binary,
-# hook scripts, skills) is the same immutable NFS artifact the gemini-format
+# hook scripts) is the same immutable NFS artifact the gemini-format
 # extension uses, and the runtime root is the same host-local directory, so APEX
 # and apexai share one server and one memory store per host user. The release's
 # remote fleet mirror is disabled for apexai sessions. Hook scripts
@@ -36,11 +36,12 @@ _apx_cognee_link() {
 }
 
 _apx_cognee_hydrate() {
+    unset APEXAI_COGNEE_ACTIVE APEXAI_COGNEE_RELEASE_DIR APEXAI_COGNEE_HOOK COGNEE_BASE_URL COGNEE_API_KEY
     [[ "${APEXAI_COGNEE:-1}" == 0 ]] && return 0
-    command -v python3 >/dev/null 2>&1 || {
-        printf 'apexai: python3 is unavailable; Cognee memory disabled\n' >&2
+    if ! command -v python3 >/dev/null 2>&1 || ! command -v timeout >/dev/null 2>&1; then
+        printf 'apexai: bounded Cognee bootstrap is unavailable; memory disabled\n' >&2
         return 0
-    }
+    fi
 
     local ext_root="${APEX_COGNEE_EXTENSION_ROOT:-/x/eng/apex/fleet/extensions/cognee}"
     local releases_root release runtime_root key_file ready_file expected_sha service_url api_key
@@ -70,6 +71,23 @@ _apx_cognee_hydrate() {
     fi
 
     runtime_root="${APEX_COGNEE_LOCAL_ROOT:-/var/tmp/apex-cognee-${UID}}"
+    local parent="$runtime_root"
+    if [[ "$runtime_root" != /var/tmp/* ]]; then
+        printf 'apexai: Cognee state must be host-local; memory disabled\n' >&2
+        return 0
+    fi
+    while [[ -n "$parent" && "$parent" != / ]]; do
+        if [[ -L "$parent" ]]; then
+            printf 'apexai: unsafe host-local Cognee path; memory disabled\n' >&2
+            return 0
+        fi
+        parent=${parent%/*}
+    done
+    runtime_root=$(readlink -m -- "$runtime_root" 2>/dev/null) || return 0
+    if [[ "$runtime_root" != /var/tmp/* ]]; then
+        printf 'apexai: Cognee state must be host-local; memory disabled\n' >&2
+        return 0
+    fi
     key_file="$runtime_root/http-api.key"
     ready_file="$runtime_root/ready.json"
 
@@ -97,12 +115,12 @@ _apx_cognee_hydrate() {
     export LLM_PROVIDER="${APEX_COGNEE_LLM_PROVIDER:-openai}"
     export LLM_ENDPOINT="${APEX_COGNEE_LLM_ENDPOINT:-https://llm-proxy-api.ai.eng.netapp.com}"
     export LLM_MODEL="${APEX_COGNEE_LLM_MODEL:-gpt-5.6-luna}"
-    export LLM_API_KEY="$APEX_LLM_PROXY_KEY"
+    export LLM_API_KEY="${APEX_LLM_PROXY_KEY:-}"
     export EMBEDDING_PROVIDER="${APEX_COGNEE_EMBEDDING_PROVIDER:-openai}"
     export EMBEDDING_ENDPOINT="${APEX_COGNEE_EMBEDDING_ENDPOINT:-https://llm-proxy-api.ai.eng.netapp.com}"
     export EMBEDDING_MODEL_NAME="${APEX_COGNEE_EMBEDDING_MODEL:-text-embedding-3-large}"
     export EMBEDDING_DIMENSIONS="${APEX_COGNEE_EMBEDDING_DIMENSIONS:-3072}"
-    export EMBEDDING_API_KEY="$APEX_LLM_PROXY_KEY"
+    export EMBEDDING_API_KEY="${APEX_LLM_PROXY_KEY:-}"
     export DEFAULT_USER_EMAIL="${USER:-unknown}@netapp.com"
     export COGNEE_RESPONSES_CLIENT_ENABLED="false"
     export COGNEE_MANAGED_ENDPOINT="1"
@@ -114,41 +132,42 @@ _apx_cognee_hydrate() {
     export COGNEE_FLEET_API_KEY_FILE=/dev/null
     unset COGNEE_BASE_URL COGNEE_API_KEY COGNEE_FLEET_API_KEY
 
-    if ! install -d -m 700 \
-        "$runtime_root" \
-        "$COGNEE_PLUGIN_STATE_DIR" \
-        "$COGNEE_PLUGIN_SHARED_ROOT" \
-        "$DATA_ROOT_DIRECTORY" \
-        "$SYSTEM_ROOT_DIRECTORY" \
-        "$CACHE_ROOT_DIRECTORY" \
-        "$COGNEE_SESSION_DIR" 2>/dev/null; then
-        printf 'apexai: cannot prepare host-local Cognee state; memory disabled\n' >&2
-        return 0
-    fi
-    if ! service_url=$(python3 "$release/scripts/ensure-managed-server.py" \
+    if ! service_url=$(timeout --kill-after=1s 10s python3 "$release/scripts/ensure-managed-server.py" \
         --binary "$APEX_COGNEE_BIN" \
         --runtime-dir "$runtime_root" \
-        --expected-sha256 "$expected_sha"); then
-        printf 'apexai: Cognee managed server failed to start; memory disabled\n' >&2
+        --expected-sha256 "$expected_sha" \
+        --timeout 8 2>/dev/null); then
+        printf 'apexai: Cognee managed server unavailable; memory disabled\n' >&2
         return 0
     fi
-    if ! IFS= read -r api_key < "$key_file" || [[ -z "$api_key" ]]; then
-        printf 'apexai: Cognee API key is unreadable; memory disabled\n' >&2
+    if [[ ! "$service_url" =~ ^http://127\.0\.0\.1:([0-9]{1,5})$ ]] \
+        || (( 10#${BASH_REMATCH[1]:-0} < 1 || 10#${BASH_REMATCH[1]:-0} > 65535 )); then
+        printf 'apexai: invalid Cognee readiness endpoint; memory disabled\n' >&2
+        return 0
+    fi
+    local key_metadata
+    key_metadata=$(stat -c '%u:%a:%h' -- "$key_file" 2>/dev/null) || return 0
+    if [[ -L "$key_file" || ! -f "$key_file" \
+        || ( "$key_metadata" != "$UID:600:1" && "$key_metadata" != "$UID:400:1" ) ]] \
+        || ! IFS= read -r api_key < "$key_file"; then
+        printf 'apexai: unsafe Cognee API key file; memory disabled\n' >&2
+        return 0
+    fi
+    api_key=${api_key%$'\r'}
+    if [[ ! "$api_key" =~ ^[[:graph:]]{32,4096}$ ]]; then
+        printf 'apexai: invalid Cognee API key file; memory disabled\n' >&2
         return 0
     fi
     export COGNEE_API_KEY=$api_key
     export COGNEE_BASE_URL=$service_url
     export APEXAI_COGNEE_RELEASE_DIR=$release
+    export APEXAI_COGNEE_HOOK="$_apx_root/cognee/grok-hook.py"
     export APEXAI_COGNEE_ACTIVE=1
 
     # Hooks are inert unless APEXAI_COGNEE_ACTIVE=1, so the link can stay in place
     # across launches with memory disabled.
     if install -d -m 700 "$GROK_HOME/hooks" 2>/dev/null; then
         _apx_cognee_link "$_apx_root/cognee/hooks.json" "$GROK_HOME/hooks/cognee.json" "$_apx_root/cognee"
-    fi
-    # The remember-recall skill resolves scripts through this APEX profile path.
-    if install -d -m 700 "$HOME/.apex/extensions" 2>/dev/null; then
-        _apx_cognee_link "$release" "$HOME/.apex/extensions/cognee" "$releases_root"
     fi
     return 0
 }

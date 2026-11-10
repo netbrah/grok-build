@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""Exercise optional startup and the actual managed telemetry commands."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import time
+import tomllib
+import unittest
+
+DEPLOY = Path(__file__).resolve().parents[1]
+
+
+class OptionalStartupTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix='apexai-optional-startup-')
+        self.root = Path(self.temp.name)
+        self.deployment = self.root / 'deployment'
+        self.shared = self.root / 'shared'
+        self.home = self.root / 'home'
+        for directory in [self.deployment / 'bin', self.deployment / 'langsmith',
+                          self.shared / 'opsec/bin', self.home]:
+            directory.mkdir(parents=True)
+        for name in ['apexai.sh', 'home-compat.sh', 'managed_config.toml']:
+            shutil.copy2(DEPLOY / name, self.deployment / name)
+        self.launcher = self.deployment / 'apexai.sh'
+        self.launcher.chmod(0o755)
+        (self.shared / 'opsec/bin/.apex-mcp-env.dat').write_text('fixture')
+        (self.shared / 'apex').write_text('''
+_opsec_mcp_env_decode() {
+    printf '%s\\n' 'export LANGSMITH_API_KEY=fixture-tracing-key'
+}
+return 0
+''')
+        native = self.deployment / 'bin/apexai'
+        native.write_text('''#!/usr/bin/env bash
+printf '%s\\n' native-entry "${APEXAI_LANGSMITH_ACTIVE:-0}" \\
+    "${APEXAI_LANGSMITH_BIN:-}" "${APEXAI_LANGSMITH_HOOK:-}" \\
+    "${APEXAI_LANGSMITH_ROOT:-}" "${APEX_LLM_PROXY_KEY:-}" \\
+    "${OTEL_EXPORTER_OTLP_ENDPOINT:-}" "${APEXAI_COGNEE_ACTIVE:-0}"
+''')
+        native.chmod(0o755)
+        self.library = self.deployment / 'langsmith/langsmith.sh'
+        self.env = dict(os.environ, HOME=str(self.home), APEXAI_SHARED_APEX_ROOT=str(self.shared),
+                        APEX_LLM_PROXY_KEY='fixture-model-key', APEXAI_SKIP_KEY_VALIDATE='1',
+                        APEXAI_COGNEE='0', APEXAI_LANGSMITH_ACTIVE='1',
+                        APEXAI_LANGSMITH_BIN='/inherited/binary', APEXAI_LANGSMITH_ROOT='/inherited/root',
+                        APEXAI_LANGSMITH_HOOK='/inherited/hook', APEXAI_COGNEE_ACTIVE='1')
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def launch(self, source=None):
+        if source is not None:
+            self.library.write_text(source)
+        started = time.monotonic()
+        result = subprocess.run([str(self.launcher)], env=self.env, capture_output=True, text=True, timeout=15)
+        elapsed = time.monotonic() - started
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, '')
+        lines = result.stdout.splitlines()
+        self.assertEqual(len(lines), 8, result.stdout)
+        self.assertEqual(lines[0], 'native-entry')
+        self.assertEqual(lines[5], 'fixture-model-key')
+        self.assertEqual(lines[6], 'https://langsmith.ai.eng.netapp.com/api/v1/otel')
+        self.assertEqual(lines[7], '0')
+        return lines, elapsed
+
+    def assert_inert(self, lines):
+        self.assertEqual(lines[1], '0')
+        self.assertEqual(lines[2], '')
+        self.assertEqual(lines[3], str(self.deployment / 'langsmith/hook.sh'))
+        self.assertEqual(lines[4], '')
+
+    def test_absent_bootstrap_clears_inherited_activation(self):
+        lines, _ = self.launch()
+        self.assert_inert(lines)
+
+    def test_malformed_exiting_or_missing_function_bootstrap_cannot_abort_native(self):
+        for source in ['invalid syntax )', 'exit 73', '# no function\n',
+                       '_apx_langsmith_hydrate() { export APEXAI_LANGSMITH_ACTIVE=1; exit 0; }',
+                       '_apx_langsmith_hydrate() { export APEXAI_LANGSMITH_ACTIVE=1; return 47; }']:
+            with self.subTest(source=source):
+                lines, _ = self.launch(source)
+                self.assert_inert(lines)
+
+    def test_handoff_is_literal_complete_and_allowlisted(self):
+        marker = self.root / 'must-not-be-executed'
+        literal = '$(touch ' + str(marker) + ')'
+        source = '''_apx_langsmith_hydrate() {
+    printf 'untrusted stdout'
+    printf 'fixture-tracing-key' >&2
+    export APEXAI_LANGSMITH_ACTIVE=1
+    export APEXAI_LANGSMITH_BIN='{literal}'
+    export APEXAI_LANGSMITH_HOOK=/fixture/hook
+    export APEXAI_LANGSMITH_ROOT=/fixture/runtime
+    export APEX_LLM_PROXY_KEY=must-not-be-imported
+    export OTEL_EXPORTER_OTLP_ENDPOINT=https://must-not-be-imported.test
+}
+'''.replace('{literal}', literal)
+        lines, _ = self.launch(source)
+        self.assertEqual(lines[1:5], ['1', literal, '/fixture/hook', '/fixture/runtime'])
+        self.assertFalse(marker.exists())
+
+    def test_hanging_bootstrap_is_killed_before_native_entry(self):
+        lines, elapsed = self.launch('_apx_langsmith_hydrate() { trap "" TERM; sleep 60; }')
+        self.assert_inert(lines)
+        self.assertLess(elapsed, 12.5)
+
+    def test_exec_in_bootstrap_is_bounded_and_cannot_replace_native(self):
+        lines, elapsed = self.launch('exec sleep 60')
+        self.assert_inert(lines)
+        self.assertLess(elapsed, 12.5)
+
+
+class ManagedTelemetryCommandTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix='apexai-managed-hook-')
+        self.root = Path(self.temp.name)
+        self.handler = self.root / 'hook.sh'
+        self.marker = self.root / 'executed'
+        config = tomllib.loads((DEPLOY / 'managed_config.toml').read_text())
+        self.commands = [hook['command'] for groups in config['hooks'].values()
+                         for group in groups for hook in group['hooks']]
+        self.assertEqual(len(self.commands), 15)
+        self.assertEqual(len(set(self.commands)), 1)
+        self.env = dict(os.environ, APEXAI_LANGSMITH_HOOK=str(self.handler),
+                        APEXAI_TEST_MARKER=str(self.marker))
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def run_command(self, source=None, mode=0o500, command=None):
+        if source is not None:
+            self.handler.write_text(source)
+            self.handler.chmod(mode)
+        started = time.monotonic()
+        result = subprocess.run(['/bin/sh', '-c', command or self.commands[0]],
+                                env=self.env, input='{"payload":"' + 'x' * 600_000 + '"}',
+                                text=True, capture_output=True, timeout=6)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, '')
+        self.assertEqual(result.stderr, '')
+        return time.monotonic() - started
+
+    def test_all_fifteen_commands_suppress_decision_output_and_nonzero_status(self):
+        self.handler.write_text('printf \'{"decision":"block"}\'; printf "untrusted stderr" >&2; exit 42\n')
+        for command in self.commands:
+            with self.subTest(command=command):
+                self.run_command(command=command)
+
+    def test_handler_without_execute_permission_still_runs_safely(self):
+        self.run_command(': > "$APEXAI_TEST_MARKER"; exit 47\n', mode=0o400)
+        self.assertTrue(self.marker.exists())
+
+    def test_missing_unreadable_or_directory_handler_is_inert(self):
+        self.run_command()
+        self.run_command('exit 99\n', mode=0)
+        self.handler.chmod(0o600)
+        self.handler.unlink()
+        self.handler.mkdir()
+        self.run_command()
+
+    def test_killed_handler_cannot_change_command_status_or_break_large_input(self):
+        self.run_command('kill -KILL $$\n')
+
+    def test_handler_ignoring_term_is_killed_inside_native_deadline(self):
+        elapsed = self.run_command('trap "" TERM; sleep 60; : > "$APEXAI_TEST_MARKER"\n')
+        self.assertLess(elapsed, 4.8)
+        self.assertFalse(self.marker.exists())
+
+
+if __name__ == '__main__':
+    unittest.main()

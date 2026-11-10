@@ -1,13 +1,14 @@
 # Fleet LangSmith hooks for Grok
 
-The fleet launcher enables these hooks automatically when the shared credential decoder supplies `LANGSMITH_API_KEY`. Users do not install Node, Bun, packages, hooks, or personal configuration. Native OpenTelemetry tracing configuration and the existing harness binary remain unchanged.
+The fleet launcher enables these hooks automatically when the shared credential decoder supplies `LANGSMITH_API_KEY`. Users do not install Node, Bun, packages, hooks, or personal configuration. Native OpenTelemetry destinations and authentication guards are preserved.
 
 ## Runtime and destination
 
 - The release contains a standalone **Bun 1.3.2 Linux x64 baseline** executable. It requires normal Linux system libraries, not a JavaScript runtime installation. Its GLIBC requirement is below the existing fleet harness binary's requirement.
 - The immutable shared release is `/x/eng/apex/fleet/extensions/langsmith-grok/releases/<version>`; `current` selects the release for new launches.
-- Each launch checks the release manifest and copies the executable and handler into `/var/tmp/apex-langsmith-grok-${UID}/releases/<version>`. These are real private copies, not mutable shared-file symlinks. Directories are owner-only and files are checksummed. Existing verified copies remain usable if the shared source file is edited accidentally.
-- `managed_config.toml` adds command hooks for all 15 canonical events. Personal configuration, personal hooks, Cognee, language servers, and MCP definitions are preserved.
+- Each launch checks the release manifest and copies the executable and handler into `/var/tmp/apex-langsmith-grok-${UID}/releases/<version>`. These are real private copies, not mutable shared-file symlinks. Directories are owner-only; executable files must have the expected digest, owner, mode, and single-link metadata. Damaged copies are replaced atomically with fresh verified files. Unsafe directories or links are preserved and a fresh private location is selected instead. Code and state stay host-local rather than on NFS home directories.
+- A private release receipt and last-good record allow a previously verified copy to run when the shared selection, manifest, or source is temporarily unavailable. Records are strictly parsed without evaluating shell text. Recovery requires at least one intact trusted source or previously verified private copy.
+- `managed_config.toml` adds command hooks for all 15 canonical events. Personal configuration and hooks, passive Cognee memory, language servers, and all 19 fleet MCP definitions are preserved. Legacy Cognee MCP names and manual memory skills are excluded separately.
 - Uploads are pinned to **`https://langsmith.ai.eng.netapp.com/api/v1`**, project **`ApeXAI`**. The exporter authenticates with `LANGSMITH_API_KEY`; it has no public destination or replicas. Redirects and requests outside the private API are rejected.
 - The hook exporter sends `Langsmith-Agent-Id: apexai` and `Langsmith-Agent-Environment: scs`. This does not change native OpenTelemetry headers.
 - Credentials remain in process memory. Capture files contain redacted content, never exporter configuration or the API key. Redaction covers known credential environment values, credential fields, and the shared engine's secret patterns; it is not a guarantee that every secret in arbitrary source text can be recognized. Prompt, final-answer, and tool content are intentionally sent to the private project.
@@ -34,7 +35,9 @@ The harness does **not** persist its per-response model-call boundaries in `upda
 
 ## Failure handling and limits
 
-Hooks capture to private host-local files and wake a detached copy of the executable. Network delivery is outside the synchronous hook path. The handler drains inactive input, suppresses stdout/stderr, and returns success on telemetry failure. Managed command timeout is five seconds. Native tracing is unaffected when hooks are disabled or unavailable.
+Hooks capture to private host-local files and wake a detached copy of the executable. Network delivery is outside the synchronous hook path. The managed command runs the copied handler through Bash with a three-second deadline and a half-second kill grace, suppresses stdout/stderr, drains remaining input independently, and returns success even if the handler is missing, altered, exits early, or hangs. The native hook deadline remains five seconds.
+
+Optional hydration runs in an isolated subprocess with a ten-second deadline. Only a complete, explicitly allowed environment handoff activates the hooks. Missing or malformed bootstrap code, failed hydration, and inherited activation cannot terminate or replace the harness. Native tracing is unaffected when hooks are disabled or unavailable.
 
 - Hook input: at most 2 MiB; individual content strings: 128 KiB; content arrays: 2,048 items, with omission markers.
 - Transcript reconstruction: at most the last 32 MiB, with truncation metadata; incomplete JSONL cannot establish completion.
@@ -42,7 +45,7 @@ Hooks capture to private host-local files and wake a detached copy of the execut
 - The shared engine's existing delivery bounds are **500 queued captures and six hours of source age**. Delivery after longer outages or unusually large individual turns is not guaranteed.
 - Subagent reverse lookup: at most 32 execution bindings and 1 MiB per child; older bindings may be evicted for the byte budget. Child linkage waits at most 750 ms for asynchronous publication before marking unavailable ancestry unresolved.
 - Inactive hook state, subagent lookup, finalization caches, and status receipts expire after seven days during launch recovery. Pending delivery is never removed by this hook-level cleanup. Unexpected files, links, permissive paths, and busy writers are skipped or rejected.
-- Launch recovery is attempted at most once every ten minutes per user and host. Worker lifetime is bounded. Subsequent hooks and launches recover saved work after a failed wake or temporary delivery failure.
+- Successful launch-recovery scheduling is recorded at most once every ten minutes per user and host under a private nonblocking lock. Future-dated or unsafe stamps do not suppress recovery, and failed scheduling is not stamped. Scheduling has a two-second deadline and one-second kill grace; worker lifetime is also bounded. Subsequent hooks and launches recover saved work after a failed wake or temporary delivery failure.
 - Old copied releases are retained because an already-running harness can still reference them. Operators may remove an obsolete copy only after the associated sessions have exited.
 - A changed destination credential has a distinct storage identity; a worker cannot deliver saved content using mismatched credentials.
 
@@ -60,6 +63,9 @@ pnpm test
 pnpm build
 cd ../../../..
 python3.11 deploy/apexai/tests/langsmith_test.py
+python3.11 deploy/apexai/tests/langsmith_hydrator_test.py
+python3.11 deploy/apexai/tests/optional_hooks_test.py
+python3.11 deploy/apexai/tests/cognee_test.py
 bash deploy/apexai/tests/launcher_test.sh
 bash deploy/apexai/tests/config_test.sh
 python3 deploy/apexai/tests/home_compat_test.py

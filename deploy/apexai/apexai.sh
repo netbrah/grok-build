@@ -280,13 +280,57 @@ _apx_prepare_lsp_link() {
 _apx_prepare_lsp_link || true
 unset -f _apx_prepare_lsp_link
 
-# Cognee session memory (on by default; APEXAI_COGNEE=0 disables); see cognee/cognee.sh.
-if [[ -r "$_apx_root/cognee/cognee.sh" ]]; then
-    # shellcheck source=deploy/apexai/cognee/cognee.sh
-    source "$_apx_root/cognee/cognee.sh"
-    _apx_cognee_hydrate || true
-    unset -f _apx_cognee_hydrate _apx_cognee_link
-fi
+# Optional bootstraps run with a deadline and return only explicitly allowed exports.
+_apx_optional_hydrate() {
+    local component=$1 function=$2 deadline=$3 library name index
+    shift 3
+    local -a names=("$@") values=()
+    library="$_apx_root/$component/$component.sh"
+    [[ -r "$library" ]] && command -v timeout >/dev/null 2>&1 || return 0
+    mapfile -d '' -t values < <(
+        timeout --kill-after=0.5s "${deadline}s" bash -c '
+            set +x
+            set -u
+            umask 077
+            _apx_root=$1
+            library=$2
+            function=$3
+            shift 3
+            {
+                source "$library" || exit 1
+                declare -F "$function" >/dev/null || exit 1
+                "$function" || exit 1
+            } >/dev/null 2>&1
+            printf "%s\0" apexai-bootstrap-v1
+            for name; do
+                printf "%s\0%s\0" "$name" "${!name-}"
+            done
+            printf "%s\0" complete
+        ' bootstrap "$_apx_root" "$library" "$function" "${names[@]}" 2>/dev/null
+    )
+    (( ${#values[@]} == 2 * ${#names[@]} + 2 )) || return 0
+    [[ "${values[0]}" == apexai-bootstrap-v1 && "${values[-1]}" == complete ]] || return 0
+    for index in "${!names[@]}"; do
+        [[ "${values[2 * index + 1]}" == "${names[index]}" ]] || return 0
+    done
+    for index in "${!names[@]}"; do
+        name=${names[index]}
+        export "$name=${values[2 * index + 2]}"
+    done
+} 2>/dev/null
+
+# Cognee is passive session memory only; stale inherited activation is never reused.
+unset APEXAI_COGNEE_ACTIVE APEXAI_COGNEE_RELEASE_DIR APEXAI_COGNEE_HOOK COGNEE_BASE_URL COGNEE_API_KEY COGNEE_FLEET_API_KEY
+_apx_optional_hydrate cognee _apx_cognee_hydrate 12 \
+    APEXAI_COGNEE_ACTIVE APEXAI_COGNEE_RELEASE_DIR APEXAI_COGNEE_HOOK COGNEE_BASE_URL COGNEE_API_KEY \
+    APEX_COGNEE_DATASET APEX_COGNEE_IMPROVE_EVERY APEX_COGNEE_BIN APEX_COGNEE_ROOT \
+    COGNEE_AUTO_IMPROVE_EVERY COGNEE_PLUGIN_STATE_DIR COGNEE_PLUGIN_SHARED_ROOT \
+    DATA_ROOT_DIRECTORY SYSTEM_ROOT_DIRECTORY CACHE_ROOT_DIRECTORY RELATIONAL_DB_URL \
+    GRAPH_DATABASE_PROVIDER GRAPH_FILE_PATH VECTOR_DB_PROVIDER VECTOR_DB_URL \
+    COGNEE_SESSION_STORE COGNEE_SESSION_DIR LLM_PROVIDER LLM_ENDPOINT LLM_MODEL LLM_API_KEY \
+    EMBEDDING_PROVIDER EMBEDDING_ENDPOINT EMBEDDING_MODEL_NAME EMBEDDING_DIMENSIONS EMBEDDING_API_KEY \
+    DEFAULT_USER_EMAIL COGNEE_RESPONSES_CLIENT_ENABLED COGNEE_MANAGED_ENDPOINT COGNEE_CODE_AUTOINDEX \
+    COGNEE_HTTP_API_KEY_FILE COGNEE_HTTP_READY_FILE COGNEE_SESSION_PREFIX COGNEE_FLEET_API_KEY_FILE
 
 # Apply LangSmith settings after all credential hydration.
 if [[ -n "${LANGSMITH_API_KEY:-}" ]]; then
@@ -298,11 +342,10 @@ if [[ -n "${LANGSMITH_API_KEY:-}" ]]; then
 fi
 
 # Standalone LangSmith coding-agent hooks; native tracing above stays enabled.
-if [[ -r "$_apx_root/langsmith/langsmith.sh" ]]; then
-    # shellcheck source=deploy/apexai/langsmith/langsmith.sh
-    source "$_apx_root/langsmith/langsmith.sh"
-    _apx_langsmith_hydrate || true
-    unset -f _apx_langsmith_hydrate _apx_langsmith_private_dir _apx_langsmith_copy
-fi
+unset APEXAI_LANGSMITH_ACTIVE APEXAI_LANGSMITH_BIN APEXAI_LANGSMITH_ROOT
+export APEXAI_LANGSMITH_HOOK="$_apx_root/langsmith/hook.sh"
+_apx_optional_hydrate langsmith _apx_langsmith_hydrate 10 \
+    APEXAI_LANGSMITH_ACTIVE APEXAI_LANGSMITH_BIN APEXAI_LANGSMITH_HOOK APEXAI_LANGSMITH_ROOT
+unset -f _apx_optional_hydrate
 
 exec "$_apx_binary" "$@"
