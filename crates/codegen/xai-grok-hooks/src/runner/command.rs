@@ -2225,6 +2225,191 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn managed_langsmith_hooks_preflight_in_empty_env() {
+        const CHILD_ENV: &str = "GROK_HOOKS_LANGSMITH_PREFLIGHT_CHILD";
+        const TEST_NAME: &str =
+            "runner::command::tests::managed_langsmith_hooks_preflight_in_empty_env";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            // Isolate the scanner from ambient variables without mutating other tests' environment.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST_NAME, "--nocapture"])
+                .env_clear()
+                .env(CHILD_ENV, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "empty-environment preflight failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+        assert_eq!(std::env::vars_os().count(), 1);
+
+        let source: toml::Value = toml::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../deploy/apexai/managed_config.toml"
+        )))
+        .unwrap();
+        let hooks = crate::config::HooksMap::from_toml_value(source["hooks"].clone()).unwrap();
+        let events = [
+            "SessionStart",
+            "UserPromptSubmit",
+            "PreToolUse",
+            "PostToolUse",
+            "PostToolUseFailure",
+            "PermissionDenied",
+            "Stop",
+            "StopFailure",
+            "StopCancelled",
+            "Notification",
+            "SubagentStart",
+            "SubagentStop",
+            "PreCompact",
+            "PostCompact",
+            "SessionEnd",
+        ];
+        assert!(hooks.skipped_events.is_empty());
+        assert_eq!(hooks.events.len(), events.len());
+        let bash_env = [
+            "BASHPID",
+            "PPID",
+            "UID",
+            "pid",
+            "group",
+            "state",
+            "hook_group",
+            "hook_session",
+            "snapshot",
+            "hook_pid",
+        ]
+        .into_iter()
+        .map(|name| (name.to_string(), format!("unexpected-{name}")))
+        .collect();
+        let mut unresolved = Vec::new();
+        for event in events {
+            let groups = &hooks.events[&crate::event::HookEventName::parse_key(event).unwrap()];
+            assert_eq!(groups.len(), 1, "{event}");
+            assert_eq!(groups[0].hooks.len(), 1, "{event}");
+            let handler = &groups[0].hooks[0];
+            assert_eq!(handler.handler_type, "command", "{event}");
+            assert!(handler.env.is_empty(), "{event}: no preflight env bypass");
+            let command = handler.command.as_deref().unwrap();
+            assert!(command.contains("APEXAI_LANGSMITH_HOOK"), "{event}");
+            assert!(command.contains("apex-langsmith-guard"), "{event}");
+            assert!(
+                crate::env_expand::expand_env_vars_with_extra(command, &bash_env) == command,
+                "{event}: config load must defer Bash-owned variables",
+            );
+            let missing = find_unresolved_env_vars(command, &handler.env);
+            if !missing.is_empty() {
+                unresolved.push((event, missing));
+            }
+        }
+
+        let required = r#"bash -- "${APEXAI_LANGSMITH_HOOK}" "${APEXAI_LANGSMITH_BIN}""#;
+        assert_eq!(
+            find_unresolved_env_vars(required, &std::collections::HashMap::new()),
+            ["APEXAI_LANGSMITH_BIN", "APEXAI_LANGSMITH_HOOK"],
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (result, _, _) = runtime.block_on(run_command_hook(
+            &make_shell_spec(required),
+            &make_envelope(),
+            &make_ctx(),
+            GateKind::Observe,
+        ));
+        assert!(matches!(
+            result,
+            HookRunnerResult::Failed(reason)
+                if reason == "hook not executed: required env var(s) not set: ${APEXAI_LANGSMITH_BIN}, ${APEXAI_LANGSMITH_HOOK}"
+        ));
+        assert!(
+            unresolved.is_empty(),
+            "managed LangSmith commands require non-environment variables: {unresolved:?}",
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn managed_langsmith_hook_executes_after_config_load() {
+        const CHILD_ENV: &str = "GROK_HOOKS_LANGSMITH_EXECUTION_CHILD";
+        const TEST_NAME: &str =
+            "runner::command::tests::managed_langsmith_hook_executes_after_config_load";
+        const MARKER: &str = "langsmith-preflight-marker";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let tmp = tempfile::tempdir().unwrap();
+            let handler = tmp.path().join("handler.sh");
+            std::fs::write(
+                &handler,
+                "/bin/cat >/dev/null\n: > \"$GROK_WORKSPACE_ROOT/langsmith-preflight-marker\"\n",
+            )
+            .unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST_NAME, "--nocapture"])
+                .env_clear()
+                .env(CHILD_ENV, "1")
+                .env("APEXAI_LANGSMITH_HOOK", &handler)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "loaded hook execution failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            assert!(tmp.path().join(MARKER).is_file(), "handler did not run");
+            return;
+        }
+        assert_eq!(std::env::vars_os().count(), 2);
+        let handler = std::path::PathBuf::from(std::env::var_os("APEXAI_LANGSMITH_HOOK").unwrap());
+        let workspace = handler.parent().unwrap().to_str().unwrap();
+        let source: toml::Value = toml::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../../deploy/apexai/managed_config.toml"
+        )))
+        .unwrap();
+        let layer = xai_grok_config::HookConfigLayer::new(
+            crate::config::HookProvenance::Managed,
+            "managed/environment",
+            source["hooks"].clone(),
+        );
+        let (specs, errors) =
+            crate::config::parse_hooks_from_config_layers(std::slice::from_ref(&layer));
+        assert!(errors.is_empty(), "{errors:?}");
+        let spec = specs
+            .iter()
+            .find(|spec| spec.event == crate::event::HookEventName::SessionStart)
+            .unwrap();
+        assert!(spec.extra_env.is_empty());
+        assert_eq!(spec.timeout_ms, 5000);
+        assert_eq!(
+            spec.command.as_ref().unwrap().to_str(),
+            spec.command_raw.as_deref(),
+        );
+        let ctx = RunContext {
+            workspace_root: workspace,
+            ..make_ctx()
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (result, _, _) = runtime.block_on(run_command_hook(
+            spec,
+            &make_envelope(),
+            &ctx,
+            GateKind::Observe,
+        ));
+        assert!(matches!(result, HookRunnerResult::Success), "{result:?}");
+    }
+
+    #[test]
     fn find_unresolved_detects_and_dedups() {
         let mut env = std::collections::HashMap::new();
         env.insert("KNOWN".to_string(), "x".to_string());

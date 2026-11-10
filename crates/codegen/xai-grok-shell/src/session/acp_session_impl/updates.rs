@@ -454,7 +454,8 @@ impl SessionActor {
     }
     /// Emit a notification that has come out of the high-frequency streaming path (after the `ReplayBuffer` has decided to flush it).
     /// ACP (`AgentMessageChunk`, `AgentThoughtChunk`) delegates to `emit_notification_direct` (persists and forwards to the gateway).
-    /// xAI (`ToolCallDeltaChunk`) inlines a gateway forward as `ExtNotification` only, with no persistence and no hook dispatch.
+    /// xAI response usage persists without provider payloads; other xAI updates only forward to the gateway.
+    /// Buffered emission never dispatches hooks.
     pub(super) async fn emit_buffered(&self, notification: SessionNotification) {
         match notification {
             SessionNotification::Acp(n) => {
@@ -462,6 +463,35 @@ impl SessionActor {
             }
             SessionNotification::Xai(n) => {
                 self.log_outbound_xai_buffered(&n);
+                if let XaiSessionUpdate::ResponseCompleted {
+                    model,
+                    elapsed_ms,
+                    cost_usd_ticks,
+                    usage,
+                    ..
+                } = &n.update
+                {
+                    let persisted = XaiSessionNotification {
+                        session_id: n.session_id.clone(),
+                        update: XaiSessionUpdate::ResponseCompleted {
+                            model: model.clone(),
+                            elapsed_ms: *elapsed_ms,
+                            cost_usd_ticks: *cost_usd_ticks,
+                            usage: usage.clone(),
+                            message_id: None,
+                            stop_reason: None,
+                            signature: None,
+                            stop_sequence: None,
+                        },
+                        meta: n.meta.clone(),
+                    };
+                    let _ = self
+                        .notifications
+                        .persistence_tx
+                        .send(PersistenceMsg::Update(
+                            crate::session::storage::SessionUpdate::Xai(Box::new(persisted)),
+                        ));
+                }
                 if self
                     .notifications
                     .gateway_enabled
@@ -1190,6 +1220,178 @@ impl SessionActor {
             self.dispatch_notification_hook(&notification_type, message, title, level)
                 .await;
         }
+    }
+}
+#[cfg(test)]
+mod response_completed_persistence_tests {
+    use super::*;
+
+    fn response_update() -> XaiSessionUpdate {
+        XaiSessionUpdate::ResponseCompleted {
+            model: Some("synthetic-model".into()),
+            elapsed_ms: Some(25),
+            cost_usd_ticks: Some(12345),
+            message_id: Some("synthetic-message".into()),
+            stop_reason: Some("end_turn".into()),
+            usage: Some(crate::extensions::notification::ResponseUsage {
+                input_tokens: 10,
+                output_tokens: 8,
+                cache_read_input_tokens: 3,
+                cache_creation_input_tokens: 2,
+                reasoning_tokens: 4,
+            }),
+            signature: Some("synthetic-encrypted-signature".into()),
+            stop_sequence: Some("synthetic-stop-sequence".into()),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn response_usage_persists_after_fifo_drain_without_provider_payloads() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (gateway_tx, _gateway_rx) = tokio::sync::mpsc::unbounded_channel();
+                let (persistence_tx, mut persistence_rx) = tokio::sync::mpsc::unbounded_channel();
+                let (actor, mut event_rx) = super::support::create_test_actor_ex(
+                    0,
+                    256_000,
+                    85,
+                    gateway_tx,
+                    persistence_tx,
+                )
+                .await;
+                *actor.current_prompt_id.lock().unwrap() = Some("synthetic-prompt".into());
+                actor
+                    .send_update(
+                        acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                            acp::ContentBlock::Text(acp::TextContent::new("synthetic-before")),
+                        )),
+                        None,
+                    )
+                    .await;
+                actor.send_buffered_xai_update(response_update()).await;
+                actor
+                    .send_update(
+                        acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                            acp::ContentBlock::Text(acp::TextContent::new("synthetic-after")),
+                        )),
+                        None,
+                    )
+                    .await;
+                assert!(persistence_rx.try_recv().is_err());
+                let mut replay = crate::agent::update_chunk_merge::ReplayBuffer::new(
+                    actor.buffering_settings.clone(),
+                );
+                while let Ok(SessionEvent::Notification(notification)) = event_rx.try_recv() {
+                    if let Some((primary, secondary)) = replay.consume_chunk(notification) {
+                        actor.emit_buffered(primary).await;
+                        if let Some(secondary) = secondary {
+                            actor.emit_buffered(secondary).await;
+                        }
+                    }
+                }
+                if let Some(notification) = replay.flush() {
+                    actor.emit_buffered(notification).await;
+                }
+                let mut updates = Vec::new();
+                while let Ok(message) = persistence_rx.try_recv() {
+                    if let PersistenceMsg::Update(update) = message {
+                        updates.push(update);
+                    }
+                }
+                assert_eq!(
+                    updates.len(),
+                    3,
+                    "both chunks and their response boundary persist"
+                );
+                assert!(matches!(
+                    updates[0],
+                    crate::session::storage::SessionUpdate::Acp(_)
+                ));
+                assert!(matches!(
+                    updates[2],
+                    crate::session::storage::SessionUpdate::Acp(_)
+                ));
+                let crate::session::storage::SessionUpdate::Xai(response) = &updates[1] else {
+                    panic!("response boundary must remain between its surrounding chunks");
+                };
+                let value = serde_json::to_value(response).unwrap();
+                assert_eq!(value["update"]["model"], "synthetic-model");
+                assert_eq!(value["update"]["elapsed_ms"], 25);
+                assert_eq!(value["update"]["cost_usd_ticks"], 12345);
+                assert_eq!(value["update"]["usage"]["input_tokens"], 10);
+                assert_eq!(value["update"]["usage"]["output_tokens"], 8);
+                assert_eq!(value["update"]["usage"]["cache_read_input_tokens"], 3);
+                assert_eq!(value["update"]["usage"]["cache_creation_input_tokens"], 2);
+                assert_eq!(value["update"]["usage"]["reasoning_tokens"], 4);
+                for name in ["message_id", "stop_reason", "signature", "stop_sequence"] {
+                    assert!(
+                        value["update"].get(name).is_none(),
+                        "provider payload is live-only"
+                    );
+                }
+                assert_eq!(value["_meta"]["promptId"], "synthetic-prompt");
+                let sequences: Vec<_> = updates
+                    .iter()
+                    .map(|update| {
+                        let value = match update {
+                            crate::session::storage::SessionUpdate::Acp(value) => {
+                                serde_json::to_value(value).unwrap()
+                            }
+                            crate::session::storage::SessionUpdate::Xai(value) => {
+                                serde_json::to_value(value).unwrap()
+                            }
+                        };
+                        value["_meta"]["eventId"]
+                            .as_str()
+                            .unwrap()
+                            .rsplit('-')
+                            .next()
+                            .unwrap()
+                            .parse::<u64>()
+                            .unwrap()
+                    })
+                    .collect();
+                assert!(sequences.windows(2).all(|pair| pair[0] < pair[1]));
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn response_gateway_payload_is_unchanged_and_other_xai_chunks_are_live_only() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (gateway_tx, mut gateway_rx) = tokio::sync::mpsc::unbounded_channel();
+                let (persistence_tx, mut persistence_rx) = tokio::sync::mpsc::unbounded_channel();
+                let actor = super::support::create_test_actor(
+                    0, 256_000, 85, gateway_tx, persistence_tx,
+                )
+                .await;
+                actor.notifications.gateway_enabled.store(true, std::sync::atomic::Ordering::Relaxed);
+                let response = XaiSessionNotification {
+                    session_id: actor.session_info.id.clone(),
+                    update: response_update(),
+                    meta: Some(serde_json::json!({"eventId": "test-actor-17", "promptId": "synthetic-prompt"})),
+                };
+                let expected = serde_json::to_value(&response).unwrap();
+                actor.emit_buffered(response.into()).await;
+                let xai_acp_lib::AcpClientMessage::ExtNotification(message) = gateway_rx.try_recv().unwrap() else {
+                    panic!("response still forwards through the existing extension notification");
+                };
+                let actual: serde_json::Value = serde_json::from_str(message.request.params.get()).unwrap();
+                assert_eq!(actual, expected);
+                assert!(matches!(persistence_rx.try_recv(), Ok(PersistenceMsg::Update(crate::session::storage::SessionUpdate::Xai(_)))));
+                assert!(persistence_rx.try_recv().is_err());
+                actor
+                    .emit_buffered(XaiSessionNotification {
+                        session_id: actor.session_info.id.clone(),
+                        update: XaiSessionUpdate::ReasoningCompleted { signature: Some("synthetic-private-signature".into()) },
+                        meta: None,
+                    }.into())
+                    .await;
+                assert!(matches!(gateway_rx.try_recv(), Ok(xai_acp_lib::AcpClientMessage::ExtNotification(_))));
+                assert!(persistence_rx.try_recv().is_err(), "other live-only xAI boundaries stay unpersisted");
+            })
+            .await;
     }
 }
 #[cfg(test)]
