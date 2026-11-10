@@ -297,4 +297,12 @@ if [[ -n "${LANGSMITH_API_KEY:-}" ]]; then
     export OTEL_EXPORTER_OTLP_HEADERS="x-api-key=$LANGSMITH_API_KEY,Langsmith-Project=ApeXAI,Langsmith-Agent-Id=apexai,Langsmith-Agent-Environment=local"
 fi
 
+# Standalone LangSmith coding-agent hooks; native tracing above stays enabled.
+if [[ -r "$_apx_root/langsmith/langsmith.sh" ]]; then
+    # shellcheck source=deploy/apexai/langsmith/langsmith.sh
+    source "$_apx_root/langsmith/langsmith.sh"
+    _apx_langsmith_hydrate || true
+    unset -f _apx_langsmith_hydrate _apx_langsmith_private_dir _apx_langsmith_copy
+fi
+
 exec "$_apx_binary" "$@"

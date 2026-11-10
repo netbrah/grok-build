@@ -250,3 +250,36 @@ remote_compaction_v2 = true
 multi_agent_v2 = true
 # Start language servers from $GROK_HOME/lsp.json (linked by apexai.sh to lsp/lsp.json).
 lsp_tools = true
+
+# Additive telemetry hooks use a private, checksummed standalone release copied at launch.
+# Missing credentials or an opted-out launcher leave the fallback handler inert.
+[[hooks.SessionStart]]
+hooks = [{ type = "command", command = '"${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}"', timeout = 5 }]
+[[hooks.UserPromptSubmit]]
+hooks = [{ type = "command", command = '"${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}"', timeout = 5 }]
+[[hooks.PreToolUse]]
+hooks = [{ type = "command", command = '"${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}"', timeout = 5 }]
+[[hooks.PostToolUse]]
+hooks = [{ type = "command", command = '"${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}"', timeout = 5 }]
+[[hooks.PostToolUseFailure]]
+hooks = [{ type = "command", command = '"${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}"', timeout = 5 }]
+[[hooks.PermissionDenied]]
+hooks = [{ type = "command", command = '"${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}"', timeout = 5 }]
+[[hooks.Stop]]
+hooks = [{ type = "command", command = '"${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}"', timeout = 5 }]
+[[hooks.StopFailure]]
+hooks = [{ type = "command", command = '"${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}"', timeout = 5 }]
+[[hooks.StopCancelled]]
+hooks = [{ type = "command", command = '"${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}"', timeout = 5 }]
+[[hooks.Notification]]
+hooks = [{ type = "command", command = '"${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}"', timeout = 5 }]
+[[hooks.SubagentStart]]
+hooks = [{ type = "command", command = '"${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}"', timeout = 5 }]
+[[hooks.SubagentStop]]
+hooks = [{ type = "command", command = '"${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}"', timeout = 5 }]
+[[hooks.PreCompact]]
+hooks = [{ type = "command", command = '"${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}"', timeout = 5 }]
+[[hooks.PostCompact]]
+hooks = [{ type = "command", command = '"${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}"', timeout = 5 }]
+[[hooks.SessionEnd]]
+hooks = [{ type = "command", command = '"${APEXAI_LANGSMITH_HOOK:-/x/eng/apex/apexai/langsmith/hook.sh}"', timeout = 5 }]
