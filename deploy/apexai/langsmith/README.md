@@ -1,0 +1,79 @@
+# Fleet LangSmith hooks for Grok
+
+The fleet launcher enables these hooks automatically when the shared credential decoder supplies `LANGSMITH_API_KEY`. Users do not install Node, Bun, packages, hooks, or personal configuration. Native OpenTelemetry tracing configuration and the existing harness binary remain unchanged.
+
+## Runtime and destination
+
+- The release contains a standalone **Bun 1.3.2 Linux x64 baseline** executable. It requires normal Linux system libraries, not a JavaScript runtime installation. Its GLIBC requirement is below the existing fleet harness binary's requirement.
+- The immutable shared release is `/x/eng/apex/fleet/extensions/langsmith-grok/releases/<version>`; `current` selects the release for new launches.
+- Each launch checks the release manifest and copies the executable and handler into `/var/tmp/apex-langsmith-grok-${UID}/releases/<version>`. These are real private copies, not mutable shared-file symlinks. Directories are owner-only and files are checksummed. Existing verified copies remain usable if the shared source file is edited accidentally.
+- `managed_config.toml` adds command hooks for all 15 canonical events. Personal configuration, personal hooks, Cognee, language servers, and MCP definitions are preserved.
+- Uploads are pinned to **`https://langsmith.ai.eng.netapp.com/api/v1`**, project **`ApeXAI`**. The exporter authenticates with `LANGSMITH_API_KEY`; it has no public destination or replicas. Redirects and requests outside the private API are rejected.
+- The hook exporter sends `Langsmith-Agent-Id: apexai` and `Langsmith-Agent-Environment: scs`. This does not change native OpenTelemetry headers.
+- Credentials remain in process memory. Capture files contain redacted content, never exporter configuration or the API key. Redaction covers known credential environment values, credential fields, and the shared engine's secret patterns; it is not a guarantee that every secret in arbitrary source text can be recognized. Prompt, final-answer, and tool content are intentionally sent to the private project.
+
+The launcher sets `APEXAI_LANGSMITH_BIN`, `APEXAI_LANGSMITH_HOOK`, `APEXAI_LANGSMITH_ROOT`, and `APEXAI_LANGSMITH_ACTIVE` for its child process. Their defaults require no user configuration. `APEXAI_LANGSMITH_EXTENSION_ROOT` and `APEXAI_LANGSMITH_LOCAL_ROOT` are test overrides.
+
+## Trace contents and fidelity
+
+Each prompt becomes an `APEXAI` chain with readable inputs and final outputs. Tools retain their actual names and tool-call IDs. Subagent chains retain their true session IDs and nest under the initiating parent prompt; named agent reuse receives a new prompt run, not a fabricated new child identity. Owned durable `SubagentSpawned` records supply the parent prompt and execution attempt, including when fresh subagent summaries omit ancestry. The background worker reconciles start records after Grok returns from its hook and persists them. Owned native subagent metadata identifies the expected execution attempt, preventing a prior wake from satisfying that work. Private reverse lookup retains bounded spawn-time bindings, and child hooks briefly retry asynchronous start publication; continuation prompts may share a proven attempt. Missing authoritative parent links are explicitly marked unresolved rather than inferred from ordinary forks. Compaction and lifecycle observations are recorded explicitly.
+
+Managed events are:
+
+```
+SessionStart       UserPromptSubmit   PreToolUse
+PostToolUse        PostToolUseFailure PermissionDenied
+Stop               StopFailure       StopCancelled
+Notification       SubagentStart     SubagentStop
+PreCompact         PostCompact       SessionEnd
+```
+
+`SubagentEnd` is accepted as an alias but is not registered a second time. Stop and SubagentStop are repeatable gates. They do not establish completion. Their provisional assistant text remains on the hook observation; root output updates wait for durable completion because the private batch API requires an end time on patches. A detached worker waits briefly for the transcript flush and finalizes only from the owning prompt's durable `TurnCompleted` record. Missing terminal tool or compaction records are marked unresolved, not successful. Cached finalization repairs closure state after interrupted publication.
+
+The harness does **not** persist its per-response model-call boundaries in `updates.jsonl`. These hooks therefore do not invent LLM spans or per-call usage. Durable prompt usage is retained as aggregate metadata, including its incompleteness markers; it is not presented as separately billable model-call usage. Keep native tracing for the additional event detail.
+
+## Failure handling and limits
+
+Hooks capture to private host-local files and wake a detached copy of the executable. Network delivery is outside the synchronous hook path. The handler drains inactive input, suppresses stdout/stderr, and returns success on telemetry failure. Managed command timeout is five seconds. Native tracing is unaffected when hooks are disabled or unavailable.
+
+- Hook input: at most 2 MiB; individual content strings: 128 KiB; content arrays: 2,048 items, with omission markers.
+- Transcript reconstruction: at most the last 32 MiB, with truncation metadata; incomplete JSONL cannot establish completion.
+- Adapter state: at most 16 MiB. Ordinarily the latest 16 closed turns are retained; more closed history may be evicted for the byte budget. Open turns are never silently evicted, and an oversized update leaves the previous readable state intact. Turn numbering remains monotonic.
+- The shared engine's existing delivery bounds are **500 queued captures and six hours of source age**. Delivery after longer outages or unusually large individual turns is not guaranteed.
+- Subagent reverse lookup: at most 32 execution bindings and 1 MiB per child; older bindings may be evicted for the byte budget. Child linkage waits at most 750 ms for asynchronous publication before marking unavailable ancestry unresolved.
+- Inactive hook state, subagent lookup, finalization caches, and status receipts expire after seven days during launch recovery. Pending delivery is never removed by this hook-level cleanup. Unexpected files, links, permissive paths, and busy writers are skipped or rejected.
+- Launch recovery is attempted at most once every ten minutes per user and host. Worker lifetime is bounded. Subsequent hooks and launches recover saved work after a failed wake or temporary delivery failure.
+- Old copied releases are retained because an already-running harness can still reference them. Operators may remove an obsolete copy only after the associated sessions have exited.
+- A changed destination credential has a distinct storage identity; a worker cannot deliver saved content using mismatched credentials.
+
+Disable only the new hooks for a launch with `APEXAI_LANGSMITH_HOOKS=0`. `LANGSMITH_TRACING=false` also disables them. Neither switch removes or rewrites personal settings.
+
+## Build and test
+
+Build on the fleet build host with Node 22 and pnpm; developer machines need neither tool:
+
+```bash
+cd deploy/apexai/langsmith/engine
+pnpm install --frozen-lockfile --ignore-scripts --registry=https://npm.repo.eng.netapp.com/
+pnpm check
+pnpm test
+pnpm build
+cd ../../../..
+python3.11 deploy/apexai/tests/langsmith_test.py
+bash deploy/apexai/tests/launcher_test.sh
+bash deploy/apexai/tests/config_test.sh
+python3 deploy/apexai/tests/home_compat_test.py
+```
+
+`dist/` is a build artifact, not committed source. `SHA256SUMS` and `build-provenance.json` identify the compiled binary, bundle, handler, licenses, source commit, compiler, and supplied archive. Commit the scoped source before the final release build so the provenance names the actual source commit. Rebuild from the same approved worktree.
+
+The engine is vendored from `@langchain/plugins-base` 0.6.2 at upstream commit `d55ede3ed4d01b9ad6a8a3f20c4f405374a5b18f`. Its MIT license and original file digests are retained. The only vendor code changes extend the integration metadata contract with `grok`. Bun's pinned upstream runtime license notice and dependency notices accompany the release. The bundled JavaScript is included so it can be recompiled with a modified Bun runtime using `bun build --compile --target=bun-linux-x64-baseline --define LS_COMPILED_BINARY=true hook-engine.mjs`.
+
+## Publish, verify, and roll back
+
+1. Back up the live launcher and managed configuration, preserving their modes. Record the current native binary digest and current hook release, if any.
+2. Copy the complete checksummed `dist/` artifact into a new, uniquely named shared release. Verify every digest. Make the release read-only; never overwrite an existing release.
+3. Install the matching `langsmith.sh` and `hook.sh` beside the fleet launcher. Add only the source commit's hook stanzas to the current managed configuration, preserving every existing fleet section and hook. Verify the resulting configuration with the harness parser. Atomically select the new `current` symlink and replace the configuration and matching launcher. The inactive fallback handler makes configuration-first activation safe.
+4. Run a fresh headless harness as `svc-apex` in a controlled workspace. Verify private copied files, no installed Node/Bun requirement, readable root/tool traces, final completion, subagent nesting, and unchanged native binary and exporter settings. Query only controlled trace IDs; never dump decoded credentials or raw production traces.
+
+For immediate rollback, restore the backed-up launcher and managed configuration atomically. New launches then use the previous behavior. If only the hook release is being rolled back, atomically point `current` at the previous immutable release. Retain the new release and private copies until its running sessions have exited. The native harness binary and native OpenTelemetry environment do not need to be changed.
