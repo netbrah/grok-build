@@ -29,6 +29,8 @@ from pathlib import Path
 KEY_MIN_BYTES = 32
 KEY_LIMIT = 4096
 READY_LIMIT = 64 * 1024
+LEGACY_EXISTING_SHA256 = "87d68c608f49e422fbbc6d5a54da288071ccbd77c3dbd74b30345179e54b2518"
+MANAGED_RELEASES_ROOT = Path("/x/eng/apex/fleet/extensions/cognee/releases")
 
 
 class SupervisorError(RuntimeError):
@@ -208,25 +210,41 @@ def _probe(url: str, key: str, timeout: float = 1.5) -> bool:
         return False
 
 
-def _matches_release(document: dict, binary: Path, expected_sha256: str) -> tuple[int, str]:
+def _process_digest(pid: int, *, deadline: float | None = None) -> str:
+    digest = hashlib.sha256()
+    with Path(f"/proc/{pid}/exe").open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            if deadline is not None and time.monotonic() >= deadline:
+                raise SupervisorError("binary verification deadline expired")
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _matches_release(
+    document: dict, binary: Path, expected_sha256: str,
+    *, allow_legacy_existing: bool = False, deadline: float | None = None,
+) -> tuple[int, str]:
     pid, running_path, running_sha256 = _identity(document)
-    if not expected_sha256 or running_sha256.lower() != expected_sha256.lower():
+    running_sha256 = running_sha256.lower()
+    legacy = allow_legacy_existing and running_sha256 == LEGACY_EXISTING_SHA256
+    if not expected_sha256 or (running_sha256 != expected_sha256.lower() and not legacy):
         raise SupervisorError("running server binary digest does not match the release")
-    if running_path != str(binary):
+    if running_path != str(binary) or legacy:
         running = Path(running_path)
         releases = binary.parent.parent.parent
         if binary.parent.name != "bin" or running.parent.name != "bin" or running.name != binary.name:
             raise SupervisorError("running server is outside compatible managed releases")
         try:
-            running.relative_to(releases)
+            relative = running.relative_to(releases)
         except ValueError as error:
             raise SupervisorError("running server is outside compatible managed releases") from error
-        digest = hashlib.sha256()
-        with running.open("rb") as stream:
-            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                digest.update(chunk)
-        if digest.hexdigest() != expected_sha256.lower():
+        if len(relative.parts) != 3 or (legacy and (
+            releases != MANAGED_RELEASES_ROOT or binary.name != "cognee-http-server"
+        )):
+            raise SupervisorError("running server is outside immutable managed releases")
+        if _process_digest(pid, deadline=deadline) != running_sha256:
             raise SupervisorError("compatible server binary digest could not be verified")
+        _identity(document)
     return pid, _validated_url(document.get("url"))
 
 
@@ -295,7 +313,9 @@ def _existing_server(binary: Path, runtime_dir: Path, expected_sha256: str, key:
     for path in (ready_path, backup_path):
         try:
             document = _read_ready(path)
-            pid, url = _matches_release(document, binary, expected_sha256)
+            pid, url = _matches_release(
+                document, binary, expected_sha256, allow_legacy_existing=True, deadline=deadline,
+            )
             if not _process_runtime_matches(pid, runtime_dir):
                 continue
             remaining = deadline - time.monotonic()
