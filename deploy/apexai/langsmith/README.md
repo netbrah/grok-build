@@ -53,6 +53,16 @@ Optional hydration runs in an isolated subprocess with a ten-second deadline. On
 
 Disable only the new hooks for a launch with `APEXAI_LANGSMITH_HOOKS=0`. `LANGSMITH_TRACING=false` also disables them. Neither switch removes or rewrites personal settings.
 
+## Native status-line trace volume
+
+Private native export omits only `status_line.command_run` roots with one explicit Boolean `success=true`, no recorded error, no parent, and no events, links, or dropped diagnostics. The producer marks success only for a clean subprocess exit. Nonzero exits with printed output and capped output keep painting their existing rows, but their diagnostic traces are retained with bounded `error_kind` and OpenTelemetry error status. Missing or ambiguous success markers are retained.
+
+This removes repeated successful display-refresh traces without changing command execution, refresh cadence, aggregate status-line health, or readable hooks. All other native session, model, tool, response, timing and correlation spans remain unchanged. Raw SSE chunk logs are already excluded through `sampling_log=off`.
+
+Set `APEXAI_LANGSMITH_STATUS_COMMAND_TRACES=all` before a short diagnostic launch to restore successful status-command traces. Other values keep the reduced policy. The setting is read once when the private exporter is constructed, so already-running processes retain their existing policy and binary. The reduction applies only to private LangSmith; other exporter authentication and session-metrics guards remain unchanged. `LANGSMITH_TRACING=false` disables both private native export and the readable hooks, while `APEXAI_LANGSMITH_HOOKS=0` disables only the readable hooks. Neither is needed for this targeted reduction.
+
+LangSmith bills root traces with their children counted as one unit. Dropping a child timing span alone is not a demonstrated reduction in billable traces. Use project-level root counts and the granular-usage API to verify results, and distinguish measured counts from estimates during rollout.
+
 ## Build and test
 
 Build on the fleet build host with Node 22 and pnpm; developer machines need neither tool:

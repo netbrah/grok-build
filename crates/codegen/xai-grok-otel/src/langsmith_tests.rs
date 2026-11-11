@@ -345,3 +345,240 @@ fn identity_metadata_rejects_conflicts_and_replaces_forged_aliases() {
     assert_eq!(metadata[0].key.as_str(), "langsmith.metadata.session_id");
     assert_eq!(metadata[0].value, opentelemetry::Value::from("actual-id"));
 }
+
+fn status_span(attributes: Vec<opentelemetry::KeyValue>) -> opentelemetry_sdk::trace::SpanData {
+    let mut span = identity_span(attributes);
+    span.name = "status_line.command_run".into();
+    span.instrumentation_scope = opentelemetry::InstrumentationScope::builder("grok-cli").build();
+    span
+}
+
+#[test]
+fn status_filter_requires_a_unique_typed_success_marker() {
+    use opentelemetry::KeyValue;
+    assert!(is_successful_status_command_root(&status_span(vec![
+        KeyValue::new("success", true)
+    ])));
+    for attributes in [
+        vec![],
+        vec![KeyValue::new("success", false)],
+        vec![KeyValue::new("success", "true")],
+        vec![KeyValue::new("success", 1_i64)],
+        vec![
+            KeyValue::new("success", true),
+            KeyValue::new("success", true),
+        ],
+        vec![
+            KeyValue::new("success", true),
+            KeyValue::new("success", false),
+        ],
+        vec![
+            KeyValue::new("success", true),
+            KeyValue::new("error_kind", "exit"),
+        ],
+    ] {
+        assert!(!is_successful_status_command_root(&status_span(attributes)));
+    }
+}
+
+#[test]
+fn status_filter_preserves_parentage_scopes_and_diagnostics() {
+    use opentelemetry::trace::{Event, Link, SpanContext, SpanId, Status};
+    let success = status_span(vec![opentelemetry::KeyValue::new("success", true)]);
+    let mut variants = vec![];
+    let mut span = success.clone();
+    span.name = "status_line.command_run.child".into();
+    variants.push(span);
+    let mut span = success.clone();
+    span.instrumentation_scope = opentelemetry::InstrumentationScope::builder("foreign").build();
+    variants.push(span);
+    let mut span = success.clone();
+    span.parent_span_id = SpanId::from(1_u64);
+    variants.push(span);
+    let mut span = success.clone();
+    span.parent_span_is_remote = true;
+    variants.push(span);
+    let mut span = success.clone();
+    span.status = Status::error("fixture");
+    variants.push(span);
+    let mut span = success.clone();
+    span.events
+        .events
+        .push(Event::new("diagnostic", span.start_time, vec![], 0));
+    variants.push(span);
+    let mut span = success.clone();
+    span.events.dropped_count = 1;
+    variants.push(span);
+    let mut span = success.clone();
+    span.links
+        .links
+        .push(Link::new(SpanContext::empty_context(), vec![], 0));
+    variants.push(span);
+    let mut span = success.clone();
+    span.links.dropped_count = 1;
+    variants.push(span);
+    let mut span = success;
+    span.dropped_attributes_count = 1;
+    variants.push(span);
+    for span in variants {
+        assert!(!is_successful_status_command_root(&span));
+    }
+}
+
+#[test]
+fn status_command_override_is_explicit_and_narrow() {
+    for value in [
+        None,
+        Some(""),
+        Some("true"),
+        Some("failures"),
+        Some("invalid"),
+    ] {
+        assert!(!include_successful_status_commands(value));
+    }
+    for value in [Some("all"), Some("ALL"), Some(" all ")] {
+        assert!(include_successful_status_commands(value));
+    }
+}
+
+fn status_exporter(client: RecordingClient, include_success: bool) -> LangSmithSpanExporter {
+    let mut exporter = build_exporter(
+        URL,
+        HashMap::from([("x-api-key".into(), KEY.into())]),
+        client,
+    )
+    .unwrap();
+    exporter.include_successful_status_commands = include_success;
+    exporter
+}
+
+#[tokio::test]
+async fn filtered_only_and_empty_batches_do_not_make_http_requests() {
+    use opentelemetry_sdk::trace::SpanExporter as _;
+    let client = RecordingClient::default();
+    let exporter = status_exporter(client.clone(), false);
+    exporter
+        .export(vec![
+            status_span(vec![opentelemetry::KeyValue::new(
+                "success", true
+            )]);
+            64
+        ])
+        .await
+        .unwrap();
+    exporter.export(vec![]).await.unwrap();
+    assert!(client.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn mixed_batch_retains_failures_and_all_nonmatching_evidence() {
+    use opentelemetry::KeyValue;
+    use opentelemetry_sdk::trace::SpanExporter as _;
+    let client = RecordingClient::default();
+    let exporter = status_exporter(client.clone(), false);
+    let mut batch = vec![status_span(vec![KeyValue::new("success", true)])];
+    let mut failure = status_span(vec![
+        KeyValue::new("success", false),
+        KeyValue::new("error_kind", "timed_out"),
+    ]);
+    failure.status = opentelemetry::trace::Status::error("");
+    batch.push(failure);
+    batch.push(status_span(vec![]));
+    let names = [
+        "session",
+        "mcp.tool_call",
+        "mcp.call_attempt",
+        "acp_dispatch",
+        "sampling.stream_decode",
+        "http.create_message_stream",
+        "http.create_message_stream.ttft",
+    ];
+    let secret = format!("sk-{}", "a".repeat(48));
+    for name in names {
+        let mut span = status_span(vec![
+            KeyValue::new("session_id", "session-fixture"),
+            KeyValue::new("test.value", secret.clone()),
+        ]);
+        span.name = name.into();
+        span.parent_span_id = opentelemetry::trace::SpanId::from(9_u64);
+        batch.push(span);
+    }
+    exporter.export(batch).await.unwrap();
+    let requests = client.0.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].headers()["x-api-key"], KEY);
+    assert!(!requests[0].headers().contains_key("authorization"));
+    assert!(!String::from_utf8_lossy(requests[0].body()).contains(&secret));
+    let body: serde_json::Value = serde_json::from_slice(requests[0].body()).unwrap();
+    let spans = body["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        .as_array()
+        .unwrap();
+    assert_eq!(spans.len(), names.len() + 2);
+    for name in names {
+        let span = spans.iter().find(|span| span["name"] == name).unwrap();
+        assert_eq!(span["parentSpanId"], "0000000000000009");
+        assert!(
+            span["attributes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|attr| attr["key"] == "langsmith.metadata.session_id"
+                    && attr["value"]["stringValue"] == "session-fixture")
+        );
+    }
+    assert!(spans.iter().any(|span| span["status"]["code"] == 2));
+}
+
+#[test]
+fn tracing_layer_records_boolean_success_and_sdk_error_status() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let client = RecordingClient::default();
+    let exporter = status_exporter(client.clone(), false);
+    let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .with_simple_exporter(exporter)
+        .build();
+    let subscriber = tracing_subscriber::registry()
+        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("grok-cli")));
+    tracing::subscriber::with_default(subscriber, || {
+        for success in [true, false] {
+            let span = tracing::info_span!(
+                "status_line.command_run",
+                success = tracing::field::Empty,
+                error_kind = tracing::field::Empty,
+                otel.status_code = tracing::field::Empty
+            );
+            span.record("success", success);
+            if !success {
+                span.record("error_kind", "exit");
+                span.record("otel.status_code", "ERROR");
+            }
+        }
+    });
+    provider.force_flush().unwrap();
+    let requests = client.0.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let body: serde_json::Value = serde_json::from_slice(requests[0].body()).unwrap();
+    let span = &body["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
+    assert_eq!(span["status"]["code"], 2);
+    assert!(
+        span["attributes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|attr| attr["key"] == "success" && attr["value"]["boolValue"] == false)
+    );
+}
+
+#[tokio::test]
+async fn full_status_command_override_restores_export_only_for_this_policy() {
+    use opentelemetry_sdk::trace::SpanExporter as _;
+    let client = RecordingClient::default();
+    let exporter = status_exporter(client.clone(), true);
+    exporter
+        .export(vec![status_span(vec![opentelemetry::KeyValue::new(
+            "success", true,
+        )])])
+        .await
+        .unwrap();
+    assert_eq!(client.0.lock().unwrap().len(), 1);
+}

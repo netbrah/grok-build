@@ -132,8 +132,41 @@ fn add_identity_metadata(batch: &mut [opentelemetry_sdk::trace::SpanData]) {
     }
 }
 
+fn include_successful_status_commands(value: Option<&str>) -> bool {
+    value.is_some_and(|value| value.trim().eq_ignore_ascii_case("all"))
+}
+
+fn is_successful_status_command_root(span: &opentelemetry_sdk::trace::SpanData) -> bool {
+    if span.instrumentation_scope.name() != "grok-cli"
+        || span.name != "status_line.command_run"
+        || span.parent_span_id != opentelemetry::trace::SpanId::INVALID
+        || span.parent_span_is_remote
+        || matches!(span.status, opentelemetry::trace::Status::Error { .. })
+        || !span.events.is_empty()
+        || span.events.dropped_count != 0
+        || !span.links.is_empty()
+        || span.links.dropped_count != 0
+        || span.dropped_attributes_count != 0
+        || span
+            .attributes
+            .iter()
+            .any(|attribute| attribute.key.as_str() == "error_kind")
+    {
+        return false;
+    }
+    let mut success = span
+        .attributes
+        .iter()
+        .filter(|attribute| attribute.key.as_str() == "success");
+    matches!(
+        success.next().map(|attribute| &attribute.value),
+        Some(opentelemetry::Value::Bool(true))
+    ) && success.next().is_none()
+}
+
 pub(super) struct LangSmithSpanExporter {
     inner: opentelemetry_otlp::SpanExporter,
+    include_successful_status_commands: bool,
 }
 
 impl std::fmt::Debug for LangSmithSpanExporter {
@@ -228,7 +261,14 @@ pub(super) fn build_exporter<C: opentelemetry_http::HttpClient + 'static>(
         .with_http_client(client)
         .with_endpoint(endpoint)
         .build()?;
-    Ok(LangSmithSpanExporter { inner })
+    Ok(LangSmithSpanExporter {
+        inner,
+        include_successful_status_commands: include_successful_status_commands(
+            std::env::var("APEXAI_LANGSMITH_STATUS_COMMAND_TRACES")
+                .ok()
+                .as_deref(),
+        ),
+    })
 }
 
 impl opentelemetry_sdk::trace::SpanExporter for LangSmithSpanExporter {
@@ -236,6 +276,9 @@ impl opentelemetry_sdk::trace::SpanExporter for LangSmithSpanExporter {
         &self,
         mut batch: Vec<opentelemetry_sdk::trace::SpanData>,
     ) -> impl std::future::Future<Output = opentelemetry_sdk::error::OTelSdkResult> + Send {
+        if !self.include_successful_status_commands {
+            batch.retain(|span| !is_successful_status_command_root(span));
+        }
         crate::redact::redact_batch(&mut batch);
         add_identity_metadata(&mut batch);
         let span_count = batch.len();
@@ -246,6 +289,9 @@ impl opentelemetry_sdk::trace::SpanExporter for LangSmithSpanExporter {
             .first()
             .map(|span| span.span_context.span_id().to_string());
         async move {
+            if batch.is_empty() {
+                return Ok(());
+            }
             let result = self.inner.export(batch).await;
             if result.is_ok() {
                 tracing::debug!(
