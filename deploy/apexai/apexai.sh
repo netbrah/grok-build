@@ -333,6 +333,10 @@ _apx_optional_hydrate cognee _apx_cognee_hydrate 12 \
     COGNEE_HTTP_API_KEY_FILE COGNEE_HTTP_READY_FILE COGNEE_SESSION_PREFIX COGNEE_FLEET_API_KEY_FILE
 
 # Apply LangSmith settings after all credential hydration.
+# Trace emission is paused pending the LangSmith usage review.
+export LANGSMITH_TRACING=false
+export OTEL_TRACES_EXPORTER=none
+
 if [[ -n "${LANGSMITH_API_KEY:-}" ]]; then
     export LANGSMITH_TRACING="${LANGSMITH_TRACING:-true}"
     export LANGSMITH_ENDPOINT=https://langsmith.ai.eng.netapp.com/api/v1

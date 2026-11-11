@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Trace emission is paused pending the LangSmith usage review.
+export LANGSMITH_TRACING=false
+
 # Keep the timeout leader alive for escalation; detached upload workers stay separate.
 if [[ "${1:-}" == --group ]]; then
     shift
