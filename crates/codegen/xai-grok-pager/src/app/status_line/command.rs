@@ -1,5 +1,6 @@
 //! Runs a user's `command` row: payload in on stdin, the first [`MAX_STATUS_LINE_LINES`] lines back, in its own process group.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -32,17 +33,28 @@ async fn run_status_command(
     let span = xai_grok_telemetry::region::Region::from_span(tracing::info_span!(
         "status_line.command_run",
         elapsed_ms = tracing::field::Empty,
+        success = tracing::field::Empty,
+        error_kind = tracing::field::Empty,
+        otel.status_code = tracing::field::Empty,
     ));
     let started = Instant::now();
     let result = run_command(command, ctx, term_size, timeout).await;
     let elapsed_ms = started.elapsed().as_millis() as u64;
     span.span().record("elapsed_ms", elapsed_ms as i64);
     match result {
-        Ok(line) => {
+        Ok(output) => {
+            span.span().record("success", output.error_kind.is_none());
+            if let Some(kind) = output.error_kind {
+                span.span().record("error_kind", kind);
+                span.span().record("otel.status_code", "ERROR");
+            }
             metrics::global().record_ok(elapsed_ms);
-            RunOutcome::Output(line)
+            RunOutcome::Output(output.text)
         }
         Err(error) => {
+            span.span().record("success", false);
+            span.span().record("error_kind", error.kind());
+            span.span().record("otel.status_code", "ERROR");
             if matches!(error, RunError::TimedOut) {
                 metrics::global().record_timed_out(elapsed_ms);
             } else {
@@ -63,6 +75,24 @@ enum RunError {
     Json(serde_json::Error),
     TimedOut,
     Exit(Option<i32>),
+}
+
+#[derive(Debug)]
+struct CommandOutput {
+    text: String,
+    error_kind: Option<&'static str>,
+}
+
+impl RunError {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Spawn(_) => "spawn",
+            Self::Wait(_) => "wait",
+            Self::Json(_) => "json",
+            Self::TimedOut => "timed_out",
+            Self::Exit(_) => "exit",
+        }
+    }
 }
 
 impl std::fmt::Display for RunError {
@@ -105,17 +135,50 @@ impl Drop for GroupGuard {
     }
 }
 
+async fn drain_stderr<R: tokio::io::AsyncRead + Unpin>(mut stderr: R, failed: &AtomicBool) {
+    let mut errors = Vec::new();
+    if (&mut stderr)
+        .take(MAX_COMMAND_OUTPUT_BYTES)
+        .read_to_end(&mut errors)
+        .await
+        .is_err()
+    {
+        failed.store(true, Ordering::Relaxed);
+    }
+    if !errors.is_empty() {
+        tracing::debug!(
+            stderr = %String::from_utf8_lossy(&errors).trim_end(),
+            "status_line: the script wrote to stderr"
+        );
+    }
+    if tokio::io::copy(&mut stderr, &mut tokio::io::sink())
+        .await
+        .is_err()
+    {
+        failed.store(true, Ordering::Relaxed);
+    }
+}
+
 /// The wait races the read rather than following it.
 /// Stdout closes only when every writer does.
 /// A script that backgrounds a job without redirecting it would otherwise hold the row until the deadline.
 async fn pump(
     child: &mut tokio::process::Child,
     json: &str,
-) -> Result<(Option<std::process::ExitStatus>, Vec<u8>), RunError> {
+) -> Result<
+    (
+        Option<std::process::ExitStatus>,
+        Vec<u8>,
+        Option<&'static str>,
+    ),
+    RunError,
+> {
     let mut stdin = child.stdin.take();
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
     let mut buf = Vec::new();
+    let mut diagnostic = None;
+    let stderr_failed = AtomicBool::new(false);
 
     let status = {
         // Alongside the reads: a script that fills its stdout before reading stdin would block a write that ran first
@@ -145,21 +208,9 @@ async fn pump(
         // First 64 KiB logged, rest dropped: the pipe stays open and empty while the script runs
         // Closing it at the cap is `SIGPIPE`; leaving it full blocks
         let drain_err = async {
-            let Some(mut stderr) = stderr.take() else {
-                return;
-            };
-            let mut errors = Vec::new();
-            let _ = (&mut stderr)
-                .take(MAX_COMMAND_OUTPUT_BYTES)
-                .read_to_end(&mut errors)
-                .await;
-            if !errors.is_empty() {
-                tracing::debug!(
-                    stderr = %String::from_utf8_lossy(&errors).trim_end(),
-                    "status_line: the script wrote to stderr"
-                );
+            if let Some(stderr) = stderr.take() {
+                drain_stderr(stderr, &stderr_failed).await;
             }
-            let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
         };
 
         tokio::pin!(read_out, drain_err, write_in);
@@ -176,6 +227,7 @@ async fn pump(
                         // Logged, not returned: the script may already have printed a row
                         // Same rule as a read error and a non-zero exit
                         tracing::debug!(%error, "status_line: sending the payload failed");
+                        diagnostic = Some("stdin_write");
                     }
                 }
                 () = &mut drain_err, if draining => draining = false,
@@ -188,6 +240,7 @@ async fn pump(
                         Err(error) => {
                             // What arrived still paints; without this a truncated row and a short one are indistinguishable
                             tracing::debug!(%error, "status_line: reading the script's output failed");
+                            diagnostic = Some("stdout_read");
                         }
                     }
                 }
@@ -196,11 +249,25 @@ async fn pump(
         }
     };
 
+    let diagnostic = diagnostic.or(stderr_failed
+        .load(Ordering::Relaxed)
+        .then_some("stderr_read"));
     if buf.len() as u64 > MAX_COMMAND_OUTPUT_BYTES {
         buf.truncate(MAX_COMMAND_OUTPUT_BYTES as usize);
-        return Ok((None, buf));
+        return Ok((None, buf, diagnostic));
     }
-    Ok((status, buf))
+    Ok((status, buf, diagnostic))
+}
+
+fn command_error_kind(
+    status: Option<std::process::ExitStatus>,
+    diagnostic: Option<&'static str>,
+) -> Option<&'static str> {
+    match status {
+        Some(status) if status.success() => diagnostic,
+        Some(_) => Some("exit"),
+        None => Some("output_limit"),
+    }
 }
 
 /// Whether the kernel refused to execute the file at all, which is what an executable script with no `#!` gets.
@@ -222,7 +289,7 @@ async fn run_command(
     ctx: &StatusLineContext,
     RowSize { cols, lines }: RowSize,
     timeout: Duration,
-) -> Result<String, RunError> {
+) -> Result<CommandOutput, RunError> {
     use std::process::Stdio;
 
     use tokio::process::Command;
@@ -314,11 +381,13 @@ async fn run_command(
         }
     };
 
+    let unenrolled = group.is_none();
     let guard = GroupGuard(group);
-    let (status, out) = match tokio::time::timeout(timeout, pump(&mut child, &json)).await {
-        Ok(pumped) => pumped?,
-        Err(_) => return Err(RunError::TimedOut),
-    };
+    let (status, out, diagnostic) =
+        match tokio::time::timeout(timeout, pump(&mut child, &json)).await {
+            Ok(pumped) => pumped?,
+            Err(_) => return Err(RunError::TimedOut),
+        };
     // An empty group is disarmed
     // One the script left populated is killed by the guard's drop, so a row that runs three times a second cannot leak a process tree per run
     if status.is_some() && !guard.holds_survivors() {
@@ -339,7 +408,13 @@ async fn run_command(
         .split('\n')
         .take(MAX_STATUS_LINE_LINES as usize)
         .collect();
-    Ok(kept.join("\n"))
+    Ok(CommandOutput {
+        text: kept.join("\n"),
+        error_kind: command_error_kind(
+            status,
+            diagnostic.or(unenrolled.then_some("process_group")),
+        ),
+    })
 }
 
 #[cfg(all(test, unix))]

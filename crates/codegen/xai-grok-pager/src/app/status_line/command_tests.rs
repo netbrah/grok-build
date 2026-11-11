@@ -35,7 +35,8 @@ async fn script_is_handed_the_payload_on_stdin_and_the_terminal_size() {
         COMMAND_TIMEOUT,
     )
     .await
-    .unwrap();
+    .unwrap()
+    .text;
 
     assert!(row.contains("\"cwd\":\"/tmp\""), "got {row}");
     assert!(row.ends_with("137 24"), "got {row}");
@@ -67,9 +68,11 @@ async fn non_zero_exit_reports_the_code_only_when_it_printed_nothing() {
 #[tokio::test]
 async fn runaway_output_is_capped_rather_than_waiting_out_the_deadline() {
     let started = Instant::now();
-    let row = run_command("yes hello", &ctx(), ROW, COMMAND_TIMEOUT)
+    let output = run_command("yes hello", &ctx(), ROW, COMMAND_TIMEOUT)
         .await
         .unwrap();
+    assert_eq!(output.error_kind, Some("output_limit"));
+    let row = output.text;
     let elapsed = started.elapsed();
     let lines: Vec<&str> = row.split('\n').collect();
 
@@ -171,4 +174,159 @@ async fn capped_runaway_still_has_its_process_group_killed() {
     let (_, survived) = no_grandchild_survives("cap", "yes hello", COMMAND_TIMEOUT).await;
 
     assert!(!survived, "a grandchild outlived the capped run");
+}
+
+#[test]
+fn zero_exit_with_io_or_enrollment_diagnostics_is_not_a_clean_success() {
+    use std::os::unix::process::ExitStatusExt as _;
+    let status = std::process::ExitStatus::from_raw(0);
+    assert_eq!(command_error_kind(Some(status), None), None);
+    for kind in ["stdin_write", "stdout_read", "stderr_read", "process_group"] {
+        assert_eq!(command_error_kind(Some(status), Some(kind)), Some(kind));
+    }
+}
+
+struct ErrorThenPending(bool);
+
+impl tokio::io::AsyncRead for ErrorThenPending {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let reader = self.get_mut();
+        if reader.0 {
+            std::task::Poll::Pending
+        } else {
+            reader.0 = true;
+            std::task::Poll::Ready(Err(std::io::Error::other("fixture")))
+        }
+    }
+}
+
+#[test]
+fn stderr_failure_survives_cancellation_during_pending_drain() {
+    use std::future::Future as _;
+    use std::os::unix::process::ExitStatusExt as _;
+    let failed = AtomicBool::new(false);
+    let mut drain = Box::pin(drain_stderr(ErrorThenPending(false), &failed));
+    let mut ctx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(drain.as_mut().poll(&mut ctx).is_pending());
+    drop(drain);
+    let diagnostic = failed.load(Ordering::Relaxed).then_some("stderr_read");
+    assert_eq!(
+        command_error_kind(Some(std::process::ExitStatus::from_raw(0)), diagnostic),
+        Some("stderr_read")
+    );
+}
+
+#[derive(Default)]
+struct CapturedFields(serde_json::Map<String, serde_json::Value>);
+
+impl tracing::field::Visit for CapturedFields {
+    fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+        self.0.insert(field.name().into(), value.into());
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.0.insert(field.name().into(), value.into());
+    }
+
+    fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+}
+
+#[derive(Clone, Default)]
+struct CaptureStatus(std::sync::Arc<std::sync::Mutex<Vec<CapturedFields>>>);
+
+impl<S> tracing_subscriber::Layer<S> for CaptureStatus
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    fn on_new_span(
+        &self,
+        attrs: &tracing::span::Attributes<'_>,
+        id: &tracing::Id,
+        ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        if attrs.metadata().name() == "status_line.command_run" {
+            ctx.span(id)
+                .unwrap()
+                .extensions_mut()
+                .insert(CapturedFields::default());
+        }
+    }
+
+    fn on_record(
+        &self,
+        id: &tracing::Id,
+        values: &tracing::span::Record<'_>,
+        ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let span = ctx.span(id).unwrap();
+        if let Some(fields) = span.extensions_mut().get_mut::<CapturedFields>() {
+            values.record(fields);
+        }
+    }
+
+    fn on_close(&self, id: tracing::Id, ctx: tracing_subscriber::layer::Context<'_, S>) {
+        if let Some(fields) = ctx
+            .span(&id)
+            .unwrap()
+            .extensions_mut()
+            .remove::<CapturedFields>()
+        {
+            self.0.lock().unwrap().push(fields);
+        }
+    }
+}
+
+#[tokio::test]
+async fn traces_keep_nonclean_output_and_failures_without_changing_rows() {
+    use tracing::instrument::WithSubscriber as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    for (command, success, kind, row_prefix) in [
+        ("printf ready", true, None, "ready"),
+        ("printf partial; exit 3", false, Some("exit"), "partial"),
+        ("exit 3", false, Some("exit"), "[status line: exit 3]"),
+        ("yes hello", false, Some("output_limit"), "hello"),
+        (
+            "sleep 5",
+            false,
+            Some("timed_out"),
+            "[status line: timed out]",
+        ),
+        ("/", false, Some("spawn"), "[status line: could not start"),
+    ] {
+        let capture = CaptureStatus::default();
+        let subscriber = tracing_subscriber::registry().with(capture.clone());
+        let row = row_text(
+            run_status_command(command, &ctx(), ROW, Duration::from_millis(100))
+                .with_subscriber(subscriber)
+                .await,
+        );
+        assert!(row.starts_with(row_prefix), "{row:?}");
+        let spans = capture.0.lock().unwrap();
+        assert_eq!(spans.len(), 1);
+        let fields = &spans[0].0;
+        assert_eq!(
+            fields.get("success"),
+            Some(&serde_json::Value::Bool(success))
+        );
+        assert_eq!(
+            fields.get("error_kind").and_then(|value| value.as_str()),
+            kind
+        );
+        assert_eq!(
+            fields
+                .get("otel.status_code")
+                .and_then(|value| value.as_str()),
+            kind.map(|_| "ERROR")
+        );
+        assert!(
+            fields
+                .keys()
+                .all(|key| matches!(key.as_str(), "success" | "error_kind" | "otel.status_code"))
+        );
+    }
 }
