@@ -1,0 +1,121 @@
+{
+  "schema_version": 1,
+  "snapshot_date": "2026-11-11",
+  "state": "Apex trace export disabled; old tracing token rejected",
+  "repository": "https://bitbucket.ngage.netapp.com/scm/apex/grok-build.git",
+  "shipping_branch": "apex-1r8-apexai-fleet-hydration",
+  "trace_pause_source_commit": "088a496e6dd52bd8a02018104bdaa8c9bb592a65",
+  "selective_reduction_source_commit": "8030f1e14edda524866c41ae5bc436ee39cab4fd",
+  "source_roots": {
+    "canonical": "/x/eng/ai_engineering/APEX/grok-build",
+    "build": "/x/eng/apex/build/apexai-src-1f23dac8",
+    "deployment": "/x/eng/apex/apexai",
+    "independent_clones": true
+  },
+  "deployed_native": {
+    "source_commit": "2608af2eaf4d742ac60d5f3a71dd00114e0ccc90",
+    "version": "grok 1.0.24 (2608af2eaf4d)",
+    "path": "/x/eng/apex/apexai/bin/apexai",
+    "sha256": "719e421985848410d2dfff1d7fdc49cb3858470245f033f1b490a86e6071fc54",
+    "changed_by_pause": false
+  },
+  "reduction_candidate": {
+    "state": "built and frozen, not selected or enabled",
+    "source_commit": "8030f1e14edda524866c41ae5bc436ee39cab4fd",
+    "version": "grok 1.0.24 (8030f1e14edd)",
+    "release": "/x/eng/apex/build/apexai-releases/20261111T202044Z-langsmith-status-8030f1e14edd-lp5kkhuu",
+    "binary_sha256": "b20db0630f0065b6f9e5e5be5976d683899793f2e5f4c38cb166914fa277862b",
+    "provenance_sha256": "3acfbfaae443a19ee6579d8c3b32b1a2dd310c8e11c232e1ddd9e0ae8796823f",
+    "compiler": "Rust/Cargo 1.94.1",
+    "profile": "release",
+    "locked": true,
+    "offline": true,
+    "features": ["xai-grok-shell/apex-deploy"],
+    "maximum_glibc": "2.34",
+    "rpath": null,
+    "runpath": null,
+    "ldd_all_resolved": true,
+    "private_otel_tests_passed": 51,
+    "status_command_tests_passed": 13,
+    "full_pager_or_workspace_test_suite_run": false
+  },
+  "fleet_source_pause": {
+    "published_at": "2026-11-11T19:40:04Z",
+    "archive": "/x/eng/apex/apexai/archive/20261111T194004Z-trace-pause-ctuqqoza",
+    "native_launch_flags": {"LANGSMITH_TRACING": "false", "OTEL_TRACES_EXPORTER": "none"},
+    "readable_hook": "shared handler forces tracing=false, drains input and returns success",
+    "launcher_sha256": "672b10dc8fd0f0aecfa9eb1635204ae96ecc1bca52c7496b00fbf139a83af387",
+    "hook_handler_sha256": "1aad3941359d7864a6076c1f69aa365c02a55747c8bbf08efcf490ac190044c4",
+    "offline_pause_contract_tests": 4,
+    "offline_pause_contract_trace_or_model_calls": 0,
+    "managed_configuration_and_hook_engine_changed": false
+  },
+  "service_gitops_pause": {
+    "mastra_search": {
+      "repository": "apex/mastra-search-stack",
+      "commit": "13b7a250a0d37e490822ad3ecdbc67d7c10e2023",
+      "pull_request": 211,
+      "flags": {"OBSERVABILITY_ENABLED": "false", "otelExternal.endpoint": ""},
+      "ready_replicas_verified": 3,
+      "active_old_pods_verified": 0,
+      "argo_state": "Synced/Healthy",
+      "image_and_storage_changed": false,
+      "ci_caveat": "Post-merge Jenkins master222 failed; inspection returned403, cause unverified. Local lint/render/runtime pause checks passed."
+    },
+    "clangd": {
+      "repository": "apex/clangd-oracle-stack",
+      "commit": "624e906d73ad9a477a1f5e1685c96821aafc0719",
+      "pull_request": 2,
+      "flags": {"otel.enabled": false, "OTEL_SDK_DISABLED": "true"},
+      "ready_replicas_verified": 2,
+      "active_old_pods_verified": 0,
+      "argo_state": "Deployment synced/Healthy; retained pre-existing SOMAP PV/PVC OutOfSync",
+      "image_and_storage_changed": false
+    },
+    "pyrefly": {
+      "repository": "apex/pyrefly-oracle-stack",
+      "commit": "2c7fec9b26da82acc5569ebe4729d54576d3d203",
+      "pull_request": 120,
+      "flags": {"otel.enabled": false, "OTEL_SDK_DISABLED": "true"},
+      "ready_replicas_verified": 2,
+      "active_old_pods_verified": 0,
+      "argo_state": "Synced/Healthy",
+      "image_and_storage_changed": false
+    },
+    "all_seven_pid1_env_disable_checks_passed": true,
+    "direct_live_env_or_untracked_helm_changes": false,
+    "model_or_trace_probes_performed_for_pause": false,
+    "full_helm_unit_or_umbrella_suite_run": false
+  },
+  "ingestion_backstop": {
+    "project": "ApeXAI",
+    "project_id": "483f0f20-31bb-4b78-ab2d-515ca0c1dc6d",
+    "created_limit_id": "0a297342-55ad-4bb0-b7cd-323af120c8a1",
+    "limit_type": "monthly_traces",
+    "limit_value": 1,
+    "configured_at": "2026-11-11T19:43:42.881885+00:00",
+    "previous_matching_limit": null,
+    "put_and_get_http_status": 200,
+    "native_otel_halt_by_limit_verified": false,
+    "counterexample": "At19:50UTC,8157 Apex roots started in the preceding minute despite cap. Do not rely on the cap for this0.16.54 OTEL path.",
+    "rollback": "Delete only this created project limit after explicit re-enable approval"
+  },
+  "credential_containment": {
+    "operator_revoked_old_shared_tracing_token": true,
+    "assistant_deleted_or_rotated_credentials": false,
+    "old_token_rejection_verified_at": "2026-11-11T19:59:23.300026+00:00",
+    "project_read_http_status": 403,
+    "empty_otlp_http_status": 403,
+    "empty_otlp_span_count": 0,
+    "model_and_tool_credentials_changed": false,
+    "operator_later_reported_admin_key_rotation": true,
+    "admin_key_not_deployed_to_tracing": true
+  },
+  "safe_receipts": [
+    "/u/palanisd/.apexai/operations/langsmith-volume-baseline-20261111-01a1a3df.json",
+    "/u/palanisd/.apexai/operations/langsmith-project-pause-20261111.json",
+    "/u/palanisd/.apexai/operations/langsmith-revoked-token-verification-20261111.json"
+  ],
+  "credentials_private_prompts_or_raw_api_bodies_in_this_record": false,
+  "resume_requires_explicit_approval": true
+}

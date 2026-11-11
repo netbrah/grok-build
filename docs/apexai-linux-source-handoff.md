@@ -1,5 +1,7 @@
 # ApexAI Linux source and deployment handoff
 
+**2026-11-11 update:** Fleet trace emission is paused. New launches and shared readable hooks are disabled; Mastra, Clangd and Pyrefly exporters are disabled through merged GitOps changes, and the operator-revoked old tracing token is rejected with HTTP 403. Native deployed source remains `2608af2e`; the tested `8030f1e1` reduction candidate is frozen but not selected. See [the pause guide](langsmith-tracing-pause-20261111.md) and [current pause/release record](../deploy/apexai/releases/20261111-tracing-pause.json). The detailed 2026-11-10 inventory below is historical, not the latest branch tip.
+
 Verified snapshot: **2026-11-10 UTC**. This document covers the Linux fleet harness, its launcher and managed configuration, the standalone LangSmith hook engine, and the passive Cognee dependencies. The machine-readable release record is [`deploy/apexai/releases/20261110-linux.json`](../deploy/apexai/releases/20261110-linux.json).
 
 ## Source authority

@@ -1,6 +1,8 @@
 # Fleet LangSmith hooks for Grok
 
-The fleet launcher enables these hooks automatically when the shared credential decoder supplies `LANGSMITH_API_KEY`. Users do not install Node, Bun, packages, hooks, or personal configuration. Native OpenTelemetry destinations and authentication guards are preserved.
+**Trace emission is paused as of 2026-11-11.** The fleet launcher forces `LANGSMITH_TRACING=false` and `OTEL_TRACES_EXPORTER=none`; the shared readable hook drains input and returns success without invoking its engine. A supplied key does not override this pause. The old shared tracing token was revoked by the operator and verified rejected by the private OTLP endpoint. Re-enabling requires explicit approval, a new tracing credential and coordinated source/config changes. See [`../releases/20261111-tracing-pause.json`](../releases/20261111-tracing-pause.json).
+
+The installed integration below remains preserved for a future controlled resume. Users need no Node, Bun, package, hook or personal-config installation. Other exporter authentication guards remain intact.
 
 ## Runtime and destination
 
@@ -53,9 +55,9 @@ Optional hydration runs in an isolated subprocess with a ten-second deadline. On
 
 Disable only the new hooks for a launch with `APEXAI_LANGSMITH_HOOKS=0`. `LANGSMITH_TRACING=false` also disables them. Neither switch removes or rewrites personal settings.
 
-## Native status-line trace volume
+## Preserved native status-line reduction candidate
 
-Private native export omits only `status_line.command_run` roots with one explicit Boolean `success=true`, no recorded error, no parent, and no events, links, or dropped diagnostics. The producer marks success only for a clean subprocess exit. Nonzero exits with printed output and capped output keep painting their existing rows, but their diagnostic traces are retained with bounded `error_kind` and OpenTelemetry error status. Missing or ambiguous success markers are retained.
+Source `8030f1e14edda524866c41ae5bc436ee39cab4fd` is tested, built and frozen but is **not the deployed native binary**. The global pause above takes precedence; the diagnostic override below cannot re-enable it. In that candidate, private native export omits only `status_line.command_run` roots with one explicit Boolean `success=true`, no recorded error, no parent, and no events, links, or dropped diagnostics. The producer marks success only for a clean subprocess exit. Nonzero exits with printed output and capped output keep painting their existing rows, but their diagnostic traces are retained with bounded `error_kind` and OpenTelemetry error status. Missing or ambiguous success markers are retained.
 
 This removes repeated successful display-refresh traces without changing command execution, refresh cadence, aggregate status-line health, or readable hooks. All other native session, model, tool, response, timing and correlation spans remain unchanged. Raw SSE chunk logs are already excluded through `sampling_log=off`.
 
