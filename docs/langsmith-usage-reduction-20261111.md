@@ -1,8 +1,10 @@
 # Apex LangSmith usage reduction
 
-Audit date: **2026-11-11 UTC**. Intended discussion: **Friday, 2026-11-13**.
+Audit date: **2026-11-11 UTC**. Internal preparation for a possible discussion on **Friday, 2026-11-13**.
 
-## Recommendation
+**Later operator decision:** pause all Apex trace emission until review. The tested selective reduction is preserved as an undeployed candidate, not enabled production policy. Launch/hook controls, merged MCP GitOps changes and rejected old-token ingestion are documented in [the trace-pause guide](langsmith-tracing-pause-20261111.md). Nothing in this proposal authorizes resuming tracing or sending external communications.
+
+## Recommendation for a future controlled resume
 
 Remove repeated successful status-line command roots from private LangSmith export before sampling useful engineering activity. Keep native session, model, tool, response, timing, usage, cost and correlation evidence; keep the readable hook integration and MCP service exporters.
 
@@ -64,7 +66,7 @@ The private OpenTelemetry crate's **51 tests passed** on the final exporter poli
 
 The final command-runner release suite also passed: **13 tests**, including real subprocess output, nonzero exits, stdout/stderr limits, whole-process-group teardown, timeout handling, typed producer fields, zero-exit diagnostic retention, and error-then-pending drain cancellation. Both suites used Rust/Cargo 1.94.1 with locked offline release builds. This is 64 passed tests, not the complete 9,703-test pager library or the entire Rust workspace. Final source review closed both diagnostic-retention findings with no remaining findings.
 
-The fleet binary has not yet been replaced at this source-validation snapshot. Publication, exact compiled-source and artifact identity, and controlled private endpoint readback must be recorded before calling the rollout complete. Initial canaries with incomplete launch authentication stayed on the login/welcome screen and did not exercise the status command. A corrected baseline supplied the existing fleet model credential, invoked the command 12 times and read 11 stored private roots with HTTP 200; its one-shot diagnostic row was not observed, so that canary remains incomplete rather than being reported as a full pass.
+The fleet binary remains unchanged because the later full pause superseded enabling the reduction. Candidate source `8030f1e14edda524866c41ae5bc436ee39cab4fd` was built and frozen as `grok 1.0.24 (8030f1e14edd)`, SHA-256 `b20db0630f0065b6f9e5e5be5976d683899793f2e5f4c38cb166914fa277862b`; it is not selected or emitting production traces. Its release and provenance are in the current pause record. Initial canaries with incomplete launch authentication stayed on the login/welcome screen and did not exercise the status command. A corrected baseline supplied the existing fleet model credential, invoked the command 12 times and read 11 stored private roots with HTTP 200; its one-shot diagnostic row was not observed, so that canary remains incomplete rather than being reported as a full pass.
 
 Existing sessions keep their already-running binary and exporter policy. An atomic shared binary update applies to new launches without per-user configuration changes; it cannot retroactively remove already-ingested traces or immediately change older processes. Keep previous immutable binaries for rollback and active sessions, and measure a complete subsequent billing window after adoption.
 
