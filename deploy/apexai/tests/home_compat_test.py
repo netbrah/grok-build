@@ -150,6 +150,53 @@ class HomeCompatibilityTest(unittest.TestCase):
         backup, = self.backups()
         self.assertEqual(list(backup.iterdir()), [])
 
+    def legacy_readlink_env(self):
+        return self.shim('readlink', '''
+case "$1" in
+    -z|--zero) printf 'readlink: invalid option -- z\n' >&2; exit 1 ;;
+esac
+exec /usr/bin/readlink "$@"
+''')
+
+    def test_legacy_readlink_migrates_valid_command_links(self):
+        self.populate()
+        (self.canonical / 'bin').mkdir()
+        (self.canonical / 'bin/apexai').symlink_to(self.launcher)
+        (self.canonical / 'bin/grok').symlink_to('apexai')
+        result = self.run_launcher('--help', 'two words', env=self.legacy_readlink_env())
+        self.assert_aliases()
+        self.assertNotIn('cannot resolve', result.stderr)
+        backup, = self.backups()
+        self.assertEqual((backup / 'docs/custom.md').read_text(), 'original legacy document\n')
+        self.assertEqual(self.capture.read_text().splitlines()[2:], ['--help', 'two words'])
+
+    def test_legacy_readlink_preserves_newlines_when_checking_reverse_links(self):
+        self.populate()
+        redirect = self.root / 'redirect\n\n'
+        redirect.symlink_to(self.legacy / 'docs')
+        (self.canonical / 'docs').symlink_to(redirect)
+        result = self.run_launcher(env=self.legacy_readlink_env())
+        self.assertFalse(self.legacy.is_symlink())
+        self.assertEqual(self.backups(), [])
+        self.assertEqual((self.canonical / 'docs/custom.md').read_text(), 'original legacy document\n')
+        self.assertIn('depends on that home', result.stderr)
+        self.assertNotIn('cannot resolve', result.stderr)
+
+    def test_failed_readlink_preserves_legacy_home_and_still_launches(self):
+        self.populate()
+        (self.canonical / 'bin').mkdir()
+        (self.canonical / 'bin/apexai').symlink_to(self.launcher)
+        env = self.shim('readlink', '''
+[[ "$1" == -f ]] || exit 1
+exec /usr/bin/readlink "$@"
+''')
+        result = self.run_launcher(env=env)
+        self.assertFalse(self.legacy.is_symlink())
+        self.assertEqual(self.backups(), [])
+        self.assertEqual((self.legacy / 'docs/custom.md').read_text(), 'original legacy document\n')
+        self.assertIn('cannot resolve', result.stderr)
+        self.assertTrue(self.capture.exists())
+
     def test_correct_relative_home_link_is_not_rewritten(self):
         self.canonical.mkdir()
         self.legacy.symlink_to(".apexai")

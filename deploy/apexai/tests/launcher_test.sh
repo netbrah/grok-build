@@ -160,7 +160,7 @@ fi
 assert_file_contains "$capture/env" 'GH_HOST=github.eng.netapp.com'
 assert_file_contains "$capture/env" 'GH_ENTERPRISE_TOKEN=fake-ghe-token'
 assert_file_contains "$capture/env" "SSL_CERT_FILE=$apex_root/ca-bundle.pem"
-assert_file_contains "$capture/env" 'LANGSMITH_TRACING=true'
+assert_file_contains "$capture/env" 'LANGSMITH_TRACING=false'
 assert_file_contains "$capture/env" 'LANGSMITH_ENDPOINT=https://langsmith.ai.eng.netapp.com/api/v1'
 assert_file_contains "$capture/env" 'LANGSMITH_PROJECT=ApeXAI'
 
