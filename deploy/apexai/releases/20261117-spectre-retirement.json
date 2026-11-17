@@ -1,0 +1,218 @@
+{
+  "schema_version": 1,
+  "snapshot_date": "2026-11-17",
+  "state": "NFS Spectre retirement published and verified; Artifactory mirror awaiting credentials",
+  "repository": "https://bitbucket.ngage.netapp.com/scm/apex/grok-build.git",
+  "shipping_branch": "apex-1r8-apexai-fleet-hydration",
+  "source_commit": "edb3bc0d7e8f0659f78ff5ccf252c3f6b62e894f",
+  "base_source_commit": "b270e9d56f8645b073fb42e20c7c6ffeafc54593",
+  "source_roots": {
+    "canonical": "/x/eng/ai_engineering/APEX/grok-build",
+    "build": "/x/eng/apex/build/apexai-src-1f23dac8",
+    "independent_clones": true
+  },
+  "behavior": {
+    "spectre_executes": "/x/eng/apex/apexai/apexai.sh",
+    "arguments_pid_and_exit_status_preserved": true,
+    "installer_runs": "/x/eng/apex/apexai/install.sh",
+    "compatibility_links": [
+      "$HOME/.apexai/bin/spectre",
+      "${SPECTRE_HOME:-$HOME/.spectre}/bin/spectre"
+    ],
+    "old_spectre_key_remapped": false,
+    "qwen_fallback": false,
+    "existing_settings_sessions_and_binary_retained": true
+  },
+  "deployment": {
+    "source_commit": "edb3bc0d7e8f0659f78ff5ccf252c3f6b62e894f",
+    "immutable_release": "/x/eng/apex/build/apexai-releases/20261117T195658Z-spectre-retirement-edb3bc0d7e8f-5y8_r08u",
+    "lock": "/x/eng/apex/apexai/.deploy-apexai.lock",
+    "preflight_at": "2026-11-17T19:58:03.054515+00:00",
+    "publication_order": [
+      "/u/palanisd/tools/spectre/spectre",
+      "/u/palanisd/tools/spectre/release/spectre",
+      "/u/palanisd/tools/spectre/release/ontap-spectre",
+      "/u/palanisd/tools/spectre/release/install.sh"
+    ],
+    "owner_uid": 201733,
+    "group_gid": 30,
+    "mode": "0750",
+    "release_backup": "/u/palanisd/tools/spectre/release.bak.20261117T193521Z-retirement",
+    "launcher_backup": "/u/palanisd/.apexai/operations/spectre-retirement-20261117-h0gyt5e6/previous-spectre",
+    "previous_sha256": {
+      "/u/palanisd/tools/spectre/spectre": "a423d357796e97d7a1dd7b1bd4b4bc4373d815f96c9da9dac6e709515335f164",
+      "/u/palanisd/tools/spectre/release/install.sh": "b57cf16a9c0c644dc4cd4212191255853882211351e7886660c6458f861da128"
+    },
+    "deployed_sha256": {
+      "/u/palanisd/tools/spectre/spectre": "c742db9ed06e313f11a177f4fcf8ac930a0c6d9325990a896a733479c10709c0",
+      "/u/palanisd/tools/spectre/release/spectre": "c742db9ed06e313f11a177f4fcf8ac930a0c6d9325990a896a733479c10709c0",
+      "/u/palanisd/tools/spectre/release/ontap-spectre": "c742db9ed06e313f11a177f4fcf8ac930a0c6d9325990a896a733479c10709c0",
+      "/u/palanisd/tools/spectre/release/install.sh": "dabbd92d2cc05ddf3d704cbfe6980fe3dec4f95d40cb9596c52df82a25b67ce1"
+    },
+    "published_at": "2026-11-17T19:58:03.089572+00:00",
+    "published_and_verified": true,
+    "completed_at": "2026-11-17T19:58:07.876802+00:00",
+    "acceptance_checks_passed": 8,
+    "native_acceptance_receipt": "/u/palanisd/.apexai/operations/spectre-retirement-20261117-h0gyt5e6/native-deployed.json",
+    "apexai_runtime_and_old_spectre_data_preserved": true
+  },
+  "artifacts": {
+    "spectre": {
+      "source": "deploy/apexai/spectre-compat.sh",
+      "sha256": "c742db9ed06e313f11a177f4fcf8ac930a0c6d9325990a896a733479c10709c0",
+      "bytes": 343
+    },
+    "ontap-spectre": {
+      "source": "deploy/apexai/spectre-compat.sh",
+      "sha256": "c742db9ed06e313f11a177f4fcf8ac930a0c6d9325990a896a733479c10709c0",
+      "bytes": 343
+    },
+    "install.sh": {
+      "source": "deploy/apexai/spectre-install.sh",
+      "sha256": "dabbd92d2cc05ddf3d704cbfe6980fe3dec4f95d40cb9596c52df82a25b67ce1",
+      "bytes": 1376
+    }
+  },
+  "public_mirror": {
+    "checked_at": "2026-11-17T19:58:35.920223+00:00",
+    "state": "blocked: no active Artifactory publishing credential available",
+    "url": "https://generic.repo.eng.netapp.com/user/palanisd/spectre/release/",
+    "proxy": "http://svc-proxy.cls.eng.netapp.com:3128",
+    "disabled_npmrc_token_used": false,
+    "write_attempted": false,
+    "pending_artifacts": [
+      "spectre",
+      "ontap-spectre",
+      "install.sh"
+    ],
+    "readback": [
+      {
+        "artifact": "install.sh",
+        "get_success": true,
+        "bytes": 3424,
+        "sha256": "5b1f7f008b45fac5ee505be667eed69e8c9bd8208551db7aa3740694f0287242",
+        "matches_previous": true
+      },
+      {
+        "artifact": "spectre",
+        "get_success": true,
+        "bytes": 6920,
+        "sha256": "80f82eac269b6d88dcc34743c2af2170825afbc0e8418352c2b6ccc9fdb9436e",
+        "matches_previous": true
+      },
+      {
+        "artifact": "ontap-spectre",
+        "get_success": true,
+        "bytes": 1871,
+        "sha256": "f932936088f69e5b06454c4c9fcd85fe6b6f1f694558462f2449c77dd261aad3",
+        "matches_previous": true
+      },
+      {
+        "artifact": "tasks.json.snippet",
+        "get_success": true,
+        "bytes": 863,
+        "sha256": "eb88bfa979b2f5283a3a791cd82f1ba137a4fe579d8aa478f462fda132034033",
+        "matches_previous": true
+      }
+    ]
+  },
+  "deployed_native": {
+    "source_commit": "2608af2eaf4d742ac60d5f3a71dd00114e0ccc90",
+    "sha256": "719e421985848410d2dfff1d7fdc49cb3858470245f033f1b490a86e6071fc54",
+    "rebuilt": false,
+    "maximum_glibc_requirement": "2.34"
+  },
+  "preserved_sha256": {
+    "/u/palanisd/tools/spectre/system-settings.json": "1a52476b90a783ff06ff21d0b6859ac11ffbfe234cf8c278afda9eb538db005b",
+    "/u/palanisd/tools/spectre/system-defaults.json": "f2cf157a3c813f093c49ced1688786f82a8bb09651709afec0fd26d08afe1549",
+    "/u/palanisd/tools/spectre/dist/spectre-release": "3eaabb26d0c673dbcd089eb95eea3f1d2ad91ba9d633cfeeeae6dbd3a7cc2534",
+    "/x/eng/apex/apexai/apexai.sh": "54d6c3141270a5066c63440252a7e4d7c7c6e70a38a14f7a5dc8ffdff8e88106",
+    "/x/eng/apex/apexai/home-compat.sh": "477dbb73606b9087bd618230227c24493c076854ce1e7df0bef922d101e75369",
+    "/x/eng/apex/apexai/install.sh": "96f36eb49b5f2da0dccadc4169675dc8a05ad81e14c3b7f568947a3baeae3906",
+    "/x/eng/apex/apexai/bin/apexai": "719e421985848410d2dfff1d7fdc49cb3858470245f033f1b490a86e6071fc54"
+  },
+  "tracing_paused": true,
+  "verification": {
+    "old_artifact_regressions": {
+      "run": 6,
+      "failures": 6,
+      "errors": 0
+    },
+    "modern_contract": {
+      "run": 6,
+      "passed": 6
+    },
+    "legacy_contract": {
+      "run": 6,
+      "passed": 6
+    },
+    "syntax_checks_passed": 4,
+    "independent_review": {
+      "findings": [],
+      "modern_and_legacy_contract_checks_passed": 12,
+      "additional_boundary_checks_passed": 8
+    },
+    "candidate_native_checks_passed": 6,
+    "deployed_native_checks_passed": 8,
+    "toolchains": [
+      "Bash 4.2.53/coreutils 8.13",
+      "Bash 5.1.8/coreutils 8.32"
+    ],
+    "real_user_homes_modified": false,
+    "actual_native_binary_used": true,
+    "credentials": "fixture only",
+    "interactive_model_or_remote_mcp_session_run": false,
+    "older_operating_system_tested": false,
+    "optional_components_and_key_validation_enabled": false,
+    "existing_unaffected_suites_rerun": false,
+    "source_sha256": {
+      "deploy/apexai/spectre-compat.sh": "c742db9ed06e313f11a177f4fcf8ac930a0c6d9325990a896a733479c10709c0",
+      "deploy/apexai/spectre-install.sh": "dabbd92d2cc05ddf3d704cbfe6980fe3dec4f95d40cb9596c52df82a25b67ce1",
+      "deploy/apexai/tests/spectre_compat_test.py": "92742de5ec48979564d76fd25a857608b87c135d4c3d6a08af0110473c45064d"
+    },
+    "git_diff_check_passed": true
+  },
+  "beads": {
+    "available": false,
+    "reason": "External Dolt server unreachable at 127.0.0.1:3308"
+  },
+  "safe_receipts": [
+    {
+      "path": "/u/palanisd/.apexai/operations/spectre-retirement-20261117-h0gyt5e6/baseline.json",
+      "sha256": "74ca7b9071a391d345b7e1a806d516f5761c896e071f6f0b443d49ce64043897"
+    },
+    {
+      "path": "/u/palanisd/.apexai/operations/spectre-retirement-20261117-h0gyt5e6/quality.json",
+      "sha256": "04d78ba68633bd3bfffa747d3e06cad01bc55f86194800f1a9c88ab24035c15c"
+    },
+    {
+      "path": "/u/palanisd/.apexai/operations/spectre-retirement-20261117-h0gyt5e6/source-preservation.json",
+      "sha256": "e1bed6e7c4ae0f9b53efc702d043811606e7ebfee945684bc53a3e014eb4add6"
+    },
+    {
+      "path": "/u/palanisd/.apexai/operations/spectre-retirement-20261117-h0gyt5e6/release-artifacts.json",
+      "sha256": "33c54d7416d521f86971ffee5e9380c0478d65f0ede6d8b2f29d3f80bd8d92fb"
+    },
+    {
+      "path": "/u/palanisd/.apexai/operations/spectre-retirement-20261117-h0gyt5e6/native-candidate.json",
+      "sha256": "94743924ce1e510e923ec64b27d7ec4301832204b614feb84ebe48ead0150657"
+    },
+    {
+      "path": "/u/palanisd/.apexai/operations/spectre-retirement-20261117-h0gyt5e6/nfs-publication-preflight.json",
+      "sha256": "f943cdc7d943cf4264d5d8761960bfdc3174dea99be4f261b066a28d533f5bdf"
+    },
+    {
+      "path": "/u/palanisd/.apexai/operations/spectre-retirement-20261117-h0gyt5e6/native-deployed.json",
+      "sha256": "8024cf4368fa0427fbb719a7a9859c798189c04a01a9bfd5423b7cf809a48841"
+    },
+    {
+      "path": "/u/palanisd/.apexai/operations/spectre-retirement-20261117-h0gyt5e6/nfs-publication.json",
+      "sha256": "eb52eb0c5285c0101f321013ff0068745d5731b0cfb94a6e6ff4dc78d684ae94"
+    },
+    {
+      "path": "/u/palanisd/.apexai/operations/spectre-retirement-20261117-h0gyt5e6/public-mirror-status.json",
+      "sha256": "61cbfe35eaaaccdd776751813d2ad6284df61e2f33029267a170627056566d0f"
+    }
+  ],
+  "credentials_or_raw_private_evidence_in_this_record": false
+}
