@@ -121,9 +121,12 @@ _apx_prepare_home_compat() (
                 return 0
             fi
             if [[ -L "$resolved" ]]; then
-                if ! IFS= read -r -d '' target < <(readlink -z -- "$resolved" 2>/dev/null); then
+                # Keep trailing newlines without requiring newer readlink -z.
+                if ! target=$(readlink -- "$resolved" 2>/dev/null && printf '.'); then
                     return 2
                 fi
+                target=${target%.}
+                target=${target%$'\n'}
                 (( hops += 1 ))
                 (( hops <= 40 )) || return 2
                 case "$target" in

@@ -35,7 +35,7 @@ return 0
 ''')
         native = self.deployment / 'bin/apexai'
         native.write_text('''#!/usr/bin/env bash
-printf '%s\\n' native-entry "${APEXAI_LANGSMITH_ACTIVE:-0}" \\
+printf '%s\\0' native-entry "${APEXAI_LANGSMITH_ACTIVE:-0}" \\
     "${APEXAI_LANGSMITH_BIN:-}" "${APEXAI_LANGSMITH_HOOK:-}" \\
     "${APEXAI_LANGSMITH_ROOT:-}" "${APEX_LLM_PROXY_KEY:-}" \\
     "${OTEL_EXPORTER_OTLP_ENDPOINT:-}" "${APEXAI_COGNEE_ACTIVE:-0}"
@@ -51,15 +51,19 @@ printf '%s\\n' native-entry "${APEXAI_LANGSMITH_ACTIVE:-0}" \\
     def tearDown(self):
         self.temp.cleanup()
 
-    def launch(self, source=None):
+    def launch(self, source=None, interpreter=None):
         if source is not None:
             self.library.write_text(source)
         started = time.monotonic()
-        result = subprocess.run([str(self.launcher)], env=self.env, capture_output=True, text=True, timeout=15)
+        command = [str(self.launcher)]
+        if interpreter is not None:
+            command.insert(0, interpreter)
+        result = subprocess.run(command, env=self.env, capture_output=True, text=True, timeout=15)
         elapsed = time.monotonic() - started
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, '')
-        lines = result.stdout.splitlines()
+        self.assertTrue(result.stdout.endswith('\0'), result.stdout)
+        lines = result.stdout.split('\0')[:-1]
         self.assertEqual(len(lines), 8, result.stdout)
         self.assertEqual(lines[0], 'native-entry')
         self.assertEqual(lines[5], 'fixture-model-key')
@@ -102,6 +106,61 @@ printf '%s\\n' native-entry "${APEXAI_LANGSMITH_ACTIVE:-0}" \\
         lines, _ = self.launch(source)
         self.assertEqual(lines[1:5], ['1', literal, '/fixture/hook', '/fixture/runtime'])
         self.assertFalse(marker.exists())
+
+    def test_legacy_bash_preserves_bootstrap_exports_and_literals(self):
+        legacy_bash = os.environ.get('APEXAI_TEST_BASH42', '/usr/software/bin/bash')
+        if not Path(legacy_bash).is_file():
+            self.skipTest('Bash 4.2 is unavailable; set APEXAI_TEST_BASH42')
+        version = subprocess.run([legacy_bash, '--version'], capture_output=True,
+                                 text=True, env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'})
+        if version.returncode or 'version 4.2.' not in version.stdout:
+            self.skipTest('APEXAI_TEST_BASH42 must select Bash 4.2')
+        self.env.pop('BASH_ENV', None)
+        self.env['LC_ALL'] = 'C'
+        marker = self.root / 'must-not-be-executed'
+        literal = '$(touch ' + str(marker) + ')\nwhite space\n\n'
+        source = '''_apx_langsmith_hydrate() {
+    export APEXAI_LANGSMITH_ACTIVE=1
+    export APEXAI_LANGSMITH_BIN='{literal}'
+    export APEXAI_LANGSMITH_HOOK=/fixture/hook
+    export APEXAI_LANGSMITH_ROOT=/fixture/runtime
+    export APEX_LLM_PROXY_KEY=must-not-be-imported
+}
+'''.replace('{literal}', literal)
+        for interpreter in ['/bin/bash', legacy_bash]:
+            with self.subTest(interpreter=interpreter):
+                self.env['PATH'] = str(Path(interpreter).parent) + ':/usr/bin:/bin'
+                lines, _ = self.launch(source, interpreter=interpreter)
+                self.assertEqual(lines[1:5], ['1', literal, '/fixture/hook', '/fixture/runtime'])
+                self.assertFalse(marker.exists())
+
+    def test_handoff_rejects_incomplete_extra_or_reordered_fields(self):
+        self.library.write_text('# fixture bootstrap\n')
+        shims = self.root / 'shims'
+        shims.mkdir()
+        timeout = shims / 'timeout'
+        timeout.write_text('#!/bin/sh\nexec /bin/cat "$APEXAI_TEST_FRAME"\n')
+        timeout.chmod(0o755)
+        frame_path = self.root / 'frame'
+        self.env.update(PATH=str(shims) + ':' + self.env['PATH'],
+                        APEXAI_TEST_FRAME=str(frame_path))
+        fields = ['apexai-bootstrap-v1', 'APEXAI_LANGSMITH_ACTIVE', '1',
+                  'APEXAI_LANGSMITH_BIN', '/fixture/binary',
+                  'APEXAI_LANGSMITH_HOOK', '/fixture/hook',
+                  'APEXAI_LANGSMITH_ROOT', '/fixture/runtime', 'complete']
+        complete = ('\0'.join(fields) + '\0').encode()
+        frames = {
+            'missing-final-delimiter': complete[:-1],
+            'unterminated-extra-field': complete + b'extra',
+            'extra-field': complete + b'extra\0',
+            'partial-frame': ('\0'.join(fields[:3]) + '\0').encode(),
+            'reordered-name': complete.replace(b'APEXAI_LANGSMITH_BIN', b'APEXAI_LANGSMITH_ROOT', 1),
+        }
+        for name, frame in frames.items():
+            with self.subTest(frame=name):
+                frame_path.write_bytes(frame)
+                lines, _ = self.launch()
+                self.assert_inert(lines)
 
     def test_hanging_bootstrap_is_killed_before_native_entry(self):
         lines, elapsed = self.launch('_apx_langsmith_hydrate() { trap "" TERM; sleep 60; }')

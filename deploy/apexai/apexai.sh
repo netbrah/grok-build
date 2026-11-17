@@ -282,12 +282,19 @@ unset -f _apx_prepare_lsp_link
 
 # Optional bootstraps run with a deadline and return only explicitly allowed exports.
 _apx_optional_hydrate() {
-    local component=$1 function=$2 deadline=$3 library name index
+    local component=$1 function=$2 deadline=$3 library name index value='' count=0 expected
     shift 3
     local -a names=("$@") values=()
     library="$_apx_root/$component/$component.sh"
     [[ -r "$library" ]] && command -v timeout >/dev/null 2>&1 || return 0
-    mapfile -d '' -t values < <(
+    [[ -n "${names[0]-}" ]] || return 0
+    expected=$((2 * ${#names[@]} + 2))
+    # read -d is supported by Bash 4.2; mapfile -d requires Bash 4.4.
+    while IFS= read -r -d '' value; do
+        values[count]=$value
+        (( count += 1 ))
+        (( count <= expected )) || return 0
+    done < <(
         timeout --kill-after=0.5s "${deadline}s" bash -c '
             set +x
             set -u
@@ -308,8 +315,9 @@ _apx_optional_hydrate() {
             printf "%s\0" complete
         ' bootstrap "$_apx_root" "$library" "$function" "${names[@]}" 2>/dev/null
     )
-    (( ${#values[@]} == 2 * ${#names[@]} + 2 )) || return 0
-    [[ "${values[0]}" == apexai-bootstrap-v1 && "${values[-1]}" == complete ]] || return 0
+    [[ -z "$value" ]] || return 0
+    (( count == expected )) || return 0
+    [[ "${values[0]}" == apexai-bootstrap-v1 && "${values[count - 1]}" == complete ]] || return 0
     for index in "${!names[@]}"; do
         [[ "${values[2 * index + 1]}" == "${names[index]}" ]] || return 0
     done
@@ -330,7 +338,7 @@ _apx_optional_hydrate cognee _apx_cognee_hydrate 12 \
     COGNEE_SESSION_STORE COGNEE_SESSION_DIR LLM_PROVIDER LLM_ENDPOINT LLM_MODEL LLM_API_KEY \
     EMBEDDING_PROVIDER EMBEDDING_ENDPOINT EMBEDDING_MODEL_NAME EMBEDDING_DIMENSIONS EMBEDDING_API_KEY \
     DEFAULT_USER_EMAIL COGNEE_RESPONSES_CLIENT_ENABLED COGNEE_MANAGED_ENDPOINT COGNEE_CODE_AUTOINDEX \
-    COGNEE_HTTP_API_KEY_FILE COGNEE_HTTP_READY_FILE COGNEE_SESSION_PREFIX COGNEE_FLEET_API_KEY_FILE
+    COGNEE_HTTP_API_KEY_FILE COGNEE_HTTP_READY_FILE COGNEE_SESSION_PREFIX COGNEE_FLEET_API_KEY_FILE || true
 
 # Apply LangSmith settings after all credential hydration.
 # Trace emission is paused pending the LangSmith usage review.
@@ -349,7 +357,7 @@ fi
 unset APEXAI_LANGSMITH_ACTIVE APEXAI_LANGSMITH_BIN APEXAI_LANGSMITH_ROOT
 export APEXAI_LANGSMITH_HOOK="$_apx_root/langsmith/hook.sh"
 _apx_optional_hydrate langsmith _apx_langsmith_hydrate 10 \
-    APEXAI_LANGSMITH_ACTIVE APEXAI_LANGSMITH_BIN APEXAI_LANGSMITH_HOOK APEXAI_LANGSMITH_ROOT
+    APEXAI_LANGSMITH_ACTIVE APEXAI_LANGSMITH_BIN APEXAI_LANGSMITH_HOOK APEXAI_LANGSMITH_ROOT || true
 unset -f _apx_optional_hydrate
 
 exec "$_apx_binary" "$@"
