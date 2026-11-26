@@ -1161,7 +1161,9 @@ pub fn context_window_meta_value(window: NonZeroU64) -> Value {
     Value::Number(window.get().into())
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, JsonSchema)]
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ApiBackend {
     /// Use the Chat Completions API (/v1/chat/completions)
@@ -1196,11 +1198,12 @@ impl ApiBackend {
     }
 
     /// Request-body cap the hosts speaking this protocol enforce; the budget when a model sets no `max_request_bytes`.
-    /// The xAI inference proxy rejects bodies over 50 MiB (nginx `proxy-body-size`); Messages API hosts reject bodies over 30 MB.
+    /// The xAI inference proxy rejects bodies over 50 MiB (nginx `proxy-body-size`); Messages API hosts reject bodies over 30 MB; Gemini inline requests are limited to 20 MB.
     pub const fn default_max_request_bytes(&self) -> NonZeroU64 {
         match self {
             Self::ChatCompletions | Self::Responses => NonZeroU64::new(50 * 1024 * 1024).unwrap(),
             Self::Messages => NonZeroU64::new(30_000_000).unwrap(),
+            Self::GenerateContent => NonZeroU64::new(20_000_000).unwrap(),
         }
     }
 }

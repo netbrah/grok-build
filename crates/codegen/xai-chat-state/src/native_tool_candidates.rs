@@ -407,6 +407,8 @@ mod tests {
                 base_url: "https://row.invalid/v1".into(),
                 mtls_cert_dir: None,
                 model: "candidate-test".into(),
+                max_request_bytes: None,
+                reasoning_summary: None,
                 max_completion_tokens: None,
                 temperature: None,
                 top_p: None,

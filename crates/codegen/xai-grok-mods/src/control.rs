@@ -89,6 +89,9 @@ impl ChildControl for ModChildControl {
             mode: match d.operation() {
                 ActiveAgentMessageOperation::Steer => MessageMode::Steer,
                 ActiveAgentMessageOperation::Queue => MessageMode::Queue,
+                ActiveAgentMessageOperation::Interject => {
+                    return Box::pin(std::future::ready(ActiveMessageAdmission::Unsupported));
+                }
             },
             from: m.sender_session_id.clone(),
             text: m.text.to_string(),

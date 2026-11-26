@@ -1,15 +1,11 @@
 //! Session title generation via LLM tool call.
 
-use xai_grok_sampler::SamplerConfig;
-use xai_grok_sampling_types::ApiBackend;
-
 use crate::sampling::{
     ApiBackend, Client as OaiCompatClient, ConversationItem, ConversationRequest,
-    ConversationToolChoice, ToolExposure, ToolSpec,
-    Client as OaiCompatClient, ConversationItem, ConversationRequest, ConversationToolChoice,
-    SamplingClient, ToolSpec,
+    ConversationToolChoice, SamplingClient, ToolExposure, ToolSpec,
 };
 use crate::session::helpers::chat::floor_char_boundary;
+use xai_grok_sampler::SamplerConfig;
 
 /// Upper bound on the user text that feeds title generation.
 /// Titles only need the opening, and this keeps the request well under the model prompt limit.

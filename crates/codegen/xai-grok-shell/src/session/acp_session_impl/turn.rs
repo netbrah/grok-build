@@ -2499,14 +2499,10 @@ impl SessionActor {
                 ));
             return StructuredOutputStep::Retry;
         }
-        self.chat_state_handle
-            .push_tool_result(match &validated {
-                Ok(_) => ConversationItem::tool_result(
-                    call_id,
-                    "Structured output accepted.",
-                ),
-                Err(err) => ConversationItem::tool_result_error(call_id, err.clone()),
-            });
+        self.chat_state_handle.push_tool_result(match &validated {
+            Ok(_) => ConversationItem::tool_result(call_id, "Structured output accepted."),
+            Err(err) => ConversationItem::tool_result_error(call_id, err.clone()),
+        });
         StructuredOutputStep::Complete(validated)
     }
     /// Single shell tool call whose parsed command is `true` (via ToolBridge).
@@ -3063,8 +3059,27 @@ impl SessionActor {
             let structured_schema = structured_output_tool
                 .then(|| json_schema.clone())
                 .flatten();
-            let bridge_projection =
-                self.bridge_projection_for_turn(prepared_tools.as_ref(), structured_schema.clone());
+            let bridge = self.agent.borrow().tool_bridge().clone();
+            let messaging_grant = if bridge
+                .read_resource::<
+                    xai_grok_tools::implementations::grok_build::task::types::AgentMessageSenderResource,
+                >()
+                .await
+                .is_some()
+                && bridge
+                    .tool_for_kind(xai_grok_tools::types::tool::ToolKind::ActiveAgentMessage)
+                    .await
+                    .is_some()
+            {
+                child_tool_projection::ChildMessagingGrant::Granted
+            } else {
+                child_tool_projection::ChildMessagingGrant::Ungranted
+            };
+            let bridge_projection = self.bridge_projection_for_turn(
+                prepared_tools.as_ref(),
+                structured_schema.clone(),
+                messaging_grant,
+            );
             let effective_tools = bridge_projection.as_ref().map_or_else(
                 || {
                     self.tool_candidates_for_turn(
@@ -3199,6 +3214,7 @@ impl SessionActor {
                 self.project_bound_bridge_declarations(&mut request, &binding, projection)
                     .map_err(crate::sampling::error::map_sampling_err_to_acp)?;
             }
+            self.persist_tool_definitions_artifact(&request.tools).await;
             #[cfg(test)]
             super::native_messages_replay_tests::k2_u5_observe_bound(&request, &binding);
             if native_requirement == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive {
@@ -3789,9 +3805,7 @@ impl SessionActor {
                     tools_called: turn_tools_called,
                     structured_output: None,
                     stop: if turn_refused {
-                        CompletedStop::Refusal(
-                            refusal_explanation.clone().unwrap_or_default(),
-                        )
+                        CompletedStop::Refusal(refusal_explanation.clone().unwrap_or_default())
                     } else {
                         CompletedStop::ContextWindowExceeded
                     },
@@ -4960,16 +4974,13 @@ impl SessionActor {
         &self,
         prepared: Option<&PreparedTurnTools>,
         structured_output_schema: Option<serde_json::Value>,
+        messaging_grant: child_tool_projection::ChildMessagingGrant,
     ) -> Option<BridgeDeclarationProjection> {
         let mut projection = if let Some(override_tools) = &self.forked_tool_override {
-            let bridge = self.agent.borrow().tool_bridge().clone();
-            let mut bundle = override_tools.clone().filter_specs(|tools| {
-                *tools = child_tool_projection::child_safe_tool_specs(
-                    std::mem::take(tools),
-                    child_tool_projection::ChildToolProjection::VerbatimMirror,
-                    |name| bridge.tool_kind(name),
-                );
-            });
+            let mut bundle = override_tools.clone().child_safe_with_grant(
+                child_tool_projection::ChildToolProjection::VerbatimMirror,
+                messaging_grant,
+            );
             if self.startup_hints.is_subagent {
                 bundle = bundle.filter_for_subagent();
             }
@@ -4978,7 +4989,10 @@ impl SessionActor {
             let prepared = prepared?;
             let mut bundle = self.prepared_tool_bundle(prepared);
             if self.startup_hints.is_subagent {
-                bundle = bundle.child_safe(child_tool_projection::ChildToolProjection::Rebuilt);
+                bundle = bundle.child_safe_with_grant(
+                    child_tool_projection::ChildToolProjection::Rebuilt,
+                    messaging_grant,
+                );
             }
             BridgeDeclarationProjection::prepared(
                 bundle,
@@ -5003,7 +5017,9 @@ impl SessionActor {
         binding: &mut xai_chat_state::RequestTransportBinding,
     ) -> Result<ConversationRequest, acp::Error> {
         use xai_grok_sampling_types::conversation::native_search_history::*;
-        use xai_grok_sampling_types::conversation::projection::{TargetRoute, model_boundary_class};
+        use xai_grok_sampling_types::conversation::projection::{
+            TargetRoute, model_boundary_class,
+        };
         if binding.config.api_backend != xai_grok_sampling_types::ApiBackend::Messages {
             return Err(crate::sampling::error::local_error(
                 "native_history_wire_staged",

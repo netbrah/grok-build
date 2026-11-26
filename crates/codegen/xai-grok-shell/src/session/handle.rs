@@ -498,7 +498,7 @@ impl SessionHandle {
             return None;
         }
         match rx.await {
-            Ok(snapshot) if !snapshot.specs.is_empty() => Some(snapshot),
+            Ok(snapshot) if !snapshot.bundle.specs.is_empty() => Some(snapshot),
             Ok(_) => None,
             Err(_) => {
                 tracing::warn!(

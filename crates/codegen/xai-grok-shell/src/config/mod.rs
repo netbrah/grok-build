@@ -25,18 +25,7 @@ pub fn cache_standalone_memory_mode(mode: MemoryMode) {
     };
     STANDALONE_MEMORY_MODE.store(encoded, Ordering::Release);
 }
-use crate::bundle;
 use schemars::JsonSchema;
-use serde::Deserialize;
-pub use xai_grok_config_types::{
-    DEFAULT_RECENCY_DECAY, MemoryConfig, MemoryDreamConfig, MemoryDreamSettings,
-    MemoryEmbeddingConfig, MemoryEmbeddingSettings, MemoryFlushConfig, MemoryFlushSettings,
-    MemoryGcConfig, MemoryGcSettings, MemoryIndexConfig, MemoryIndexSettings,
-    MemoryInitialInjectionConfig, MemoryInitialInjectionSettings, MemoryMode, MemorySearchConfig,
-    MemorySearchSettings, MemorySessionConfig, MemorySessionSettings, MemorySettings,
-    MemoryWatcherConfig, MemoryWatcherSettings, MmrConfig, MmrSettings, PruningConfig,
-    PruningSettings, TemporalDecayConfig, TemporalDecaySettings,
-};
 pub fn load_memory_mode() -> std::io::Result<MemoryMode> {
     match STANDALONE_MEMORY_MODE.load(Ordering::Acquire) {
         1 => Ok(MemoryMode::Legacy),
@@ -59,8 +48,7 @@ fn resolve_standalone_memory_mode(
 /// Configuration for subagent (task tool) support.
 /// Parsed from the `[subagents]` section of `~/.grok/config.toml` or `.grok/config.toml`.
 /// Enabled by default; can be disabled via the `GROK_SUBAGENTS=0` env var or `[subagents] enabled = false` in config.toml.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, JsonSchema)]
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct SubagentsConfig {
     /// Whether subagent support is enabled. Defaults to `true`, so a `[subagents]` table that only tunes limits, models, or toggles keeps subagents on.

@@ -1228,7 +1228,7 @@ pub(crate) async fn spawn_session_actor(
         .await;
     drop(plugin_registry_wait_timer);
     let (forked_tool_override, forked_selection) = forked_tool_override
-        .map(|snapshot| (snapshot.specs, snapshot.task_model_selection))
+        .map(|snapshot| (snapshot.bundle, snapshot.task_model_selection))
         .unzip();
     let task_model_selection = LatchedTaskModelSelection::default();
     let rebuild_spec = std::sync::Arc::new(crate::session::agent_rebuild::AgentRebuildSpec {

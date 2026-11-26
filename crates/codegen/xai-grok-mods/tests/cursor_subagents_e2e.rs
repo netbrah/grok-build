@@ -12,9 +12,7 @@ use xai_grok_mods::{
     BorrowedSendFuture, ModChildControl, ModConfig, ModHost, ModRunInput, ModSessionStore,
     ModStarted, VendorToolActivity, run_mod_child_with_store, select_resume_key,
 };
-use xai_grok_tools::implementations::grok_build::task::backend::{
-    ChannelBackend, SubagentBackend,
-};
+use xai_grok_tools::implementations::grok_build::task::backend::{ChannelBackend, SubagentBackend};
 use xai_grok_tools::implementations::grok_build::task::coordinator::{
     ChildCompletion, ChildRunOutput, ChildRunRequest, ChildRunner, CoordinatorConfig,
     LocalBoxFuture, StartedChild, SubagentCoordinator, SubagentProgress,
@@ -32,7 +30,11 @@ fn stage_cursor_subagents(dest: &Path) -> PathBuf {
     .expect("cursor-subagents checkout");
     for rel in [".grok-plugin", "grok", "hooks", "types", "sidecar"] {
         let status = std::process::Command::new("cp")
-            .args(["-a", src.join(rel).to_str().unwrap(), dest.to_str().unwrap()])
+            .args([
+                "-a",
+                src.join(rel).to_str().unwrap(),
+                dest.to_str().unwrap(),
+            ])
             .status()
             .expect("cp");
         assert!(status.success(), "failed to copy {rel}");
@@ -151,6 +153,8 @@ struct Runner {
 
 impl ChildRunner for Runner {
     type Control = ModChildControl;
+    type RootControl =
+        xai_grok_tools::implementations::grok_build::task::root_control::NoRootControl;
     type CompletionData = ();
     type RunFuture = LocalBoxFuture<ChildRunOutput<()>>;
     type ValidateFuture = LocalBoxFuture<SubagentValidateTypeOutcome>;
@@ -163,11 +167,8 @@ impl ChildRunner for Runner {
         let seen = Arc::clone(&self.seen);
         Box::pin(async move {
             let is_wake = run.wake_origin.is_some();
-            let resume_key = select_resume_key(
-                &run.request.id,
-                run.request.resume_from.as_deref(),
-                is_wake,
-            );
+            let resume_key =
+                select_resume_key(&run.request.id, run.request.resume_from.as_deref(), is_wake);
             let vendor_model = run
                 .request
                 .subagent_type
@@ -246,6 +247,7 @@ fn request(id: &str, prompt: &str, subagent_type: &str) -> SubagentRequest {
         subagent_type: subagent_type.into(),
         parent_session_id: "setup-parent".into(),
         parent_prompt_id: None,
+        tool_call_id: None,
         resume_from: None,
         cwd: None,
         runtime_overrides: Default::default(),
@@ -334,7 +336,11 @@ async fn cursor_subagents_steer_queue_wake_and_schema_retry() {
                 )
                 .await
                 .expect("gpt spawn");
-            assert!(gpt.success, "gpt failed: {:?} {:?}", gpt.error, gpt.warnings);
+            assert!(
+                gpt.success,
+                "gpt failed: {:?} {:?}",
+                gpt.error, gpt.warnings
+            );
             assert!(
                 gpt.output.contains("GPT56_END_TOKEN_1234567890"),
                 "gpt output: {}",
@@ -371,8 +377,7 @@ async fn cursor_subagents_steer_queue_wake_and_schema_retry() {
             assert!(
                 grok.success,
                 "grok failed: {:?} {:?}",
-                grok.error,
-                grok.warnings
+                grok.error, grok.warnings
             );
             assert!(
                 grok.output.contains("GROK47_END_TOKEN_0987654321"),
@@ -436,7 +441,11 @@ async fn cursor_subagents_steer_queue_wake_and_schema_retry() {
                 "steer not accepted: {steered:?}"
             );
             let slow = slow_spawn.await.unwrap().expect("slow spawn");
-            assert!(slow.success, "slow failed: {:?} {:?}", slow.error, slow.warnings);
+            assert!(
+                slow.success,
+                "slow failed: {:?} {:?}",
+                slow.error, slow.warnings
+            );
             assert!(
                 slow.output.contains("QUEUE_TOKEN_ABCDEFGHIJ"),
                 "queue drain missing: {}",

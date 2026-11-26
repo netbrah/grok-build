@@ -20,7 +20,6 @@ pub(super) fn child_safe_tool_specs(
     messaging_grant: ChildMessagingGrant,
     kind_for_name: impl Fn(&str) -> Option<ToolKind>,
 ) -> Vec<ToolSpec> {
-    // merge: grant + fail-closed unknown kinds, and keep v2 collaboration names
     // Unknown names are parent-only capabilities; granted messaging exempts only the active-message kind.
     // v2 collaboration tools share that kind and stay available to children.
     match projection {
@@ -178,6 +177,14 @@ impl ToolSpecBundle {
     }
 
     pub(super) fn child_safe(self, projection: ChildToolProjection) -> Self {
+        self.child_safe_with_grant(projection, ChildMessagingGrant::Ungranted)
+    }
+
+    pub(super) fn child_safe_with_grant(
+        self,
+        projection: ChildToolProjection,
+        messaging_grant: ChildMessagingGrant,
+    ) -> Self {
         let kinds: Vec<_> = match self
             .companion
             .as_ref()
@@ -194,7 +201,8 @@ impl ToolSpecBundle {
         self.filter_specs(|specs| {
             let kind = kinds[position];
             position += 1;
-            *specs = child_safe_tool_specs(std::mem::take(specs), projection, |_| kind);
+            *specs =
+                child_safe_tool_specs(std::mem::take(specs), projection, messaging_grant, |_| kind);
         })
     }
     pub(super) fn with_native_inputs(

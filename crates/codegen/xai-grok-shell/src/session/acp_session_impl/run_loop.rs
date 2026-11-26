@@ -1916,11 +1916,10 @@ pub(super) async fn run_session(
                             let _ = respond_to.send(session.client_hooks.borrow().clone());
                         }
                         SessionCommand::SnapshotToolDefinitions { respond_to } => {
-                            let defs = session.prepare_tool_definitions_inner().await;
                             let task_model_selection =
                                 session.rebuild_spec.task_model_selection.get();
                             let _ = respond_to.send(crate::session::commands::ForkedToolSnapshot {
-                                specs: session.turn_base_tool_specs(&defs),
+                                bundle: session.prepare_parent_tool_bundle(),
                                 task_model_selection,
                             });
                         }

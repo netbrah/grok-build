@@ -157,7 +157,7 @@ impl coordinator::ChildRunner for ShellChildRunner {
                 let (pool, hooks, definitions) = tokio::join!(
                     handle.snapshot_mcp_pool(),
                     handle.snapshot_client_hooks(),
-                    handle.snapshot_tool_definitions_with_identity()
+                    handle.snapshot_tool_definitions()
                 );
                 ctx.parent_mcp_pool = pool;
                 ctx.client_hooks = hooks;
