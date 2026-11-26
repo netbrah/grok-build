@@ -202,6 +202,7 @@ fn request(id: &str, parent_session_id: &str, owner: SubagentOwner) -> SubagentR
         surface_completion: false,
         await_to_completion: false,
         fork_context: false,
+        context: Default::default(),
         owner,
         cancel_token: tokio_util::sync::CancellationToken::new(),
         spawn_root: Default::default(),
