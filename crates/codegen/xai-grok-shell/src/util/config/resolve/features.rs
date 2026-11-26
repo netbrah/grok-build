@@ -68,6 +68,11 @@ pub(crate) const REMOTE_FETCH_ENABLED_DEFAULT: bool = true;
 /// Keys whose dedicated resolver walks managed before user `config.toml`.
 /// The effective merge lets the user file win for every other key.
 pub const MANAGED_WINS_OVER_USER: &[&str] = &[REMOTE_FETCH_CONFIG_PATH];
+
+fn remote_fetch_value(v: &TomlValue) -> Option<bool> {
+    v.get("features")?.get("remote_fetch")?.as_bool()
+}
+
 /// This walks the layers first-match instead of using the plain effective-config merge, which puts the user layer over managed.
 /// For this knob the management layer must win, so a user's stray `remote_fetch = true` cannot re-enable a deployment's "never fetch" decision.
 fn remote_fetch_enabled_from_layers(layers: &crate::config::ConfigLayers) -> bool {
@@ -407,10 +412,22 @@ mod multi_agent_v2_feature_tests {
         // Absent everywhere: ships dark.
         assert!(!compose_multi_agent_v2_feature(None, None, None));
         // config tier enables.
-        assert!(compose_multi_agent_v2_feature(None, Some(&features_toml(true)), None));
+        assert!(compose_multi_agent_v2_feature(
+            None,
+            Some(&features_toml(true)),
+            None
+        ));
         // env beats config (both directions).
-        assert!(compose_multi_agent_v2_feature(None, Some(&features_toml(false)), Some(true)));
-        assert!(!compose_multi_agent_v2_feature(None, Some(&features_toml(true)), Some(false)));
+        assert!(compose_multi_agent_v2_feature(
+            None,
+            Some(&features_toml(false)),
+            Some(true)
+        ));
+        assert!(!compose_multi_agent_v2_feature(
+            None,
+            Some(&features_toml(true)),
+            Some(false)
+        ));
         // pin beats env (both directions).
         assert!(compose_multi_agent_v2_feature(
             Some(&features_toml(true)),

@@ -56,9 +56,10 @@ pub(crate) fn truncate_conversation_for_prompt(
 /// had to be brought under the same snap (apex-waj.21 review F-4, coordinator
 /// adjudication: the promise is only worth what every cut site honours).
 pub(crate) fn truncate_conversation_at(items: &mut Vec<ConversationItem>, at: usize) {
-    let snapped = xai_grok_sampling_types::conversation::tool_search::snap_index_over_discovery_pairs(
-        items, at,
-    );
+    let snapped =
+        xai_grok_sampling_types::conversation::tool_search::snap_index_over_discovery_pairs(
+            items, at,
+        );
     items.truncate(snapped);
 }
 
@@ -67,7 +68,7 @@ pub(crate) fn truncate_conversation_at(items: &mut Vec<ConversationItem>, at: us
 /// Keep the "complete turn" definition in sync with `count_complete_turns` in `xai-grok-subagent-resolution/src/context.rs`.
 pub(crate) fn fork_filter_chat(items: &mut Vec<ConversationItem>) {
     items.retain(|item| match item {
-        ConversationItem::User(u) => u.synthetic_reason.is_none(),
+        ConversationItem::User(u) => u.synthetic_reason.is_human(),
         // A discovery pair is KEPT: it is provider-side loaded-tool state, and a
         // child that inherits the history must inherit the pair too (A-26). It is
         // also not a synthetic user message, which is the only thing this pass removes.
@@ -77,10 +78,6 @@ pub(crate) fn fork_filter_chat(items: &mut Vec<ConversationItem>) {
         | ConversationItem::ToolResult(_)
         | ConversationItem::BackendToolCall(_)
         | ConversationItem::Reasoning(_) => true,
-    });
-    items.retain(|item| match item {
-        ConversationItem::User(u) => u.synthetic_reason.is_human(),
-        _ => true,
     });
 
     // Only Assistant advances the boundary; everything else is transparent.
@@ -167,9 +164,10 @@ pub(crate) fn fork_filter_chat(items: &mut Vec<ConversationItem>) {
     // alone (`session_recap::pop_trailing_tool_run` applies the same rule).
     use xai_grok_sampling_types::conversation::tool_search::trailing_discovery_is_unpaired;
     while trailing_discovery_is_unpaired(items) {
-        let key = items.last().and_then(ConversationItem::discovery).and_then(|search| {
-            search.call_id().map(str::to_owned)
-        });
+        let key = items
+            .last()
+            .and_then(ConversationItem::discovery)
+            .and_then(|search| search.call_id().map(str::to_owned));
         items.pop();
         if let Some(key) = key {
             items.retain(|other| {

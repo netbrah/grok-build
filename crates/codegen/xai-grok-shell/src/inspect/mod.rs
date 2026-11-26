@@ -592,19 +592,6 @@ async fn list_instructions(
     // Phase 2 cutoff: when imported, stop classifying `.claude/rules/` paths as rules
     // Equivalent dirs come in via `[paths] extra_rule_dirs`
     let imported = crate::claude_import::is_claude_import_marked();
-    // Pre-expand `~/` and resolve once, so the per-config-file matching loop
-    // can use a clean prefix check. Empty/invalid paths fall
-    // through to a no-op match.
-    //
-    // Discovery itself happens centrally in `read_agents_config_with_paths`;
-    // these prefixes only classify the returned entries for inspect output.
-    //
-    // TODO: `extra_rule_dirs` only re-classifies files that `read_agents_config_with_paths` has already discovered. Plumbing it through discovery (so arbitrary user-configured dirs are surfaced as rules) is out of scope for this stack.
-    // Skills (`extensions/skills.rs`) take the typed-scan path so they don't have this limitation; rules need the same treatment in a follow-up.
-    let extra_rule_prefixes: Vec<std::path::PathBuf> = extra_rule_dirs
-        .iter()
-        .map(|d| crate::util::expand_home(d))
-        .collect();
 
     configs
         .into_iter()

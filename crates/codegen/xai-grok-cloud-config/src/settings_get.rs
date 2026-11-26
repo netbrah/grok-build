@@ -41,9 +41,23 @@ impl SettingsQuery {
         auth: GrokAuth,
         auth_config: GrokComConfig,
     ) -> SettingsQuery {
+        Self::from_proxy_url(
+            endpoints.proxy_url(),
+            endpoints.alpha_test_key.clone(),
+            auth,
+            auth_config,
+        )
+    }
+
+    pub fn from_proxy_url(
+        proxy_url: String,
+        alpha_test_key: Option<String>,
+        auth: GrokAuth,
+        auth_config: GrokComConfig,
+    ) -> SettingsQuery {
         SettingsQuery {
             auth: Some(auth),
-            endpoint: SettingsEndpoint::from(endpoints),
+            endpoint: SettingsEndpoint::new(proxy_url, alpha_test_key),
             auth_config: Some(auth_config),
         }
     }

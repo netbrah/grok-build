@@ -108,19 +108,18 @@ impl MessageDeliveryState {
     }
 
     /// Consumes the wait-abort mark in the same step, so an abort noted after this call belongs
-    /// to a later drain and a failed barrier cannot leave it set; only a mark noted for `running`
+    /// to a later drain and a failed barrier cannot leave it set; only a mark noted for this binding
     /// counts.
     fn begin_delivery(
         &mut self,
-        running: &AgentTask,
+        binding: &ParentTurnBinding,
     ) -> (
         Vec<ParentDeliveryMessage>,
         ActiveAgentMessageSafePointTrigger,
     ) {
-        let binding = turn_binding(running);
-        let messages = self.lifecycle.begin_delivery(&binding);
-        self.sync_interject_signal(Some(&binding));
-        let trigger = if self.interject_signal.take_wait_aborted(running.epoch) {
+        let messages = self.lifecycle.begin_delivery(binding);
+        self.sync_interject_signal(Some(binding));
+        let trigger = if self.interject_signal.take_wait_aborted(*binding.epoch()) {
             ActiveAgentMessageSafePointTrigger::WaitAbort
         } else {
             ActiveAgentMessageSafePointTrigger::Natural
@@ -371,7 +370,10 @@ impl SessionActor {
                         .as_ref()
                         .unwrap_or_else(|| unreachable!("slot effective only while running")),
                 );
-                state.message_delivery.held_input.stamp_parent(&message.message_id);
+                state
+                    .message_delivery
+                    .held_input
+                    .stamp_parent(&message.message_id);
                 state
                     .message_delivery
                     .admit_pending(
@@ -402,7 +404,6 @@ impl SessionActor {
         let _ = respond_to.send(ActiveMessageAdmission::Admitted);
         Self::maybe_start_running_task(self.clone(), completion_tx).await;
     }
-
 
     fn held_parent_view(
         &self,
@@ -487,7 +488,7 @@ impl SessionActor {
         delivery
             .held_input
             .bind_parent_delivery(binding, binding_meta)?;
-        delivery.lifecycle.begin_delivery(binding);
+        let (_, trigger) = delivery.begin_delivery(binding);
         let mut commit = Some(commit);
         let result = delivery.lifecycle.finish_delivery(binding, |messages| {
             let views: Vec<_> = messages
@@ -500,7 +501,7 @@ impl SessionActor {
                 message
                     .content()
                     .telemetry
-                    .record_safe_point_delivery(delivered_at);
+                    .record_safe_point_delivery(delivered_at, trigger);
             }
             Ok(())
         });
@@ -527,11 +528,12 @@ impl SessionActor {
             let Some(task) = state.running_task.as_ref() else {
                 return false;
             };
-            let (messages, trigger) = state.message_delivery.begin_delivery(task);
+            let binding = turn_binding(task);
+            let (messages, trigger) = state.message_delivery.begin_delivery(&binding);
             if messages.is_empty() {
                 return false;
             }
-            (turn_binding(task), trigger)
+            (binding, trigger)
         };
         // The barrier precedes every visible side effect: a dead or cancelled
         // persistence actor skips delivery, and a teardown settlement landing

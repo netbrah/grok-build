@@ -9,6 +9,7 @@ use crate::session::helpers::chat::floor_char_boundary;
 /// The instruction targets 5-12 words; this only guards against runaway output.
 /// Rows truncate to width on render.
 pub(crate) const TURN_SUMMARY_MAX_CHARS: usize = 200;
+const ANCHOR_MAX_CHARS: usize = 120;
 
 /// The message that opened the latest prompt turn and the agent's visible text after it.
 /// The opener can be a real prompt or a server-initiated wake (scheduler, task or subagent completion, agent message).
@@ -100,7 +101,7 @@ pub(crate) fn turn_summary_user_message(user_text: &str, reply: &str) -> String 
 /// `None` when no real user message with text exists (caller should skip generation).
 pub(crate) fn last_user_anchor(conversation: &[ConversationItem]) -> Option<String> {
     let text = conversation.iter().rev().find_map(|item| match item {
-        ConversationItem::User(u) if u.synthetic_reason.is_none() => {
+        ConversationItem::User(u) if u.synthetic_reason.is_human() => {
             let text = item.text_content();
             (!text.trim().is_empty()).then_some(text)
         }

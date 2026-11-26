@@ -1115,7 +1115,9 @@ impl SessionActor {
                     query_params: Default::default(),
                     env_http_headers: Default::default(),
                     context_window: std::num::NonZeroU64::new(256_000).unwrap(),
+                    max_request_bytes: None,
                     reasoning_effort: None,
+                    reasoning_summary: None,
                     ultra_wire_effort: None,
                     stream_tool_calls: None,
                     cache_ttl: None,
@@ -2492,7 +2494,7 @@ impl SessionActor {
 
     async fn submit_turn_request(
         self: &Arc<Self>,
-        mut request: ConversationRequest,
+        request: ConversationRequest,
         binding: &xai_chat_state::RequestTransportBinding,
         prepared_config: Option<SamplingConfig>,
     ) -> Result<SamplerTurnOutcome, xai_grok_sampler::SamplingErrorInfo> {
@@ -2503,7 +2505,7 @@ impl SessionActor {
 
     async fn submit_turn_request_core(
         self: &Arc<Self>,
-        request: ConversationRequest,
+        mut request: ConversationRequest,
         binding: &xai_chat_state::RequestTransportBinding,
         prepared_config: Option<SamplingConfig>,
         primary: bool,

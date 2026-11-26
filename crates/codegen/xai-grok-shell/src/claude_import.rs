@@ -143,8 +143,10 @@ fn import_permission(
 #[path = "claude_import_tests.rs"]
 mod tests;
 
-    /// RAII guard that removes an env var on drop, preventing leaks when
-    /// an assertion panics before manual cleanup.
+#[cfg(test)]
+mod legacy_import_tests {
+    use super::*;
+    use serial_test::serial;
 
     #[test]
     fn extract_hooks_basic_command() {
@@ -839,3 +841,4 @@ extra_rule_dirs = ["/c/rules"]
             "cache should be populated after a call"
         );
     }
+}
