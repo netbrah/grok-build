@@ -39,9 +39,7 @@ use xai_acp_lib::{
 
 use crate::agent::config::Config as AgentConfig;
 use crate::agent::mvp_agent::MvpAgent;
-use crate::agent::remote_config::{
-    ModelFetchAuth, ModelsFetchOutcome, prefetch_models_blocking,
-};
+use crate::agent::remote_config::{ModelFetchAuth, ModelsFetchOutcome, prefetch_models_blocking};
 
 /// Swappable destination for the relay task.
 /// Points at the current ACP connection's gateway sender.
@@ -456,7 +454,6 @@ async fn run_persistent_agent(
     mut agent_config: AgentConfig,
     mut connection_rx: mpsc::UnboundedReceiver<NewConnectionChannels>,
     prefetched_models: Option<ModelsFetchOutcome>,
-    prefetched_models: Option<IndexMap<String, ModelEntry>>,
     keepalive: &mut Option<Rc<MvpAgent>>,
 ) {
     let (gw_tx, mut gw_rx) = tokio::sync::mpsc::unbounded_channel::<AcpClientMessage>();

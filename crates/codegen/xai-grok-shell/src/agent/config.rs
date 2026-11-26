@@ -17,13 +17,12 @@ use xai_grok_config::{Capability, Distribution};
 use xai_grok_login::{AuthManager, GrokComConfig};
 use xai_grok_sampler::{AuthScheme, SamplerConfig};
 use xai_grok_sampling_types::{
-    conversation::ToolCacheBreakpoint,
-    messages::McpServerDecl,
     CONTEXT_WINDOWS_META_KEY, CatalogFamily, CompactionAtTokens, CompactionsRemaining,
     MODEL_NOTICE_META_KEY, ModelNotice, REASONING_EFFORT_META_KEY, REASONING_EFFORTS_META_KEY,
     ReasoningEffort, ReasoningEffortOption, ReasoningSummary, SamplingError,
-    context_windows_meta_value, is_anthropic_model, reasoning_effort_meta_value,
-    reasoning_efforts_meta_value, resolve_api_backend, resolve_family, resolve_reasoning_efforts,
+    context_windows_meta_value, conversation::ToolCacheBreakpoint, is_anthropic_model,
+    messages::McpServerDecl, reasoning_effort_meta_value, reasoning_efforts_meta_value,
+    resolve_api_backend, resolve_family, resolve_reasoning_efforts,
 };
 use xai_grok_tools::types::compat::{CompatConfig, CompatConfigToml};
 /// Determines behavior like relay sync enablement.
@@ -430,10 +429,7 @@ impl Default for EndpointsConfig {
             // APEX_LLM_PROXY_KEY. Per-field layering: any config/managed
             // `default_env_key` still wins (deep merge over this base).
             #[cfg(feature = "apex-deploy")]
-            default_env_key: Some(EnvKeys::new([
-                "CODEX_LLM_PROXY_KEY",
-                "APEX_LLM_PROXY_KEY",
-            ])),
+            default_env_key: Some(EnvKeys::new(["CODEX_LLM_PROXY_KEY", "APEX_LLM_PROXY_KEY"])),
             default_context_window: None,
             default_model_family: None,
             default_agent_type: None,
@@ -4016,9 +4012,13 @@ fn model_authority_view(
     // inside its branches, so a broader start would leak past the seam
     // guards.
     let mut api_backend = if is_prefetched {
-        donor.map(|d| d.info.api_backend.clone()).unwrap_or_default()
+        donor
+            .map(|d| d.info.api_backend.clone())
+            .unwrap_or_default()
     } else {
-        bundled_entry.map(|b| b.info.api_backend.clone()).unwrap_or_default()
+        bundled_entry
+            .map(|b| b.info.api_backend.clone())
+            .unwrap_or_default()
     };
     let mut api_backend_source = if !is_prefetched
         && bundled_entry.is_some_and(|b| b.info.api_backend != ApiBackend::default())
@@ -4109,8 +4109,7 @@ fn model_authority_view(
         api_backend_source = FieldSource::Config;
     }
     debug_assert_eq!(
-        api_backend,
-        info.api_backend,
+        api_backend, info.api_backend,
         "api_backend replay diverged from the resolver for {key:?}"
     );
 
@@ -4125,13 +4124,12 @@ fn model_authority_view(
     let mut context_window = bundled_entry
         .map(|b| b.info.context_window)
         .unwrap_or(fallback_cw);
-    let mut context_window_source = if !is_prefetched
-        && bundled_entry.is_some_and(|b| b.info.context_window != fallback_cw)
-    {
-        FieldSource::BundledRow
-    } else {
-        FieldSource::BuiltIn
-    };
+    let mut context_window_source =
+        if !is_prefetched && bundled_entry.is_some_and(|b| b.info.context_window != fallback_cw) {
+            FieldSource::BundledRow
+        } else {
+            FieldSource::BuiltIn
+        };
     if let Some(row) = row {
         context_window = row.info.context_window;
         if row.info.context_window.get() == DEFAULT_CONTEXT_WINDOW {
@@ -4162,15 +4160,12 @@ fn model_authority_view(
             context_window_source = FieldSource::EndpointDefaults;
         }
     }
-    if let Some(cw) = override_cfg
-        .and_then(|ov| ov.context_window.and_then(NonZeroU64::new))
-    {
+    if let Some(cw) = override_cfg.and_then(|ov| ov.context_window.and_then(NonZeroU64::new)) {
         context_window = cw;
         context_window_source = FieldSource::Config;
     }
     debug_assert_eq!(
-        context_window,
-        info.context_window,
+        context_window, info.context_window,
         "context_window replay diverged from the resolver for {key:?}"
     );
 
@@ -4181,17 +4176,20 @@ fn model_authority_view(
     // block assigns this field only inside its branches (a broader start
     // would leak past the `is_none()` seam guards).
     let mut model_family = if is_prefetched {
-        donor.map(|d| d.info.model_family.clone()).unwrap_or_default()
+        donor
+            .map(|d| d.info.model_family.clone())
+            .unwrap_or_default()
     } else {
-        bundled_entry.map(|b| b.info.model_family.clone()).unwrap_or_default()
+        bundled_entry
+            .map(|b| b.info.model_family.clone())
+            .unwrap_or_default()
     };
-    let mut model_family_source = if !is_prefetched
-        && bundled_entry.is_some_and(|b| b.info.model_family.is_some())
-    {
-        FieldSource::BundledRow
-    } else {
-        FieldSource::BuiltIn
-    };
+    let mut model_family_source =
+        if !is_prefetched && bundled_entry.is_some_and(|b| b.info.model_family.is_some()) {
+            FieldSource::BundledRow
+        } else {
+            FieldSource::BuiltIn
+        };
     if let Some(row) = row {
         if let Some(family) = &row.info.model_family {
             model_family = Some(family.clone());
@@ -4247,8 +4245,7 @@ fn model_authority_view(
         model_family_source = FieldSource::Config;
     }
     debug_assert_eq!(
-        model_family,
-        info.model_family,
+        model_family, info.model_family,
         "model_family replay diverged from the resolver for {key:?}"
     );
 
@@ -4281,8 +4278,7 @@ fn model_authority_view(
         max_completion_tokens_source = FieldSource::Config;
     }
     debug_assert_eq!(
-        max_completion_tokens,
-        info.max_completion_tokens,
+        max_completion_tokens, info.max_completion_tokens,
         "max_completion_tokens replay diverged from the resolver for {key:?}"
     );
 
@@ -4292,13 +4288,12 @@ fn model_authority_view(
     let mut reasoning_efforts = bundled_entry
         .map(|b| b.info.reasoning_efforts.clone())
         .unwrap_or_default();
-    let mut reasoning_efforts_source = if !is_prefetched
-        && bundled_entry.is_some_and(|b| !b.info.reasoning_efforts.is_empty())
-    {
-        FieldSource::BundledRow
-    } else {
-        FieldSource::BuiltIn
-    };
+    let mut reasoning_efforts_source =
+        if !is_prefetched && bundled_entry.is_some_and(|b| !b.info.reasoning_efforts.is_empty()) {
+            FieldSource::BundledRow
+        } else {
+            FieldSource::BuiltIn
+        };
     if let Some(row) = row {
         reasoning_efforts = row.info.reasoning_efforts.clone();
         if !row.info.reasoning_efforts.is_empty() {
@@ -4329,8 +4324,7 @@ fn model_authority_view(
         reasoning_efforts_source = FieldSource::Config;
     }
     debug_assert_eq!(
-        reasoning_efforts,
-        info.reasoning_efforts,
+        reasoning_efforts, info.reasoning_efforts,
         "reasoning_efforts replay diverged from the resolver for {key:?}"
     );
 
@@ -4339,13 +4333,12 @@ fn model_authority_view(
     let mut cache_ttl = bundled_entry
         .map(|b| b.info.cache_ttl.clone())
         .unwrap_or_default();
-    let mut cache_ttl_source = if !is_prefetched
-        && bundled_entry.is_some_and(|b| b.info.cache_ttl.is_some())
-    {
-        FieldSource::BundledRow
-    } else {
-        FieldSource::BuiltIn
-    };
+    let mut cache_ttl_source =
+        if !is_prefetched && bundled_entry.is_some_and(|b| b.info.cache_ttl.is_some()) {
+            FieldSource::BundledRow
+        } else {
+            FieldSource::BuiltIn
+        };
     if let Some(row) = row {
         cache_ttl = row.info.cache_ttl.clone();
         if row.info.cache_ttl.is_some() {
@@ -4355,13 +4348,14 @@ fn model_authority_view(
     if let Some(ttl) = override_cfg.and_then(|ov| ov.cache_ttl.as_ref()) {
         cache_ttl = Some(ttl.clone());
         cache_ttl_source = FieldSource::Config;
-    } else if cache_ttl.is_none() && let Some(ttl) = &cfg.models.cache_ttl {
+    } else if cache_ttl.is_none()
+        && let Some(ttl) = &cfg.models.cache_ttl
+    {
         cache_ttl = Some(ttl.clone());
         cache_ttl_source = FieldSource::Config;
     }
     debug_assert_eq!(
-        cache_ttl,
-        info.cache_ttl,
+        cache_ttl, info.cache_ttl,
         "cache_ttl replay diverged from the resolver for {key:?}"
     );
 
@@ -4373,13 +4367,12 @@ fn model_authority_view(
     let mut thinking_replay = bundled_entry
         .map(|b| b.info.thinking_replay.clone())
         .unwrap_or_default();
-    let mut thinking_replay_source = if !is_prefetched
-        && bundled_entry.is_some_and(|b| b.info.thinking_replay.is_some())
-    {
-        FieldSource::BundledRow
-    } else {
-        FieldSource::BuiltIn
-    };
+    let mut thinking_replay_source =
+        if !is_prefetched && bundled_entry.is_some_and(|b| b.info.thinking_replay.is_some()) {
+            FieldSource::BundledRow
+        } else {
+            FieldSource::BuiltIn
+        };
     if let Some(row) = row {
         thinking_replay = row.info.thinking_replay.clone();
         if row.info.thinking_replay.is_some() {
@@ -4396,23 +4389,20 @@ fn model_authority_view(
         thinking_replay_source = FieldSource::Config;
     }
     debug_assert_eq!(
-        thinking_replay,
-        info.thinking_replay,
+        thinking_replay, info.thinking_replay,
         "thinking_replay replay diverged from the resolver for {key:?}"
     );
 
     // ---- top_k / stop_sequences: MGW F2 (apex-ayl.113) — explicit row
     // field -> [model.<key>] -> [models] global (config-file authority);
     // no seam touches these fields (the `cache_ttl` chain verbatim).
-    let mut top_k = bundled_entry
-        .map(|b| b.info.top_k)
-        .unwrap_or_default();
-    let mut top_k_source = if !is_prefetched && bundled_entry.is_some_and(|b| b.info.top_k.is_some())
-    {
-        FieldSource::BundledRow
-    } else {
-        FieldSource::BuiltIn
-    };
+    let mut top_k = bundled_entry.map(|b| b.info.top_k).unwrap_or_default();
+    let mut top_k_source =
+        if !is_prefetched && bundled_entry.is_some_and(|b| b.info.top_k.is_some()) {
+            FieldSource::BundledRow
+        } else {
+            FieldSource::BuiltIn
+        };
     if let Some(row) = row {
         top_k = row.info.top_k;
         if row.info.top_k.is_some() {
@@ -4422,13 +4412,14 @@ fn model_authority_view(
     if let Some(v) = override_cfg.and_then(|ov| ov.top_k) {
         top_k = Some(v);
         top_k_source = FieldSource::Config;
-    } else if top_k.is_none() && let Some(v) = cfg.models.top_k {
+    } else if top_k.is_none()
+        && let Some(v) = cfg.models.top_k
+    {
         top_k = Some(v);
         top_k_source = FieldSource::Config;
     }
     debug_assert_eq!(
-        top_k,
-        info.top_k,
+        top_k, info.top_k,
         "top_k replay diverged from the resolver for {key:?}"
     );
 
@@ -4436,9 +4427,7 @@ fn model_authority_view(
         .map(|b| b.info.stop_sequences.clone())
         .unwrap_or_default();
     let mut stop_sequences_source =
-        if !is_prefetched
-            && bundled_entry.is_some_and(|b| b.info.stop_sequences.is_some())
-        {
+        if !is_prefetched && bundled_entry.is_some_and(|b| b.info.stop_sequences.is_some()) {
             FieldSource::BundledRow
         } else {
             FieldSource::BuiltIn
@@ -4452,13 +4441,14 @@ fn model_authority_view(
     if let Some(v) = override_cfg.and_then(|ov| ov.stop_sequences.as_ref()) {
         stop_sequences = Some(v.clone());
         stop_sequences_source = FieldSource::Config;
-    } else if stop_sequences.is_none() && let Some(v) = &cfg.models.stop_sequences {
+    } else if stop_sequences.is_none()
+        && let Some(v) = &cfg.models.stop_sequences
+    {
         stop_sequences = Some(v.clone());
         stop_sequences_source = FieldSource::Config;
     }
     debug_assert_eq!(
-        stop_sequences,
-        info.stop_sequences,
+        stop_sequences, info.stop_sequences,
         "stop_sequences replay diverged from the resolver for {key:?}"
     );
 
@@ -4492,22 +4482,20 @@ fn model_authority_view(
         disable_parallel_tool_use_source = FieldSource::Config;
     }
     debug_assert_eq!(
-        disable_parallel_tool_use,
-        info.disable_parallel_tool_use,
+        disable_parallel_tool_use, info.disable_parallel_tool_use,
         "disable_parallel_tool_use replay diverged from the resolver for {key:?}"
     );
 
     let mut tools_cache_breakpoint = bundled_entry
         .map(|b| b.info.tools_cache_breakpoint.clone())
         .unwrap_or_default();
-    let mut tools_cache_breakpoint_source =
-        if !is_prefetched
-            && bundled_entry.is_some_and(|b| b.info.tools_cache_breakpoint.is_some())
-        {
-            FieldSource::BundledRow
-        } else {
-            FieldSource::BuiltIn
-        };
+    let mut tools_cache_breakpoint_source = if !is_prefetched
+        && bundled_entry.is_some_and(|b| b.info.tools_cache_breakpoint.is_some())
+    {
+        FieldSource::BundledRow
+    } else {
+        FieldSource::BuiltIn
+    };
     if let Some(row) = row {
         tools_cache_breakpoint = row.info.tools_cache_breakpoint.clone();
         if row.info.tools_cache_breakpoint.is_some() {
@@ -4517,14 +4505,14 @@ fn model_authority_view(
     if let Some(v) = override_cfg.and_then(|ov| ov.tools_cache_breakpoint.as_ref()) {
         tools_cache_breakpoint = Some(v.clone());
         tools_cache_breakpoint_source = FieldSource::Config;
-    } else if tools_cache_breakpoint.is_none() && let Some(v) = &cfg.models.tools_cache_breakpoint
+    } else if tools_cache_breakpoint.is_none()
+        && let Some(v) = &cfg.models.tools_cache_breakpoint
     {
         tools_cache_breakpoint = Some(v.clone());
         tools_cache_breakpoint_source = FieldSource::Config;
     }
     debug_assert_eq!(
-        tools_cache_breakpoint,
-        info.tools_cache_breakpoint,
+        tools_cache_breakpoint, info.tools_cache_breakpoint,
         "tools_cache_breakpoint replay diverged from the resolver for {key:?}"
     );
 
@@ -4535,13 +4523,12 @@ fn model_authority_view(
     let mut server_tools = bundled_entry
         .map(|b| b.info.server_tools.clone())
         .unwrap_or_default();
-    let mut server_tools_source = if !is_prefetched
-        && bundled_entry.is_some_and(|b| b.info.server_tools.is_some())
-    {
-        FieldSource::BundledRow
-    } else {
-        FieldSource::BuiltIn
-    };
+    let mut server_tools_source =
+        if !is_prefetched && bundled_entry.is_some_and(|b| b.info.server_tools.is_some()) {
+            FieldSource::BundledRow
+        } else {
+            FieldSource::BuiltIn
+        };
     if let Some(row) = row {
         server_tools = row.info.server_tools.clone();
         if row.info.server_tools.is_some() {
@@ -4551,26 +4538,26 @@ fn model_authority_view(
     if let Some(v) = override_cfg.and_then(|ov| ov.server_tools.as_ref()) {
         server_tools = Some(v.clone());
         server_tools_source = FieldSource::Config;
-    } else if server_tools.is_none() && let Some(v) = &cfg.models.server_tools {
+    } else if server_tools.is_none()
+        && let Some(v) = &cfg.models.server_tools
+    {
         server_tools = Some(v.clone());
         server_tools_source = FieldSource::Config;
     }
     debug_assert_eq!(
-        server_tools,
-        info.server_tools,
+        server_tools, info.server_tools,
         "server_tools replay diverged from the resolver for {key:?}"
     );
 
     let mut mcp_servers = bundled_entry
         .map(|b| b.info.mcp_servers.clone())
         .unwrap_or_default();
-    let mut mcp_servers_source = if !is_prefetched
-        && bundled_entry.is_some_and(|b| b.info.mcp_servers.is_some())
-    {
-        FieldSource::BundledRow
-    } else {
-        FieldSource::BuiltIn
-    };
+    let mut mcp_servers_source =
+        if !is_prefetched && bundled_entry.is_some_and(|b| b.info.mcp_servers.is_some()) {
+            FieldSource::BundledRow
+        } else {
+            FieldSource::BuiltIn
+        };
     if let Some(row) = row {
         mcp_servers = row.info.mcp_servers.clone();
         if row.info.mcp_servers.is_some() {
@@ -4580,26 +4567,26 @@ fn model_authority_view(
     if let Some(v) = override_cfg.and_then(|ov| ov.mcp_servers.as_ref()) {
         mcp_servers = Some(v.clone());
         mcp_servers_source = FieldSource::Config;
-    } else if mcp_servers.is_none() && let Some(v) = &cfg.models.mcp_servers {
+    } else if mcp_servers.is_none()
+        && let Some(v) = &cfg.models.mcp_servers
+    {
         mcp_servers = Some(v.clone());
         mcp_servers_source = FieldSource::Config;
     }
     debug_assert_eq!(
-        mcp_servers,
-        info.mcp_servers,
+        mcp_servers, info.mcp_servers,
         "mcp_servers replay diverged from the resolver for {key:?}"
     );
 
     let mut mcp_toolset_server = bundled_entry
         .map(|b| b.info.mcp_toolset_server.clone())
         .unwrap_or_default();
-    let mut mcp_toolset_server_source = if !is_prefetched
-        && bundled_entry.is_some_and(|b| b.info.mcp_toolset_server.is_some())
-    {
-        FieldSource::BundledRow
-    } else {
-        FieldSource::BuiltIn
-    };
+    let mut mcp_toolset_server_source =
+        if !is_prefetched && bundled_entry.is_some_and(|b| b.info.mcp_toolset_server.is_some()) {
+            FieldSource::BundledRow
+        } else {
+            FieldSource::BuiltIn
+        };
     if let Some(row) = row {
         mcp_toolset_server = row.info.mcp_toolset_server.clone();
         if row.info.mcp_toolset_server.is_some() {
@@ -4609,13 +4596,14 @@ fn model_authority_view(
     if let Some(v) = override_cfg.and_then(|ov| ov.mcp_toolset_server.as_ref()) {
         mcp_toolset_server = Some(v.clone());
         mcp_toolset_server_source = FieldSource::Config;
-    } else if mcp_toolset_server.is_none() && let Some(v) = &cfg.models.mcp_toolset_server {
+    } else if mcp_toolset_server.is_none()
+        && let Some(v) = &cfg.models.mcp_toolset_server
+    {
         mcp_toolset_server = Some(v.clone());
         mcp_toolset_server_source = FieldSource::Config;
     }
     debug_assert_eq!(
-        mcp_toolset_server,
-        info.mcp_toolset_server,
+        mcp_toolset_server, info.mcp_toolset_server,
         "mcp_toolset_server replay diverged from the resolver for {key:?}"
     );
 
@@ -4766,7 +4754,7 @@ pub(crate) fn bind_messages_wire_model(
         [] => {
             return Err(SamplingError::InvalidConfiguration(
                 "messages-wire binding failed: no catalog model with an exact info.model slug match (the 47b gate is exact-match only; the dotted/hyphen alias and prefix bridges are retired)",
-            ))
+            ));
         }
         _ => {
             // Duplicate twin rows are operator-sanctioned (1M context-window
@@ -4795,7 +4783,7 @@ pub(crate) fn bind_messages_wire_model(
                     (tier, *pos)
                 })
                 .expect("matches is non-empty in the _ arm");
-            let (key, entry) = (&chosen.1 .0, chosen.1 .1);
+            let (key, entry) = (&chosen.1.0, chosen.1.1);
             tracing::debug!(
                 requested_slug,
                 candidate_keys = ?matches
@@ -4810,7 +4798,10 @@ pub(crate) fn bind_messages_wire_model(
     };
     let view = model_authority_view(cfg, key, &prefetched, entry);
     if view.api_backend.value == ApiBackend::Messages
-        && !matches!(view.api_backend.source, FieldSource::Config | FieldSource::ProxyRow)
+        && !matches!(
+            view.api_backend.source,
+            FieldSource::Config | FieldSource::ProxyRow
+        )
     {
         return Err(SamplingError::InvalidConfiguration(
             "messages-wire binding failed: a Messages api_backend requires an explicit authority (an explicit row api_backend field or a [model.<id>] config entry); an inferred messages backend fails closed",
@@ -4941,8 +4932,7 @@ fn default_models(endpoints: &EndpointsConfig) -> IndexMap<String, ModelEntryCon
         count = rows.len(),
         "loaded default models from the embedded catalog"
     );
-    rows
-        .iter()
+    rows.iter()
         .map(|m| {
             assert!(
                 !m.model.is_empty(),
@@ -6705,6 +6695,7 @@ pub(crate) fn resolve_aux_model_sampling_config(
                 hidden: true,
                 supported_in_api: true,
                 reasoning_effort: None,
+                reasoning_summary: None,
                 supports_reasoning_effort: false,
                 reasoning_efforts: Vec::new(),
                 reasoning_effort_server_default: false,
@@ -6715,21 +6706,20 @@ pub(crate) fn resolve_aux_model_sampling_config(
                 compaction_at_tokens: None,
                 show_model_fingerprint: false,
                 stream_tool_calls: None,
-            laziness_detector: LazinessDetectorPerModelConfig::default(),
-            cache_ttl: None,
-            thinking_replay: None,
-            top_k: None,
-            stop_sequences: None,
-            disable_parallel_tool_use: None,
-            tools_cache_breakpoint: None,
-            server_tools: None,
-            mcp_servers: None,
-            mcp_toolset_server: None,
-        },
-        mtls_cert_dir: None,
-        api_key: Some(bearer),
-        env_key: None,
-                reasoning_summary: None,
+                laziness_detector: LazinessDetectorPerModelConfig::default(),
+                cache_ttl: None,
+                thinking_replay: None,
+                top_k: None,
+                stop_sequences: None,
+                disable_parallel_tool_use: None,
+                tools_cache_breakpoint: None,
+                server_tools: None,
+                mcp_servers: None,
+                mcp_toolset_server: None,
+            },
+            mtls_cert_dir: None,
+            api_key: Some(bearer),
+            env_key: None,
             auth_provider: None,
             api_base_url: None,
         };
@@ -6891,17 +6881,11 @@ fn resolve_server_tool_slugs(model_name: &str, raw: &str) -> Vec<String> {
 /// Unknown slugs are NOT rejected here (the resolver soft-refuses them);
 /// an empty/whitespace `mcp_toolset_server` is unset (the F2
 /// stop_sequences precedent).
-fn validate_server_tool_pairing(
-    model_id: &str,
-    model: &ConfigModelOverride,
-) -> Result<(), String> {
-    let selects_mcp_toolset = model
-        .server_tools
-        .as_deref()
-        .is_some_and(|raw| {
-            raw.split(',')
-                .any(|part| canonical_server_tool_slug(part.trim()) == Some("mcp_toolset"))
-        });
+fn validate_server_tool_pairing(model_id: &str, model: &ConfigModelOverride) -> Result<(), String> {
+    let selects_mcp_toolset = model.server_tools.as_deref().is_some_and(|raw| {
+        raw.split(',')
+            .any(|part| canonical_server_tool_slug(part.trim()) == Some("mcp_toolset"))
+    });
     if selects_mcp_toolset && model.mcp_toolset_server.is_none() {
         return Err(format!(
             "model.{model_id}.server_tools selects \"mcp_toolset\" but mcp_toolset_server \
@@ -7004,11 +6988,7 @@ pub(crate) fn sampling_config_for_model(
                 .map(|part| part.trim().to_owned())
                 .filter(|part| !part.is_empty())
                 .collect();
-            if split.is_empty() {
-                None
-            } else {
-                Some(split)
-            }
+            if split.is_empty() { None } else { Some(split) }
         }
         None => None,
     };
@@ -7044,11 +7024,7 @@ pub(crate) fn sampling_config_for_model(
     let server_tools = match info.server_tools.as_deref() {
         Some(raw) => {
             let slugs = resolve_server_tool_slugs(&model_name, raw);
-            if slugs.is_empty() {
-                None
-            } else {
-                Some(slugs)
-            }
+            if slugs.is_empty() { None } else { Some(slugs) }
         }
         None => None,
     };

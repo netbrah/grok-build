@@ -358,7 +358,7 @@ pub(super) fn native_model_guard_notice(
     requested_model: Option<&str>,
     available: &indexmap::IndexMap<String, crate::agent::config::ModelEntry>,
 ) -> Option<String> {
-    if !is_native_spawn || provenance != ModelOverrideProvenance::Tool {
+    if !is_native_spawn || !matches!(provenance, ModelOverrideProvenance::Tool { .. }) {
         return None;
     }
     let requested_model = requested_model?;
@@ -991,10 +991,27 @@ pub(crate) async fn run_shell_child(
     }
     if let Some(validated) = super::mod_adapter::detect(&definition, &ctx) {
         return super::mod_adapter::run(super::mod_adapter::Dispatch {
-            validated, request, ctx, completion_data, gateway, reporter, cancel_token, attempt_id,
-            agent_address, is_wake, queued_for, session_running, definition, effective_runtime,
-            resume_source, worktree_path, worktree_freshly_created, child_depth, spawn_prepare_span,
-            spawn_timer, start,
+            validated,
+            request,
+            ctx,
+            completion_data,
+            gateway,
+            reporter,
+            cancel_token,
+            attempt_id,
+            agent_address,
+            is_wake,
+            queued_for,
+            session_running,
+            definition,
+            effective_runtime,
+            resume_source,
+            worktree_path,
+            worktree_freshly_created,
+            child_depth,
+            spawn_prepare_span,
+            spawn_timer,
+            start,
         })
         .await;
     }
@@ -1082,8 +1099,7 @@ pub(crate) async fn run_shell_child(
             return child_run_output(failure_result(&request, &msg), completion_data, None);
         }
     }
-    if let Some(raw) = effective_runtime.reasoning_effort.as_deref()
-    {
+    if let Some(raw) = effective_runtime.reasoning_effort.as_deref() {
         // ANTHROPIC-WIRE-2 (cut 7): value-level gate — the parsed effort must
         // be carried by the effective model's `reasoning_efforts` menu
         // (defense in depth: the task tool already rejected unsupported

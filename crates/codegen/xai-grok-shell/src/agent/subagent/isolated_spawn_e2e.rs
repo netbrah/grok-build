@@ -254,6 +254,7 @@ pub async fn spawn_isolated_subagent_for_e2e(
         surface_completion: true,
         await_to_completion: false,
         fork_context: false,
+        context: Default::default(),
         owner: SubagentOwner::Task,
         cancel_token: CancellationToken::new(),
         spawn_root: Default::default(),

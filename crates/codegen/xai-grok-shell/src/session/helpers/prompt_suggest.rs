@@ -186,6 +186,7 @@ pub(crate) fn build_transcript(conversation: &[ConversationItem]) -> Option<Stri
             // from. A discovery item's bounded summary says only "a search happened",
             // so it would spend budget (and cache) for no signal.
             ConversationItem::Discovery { .. }
+            | ConversationItem::User(_)
             | ConversationItem::System(_)
             | ConversationItem::ToolResult(_)
             | ConversationItem::BackendToolCall(_)

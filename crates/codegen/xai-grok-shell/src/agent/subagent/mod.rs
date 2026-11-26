@@ -1223,7 +1223,7 @@ fn select_native_fork_turns(
         .enumerate()
         .rev()
         .filter(|(_, item)| {
-            matches!(item, ConversationItem::User(user) if user.synthetic_reason.is_none())
+            matches!(item, ConversationItem::User(user) if user.synthetic_reason.is_human())
         })
         .take(count)
         .last()

@@ -12,6 +12,10 @@ impl<PromptId, Epoch> TurnBinding<PromptId, Epoch> {
     pub fn new(prompt_id: PromptId, epoch: Epoch) -> Self {
         Self { prompt_id, epoch }
     }
+
+    pub fn epoch(&self) -> &Epoch {
+        &self.epoch
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

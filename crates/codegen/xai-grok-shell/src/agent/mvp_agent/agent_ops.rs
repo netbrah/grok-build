@@ -1614,8 +1614,9 @@ impl MvpAgent {
     ) -> crate::remote::SettingsFetch {
         let query = {
             let cfg = self.cfg.borrow();
-            crate::agent::remote_config::settings_get::SettingsQuery::from_endpoints(
-                &cfg.endpoints,
+            crate::agent::remote_config::settings_get::SettingsQuery::from_proxy_url(
+                cfg.endpoints.proxy_url(),
+                cfg.endpoints.alpha_test_key.clone(),
                 auth.clone(),
                 cfg.grok_com_config.clone(),
             )
