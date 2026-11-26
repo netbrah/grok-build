@@ -1,18 +1,17 @@
-use indexmap::IndexMap;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use super::{ModelsCacheScope, ModelsPrefetch, commit_catalog_fetch};
+use super::{CacheResult, ModelsCacheScope, ModelsPrefetch, commit_catalog_fetch};
 
 #[must_use]
-pub struct InitialModelsLoad<E>(tokio::sync::oneshot::Receiver<Option<IndexMap<String, E>>>);
+pub struct InitialModelsLoad<E>(tokio::sync::oneshot::Receiver<Option<CacheResult<E>>>);
 
 impl<E> InitialModelsLoad<E> {
     pub async fn join(
         self,
         cancel: &tokio_util::sync::CancellationToken,
         timeout: std::time::Duration,
-    ) -> Option<IndexMap<String, E>> {
+    ) -> Option<CacheResult<E>> {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => None,
@@ -36,7 +35,7 @@ pub fn run_catalog_prefetch<E>(
     expected: &ModelsCacheScope,
     fetch: impl FnOnce() -> ModelsPrefetch<E>,
     live: impl FnOnce() -> (ModelsCacheScope, bool),
-) -> Option<IndexMap<String, E>>
+) -> Option<CacheResult<E>>
 where
     E: Serialize + DeserializeOwned + Clone,
 {
@@ -51,10 +50,8 @@ where
 fn spawn_catalog_thread<E>(
     name: &str,
     cancel: tokio_util::sync::CancellationToken,
-    work: impl FnOnce(&tokio_util::sync::CancellationToken) -> Option<IndexMap<String, E>>
-    + Send
-    + 'static,
-    deliver: impl FnOnce(Option<IndexMap<String, E>>) + Send + 'static,
+    work: impl FnOnce(&tokio_util::sync::CancellationToken) -> Option<CacheResult<E>> + Send + 'static,
+    deliver: impl FnOnce(Option<CacheResult<E>>) + Send + 'static,
 ) -> Option<()>
 where
     E: Send + 'static,
@@ -69,9 +66,7 @@ where
 pub fn start_catalog_load<E>(
     name: &str,
     cancel: tokio_util::sync::CancellationToken,
-    work: impl FnOnce(&tokio_util::sync::CancellationToken) -> Option<IndexMap<String, E>>
-    + Send
-    + 'static,
+    work: impl FnOnce(&tokio_util::sync::CancellationToken) -> Option<CacheResult<E>> + Send + 'static,
 ) -> Option<InitialModelsLoad<E>>
 where
     E: Send + 'static,
@@ -88,10 +83,8 @@ pub fn fetch_catalog_blocking<E>(
     cancel: &tokio_util::sync::CancellationToken,
     timeout: std::time::Duration,
     poll: std::time::Duration,
-    work: impl FnOnce(&tokio_util::sync::CancellationToken) -> Option<IndexMap<String, E>>
-    + Send
-    + 'static,
-) -> Option<IndexMap<String, E>>
+    work: impl FnOnce(&tokio_util::sync::CancellationToken) -> Option<CacheResult<E>> + Send + 'static,
+) -> Option<CacheResult<E>>
 where
     E: Send + 'static,
 {
@@ -106,8 +99,8 @@ fn wait_catalog_prefetch<E>(
     cancel: &tokio_util::sync::CancellationToken,
     timeout: std::time::Duration,
     poll: std::time::Duration,
-    recv: &std::sync::mpsc::Receiver<Option<IndexMap<String, E>>>,
-) -> Option<IndexMap<String, E>> {
+    recv: &std::sync::mpsc::Receiver<Option<CacheResult<E>>>,
+) -> Option<CacheResult<E>> {
     let started = std::time::Instant::now();
     loop {
         if cancel.is_cancelled() {
