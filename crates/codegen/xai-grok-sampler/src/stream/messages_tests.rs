@@ -16,11 +16,6 @@ fn nth<T>(xs: &[T], i: usize) -> &T {
     };
     x
 }
-use std::pin::pin;
-use xai_grok_sampling_types::messages::{
-    ContentBlock, MessageDeltaBody, MessageDeltaUsage, MessagesResponse, MessagesUsage,
-    StreamDelta, StreamError,
-};
 
 fn rid() -> RequestId {
     RequestId::from("msg-test")

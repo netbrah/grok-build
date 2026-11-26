@@ -5,8 +5,8 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use xai_grok_agent::config::{AgentDefinition, ModelOverride};
 use xai_grok_mods::{
-    BorrowedSendFuture, BridgedTool, ModChildControl, ModConfig, ModHost, ModRunInput,
-    ModStarted, ValidatedMod, VendorToolActivity, select_resume_key,
+    BorrowedSendFuture, BridgedTool, ModChildControl, ModConfig, ModHost, ModRunInput, ModStarted,
+    ValidatedMod, VendorToolActivity, select_resume_key,
 };
 use xai_grok_tools::implementations::grok_build::task::coordinator::{
     ChildReporter, StartedChild, SubagentProgress,
@@ -116,7 +116,11 @@ impl ModHost for ShellModHost {
                 self.start_artifacts.lock().forbid_terminal_persistence();
                 return false;
             }
-            if self.start_artifacts.lock().publish_at(PublicationBoundary::Started) {
+            if self
+                .start_artifacts
+                .lock()
+                .publish_at(PublicationBoundary::Started)
+            {
                 self.completion_data.mark_spawned_notification_emitted();
             }
             true
@@ -163,7 +167,10 @@ impl ModHost for ShellModHost {
                 .and_then(|p| p.get_client(server))
                 .cloned()
                 .ok_or_else(|| format!("MCP server '{server}' not available"))?;
-            let out = client.call_tool(tool, args).await.map_err(|e| e.to_string())?;
+            let out = client
+                .call_tool(tool, args)
+                .await
+                .map_err(|e| e.to_string())?;
             serde_json::to_value(out).map_err(|e| e.to_string())
         })
     }
@@ -197,14 +204,22 @@ fn bridged_tools(
 }
 
 #[cfg(test)]
-fn meta_dir_for(ctx: &SubagentSpawnContext, parent_session_dir: &std::path::Path, id: &str) -> PathBuf {
+fn meta_dir_for(
+    ctx: &SubagentSpawnContext,
+    parent_session_dir: &std::path::Path,
+    id: &str,
+) -> PathBuf {
     ctx.run_shell_child_harness
         .as_ref()
         .map(|h| h.meta_dir.clone())
         .unwrap_or_else(|| parent_session_dir.join("subagents").join(id))
 }
 #[cfg(not(test))]
-fn meta_dir_for(_ctx: &SubagentSpawnContext, parent_session_dir: &std::path::Path, id: &str) -> PathBuf {
+fn meta_dir_for(
+    _ctx: &SubagentSpawnContext,
+    parent_session_dir: &std::path::Path,
+    id: &str,
+) -> PathBuf {
     parent_session_dir.join("subagents").join(id)
 }
 
@@ -235,7 +250,10 @@ pub(super) async fn run(mut d: Dispatch) -> ChildRunOutput<ShellCompletionData> 
         ModelOverride::Override(m) => m.clone(),
         ModelOverride::Inherit => {
             remove_unpromoted_worktree(&d).await;
-            let msg = format!("mod agent '{}' must declare `model`", d.request.subagent_type);
+            let msg = format!(
+                "mod agent '{}' must declare `model`",
+                d.request.subagent_type
+            );
             return child_run_output(failure_result(&d.request, &msg), d.completion_data, None);
         }
     };
@@ -252,12 +270,20 @@ pub(super) async fn run(mut d: Dispatch) -> ChildRunOutput<ShellCompletionData> 
     // §5.4 step 2
     let mut prompt = d.request.prompt.clone();
     if !d.is_wake
-        && let Some(msg) = d.request.runtime_overrides.native_agent.as_ref().and_then(|n| n.message.as_ref())
+        && let Some(msg) = d
+            .request
+            .runtime_overrides
+            .native_agent
+            .as_ref()
+            .and_then(|n| n.message.as_ref())
     {
         if msg.native.as_ref().is_some_and(|n| n.encrypted) {
             remove_unpromoted_worktree(&d).await;
             return child_run_output(
-                failure_result(&d.request, "encrypted native messages are not supported by mod subagents"),
+                failure_result(
+                    &d.request,
+                    "encrypted native messages are not supported by mod subagents",
+                ),
                 d.completion_data,
                 None,
             );
@@ -278,7 +304,11 @@ pub(super) async fn run(mut d: Dispatch) -> ChildRunOutput<ShellCompletionData> 
     });
     let meta_dir = meta_dir_for(&d.ctx, &parent_session_dir, &d.request.id);
     let resume_key = select_resume_key(&d.request.id, d.request.resume_from.as_deref(), d.is_wake);
-    let source_str = if resume_key.is_some() { "resumed" } else { "new" };
+    let source_str = if resume_key.is_some() {
+        "resumed"
+    } else {
+        "new"
+    };
 
     // §5.4 step 4 — field lists mirror handle_request.rs:1164-1232
     let meta = SubagentMeta {
@@ -302,7 +332,10 @@ pub(super) async fn run(mut d: Dispatch) -> ChildRunOutput<ShellCompletionData> 
         persona: d.effective_runtime.persona.clone(),
         resumed_from: d.request.resume_from.clone(),
         child_cwd: Some(child_cwd_string.clone()),
-        worktree_path: d.worktree_path.as_ref().map(|p| p.to_string_lossy().to_string()),
+        worktree_path: d
+            .worktree_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string()),
         snapshot_ref: None,
         effective_model_id: Some(effective_model_id.clone()),
     };
@@ -321,7 +354,9 @@ pub(super) async fn run(mut d: Dispatch) -> ChildRunOutput<ShellCompletionData> 
         description: d.request.description.clone(),
         effective_context_source: Some(source_str.to_owned()),
         context_normalized: false,
-        capability_mode: d.effective_runtime.capability_mode
+        capability_mode: d
+            .effective_runtime
+            .capability_mode
             .and_then(|m| serde_json::to_value(m).ok())
             .and_then(|v| v.as_str().map(String::from)),
         persona: d.effective_runtime.persona.clone(),
@@ -331,7 +366,11 @@ pub(super) async fn run(mut d: Dispatch) -> ChildRunOutput<ShellCompletionData> 
         workflow_run_id: d.request.owner.workflow_run_id().map(str::to_string),
         agent_address: advertised_address.clone(),
     };
-    let boundary = if d.is_wake { PublicationBoundary::Started } else { PublicationBoundary::Prepared };
+    let boundary = if d.is_wake {
+        PublicationBoundary::Started
+    } else {
+        PublicationBoundary::Prepared
+    };
     let mut start_artifacts = StartArtifactPublication::new(
         boundary,
         (!d.is_wake).then(|| d.spawn_prepare_span.span().clone()),
@@ -364,10 +403,17 @@ pub(super) async fn run(mut d: Dispatch) -> ChildRunOutput<ShellCompletionData> 
     };
     let tools = bridged_tools(
         pool.as_ref(),
-        d.ctx.parent_tool_definitions.as_deref(),
+        d.ctx
+            .parent_tool_definitions
+            .as_ref()
+            .map(|snapshot| snapshot.bundle.specs.as_slice()),
         &validated.config.mcp_bridge.deny_servers,
     );
-    let bridged_server_count = tools.iter().map(|t| t.server.as_str()).collect::<std::collections::HashSet<_>>().len();
+    let bridged_server_count = tools
+        .iter()
+        .map(|t| t.server.as_str())
+        .collect::<std::collections::HashSet<_>>()
+        .len();
 
     // §5.4 step 10 (launch half)
     xai_grok_telemetry::session_ctx::log_event(xai_grok_telemetry::events::SubagentLaunched {
@@ -375,8 +421,11 @@ pub(super) async fn run(mut d: Dispatch) -> ChildRunOutput<ShellCompletionData> 
         parent_session_id: d.request.parent_session_id.clone(),
         subagent_type: d.request.subagent_type.clone(),
         owner: telemetry_owner_kind(&d.request),
+        model_selection: None,
         workflow_run_id: d.request.owner.workflow_run_id().map(str::to_string),
-        queued_ms: d.queued_for.map(|q| u64::try_from(q.as_millis()).unwrap_or(u64::MAX)),
+        queued_ms: d
+            .queued_for
+            .map(|q| u64::try_from(q.as_millis()).unwrap_or(u64::MAX)),
         session_running: u32::try_from(d.session_running).unwrap_or(u32::MAX),
         persona: d.request.runtime_overrides.persona.clone(),
         fork_context: false,
@@ -405,7 +454,10 @@ pub(super) async fn run(mut d: Dispatch) -> ChildRunOutput<ShellCompletionData> 
             persona: d.effective_runtime.persona.clone(),
             resumed_from: d.request.resume_from.clone(),
             child_cwd: child_cwd_string.clone(),
-            worktree_path: d.worktree_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+            worktree_path: d
+                .worktree_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
             effective_model_id: effective_model_id.clone(),
             definition_background: d.definition.background.unwrap_or(false),
         })),
@@ -444,6 +496,7 @@ pub(super) async fn run(mut d: Dispatch) -> ChildRunOutput<ShellCompletionData> 
 
     let mut result = SubagentResult {
         success: outcome.error.is_none() && !outcome.cancelled,
+        subagent_type: d.request.subagent_type.clone(),
         output: Arc::from(outcome.final_text.as_str()),
         error: outcome.error.clone(),
         cancelled: outcome.cancelled,
@@ -456,7 +509,10 @@ pub(super) async fn run(mut d: Dispatch) -> ChildRunOutput<ShellCompletionData> 
         output_tokens_used: 0,
         total_tokens_used: outcome.tokens_used,
         output_usage_incomplete: true,
-        worktree_path: d.worktree_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        worktree_path: d
+            .worktree_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
         backgrounded: false,
         warnings,
     };
@@ -472,12 +528,17 @@ pub(super) async fn run(mut d: Dispatch) -> ChildRunOutput<ShellCompletionData> 
         parent_prompt_id: d.request.parent_prompt_id.clone(),
         auth_manager: d.ctx.auth_manager.clone(),
         isolation_mode: Some(format!("{:?}", d.effective_runtime.isolation)),
-        capability_mode: d.effective_runtime.capability_mode.as_ref().map(|m| format!("{m:?}")),
+        capability_mode: d
+            .effective_runtime
+            .capability_mode
+            .as_ref()
+            .map(|m| format!("{m:?}")),
         depth: d.child_depth,
     };
     let terminal_persistence_allowed = start_artifacts.lock().terminal_persistence_allowed();
     if terminal_persistence_allowed {
-        d.completion_data.set_persisted_output_dir(persist_subagent_output(&meta_dir, &result));
+        d.completion_data
+            .set_persisted_output_dir(persist_subagent_output(&meta_dir, &result));
         persist_subagent_completion(&meta_dir, &result, &gcs_upload_ctx);
     }
     d.completion_data.set_telemetry_tokens(result.tokens_used);

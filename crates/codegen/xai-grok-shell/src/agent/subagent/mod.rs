@@ -51,9 +51,8 @@ pub(crate) use spawn::{
 
 mod worktree_guard;
 pub(crate) use worktree_guard::{
-    ensure_real_dir, is_safe_task_id, recheck_worktree_identity,
-    subagent_temp_worktree_base, validate_subagent_worktree_path,
-    validate_unix_parent_chain, WorktreeIdentity,
+    WorktreeIdentity, ensure_real_dir, is_safe_task_id, recheck_worktree_identity,
+    subagent_temp_worktree_base, validate_subagent_worktree_path, validate_unix_parent_chain,
 };
 #[cfg(unix)]
 pub(crate) use worktree_guard::{
@@ -400,6 +399,14 @@ const _: () = {
     const fn assert_send<T: Send>() {}
     assert_send::<SubagentSpawnContext>()
 };
+pub(crate) fn strip_ask_user_question_tool(tools: &mut Vec<xai_grok_sampling_types::ToolSpec>) {
+    tools.retain(|tool| tool.name != "ask_user_question");
+}
+pub(crate) fn strip_workflow_tool(tools: &mut Vec<xai_grok_sampling_types::ToolSpec>) {
+    tools.retain(|tool| {
+        !xai_grok_tools::implementations::grok_build::is_workflow_tool_id(&tool.name)
+    });
+}
 impl SubagentSpawnContext {
     /// Would installing a live bearer resolver strip this subagent's only credential? A wired resolver is the sampler's sole auth source, so with no session key at spawn it must not displace a fallback key (env `XAI_API_KEY`).
     /// Keyed on the resolved config key, not the session cache alone. The cache is empty in exactly the post-wake / mid-refresh states the resolver targets, and gating on it would freeze the subagent for life.
@@ -1392,12 +1399,13 @@ async fn digest_fork_initial_context(
     let budget_chars = ((child_context_window * DIGEST_BUDGET_PERCENT / 100) as usize)
         .saturating_mul(4)
         .max(DIGEST_MIN_BUDGET_CHARS);
-    let plan = xai_grok_subagent_resolution::digest::plan_forked_context_digest(
-        &items, budget_chars,
-    );
+    let plan =
+        xai_grok_subagent_resolution::digest::plan_forked_context_digest(&items, budget_chars);
     let earlier_summary = if !plan.fits && plan.earlier_items > 0 {
         let source = xai_grok_subagent_resolution::digest::digest_earlier_source_text(
-            &items, plan.earlier_items, DIGEST_LLM_SOURCE_CAP_CHARS,
+            &items,
+            plan.earlier_items,
+            DIGEST_LLM_SOURCE_CAP_CHARS,
         );
         llm_digest_summary(ctx, &source).await
     } else {
@@ -1455,25 +1463,25 @@ async fn llm_digest_summary(ctx: &SubagentSpawnContext, source: &str) -> Option<
     ])
     .with_model(&ctx.sampling_config.model)
     .with_max_output_tokens(4_000);
-    let response =
-        match tokio::time::timeout(DIGEST_LLM_TIMEOUT, client.conversation_collect(request))
-            .await
-        {
-            Ok(Ok(response)) => response,
-            Ok(Err(e)) => {
-                tracing::warn!(
-                    error = %e,
-                    "digest fork: LLM compaction failed; using deterministic summary"
-                );
-                return None;
-            }
-            Err(_) => {
-                tracing::warn!(
-                    "digest fork: LLM compaction timed out; using deterministic summary"
-                );
-                return None;
-            }
-        };
+    let response = match tokio::time::timeout(
+        DIGEST_LLM_TIMEOUT,
+        client.conversation_collect(request),
+    )
+    .await
+    {
+        Ok(Ok(response)) => response,
+        Ok(Err(e)) => {
+            tracing::warn!(
+                error = %e,
+                "digest fork: LLM compaction failed; using deterministic summary"
+            );
+            return None;
+        }
+        Err(_) => {
+            tracing::warn!("digest fork: LLM compaction timed out; using deterministic summary");
+            return None;
+        }
+    };
     let text = response
         .assistant()
         .map(|a| a.content.trim().to_string())
@@ -1622,7 +1630,10 @@ async fn bootstrap_initial_context(
             effective_model_id,
             &ctx.model_id.0,
         );
-        if matches!(directive, xai_grok_subagent_resolution::fork::ForkDirective::None) {
+        if matches!(
+            directive,
+            xai_grok_subagent_resolution::fork::ForkDirective::None
+        ) {
             return BootstrapInitialContext::Ready(InitialContext {
                 source: InitialContextSource::New,
                 copy_error: None,
@@ -1646,24 +1657,25 @@ async fn bootstrap_initial_context(
             // open-grok@240c99c9 mod.rs).
             None => match ctx.parent_session_info.as_ref() {
                 Some(parent_info) => {
-                    let storage =
-                        crate::session::storage::jsonl::JsonlStorageAdapter::with_root(
-                            crate::util::grok_home::grok_home(),
-                        );
+                    let storage = crate::session::storage::jsonl::JsonlStorageAdapter::with_root(
+                        crate::util::grok_home::grok_home(),
+                    );
                     storage
-                        .load_chat_history_from_dir(
-                            &crate::session::persistence::session_dir(parent_info),
-                        )
+                        .load_chat_history_from_dir(&crate::session::persistence::session_dir(
+                            parent_info,
+                        ))
                         .unwrap_or_default()
                 }
-                None => return BootstrapInitialContext::Ready(InitialContext {
-                    source: InitialContextSource::New,
-                    copy_error: None,
-                    prefix_len: None,
-                    conversation: vec![],
-                    force_compact: false,
-                    verbatim_fork: false,
-                }),
+                None => {
+                    return BootstrapInitialContext::Ready(InitialContext {
+                        source: InitialContextSource::New,
+                        copy_error: None,
+                        prefix_len: None,
+                        conversation: vec![],
+                        force_compact: false,
+                        verbatim_fork: false,
+                    });
+                }
             },
         };
         let items = select_native_fork_turns(items, native.fork_turns);
@@ -1767,14 +1779,13 @@ async fn bootstrap_initial_context(
             "Forked context from live parent_chat_state"
         );
         if matches!(ctx_out.source, InitialContextSource::Forked) {
-            let marker =
-                if directive == xai_grok_subagent_resolution::fork::ForkDirective::Digest {
-                    "forked_digest"
-                } else if ctx_out.verbatim_fork {
-                    "forked_verbatim"
-                } else {
-                    "forked_summarized"
-                };
+            let marker = if directive == xai_grok_subagent_resolution::fork::ForkDirective::Digest {
+                "forked_digest"
+            } else if ctx_out.verbatim_fork {
+                "forked_verbatim"
+            } else {
+                "forked_summarized"
+            };
             stamp_live_fork_session_metadata(
                 child_session_info,
                 &ctx.parent_session_id,
@@ -3195,12 +3206,12 @@ pub(crate) async fn reconcile_live_orphaned_subagents(
     )
     .await;
 }
+#[cfg(test)]
+mod fork_prefix_tests;
 #[cfg(feature = "test-support")]
 pub(crate) mod isolated_spawn_e2e;
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod fork_prefix_tests;
 
 #[cfg(test)]
 mod pair_capture_tests {

@@ -13,11 +13,13 @@ fn summarization_prep_drops_backend_tool_calls() {
             kind: BackendToolKind::WebSearch(rs::WebSearchToolCall {
                 id: "ws_res-uuid_call-uuid-1".to_string(),
                 status: rs::WebSearchCallStatus::Completed,
-                action: Some(rs::WebSearchToolCallAction::Search(rs::WebSearchActionSearch {
-                    query: Some("weather".to_string()),
-                    queries: None,
-                    sources: None,
-                })),
+                action: Some(rs::WebSearchToolCallAction::Search(
+                    rs::WebSearchActionSearch {
+                        query: Some("weather".to_string()),
+                        queries: None,
+                        sources: None,
+                    },
+                )),
             }),
         }),
         ConversationItem::assistant("done"),
@@ -2756,13 +2758,16 @@ fn conversation_item_preserves_reasoning_siblings() {
     use xai_grok_sampling_types::{AssistantItem, rs};
     let result = strip_tool_messages_for_conversation_item(vec![
         ConversationItem::system("system"),
-        ConversationItem::Reasoning(rs::ReasoningItem {
-            id: Some("r_123".to_string()),
-            summary: vec![],
-            content: None,
-            encrypted_content: Some("encrypted_sig".to_string()),
-            status: None,
-        }.into()),
+        ConversationItem::Reasoning(
+            rs::ReasoningItem {
+                id: Some("r_123".to_string()),
+                summary: vec![],
+                content: None,
+                encrypted_content: Some("encrypted_sig".to_string()),
+                status: None,
+            }
+            .into(),
+        ),
         ConversationItem::Assistant(AssistantItem {
             content: "response".into(),
             tool_calls: vec![],
@@ -2778,15 +2783,18 @@ fn conversation_item_preserves_reasoning_siblings() {
 fn strip_reasoning_blocks_drops_reasoning_siblings() {
     use xai_grok_sampling_types::{AssistantItem, rs};
     let result = strip_reasoning_blocks(vec![
-        ConversationItem::Reasoning(rs::ReasoningItem {
-            id: Some("r_123".to_string()),
-            summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
-                text: "thinking".to_string(),
-            })],
-            content: None,
-            encrypted_content: Some("encrypted_sig".to_string()),
-            status: None,
-        }.into()),
+        ConversationItem::Reasoning(
+            rs::ReasoningItem {
+                id: Some("r_123".to_string()),
+                summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
+                    text: "thinking".to_string(),
+                })],
+                content: None,
+                encrypted_content: Some("encrypted_sig".to_string()),
+                status: None,
+            }
+            .into(),
+        ),
         ConversationItem::Assistant(AssistantItem {
             content: "response".into(),
             tool_calls: vec![],
@@ -2816,15 +2824,18 @@ fn strip_reasoning_blocks_passes_other_items_through() {
 fn prepare_for_summarization_drops_reasoning_sibling_on_mutated_assistant() {
     use xai_grok_sampling_types::{AssistantItem, ToolCall, rs};
     let mk_reasoning = || {
-        ConversationItem::Reasoning(rs::ReasoningItem {
-            id: Some("r_123".to_string()),
-            summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
-                text: "plan".to_string(),
-            })],
-            content: None,
-            encrypted_content: Some("encrypted_sig".to_string()),
-            status: None,
-        }.into())
+        ConversationItem::Reasoning(
+            rs::ReasoningItem {
+                id: Some("r_123".to_string()),
+                summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
+                    text: "plan".to_string(),
+                })],
+                content: None,
+                encrypted_content: Some("encrypted_sig".to_string()),
+                status: None,
+            }
+            .into(),
+        )
     };
     let result = prepare_conversation_for_summarization(vec![
         ConversationItem::system("system"),
@@ -2868,15 +2879,18 @@ fn prepare_for_summarization_drops_reasoning_sibling_on_mutated_assistant() {
 fn prepare_for_summarization_drops_standalone_reasoning_sibling() {
     use xai_grok_sampling_types::{AssistantItem, rs};
     let result = prepare_conversation_for_summarization(vec![
-        ConversationItem::Reasoning(rs::ReasoningItem {
-            id: Some("r_123".to_string()),
-            summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
-                text: "thinking".to_string(),
-            })],
-            content: None,
-            encrypted_content: None,
-            status: None,
-        }.into()),
+        ConversationItem::Reasoning(
+            rs::ReasoningItem {
+                id: Some("r_123".to_string()),
+                summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
+                    text: "thinking".to_string(),
+                })],
+                content: None,
+                encrypted_content: None,
+                status: None,
+            }
+            .into(),
+        ),
         ConversationItem::Assistant(AssistantItem {
             content: "plain text response".into(),
             tool_calls: vec![],
@@ -2896,15 +2910,18 @@ fn prepare_for_summarization_drops_standalone_reasoning_sibling() {
 fn prepare_for_summarization_handles_multi_assistant_mixed_conversation() {
     use xai_grok_sampling_types::{AssistantItem, ToolCall, rs};
     let mk_reasoning = || {
-        ConversationItem::Reasoning(rs::ReasoningItem {
-            id: Some("r".to_string()),
-            summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
-                text: "thinking".to_string(),
-            })],
-            content: None,
-            encrypted_content: Some("sig".to_string()),
-            status: None,
-        }.into())
+        ConversationItem::Reasoning(
+            rs::ReasoningItem {
+                id: Some("r".to_string()),
+                summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
+                    text: "thinking".to_string(),
+                })],
+                content: None,
+                encrypted_content: Some("sig".to_string()),
+                status: None,
+            }
+            .into(),
+        )
     };
     let result = prepare_conversation_for_summarization(vec![
         ConversationItem::user("first turn"),
@@ -2986,15 +3003,18 @@ fn prepare_for_summarization_is_idempotent() {
     let input = vec![
         ConversationItem::system("system prompt"),
         ConversationItem::user("hello"),
-        ConversationItem::Reasoning(rs::ReasoningItem {
-            id: Some("r1".to_string()),
-            summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
-                text: "thought".to_string(),
-            })],
-            content: None,
-            encrypted_content: Some("sig".to_string()),
-            status: None,
-        }.into()),
+        ConversationItem::Reasoning(
+            rs::ReasoningItem {
+                id: Some("r1".to_string()),
+                summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
+                    text: "thought".to_string(),
+                })],
+                content: None,
+                encrypted_content: Some("sig".to_string()),
+                status: None,
+            }
+            .into(),
+        ),
         ConversationItem::Assistant(AssistantItem {
             content: "hi".into(),
             tool_calls: vec![ToolCall {
@@ -3153,13 +3173,16 @@ fn verbatim_reasoning_kept_unless_messages_backend() {
     let mk = || {
         vec![
             ConversationItem::system("sys"),
-            ConversationItem::Reasoning(rs::ReasoningItem {
-                id: Some("r1".to_string()),
-                summary: vec![],
-                content: None,
-                encrypted_content: Some("sig".to_string()),
-                status: None,
-            }.into()),
+            ConversationItem::Reasoning(
+                rs::ReasoningItem {
+                    id: Some("r1".to_string()),
+                    summary: vec![],
+                    content: None,
+                    encrypted_content: Some("sig".to_string()),
+                    status: None,
+                }
+                .into(),
+            ),
             ConversationItem::assistant_tool_calls(vec![ToolCall {
                 id: "c1".into(),
                 name: "grep".to_string(),
@@ -3525,10 +3548,7 @@ fn remote_compaction_v2_preserves_append_only_user_interjections() {
     let ConversationItem::User(interjection) = &interjections[0] else {
         panic!("interjection must stay a user item");
     };
-    assert_eq!(
-        interjection.synthetic_reason,
-        Some(SyntheticReason::Interjection)
-    );
+    assert_eq!(interjection.synthetic_reason, SyntheticReason::Interjection);
 
     let mut edited = current;
     edited[1] = ConversationItem::user("edited task");
@@ -3559,13 +3579,16 @@ fn remote_compaction_v2_rejects_legacy_plain_synthetic_user_prompts() {
 fn fit_counts_encrypted_reasoning_against_budget() {
     use xai_grok_sampling_types::rs;
     let big_enc = "Z".repeat(40_000);
-    let reasoning = ConversationItem::Reasoning(rs::ReasoningItem {
-        id: Some("r1".to_string()),
-        summary: vec![],
-        content: None,
-        encrypted_content: Some(big_enc),
-        status: None,
-    }.into());
+    let reasoning = ConversationItem::Reasoning(
+        rs::ReasoningItem {
+            id: Some("r1".to_string()),
+            summary: vec![],
+            content: None,
+            encrypted_content: Some(big_enc),
+            status: None,
+        }
+        .into(),
+    );
     let conv = vec![
         ConversationItem::system("sys"),
         reasoning, // old turn, huge by encrypted bytes, 0 by visible text
@@ -3598,7 +3621,7 @@ fn fit_counts_encrypted_reasoning_against_budget() {
 async fn compactn3_pinned_producer_shape_red_edge() {
     use xai_grok_sampling_types::messages::MessageRole;
     use xai_grok_sampling_types::{
-        build_messages_request, request_validation, ConversationRequest,
+        ConversationRequest, build_messages_request, request_validation,
     };
 
     // The REAL query: 104 chars AFTER the producer's wrap_user_query.
@@ -3651,8 +3674,7 @@ async fn compactn3_pinned_producer_shape_red_edge() {
         .filter(|m| m.role == MessageRole::User)
         .count();
     assert_eq!(
-        user_count,
-        4,
+        user_count, 4,
         "pre-cut: R1 coalesces the pinned 4-user run into ONE message (the .89 brick shape); C3c must project 4 (apex-ayl.89)"
     );
 
@@ -3790,7 +3812,9 @@ fn compaction_tail_window_keeps_the_discovery_pair_verbatim() {
             "the tail window must keep both halves, got {window:?}"
         );
         assert_eq!(
-            kept.iter().map(|i| i.discovery().unwrap().raw()).collect::<Vec<_>>(),
+            kept.iter()
+                .map(|i| i.discovery().unwrap().raw())
+                .collect::<Vec<_>>(),
             vec![&disc_call_value(), &disc_output_value()],
             "verbatim bytes — a rewritten or stubbed half is the A-26 strip"
         );
@@ -4060,7 +4084,11 @@ fn pre_send_guard_pops_an_unanswered_trailing_discovery_call() {
 /// set. It is KEPT — this is the A-26 arm of the same function.
 #[test]
 fn pre_send_guard_keeps_an_answered_trailing_discovery_pair() {
-    let history = vec![ConversationItem::user("q"), disc(disc_call_value()), disc(disc_output_value())];
+    let history = vec![
+        ConversationItem::user("q"),
+        disc(disc_call_value()),
+        disc(disc_output_value()),
+    ];
     let guarded = truncate_trailing_incomplete_tool_call(history);
     assert_eq!(
         discovery_of(&guarded).len(),
@@ -4079,9 +4107,9 @@ fn fit_conversation_to_budget_never_splits_a_discovery_pair() {
     history.extend(disc_pair());
     // A budget that fits the output alone: the cut lands inside the pair unless the
     // snap moves it down over the call.
-    let output_cost = xai_grok_sampling_types::conversation::tool_search::discovery_items(
-        &[disc(disc_output_value())],
-    )
+    let output_cost = xai_grok_sampling_types::conversation::tool_search::discovery_items(&[disc(
+        disc_output_value(),
+    )])
     .len();
     assert_eq!(output_cost, 1, "fixture sanity");
     let tight = estimate_item_tokens(&disc(disc_output_value())) + 1;
@@ -4124,7 +4152,9 @@ fn summariser_view_substitutes_bounded_text_for_the_discovery_payload() {
         .map(|item| item.text_content())
         .collect();
     assert!(
-        substituted.iter().any(|text| text.contains("crm order management")),
+        substituted
+            .iter()
+            .any(|text| text.contains("crm order management")),
         "the summariser still sees that a search ran and with which query: {substituted:?}"
     );
     assert!(

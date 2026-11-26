@@ -3,8 +3,8 @@ pub mod app;
 pub mod auth_method;
 pub mod chat_modes;
 pub mod config;
-pub mod config_schema;
 pub(crate) mod config_model_override_parse;
+pub mod config_schema;
 pub(crate) mod cursor_worker_config;
 mod ext_parsers;
 pub mod external_otel_pin;
@@ -43,10 +43,7 @@ mod catalog_hydrate_tests;
 #[cfg(test)]
 mod catalog_live_hydrate_tests;
 
-pub use mvp_agent::MvpAgent;
 pub use mvp_agent::SessionSetupPhase;
-pub use relay::{RelayConfig, RelayHandle, spawn_relay_connection};
-pub use server::{ServerConfig, run_agent_server};
 
 #[cfg(test)]
 mod storage_client_tests;

@@ -9,16 +9,11 @@ use parking_lot::RwLock;
 use agent_client_protocol as acp;
 
 use super::{
-    HttpModelsEndpoint, ModelFetchAuth, ModelsCacheManager, ModelsCacheScope, ModelsEndpoint,
-    ModelsFetchOutcome,
-    allowlist_matches_nothing, available_models, is_campaign_only_flip, resolve_catalog_key,
-    resolve_default_model, resolve_model_catalog, task_model_error_for_catalog,
-    validate_selectable,
     CatalogSource, HttpModelsEndpoint, ModelFetchAuth, ModelsCacheManager, ModelsCacheScope,
-    ModelsEndpoint, allowlist_excludes_all_message, allowlist_matches_nothing, available_models,
-    fallback_model_id, is_campaign_only_flip, models_endpoint_empty_message, models_fetch_enabled,
-    resolve_catalog_key, resolve_default_model, resolve_model_catalog, resolve_models_cache_scope,
-    task_model_error_for_catalog, validate_selectable,
+    ModelsEndpoint, ModelsFetchOutcome, allowlist_excludes_all_message, allowlist_matches_nothing,
+    available_models, fallback_model_id, is_campaign_only_flip, models_endpoint_empty_message,
+    models_fetch_enabled, resolve_catalog_key, resolve_default_model, resolve_model_catalog,
+    resolve_models_cache_scope, task_model_error_for_catalog, validate_selectable,
 };
 use crate::agent::config::{self, ModelEntry, resolve_credentials, sampling_config_for_model};
 use crate::agent::remote_config::task_model_policy::{
@@ -26,9 +21,7 @@ use crate::agent::remote_config::task_model_policy::{
 };
 use crate::sampling::SamplerConfig as SamplingConfig;
 use xai_grok_login::{AuthManager, GrokAuth, GrokComConfig};
-use xai_grok_sampling_types::{
-    LEGACY_REASONING_EFFORTS, ReasoningEffort, ReasoningEffortOption,
-};
+use xai_grok_sampling_types::{LEGACY_REASONING_EFFORTS, ReasoningEffort, ReasoningEffortOption};
 
 #[derive(Clone)]
 pub struct ModelsManager {
@@ -213,10 +206,7 @@ impl ModelsManagerBuilder {
             inner: Arc::new(Inner {
                 catalog: RwLock::new(CatalogState {
                     prefetched: self.prefetched.as_ref().map(|o| o.models.clone()),
-                    model_groups: self
-                        .prefetched
-                        .map(|o| o.model_groups)
-                        .unwrap_or_default(),
+                    model_groups: self.prefetched.map(|o| o.model_groups).unwrap_or_default(),
                     allowlist_excludes_all: allowlist_matches_nothing(&self.cfg, &self.models),
                     models: self.models,
                     ..Default::default()
@@ -288,10 +278,8 @@ impl ModelsManager {
             })
         });
         let has_prefetched = prefetched_models.is_some();
-        let catalog = resolve_model_catalog(
-            cfg,
-            prefetched_models.as_ref().map(|o| o.models.clone()),
-        );
+        let catalog =
+            resolve_model_catalog(cfg, prefetched_models.as_ref().map(|o| o.models.clone()));
 
         // Only against a real catalog. A fleet pin on built-ins-only (custom endpoint, cold cache) would reject a valid policy before the first fetch. The catalog still marks unselectable entries; this check runs after prefetch / cache.
         if has_prefetched {

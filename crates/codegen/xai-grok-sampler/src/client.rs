@@ -24,9 +24,20 @@ use reqwest::header::{
 use serde::Serialize;
 use tracing::Instrument;
 
+use xai_grok_sampling_types::conversation::native_search_history::{
+    NativeFinalCarrier, NativeHistoryBoundary, NativeHistoryCapture, NativeHistoryExecution,
+    NativeHistoryRequestContext, NativeHistoryRequirement, NativeHistoryVersions,
+    NativeHistoryWriteAuthority, NativeLineage, NativePlanRefusal, NativeReplayDialect,
+    NativeReplayDomain,
+};
 use xai_grok_sampling_types::error::{
     parse_error_code, parse_error_retry_delay, try_parse_stream_error,
     user_facing_api_error_message,
+};
+use xai_grok_sampling_types::gemini::{FinishReason, GenerateContentResponse, UsageMetadata};
+use xai_grok_sampling_types::request_validation::{
+    EncodedMessagesRequest, NativeHistoryRequest, RequestValidationError,
+    check_native_history_request, validate_native_messages_send,
 };
 use xai_grok_sampling_types::{
     ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ConversationRequest,
@@ -36,21 +47,12 @@ use xai_grok_sampling_types::{
     SentCredential, build_generate_content_request, build_messages_request, is_check_event,
     messages, rs,
 };
-use xai_grok_sampling_types::gemini::{FinishReason, GenerateContentResponse, UsageMetadata};
-use xai_grok_sampling_types::request_validation::{
-    EncodedMessagesRequest, NativeHistoryRequest, RequestValidationError,
-    check_native_history_request, validate_native_messages_send,
-};
-use xai_grok_sampling_types::conversation::native_search_history::{
-    NativeFinalCarrier, NativeHistoryBoundary, NativeHistoryCapture, NativeHistoryExecution,
-    NativeHistoryRequestContext, NativeHistoryRequirement, NativeHistoryVersions,
-    NativeHistoryWriteAuthority, NativeLineage, NativePlanRefusal, NativeReplayDialect, NativeReplayDomain,
-};
 
 use crate::config::{AuthScheme, OriginClientInfo, RequestCompression, SamplerConfig};
 use crate::events::SamplingErrorInfo;
 use crate::provider::{
-    DAnchorState, MultiAgentModeAnchor, ResponsesWireDialect, responses_wire_dialect_for_model_family,
+    DAnchorState, MultiAgentModeAnchor, ResponsesWireDialect,
+    responses_wire_dialect_for_model_family,
 };
 use crate::request_compression::{compress_body, should_compress};
 use crate::span_timing::{ERROR, STATUS_CODE, SUCCESS, StreamSpanTiming};
@@ -669,7 +671,9 @@ fn generate_content_error_body(text: &str) -> Option<SamplingError> {
 }
 
 fn normalize_generate_content_usage(usage: &UsageMetadata) -> UsageMetadata {
-    let completion = usage.candidates_token_count.saturating_add(usage.thoughts_token_count);
+    let completion = usage
+        .candidates_token_count
+        .saturating_add(usage.thoughts_token_count);
     let prompt = if usage.prompt_token_count > 0 {
         usage.prompt_token_count
     } else {
@@ -923,7 +927,9 @@ fn normalize_response_event_for_dialect(
             | "response.reasoning_summary_part.added"
             | "response.reasoning_summary_part.done"
     ) {
-        event.entry("summary_index").or_insert(serde_json::Value::from(0));
+        event
+            .entry("summary_index")
+            .or_insert(serde_json::Value::from(0));
     }
 
     // LiteLLM's gemini responses-compat adapter synthesizes Gemini thinking as a
@@ -939,10 +945,7 @@ fn normalize_response_event_for_dialect(
             .get_mut("part")
             .and_then(serde_json::Value::as_object_mut)
         {
-            if part
-                .get("type")
-                .and_then(serde_json::Value::as_str)
-                == Some("reasoning_text")
+            if part.get("type").and_then(serde_json::Value::as_str) == Some("reasoning_text")
                 && !part.contains_key("text")
             {
                 let text = part
@@ -1037,7 +1040,6 @@ fn normalize_response_event_for_dialect(
         .or_insert_with(|| serde_json::Value::String(status.to_owned()));
 }
 
-
 /// async-openai 0.42.1 made `WebSearchToolCall.action` optional: an
 /// action-less `web_search_call` frame now decodes on the strict pass and
 /// short-circuits the salvage chain that used to backfill the sentinel
@@ -1048,7 +1050,9 @@ fn normalize_response_event_for_dialect(
 /// replay strips it again before the wire (`strip_sentinel_web_search_actions`).
 fn backfill_actionless_web_search_action(event: &mut rs::ResponseStreamEvent) {
     let fill = |item: &mut rs::OutputItem| {
-        let rs::OutputItem::WebSearchCall(ws) = item else { return };
+        let rs::OutputItem::WebSearchCall(ws) = item else {
+            return;
+        };
         if ws.action.is_none() {
             ws.action = Some(sentinel_web_search_action_typed());
         }
@@ -1645,11 +1649,11 @@ impl<'a> RawInputReplacementRebase<'a> {
 /// Map the client's wire dialect to the sampling-types replay dialect
 /// (apex-ayl.76). The Strict family has no provider-native history
 /// contract — fail closed.
-fn replay_dialect_for(dialect: ResponsesWireDialect) -> xai_grok_sampling_types::ResponsesReplayDialect {
+fn replay_dialect_for(
+    dialect: ResponsesWireDialect,
+) -> xai_grok_sampling_types::ResponsesReplayDialect {
     match dialect {
-        ResponsesWireDialect::Codex => {
-            xai_grok_sampling_types::ResponsesReplayDialect::Codex
-        }
+        ResponsesWireDialect::Codex => xai_grok_sampling_types::ResponsesReplayDialect::Codex,
         ResponsesWireDialect::Xai => xai_grok_sampling_types::ResponsesReplayDialect::Xai,
         ResponsesWireDialect::Strict => xai_grok_sampling_types::ResponsesReplayDialect::Other,
     }
@@ -3351,7 +3355,8 @@ impl SamplingClient {
         );
         self.adopt_traceparent(region.span(), request.traceparent.as_deref());
         if region.span().is_disabled() {
-            self.create_response_stream_inner(request, region, d_anchor).await
+            self.create_response_stream_inner(request, region, d_anchor)
+                .await
         } else {
             let span = region.span().clone();
             self.create_response_stream_inner(request, region, d_anchor)
@@ -3792,13 +3797,12 @@ impl SamplingClient {
                 "affinity gate: stripped mismatched reasoning ciphertext at the send seam"
             );
         }
-        let request_body =
-            self.codex_compaction_request_body(
-                &request,
-                instructions,
-                include_compaction_trigger,
-                &mut DAnchorState::default(),
-            )?;
+        let request_body = self.codex_compaction_request_body(
+            &request,
+            instructions,
+            include_compaction_trigger,
+            &mut DAnchorState::default(),
+        )?;
         let endpoint = self.endpoint("responses");
         let mut beta_headers = HeaderMap::new();
         beta_headers.insert(
@@ -4081,7 +4085,8 @@ impl SamplingClient {
         &self,
         request: &ConversationRequest,
     ) -> std::result::Result<EncodedMessagesRequest, SamplingError> {
-        self.finalize_conversation_messages(request).map(|(_, encoded)| encoded)
+        self.finalize_conversation_messages(request)
+            .map(|(_, encoded)| encoded)
     }
 
     /// Finalize one already-bound request for checked native-plan construction.
@@ -4101,9 +4106,11 @@ impl SamplingClient {
         messages_request.fill_temperature(self.defaults.temperature);
         messages_request.fill_top_p(self.defaults.top_p);
         messages_request.set_stream(Some(true));
-        let encoded = xai_grok_sampling_types::request_validation::validate_and_encode_messages_request(
-            &messages_request,
-        ).map_err(SamplingError::from)?;
+        let encoded =
+            xai_grok_sampling_types::request_validation::validate_and_encode_messages_request(
+                &messages_request,
+            )
+            .map_err(SamplingError::from)?;
         Ok((request, encoded))
     }
 
@@ -4112,7 +4119,8 @@ impl SamplingClient {
         &self,
         request: MessagesRequestWrapper,
     ) -> Result<messages::MessagesResponse> {
-        self.create_message_with_history(request, self.inactive_native_history()).await
+        self.create_message_with_history(request, self.inactive_native_history())
+            .await
     }
 
     async fn create_message_with_history(
@@ -4144,10 +4152,11 @@ impl SamplingClient {
         // headers that `post()` applies, so no explicit header is added —
         // reqwest's `.json()` (contains_key guard, request.rs:452-455 of
         // 0.12.24) likewise skips inserting it here.
-        let encoded = xai_grok_sampling_types::request_validation::validate_and_encode_messages_request(
-            &request.inner,
-        )
-        .map_err(SamplingError::from)?;
+        let encoded =
+            xai_grok_sampling_types::request_validation::validate_and_encode_messages_request(
+                &request.inner,
+            )
+            .map_err(SamplingError::from)?;
 
         tracing::debug!("create_message: {:?}", &request.inner);
         tracing::debug!("endpoint: {:?}", self.endpoint("messages"));
@@ -4179,7 +4188,8 @@ impl SamplingClient {
         }
         let json = encoded.as_bytes().to_vec();
         // Native plans validate the final HTTP carrier byte-for-byte.
-        let compression_allowed = native.context().requirement() == NativeHistoryRequirement::Inactive
+        let compression_allowed = native.context().requirement()
+            == NativeHistoryRequirement::Inactive
             && native.plan().is_none();
         let body = if compression_allowed
             && should_compress(self.defaults.request_compression, json.len())
@@ -4347,11 +4357,17 @@ impl SamplingClient {
                 .map_err(SamplingError::from)?
             }
         };
-        let candidate = if banked && native.context().requirement() == NativeHistoryRequirement::Selected {
+        let candidate = if banked
+            && native.context().requirement() == NativeHistoryRequirement::Selected
+        {
             self.apply_message_defaults(&mut request)?;
             request.inner.set_stream(Some(true));
-            Some(xai_grok_sampling_types::request_validation::validate_and_encode_messages_request(&request.inner)
-                .map_err(SamplingError::from)?)
+            Some(
+                xai_grok_sampling_types::request_validation::validate_and_encode_messages_request(
+                    &request.inner,
+                )
+                .map_err(SamplingError::from)?,
+            )
         } else {
             None
         };
@@ -4398,7 +4414,8 @@ impl SamplingClient {
         }
         let json = encoded.as_bytes().to_vec();
         // Native plans validate the final HTTP carrier byte-for-byte.
-        let compression_allowed = native.context().requirement() == NativeHistoryRequirement::Inactive
+        let compression_allowed = native.context().requirement()
+            == NativeHistoryRequirement::Inactive
             && native.plan().is_none();
         let body = if compression_allowed
             && should_compress(self.defaults.request_compression, json.len())
@@ -4674,10 +4691,9 @@ impl SamplingClient {
         // compaction items, xAI restores the native `x_search_call`, every
         // other route keeps the typed placeholder (fail-closed
         // cross-provider behavior).
-        let raw_input_replacements =
-            request.raw_responses_input_replacements(replay_dialect_for(
-                responses_wire_dialect_for_model_family(self.defaults.model_family.as_deref()),
-            ));
+        let raw_input_replacements = request.raw_responses_input_replacements(replay_dialect_for(
+            responses_wire_dialect_for_model_family(self.defaults.model_family.as_deref()),
+        ));
 
         let responses_request: rs::CreateResponse = (&request).into();
 
@@ -4696,7 +4712,7 @@ impl SamplingClient {
         wrapper.x_grok_agent_id = x_grok_agent_id;
         wrapper.extra_tool_entries = extra_tools;
         wrapper.raw_input_replacements = raw_input_replacements;
-        wrapper.traceparent = request.traceparent;
+        wrapper.traceparent = request.traceparent.take();
 
         if let Some(trace) = trace {
             wrapper.trace = Some(trace);
@@ -4715,7 +4731,9 @@ impl SamplingClient {
         } else {
             DAnchorState::Legacy
         };
-        let result = self.create_response_stream(wrapper, &mut d_anchor_state).await;
+        let result = self
+            .create_response_stream(wrapper, &mut d_anchor_state)
+            .await;
         if let DAnchorState::Anchor(anchor) = d_anchor_state {
             *d_anchor = anchor;
         }
@@ -4772,10 +4790,9 @@ impl SamplingClient {
         // compaction items, xAI restores the native `x_search_call`, every
         // other route keeps the typed placeholder (fail-closed
         // cross-provider behavior).
-        let raw_input_replacements =
-            request.raw_responses_input_replacements(replay_dialect_for(
-                responses_wire_dialect_for_model_family(self.defaults.model_family.as_deref()),
-            ));
+        let raw_input_replacements = request.raw_responses_input_replacements(replay_dialect_for(
+            responses_wire_dialect_for_model_family(self.defaults.model_family.as_deref()),
+        ));
 
         let responses_request: rs::CreateResponse = (&request).into();
 
@@ -4839,7 +4856,8 @@ impl SamplingClient {
         Option<ResponseModelMetadata>,
     )> {
         let native = self.native_history_for_conversation(&request);
-        self.conversation_stream_messages_frames_with_history(request, dispatch, native).await
+        self.conversation_stream_messages_frames_with_history(request, dispatch, native)
+            .await
     }
 
     async fn conversation_stream_messages_frames_with_history(
@@ -4876,13 +4894,15 @@ impl SamplingClient {
         wrapper.x_grok_turn_idx = x_grok_turn_idx;
         wrapper.x_grok_transient_retry = x_grok_transient_retry;
         wrapper.x_grok_agent_id = x_grok_agent_id;
-        wrapper.traceparent = request.traceparent;
+        wrapper.traceparent = request.traceparent.take();
 
         if let Some(trace) = trace {
             wrapper.trace = Some(trace);
         }
 
-        let result = self.create_message_stream_with_carrier(wrapper, carrier, dispatch, native).await;
+        let result = self
+            .create_message_stream_with_carrier(wrapper, carrier, dispatch, native)
+            .await;
         if result.is_err() {
             request.invalidate_encoded();
         }
@@ -5322,7 +5342,8 @@ impl SamplingClient {
         idle_timeout: std::time::Duration,
     ) -> Result<ConversationResponse> {
         let native = self.native_history_for_conversation(&request);
-        self.conversation_collect_with_idle_timeout_and_history(request, idle_timeout, native).await
+        self.conversation_collect_with_idle_timeout_and_history(request, idle_timeout, native)
+            .await
     }
 
     async fn conversation_collect_with_idle_timeout_and_history(
@@ -5335,7 +5356,10 @@ impl SamplingClient {
             && self.api_backend() != ApiBackend::Messages
         {
             request.invalidate_encoded();
-            return Err(RequestValidationError::NativeHistory { reason: NativePlanRefusal::StaleContext }.into());
+            return Err(RequestValidationError::NativeHistory {
+                reason: NativePlanRefusal::StaleContext,
+            }
+            .into());
         }
         let request_id = crate::types::RequestId::random();
         let length_policy = request.length_policy;
@@ -5350,14 +5374,17 @@ impl SamplingClient {
                 // STABLE-REMINDER-1 (apex-ayl.110): collect is a side-call API —
                 // per-call anchor (never persisted across collect calls); conv-id
                 // gating inside the entry decides Anchor vs Legacy.
-                let (raw, meta, doom_loop) =
-                    self.conversation_stream_responses(request, &mut None).await?;
+                let (raw, meta, doom_loop) = self
+                    .conversation_stream_responses(request, &mut None)
+                    .await?;
                 let events =
                     crate::stream::stream_responses(raw, meta, request_id, idle_timeout, doom_loop);
                 crate::stream::collect_response(events).await
             }
             ApiBackend::Messages => {
-                let (frames, meta) = self.conversation_stream_messages_frames_with_history(request, None, native).await?;
+                let (frames, meta) = self
+                    .conversation_stream_messages_frames_with_history(request, None, native)
+                    .await?;
                 let raw = frames.map(|result| result.map(|frame| frame.event)).boxed();
                 let events = crate::stream::stream_messages(raw, meta, request_id, idle_timeout);
                 crate::stream::collect_response(events).await
@@ -5365,8 +5392,13 @@ impl SamplingClient {
             ApiBackend::GenerateContent => {
                 let model = self.generate_content_model(request.model.as_deref());
                 let (raw, meta) = self.conversation_stream_generate_content(request).await?;
-                let events =
-                    crate::stream::stream_generate_content(raw, meta, model, request_id, idle_timeout);
+                let events = crate::stream::stream_generate_content(
+                    raw,
+                    meta,
+                    model,
+                    request_id,
+                    idle_timeout,
+                );
                 crate::stream::collect_response(events).await
             }
         };
@@ -5445,11 +5477,11 @@ mod tests {
         endpoint: &str,
         streaming: bool,
     ) -> ConversationRequest {
+        use serde_json::{Value, json};
         use std::collections::BTreeMap;
         use std::sync::Arc;
         use xai_grok_sampling_types::ConversationItem as Item;
         use xai_grok_sampling_types::conversation::tool_search::ToolSearchItem;
-        use serde_json::{Value, json};
 
         let mut blobs = BTreeMap::<String, Arc<[u8]>>::new();
         let mut put = |kind: &str, value: Value| {
@@ -5914,7 +5946,7 @@ mod tests {
         config: SamplerConfig,
         request: ConversationRequest,
     ) -> (Result<()>, K1Lifecycle) {
-        use crate::{SamplerActor, SamplingEvent, RequestId, RetryPolicy};
+        use crate::{RequestId, RetryPolicy, SamplerActor, SamplingEvent};
         let mut lifecycle = K1Lifecycle::default();
         let result = match route {
             K1Route::Actor | K1Route::CaptureActor => {
@@ -9682,7 +9714,10 @@ mod tests {
         } else {
             request.tools = None;
             client
-                .create_response(CreateResponseWrapper::new(request), &mut DAnchorState::default())
+                .create_response(
+                    CreateResponseWrapper::new(request),
+                    &mut DAnchorState::default(),
+                )
                 .await
                 .expect("unary request should succeed");
         }
@@ -9965,6 +10000,10 @@ mod tests {
         use xai_grok_sampling_types::{ContentPart, ConversationItem, UserItem};
 
         let (content_type, reply) = match (streaming, &backend) {
+            (_, ApiBackend::GenerateContent) => (
+                "text/event-stream",
+                "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+            ),
             (true, _) => ("text/event-stream", "data: [DONE]\n\n"),
             (false, ApiBackend::Responses) => ("application/json", EMPTY_RESPONSE_JSON),
             (false, ApiBackend::ChatCompletions) => {
@@ -9987,7 +10026,8 @@ mod tests {
         let app = Router::new()
             .route("/v1/chat/completions", handler.clone())
             .route("/v1/responses", handler.clone())
-            .route("/v1/messages", handler);
+            .route("/v1/messages", handler.clone())
+            .route("/v1/models/test-model:streamGenerateContent", handler);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -10014,16 +10054,27 @@ mod tests {
             (true, ApiBackend::ChatCompletions) => {
                 client.conversation_stream(request).await.map(drop)
             }
-            (false, ApiBackend::Responses) => {
-                client.conversation_responses(request).await.map(drop)
-            }
+            (false, ApiBackend::Responses) => client
+                .conversation_responses(request, &mut None)
+                .await
+                .map(drop),
             (true, ApiBackend::Responses) => client
-                .conversation_stream_responses(request)
+                .conversation_stream_responses(request, &mut None)
                 .await
                 .map(drop),
             (false, ApiBackend::Messages) => client.conversation_messages(request).await.map(drop),
             (true, ApiBackend::Messages) => {
                 client.conversation_stream_messages(request).await.map(drop)
+            }
+            (_, ApiBackend::GenerateContent) => {
+                let (mut stream, _) = client
+                    .conversation_stream_generate_content(request)
+                    .await
+                    .unwrap();
+                while let Some(chunk) = stream.next().await {
+                    chunk.unwrap();
+                }
+                Ok(())
             }
         };
         sent.unwrap_or_else(|e| panic!("{backend:?} streaming={streaming}: {e}"));
@@ -10074,6 +10125,22 @@ mod tests {
                 assert!(decoded.contains(&input), "{route}: payload lost");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn native_gemini_keeps_json_plain_when_proxy_compression_is_configured() {
+        let input = large_input();
+        let (headers, body) = capture_request(
+            ApiBackend::GenerateContent,
+            true,
+            RequestCompression::Zstd,
+            &input,
+        )
+        .await;
+        assert_eq!(None, header(&headers, CONTENT_ENCODING));
+        assert_eq!(Some("application/json"), header(&headers, CONTENT_TYPE));
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["contents"][0]["parts"][0]["text"], input);
     }
 
     /// Bodies past the offload threshold compress on the blocking pool; the
@@ -10543,7 +10610,9 @@ mod tests {
         let _subscriber = tracing::subscriber::set_default(tracing_subscriber::Registry::default());
         let refused = client.conversation_stream(request()).await;
         assert!(refused.is_err(), "chat completions: port 1 refuses");
-        let refused = client.conversation_stream_responses(request()).await;
+        let refused = client
+            .conversation_stream_responses(request(), &mut None)
+            .await;
         assert!(refused.is_err(), "responses: port 1 refuses");
         let refused = client.conversation_stream_messages(request()).await;
         assert!(refused.is_err(), "messages: port 1 refuses");
@@ -12052,8 +12121,7 @@ mod tests {
             "content_index": 0,
             "part": { "type": "reasoning_text" }
         }"#;
-        let event =
-            deserialize_response_event(sse).expect("parse without reasoning or text");
+        let event = deserialize_response_event(sse).expect("parse without reasoning or text");
         let rs::ResponseStreamEvent::ResponseContentPartDone(e) = event else {
             panic!("expected ResponseContentPartDone");
         };
@@ -12441,6 +12509,7 @@ mod tests {
             reasoning: Some(rs::Reasoning {
                 effort: Some(rs::ReasoningEffort::High),
                 summary: Some(rs::ReasoningSummary::Concise),
+                ..Default::default()
             }),
             ..Default::default()
         })
@@ -12506,6 +12575,7 @@ mod tests {
             Some(rs::Reasoning {
                 effort: None,
                 summary: Some(rs::ReasoningSummary::Auto),
+                ..Default::default()
             })
         );
 
@@ -13316,7 +13386,10 @@ mod tests {
         let Some(rs::WebSearchToolCallAction::Search(search)) = call.action else {
             panic!("expected the sentinel search action");
         };
-        assert!(search.query.as_deref().map_or(true, str::is_empty), "the filled action must be the empty-search sentinel");
+        assert!(
+            search.query.as_deref().map_or(true, str::is_empty),
+            "the filled action must be the empty-search sentinel"
+        );
     }
 
     /// W2-4 RED pin: a native xAI x_search_call frame is an unknown variant of
@@ -13368,9 +13441,10 @@ mod tests {
     /// GREEN.
     #[test]
     fn ingress77_idless_custom_tool_call_strict_parse_fatals_missing_id() {
-        let err =
-            serde_json::from_str::<rs::ResponseStreamEvent>(INGRESS77_IDLESS_CUSTOM_TOOL_CALL_ADDED)
-                .unwrap_err();
+        let err = serde_json::from_str::<rs::ResponseStreamEvent>(
+            INGRESS77_IDLESS_CUSTOM_TOOL_CALL_ADDED,
+        )
+        .unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("missing field `id`"),
@@ -13408,8 +13482,8 @@ mod tests {
     /// fails; GREEN post-cut: it parses with the sentinel action.
     #[test]
     fn ingress77_repair_actionless_web_search_item() {
-        let frame: serde_json::Value = serde_json::from_str(INGRESS77_ACTIONLESS_WEB_SEARCH_DONE)
-            .unwrap();
+        let frame: serde_json::Value =
+            serde_json::from_str(INGRESS77_ACTIONLESS_WEB_SEARCH_DONE).unwrap();
         let mut item = frame["item"].clone();
         repair_output_item(&mut item);
         let typed: rs::OutputItem = serde_json::from_value(item)
@@ -13429,7 +13503,8 @@ mod tests {
     /// `type` is rewritten; the four carrier fields are donor-pinned).
     #[test]
     fn ingress77_repair_native_x_search_item() {
-        let frame: serde_json::Value = serde_json::from_str(INGRESS77_NATIVE_X_SEARCH_ADDED).unwrap();
+        let frame: serde_json::Value =
+            serde_json::from_str(INGRESS77_NATIVE_X_SEARCH_ADDED).unwrap();
         let mut item = frame["item"].clone();
         repair_output_item(&mut item);
         assert_eq!(
@@ -13455,8 +13530,8 @@ mod tests {
             serde_json::from_str(INGRESS77_IDLESS_CUSTOM_TOOL_CALL_ADDED).unwrap();
         let mut item = frame["item"].clone();
         repair_output_item(&mut item);
-        let typed: rs::OutputItem =
-            serde_json::from_value(item).expect("RED today: missing field `id`; GREEN: filled parse");
+        let typed: rs::OutputItem = serde_json::from_value(item)
+            .expect("RED today: missing field `id`; GREEN: filled parse");
         let rs::OutputItem::CustomToolCall(call) = typed else {
             panic!("expected CustomToolCall");
         };
@@ -13474,7 +13549,10 @@ mod tests {
             ..SamplerConfig::default()
         })
         .expect("sampling client");
-        assert_eq!(client.defaults.ultra_wire_effort, Some(ReasoningEffort::Xhigh));
+        assert_eq!(
+            client.defaults.ultra_wire_effort,
+            Some(ReasoningEffort::Xhigh)
+        );
     }
 
     /// apex-ayl.69 (XW-EMPTYID-1) ordering pin (sdd-69 §3 case 4,
@@ -13528,10 +13606,14 @@ mod tests {
     #[test]
     fn tool_search_call_frames_do_not_kill_the_turn() {
         const CAPTURES: &[&str] = &[
-            concat!(env!("CARGO_MANIFEST_DIR"),
-                "/tests/fixtures/tool_search_call_frames_resp-003.sse"),
-            concat!(env!("CARGO_MANIFEST_DIR"),
-                "/tests/fixtures/tool_search_call_frames_resp-004.sse"),
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/tool_search_call_frames_resp-003.sse"
+            ),
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/tool_search_call_frames_resp-004.sse"
+            ),
         ];
         let mut saw_discovery_item = false;
         let mut saw_tool_search_tool = false;
@@ -13557,12 +13639,13 @@ mod tests {
                         .and_then(serde_json::Value::as_array)
                         .is_some_and(|out| {
                             out.iter().any(|i| {
-                                i.get("type")
-                                    .and_then(serde_json::Value::as_str)
+                                i.get("type").and_then(serde_json::Value::as_str)
                                     == Some("tool_search_call")
                             })
                         });
-                    if value.pointer("/item/type").and_then(serde_json::Value::as_str)
+                    if value
+                        .pointer("/item/type")
+                        .and_then(serde_json::Value::as_str)
                         == Some("tool_search_call")
                         || output_has_discovery
                     {
@@ -13584,8 +13667,12 @@ mod tests {
                         }
                     }
                 }
-                let decoded =
-                    decode_responses_sse_frame_for_model("", data, ResponsesWireDialect::Codex, "gpt-5.5");
+                let decoded = decode_responses_sse_frame_for_model(
+                    "",
+                    data,
+                    ResponsesWireDialect::Codex,
+                    "gpt-5.5",
+                );
                 if let Err(error) = decoded {
                     fatal.push((frame_no, error.to_string()));
                 }

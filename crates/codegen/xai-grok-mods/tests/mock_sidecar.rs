@@ -1,6 +1,6 @@
+use parking_lot::Mutex;
 use std::path::PathBuf;
 use std::sync::Arc;
-use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 use xai_grok_mods::{
     BorrowedSendFuture, ModChildControl, ModConfig, ModHost, ModRunInput, ModSessionStore,
@@ -219,7 +219,13 @@ async fn t6_normal_lifecycle_crash_and_cancel_reaps_grandchild() {
         &store,
     )
     .await;
-    assert!(out_crash.error.as_deref().unwrap_or_default().contains("fatal mock crash"));
+    assert!(
+        out_crash
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("fatal mock crash")
+    );
 
     // 5. Hang + cancellation token escalates to SIGKILL of process group and reaps grandchild
     #[cfg(unix)]
@@ -261,7 +267,10 @@ async fn t6_normal_lifecycle_crash_and_cancel_reaps_grandchild() {
         if let Ok(raw_pid) = std::fs::read_to_string(&pid_file) {
             if let Ok(gpid) = raw_pid.trim().parse::<i32>() {
                 let alive = unsafe { libc::kill(gpid, 0) == 0 };
-                assert!(!alive, "grandchild pid {gpid} should be killed with process group");
+                assert!(
+                    !alive,
+                    "grandchild pid {gpid} should be killed with process group"
+                );
             }
         }
     }
@@ -368,6 +377,8 @@ async fn t2_coordinator_send_active_message_admits_and_drains() {
 
     impl ChildRunner for ModTestRunner {
         type Control = ModChildControl;
+        type RootControl =
+            xai_grok_tools::implementations::grok_build::task::root_control::NoRootControl;
         type CompletionData = ();
         type RunFuture = LocalBoxFuture<ChildRunOutput<()>>;
         type ValidateFuture = LocalBoxFuture<SubagentValidateTypeOutcome>;
@@ -461,6 +472,7 @@ async fn t2_coordinator_send_active_message_admits_and_drains() {
                 subagent_type: "cursor:composer-2".into(),
                 parent_session_id: "parent-1".into(),
                 parent_prompt_id: None,
+                tool_call_id: None,
                 resume_from: None,
                 cwd: None,
                 runtime_overrides: Default::default(),
@@ -471,9 +483,10 @@ async fn t2_coordinator_send_active_message_admits_and_drains() {
                 context: Default::default(),
                 owner: SubagentOwner::Task,
                 cancel_token: CancellationToken::new(),
-                spawn_root: xai_grok_tools::implementations::grok_build::task::types::SpawnRootSpan::new(
-                    tracing::Span::none(),
-                ),
+                spawn_root:
+                    xai_grok_tools::implementations::grok_build::task::types::SpawnRootSpan::new(
+                        tracing::Span::none(),
+                    ),
             };
             let spawn = tokio::task::spawn_local({
                 let backend = backend.clone();
@@ -493,7 +506,10 @@ async fn t2_coordinator_send_active_message_admits_and_drains() {
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-            assert!(admitted, "live steer was never admitted through ModChildControl");
+            assert!(
+                admitted,
+                "live steer was never admitted through ModChildControl"
+            );
             let _ = spawn.await;
         })
         .await;

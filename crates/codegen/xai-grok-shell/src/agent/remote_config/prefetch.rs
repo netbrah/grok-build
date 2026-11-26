@@ -11,11 +11,7 @@ use super::fetch::ModelsFetchOutcome;
 
 use indexmap::IndexMap;
 use xai_grok_cloud_config::remote_settings::{
-    InitialModelsLoad, fetch_catalog_blocking, run_catalog_prefetch, start_catalog_load,
-};
-
-//! Startup model-catalog prefetch and handoff.
-};
+    fetch_catalog_blocking, run_catalog_prefetch, start_catalog_load,
 };
 
 pub(crate) struct PrefetchInputs {
@@ -63,7 +59,7 @@ pub(crate) fn resolve_prefetch_inputs_from_parts(
 /// still lands its monotonic cache write for the next boot.
 #[must_use]
 pub(crate) struct InitialModelsLoad(
-    tokio::sync::oneshot::Receiver<Option<ModelsFetchOutcome>>,
+    xai_grok_cloud_config::remote_settings::InitialModelsLoad<config::ModelEntry>,
 );
 impl InitialModelsLoad {
     pub(crate) async fn join(
@@ -71,20 +67,13 @@ impl InitialModelsLoad {
         cancel: &tokio_util::sync::CancellationToken,
         timeout: std::time::Duration,
     ) -> Option<ModelsFetchOutcome> {
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => None,
-            received = tokio::time::timeout(timeout, self.0) => match received {
-                Ok(Ok(models)) => models,
-                Ok(Err(_sender_dropped)) => None,
-                Err(_elapsed) => {
-                    tracing::info!(
-                        "initial models prefetch timed out; catalog freeze uses bundled defaults"
-                    );
-                    None
-                }
-            },
-        }
+        self.0
+            .join(cancel, timeout)
+            .await
+            .map(|models| ModelsFetchOutcome {
+                models,
+                model_groups: IndexMap::new(),
+            })
     }
 }
 
@@ -130,7 +119,7 @@ struct ModelsPrefetchPlan {
 fn run_models_prefetch(
     plan: ModelsPrefetchPlan,
     cancel: &tokio_util::sync::CancellationToken,
-) -> Option<ModelsFetchOutcome> {
+) -> Option<IndexMap<String, config::ModelEntry>> {
     let ModelsPrefetchPlan {
         env,
         expected,
@@ -139,34 +128,6 @@ fn run_models_prefetch(
     let fetch_auth = env.model_fetch_auth;
     let endpoints = env.endpoints;
     let auth = env.auth;
-    match fetch_models_uncommitted(
-        &env.endpoints,
-        env.auth.as_ref(),
-        env.model_fetch_auth,
-        true,
-    ) {
-        ModelsPrefetch::Cached { models, model_groups } => {
-            Some(ModelsFetchOutcome {
-                models,
-                model_groups,
-            })
-        }
-        ModelsPrefetch::Fetched(write) => {
-            // Re-resolve the live scope under the fetch-time mode (stable origin) but with live disk
-            // auth for identity, so an alpha flip, key rotation, or account switch is caught without
-            // abandoning the catalog when disk auth is briefly absent.
-            let live = ModelsCacheScope::resolve_live(env.model_fetch_auth, commit_config.as_ref());
-            match evaluate_models_commit(&expected, &live) {
-                Commit::CacheAndServe => Some(write.commit()),
-                Commit::ServeInMemory => {
-                    tracing::info!(
-                        "models fetch served in memory; not cached until the session persists"
-                    );
-                    Some(write.into_outcome())
-                Commit::Retry | Commit::Abandon => {
-                    tracing::info!("models load discarded fetch: policy or origin changed");
-                    None
-        ModelsPrefetch::Unavailable => None,
     run_catalog_prefetch(
         cancel,
         &expected,
@@ -182,31 +143,16 @@ fn run_models_prefetch(
         },
     )
 }
-/// Run one catalog prefetch on its own OS thread, delivering the result through
-/// `deliver`. An own thread, not `spawn_blocking`: the fetch creates and drops
-/// its own runtime, which panics inside a tokio context.
-fn spawn_prefetch_thread(
-    name: &str,
-    plan: ModelsPrefetchPlan,
-    cancel: tokio_util::sync::CancellationToken,
-    deliver: impl FnOnce(Option<ModelsFetchOutcome>) + Send + 'static,
-) -> Option<()> {
-    std::thread::Builder::new()
-        .name(name.into())
-        .spawn(move || deliver(run_models_prefetch(plan, &cancel)))
-        .ok()
-        .map(|_| ())
-}
-
 pub(crate) fn start_initial_models_load(
     cancel: tokio_util::sync::CancellationToken,
     grok_com_config: Option<GrokComConfig>,
     warmed_auth: Option<GrokAuth>,
-) -> Option<InitialModelsLoad<ModelEntry>> {
+) -> Option<InitialModelsLoad> {
     let plan = models_prefetch_inputs(grok_com_config, warmed_auth)?;
     start_catalog_load("grok-models-prefetch", cancel, move |cancel| {
         run_models_prefetch(plan, cancel)
     })
+    .map(InitialModelsLoad)
 }
 
 /// Poll slice bounding the sync models wait so a bootstrap cancel is observed promptly.
@@ -227,4 +173,8 @@ pub(crate) fn fetch_initial_models_blocking(
         MODELS_WAIT_POLL_INTERVAL,
         move |cancel| run_models_prefetch(plan, cancel),
     )
+    .map(|models| ModelsFetchOutcome {
+        models,
+        model_groups: IndexMap::new(),
+    })
 }
