@@ -9,7 +9,10 @@ mod validation;
 mod validation_tests;
 
 pub use backend::{ModelsPrefetch, commit_catalog_fetch, fetch_catalog, prefetch_catalog_blocking};
-pub use cache::{CACHE_TTL, CacheResult, MODELS_CACHE_FILE, ModelsCache, ModelsCacheManager};
+pub use cache::{
+    CACHE_TTL, CacheResult, MODELS_CACHE_FILE, MODELS_CACHE_SEMANTIC_VERSION, ModelsCache,
+    ModelsCacheManager,
+};
 pub use metrics::{DegradedStartCause, degraded_log_level, record_degraded_start};
 pub use prefetch::{
     InitialModelsLoad, fetch_catalog_blocking, run_catalog_prefetch, start_catalog_load,
