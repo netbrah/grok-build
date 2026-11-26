@@ -15,7 +15,9 @@ const MODEL_NOTICE_MAX_TEXT_CHARS: usize = 160;
 /// Longest notice label kept, in characters.
 const MODEL_NOTICE_MAX_LABEL_CHARS: usize = 24;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum ModelNoticeSeverity {
     Warning,
@@ -26,7 +28,7 @@ pub enum ModelNoticeSeverity {
     Info,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ModelNotice {
     #[serde(default)]
     pub severity: ModelNoticeSeverity,
