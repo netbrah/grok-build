@@ -315,8 +315,8 @@ async fn generate_content_stream_routes_authenticates_projects_and_parses() {
     let contents = body["contents"].as_array().unwrap();
     assert_eq!(
         contents.len(),
-        3,
-        "user / model / user (functionResponse merged with the next user text)"
+        4,
+        "functionResponse and trailing user text stay in separate user contents"
     );
     assert_eq!(contents[1]["role"], "model");
     let model_parts = contents[1]["parts"].as_array().unwrap();
@@ -340,7 +340,10 @@ async fn generate_content_stream_routes_authenticates_projects_and_parses() {
         user_parts[0]["functionResponse"]["response"],
         serde_json::json!({ "output": "result-a" })
     );
-    assert_eq!(user_parts[1]["text"], "and now?");
+    assert_eq!(user_parts.len(), 1, "response content has no trailing text");
+    assert_eq!(contents[3], serde_json::json!({
+        "role": "user", "parts": [{"text": "and now?"}]
+    }));
     assert_eq!(
         body["tools"][0]["functionDeclarations"][0]["name"],
         "lookup"
