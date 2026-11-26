@@ -9,9 +9,8 @@ use xai_grok_login::{GrokAuth, GrokComConfig};
 
 use super::fetch::ModelsFetchOutcome;
 
-use indexmap::IndexMap;
 use xai_grok_cloud_config::remote_settings::{
-    fetch_catalog_blocking, run_catalog_prefetch, start_catalog_load,
+    CacheResult, fetch_catalog_blocking, run_catalog_prefetch, start_catalog_load,
 };
 
 pub(crate) struct PrefetchInputs {
@@ -70,10 +69,7 @@ impl InitialModelsLoad {
         self.0
             .join(cancel, timeout)
             .await
-            .map(|models| ModelsFetchOutcome {
-                models,
-                model_groups: IndexMap::new(),
-            })
+            .map(ModelsFetchOutcome::from)
     }
 }
 
@@ -119,7 +115,7 @@ struct ModelsPrefetchPlan {
 fn run_models_prefetch(
     plan: ModelsPrefetchPlan,
     cancel: &tokio_util::sync::CancellationToken,
-) -> Option<IndexMap<String, config::ModelEntry>> {
+) -> Option<CacheResult<config::ModelEntry>> {
     let ModelsPrefetchPlan {
         env,
         expected,
@@ -173,8 +169,5 @@ pub(crate) fn fetch_initial_models_blocking(
         MODELS_WAIT_POLL_INTERVAL,
         move |cancel| run_models_prefetch(plan, cancel),
     )
-    .map(|models| ModelsFetchOutcome {
-        models,
-        model_groups: IndexMap::new(),
-    })
+    .map(ModelsFetchOutcome::from)
 }

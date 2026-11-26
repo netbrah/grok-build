@@ -35,10 +35,14 @@ pub struct ModelsCache<E> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
     pub models: IndexMap<String, E>,
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub model_groups: IndexMap<String, serde_json::Value>,
 }
 
+#[derive(Debug, PartialEq)]
 pub struct CacheResult<E> {
     pub models: IndexMap<String, E>,
+    pub model_groups: IndexMap<String, serde_json::Value>,
     pub etag: Option<String>,
 }
 
@@ -106,6 +110,7 @@ where
         tracing::debug!(count = cache.models.len(), "loaded models from disk cache");
         Ok(CacheResult {
             models: cache.models,
+            model_groups: cache.model_groups,
             etag: cache.etag,
         })
     }
@@ -113,6 +118,7 @@ where
     pub fn persist(
         &self,
         models: &IndexMap<String, E>,
+        model_groups: &IndexMap<String, serde_json::Value>,
         etag: Option<&str>,
         scope: &ModelsCacheScope,
         fetched_at: DateTime<Utc>,
@@ -136,6 +142,7 @@ where
             identity: Some(scope.identity.clone()),
             etag: etag.map(str::to_string),
             models: models.clone(),
+            model_groups: model_groups.clone(),
         };
         self.atomic_write(&cache);
     }

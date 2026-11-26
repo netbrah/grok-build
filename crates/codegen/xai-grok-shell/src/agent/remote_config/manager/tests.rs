@@ -2976,8 +2976,8 @@ async fn empty_models_reply_is_a_failed_refresh_that_keeps_the_last_list() {
             true,
         ) {
             super::super::ModelsPrefetch::Unavailable => None,
-            super::super::ModelsPrefetch::Cached(models) => Some(models),
-            super::super::ModelsPrefetch::Fetched(write) => Some(write.into_models()),
+            super::super::ModelsPrefetch::Cached(catalog) => Some(ModelsFetchOutcome::from(catalog)),
+            super::super::ModelsPrefetch::Fetched(write) => Some(ModelsFetchOutcome::from(write.into_catalog())),
         }
     })
     .await

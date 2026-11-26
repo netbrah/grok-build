@@ -6,7 +6,7 @@ use super::{ModelFetchAuth, ModelsCacheManager, resolve_models_cache_scope};
 use crate::agent::config::{self, ModelEntry};
 use crate::remote::{FetchModelsResult, ModelSource, active_model_source};
 use xai_grok_cloud_config::remote_settings::{
-    ModelsPrefetch, fetch_catalog, prefetch_catalog_blocking,
+    CacheResult, ModelsPrefetch, fetch_catalog, prefetch_catalog_blocking,
 };
 use xai_grok_login::GrokAuth;
 
@@ -23,6 +23,15 @@ use xai_grok_login::GrokAuth;
 pub struct ModelsFetchOutcome {
     pub(crate) models: IndexMap<String, ModelEntry>,
     pub(crate) model_groups: IndexMap<String, serde_json::Value>,
+}
+
+impl From<CacheResult<ModelEntry>> for ModelsFetchOutcome {
+    fn from(catalog: CacheResult<ModelEntry>) -> Self {
+        Self {
+            models: catalog.models,
+            model_groups: catalog.model_groups,
+        }
+    }
 }
 
 pub(crate) fn build_prefetched_map(
@@ -59,11 +68,7 @@ pub(crate) fn prefetch_models_blocking(
         crate::agent::remote_config::models_fetch_enabled(endpoints, auth),
         || fetched_model_map(&source, auth, endpoints, fetch_auth),
     )
-    .map(|models| ModelsFetchOutcome {
-        models,
-        // merge: cloud catalog cache has no model_groups slot; callers still take ModelsFetchOutcome.
-        model_groups: IndexMap::new(),
-    })
+    .map(ModelsFetchOutcome::from)
 }
 
 fn fetched_model_map(
@@ -71,29 +76,49 @@ fn fetched_model_map(
     auth: Option<&GrokAuth>,
     endpoints: &config::EndpointsConfig,
     fetch_auth: ModelFetchAuth,
-) -> Option<(IndexMap<String, ModelEntry>, Option<String>)> {
+) -> Option<CacheResult<ModelEntry>> {
     let _timer = crate::instrumentation_timer!("startup.fetch_models_blocking");
-    match source.fetch(auth) {
-        Ok(FetchModelsResult { models, etag }) if !models.is_empty() => {
-            let api_base_url_override = match fetch_auth {
-                ModelFetchAuth::ApiKey => Some(endpoints.xai_api_base_url.clone()),
-                ModelFetchAuth::Session
-                | ModelFetchAuth::Deployment
-                | ModelFetchAuth::CustomEndpoint => None,
-            };
-            let map = build_prefetched_map(models, api_base_url_override);
-            tracing::info!(count = map.len(), etag = ?etag, "Prefetched models");
-            Some((map, etag))
+    std::thread::scope(|scope| {
+        let groups = scope.spawn(|| source.fetch_model_group_info(auth));
+        match source.fetch(auth) {
+            Ok(FetchModelsResult { models, etag }) if !models.is_empty() => {
+                let model_groups = match groups.join() {
+                    Ok(Ok(rows)) => rows.unwrap_or_default(),
+                    Ok(Err(error)) => {
+                        tracing::warn!(error = ?error, "model_group/info fetch failed; models catalog applies as today");
+                        IndexMap::new()
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            "model_group/info thread panicked; models catalog applies as today"
+                        );
+                        IndexMap::new()
+                    }
+                };
+                let api_base_url_override = match fetch_auth {
+                    ModelFetchAuth::ApiKey => Some(endpoints.xai_api_base_url.clone()),
+                    ModelFetchAuth::Session
+                    | ModelFetchAuth::Deployment
+                    | ModelFetchAuth::CustomEndpoint => None,
+                };
+                let models = build_prefetched_map(models, api_base_url_override);
+                tracing::info!(count = models.len(), group_count = model_groups.len(), etag = ?etag, "Prefetched models");
+                Some(CacheResult {
+                    models,
+                    model_groups,
+                    etag,
+                })
+            }
+            Ok(FetchModelsResult { .. }) => {
+                tracing::warn!("Models endpoint returned empty list");
+                None
+            }
+            Err(error) => {
+                tracing::warn!(error = ?error, "Failed to fetch models");
+                None
+            }
         }
-        Ok(FetchModelsResult { .. }) => {
-            tracing::warn!("Models endpoint returned empty list");
-            None
-        }
-        Err(error) => {
-            tracing::warn!(error = ?error, "Failed to fetch models");
-            None
-        }
-    }
+    })
 }
 
 pub(in crate::agent::remote_config) fn fetch_models_uncommitted(

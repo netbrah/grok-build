@@ -4,7 +4,8 @@ use indexmap::IndexMap;
 
 use super::run_catalog_prefetch;
 use crate::remote_settings::{
-    CacheAuthMethod, ModelsCacheManager, ModelsCacheScope, ModelsPrefetch, fetch_catalog,
+    CacheAuthMethod, CacheResult, ModelsCacheManager, ModelsCacheScope, ModelsPrefetch,
+    fetch_catalog,
 };
 
 fn scope(origin: &str, identity: &str) -> ModelsCacheScope {
@@ -30,7 +31,13 @@ fn disabled_policy_after_fetch_abandons_without_writing() {
         &tokio_util::sync::CancellationToken::new(),
         &expected,
         || {
-            let prefetch = fetch_catalog(&cache, &expected, true, || Some((models, None)));
+            let prefetch = fetch_catalog(&cache, &expected, true, || {
+                Some(CacheResult {
+                    models,
+                    model_groups: IndexMap::new(),
+                    etag: None,
+                })
+            });
             fetched.set(matches!(prefetch, ModelsPrefetch::Fetched(_)));
             prefetch
         },
