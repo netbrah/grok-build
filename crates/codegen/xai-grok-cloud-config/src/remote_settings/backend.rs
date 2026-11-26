@@ -272,6 +272,53 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn incompatible_semantics_cannot_load_renew_or_block_a_current_write() {
+        for version in [None, Some(0), Some(1), Some(3)] {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = ModelsCacheManager::at(
+                dir.path().join("models.json"),
+                std::time::Duration::from_secs(300),
+            );
+            let scope = scope("https://origin.example/v1/models", "account-a");
+            let newer = Utc::now() - chrono::Duration::seconds(1);
+            let old = IndexMap::from([("old".to_string(), "old-model".to_string())]);
+            cache.persist(&old, &IndexMap::new(), Some("old"), &scope, newer);
+            let mut stored: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&cache.path).unwrap()).unwrap();
+            match version {
+                Some(version) => stored["semantic_version"] = serde_json::json!(version),
+                None => {
+                    stored.as_object_mut().unwrap().remove("semantic_version");
+                }
+            }
+            std::fs::write(&cache.path, serde_json::to_vec(&stored).unwrap()).unwrap();
+            let before = std::fs::read(&cache.path).unwrap();
+            assert!(
+                cache.load_fresh(&scope).is_none(),
+                "incompatible semantic cache must miss"
+            );
+            cache.renew_ttl(&scope).await;
+            assert_eq!(std::fs::read(&cache.path).unwrap(), before);
+            let current = IndexMap::from([("current".to_string(), "current-model".to_string())]);
+            cache.persist(
+                &current,
+                &IndexMap::new(),
+                Some("current"),
+                &scope,
+                newer - chrono::Duration::seconds(30),
+            );
+            assert_eq!(
+                cache.load_fresh(&scope),
+                Some(CacheResult {
+                    models: current,
+                    model_groups: IndexMap::new(),
+                    etag: Some("current".to_string()),
+                })
+            );
+        }
+    }
+
     #[test]
     fn commit_gate_writes_only_on_cache_and_serve() {
         let dir = tempfile::tempdir().unwrap();

@@ -8,6 +8,7 @@ use xai_grok_config::cache_file::{
     CacheFileMode, CacheLoadError, is_fresh, read_capped, write_atomic,
 };
 
+pub const MODELS_CACHE_SEMANTIC_VERSION: u32 = 2;
 pub const MODELS_CACHE_FILE: &str = "models_cache.json";
 pub const CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 const MODELS_CACHE_MAX_BYTES: u64 = 4 << 20;
@@ -17,6 +18,8 @@ static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct ModelsCache<E> {
+    #[serde(default)]
+    pub semantic_version: u32,
     pub fetched_at: DateTime<Utc>,
 
     /// A TTL renewal writes this field and leaves `fetched_at` unchanged.
@@ -92,7 +95,9 @@ where
             read_capped(&self.path, MODELS_CACHE_MAX_BYTES).ok_or(CacheLoadError::NotFound)?;
         let cache: ModelsCache<E> =
             serde_json::from_slice(&data).map_err(|_| CacheLoadError::ParseFailed)?;
-        if cache.grok_version.as_deref() != Some(xai_grok_version::VERSION) {
+        if cache.semantic_version != MODELS_CACHE_SEMANTIC_VERSION
+            || cache.grok_version.as_deref() != Some(xai_grok_version::VERSION)
+        {
             return Err(CacheLoadError::VersionMismatch);
         }
         if cache.auth_method.as_ref() != Some(&scope.auth_method) {
@@ -134,6 +139,7 @@ where
             return;
         }
         let cache = ModelsCache {
+            semantic_version: MODELS_CACHE_SEMANTIC_VERSION,
             fetched_at,
             renewed_at: None,
             grok_version: Some(xai_grok_version::VERSION.to_string()),
@@ -150,6 +156,9 @@ where
     fn disk_fetched_at(&self, scope: &ModelsCacheScope) -> Option<DateTime<Utc>> {
         let data = read_capped(&self.path, MODELS_CACHE_MAX_BYTES)?;
         let cache: ModelsCache<E> = serde_json::from_slice(&data).ok()?;
+        if cache.semantic_version != MODELS_CACHE_SEMANTIC_VERSION {
+            return None;
+        }
         if cache.auth_method.as_ref() != Some(&scope.auth_method)
             || cache.origin.as_deref() != Some(scope.origin.as_str())
             || cache.identity.as_deref() != Some(scope.identity.as_str())
@@ -178,6 +187,10 @@ where
             let Ok(mut cache) = serde_json::from_slice::<ModelsCache<E>>(&data) else {
                 return;
             };
+            if cache.semantic_version != MODELS_CACHE_SEMANTIC_VERSION {
+                tracing::debug!("models cache TTL renewal skipped: semantic version mismatch");
+                return;
+            }
             if cache.auth_method.as_ref() != Some(&scope.auth_method)
                 || cache.origin.as_deref() != Some(scope.origin.as_str())
                 || cache.identity.as_deref() != Some(scope.identity.as_str())
