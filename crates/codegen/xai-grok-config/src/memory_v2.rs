@@ -61,7 +61,7 @@ impl MemoryV2Rollout {
 
 /// Raw top-level `[memory_v2]` enablement, rollout, kill-switch, and retention
 /// settings.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct MemoryV2Settings {
     /// Primary opt-in for the memory-v2 implementation. Absent or false falls

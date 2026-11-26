@@ -215,7 +215,7 @@ pub const COMPAT_CELLS: [CompatCell; 18] = [
 /// Per-vendor compat cells as parsed from `[compat.<vendor>]` TOML.
 ///
 /// Resolution order is env override, this value, remote flag, default ON.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, schemars::JsonSchema)]
 pub struct VendorCompatToml {
     pub skills: Option<bool>,
     pub rules: Option<bool>,
@@ -239,7 +239,7 @@ impl VendorCompatToml {
 }
 
 /// The `[compat]` TOML section as parsed.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, schemars::JsonSchema)]
 pub struct CompatConfigToml {
     #[serde(default)]
     pub cursor: VendorCompatToml,

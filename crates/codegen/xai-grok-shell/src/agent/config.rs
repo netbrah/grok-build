@@ -1245,8 +1245,6 @@ pub struct Config {
     #[serde(default)]
     pub feedback: FeedbackConfig,
     #[serde(default)]
-    // merge: re-exported PathsConfig has no JsonSchema; skip so the field stays the agent type.
-    #[schemars(skip)]
     pub paths: PathsConfig,
     #[serde(default, skip_serializing)]
     pub cli: CliConfig,

@@ -15,7 +15,7 @@ pub struct CampaignOverride {
 /// Every field is `Option` with a per-field default, so a partial object parses and unknown future keys are ignored.
 /// Unset fields fall through per-field in `resolve_doom_loop_recovery`: env, then TOML, then remote, then default.
 /// The namespace is distinct from the removed legacy `doom_loop_*` keys.
-#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(default)]
 pub struct DoomLoopRecoverySettings {
     /// Send the `x-grok-doom-loop-check` header, parse the reported triggers, and resample confident loops.
@@ -35,7 +35,7 @@ pub struct DoomLoopRecoverySettings {
     pub window_tokens: Option<u32>,
 }
 /// Shared shape of the `[long_reasoning_reminder]` TOML table and the remote `long_reasoning_reminder` object; unset fields fall through per field.
-#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(default)]
 pub struct LongReasoningReminderSettings {
     /// Mid-turn reminder to reason briefly after a long hidden-reasoning call; default off.
@@ -53,6 +53,20 @@ pub struct LongReasoningReminderSettings {
 pub enum WorktreeKindMaxAge {
     Secs(u64),
     Never,
+}
+impl schemars::JsonSchema for WorktreeKindMaxAge {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "WorktreeKindMaxAge".into()
+    }
+
+    fn json_schema(_generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": ["integer", "string", "null"],
+            "minimum": 0,
+            "maximum": u64::MAX,
+            "pattern": "^(?:[0-9]+|[Nn][Ee][Vv][Ee][Rr])$"
+        })
+    }
 }
 impl Serialize for WorktreeKindMaxAge {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -99,7 +113,7 @@ impl<'de> Deserialize<'de> for WorktreeKindMaxAge {
 }
 /// Policy from the local `[worktree.auto_gc]` table or the remote `worktree_auto_gc` object.
 /// Each field deserializes tolerantly, so one bad key cannot drop a sibling kill-switch.
-#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(default)]
 pub struct WorktreeAutoGcSettings {
     /// `Some(false)` is a kill-switch; absent defaults to on (an env kill still applies).
@@ -1059,7 +1073,7 @@ where
 }
 /// A model and the harness whose system prompt and toolset flavor that model must run against.
 /// The pair is the atomic configurable unit because a model is only guaranteed to work with a compatible harness (cursor vs grok-build).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct GoalRoleModel {
     /// Model id, e.g. "grok-4". It resolves against available models at spawn time; unknown or unauthorized fails open to the current model.
     pub model: String,
