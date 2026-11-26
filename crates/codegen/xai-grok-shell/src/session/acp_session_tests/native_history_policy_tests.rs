@@ -9224,8 +9224,9 @@ pub(crate) async fn native_late_a_first_b_scenario(case: &str) -> Value {
         .set_current_model_id(acp::ModelId::new("messages-b"));
     let installed = session
         .actor
-        .handle_set_session_model(
-            xai_grok_sampler::SamplerConfig {
+        .handle_set_session_model(crate::session::SessionModelSwitch {
+            skip_prompt_rewrite: true,
+            ..test_model_switch(xai_grok_sampler::SamplerConfig {
                 model: "messages-b".into(),
                 base_url: server_b.url(),
                 api_key: Some("u5a-loopback".into()),
@@ -9233,13 +9234,8 @@ pub(crate) async fn native_late_a_first_b_scenario(case: &str) -> Value {
                 context_window: 256_000,
                 max_retries: Some(0),
                 ..Default::default()
-            },
-            false,
-            false,
-            false,
-            true,
-            85,
-        )
+            })
+        })
         .await
         .unwrap();
     assert_eq!(installed, acp::ModelId::new("messages-b"));
@@ -10109,8 +10105,8 @@ fn native_shared_declarations(
     context: &xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequestContext,
     carrier: &xai_grok_sampling_types::conversation::native_search_history::NativeFinalCarrier,
 ) -> Vec<xai_grok_sampling_types::conversation::native_search_history::NativeDeclarationIdentity> {
-    use xai_grok_sampling_types::conversation::native_search_history::*;
     use xai_chat_state::persistence::native::digest;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
     let binding: Arc<[u8]> =
         serde_json::to_vec(&json!({"request":context.capture().issued_request,
         "generation":context.capture().binding_generation,"origin":{"status":"Captured"}}))
@@ -10389,10 +10385,10 @@ async fn native_responses_finalization_matrix(
     original: &xai_grok_sampling_types::ConversationRequest,
     captured: &xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequestContext,
 ) {
+    use async_openai::types::responses as rs;
     use xai_grok_sampling_types::conversation::native_search_history::*;
     use xai_grok_sampling_types::conversation::projection::{Boundary, TargetRoute};
     use xai_grok_sampling_types::{ApiBackend, ResponsesReplayDialect};
-    use async_openai::types::responses as rs;
     let raw_compaction = json!({"type":"compaction","id":"cmp_shared","encrypted_content":"opaque-fixture","fixture_extra":"preserved"});
     for dialect in [ResponsesReplayDialect::Codex, ResponsesReplayDialect::Other] {
         for projection in [
@@ -10921,11 +10917,11 @@ impl SessionActor {
         scenario: &str,
     ) -> Value {
         use crate::session::storage::StorageAdapter;
+        use async_openai::types::responses as rs;
         use xai_grok_sampling_types::conversation::native_search_history::*;
         use xai_grok_sampling_types::conversation::projection::{
             TargetRoute, model_boundary_class, project_switch_history,
         };
-        use async_openai::types::responses as rs;
         assert!(matches!(scenario, "captured" | "ordinary-only"));
         let server = MockInferenceServer::start().await.unwrap();
         let mut session = U5aPrimarySession::new(&server).await;
@@ -11073,7 +11069,7 @@ impl SessionActor {
                     NativeHistoryRequirement::Selected,
                     session
                         .actor
-                        .handle_set_session_model(config, false, false, false, false, 85),
+                        .handle_set_session_model(test_model_switch(config)),
                 ),
             )
             .await

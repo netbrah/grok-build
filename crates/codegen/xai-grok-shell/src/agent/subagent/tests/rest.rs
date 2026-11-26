@@ -2241,7 +2241,6 @@ async fn read_parent_sampling_config_keeps_auto_when_catalog_has_slug_key_only()
         .unwrap()
         .update_sampling_config(xai_grok_sampling_types::SamplingConfig {
             api_backend: crate::sampling::ApiBackend::Responses,
-            base_url: "https://api.x.ai/v1".to_string(),
             cache_ttl: None,
             thinking_replay: None,
             base_url: parent_base_url.to_string(),

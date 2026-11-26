@@ -80,6 +80,25 @@ fn messages_stream() -> Vec<Event> {
     .collect()
 }
 
+fn generate_content_stream() -> Vec<Event> {
+    vec![
+        Event::default().data(
+            json!({
+                "candidates": [{
+                    "content": { "role": "model", "parts": [{ "text": SUMMARY }] },
+                    "finishReason": "STOP"
+                }],
+                "usageMetadata": {
+                    "promptTokenCount": 10,
+                    "candidatesTokenCount": 5,
+                    "totalTokenCount": 15
+                }
+            })
+            .to_string(),
+        ),
+    ]
+}
+
 /// Runs one compaction against a mock server for `backend` and returns the parsed request body.
 async fn compaction_request_body(
     backend: ApiBackend,
@@ -89,6 +108,10 @@ async fn compaction_request_body(
         ApiBackend::ChatCompletions => ("/v1/chat/completions", chat_completions_stream),
         ApiBackend::Responses => ("/v1/responses", responses_stream),
         ApiBackend::Messages => ("/v1/messages", messages_stream),
+        ApiBackend::GenerateContent => (
+            "/v1/models/test-model:streamGenerateContent",
+            generate_content_stream,
+        ),
     };
     let captured = Arc::new(Mutex::new(None::<serde_json::Value>));
     let cap = captured.clone();

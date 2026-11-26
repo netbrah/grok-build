@@ -6,8 +6,8 @@ use super::super::{
     resolve_models_cache_scope, resolve_prefetch_inputs_from_parts, resolve_startup_endpoints,
     selectable_catalog_key_for_persisted,
 };
-use crate::agent::remote_config::fetch::ModelsFetchOutcome;
 use super::*;
+use crate::agent::remote_config::fetch::ModelsFetchOutcome;
 use chrono::{Duration as ChronoDuration, Utc};
 use std::collections::BTreeSet;
 fn test_manager() -> ModelsManager {
@@ -100,7 +100,10 @@ impl ModelsEndpoint for SlowEndpoint {
         })
     }
 }
-#[cfg_attr(feature = "apex-deploy", ignore = "stock fetch-on default contract; apex-deploy flips the built-in remote_fetch to false (apex-ayl.127)")]
+#[cfg_attr(
+    feature = "apex-deploy",
+    ignore = "stock fetch-on default contract; apex-deploy flips the built-in remote_fetch to false (apex-ayl.127)"
+)]
 #[tokio::test]
 async fn catalog_retry_recovers_after_endpoint_returns() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -120,9 +123,9 @@ async fn catalog_retry_recovers_after_endpoint_returns() {
                 None
             } else {
                 Some(ModelsFetchOutcome {
-                models: self.catalog.clone(),
-                model_groups: indexmap::IndexMap::new(),
-            })
+                    models: self.catalog.clone(),
+                    model_groups: indexmap::IndexMap::new(),
+                })
             };
             Box::pin(async move { out })
         }
@@ -204,7 +207,10 @@ async fn disk_cache_reload_applies_without_fetching() {
     );
 }
 #[tokio::test]
-#[cfg_attr(feature = "apex-deploy", ignore = "stock fetch-on default contract; apex-deploy flips the built-in remote_fetch to false (apex-ayl.127)")]
+#[cfg_attr(
+    feature = "apex-deploy",
+    ignore = "stock fetch-on default contract; apex-deploy flips the built-in remote_fetch to false (apex-ayl.127)"
+)]
 async fn auth_refresh_watcher_refetches_on_notify() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     struct NotifyEndpoint {
@@ -498,7 +504,14 @@ fn stale_fetch_result_is_discarded_after_identity_change() {
         "a stale failure must not latch",
     );
 
-    assert!(mgr.apply_refresh_result(&cfg, Some(ModelsFetchOutcome { models: make_prefetched(&["new-model"]), model_groups: indexmap::IndexMap::new() }), None));
+    assert!(mgr.apply_refresh_result(
+        &cfg,
+        Some(ModelsFetchOutcome {
+            models: make_prefetched(&["new-model"]),
+            model_groups: indexmap::IndexMap::new()
+        }),
+        None
+    ));
     assert!(mgr.models().contains_key("new-model"));
 }
 fn config_from_toml(toml: &str) -> config::Config {
@@ -801,7 +814,14 @@ fn first_catalog_reselect_bumps_model_switch_watch() {
     let mgr = test_manager();
     let start = mgr.model_switch_generation();
     let cfg = config_from_toml("[models]\ndefault = \"grok-4.5\"");
-    mgr.apply_refresh_result(&cfg, Some(ModelsFetchOutcome { models: make_prefetched(&["grok-4.5", "grok-4"]), model_groups: indexmap::IndexMap::new() }), None);
+    mgr.apply_refresh_result(
+        &cfg,
+        Some(ModelsFetchOutcome {
+            models: make_prefetched(&["grok-4.5", "grok-4"]),
+            model_groups: indexmap::IndexMap::new(),
+        }),
+        None,
+    );
     assert_eq!(mgr.current_model_id().0.as_ref(), "grok-4.5");
     assert!(
         mgr.model_switch_generation() > start,
@@ -812,11 +832,25 @@ fn first_catalog_reselect_bumps_model_switch_watch() {
 fn reselect_missing_current_model_bumps_watch() {
     let mgr = test_manager();
     let cfg = config::Config::default();
-    mgr.apply_refresh_result(&cfg, Some(ModelsFetchOutcome { models: make_prefetched(&["grok-4", "grok-3"]), model_groups: indexmap::IndexMap::new() }), None);
+    mgr.apply_refresh_result(
+        &cfg,
+        Some(ModelsFetchOutcome {
+            models: make_prefetched(&["grok-4", "grok-3"]),
+            model_groups: indexmap::IndexMap::new(),
+        }),
+        None,
+    );
     mgr.set_current_model_id(acp::ModelId::new("grok-4"));
     let start = mgr.model_switch_generation();
     // A later catalog drops the current model, so reselect_current_model_if_missing runs
-    mgr.apply_refresh_result(&cfg, Some(ModelsFetchOutcome { models: make_prefetched(&["grok-3"]), model_groups: indexmap::IndexMap::new() }), None);
+    mgr.apply_refresh_result(
+        &cfg,
+        Some(ModelsFetchOutcome {
+            models: make_prefetched(&["grok-3"]),
+            model_groups: indexmap::IndexMap::new(),
+        }),
+        None,
+    );
     assert_ne!(mgr.current_model_id().0.as_ref(), "grok-4");
     assert!(
         mgr.model_switch_generation() > start,
@@ -1082,7 +1116,10 @@ fn spawn_background_refresh_is_noop_when_real_catalog_present() {
     mgr.spawn_background_refresh_inner(true);
     assert!(mgr.has_fetched_real_catalog());
 }
-#[cfg_attr(feature = "apex-deploy", ignore = "stock fetch-on default contract; apex-deploy flips the built-in remote_fetch to false (apex-ayl.127)")]
+#[cfg_attr(
+    feature = "apex-deploy",
+    ignore = "stock fetch-on default contract; apex-deploy flips the built-in remote_fetch to false (apex-ayl.127)"
+)]
 #[tokio::test(flavor = "current_thread")]
 async fn spawn_background_refresh_never_blocks_on_a_hanging_endpoint() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1216,7 +1253,14 @@ fn first_apply_refresh_reselects_default_model() {
     assert!(!mgr.has_fetched_real_catalog());
 
     let prefetched = make_prefetched(&["grok-3", "grok-4"]);
-    mgr.apply_refresh_result(&cfg, Some(ModelsFetchOutcome { models: prefetched, model_groups: indexmap::IndexMap::new() }), None);
+    mgr.apply_refresh_result(
+        &cfg,
+        Some(ModelsFetchOutcome {
+            models: prefetched,
+            model_groups: indexmap::IndexMap::new(),
+        }),
+        None,
+    );
 
     assert!(mgr.has_fetched_real_catalog());
     assert_eq!(mgr.current_model_id().0.as_ref(), "grok-3");
@@ -1228,14 +1272,28 @@ fn subsequent_apply_refresh_preserves_user_model() {
     cfg.models.default = Some("grok-3".to_string());
 
     let prefetched = make_prefetched(&["grok-3", "grok-4"]);
-    mgr.apply_refresh_result(&cfg, Some(ModelsFetchOutcome { models: prefetched, model_groups: indexmap::IndexMap::new() }), None);
+    mgr.apply_refresh_result(
+        &cfg,
+        Some(ModelsFetchOutcome {
+            models: prefetched,
+            model_groups: indexmap::IndexMap::new(),
+        }),
+        None,
+    );
     mgr.set_current_model_id(acp::ModelId::new("grok-4"));
 
     mgr.inner.catalog.write().prefetched = None;
     mgr.inner.catalog.write().etag = None;
 
     let prefetched = make_prefetched(&["grok-3", "grok-4"]);
-    mgr.apply_refresh_result(&cfg, Some(ModelsFetchOutcome { models: prefetched, model_groups: indexmap::IndexMap::new() }), None);
+    mgr.apply_refresh_result(
+        &cfg,
+        Some(ModelsFetchOutcome {
+            models: prefetched,
+            model_groups: indexmap::IndexMap::new(),
+        }),
+        None,
+    );
 
     assert_eq!(
         mgr.current_model_id().0.as_ref(),
@@ -1250,11 +1308,25 @@ fn subsequent_refresh_reselects_when_model_removed() {
     cfg.models.default = Some("grok-3".to_string());
 
     let prefetched = make_prefetched(&["grok-3", "grok-4"]);
-    mgr.apply_refresh_result(&cfg, Some(ModelsFetchOutcome { models: prefetched, model_groups: indexmap::IndexMap::new() }), None);
+    mgr.apply_refresh_result(
+        &cfg,
+        Some(ModelsFetchOutcome {
+            models: prefetched,
+            model_groups: indexmap::IndexMap::new(),
+        }),
+        None,
+    );
     mgr.set_current_model_id(acp::ModelId::new("grok-4"));
 
     let prefetched = make_prefetched(&["grok-3", "grok-4.5"]);
-    mgr.apply_refresh_result(&cfg, Some(ModelsFetchOutcome { models: prefetched, model_groups: indexmap::IndexMap::new() }), None);
+    mgr.apply_refresh_result(
+        &cfg,
+        Some(ModelsFetchOutcome {
+            models: prefetched,
+            model_groups: indexmap::IndexMap::new(),
+        }),
+        None,
+    );
 
     assert_eq!(
         mgr.current_model_id().0.as_ref(),
@@ -1268,7 +1340,14 @@ fn apply_config_honors_new_preferred_model() {
     let mut cfg = config::Config::default();
     cfg.models.default = Some("grok-3".to_string());
     let prefetched = make_prefetched(&["grok-3", "grok-4"]);
-    mgr.apply_refresh_result(&cfg, Some(ModelsFetchOutcome { models: prefetched, model_groups: indexmap::IndexMap::new() }), None);
+    mgr.apply_refresh_result(
+        &cfg,
+        Some(ModelsFetchOutcome {
+            models: prefetched,
+            model_groups: indexmap::IndexMap::new(),
+        }),
+        None,
+    );
     mgr.set_current_model_id(acp::ModelId::new("grok-4"));
     let mut stale_cfg = config::Config::default();
     stale_cfg.models.default = None;
@@ -1288,7 +1367,14 @@ fn apply_config_preserves_current_when_preferred_unchanged() {
     let cfg = config::Config::default();
 
     let prefetched = make_prefetched(&["grok-3", "grok-4"]);
-    mgr.apply_refresh_result(&cfg, Some(ModelsFetchOutcome { models: prefetched, model_groups: indexmap::IndexMap::new() }), None);
+    mgr.apply_refresh_result(
+        &cfg,
+        Some(ModelsFetchOutcome {
+            models: prefetched,
+            model_groups: indexmap::IndexMap::new(),
+        }),
+        None,
+    );
 
     mgr.set_current_model_id(acp::ModelId::new("grok-4"));
 
@@ -1308,7 +1394,14 @@ fn apply_config_falls_back_when_preferred_not_in_catalog() {
     cfg.models.default = Some("grok-3".to_string());
 
     let prefetched = make_prefetched(&["grok-3", "grok-4"]);
-    mgr.apply_refresh_result(&cfg, Some(ModelsFetchOutcome { models: prefetched, model_groups: indexmap::IndexMap::new() }), None);
+    mgr.apply_refresh_result(
+        &cfg,
+        Some(ModelsFetchOutcome {
+            models: prefetched,
+            model_groups: indexmap::IndexMap::new(),
+        }),
+        None,
+    );
 
     mgr.set_current_model_id(acp::ModelId::new("grok-4"));
 
@@ -1329,7 +1422,14 @@ fn apply_config_both_none_preferred_preserves_current() {
     let mgr = test_manager();
     let cfg = config::Config::default();
     let prefetched = make_prefetched(&["grok-3", "grok-4"]);
-    mgr.apply_refresh_result(&cfg, Some(ModelsFetchOutcome { models: prefetched, model_groups: indexmap::IndexMap::new() }), None);
+    mgr.apply_refresh_result(
+        &cfg,
+        Some(ModelsFetchOutcome {
+            models: prefetched,
+            model_groups: indexmap::IndexMap::new(),
+        }),
+        None,
+    );
     mgr.set_current_model_id(acp::ModelId::new("grok-4"));
     let new_cfg = config::Config::default();
     mgr.apply_config(new_cfg);
@@ -1345,7 +1445,14 @@ fn apply_config_old_some_new_none_preserves_current() {
     let mut cfg = config::Config::default();
     cfg.models.default = Some("grok-3".to_string());
     let prefetched = make_prefetched(&["grok-3", "grok-4"]);
-    mgr.apply_refresh_result(&cfg, Some(ModelsFetchOutcome { models: prefetched, model_groups: indexmap::IndexMap::new() }), None);
+    mgr.apply_refresh_result(
+        &cfg,
+        Some(ModelsFetchOutcome {
+            models: prefetched,
+            model_groups: indexmap::IndexMap::new(),
+        }),
+        None,
+    );
     assert_eq!(mgr.current_model_id().0.as_ref(), "grok-3");
     mgr.set_current_model_id(acp::ModelId::new("grok-4"));
     let new_cfg = config::Config::default();
@@ -1363,7 +1470,14 @@ fn auth_refresh_then_config_reload_preserves_user_model() {
     cfg.models.default = Some("grok-3".to_string());
 
     let prefetched = make_prefetched(&["grok-3", "grok-4"]);
-    mgr.apply_refresh_result(&cfg, Some(ModelsFetchOutcome { models: prefetched, model_groups: indexmap::IndexMap::new() }), None);
+    mgr.apply_refresh_result(
+        &cfg,
+        Some(ModelsFetchOutcome {
+            models: prefetched,
+            model_groups: indexmap::IndexMap::new(),
+        }),
+        None,
+    );
 
     mgr.set_current_model_id(acp::ModelId::new("grok-4"));
 
@@ -1371,7 +1485,14 @@ fn auth_refresh_then_config_reload_preserves_user_model() {
     mgr.inner.catalog.write().etag = None;
 
     let prefetched = make_prefetched(&["grok-3", "grok-4"]);
-    mgr.apply_refresh_result(&cfg, Some(ModelsFetchOutcome { models: prefetched, model_groups: indexmap::IndexMap::new() }), None);
+    mgr.apply_refresh_result(
+        &cfg,
+        Some(ModelsFetchOutcome {
+            models: prefetched,
+            model_groups: indexmap::IndexMap::new(),
+        }),
+        None,
+    );
     assert_eq!(mgr.current_model_id().0.as_ref(), "grok-4");
 
     let mut new_cfg = config::Config::default();
@@ -1407,7 +1528,14 @@ fn reload_from_disk_cache_recomputes_allowlist_excludes_all() {
     let mgr = test_manager();
     let cfg = config_from_toml("[models]\nallowed_models = [\"keep-*\"]");
 
-    mgr.apply_refresh_result(&cfg, Some(ModelsFetchOutcome { models: make_prefetched(&["other-1"]), model_groups: indexmap::IndexMap::new() }), None);
+    mgr.apply_refresh_result(
+        &cfg,
+        Some(ModelsFetchOutcome {
+            models: make_prefetched(&["other-1"]),
+            model_groups: indexmap::IndexMap::new(),
+        }),
+        None,
+    );
     assert!(
         mgr.allowlist_excludes_all(),
         "setup: allowlist should exclude the entire catalog"
@@ -1546,14 +1674,18 @@ fn hot_reload_same_models_changed_groups_applies() {
     let mgr = test_manager();
     let cfg = config::Config::default();
     let models = make_prefetched(&["grok-4.5"]);
-    let v1: IndexMap<String, serde_json::Value> =
-        [("g-1".to_string(), serde_json::json!({"model_group": "g-1", "tpm": 1}))]
-            .into_iter()
-            .collect();
-    let v2: IndexMap<String, serde_json::Value> =
-        [("g-1".to_string(), serde_json::json!({"model_group": "g-1", "tpm": 2}))]
-            .into_iter()
-            .collect();
+    let v1: IndexMap<String, serde_json::Value> = [(
+        "g-1".to_string(),
+        serde_json::json!({"model_group": "g-1", "tpm": 1}),
+    )]
+    .into_iter()
+    .collect();
+    let v2: IndexMap<String, serde_json::Value> = [(
+        "g-1".to_string(),
+        serde_json::json!({"model_group": "g-1", "tpm": 2}),
+    )]
+    .into_iter()
+    .collect();
 
     mgr.apply_refresh_result(
         &cfg,
@@ -1566,13 +1698,7 @@ fn hot_reload_same_models_changed_groups_applies() {
 
     let tmp = tempfile::TempDir::new().unwrap();
     let cache = test_cache_manager(tmp.path());
-    cache.persist(
-        &models,
-        &v2,
-        Some("etag-b"),
-        &mgr.cache_scope(),
-        Utc::now(),
-    );
+    cache.persist(&models, &v2, Some("etag-b"), &mgr.cache_scope(), Utc::now());
 
     mgr.reload_from_cache_manager(&cache);
 
@@ -1596,10 +1722,12 @@ fn hot_reload_identical_content_skips() {
     let mgr = test_manager();
     let cfg = config::Config::default();
     let models = make_prefetched(&["grok-4.5"]);
-    let groups: IndexMap<String, serde_json::Value> =
-        [("g-1".to_string(), serde_json::json!({"model_group": "g-1", "tpm": 1}))]
-            .into_iter()
-            .collect();
+    let groups: IndexMap<String, serde_json::Value> = [(
+        "g-1".to_string(),
+        serde_json::json!({"model_group": "g-1", "tpm": 1}),
+    )]
+    .into_iter()
+    .collect();
     mgr.set_current_model_id(acp::ModelId::new("grok-4.5"));
 
     mgr.apply_refresh_result(
@@ -1644,7 +1772,7 @@ fn reload_from_disk_cache_ignores_stale_cache() {
     let cache = test_cache_manager(tmp.path());
     let scope = mgr.cache_scope();
     let stale = ModelsCache {
-        semantic_version: crate::agent::remote_config::cache::MODELS_CACHE_SEMANTIC_VERSION,
+        semantic_version: xai_grok_cloud_config::remote_settings::MODELS_CACHE_SEMANTIC_VERSION,
         fetched_at: Utc::now() - ChronoDuration::seconds(3600),
         renewed_at: None,
         grok_version: Some(xai_grok_version::VERSION.to_string()),
@@ -1912,7 +2040,10 @@ fn custom_endpoint_scope_keys_on_the_third_party_provider_login() {
     );
 }
 #[test]
-#[cfg_attr(feature = "apex-deploy", ignore = "stock fetch-on default contract; apex-deploy flips the built-in remote_fetch to false (apex-ayl.127)")]
+#[cfg_attr(
+    feature = "apex-deploy",
+    ignore = "stock fetch-on default contract; apex-deploy flips the built-in remote_fetch to false (apex-ayl.127)"
+)]
 fn models_commit_gate_detects_account_switch() {
     let scope_for = |user_id: &str| ModelsCacheScope {
         auth_method: CacheAuthMethod::Session,
@@ -1951,7 +2082,10 @@ fn models_commit_gate_detects_account_switch() {
 }
 #[test]
 #[serial]
-#[cfg_attr(feature = "apex-deploy", ignore = "stock fetch-on default contract; apex-deploy flips the built-in remote_fetch to false (apex-ayl.127)")]
+#[cfg_attr(
+    feature = "apex-deploy",
+    ignore = "stock fetch-on default contract; apex-deploy flips the built-in remote_fetch to false (apex-ayl.127)"
+)]
 fn resolve_live_keeps_fetch_origin_when_disk_auth_absent() {
     let _no_legacy = EnvGuard::unset("GROK_CODE_XAI_API_KEY");
     let _key = EnvGuard::set("XAI_API_KEY", "boot-window-key");
@@ -1983,7 +2117,7 @@ fn reload_from_disk_cache_ignores_legacy_cache_without_origin() {
     let cache = test_cache_manager(tmp.path());
     let scope = mgr.cache_scope();
     let legacy = ModelsCache {
-        semantic_version: crate::agent::remote_config::cache::MODELS_CACHE_SEMANTIC_VERSION,
+        semantic_version: xai_grok_cloud_config::remote_settings::MODELS_CACHE_SEMANTIC_VERSION,
         fetched_at: Utc::now(),
         renewed_at: None,
         grok_version: Some(xai_grok_version::VERSION.to_string()),
@@ -2004,12 +2138,26 @@ fn clear_resets_has_fetched_real_catalog() {
     let mut cfg = config::Config::default();
     cfg.models.default = Some("grok-3".to_string());
     let prefetched = make_prefetched(&["grok-3", "grok-4"]);
-    mgr.apply_refresh_result(&cfg, Some(ModelsFetchOutcome { models: prefetched, model_groups: indexmap::IndexMap::new() }), None);
+    mgr.apply_refresh_result(
+        &cfg,
+        Some(ModelsFetchOutcome {
+            models: prefetched,
+            model_groups: indexmap::IndexMap::new(),
+        }),
+        None,
+    );
     assert!(mgr.has_fetched_real_catalog());
     mgr.clear();
     assert!(!mgr.has_fetched_real_catalog());
     let prefetched = make_prefetched(&["grok-4.5", "grok-4.3"]);
-    mgr.apply_refresh_result(&cfg, Some(ModelsFetchOutcome { models: prefetched, model_groups: indexmap::IndexMap::new() }), None);
+    mgr.apply_refresh_result(
+        &cfg,
+        Some(ModelsFetchOutcome {
+            models: prefetched,
+            model_groups: indexmap::IndexMap::new(),
+        }),
+        None,
+    );
     let first_available = mgr.available().keys().next().unwrap().clone();
     assert_eq!(
         mgr.current_model_id().0.as_ref(),
@@ -2021,7 +2169,14 @@ fn campaign_only_flip_does_not_reselect_live_session() {
     let mgr = test_manager();
     let mut cfg = config::Config::default();
     cfg.models.default = Some("alpha".to_string());
-    mgr.apply_refresh_result(&cfg, Some(ModelsFetchOutcome { models: make_prefetched(&["alpha", "beta"]), model_groups: indexmap::IndexMap::new() }), None);
+    mgr.apply_refresh_result(
+        &cfg,
+        Some(ModelsFetchOutcome {
+            models: make_prefetched(&["alpha", "beta"]),
+            model_groups: indexmap::IndexMap::new(),
+        }),
+        None,
+    );
     *mgr.inner.cfg.write() = cfg.clone(); // apply_config sees old_preferred as "alpha"
     assert_eq!(mgr.current_model_id().0.as_ref(), "alpha");
 
@@ -2038,7 +2193,14 @@ fn campaign_only_flip_does_not_reselect_live_session() {
     let mgr2 = test_manager();
     let mut cfg2 = config::Config::default();
     cfg2.models.default = Some("alpha".to_string());
-    mgr2.apply_refresh_result(&cfg2, Some(ModelsFetchOutcome { models: make_prefetched(&["alpha", "beta"]), model_groups: indexmap::IndexMap::new() }), None);
+    mgr2.apply_refresh_result(
+        &cfg2,
+        Some(ModelsFetchOutcome {
+            models: make_prefetched(&["alpha", "beta"]),
+            model_groups: indexmap::IndexMap::new(),
+        }),
+        None,
+    );
     *mgr2.inner.cfg.write() = cfg2.clone();
     let mut new_cfg2 = config::Config::default();
     new_cfg2.models.default = Some("beta".to_string());
@@ -2500,7 +2662,14 @@ async fn explicit_model_pick_survives_first_real_catalog() {
     let mgr = test_manager();
     let cfg = config_from_toml("[models]\ndefault = \"grok-4.5\"");
     mgr.set_current_model_id(acp::ModelId::new("grok-4"));
-    mgr.apply_refresh_result(&cfg, Some(ModelsFetchOutcome { models: make_prefetched(&["grok-4.5", "grok-4"]), model_groups: indexmap::IndexMap::new() }), None);
+    mgr.apply_refresh_result(
+        &cfg,
+        Some(ModelsFetchOutcome {
+            models: make_prefetched(&["grok-4.5", "grok-4"]),
+            model_groups: indexmap::IndexMap::new(),
+        }),
+        None,
+    );
     assert_eq!(
         mgr.current_model_id().0.as_ref(),
         "grok-4",
@@ -2513,7 +2682,14 @@ async fn identity_switch_clears_user_pick_latch() {
     let cfg = config_from_toml("[models]\ndefault = \"grok-4.5\"");
     mgr.set_current_model_id(acp::ModelId::new("grok-4"));
     mgr.clear();
-    mgr.apply_refresh_result(&cfg, Some(ModelsFetchOutcome { models: make_prefetched(&["grok-4.5", "grok-4"]), model_groups: indexmap::IndexMap::new() }), None);
+    mgr.apply_refresh_result(
+        &cfg,
+        Some(ModelsFetchOutcome {
+            models: make_prefetched(&["grok-4.5", "grok-4"]),
+            model_groups: indexmap::IndexMap::new(),
+        }),
+        None,
+    );
     assert_eq!(
         mgr.current_model_id().0.as_ref(),
         "grok-4.5",
@@ -2638,9 +2814,23 @@ fn models_endpoint_catalog_without_a_list_is_empty() {
 fn empty_list_after_a_real_list_does_not_bring_dropped_tables_back() {
     let cfg = external_auth_config("[model.config-only]\nmodel = \"config-only\"\n");
     let mgr = cold_manager(cfg.clone(), Arc::new(FailingEndpoint));
-    assert!(mgr.apply_refresh_result(&cfg, Some(make_prefetched(&["proxy-a"])), None));
+    assert!(mgr.apply_refresh_result(
+        &cfg,
+        Some(ModelsFetchOutcome {
+            models: make_prefetched(&["proxy-a"]),
+            model_groups: IndexMap::new(),
+        }),
+        None
+    ));
     assert_eq!(BTreeSet::from(["proxy-a"]), catalog_ids(&mgr.models()));
-    assert!(mgr.apply_refresh_result(&cfg, Some(IndexMap::new()), None));
+    assert!(mgr.apply_refresh_result(
+        &cfg,
+        Some(ModelsFetchOutcome {
+            models: IndexMap::new(),
+            model_groups: IndexMap::new(),
+        }),
+        None
+    ));
     assert!(mgr.models().is_empty());
 }
 
@@ -2773,8 +2963,14 @@ fn project_unsupported_model_is_none() {
     let mgr = test_manager();
     // gemini shape: chat_completions backend, no effort support
     insert_menu_model(&mgr, "gemini-shape", false, vec![]);
-    assert_eq!(mgr.project_effort("gemini-shape", ReasoningEffort::High), None);
-    assert_eq!(mgr.project_effort("gemini-shape", ReasoningEffort::Low), None);
+    assert_eq!(
+        mgr.project_effort("gemini-shape", ReasoningEffort::High),
+        None
+    );
+    assert_eq!(
+        mgr.project_effort("gemini-shape", ReasoningEffort::Low),
+        None
+    );
     // A model absent from the catalog is unsupported too
     assert_eq!(
         mgr.project_effort("absent-model", ReasoningEffort::High),
@@ -2796,7 +2992,10 @@ fn project_menuless_supported_uses_legacy_const() {
         );
     }
     // Power-user levels outside the const project to nothing
-    assert_eq!(mgr.project_effort("claude-shape", ReasoningEffort::None), None);
+    assert_eq!(
+        mgr.project_effort("claude-shape", ReasoningEffort::None),
+        None
+    );
     assert_eq!(
         mgr.project_effort("claude-shape", ReasoningEffort::Minimal),
         None
@@ -2819,8 +3018,7 @@ fn legacy_const_manager_membership() {
         "none stays from_str-only, never in the built-in set"
     );
     assert!(
-        !mgr
-            .model_supports_reasoning_effort_value("claude-shape", ReasoningEffort::Minimal),
+        !mgr.model_supports_reasoning_effort_value("claude-shape", ReasoningEffort::Minimal),
         "minimal stays from_str-only, never in the built-in set"
     );
 }
@@ -2961,7 +3159,14 @@ async fn empty_models_reply_is_a_failed_refresh_that_keeps_the_last_list() {
         server.url()
     ));
     let mgr = cold_manager(cfg.clone(), Arc::new(FailingEndpoint));
-    assert!(mgr.apply_refresh_result(&cfg, Some(make_prefetched(&["proxy-a"])), None));
+    assert!(mgr.apply_refresh_result(
+        &cfg,
+        Some(ModelsFetchOutcome {
+            models: make_prefetched(&["proxy-a"]),
+            model_groups: IndexMap::new(),
+        }),
+        None
+    ));
     let endpoints = cfg.endpoints.clone();
     let auth = GrokAuth {
         key: "external-provider-token".to_owned(),
@@ -2976,8 +3181,12 @@ async fn empty_models_reply_is_a_failed_refresh_that_keeps_the_last_list() {
             true,
         ) {
             super::super::ModelsPrefetch::Unavailable => None,
-            super::super::ModelsPrefetch::Cached(catalog) => Some(ModelsFetchOutcome::from(catalog)),
-            super::super::ModelsPrefetch::Fetched(write) => Some(ModelsFetchOutcome::from(write.into_catalog())),
+            super::super::ModelsPrefetch::Cached(catalog) => {
+                Some(ModelsFetchOutcome::from(catalog))
+            }
+            super::super::ModelsPrefetch::Fetched(write) => {
+                Some(ModelsFetchOutcome::from(write.into_catalog()))
+            }
         }
     })
     .await
@@ -3086,7 +3295,13 @@ fn managed_proxy_rows() -> IndexMap<String, ModelEntry> {
     ];
     build_prefetched_map(
         rows.iter()
-            .filter_map(|row| crate::remote::client::parse_remote_model_value(row, MANAGED_PROXY))
+            .filter_map(|row| {
+                crate::remote::client::parse_remote_model_value(
+                    row,
+                    MANAGED_PROXY,
+                    &IndexMap::new(),
+                )
+            })
             .collect(),
         None,
     )
@@ -3203,7 +3418,14 @@ async fn failed_models_endpoint_fetch_blocks_prompts_with_the_endpoint_url() {
 async fn failed_models_endpoint_refresh_keeps_the_listed_models_and_prompts_unblocked() {
     let cfg = external_auth_config("");
     let mgr = cold_manager(cfg.clone(), Arc::new(FailingEndpoint));
-    assert!(mgr.apply_refresh_result(&cfg, Some(make_prefetched(&["proxy-a"])), None));
+    assert!(mgr.apply_refresh_result(
+        &cfg,
+        Some(ModelsFetchOutcome {
+            models: make_prefetched(&["proxy-a"]),
+            model_groups: IndexMap::new(),
+        }),
+        None
+    ));
     mgr.fetch_and_apply_inner(true).await;
     assert_eq!(
         vec![acp::ModelId::new("proxy-a")],
@@ -3247,12 +3469,19 @@ async fn picker_lists_exactly_the_mocked_models_endpoint_under_external_auth() {
     let picker = |cfg: &config::Config| {
         let home = tempfile::TempDir::new().expect("tempdir");
         let auth_manager = Arc::new(AuthManager::new(home.path(), GrokComConfig::default()));
-        ModelsManager::from_config(cfg, Some(listed.clone()), auth_manager)
-            .expect("catalog resolves")
-            .available()
-            .into_keys()
-            .map(|id| id.0.to_string())
-            .collect::<BTreeSet<_>>()
+        ModelsManager::from_config(
+            cfg,
+            Some(ModelsFetchOutcome {
+                models: listed.clone(),
+                model_groups: IndexMap::new(),
+            }),
+            auth_manager,
+        )
+        .expect("catalog resolves")
+        .available()
+        .into_keys()
+        .map(|id| id.0.to_string())
+        .collect::<BTreeSet<_>>()
     };
     assert_eq!(1, server.request_count_for("/v1/models"));
     assert_eq!(

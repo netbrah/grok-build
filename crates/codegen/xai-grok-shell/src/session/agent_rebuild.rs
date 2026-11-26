@@ -887,7 +887,10 @@ mod legacy_tests {
                 }
             }
         }
-        assert!(!native_agents_enabled_for(true, 0, true, None), "row absent: dark");
+        assert!(
+            !native_agents_enabled_for(true, 0, true, None),
+            "row absent: dark"
+        );
         assert!(
             !native_agents_enabled_for(true, 0, true, Some(false)),
             "row false: dark"
@@ -924,21 +927,19 @@ mod legacy_tests {
                     spec_mut.multi_agent_v2_feature = true;
                 }
                 let models_manager = spec.models_manager.clone();
-                models_manager
-                    .insert_test_entry("plain-model", model_entry("plain-model"));
+                models_manager.insert_test_entry("plain-model", model_entry("plain-model"));
                 let mut v2_entry = model_entry("v2-model");
                 v2_entry.info.multi_agent_v2 = Some(true);
                 models_manager.insert_test_entry("v2-model", v2_entry);
                 models_manager
-                    .set_current_model_id(agent_client_protocol::ModelId::new(
-                        "plain-model",
-                    ));
-                *spec
-                    .session_model_id
-                    .write()
-                    .expect("session model lock") = agent_client_protocol::ModelId::new("v2-model");
+                    .set_current_model_id(agent_client_protocol::ModelId::new("plain-model"));
+                *spec.session_model_id.write().expect("session model lock") =
+                    agent_client_protocol::ModelId::new("v2-model");
                 let agent = spec
-                    .build_agent(AgentDefinition::default_grok_build())
+                    .build_agent(
+                        AgentDefinition::default_grok_build(),
+                        xai_grok_agent::DEFAULT_SYSTEM_PROMPT_LABEL,
+                    )
                     .await
                     .expect("v2-row session build should succeed");
                 let enabled = agent
@@ -977,21 +978,16 @@ mod legacy_tests {
                     spec_mut.multi_agent_v2_feature = true;
                 }
                 let models_manager = spec.models_manager.clone();
-                models_manager
-                    .insert_test_entry("plain-model", model_entry("plain-model"));
+                models_manager.insert_test_entry("plain-model", model_entry("plain-model"));
                 let mut v2_entry = model_entry("v2-model");
                 v2_entry.info.multi_agent_v2 = Some(true);
                 models_manager.insert_test_entry("v2-model", v2_entry);
                 // Cursor pinned off the session model for the whole test.
                 models_manager
-                    .set_current_model_id(agent_client_protocol::ModelId::new(
-                        "plain-model",
-                    ));
+                    .set_current_model_id(agent_client_protocol::ModelId::new("plain-model"));
                 let set_session_model = |id: &str| {
-                    *spec
-                        .session_model_id
-                        .write()
-                        .expect("session model lock") = agent_client_protocol::ModelId::new(id);
+                    *spec.session_model_id.write().expect("session model lock") =
+                        agent_client_protocol::ModelId::new(id);
                 };
                 async fn read_gate(agent: &Agent) -> Option<bool> {
                     agent
@@ -1004,10 +1000,12 @@ mod legacy_tests {
                         .map(|gate| gate.0)
                 }
                 async fn build_one(spec: &Arc<AgentRebuildSpec>) -> Agent {
-                    spec
-                        .build_agent(AgentDefinition::default_grok_build())
-                        .await
-                        .expect("test build should succeed")
+                    spec.build_agent(
+                        AgentDefinition::default_grok_build(),
+                        xai_grok_agent::DEFAULT_SYSTEM_PROMPT_LABEL,
+                    )
+                    .await
+                    .expect("test build should succeed")
                 }
 
                 // dark -> ON: the session switches onto a v2 row.

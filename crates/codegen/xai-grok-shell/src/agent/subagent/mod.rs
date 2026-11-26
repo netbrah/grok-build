@@ -69,6 +69,8 @@ mod mod_adapter;
 mod prompt_turn_receipt;
 mod prompt_turn_result;
 mod resume_window;
+#[cfg(test)]
+pub(crate) use child_runtime::NativeShellChildRuntime;
 pub(crate) use child_runtime::{
     ShellChildRuntime, UNPROMOTED_SESSION_THREAD_EXIT_TIMEOUT, UnpromotedResourceFate,
     await_session_thread_exit,

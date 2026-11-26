@@ -738,9 +738,7 @@ impl SessionActor {
 ///   the mf6 affinity gate (ciphertext) + the 78a236f reactive net (400
 ///   fallback) own the whole seam. The preemptive compact would replace the
 ///   history BEFORE the projection runs and destroy the .62 R-1 replay — skip.
-fn family_switch_compact_required(
-    api_backend: xai_grok_sampling_types::ApiBackend,
-) -> bool {
+fn family_switch_compact_required(api_backend: xai_grok_sampling_types::ApiBackend) -> bool {
     !matches!(api_backend, xai_grok_sampling_types::ApiBackend::Responses)
 }
 
@@ -790,7 +788,7 @@ mod tests {
     // The row/catalog and turn-request scaffolding is shared with `acp_session_impl/side_call.rs`
     // (`acp_session_tests/support.rs`), so the two modules cannot drift apart.
     use super::super::support::{
-        actor_on_row, entry_with_search_flag, manager_with_entries, turn_request,
+        actor_on_row, entry_with_search_flag, manager_with_entries, test_model_switch, turn_request,
     };
     use xai_grok_sampling_types::{ReasoningEffort, ReasoningEffortOption};
 
@@ -1145,14 +1143,10 @@ mod tests {
 
                 // Stage 1: the boot shape — same id, no turn, no projection.
                 actor
-                    .handle_set_session_model(
-                        row_config(ADMITTING, xai_grok_sampling_types::ApiBackend::Responses),
-                        /* use_concise */ false,
-                        /* is_family_switch */ false,
-                        /* apply_prompt_override */ false,
-                        /* skip_prompt_rewrite */ false,
-                        85,
-                    )
+                    .handle_set_session_model(test_model_switch(row_config(
+                        ADMITTING,
+                        xai_grok_sampling_types::ApiBackend::Responses,
+                    )))
                     .await
                     .expect("re-asserting the session's row must succeed");
                 let request = turn_request(&actor).await;
@@ -1168,14 +1162,10 @@ mod tests {
 
                 // Stage 2: the operator flag is off on this row, so the config carries `false`.
                 actor
-                    .handle_set_session_model(
-                        row_config(DECLINING, xai_grok_sampling_types::ApiBackend::Responses),
-                        /* use_concise */ false,
-                        /* is_family_switch */ false,
-                        /* apply_prompt_override */ false,
-                        /* skip_prompt_rewrite */ false,
-                        85,
-                    )
+                    .handle_set_session_model(test_model_switch(row_config(
+                        DECLINING,
+                        xai_grok_sampling_types::ApiBackend::Responses,
+                    )))
                     .await
                     .expect("switching to the declining row must succeed");
                 let request = turn_request(&actor).await;
@@ -1200,14 +1190,10 @@ mod tests {
                     state.running_task = Some(super::super::support::running_task_stub("running"));
                 }
                 actor
-                    .handle_set_session_model(
-                        row_config(ALSO_FLAGGED, xai_grok_sampling_types::ApiBackend::Responses),
-                        /* use_concise */ false,
-                        /* is_family_switch */ false,
-                        /* apply_prompt_override */ false,
-                        /* skip_prompt_rewrite */ false,
-                        85,
-                    )
+                    .handle_set_session_model(test_model_switch(row_config(
+                        ALSO_FLAGGED,
+                        xai_grok_sampling_types::ApiBackend::Responses,
+                    )))
                     .await
                     .expect("switching with a turn in flight must still switch the row");
                 let request = turn_request(&actor).await;
@@ -1298,12 +1284,12 @@ mod tests {
             let actor = actor_on_row("pair-row-a", manager).await;
             let mut a = row_config("pair-row-a", xai_grok_sampling_types::ApiBackend::Responses);
             a.base_url = "https://a.example/v1".into(); a.api_key = Some("switch-a-key".into());
-            actor.handle_set_session_model(a, false, false, false, false, 85).await.unwrap();
+            actor.handle_set_session_model(test_model_switch(a)).await.unwrap();
             let mut b = row_config("pair-row-b", xai_grok_sampling_types::ApiBackend::Messages);
             b.base_url = "https://b.example/v1".into(); b.api_key = Some("switch-b-key".into());
             let (tx, rx) = tokio::sync::oneshot::channel();
             MODEL_PAIR_PROBE.with(|probe| *probe.borrow_mut() = Some(tx));
-            actor.handle_set_session_model(b.clone(), false, false, false, false, 85).await.unwrap();
+            actor.handle_set_session_model(test_model_switch(b.clone())).await.unwrap();
             let captured = rx.await.unwrap();
             assert_eq!((captured.config.model, captured.config.base_url, captured.config.api_backend, captured.credentials.api_key), (b.model.clone(), b.base_url.clone(), b.api_backend.clone(), b.api_key.clone()), "switch must publish complete target config and credentials before the legacy seam");
             let final_pair = actor.chat_state_handle.capture_transport_binding().await.unwrap();

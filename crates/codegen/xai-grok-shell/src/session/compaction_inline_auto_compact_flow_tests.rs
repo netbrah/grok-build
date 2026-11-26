@@ -67,7 +67,6 @@ async fn create_test_actor(
             model: "test".to_string(),
             context_window: std::num::NonZeroU64::new(context_window)
                 .expect("test context_window must be non-zero"),
-            ..Default::default()
             ultra_wire_effort: None,
             cache_ttl: None,
             thinking_replay: None,
@@ -79,6 +78,7 @@ async fn create_test_actor(
             server_tools: None,
             mcp_servers: None,
             mcp_toolset_server: None,
+            ..Default::default()
         },
         Box::new(xai_chat_state::NullChatPersistence),
         chat_event_tx,
@@ -87,8 +87,6 @@ async fn create_test_actor(
     chat_state_handle.record_token_usage(total_tokens);
     SessionActor {
         pending_native_agent_messages: Default::default(),
-        repo_status_prefetch: crate::session::repo_status_prefix::RepoStatusPrefetchState::default(
-        ),
         vcs_root: None,
         transient_retry_enabled: true,
         transient_retries_prompt_total: std::cell::Cell::new(0),
@@ -939,13 +937,16 @@ async fn family_switch_responses_target_skips_compact_and_preserves_history() {
             actor.chat_state_handle.replace_conversation(vec![
                 ConversationItem::system("sys"),
                 ConversationItem::user("hello"),
-                ConversationItem::Reasoning(xai_grok_sampling_types::rs::ReasoningItem {
-                    id: Some("tco_res-uuid_call-uuid-0".to_string()),
-                    summary: vec![],
-                    content: None,
-                    encrypted_content: Some("tco_SEALEDCIPHERTEXT".to_string()),
-                    status: None,
-                }.into()),
+                ConversationItem::Reasoning(
+                    xai_grok_sampling_types::rs::ReasoningItem {
+                        id: Some("tco_res-uuid_call-uuid-0".to_string()),
+                        summary: vec![],
+                        content: None,
+                        encrypted_content: Some("tco_SEALEDCIPHERTEXT".to_string()),
+                        status: None,
+                    }
+                    .into(),
+                ),
                 ConversationItem::assistant_tool_calls(vec![xai_grok_sampling_types::ToolCall {
                     id: std::sync::Arc::<str>::from("call_xai_minted_id"),
                     name: "run_terminal_command".to_string(),
@@ -963,14 +964,11 @@ async fn family_switch_responses_target_skips_compact_and_preserves_history() {
                 .await
                 .expect("mock inference server");
             actor
-                .handle_set_session_model(
-                    switch_target_config("new-model", server.url()),
-                    false,
-                    true,
-                    false,
-                    true,
-                    85,
-                )
+                .handle_set_session_model(crate::session::SessionModelSwitch {
+                    is_family_switch: true,
+                    skip_prompt_rewrite: true,
+                    ..test_model_switch(switch_target_config("new-model", server.url()))
+                })
                 .await
                 .expect("the switch must succeed");
             assert!(
@@ -1067,14 +1065,11 @@ async fn family_switch_responses_target_preserves_reasoning_for_projection() {
                 .await
                 .expect("mock inference server");
             actor
-                .handle_set_session_model(
-                    switch_target_config("gpt-5.6-sol", server.url()),
-                    false,
-                    true,
-                    false,
-                    true,
-                    85,
-                )
+                .handle_set_session_model(crate::session::SessionModelSwitch {
+                    is_family_switch: true,
+                    skip_prompt_rewrite: true,
+                    ..test_model_switch(switch_target_config("gpt-5.6-sol", server.url()))
+                })
                 .await
                 .expect("the switch must succeed");
             // (a) the preemptive family-switch compact must be skipped.
@@ -1223,7 +1218,11 @@ async fn family_switch_messages_target_still_compacts_guard() {
                 ..Default::default()
             };
             actor
-                .handle_set_session_model(target, false, true, false, true, 85)
+                .handle_set_session_model(crate::session::SessionModelSwitch {
+                    is_family_switch: true,
+                    skip_prompt_rewrite: true,
+                    ..test_model_switch(target)
+                })
                 .await
                 .expect("compact failure is log-only; the switch must succeed");
             let requests = server.requests();
@@ -1273,13 +1272,16 @@ async fn family_switch_compacts_lossy_with_new_model() {
             actor.chat_state_handle.replace_conversation(vec![
                 ConversationItem::system("sys"),
                 ConversationItem::user("hello"),
-                ConversationItem::Reasoning(xai_grok_sampling_types::rs::ReasoningItem {
-                    id: "tco_res-uuid_call-uuid-0".to_string(),
-                    summary: vec![],
-                    content: None,
-                    encrypted_content: Some("tco_SEALEDCIPHERTEXT".to_string()),
-                    status: None,
-                }),
+                ConversationItem::Reasoning(
+                    xai_grok_sampling_types::rs::ReasoningItem {
+                        id: Some("tco_res-uuid_call-uuid-0".to_string()),
+                        summary: vec![],
+                        content: None,
+                        encrypted_content: Some("tco_SEALEDCIPHERTEXT".to_string()),
+                        status: None,
+                    }
+                    .into(),
+                ),
                 ConversationItem::assistant_tool_calls(vec![xai_grok_sampling_types::ToolCall {
                     id: std::sync::Arc::<str>::from("call_xai_minted_id"),
                     name: "run_terminal_command".to_string(),
@@ -1289,6 +1291,7 @@ async fn family_switch_compacts_lossy_with_new_model() {
                     tool_call_id: "call_xai_minted_id".to_string(),
                     content: std::sync::Arc::<str>::from("file listing"),
                     images: Vec::new(),
+                    is_error: false,
                 }),
                 ConversationItem::assistant("done"),
             ]);
@@ -2137,7 +2140,7 @@ async fn over_cap_system_candidate_fails_loud_and_suppresses_auto() {
                 before > threshold_tokens,
                 "seed must exceed threshold: {before}"
             );
-            let result = actor.run_compact(None).await;
+            let result = actor.run_compact().await;
             assert!(
                 result.is_err(),
                 "an over-cap candidate (system prompt alone over the per-item cap) \
@@ -2162,14 +2165,10 @@ async fn over_cap_system_candidate_fails_loud_and_suppresses_auto() {
             while let Ok(msg) = persistence_rx.try_recv() {
                 match &msg {
                     PersistenceMsg::CompactionCheckpoint(_) => saw_checkpoint = true,
-                    PersistenceMsg::Update(crate::session::storage::SessionUpdate::Xai(
-                        notif,
-                    )) => {
+                    PersistenceMsg::Update(crate::session::storage::SessionUpdate::Xai(notif)) => {
                         if matches!(
                             &notif.update,
-                            crate::extensions::notification::SessionUpdate::AutoCompactFailed {
-                                ..
-                            }
+                            crate::extensions::notification::SessionUpdate::AutoCompactFailed { .. }
                         ) {
                             saw_failure = true;
                         }
@@ -2677,6 +2676,7 @@ async fn xw_orphan_compact_model_bound_400_arms_strip_retry() {
                         tokens_used: 180_000,
                         context_window: 200_000,
                         percentage: 90,
+                        reason_override: None,
                     },
                     false,
                 )
@@ -2708,10 +2708,11 @@ async fn xw_orphan_compact_model_bound_400_arms_strip_retry() {
 /// `MAX_MODEL_CONTEXT_ITEM_TOKENS` (self-adjusting — never a hardcoded
 /// cap number). At any cap value this is (MAX+1) tokens + slack.
 fn compactn3_over_cap_text(slack: usize) -> String {
-    "x".repeat((xai_grok_sampling_types::request_validation::MAX_MODEL_CONTEXT_ITEM_TOKENS + 1)
-        as usize
-        * 4
-        + slack)
+    "x".repeat(
+        (xai_grok_sampling_types::request_validation::MAX_MODEL_CONTEXT_ITEM_TOKENS + 1) as usize
+            * 4
+            + slack,
+    )
 }
 
 /// apex-ayl.89 (RED 3/6 shared): drive AUTO compaction through the rig
@@ -2733,6 +2734,7 @@ async fn compactn3_assert_caps_loud_fail(
                 tokens_used: 180_000,
                 context_window: 200_000,
                 percentage: 90,
+                reason_override: None,
             },
             false,
         )
@@ -2806,17 +2808,12 @@ async fn compactn3_red3b_over_cap_real_item_loud_fail() {
         .run_until(async {
             let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
             let (persistence_tx, mut persistence_rx) = mpsc::unbounded_channel();
-            let actor = Arc::new(
-                create_test_actor(180_000, 200_000, 85, gateway_tx, persistence_tx).await,
-            );
+            let actor =
+                Arc::new(create_test_actor(180_000, 200_000, 85, gateway_tx, persistence_tx).await);
             let server = xai_grok_test_support::MockInferenceServer::start()
                 .await
                 .expect("mock inference server");
-            let mut cfg = actor
-                .chat_state_handle
-                .get_sampling_config()
-                .await
-                .unwrap();
+            let mut cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
             cfg.base_url = server.url();
             actor.chat_state_handle.update_sampling_config(cfg);
             // Small, non-degenerate summary; the over-cap item is the REAL query.
@@ -2847,17 +2844,12 @@ async fn compactn3_red6b_same_class_cm_run_loud_fail() {
         .run_until(async {
             let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
             let (persistence_tx, mut persistence_rx) = mpsc::unbounded_channel();
-            let actor = Arc::new(
-                create_test_actor(180_000, 200_000, 85, gateway_tx, persistence_tx).await,
-            );
+            let actor =
+                Arc::new(create_test_actor(180_000, 200_000, 85, gateway_tx, persistence_tx).await);
             let server = xai_grok_test_support::MockInferenceServer::start()
                 .await
                 .expect("mock inference server");
-            let mut cfg = actor
-                .chat_state_handle
-                .get_sampling_config()
-                .await
-                .unwrap();
+            let mut cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
             cfg.base_url = server.url();
             actor.chat_state_handle.update_sampling_config(cfg);
             // The summary CM carries the over-cap size (same-class merge
@@ -2884,9 +2876,8 @@ async fn compactn3_red3a_projected_caps_ok_rejects_over_cap_real_item() {
         .run_until(async {
             let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
             let (persistence_tx, _persistence_rx) = mpsc::unbounded_channel();
-            let actor = Arc::new(
-                create_test_actor(10_000, 200_000, 85, gateway_tx, persistence_tx).await,
-            );
+            let actor =
+                Arc::new(create_test_actor(10_000, 200_000, 85, gateway_tx, persistence_tx).await);
             let err = actor
                 .projected_caps_ok(&[ConversationItem::user(compactn3_over_cap_text(4))])
                 .await
@@ -2895,10 +2886,7 @@ async fn compactn3_red3a_projected_caps_ok_rejects_over_cap_real_item() {
                      (C3c never truncates or splits real items)",
                 );
             assert!(
-                matches!(
-                    err,
-                    RequestValidationError::ItemTokenLimitExceeded { .. }
-                ),
+                matches!(err, RequestValidationError::ItemTokenLimitExceeded { .. }),
                 "the failure must be the N3 per-item cap: {err}"
             );
         })
@@ -2915,17 +2903,14 @@ async fn compactn3_red3a_projected_caps_ok_rejects_over_cap_real_item() {
 #[tokio::test(flavor = "current_thread")]
 async fn compactn3_red6a_same_class_cm_merge_over_cap() {
     use xai_grok_sampling_types::request_validation::RequestValidationError;
-    use xai_grok_sampling_types::{
-        build_messages_request, ConversationRequest,
-    };
+    use xai_grok_sampling_types::{ConversationRequest, build_messages_request};
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
             let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
             let (persistence_tx, _persistence_rx) = mpsc::unbounded_channel();
-            let actor = Arc::new(
-                create_test_actor(10_000, 200_000, 85, gateway_tx, persistence_tx).await,
-            );
+            let actor =
+                Arc::new(create_test_actor(10_000, 200_000, 85, gateway_tx, persistence_tx).await);
             let piece = (xai_grok_sampling_types::request_validation::MAX_MODEL_CONTEXT_ITEM_TOKENS
                 / 2
                 + 1) as usize
@@ -2951,18 +2936,12 @@ async fn compactn3_red6a_same_class_cm_merge_over_cap() {
                 user_count, 1,
                 "same-class CM items must project as ONE merged user message"
             );
-            let err = actor
-                .projected_caps_ok(&items)
-                .await
-                .expect_err(
-                    "the coalesced same-class CM run exceeds the per-item cap — \
+            let err = actor.projected_caps_ok(&items).await.expect_err(
+                "the coalesced same-class CM run exceeds the per-item cap — \
                      the install must be rejected (C1-lite)",
-                );
+            );
             assert!(
-                matches!(
-                    err,
-                    RequestValidationError::ItemTokenLimitExceeded { .. }
-                ),
+                matches!(err, RequestValidationError::ItemTokenLimitExceeded { .. }),
                 "the failure must be the N3 per-item cap: {err}"
             );
         })
@@ -3069,7 +3048,7 @@ async fn compaction_legacy_mcp_hint_gated_on_supports_search_tool() {
             ConversationItem::user("final query"),
         ]);
         let actor = Arc::new(actor);
-        let result = actor.run_compact(None).await;
+        let result = actor.run_compact().await;
         assert!(result.is_ok(), "compaction should succeed: {result:?}");
         actor
             .chat_state_handle
@@ -3080,7 +3059,7 @@ async fn compaction_legacy_mcp_hint_gated_on_supports_search_tool() {
                 matches!(
                     item,
                     ConversationItem::User(user)
-                        if user.synthetic_reason == Some(SyntheticReason::SystemReminder)
+                        if user.synthetic_reason == SyntheticReason::SystemReminder
                 )
             })
             .map(ConversationItem::text_content)

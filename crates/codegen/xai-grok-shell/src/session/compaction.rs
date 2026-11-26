@@ -31,8 +31,8 @@ use xai_chat_state::compaction_utils::{
     validate_compacted_history,
 };
 use xai_grok_sampling_types::{
-    build_messages_request, drop_model_bound_items, request_validation::RequestValidationError,
-    ApiBackend, ConversationItem, ConversationRequest,
+    ApiBackend, ConversationItem, ConversationRequest, build_messages_request,
+    drop_model_bound_items, request_validation::RequestValidationError,
 };
 /// Prefix on the early-guard failure payloads below; the user-facing normalizer strips it (the renderer prepends its own headline).
 const COMPACTION_FAILED_GUARD_PREFIX: &str = "Compaction failed: ";
@@ -1232,8 +1232,7 @@ impl SessionActor {
                         // must omit the trailing trigger item (the Codex-
                         // native protocol marker a proxy does not model). Any
                         // OTHER model-bound 400 keeps the trigger.
-                        suppress_compaction_trigger |=
-                            error.is_compaction_trigger_item_rejection();
+                        suppress_compaction_trigger |= error.is_compaction_trigger_item_rejection();
                         tracing::warn!(
                             session_id = %self.session_info.id.0,
                             attempt,
@@ -3889,9 +3888,7 @@ mod binding_tests {
 
     fn two_pass_history(history: &[ConversationItem]) -> Vec<ConversationItem> {
         let mut items = history.to_vec();
-        items.push(ConversationItem::user(build_two_pass_compaction_prompt(
-            None,
-        )));
+        items.push(ConversationItem::user(build_compaction_prompt(None, false)));
         items
     }
 
@@ -3908,7 +3905,7 @@ mod binding_tests {
                 .await
                 .is_some()
         } else {
-            fixture.actor.run_compact(None).await.is_ok()
+            fixture.actor.run_compact().await.is_ok()
         }
     }
 
@@ -4280,7 +4277,7 @@ mod binding_tests {
             .enqueue_response("/v1/responses", retry_error(400));
         let guard = TraceGuard::new(None, fixture.refresh_count.clone());
         let actor = fixture.actor.clone();
-        let task = tokio::task::spawn_local(async move { actor.run_compact(None).await });
+        let task = tokio::task::spawn_local(async move { actor.run_compact().await });
         tokio::time::timeout(std::time::Duration::from_secs(10), first.wait_blocked())
             .await
             .expect("first remote compact response must reach its owned barrier");
