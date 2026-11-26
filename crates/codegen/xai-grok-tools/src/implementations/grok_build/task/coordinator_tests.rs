@@ -2,17 +2,11 @@ use super::*;
 use crate::implementations::grok_build::task::admission::{LimitBehavior, SubagentLimits};
 use crate::implementations::grok_build::task::backend::{ChannelBackend, SubagentBackend};
 use crate::implementations::grok_build::task::types::{
-    ActiveAgentMessageDelivery, ActiveAgentMessageOperation, ActiveAgentMessageRequest,
-    ActiveAgentMessageSource, AgentMailboxIdentity, AgentMailboxMessage,
-    AgentMailboxMessageKind, AgentMessageDeliveryStatus, NativeAgentMessage,
-    NativeAgentOperation, NativeAgentRecord, NativeAgentSpawn, SubagentCancelRequest,
-    SubagentClearUsageNotAppliedRequest, SubagentCompletionsRequest, SubagentListActiveRequest,
-    SubagentLoopUnitActiveRequest, SubagentMarkUsageNotAppliedRequest,
-    SubagentOutstandingReply, SubagentOutstandingRequest, SubagentOwner,
-    SubagentRegistryCounts, SubagentRequest, SubagentSnapshotStatus,
     ActiveAgentMessageDelivery, ActiveAgentMessageOperation, ActiveAgentMessageOutcome,
-    ActiveAgentMessageRequest, ActiveAgentMessageSource, ActiveMessageTarget, AgentMessageSender,
-    HandedOffForegroundSubagent, SubagentCancelRequest, SubagentClearUsageNotAppliedRequest,
+    ActiveAgentMessageRequest, ActiveAgentMessageSource, ActiveMessageTarget, AgentMailboxIdentity,
+    AgentMailboxMessage, AgentMailboxMessageKind, AgentMessageDeliveryStatus, AgentMessageSender,
+    HandedOffForegroundSubagent, NativeAgentMessage, NativeAgentOperation, NativeAgentRecord,
+    NativeAgentSpawn, SubagentCancelRequest, SubagentClearUsageNotAppliedRequest,
     SubagentCompletionsRequest, SubagentListActiveRequest, SubagentLoopUnitActiveRequest,
     SubagentMarkUsageNotAppliedRequest, SubagentOutstandingReply, SubagentOutstandingRequest,
     SubagentOwner, SubagentRegistryCounts, SubagentRequest, SubagentSnapshotStatus,
@@ -84,7 +78,8 @@ impl ChildControl for TestControl {
     }
 
     fn interrupt(&self) -> bool {
-        self.interruptions.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.interruptions
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         true
     }
 
@@ -144,9 +139,8 @@ struct TestRunner {
     admission_gate: Option<AdmissionGate>,
     followups: mpsc::UnboundedSender<AgentMailboxMessage>,
     interruptions: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    registry: std::sync::Arc<
-        std::sync::Mutex<std::collections::HashMap<String, Vec<NativeAgentRecord>>>,
-    >,
+    registry:
+        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<NativeAgentRecord>>>>,
 }
 
 impl ChildRunner for TestRunner {
@@ -390,10 +384,7 @@ impl ChildRunner for TestRunner {
         }
     }
 
-    fn load_native_agents(
-        &self,
-        team: &str,
-    ) -> Result<Vec<NativeAgentRecord>, String> {
+    fn load_native_agents(&self, team: &str) -> Result<Vec<NativeAgentRecord>, String> {
         Ok(self
             .registry
             .lock()
@@ -403,11 +394,7 @@ impl ChildRunner for TestRunner {
             .unwrap_or_default())
     }
 
-    fn save_native_agents(
-        &self,
-        team: &str,
-        records: &[NativeAgentRecord],
-    ) -> Result<(), String> {
+    fn save_native_agents(&self, team: &str, records: &[NativeAgentRecord]) -> Result<(), String> {
         self.registry
             .lock()
             .unwrap()
@@ -415,11 +402,7 @@ impl ChildRunner for TestRunner {
         Ok(())
     }
 
-    fn deliver_root_followup(
-        &self,
-        _root_session_id: &str,
-        message: &AgentMailboxMessage,
-    ) -> bool {
+    fn deliver_root_followup(&self, _root_session_id: &str, message: &AgentMailboxMessage) -> bool {
         message.native.is_some() && self.followups.send(message.clone()).is_ok()
     }
 }
@@ -568,8 +551,7 @@ pub(in crate::implementations::grok_build::task::coordinator) fn harness_with_op
     let (admitted_message_tx, admitted_messages) = mpsc::unbounded_channel();
     let (followup_tx, followups) = mpsc::unbounded_channel();
     let interruptions = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let registry =
-        std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let registry = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let actor = tokio::spawn(
         SubagentCoordinator::from_channel(
             command_rx,
@@ -648,8 +630,7 @@ fn harness_with_admission_gate(
     let (admitted_message_tx, admitted_messages) = mpsc::unbounded_channel();
     let (followup_tx, followups) = mpsc::unbounded_channel();
     let interruptions = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let registry =
-        std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    let registry = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let (entered_tx, admission_entered) = mpsc::unbounded_channel();
     let (admission_release, _) = tokio::sync::broadcast::channel(4);
     let gate = AdmissionGate {
@@ -4641,11 +4622,7 @@ fn followup_message(
 async fn team_mailbox_lists_pending_child_and_delivers_fifo() {
     let mut harness = harness(true, std::time::Duration::from_secs(60));
     let backend = harness.backend.clone();
-    let spawn = tokio::spawn(async move {
-        backend
-            .spawn(request("mail-child", true), None)
-            .await
-    });
+    let spawn = tokio::spawn(async move { backend.spawn(request("mail-child", true), None).await });
     let _ = harness.requests.recv().await.expect("spawn request");
 
     let root = mailbox_identity("parent", "parent");
@@ -4690,11 +4667,8 @@ async fn team_mailbox_lists_pending_child_and_delivers_fifo() {
 async fn team_mailbox_steers_active_child_live() {
     let mut harness = harness(false, std::time::Duration::from_secs(60));
     let backend = harness.backend.clone();
-    let spawn = tokio::spawn(async move {
-        backend
-            .spawn(request("steer-child", true), None)
-            .await
-    });
+    let spawn =
+        tokio::spawn(async move { backend.spawn(request("steer-child", true), None).await });
     let _ = harness.requests.recv().await.expect("spawn request");
     assert_eq!(
         harness.started.recv().await.expect("child started"),
@@ -4732,11 +4706,8 @@ async fn team_mailbox_steers_active_child_live() {
 async fn queued_mail_flushes_when_pending_child_starts() {
     let mut harness = harness(true, std::time::Duration::from_secs(60));
     let backend = harness.backend.clone();
-    let spawn = tokio::spawn(async move {
-        backend
-            .spawn(request("flush-child", true), None)
-            .await
-    });
+    let spawn =
+        tokio::spawn(async move { backend.spawn(request("flush-child", true), None).await });
     let _ = harness.requests.recv().await.expect("spawn request");
 
     let root = mailbox_identity("parent", "parent");
@@ -4761,7 +4732,10 @@ async fn queued_mail_flushes_when_pending_child_starts() {
 
     let first = harness.followups.recv().await.expect("first flushed");
     let second = harness.followups.recv().await.expect("second flushed");
-    assert_eq!([first.body.as_str(), second.body.as_str()], ["first", "second"]);
+    assert_eq!(
+        [first.body.as_str(), second.body.as_str()],
+        ["first", "second"]
+    );
 
     // The follow-up task did not flush; it waits in the mailbox.
     let child = mailbox_identity("parent", "flush-child");
@@ -4785,11 +4759,7 @@ async fn queued_mail_flushes_when_pending_child_starts() {
 async fn followup_task_queues_mail_for_active_child() {
     let mut harness = harness(false, std::time::Duration::from_secs(60));
     let backend = harness.backend.clone();
-    let spawn = tokio::spawn(async move {
-        backend
-            .spawn(request("busy-child", true), None)
-            .await
-    });
+    let spawn = tokio::spawn(async move { backend.spawn(request("busy-child", true), None).await });
     let _ = harness.requests.recv().await.expect("spawn request");
     assert_eq!(
         harness.started.recv().await.expect("child started"),
@@ -4831,11 +4801,7 @@ async fn followup_task_queues_mail_for_active_child() {
 async fn team_mailbox_rejects_foreign_scope_and_self_send() {
     let mut harness = harness(true, std::time::Duration::from_secs(60));
     let backend = harness.backend.clone();
-    let spawn = tokio::spawn(async move {
-        backend
-            .spawn(request("mail-child", true), None)
-            .await
-    });
+    let spawn = tokio::spawn(async move { backend.spawn(request("mail-child", true), None).await });
     let _ = harness.requests.recv().await.expect("spawn request");
 
     let foreign = mailbox_identity("foreign-parent", "foreign-parent");
@@ -4853,7 +4819,11 @@ async fn team_mailbox_rejects_foreign_scope_and_self_send() {
     let root = mailbox_identity("parent", "parent");
     let error = harness
         .backend
-        .send_agent_message(root.clone(), "root", mailbox_message("self", &root, "root", "loop"))
+        .send_agent_message(
+            root.clone(),
+            "root",
+            mailbox_message("self", &root, "root", "loop"),
+        )
         .await
         .expect_err("self send must fail");
     assert!(error.contains("itself"));
