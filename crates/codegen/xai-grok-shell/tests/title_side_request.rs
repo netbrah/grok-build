@@ -33,7 +33,6 @@ use serde_json::{Value, json};
 use xai_grok_shell::agent::config::Config as AgentConfig;
 use xai_grok_shell::session::info::Info;
 use xai_grok_shell::session::storage::{JsonlStorageAdapter, StorageAdapter};
-use xai_grok_test_support::MockModelEntry;
 use xai_grok_test_support::sse;
 
 /// The title call runs on a spawned task; this is how long the test waits for it to land.
@@ -828,22 +827,18 @@ fn catalog_rows() -> Vec<Value> {
         (RESPONSES_ROW, "responses"),
     ]
     .into_iter()
-    .map(|(id, backend)| entry_json(MockModelEntry::new(id).with_api_backend(backend)))
+    .map(|(id, backend)| entry_json(id, backend))
     .collect()
 }
 
-/// `MockModelEntry::to_json` is private; mirror the shape it emits instead of widening its API.
-fn entry_json(entry: MockModelEntry) -> Value {
-    let mut obj = json!({
-        "id": entry.id,
+fn entry_json(id: &str, backend: &str) -> Value {
+    json!({
+        "id": id,
         "object": "model",
         "created": 1234567890,
         "owned_by": "test",
-    });
-    if let Some(backend) = &entry.api_backend {
-        obj["apiBackend"] = json!(backend);
-    }
-    obj
+        "apiBackend": backend,
+    })
 }
 
 /// Client that auto-approves and records BOTH title notification forms: the

@@ -3274,7 +3274,7 @@ fn native_model_guard_notice_present_on_guard_fire_and_absent_on_clean_resolutio
     // (a) guard-fire with explicit arg ⇒ notice naming the model.
     let notice = super::handle_request::native_model_guard_notice(
         true,
-        ModelOverrideProvenance::Tool,
+        SELECTABLE_TOOL,
         Some("proxy-model"),
         &catalog,
     )
@@ -3295,7 +3295,7 @@ fn native_model_guard_notice_present_on_guard_fire_and_absent_on_clean_resolutio
     assert!(
         super::handle_request::native_model_guard_notice(
             true,
-            ModelOverrideProvenance::Tool,
+            SELECTABLE_TOOL,
             Some("proxy-model"),
             &clean_catalog,
         )
@@ -3310,7 +3310,7 @@ fn native_model_guard_notice_present_on_guard_fire_and_absent_on_clean_resolutio
     assert!(
         super::handle_request::native_model_guard_notice(
             true,
-            ModelOverrideProvenance::Tool,
+            SELECTABLE_TOOL,
             Some("grok-test"),
             &xai_catalog,
         )
@@ -3320,7 +3320,7 @@ fn native_model_guard_notice_present_on_guard_fire_and_absent_on_clean_resolutio
     assert!(
         super::handle_request::native_model_guard_notice(
             true,
-            ModelOverrideProvenance::Tool,
+            SELECTABLE_TOOL,
             None,
             &catalog,
         )
@@ -3340,7 +3340,7 @@ fn native_model_guard_notice_present_on_guard_fire_and_absent_on_clean_resolutio
     assert!(
         super::handle_request::native_model_guard_notice(
             false,
-            ModelOverrideProvenance::Tool,
+            SELECTABLE_TOOL,
             Some("proxy-model"),
             &catalog,
         )
@@ -3350,7 +3350,7 @@ fn native_model_guard_notice_present_on_guard_fire_and_absent_on_clean_resolutio
     assert!(
         super::handle_request::native_model_guard_notice(
             true,
-            ModelOverrideProvenance::Tool,
+            SELECTABLE_TOOL,
             Some("unknown-model"),
             &catalog,
         )

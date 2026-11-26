@@ -8,6 +8,23 @@ use serde_json::{Value, json};
 use crate::scripted::SseEvent;
 use crate::tool_call_turn::{ToolCallTurn, chat_completion_tool_call_events};
 
+/// One Messages tool-use turn with verbatim streamed arguments.
+pub fn messages_api_tool_use_events(
+    tool_id: &str,
+    name: &str,
+    partial_json: &str,
+    model: &str,
+) -> Vec<SseEvent> {
+    crate::tool_call_turn::messages_api_tool_uses_events(
+        &[crate::tool_call_turn::TurnCall {
+            call_id: tool_id,
+            name,
+            arguments: partial_json,
+        }],
+        model,
+    )
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UsageReport {
     pub prompt_tokens: u64,

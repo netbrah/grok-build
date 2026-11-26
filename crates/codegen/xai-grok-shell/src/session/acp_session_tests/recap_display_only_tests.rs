@@ -55,10 +55,7 @@ fn assert_rides_parent_prefix(
     let actual: Vec<serde_json::Value> = raw
         .into_iter()
         .filter(|item| {
-            let is_unified = item
-                .get("role")
-                .and_then(|role| role.as_str())
-                == Some("developer")
+            let is_unified = item.get("role").and_then(|role| role.as_str()) == Some("developer")
                 && item
                     .get("content")
                     .and_then(|content| content.as_array())
@@ -1303,9 +1300,12 @@ async fn auxiliary_calls_keep_the_main_turn_prefix() {
             let parent = vec![
                 ConversationItem::system("you are a coding agent"),
                 ConversationItem::user("explain the borrow checker"),
-                ConversationItem::Reasoning(xai_grok_sampling_types::synthesized_reasoning_item(
-                    "recalling the aliasing rules",
-                ).into()),
+                ConversationItem::Reasoning(
+                    xai_grok_sampling_types::synthesized_reasoning_item(
+                        "recalling the aliasing rules",
+                    )
+                    .into(),
+                ),
                 ConversationItem::assistant("it enforces shared-xor-mutable"),
             ];
             actor.chat_state_handle.replace_conversation(parent.clone());
@@ -1351,17 +1351,20 @@ async fn messages_side_calls_preserve_completed_reasoning() {
             actor.chat_state_handle.update_sampling_config(cfg);
 
             let reasoning = |turn: usize| {
-                ConversationItem::Reasoning(rs::ReasoningItem {
-                    // `Some("")` matches what the persist seam stores (`conversation.rs:2399-2403`);
-                    // `None` would serialize `"id": null` where the fork wrote `"id": ""`.
-                    id: Some(String::new()),
-                    summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
-                        text: format!("thinking for turn {turn}"),
-                    })],
-                    content: None,
-                    encrypted_content: Some(format!("signature-{turn}")),
-                    status: None,
-                }.into())
+                ConversationItem::Reasoning(
+                    rs::ReasoningItem {
+                        // `Some("")` matches what the persist seam stores (`conversation.rs:2399-2403`);
+                        // `None` would serialize `"id": null` where the fork wrote `"id": ""`.
+                        id: Some(String::new()),
+                        summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
+                            text: format!("thinking for turn {turn}"),
+                        })],
+                        content: None,
+                        encrypted_content: Some(format!("signature-{turn}")),
+                        status: None,
+                    }
+                    .into(),
+                )
             };
             let parent = vec![
                 ConversationItem::system("you are a coding agent"),
@@ -1446,10 +1449,14 @@ async fn messages_side_calls_strip_reasoning_without_supported_thinking_effort()
                 let parent = vec![
                     ConversationItem::system("you are a coding agent"),
                     ConversationItem::user("first question"),
-                    ConversationItem::Reasoning(synthesized_reasoning_item("signed thinking").into()),
+                    ConversationItem::Reasoning(
+                        synthesized_reasoning_item("signed thinking").into(),
+                    ),
                     ConversationItem::assistant("first answer"),
                     ConversationItem::user("second question"),
-                    ConversationItem::Reasoning(synthesized_reasoning_item("more signed thinking").into()),
+                    ConversationItem::Reasoning(
+                        synthesized_reasoning_item("more signed thinking").into(),
+                    ),
                     ConversationItem::assistant("second answer"),
                     ConversationItem::user("third question"),
                     ConversationItem::assistant("third answer"),
@@ -1530,9 +1537,10 @@ async fn side_question_trims_reasoning_orphaned_by_mid_turn_truncation() {
             actor.chat_state_handle.replace_conversation(vec![
                 ConversationItem::system("you are a coding agent"),
                 ConversationItem::user("explain the borrow checker"),
-                ConversationItem::Reasoning(xai_grok_sampling_types::synthesized_reasoning_item(
-                    "planning the file read",
-                ).into()),
+                ConversationItem::Reasoning(
+                    xai_grok_sampling_types::synthesized_reasoning_item("planning the file read")
+                        .into(),
+                ),
                 ConversationItem::Assistant(AssistantItem {
                     content: String::new().into(),
                     tool_calls: vec![ToolCall {
@@ -1734,7 +1742,7 @@ async fn recap_client_and_request_keep_captured_row() {
                     "u6-row-a"
                 }
                 "btw" => {
-                    assert!(fixture.actor.handle_side_question("What matters?").await.is_ok());
+                    assert!(fixture.actor.handle_side_question("What matters?", Vec::new()).await.is_ok());
                     "u6-row-a"
                 }
                 "ai-default" => {
@@ -1916,7 +1924,7 @@ async fn auxiliary_mcp_selection_keeps_builtin_snapshot_and_captured_row() {
                     let history = fixture.actor.chat_state_handle.get_conversation().await;
                     let baseline_guard = AuxiliaryGuard::new(control.b.clone());
                     match call {
-                        "btw" => { control.actor.handle_side_question("What matters?").await.unwrap(); }
+                        "btw" => { control.actor.handle_side_question("What matters?", Vec::new()).await.unwrap(); }
                         "recap" => control.actor.handle_recap(false).await,
                         _ => unreachable!(),
                     }
@@ -1938,7 +1946,7 @@ async fn auxiliary_mcp_selection_keeps_builtin_snapshot_and_captured_row() {
                     ).with_native_inputs(bundle.native_inputs).select_with_identity(&binding.config);
                     let guard = AuxiliaryGuard::new(fixture.b.clone());
                     match call {
-                        "btw" => { fixture.actor.handle_side_question("What matters?").await.unwrap(); }
+                        "btw" => { fixture.actor.handle_side_question("What matters?", Vec::new()).await.unwrap(); }
                         "recap" => fixture.actor.handle_recap(false).await,
                         _ => unreachable!(),
                     }
@@ -2585,7 +2593,7 @@ async fn parent_golden_auxiliary(surface: &str, backend: xai_grok_sampling_types
             "btw" => assert_eq!(
                 fixture
                     .actor
-                    .handle_side_question("What remains after discovery?")
+                    .handle_side_question("What remains after discovery?", Vec::new())
                     .await
                     .unwrap(),
                 "Parent capture complete"

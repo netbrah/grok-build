@@ -296,3 +296,63 @@ fn global_import_writes_through_user_config_symlink() {
     let body = std::fs::read_to_string(&outside).unwrap();
     assert!(body.contains("/foo/skills"), "{body}");
 }
+
+mod legacy_shell_tests {
+    use super::*;
+
+    #[test]
+    fn merge_paths_creates_section() {
+        let mut table = TomlMap::new();
+        let count = merge_paths(&mut table, "extra_skill_dirs", &["/a", "/b"]).unwrap();
+        assert_eq!(count, 2);
+        let arr = table["paths"]["extra_skill_dirs"].as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0].as_str().unwrap(), "/a");
+        assert_eq!(arr[1].as_str().unwrap(), "/b");
+    }
+
+    #[test]
+    fn merge_paths_dedup_existing() {
+        let mut table = TomlMap::new();
+        let mut paths = TomlMap::new();
+        paths.insert(
+            "extra_skill_dirs".into(),
+            TomlValue::Array(vec![TomlValue::String("/existing".into())]),
+        );
+        table.insert("paths".into(), TomlValue::Table(paths));
+
+        let count = merge_paths(&mut table, "extra_skill_dirs", &["/existing", "/new"]).unwrap();
+        assert_eq!(count, 1, "existing entry should be deduped");
+        let arr = table["paths"]["extra_skill_dirs"].as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+    }
+
+    #[test]
+    fn apply_items_to_config_writes_path_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let items = vec![
+            ImportableItem::PathEntry {
+                kind: PathKind::Skill,
+                path: "/foo/skills".into(),
+            },
+            ImportableItem::PathEntry {
+                kind: PathKind::Rule,
+                path: "/bar/rules".into(),
+            },
+        ];
+        let count = apply_items_to_config(&path, &items, ImportScope::Global).unwrap();
+        assert_eq!(count, 2);
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        let parsed: TomlValue = toml::from_str(&content).unwrap();
+        assert_eq!(
+            parsed["paths"]["extra_skill_dirs"][0].as_str().unwrap(),
+            "/foo/skills"
+        );
+        assert_eq!(
+            parsed["paths"]["extra_rule_dirs"][0].as_str().unwrap(),
+            "/bar/rules"
+        );
+    }
+}

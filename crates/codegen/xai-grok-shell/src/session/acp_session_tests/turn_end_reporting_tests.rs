@@ -1239,7 +1239,8 @@ async fn fork_snapshot_and_children_exclude_registered_mcp() {
             if plan_active { assert!(parent.actor.plan_mode.lock().activate_from_tool()); }
             let (respond_to, reply) = tokio::sync::oneshot::channel();
             commands.send(SessionCommand::SnapshotToolDefinitions { respond_to }).unwrap();
-            snapshot = tokio::time::timeout(std::time::Duration::from_secs(5), reply).await.unwrap().unwrap();
+            let captured = tokio::time::timeout(std::time::Duration::from_secs(5), reply).await.unwrap().unwrap();
+            snapshot = captured.bundle.specs;
             assert_eq!(serde_json::to_value(&snapshot).unwrap(), serde_json::to_value(&expected_snapshot).unwrap(),
                 "U4 actual parent snapshot keeps exact projected builtins and excludes registered MCP");
         }
@@ -2023,6 +2024,7 @@ async fn interim_messages_fork_override_matches_committed_parent() {
         let (respond_to, reply) = tokio::sync::oneshot::channel();
         commands.send(SessionCommand::SnapshotToolDefinitions { respond_to }).unwrap();
         let snapshot = tokio::time::timeout(std::time::Duration::from_secs(30), reply).await.unwrap().unwrap();
+        let snapshot = snapshot.bundle.specs;
         assert!(snapshot.iter().any(|tool| tool.name == "search_tool"));
         assert!(snapshot.iter().any(|tool| tool.name == "use_tool"));
         assert!(!snapshot.iter().any(|tool| ["alpha__lookup", "zeta__fetch", "policy__root_message"].contains(&tool.name.as_str())));

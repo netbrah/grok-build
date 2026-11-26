@@ -123,7 +123,6 @@ pub(super) async fn create_test_actor_with_memory(
             model: "test".to_string(),
             context_window: std::num::NonZeroU64::new(context_window)
                 .expect("test context_window must be non-zero"),
-            ..Default::default()
             ultra_wire_effort: None,
             cache_ttl: None,
             thinking_replay: None,
@@ -135,6 +134,7 @@ pub(super) async fn create_test_actor_with_memory(
             server_tools: None,
             mcp_servers: None,
             mcp_toolset_server: None,
+            ..Default::default()
         },
         Box::new(xai_chat_state::NullChatPersistence),
         chat_event_tx,
@@ -154,8 +154,6 @@ pub(super) async fn create_test_actor_with_memory(
         );
     SessionActor {
         pending_native_agent_messages: Default::default(),
-        repo_status_prefetch: crate::session::repo_status_prefix::RepoStatusPrefetchState::default(
-        ),
         vcs_root: None,
         transient_retry_enabled: true,
         transient_retries_prompt_total: std::cell::Cell::new(0),

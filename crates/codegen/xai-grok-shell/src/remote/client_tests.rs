@@ -238,7 +238,9 @@ fn parse_openai_format_uses_id_field() {
         "owned_by": "xai",
         "context_window": 131072
     });
-    let result = parse_remote_model_value(&value, "https://api.x.ai/v1", &indexmap::IndexMap::new()).unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://api.x.ai/v1", &indexmap::IndexMap::new())
+            .unwrap();
     assert_eq!(result.model, "grok-3");
     assert_eq!(result.base_url, "https://api.x.ai/v1");
     assert_eq!(result.name.as_deref(), Some("grok-3"));
@@ -251,7 +253,9 @@ fn parse_model_field_takes_priority_over_id() {
         "name": "Display Name",
         "context_window": 131072
     });
-    let result = parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new()).unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .unwrap();
     assert_eq!(result.model, "actual-model-id");
     assert_eq!(result.name.as_deref(), Some("Display Name"));
 }
@@ -262,14 +266,18 @@ fn parse_reads_rate_limit_retry_threshold() {
         "context_window": 1_000_000,
         "rateLimitRetryThreshold": 6
     });
-    let result = parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new()).unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .unwrap();
     assert_eq!(result.rate_limit_retry_threshold, Some(6));
     let value = serde_json::json!({
         "model": "grok-4.5",
         "context_window": 1_000_000,
         "rate_limit_retry_threshold": 7
     });
-    let result = parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new()).unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .unwrap();
     assert_eq!(result.rate_limit_retry_threshold, Some(7));
 }
 #[test]
@@ -289,10 +297,15 @@ fn parse_reads_notice_from_top_level_or_meta() {
         "id": "old-model",
         "_meta": {"notice": {"severity": "warning", "text": "Deprecated Oct 15", "label": "deprecated"}}
     });
-    let from_top_level = parse_remote_model_value(&top_level, "https://default.url")
-        .expect("entry with an id parses");
+    let from_top_level = parse_remote_model_value(
+        &top_level,
+        "https://default.url",
+        &indexmap::IndexMap::new(),
+    )
+    .expect("entry with an id parses");
     let from_meta =
-        parse_remote_model_value(&in_meta, "https://default.url").expect("entry with an id parses");
+        parse_remote_model_value(&in_meta, "https://default.url", &indexmap::IndexMap::new())
+            .expect("entry with an id parses");
     assert_eq!(Some(deprecated.clone()), from_top_level.notice);
     assert_eq!(Some(deprecated), from_meta.notice);
 }
@@ -300,7 +313,8 @@ fn parse_reads_notice_from_top_level_or_meta() {
 fn parse_keeps_the_model_when_its_notice_is_malformed() {
     let value = serde_json::json!({"id": "old-model", "notice": {"severity": "warning"}});
     let result =
-        parse_remote_model_value(&value, "https://default.url").expect("entry with an id parses");
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .expect("entry with an id parses");
     assert_eq!("old-model", result.model);
     assert_eq!(None, result.notice);
 }
@@ -311,17 +325,23 @@ fn parse_reads_model_family() {
         "context_window": 1_000_000,
         "model_family": "xai"
     });
-    let result = parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new()).unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .unwrap();
     assert_eq!(result.model_family.as_deref(), Some("xai"));
     let value = serde_json::json!({
         "model": "acme-1",
         "contextWindow": 400_000,
         "modelFamily": "acme"
     });
-    let result = parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new()).unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .unwrap();
     assert_eq!(result.model_family.as_deref(), Some("acme"));
     let value = serde_json::json!({"model": "x", "context_window": 256_000});
-    let result = parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new()).unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .unwrap();
     assert!(result.model_family.is_none());
 }
 #[test]
@@ -333,7 +353,9 @@ fn parse_reads_reasoning_effort_fields() {
         "supports_reasoning_effort": true,
         "reasoning_effort": "high"
     });
-    let result = parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new()).unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .unwrap();
     assert!(result.supports_reasoning_effort);
     assert_eq!(result.reasoning_effort, Some(ReasoningEffort::High));
     let value = serde_json::json!({
@@ -342,11 +364,15 @@ fn parse_reads_reasoning_effort_fields() {
         "supportsReasoningEffort": true,
         "reasoningEffort": "xhigh"
     });
-    let result = parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new()).unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .unwrap();
     assert!(result.supports_reasoning_effort);
     assert_eq!(result.reasoning_effort, Some(ReasoningEffort::Xhigh));
     let value = serde_json::json!({"model": "x", "context_window": 256_000});
-    let result = parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new()).unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .unwrap();
     assert!(!result.supports_reasoning_effort);
     assert!(result.reasoning_effort.is_none());
 }
@@ -362,7 +388,9 @@ fn parse_reads_reasoning_efforts_list() {
             "low",
         ]
     });
-    let result = parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new()).unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .unwrap();
     let [deep, low] = result.reasoning_efforts.as_slice() else {
         panic!(
             "expected two reasoning efforts: {:?}",
@@ -382,7 +410,9 @@ fn parse_reads_reasoning_efforts_list() {
             "_meta": { "reasoningEfforts": [{ "value": "high" }] }
         }),
     ] {
-        let result = parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new()).unwrap();
+        let result =
+            parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+                .unwrap();
         let [effort] = result.reasoning_efforts.as_slice() else {
             panic!(
                 "expected one reasoning effort: {:?}",
@@ -392,7 +422,9 @@ fn parse_reads_reasoning_efforts_list() {
         assert_eq!(effort.value, ReasoningEffort::High);
     }
     let value = serde_json::json!({"model": "x", "context_window": 256_000});
-    let result = parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new()).unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .unwrap();
     assert!(result.reasoning_efforts.is_empty());
 }
 /// A public `/v1/models` row carries the menu under `capabilities`; labels come from the shared `effort_label` table.
@@ -416,7 +448,9 @@ fn parse_reads_reasoning_efforts_from_capabilities() {
             "default_reasoning_effort": "high"
         }
     });
-    let result = parse_remote_model_value(&value, "https://default.url").unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .unwrap();
     assert_eq!(
         result.reasoning_efforts,
         vec![
@@ -432,7 +466,9 @@ fn parse_reads_reasoning_efforts_from_capabilities() {
         "reasoning_efforts": ["low"],
         "capabilities": { "reasoning_effort": ["high"], "default_reasoning_effort": "high" }
     });
-    let result = parse_remote_model_value(&value, "https://default.url").unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .unwrap();
     assert_eq!(
         result.reasoning_efforts,
         vec![option("low", ReasoningEffort::Low, "Low", false)]
@@ -442,7 +478,9 @@ fn parse_reads_reasoning_efforts_from_capabilities() {
         "reasoning_efforts": [{ "value": "quantum" }],
         "capabilities": { "reasoning_effort": ["high"], "default_reasoning_effort": "high" }
     });
-    let result = parse_remote_model_value(&value, "https://default.url").unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .unwrap();
     assert_eq!(
         result.reasoning_efforts,
         vec![option("high", ReasoningEffort::High, "High", true)]
@@ -451,7 +489,9 @@ fn parse_reads_reasoning_efforts_from_capabilities() {
         "id": "grok-4.6",
         "capabilities": { "reasoning_effort": ["low", "quantum", "high"] }
     });
-    let result = parse_remote_model_value(&value, "https://default.url").unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .unwrap();
     assert_eq!(
         result.reasoning_efforts,
         vec![
@@ -464,7 +504,9 @@ fn parse_reads_reasoning_efforts_from_capabilities() {
         "id": "grok-4.6",
         "capabilities": { "reasoning_effort": ["low", "high"], "default_reasoning_effort": "medium" }
     });
-    let result = parse_remote_model_value(&value, "https://default.url").unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .unwrap();
     assert!(result.reasoning_efforts.iter().all(|o| !o.default));
     assert!(result.reasoning_effort_server_default);
 }
@@ -477,7 +519,9 @@ fn parse_reads_meta_fallback_fields() {
             "agentType": "concise"
         }
     });
-    let result = parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new()).unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .unwrap();
     assert_eq!(result.model, "meta-model-id");
     assert_eq!(
         result.context_window,
@@ -496,7 +540,9 @@ fn parse_remote_model_value_context_window_is_default_and_context_windows_are_ch
             .as_object_mut()
             .unwrap()
             .extend(listed.as_object().unwrap().clone());
-        let result = parse_remote_model_value(&value, "https://default.url").expect("model parses");
+        let result =
+            parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+                .expect("model parses");
         assert_eq!(result.context_window.get(), 256_000, "{listed}");
         let windows: Vec<u64> = result.context_windows.iter().map(|w| w.get()).collect();
         assert_eq!(windows, [500_000, 256_000], "{listed}");
@@ -514,12 +560,17 @@ fn parse_remote_model_value_bad_context_windows_fall_back_to_context_window() {
             "context_window": 300_000,
             "context_windows": bad.clone(),
         });
-        let result = parse_remote_model_value(&value, "https://default.url").expect("model parses");
+        let result =
+            parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+                .expect("model parses");
         assert_eq!(result.context_window.get(), 300_000, "{bad}");
         assert!(result.context_windows.is_empty(), "{bad}");
     }
     let value = serde_json::json!({ "model": "grok-4", "context_window": 0 });
-    assert!(parse_remote_model_value(&value, "https://default.url").is_none());
+    assert!(
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .is_none()
+    );
 }
 #[test]
 fn parse_remote_model_value_no_laziness_detector_block_yields_default() {
@@ -527,7 +578,9 @@ fn parse_remote_model_value_no_laziness_detector_block_yields_default() {
         "model": "grok-4",
         "context_window": 256_000,
     });
-    let result = parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new()).unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .unwrap();
     assert_eq!(
         result.laziness_detector,
         crate::agent::config::LazinessDetectorPerModelConfig::default()
@@ -561,7 +614,12 @@ fn parse_v1_pin_rows_ingest_proxy_window_fields() {
         ("grok-4.6", 500_000, Some(500_000)),
     ];
     for (id, context_window, max_completion) in expected {
-        let result = parse_remote_model_value(&v1_extract_row(id), "https://default.url", &indexmap::IndexMap::new()).unwrap();
+        let result = parse_remote_model_value(
+            &v1_extract_row(id),
+            "https://default.url",
+            &indexmap::IndexMap::new(),
+        )
+        .unwrap();
         assert_eq!(
             result.context_window.get(),
             *context_window,
@@ -586,7 +644,9 @@ fn parse_v1_row_missing_output_tokens_keeps_none_budget() {
         "owned_by": "openai",
         "max_input_tokens": 8191
     });
-    let result = parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new()).unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .unwrap();
     assert_eq!(result.context_window.get(), 8191);
     assert_eq!(result.max_completion_tokens, None);
 }
@@ -600,7 +660,9 @@ fn parse_v1_zero_or_absent_input_tokens_keep_default_window() {
         "max_input_tokens": 0,
         "max_output_tokens": 0
     });
-    let result = parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new()).unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .unwrap();
     assert_eq!(result.context_window.get(), DEFAULT_CONTEXT_WINDOW);
     // max_output_tokens has no >0 guard in the v2-style chain either: an
     // explicit 0 maps to Some(0) exactly like an explicit
@@ -610,7 +672,9 @@ fn parse_v1_zero_or_absent_input_tokens_keep_default_window() {
         "id": "m-absent",
         "object": "model"
     });
-    let result = parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new()).unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .unwrap();
     assert_eq!(result.context_window.get(), DEFAULT_CONTEXT_WINDOW);
     assert_eq!(result.max_completion_tokens, None);
 }
@@ -627,7 +691,9 @@ fn parse_explicit_context_fields_beat_v1_window_fields() {
         "max_input_tokens": 500_000,
         "max_output_tokens": 64_000
     });
-    let result = parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new()).unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .unwrap();
     assert_eq!(result.context_window.get(), 131_072);
     assert_eq!(result.max_completion_tokens, Some(8_192));
 }
@@ -643,7 +709,9 @@ fn parse_remote_model_value_parses_camelcase_key() {
             "min_confidence": 0.75,
         },
     });
-    let result = parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new()).unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .unwrap();
     let expected = crate::agent::config::LazinessDetectorPerModelConfig {
         enabled: true,
         max_nudges_per_session: 2,
@@ -665,7 +733,9 @@ fn parse_remote_model_value_parses_snake_case_laziness_detector() {
             "min_confidence": 0.6,
         },
     });
-    let result = parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new()).unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .unwrap();
     let expected = crate::agent::config::LazinessDetectorPerModelConfig {
         enabled: true,
         max_nudges_per_session: 3,
@@ -689,7 +759,9 @@ fn parse_remote_model_value_parses_meta_laziness_detector() {
             },
         },
     });
-    let result = parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new()).unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .unwrap();
     let expected = crate::agent::config::LazinessDetectorPerModelConfig {
         enabled: true,
         max_nudges_per_session: 1,
@@ -708,7 +780,9 @@ fn parse_remote_model_value_partial_block_uses_field_defaults() {
             "enabled": true,
         },
     });
-    let result = parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new()).unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .unwrap();
     let expected = crate::agent::config::LazinessDetectorPerModelConfig {
         enabled: true,
         max_nudges_per_session: 0,
@@ -728,7 +802,9 @@ fn parse_remote_model_value_malformed_block_falls_back_to_default() {
             "max_nudges_per_session": "abc",
         },
     });
-    let result = parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new()).unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .unwrap();
     assert_eq!(
         result.laziness_detector,
         crate::agent::config::LazinessDetectorPerModelConfig::default()
@@ -741,7 +817,9 @@ fn parse_remote_model_value_non_object_value_falls_back_to_default() {
         "context_window": 256_000,
         "lazinessDetector": "not-an-object",
     });
-    let result = parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new()).unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .unwrap();
     assert_eq!(
         result.laziness_detector,
         crate::agent::config::LazinessDetectorPerModelConfig::default()
@@ -761,7 +839,9 @@ fn parse_remote_model_value_top_level_camelcase_wins_over_snake_case() {
             "max_nudges_per_session": 99,
         },
     });
-    let result = parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new()).unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .unwrap();
     let expected = crate::agent::config::LazinessDetectorPerModelConfig {
         enabled: true,
         max_nudges_per_session: 7,
@@ -783,7 +863,9 @@ fn parse_remote_model_value_parses_include_reasoning_under_camelcase_wrapper() {
             "include_reasoning": false,
         },
     });
-    let result = parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new()).unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .unwrap();
     assert_eq!(result.laziness_detector.include_reasoning, Some(false));
 }
 #[test]
@@ -796,7 +878,9 @@ fn parse_remote_model_value_parses_include_reasoning_under_snake_case_wrapper() 
             "include_reasoning": true,
         },
     });
-    let result = parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new()).unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .unwrap();
     assert_eq!(result.laziness_detector.include_reasoning, Some(true));
 }
 #[test]
@@ -809,7 +893,9 @@ fn parse_remote_model_value_omitted_include_reasoning_defaults_to_none() {
             "max_nudges_per_session": 2,
         },
     });
-    let result = parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new()).unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .unwrap();
     assert_eq!(
         result.laziness_detector.include_reasoning, None,
         "absent include_reasoning defers to harness default via None",
@@ -831,7 +917,9 @@ fn parse_remote_model_value_top_level_wins_over_meta() {
             },
         },
     });
-    let result = parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new()).unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .unwrap();
     let expected = crate::agent::config::LazinessDetectorPerModelConfig {
         enabled: true,
         max_nudges_per_session: 5,
@@ -848,24 +936,32 @@ fn parse_reads_show_model_fingerprint_field() {
         "context_window": 256_000,
         "show_model_fingerprint": true
     });
-    let result = parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new()).unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .unwrap();
     assert!(result.show_model_fingerprint);
     let value = serde_json::json!({
         "model": "grok-build",
         "contextWindow": 256_000,
         "showModelFingerprint": true
     });
-    let result = parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new()).unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .unwrap();
     assert!(result.show_model_fingerprint);
     let value = serde_json::json!({
         "model": "grok-build",
         "context_window": 256_000,
         "_meta": { "showModelFingerprint": true }
     });
-    let result = parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new()).unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .unwrap();
     assert!(result.show_model_fingerprint);
     let value = serde_json::json!({"model": "x", "context_window": 256_000});
-    let result = parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new()).unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .unwrap();
     assert!(!result.show_model_fingerprint);
 }
 #[test]
@@ -906,8 +1002,8 @@ fn get_object_returns_some_for_actual_object() {
 #[test]
 #[serial_test::serial]
 fn deployment_config_url_uses_cli_chat_proxy_when_not_overridden() {
-    use crate::agent::config::EndpointsConfig;
     use crate::agent::config::CLI_CHAT_PROXY_BASE_URL_DEFAULT;
+    use crate::agent::config::EndpointsConfig;
     for k in [
         "GROK_CLI_CHAT_PROXY_BASE_URL",
         "GROK_MANAGED_CONFIG_URL",
@@ -1134,7 +1230,9 @@ fn parse_v1_row_preserves_feed_provenance_fields() {
         "max_input_tokens": 922_000,
         "max_output_tokens": 128_000
     });
-    let result = parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new()).unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .unwrap();
     // Fold (pre-cut mapping, byte-identical):
     assert_eq!(result.context_window.get(), 922_000);
     assert_eq!(result.max_completion_tokens, Some(128_000));
@@ -1155,7 +1253,9 @@ fn parse_v1_row_v2_style_keys_preserve_provenance_too() {
         "max_input_tokens": 500_000,
         "max_output_tokens": 64_000
     });
-    let result = parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new()).unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .unwrap();
     assert_eq!(result.context_window.get(), 131_072);
     assert_eq!(result.max_completion_tokens, Some(8_192));
     assert_eq!(result.feed_max_input_tokens, Some(131_072));
@@ -1170,7 +1270,9 @@ fn parse_v1_row_without_caps_keeps_none_provenance() {
         "id": "prov-absent",
         "object": "model"
     });
-    let result = parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new()).unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .unwrap();
     assert_eq!(result.context_window.get(), DEFAULT_CONTEXT_WINDOW);
     assert_eq!(result.max_completion_tokens, None);
     assert_eq!(result.feed_max_input_tokens, None);
@@ -1182,11 +1284,16 @@ fn parse_v1_row_without_caps_keeps_none_provenance() {
         "max_input_tokens": 0,
         "max_output_tokens": 0
     });
-    let result = parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new()).unwrap();
+    let result =
+        parse_remote_model_value(&value, "https://default.url", &indexmap::IndexMap::new())
+            .unwrap();
     assert_eq!(result.context_window.get(), DEFAULT_CONTEXT_WINDOW);
     // max_output_tokens has no zero-guard (explicit 0 maps to Some(0)):
     assert_eq!(result.max_completion_tokens, Some(0));
-    assert_eq!(result.feed_max_input_tokens, None, "zero window is absent, not a value");
+    assert_eq!(
+        result.feed_max_input_tokens, None,
+        "zero window is absent, not a value"
+    );
     assert_eq!(result.feed_max_output_tokens, Some(0));
 }
 

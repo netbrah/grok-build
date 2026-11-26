@@ -332,7 +332,9 @@ mod tests {
     use super::*;
 
     fn reasoning(text: String) -> ConversationItem {
-        ConversationItem::Reasoning(xai_grok_sampling_types::synthesized_reasoning_item(text))
+        ConversationItem::Reasoning(
+            xai_grok_sampling_types::synthesized_reasoning_item(text).into(),
+        )
     }
 
     fn tool_loop(steps: usize, result_bytes: usize) -> Vec<ConversationItem> {
@@ -384,17 +386,20 @@ mod tests {
         let mut items = tool_loop(2, 100);
         items.insert(
             1,
-            ConversationItem::Reasoning(xai_grok_sampling_types::rs::ReasoningItem {
-                id: "rs_1".to_owned(),
-                summary: vec![xai_grok_sampling_types::rs::SummaryPart::SummaryText(
-                    xai_grok_sampling_types::rs::SummaryTextContent {
-                        text: "user prefers tabs".to_owned(),
-                    },
-                )],
-                content: None,
-                encrypted_content: Some("SEALEDCIPHERTEXT".to_owned()),
-                status: None,
-            }),
+            ConversationItem::Reasoning(
+                xai_grok_sampling_types::rs::ReasoningItem {
+                    id: Some("rs_1".to_owned()),
+                    summary: vec![xai_grok_sampling_types::rs::SummaryPart::SummaryText(
+                        xai_grok_sampling_types::rs::SummaryTextContent {
+                            text: "user prefers tabs".to_owned(),
+                        },
+                    )],
+                    content: None,
+                    encrypted_content: Some("SEALEDCIPHERTEXT".to_owned()),
+                    status: None,
+                }
+                .into(),
+            ),
         );
         let condensed = condense_turn_transcript(items, TranscriptBudget::for_attempt(1)).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&condensed.json).unwrap();

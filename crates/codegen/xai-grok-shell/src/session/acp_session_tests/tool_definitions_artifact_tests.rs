@@ -14,6 +14,7 @@ fn spec(name: &str) -> ToolSpec {
         name: name.to_owned(),
         description: Some(format!("Use {name}.")),
         parameters: serde_json::json!({"type": "object", "properties": {}}),
+        exposure: Default::default(),
     }
 }
 

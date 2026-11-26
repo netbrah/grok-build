@@ -2567,7 +2567,7 @@ async fn install_native_loop_row(
         .models_manager
         .set_current_model_id(agent_client_protocol::ModelId::new(model));
     actor
-        .handle_set_session_model(
+        .handle_set_session_model(super::super::support::test_model_switch(
             xai_grok_sampler::SamplerConfig {
                 model: model.into(),
                 base_url,
@@ -2578,12 +2578,7 @@ async fn install_native_loop_row(
                 max_retries: Some(0),
                 ..Default::default()
             },
-            false,
-            false,
-            false,
-            false,
-            85,
-        )
+        ))
         .await
         .unwrap();
     actor
@@ -4040,6 +4035,8 @@ impl xai_grok_tools::implementations::grok_build::task::coordinator::ChildRunner
     for ParentGoldenRunner
 {
     type Control = ParentGoldenControl;
+    type RootControl =
+        xai_grok_tools::implementations::grok_build::task::root_control::NoRootControl;
     type CompletionData = ();
     type RunFuture = xai_grok_tools::implementations::grok_build::task::coordinator::LocalBoxFuture<
         xai_grok_tools::implementations::grok_build::task::coordinator::ChildRunOutput<()>,
@@ -4135,6 +4132,7 @@ async fn parent_golden_delivery_fixture() -> (
         owner: Default::default(),
         cancel_token: tokio_util::sync::CancellationToken::new(),
         spawn_root: Default::default(),
+        tool_call_id: None,
     };
     {
         let spawned = backend.spawn(request, None);
@@ -4175,7 +4173,9 @@ async fn parent_golden_fork_snapshot(fixture: &mut ParentGoldenFixture) -> Vec<T
     let snapshot = tokio::time::timeout(std::time::Duration::from_secs(30), reply)
         .await
         .expect("actual parent snapshot reply")
-        .unwrap();
+        .unwrap()
+        .bundle
+        .specs;
     task.abort();
     let _ = task.await;
     assert!(
@@ -4415,7 +4415,7 @@ async fn interim_messages_discovery_compaction_lifecycle() {
                 fixture.actor.compaction.prefire.store(cache);
             }
             let date_before = chrono::Local::now().format("%Y-%m-%d").to_string();
-            let result = tokio::time::timeout(std::time::Duration::from_secs(300), fixture.actor.run_compact(None)).await.expect("actual compaction entry completes");
+            let result = tokio::time::timeout(std::time::Duration::from_secs(300), fixture.actor.run_compact()).await.expect("actual compaction entry completes");
             let date_after = chrono::Local::now().format("%Y-%m-%d").to_string();
             assert!(result.is_ok(), "actual {surface} compaction failed: {:?}", result.err());
             let after = fixture.actor.chat_state_handle.get_conversation().await;
@@ -4463,7 +4463,7 @@ fn identity_snapshot_handle(
         gateway_enabled: actor.notifications.gateway_enabled.clone(),
         emit_local_background_tasks: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
         client_caps: crate::session::notifications::SessionClientCaps::new(false, true),
-        mcp_servers: Vec::new(),
+        mcp_servers: Default::default(),
         initial_client_mcp_servers: Vec::new(),
         display_cwd: None,
         feedback_manager: actor.feedback_manager.clone(),
@@ -4472,6 +4472,7 @@ fn identity_snapshot_handle(
         tool_context: actor.tool_context.clone(),
         model_id: agent_client_protocol::ModelId::new("identity-parent"),
         reasoning_effort: None,
+        context_window_selection: actor.compaction.context_window_selection.clone(),
         yolo_mode: false,
         origin_client: None,
         code_nav_enabled: false,
@@ -4608,7 +4609,9 @@ fn parent_bridge_companion_preserves_filtered_coordinates() {
                 handle.snapshot_tool_definitions(),
             ),
         )
-        .unwrap();
+        .unwrap()
+        .expect("legacy parent snapshot");
+    let legacy = legacy.bundle.specs;
     let snapshot = local
         .block_on(
             &runtime,
@@ -4783,8 +4786,8 @@ fn parent_bridge_companion_preserves_filtered_coordinates() {
     assert!(
         local
             .block_on(&runtime, handle.snapshot_tool_definitions())
-            .is_empty(),
-        "legacy dead actor remains empty"
+            .is_none(),
+        "legacy dead actor has no snapshot"
     );
     let gone = local.block_on(&runtime, handle.snapshot_tool_definitions_with_identity());
     assert!(gone.specs.is_empty() && gone.companion.is_none());
@@ -4813,7 +4816,7 @@ fn parent_bridge_companion_preserves_filtered_coordinates() {
                 &runtime,
                 futures::future::join(dropped.snapshot_tool_definitions(), discard),
             );
-            assert!(empty.is_empty(), "legacy dropped reply remains empty");
+            assert!(empty.is_none(), "legacy dropped reply has no snapshot");
         }
     }
 }
@@ -5172,7 +5175,12 @@ async fn a2_parent_bridge_snapshots() -> (super::ToolSpecBundle, super::ToolSpec
             crate::session::fs_watch::FsWatchCapabilities::none(),
         ),
     ));
-    let legacy = handle.snapshot_tool_definitions().await;
+    let legacy = handle
+        .snapshot_tool_definitions()
+        .await
+        .expect("legacy parent snapshot")
+        .bundle
+        .specs;
     let first = handle.snapshot_tool_definitions_with_identity().await;
     let second = handle.snapshot_tool_definitions_with_identity().await;
     assert_native_specs(
@@ -6123,7 +6131,7 @@ async fn a3_post_compaction_build() {
         .unwrap();
     let compacted = tokio::time::timeout(
         std::time::Duration::from_secs(300),
-        fixture.actor.run_compact(None),
+        fixture.actor.run_compact(),
     )
     .await
     .unwrap();
@@ -6297,7 +6305,12 @@ async fn a4_lifecycle_identity_snapshots(
         ),
     ));
     let handle = identity_snapshot_handle(&fixture.actor, commands.clone());
-    let expected = handle.snapshot_tool_definitions().await;
+    let expected = handle
+        .snapshot_tool_definitions()
+        .await
+        .expect("parent snapshot")
+        .bundle
+        .specs;
     let snapshots = tokio::time::timeout(
         std::time::Duration::from_secs(30),
         fixture.actor.a4_identity_snapshots(commands, &expected),
@@ -7174,7 +7187,7 @@ async fn a5_auxiliary_nontriggers() {
             "btw" => {
                 fixture
                     .actor
-                    .handle_side_question("What remains?")
+                    .handle_side_question("What remains?", Vec::new())
                     .await
                     .unwrap();
             }
@@ -7482,7 +7495,7 @@ async fn context_distinguishes_prepared_inventory_from_last_bound_declarations()
                 let summary = fixture.actor.last_bound_projection().await;
                 fixture
                     .actor
-                    .handle_side_question("Explain the prior result.")
+                    .handle_side_question("Explain the prior result.", Vec::new())
                     .await
                     .unwrap();
                 assert_eq!(
@@ -7506,6 +7519,7 @@ async fn context_distinguishes_prepared_inventory_from_last_bound_declarations()
                     .actor
                     .handle_rebuild_agent_for_definition(
                         xai_grok_agent::AgentDefinition::default_grok_build(),
+                        xai_grok_agent::DEFAULT_SYSTEM_PROMPT_LABEL.to_owned(),
                     )
                     .await
                     .unwrap();
@@ -7526,6 +7540,7 @@ async fn context_distinguishes_prepared_inventory_from_last_bound_declarations()
                     .actor
                     .handle_rebuild_agent_for_definition(
                         xai_grok_agent::AgentDefinition::default_grok_build(),
+                        xai_grok_agent::DEFAULT_SYSTEM_PROMPT_LABEL.to_owned(),
                     )
                     .await
                     .unwrap();
@@ -7728,7 +7743,7 @@ async fn bridge_cutover_preserves_prose_history_and_dispatch() {
         ];
         for (id,name,args) in calls {
             let tool_call = crate::sampling::types::ToolCallResponse { id:id.into(),kind:"function".into(),function:crate::sampling::types::ToolCallFunction {name:name.into(),arguments:args.to_string()} };
-            let result=actor.execute_tool_calls(vec![tool_call]).await.unwrap();
+            let result=actor.execute_tool_calls(vec![tool_call], Some(fixture.parent.binding.config.model.clone())).await.unwrap();
             assert!(matches!(result,super::super::ToolLoop::Continue),"A6 registered undeclared bridge/direct dispatch still executes: {name}: {result:?}");
         }
         assert_eq!(*dispatches.lock().unwrap(),vec![serde_json::json!({"order_id":"via-bridge"}),serde_json::json!({"order_id":"direct"})],"A6 bridge and qualified MCP dispatch preserve arguments and cardinality");
@@ -7757,7 +7772,7 @@ async fn bridge_cutover_preserves_prose_history_and_dispatch() {
                 arguments: "{}".into(),
             },
         };
-        let unavailable_outcome = actor.prepare_tool_call(unavailable, &mut Vec::new()).await.unwrap();
+        let unavailable_outcome = actor.prepare_tool_call(unavailable, &mut Vec::new(), Some(fixture.parent.binding.config.model.as_str())).await.unwrap();
         assert!(matches!(unavailable_outcome, Err(super::super::ToolLoop::NonExistingTool)),
             "A6 unavailable-tool category is NonExistingTool: {unavailable_outcome:?}");
         let expected = serde_json::to_value(ConversationItem::tool_result_error(
@@ -10119,7 +10134,7 @@ async fn ctx_u2_auxiliary_preserves_last_bound_report() {
             assert_eq!(fixture.wire.exchanges.borrow().len(), 1);
             fixture
                 .actor
-                .handle_side_question("Explain the prior result.")
+                .handle_side_question("Explain the prior result.", Vec::new())
                 .await
                 .unwrap();
             let after_side = fixture.actor.build_session_info().await.last_bound.unwrap();

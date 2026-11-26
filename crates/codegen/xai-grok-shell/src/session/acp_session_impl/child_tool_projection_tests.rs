@@ -194,18 +194,28 @@ fn v2_collaboration_tools_survive_child_projection() {
             "wait_agent",
             "interrupt_agent",
         ];
-        (V2.contains(&name) || name == "relay_to_subagent")
-            .then_some(ToolKind::ActiveAgentMessage)
+        if V2.contains(&name) || name == "relay_to_subagent" {
+            Some(ToolKind::ActiveAgentMessage)
+        } else {
+            kind_for_name(name)
+        }
     };
 
     for projection in [
         ChildToolProjection::Rebuilt,
         ChildToolProjection::VerbatimMirror,
     ] {
-        let projected =
-            child_safe_tool_specs(parent.clone(), projection, &v2_kind_for_name);
+        let projected = child_safe_tool_specs(
+            parent.clone(),
+            projection,
+            ChildMessagingGrant::Ungranted,
+            &v2_kind_for_name,
+        );
         assert_eq!(
-            projected.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            projected
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
             vec![
                 "read_file",
                 "send_message",

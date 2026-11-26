@@ -1920,7 +1920,7 @@ pub(super) mod tests {
                 "btw" => assert_eq!(
                     fixture
                         .actor
-                        .handle_side_question("What remains after discovery?")
+                        .handle_side_question("What remains after discovery?", Vec::new())
                         .await
                         .unwrap(),
                     "Parent capture complete"
@@ -2129,7 +2129,7 @@ pub(super) mod tests {
                 "btw" => assert_eq!(
                     fixture
                         .actor
-                        .handle_side_question("What remains after discovery?")
+                        .handle_side_question("What remains after discovery?", Vec::new())
                         .await
                         .unwrap(),
                     "Parent capture complete"

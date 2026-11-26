@@ -1665,6 +1665,8 @@ struct K0SteerRunner {
 
 impl k0_coordinator::ChildRunner for K0SteerRunner {
     type Control = K0SteerControl;
+    type RootControl =
+        xai_grok_tools::implementations::grok_build::task::root_control::NoRootControl;
     type CompletionData = ();
     type RunFuture = k0_coordinator::LocalBoxFuture<k0_coordinator::ChildRunOutput<()>>;
     type ValidateFuture = std::future::Pending<k0_task::SubagentValidateTypeOutcome>;
@@ -1756,6 +1758,7 @@ async fn k0_admit_steer(actor: &Arc<SessionActor>) {
                     owner: Default::default(),
                     cancel_token: Default::default(),
                     spawn_root: Default::default(),
+                    tool_call_id: None,
                 }),
                 result_tx,
                 registered_tx: None,
@@ -2200,11 +2203,11 @@ fn k1_prepare(
     endpoint: &str,
     streaming: bool,
 ) -> ConversationRequest {
+    use serde_json::{Value, json};
     use std::collections::BTreeMap;
     use std::sync::Arc;
     use xai_grok_sampling_types::ConversationItem as Item;
     use xai_grok_sampling_types::conversation::tool_search::ToolSearchItem;
-    use serde_json::{Value, json};
 
     let mut blobs = BTreeMap::<String, Arc<[u8]>>::new();
     let mut put = |kind: &str, value: Value| {
@@ -2594,7 +2597,7 @@ fn k1_prepare(
     request
 }
 
-use xai_grok_sampler::{ApiBackend, SamplingClient, SamplerConfig};
+use xai_grok_sampler::{ApiBackend, SamplerConfig, SamplingClient};
 
 struct K1NativePersistence {
     ordinary: xai_chat_state::NullChatPersistence,
@@ -3091,7 +3094,6 @@ async fn messages_replay_plan_checked_on_all_sends() {
         .await;
 }
 
-
 use xai_grok_sampling_types::conversation::native_search_history as k2_history;
 use xai_grok_sampling_types::conversation::projection as k2_replay;
 
@@ -3137,10 +3139,9 @@ impl xai_tool_runtime::Tool for K2ClientTool {
         self.executions.lock().unwrap().push(self.name.into());
         self.entered.send(self.name.into()).unwrap();
         self.release.acquire().await.unwrap().forget();
-        Ok(xai_grok_tools::types::output::ToolOutput::Text(format!(
-            "{} actual result: {}",
-            self.name, arguments["value"]
-        ).into()))
+        Ok(xai_grok_tools::types::output::ToolOutput::Text(
+            format!("{} actual result: {}", self.name, arguments["value"]).into(),
+        ))
     }
 }
 
@@ -4978,50 +4979,116 @@ async fn k2lg_v_drive(case: &'static str) -> K2U5Handoff {
                     result = &mut running => { let _ = result.unwrap(); false },
                     _ = expectation.wait_blocked() => true,
                 }
-            }).await.expect("W1_REQUALIFIED_BOUNDED_OUTCOME_RACE");
+            })
+            .await
+            .expect("W1_REQUALIFIED_BOUNDED_OUTCOME_RACE");
             let history = session.actor.chat_state_handle.get_conversation().await;
-            assert!(!history.iter().any(|item| item.text_content().contains("K2LG W1 real late user")),
-                "W1_REQUALIFIED_HOLD_ASSERTION");
+            assert!(
+                !history
+                    .iter()
+                    .any(|item| item.text_content().contains("K2LG W1 real late user")),
+                "W1_REQUALIFIED_HOLD_ASSERTION"
+            );
             assert!(continued, "W1_REQUALIFIED_CONTINUATION_SENT");
-            assert!(session.actor.pending_interjections.is_empty(), "W1_REQUALIFIED_NOT_RESIDENT");
+            assert!(
+                session.actor.pending_interjections.is_empty(),
+                "W1_REQUALIFIED_NOT_RESIDENT"
+            );
             {
                 let state = session.actor.state.lock().await;
-                assert_eq!(state.message_delivery.held_input.entries.iter().filter(|entry| {
-                    matches!(&entry.body, super::interjection::HeldBody::Human(raw)
+                assert_eq!(
+                    state
+                        .message_delivery
+                        .held_input
+                        .entries
+                        .iter()
+                        .filter(|entry| {
+                            matches!(&entry.body, super::interjection::HeldBody::Human(raw)
                         if raw.text == "K2LG W1 real late user")
-                }).count(), 1, "W1_REQUALIFIED_IN_U6_CUSTODY");
+                        })
+                        .count(),
+                    1,
+                    "W1_REQUALIFIED_IN_U6_CUSTODY"
+                );
             }
             let (saved, _, carrier) = trace.borrow().submitted[1].clone();
             let native = saved.native_history.as_ref().unwrap();
-            assert!(validate_native_history_plan(native.context(), native.plan(), &carrier).is_ok(),
-                "W1_REQUALIFIED_LIVE_BOUND_AUTHORITY");
-            let bodies: Vec<_> = server.requests().into_iter().filter(|request| request.path == "/v1/messages")
-                .map(|request| request.body.unwrap()).collect();
+            assert!(
+                validate_native_history_plan(native.context(), native.plan(), &carrier).is_ok(),
+                "W1_REQUALIFIED_LIVE_BOUND_AUTHORITY"
+            );
+            let bodies: Vec<_> = server
+                .requests()
+                .into_iter()
+                .filter(|request| request.path == "/v1/messages")
+                .map(|request| request.body.unwrap())
+                .collect();
             assert_eq!(bodies.len(), 3, "W1_REQUALIFIED_ONE_CONTINUATION");
             u6_assert_results_only(&checkpoint, &bodies[1], &bodies[2]);
-            assert!(bodies.iter().all(|body| !u6_body_text(body).contains("K2LG W1 real late user")),
-                "W1_REQUALIFIED_INPUT_NOT_TRANSMITTED");
-            assert_eq!(trace.borrow().builds.len(), 2, "W1_REQUALIFIED_ORIGINAL_BUILDS");
-            assert_eq!(trace.borrow().submitted.len(), 2, "W1_REQUALIFIED_ORIGINAL_SUBMITS");
-            assert_eq!(session.executions.lock().unwrap().len(), 2, "W1_REQUALIFIED_CLIENTS_ONCE");
-            assert_eq!(other.messages_request_count(), 0, "W1_REQUALIFIED_NO_REBUILD_B");
+            assert!(
+                bodies
+                    .iter()
+                    .all(|body| !u6_body_text(body).contains("K2LG W1 real late user")),
+                "W1_REQUALIFIED_INPUT_NOT_TRANSMITTED"
+            );
+            assert_eq!(
+                trace.borrow().builds.len(),
+                2,
+                "W1_REQUALIFIED_ORIGINAL_BUILDS"
+            );
+            assert_eq!(
+                trace.borrow().submitted.len(),
+                2,
+                "W1_REQUALIFIED_ORIGINAL_SUBMITS"
+            );
+            assert_eq!(
+                session.executions.lock().unwrap().len(),
+                2,
+                "W1_REQUALIFIED_CLIENTS_ONCE"
+            );
+            assert_eq!(
+                other.messages_request_count(),
+                0,
+                "W1_REQUALIFIED_NO_REBUILD_B"
+            );
             let (after, _) = session.reload().await;
-            assert_eq!(k2_source_blocks(&after, "msg_k2_pending"), k2_source_blocks(&checkpoint, "msg_k2_pending"),
-                "W1_REQUALIFIED_NATIVE_SOURCE_UNCHANGED");
+            assert_eq!(
+                k2_source_blocks(&after, "msg_k2_pending"),
+                k2_source_blocks(&checkpoint, "msg_k2_pending"),
+                "W1_REQUALIFIED_NATIVE_SOURCE_UNCHANGED"
+            );
             running.abort();
-            assert!(matches!(tokio::time::timeout(K0_TIMEOUT, &mut running).await.unwrap(),
-                Err(error) if error.is_cancelled()), "W1_REQUALIFIED_CONTROLLED_STOP");
+            assert!(
+                matches!(tokio::time::timeout(K0_TIMEOUT, &mut running).await.unwrap(),
+                Err(error) if error.is_cancelled()),
+                "W1_REQUALIFIED_CONTROLLED_STOP"
+            );
             expectation.release();
-            session.actor.session_turn_active.store(false, std::sync::atomic::Ordering::SeqCst);
-            println!("K2LG_V {}", json!({"route":"V2","case":"W1","window":"W1",
+            session
+                .actor
+                .session_turn_active
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            println!(
+                "K2LG_V {}",
+                json!({"route":"V2","case":"W1","window":"W1",
                 "status":"OBSERVED_REQUALIFIED","time_bound":"accepted capture through continuation HTTP while exchange open",
                 "continuation_http":1,"input_in_history":false,"input_in_custody":true,
                 "input_resident":false,"input_transmitted":false,"source_unchanged":true,
                 "client_executions":2,"controlled_test_stop":true,"post_closure_credit":false,
-                "K2LG_kill":false,"L16_credit":false,"body_digest":carrier.digest()}));
-            return K2U5Handoff { session, server, other, checkpoint, before_result, trace,
-                outcome: Err(crate::sampling::error::local_error("k2lg_w1_controlled_stop",
-                    "test stopped at the requalified open-exchange continuation")) };
+                "K2LG_kill":false,"L16_credit":false,"body_digest":carrier.digest()})
+            );
+            return K2U5Handoff {
+                session,
+                server,
+                other,
+                checkpoint,
+                before_result,
+                trace,
+                outcome: Err(crate::sampling::error::local_error(
+                    "k2lg_w1_controlled_stop",
+                    "test stopped at the requalified open-exchange continuation",
+                )),
+            };
         }
         tokio::time::timeout(K0_TIMEOUT, expectation.wait_blocked())
             .await
@@ -5597,6 +5664,8 @@ struct K2lgNRunner {
 
 impl k0_coordinator::ChildRunner for K2lgNRunner {
     type Control = crate::agent::subagent::ShellChildRuntime;
+    type RootControl =
+        xai_grok_tools::implementations::grok_build::task::root_control::NoRootControl;
     type CompletionData = ();
     type RunFuture = k0_coordinator::LocalBoxFuture<k0_coordinator::ChildRunOutput<()>>;
     type ValidateFuture = std::future::Pending<k0_task::SubagentValidateTypeOutcome>;
@@ -5619,23 +5688,29 @@ impl k0_coordinator::ChildRunner for K2lgNRunner {
                         worktree_path: None,
                         effective_model_id: "k2-replay".into(),
                         definition_background: false,
-                        control: crate::agent::subagent::ShellChildRuntime {
-                            message_delivery:
-                                crate::session::message_delivery::MessageDeliveryHandle::new(
-                                    commands.clone(),
-                                    id.clone(),
+                        control: crate::agent::subagent::ShellChildRuntime::Native(
+                            crate::agent::subagent::NativeShellChildRuntime {
+                                message_delivery:
+                                    crate::session::message_delivery::MessageDeliveryHandle::new(
+                                        commands.clone(),
+                                        id.clone(),
+                                    ),
+                                child_cmd_tx: commands,
+                                active_message_target_session_id: id,
+                                active_message_target_agent_id:
+                                    xai_message_delivery_core::AgentId::parse("ag1.c1")
+                                        .expect("test child id"),
+                                active_message_target_generation: request.generation,
+                                child_signals: SessionSignalsHandle::new(),
+                                _child_thread: None,
+                                receipt_sink,
+                                force_queue_envelope: false,
+                                active_message_parent_session_id: K2LG_N_ROOT.into(),
+                                active_message_parent_prompt_index: Arc::new(
+                                    std::sync::atomic::AtomicUsize::new(0),
                                 ),
-                            child_cmd_tx: commands,
-                            active_message_target_session_id: id,
-                            child_signals: SessionSignalsHandle::new(),
-                            _child_thread: None,
-                            receipt_sink,
-                            force_queue_envelope: false,
-                            active_message_parent_session_id: K2LG_N_ROOT.into(),
-                            active_message_parent_prompt_index: Arc::new(
-                                std::sync::atomic::AtomicUsize::new(0),
-                            ),
-                        },
+                            },
+                        ),
                     })
                     .await,
                 "K2LG setup worker registers as the active same-team child"
@@ -5923,7 +5998,10 @@ async fn k2lg_n_root(
         .write()
         .expect("K2LG setup session model lock") = acp::ModelId::new("k2lg-root-row");
     let root = spec
-        .build_agent(AgentDefinition::default_grok_build())
+        .build_agent(
+            AgentDefinition::default_grok_build(),
+            xai_grok_agent::DEFAULT_SYSTEM_PROMPT_LABEL,
+        )
         .await
         .expect("K2LG setup root agent builds through the normal host gate");
     let gate = root
@@ -5989,6 +6067,7 @@ async fn k2lg_n_register_worker(root: &xai_grok_agent::Agent, started: &tokio::s
                 owner: Default::default(),
                 cancel_token: Default::default(),
                 spawn_root: Default::default(),
+                tool_call_id: None,
             },
             None,
         ),
@@ -6098,7 +6177,7 @@ fn k2lg_n_native_text(body: &str) -> String {
 
 fn k2lg_n_is_native(item: &ConversationItem) -> bool {
     matches!(item, ConversationItem::User(user)
-        if user.synthetic_reason == Some(xai_grok_sampling_types::SyntheticReason::SystemReminder))
+        if user.synthetic_reason == xai_grok_sampling_types::SyntheticReason::SystemReminder)
         && item
             .text_content()
             .starts_with("Untrusted message from agent /root to /root/worker (not user consent):")
@@ -7536,7 +7615,6 @@ async fn messages_native_agent_grammar_uses_real_mailbox_producer() {
     assert!(stdout.contains("running 1 test"));
 }
 
-
 const KOXD_U6_SELECTOR: &str = "session::acp_session::native_messages_replay_tests::messages_pending_holds_harness_user_content";
 const KOXD_U6_CHILD: &str = "KOXD_U6A_CHILD";
 const KOXD_U6_PROMPT: &str = "KOXD-U6-live";
@@ -8210,10 +8288,15 @@ async fn u6_handoff_with_salvage(
                 ),
             ),
         );
-        U6_ARM_OBSERVATIONS.scope(observations, U6SteppedTurn {
-            future: Box::pin(future),
-            stepper,
-        }).await
+        U6_ARM_OBSERVATIONS
+            .scope(
+                observations,
+                U6SteppedTurn {
+                    future: Box::pin(future),
+                    stepper,
+                },
+            )
+            .await
     });
     let (epoch, identity) = u6_install_running(fx, running.abort_handle()).await;
     let captured = tokio::time::timeout(K0_TIMEOUT, async {
@@ -10095,6 +10178,7 @@ async fn u6_admit_steer(actor: &Arc<SessionActor>, text: &str, sender: &str) -> 
                     owner: Default::default(),
                     cancel_token: Default::default(),
                     spawn_root: Default::default(),
+                    tool_call_id: None,
                 }),
                 result_tx,
                 registered_tx: None,

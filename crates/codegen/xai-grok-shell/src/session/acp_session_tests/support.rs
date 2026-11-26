@@ -324,7 +324,6 @@ async fn create_test_actor_inner(
             model: "test".to_string(),
             context_window: std::num::NonZeroU64::new(context_window)
                 .expect("test context_window must be non-zero"),
-            ..Default::default()
             ultra_wire_effort: None,
             cache_ttl: None,
             thinking_replay: None,
@@ -336,6 +335,7 @@ async fn create_test_actor_inner(
             server_tools: None,
             mcp_servers: None,
             mcp_toolset_server: None,
+            ..Default::default()
         },
         chat_persistence,
         chat_event_tx,
@@ -344,8 +344,6 @@ async fn create_test_actor_inner(
     chat_state_handle.record_token_usage(total_tokens);
     let actor = SessionActor {
         pending_native_agent_messages: Default::default(),
-        repo_status_prefetch: crate::session::repo_status_prefix::RepoStatusPrefetchState::default(
-        ),
         vcs_root: None,
         transient_retry_enabled: true,
         transient_retries_prompt_total: std::cell::Cell::new(0),
@@ -1361,6 +1359,22 @@ pub(crate) fn declared_tool_spec(name: &str) -> xai_grok_sampling_types::ToolSpe
         exposure: xai_grok_sampling_types::ToolExposure::default(),
     }
 }
+pub(crate) fn test_model_switch(
+    sampling_config: xai_grok_sampler::SamplerConfig,
+) -> crate::session::SessionModelSwitch {
+    crate::session::SessionModelSwitch {
+        sampling_config,
+        use_concise: false,
+        is_family_switch: false,
+        apply_prompt_override: false,
+        skip_prompt_rewrite: false,
+        auto_compact_threshold_percent: 85,
+        system_prompt_label: xai_grok_agent::DEFAULT_SYSTEM_PROMPT_LABEL.to_owned(),
+        context_window_selection: crate::session::SwitchContextWindow::Preserve,
+        supported_context_windows: Vec::new(),
+    }
+}
+
 /// Default compaction config for test actors; only the trigger threshold varies per test.
 pub(crate) fn test_compaction_config(
     threshold_percent: u8,
