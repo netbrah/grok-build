@@ -413,6 +413,15 @@ pub struct RegisteredToolIdentity {
     pub tool_id: String,
     pub version: Option<String>,
 }
+
+#[derive(Debug, Clone)]
+pub struct ToolDefinitionVariants {
+    pub definition: ToolDefinition,
+    pub inline_mcp_definition: ToolDefinition,
+    pub namespace: ToolNamespace,
+    pub kind: ToolKind,
+}
+
 /// Toolset produced by `ToolRegistryBuilder::finalize()`. The tools vector is wrapped in `parking_lot::RwLock` to allow
 /// concurrent read access (tool dispatch) with rare write access (MCP tool registration). The read guard is held only
 /// for microsecond lookups — never across `.await`.
@@ -1490,6 +1499,26 @@ impl FinalizedToolset {
             })
             .collect()
     }
+    /// Capture both backend declaration forms and their identity under one inventory lock.
+    pub fn tool_definition_variants(&self) -> Vec<ToolDefinitionVariants> {
+        let tools = self.tools.read();
+        #[cfg(test)]
+        tests::bridge_inventory_read_barrier();
+        tools
+            .iter()
+            .map(|tool| ToolDefinitionVariants {
+                definition: tool.definition.clone(),
+                inline_mcp_definition: tool
+                    .inline_mcp_definition
+                    .as_ref()
+                    .unwrap_or(&tool.definition)
+                    .clone(),
+                namespace: tool.metadata.tool_namespace(),
+                kind: tool.metadata.kind(),
+            })
+            .collect()
+    }
+
     /// Client-facing name of the (first) enabled tool of `kind`, honoring `name_override` / preset
     /// renames — `None` if no tool of that kind is enabled. Mirrors `${{ tools.by_kind.<kind> }}`
     /// template resolution; used
@@ -1571,7 +1600,7 @@ impl FinalizedToolset {
         self.tools
             .read()
             .iter()
-            .filter(|t| !t.client_name.contains("__"))
+            .filter(|t| t.metadata.tool_namespace() != ToolNamespace::MCP)
             .map(|t| {
                 t.inline_mcp_definition
                     .clone()
@@ -4031,6 +4060,77 @@ mod tests {
         assert_eq!(expected, serde_json::Value::Array(contracts));
     }
     #[tokio::test]
+    async fn inline_mcp_definitions_use_registered_namespace() {
+        let tmp = TempDir::new().unwrap();
+        let toolset = ToolRegistryBuilder::new()
+            .with_mcp_file_input_preparation()
+            .finalize(
+                ToolServerConfig {
+                    tools: vec![
+                        ToolConfig::for_tool::<grok_build::ReadFileTool>()
+                            .with_name("builtin__renamed"),
+                        ToolConfig::for_tool::<crate::implementations::UseTool>(),
+                    ],
+                    behavior_preset: None,
+                },
+                test_session_context(&tmp),
+            )
+            .unwrap();
+        toolset
+            .register_tool(
+                "remote_without_separator".into(),
+                FakeMcpTool {
+                    description: "Typed MCP entry".into(),
+                },
+                None,
+            )
+            .unwrap();
+        let full = toolset.tool_definitions_builtins_only();
+        let inline = toolset.tool_definitions_builtins_only_inline_mcp();
+        assert_eq!(
+            inline
+                .iter()
+                .map(|definition| definition.function.name.as_str())
+                .collect::<Vec<_>>(),
+            ["builtin__renamed", "use_tool"]
+        );
+        assert_eq!(
+            serde_json::to_value(&inline[0]).unwrap(),
+            serde_json::to_value(&full[0]).unwrap()
+        );
+        assert!(full[1].function.parameters.get("oneOf").is_some());
+        assert!(inline[1].function.parameters.get("oneOf").is_none());
+        assert_eq!(
+            inline[1].function.parameters["required"],
+            serde_json::json!(["tool_name", "tool_input"])
+        );
+        let variants = toolset.tool_definition_variants();
+        assert_eq!(
+            serde_json::to_value(
+                variants
+                    .iter()
+                    .map(|entry| (&entry.definition, entry.namespace, entry.kind))
+                    .collect::<Vec<_>>()
+            )
+            .unwrap(),
+            serde_json::to_value(toolset.tools_with_identity()).unwrap()
+        );
+        let selected: Vec<_> = variants
+            .iter()
+            .filter(|entry| entry.namespace != ToolNamespace::MCP)
+            .map(|entry| &entry.inline_mcp_definition)
+            .collect();
+        assert_eq!(
+            serde_json::to_value(&selected).unwrap(),
+            serde_json::to_value(&inline).unwrap()
+        );
+        println!(
+            "INLINE_MCP_DECLARATION {}",
+            serde_json::to_string(&inline[1]).unwrap()
+        );
+    }
+
+    #[tokio::test]
     async fn tool_definitions_builtins_only_hides_mcp_tools() {
         let tmp = TempDir::new().unwrap();
         let builder = ToolRegistryBuilder::new();
@@ -6364,8 +6464,22 @@ mod tests {
             }
         });
         BRIDGE_INVENTORY_BARRIER.with(|slot| *slot.borrow_mut() = Some((start, wait_reached)));
-        let captured = toolset.tools_with_identity();
+        let variants = toolset.tool_definition_variants();
+        let captured: Vec<_> = variants
+            .iter()
+            .map(|entry| (entry.definition.clone(), entry.namespace, entry.kind))
+            .collect();
         writer.join().unwrap();
+        assert_eq!(
+            serde_json::to_value(
+                variants
+                    .iter()
+                    .map(|entry| (&entry.inline_mcp_definition, entry.namespace, entry.kind))
+                    .collect::<Vec<_>>()
+            )
+            .unwrap(),
+            serde_json::to_value(&captured).unwrap()
+        );
         assert_eq!(
             serde_json::to_value(&captured).unwrap(),
             serde_json::to_value(&old).unwrap(),

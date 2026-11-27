@@ -152,6 +152,11 @@ impl ToolBridge {
         self.registry.tools_with_identity()
     }
 
+    /// Capture full and inline-only forms with one registered identity snapshot.
+    pub fn tool_definition_variants(&self) -> Vec<crate::registry::types::ToolDefinitionVariants> {
+        self.registry.tool_definition_variants()
+    }
+
     /// Get only built-in tool definitions (exclude MCP tools).
     pub async fn tool_definitions_builtins_only(&self) -> Vec<ToolDefinition> {
         self.registry.tool_definitions_builtins_only()
