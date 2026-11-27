@@ -3622,7 +3622,7 @@ mod binding_tests {
         a.config.supports_search_tool = case.admitted;
         a.config.max_completion_tokens = Some(8192);
         a.config.temperature = Some(0.375);
-        a.config.top_p = Some(0.625);
+        a.config.top_p = (case.backend != ApiBackend::Messages).then_some(0.625);
         a.config.max_retries = Some(0);
         a.config.extra_headers = indexmap::indexmap! { "x-u7-row".into() => "a".into() };
         a.credentials = xai_chat_state::Credentials {
@@ -3905,7 +3905,12 @@ mod binding_tests {
                 .await
                 .is_some()
         } else {
-            fixture.actor.run_compact().await.is_ok()
+            let result = fixture.actor.run_compact().await;
+            assert!(
+                result.is_ok() || case.expected_engine == ExpectedEngine::Remote,
+                "local compaction unexpectedly failed: {result:?}"
+            );
+            result.is_ok()
         }
     }
 
