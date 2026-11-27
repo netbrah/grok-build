@@ -314,7 +314,7 @@ async fn empty_stream_fails_truncated_without_done() {
 }
 
 #[tokio::test]
-async fn empty_stream_yields_started_then_completed() {
+async fn empty_stream_yields_started_then_retryable_failure() {
     let raw = stream::iter(Vec::<Result<MessageStreamEvent, SamplingError>>::new()).boxed();
     let events = collect(stream_messages(raw, None, rid(), Duration::from_secs(60))).await;
     assert_eq!(events.len(), 2);
@@ -322,7 +322,12 @@ async fn empty_stream_yields_started_then_completed() {
         nth(&events, 0),
         SamplingEvent::StreamStarted { .. }
     ));
-    assert!(matches!(nth(&events, 1), SamplingEvent::Completed { .. }));
+    let SamplingEvent::Failed { error, .. } = nth(&events, 1) else {
+        panic!("empty stream must not report successful completion");
+    };
+    assert!(error.is_retryable);
+    assert!(error.message.contains("stream_truncated"));
+    assert!(error.message.contains("without done"));
 }
 
 #[tokio::test]
@@ -481,6 +486,7 @@ async fn narration_signed_thinking_block_reemits_on_narration_channel() {
     events.push(Ok(text_block_start(3)));
     events.push(Ok(text_delta(3, "final answer")));
     events.push(Ok(block_stop(3)));
+    events.push(Ok(message_delta_with_stop(messages::StopReason::EndTurn)));
     events.push(Ok(MessageStreamEvent::MessageStop));
 
     let raw = stream::iter(events).boxed();
@@ -1864,13 +1870,10 @@ async fn signature_before_thinking_keeps_stream_alive() {
     }
 }
 
-/// A second `signature_delta` for the same block is recoverable (xli
-/// `DuplicateSignatureDelta`). grok accumulation divergence from xli (documented):
-/// the transform is LAST-WINS (xli concatenates "sig1sig2").
-///
-/// Provenance: xli@3d4a08271e + audited-ledger xli@6d3784158c — codex-rs/provider-anthropic/tests/stream_invariants.rs :: duplicate_signature_delta_warns_and_concats (re-expressed on the grok transform, HI-C5-005-adjacent; grok last-wins, xli concat — divergence documented in the guard module)
+/// Repeated signature deltas remain recoverable and preserve the complete opaque token.
+/// Provenance: xli@3d4a08271e + audited-ledger xli@6d3784158c — duplicate_signature_delta_warns_and_concats.
 #[tokio::test]
-async fn duplicate_signature_delta_keeps_last_signature() {
+async fn duplicate_signature_delta_preserves_complete_signature() {
     let events: Vec<Result<MessageStreamEvent, SamplingError>> = vec![
         Ok(message_start()),
         Ok(thinking_block_start(0)),
@@ -1891,14 +1894,18 @@ async fn duplicate_signature_delta_keeps_last_signature() {
             _ => None,
         })
         .collect();
-    assert_eq!(sigs, vec!["sig-2"], "grok is last-wins (xli concats)");
+    assert_eq!(
+        sigs,
+        vec!["sig-1sig-2"],
+        "all streamed signature fragments survive"
+    );
     match evs.last().unwrap() {
         SamplingEvent::Completed { response, .. } => {
             let r = response
                 .reasoning_items()
                 .next()
                 .expect("reasoning preserved");
-            assert_eq!(r.encrypted_content.as_deref(), Some("sig-2"));
+            assert_eq!(r.encrypted_content.as_deref(), Some("sig-1sig-2"));
         }
         other => panic!("expected Completed (recoverable), got {other:?}"),
     }

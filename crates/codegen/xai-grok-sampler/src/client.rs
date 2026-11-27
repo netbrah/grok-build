@@ -14086,7 +14086,7 @@ mod tests {
                 " INFO mds_diagnostic{{case=\"{}\"}}: sampling_log: ",
                 case.name
             );
-            records.push(format!("{prefix}event=\"client_new\" base_url=http://127.0.0.1:PORT/v1 model=mds-model api_backend=Messages auth_scheme=Bearer reasoning_effort=\"unset\" has_api_key=true has_bearer_resolver=false has_authorization_header=true has_x_api_key_header=false\n"));
+            records.push(format!("{prefix}event=\"client_new\" base_url=http://127.0.0.1:PORT/v1 model=mds-model api_backend=Messages auth_scheme=Bearer request_compression=None reasoning_effort=\"unset\" has_api_key=true has_bearer_resolver=false has_authorization_header=true has_x_api_key_header=false\n"));
             for (_, view) in case.frames {
                 records.push(format!(
                     "{prefix}event=\"sse_chunk\" backend=\"messages\" data={view}\n"
@@ -14477,7 +14477,7 @@ mod tests {
             assert_eq!(
                 *clients[index],
                 format!(
-                    "{prefix}event=\"client_new\" base_url=http://127.0.0.1:PORT/v1 model=mds-model api_backend=Messages auth_scheme=Bearer reasoning_effort=\"unset\" has_api_key=true has_bearer_resolver=false has_authorization_header=true has_x_api_key_header=false\n"
+                    "{prefix}event=\"client_new\" base_url=http://127.0.0.1:PORT/v1 model=mds-model api_backend=Messages auth_scheme=Bearer request_compression=None reasoning_effort=\"unset\" has_api_key=true has_bearer_resolver=false has_authorization_header=true has_x_api_key_header=false\n"
                 ),
                 "MDS_STREAM_CLIENT_NEW_PRESERVATION"
             );
@@ -14952,7 +14952,7 @@ mod tests {
             assert_eq!(
                 *clients[index],
                 format!(
-                    "{prefix}event=\"client_new\" base_url=http://127.0.0.1:PORT/v1 model=mds-model api_backend=Messages auth_scheme=Bearer reasoning_effort=\"unset\" has_api_key=true has_bearer_resolver=false has_authorization_header=true has_x_api_key_header=false\n"
+                    "{prefix}event=\"client_new\" base_url=http://127.0.0.1:PORT/v1 model=mds-model api_backend=Messages auth_scheme=Bearer request_compression=None reasoning_effort=\"unset\" has_api_key=true has_bearer_resolver=false has_authorization_header=true has_x_api_key_header=false\n"
                 ),
                 "MDS_BODY_CLIENT_NEW_PRESERVATION"
             );
