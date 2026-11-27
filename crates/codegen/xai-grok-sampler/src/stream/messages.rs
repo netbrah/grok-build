@@ -212,7 +212,7 @@ pub(crate) fn stream_messages_tracked<'a>(
         // It is emitted as a sibling `ConversationItem::Reasoning` before the trailing Assistant
         let mut assistant_text = String::new();
         let mut assistant_tool_calls: Vec<ToolCall> = Vec::new();
-        let mut assistant_reasoning: Option<rs::ReasoningItem> = None;
+        let mut assistant_reasoning: Vec<rs::ReasoningItem> = Vec::new();
         // apex-xk51 (R1): discovery blocks decoded off the stream, appended in
         // stream order before the trailing Assistant item.
         let mut discovery_items: Vec<ConversationItem> = Vec::new();
@@ -680,9 +680,11 @@ pub(crate) fn stream_messages_tracked<'a>(
                                 ) {
                                     tracing::warn!(violation = ?v, "messages-stream:invariant");
                                 }
-                                // Last-wins (xli concatenates — documented
-                                // divergence in messages_invariants.rs).
-                                state.signature = signature;
+                                if !state.signature_delta_seen {
+                                    state.signature_delta_seen = true;
+                                    state.signature.clear();
+                                }
+                                state.signature.push_str(&signature);
                                 state.signature_seen = true;
                             }
                             StreamDelta::TextDelta { text } => {
@@ -765,6 +767,17 @@ pub(crate) fn stream_messages_tracked<'a>(
                                         signature: state.signature.clone(),
                                     };
                                 }
+                                if !state.thinking_acc.is_empty()
+                                    && signature_marks_narration(&state.signature)
+                                {
+                                    chunk_index += 1;
+                                    yield SamplingEvent::ChannelToken {
+                                        request_id: request_id.clone(),
+                                        channel: SamplingChannel::Narration,
+                                        text: state.thinking_acc.clone(),
+                                        chunk_index,
+                                    };
+                                }
                                 if !state.thinking_acc.is_empty() || !state.signature.is_empty() {
                                     // Anthropic Messages API `Thinking` blocks uniquely carry an encrypted `signature` distinct from the text
                                     // Either field may be empty
@@ -783,7 +796,7 @@ pub(crate) fn stream_messages_tracked<'a>(
                                     } else {
                                         Some(state.signature)
                                     };
-                                    assistant_reasoning = Some(rs::ReasoningItem {
+                                    assistant_reasoning.push(rs::ReasoningItem {
                                         // 0.42.1 widened `id` to `Option<String>`; keep the synthesized
                                         // empty id as `Some("")` so replayed bytes are unchanged.
                                         id: Some(String::new()),
@@ -1185,7 +1198,7 @@ pub(crate) fn stream_messages_tracked<'a>(
         });
 
         let mut items: Vec<ConversationItem> = Vec::new();
-        if let Some(r) = assistant_reasoning {
+        for r in assistant_reasoning {
             items.push(ConversationItem::Reasoning(r.into()));
         }
         // apex-xk51 (R1): the decoded discovery blocks, in stream order, go
