@@ -440,13 +440,11 @@ impl CapturedBlock {
                     signature: fragment,
                 },
             ) => {
-                signature.push_str(fragment);
-                self.append_raw_string(
-                    "signature",
-                    raw_delta["signature"]
-                        .as_str()
-                        .ok_or(CaptureError::UnfaithfulDelta)?,
-                )?;
+                signature.clone_from(fragment);
+                self.raw
+                    .as_object_mut()
+                    .ok_or(CaptureError::UnfaithfulDelta)?
+                    .insert("signature".to_owned(), raw_delta["signature"].clone());
             }
             (
                 ContentBlock::ToolUse { .. } | ContentBlock::ServerToolUse { .. },
@@ -2125,6 +2123,37 @@ mod tests {
         }
         let (valid, _) = collect_raw(rows(text_stream("end_turn"))).await;
         assert!(valid.is_ok(), "refusal cannot replace all capture outcomes");
+    }
+
+    #[tokio::test]
+    async fn repeated_signature_deltas_replace_captured_signature() {
+        for signature in ["seeded", ""] {
+            let (attempt, events) = collect_raw(rows(vec![
+                start(),
+                block(
+                    0,
+                    json!({"type":"thinking","thinking":"why","signature":signature}),
+                ),
+                delta(0, json!({"type":"signature_delta","signature":"first"})),
+                delta(0, json!({"type":"signature_delta","signature":"last"})),
+                stop(0),
+                terminal("end_turn"),
+                json!({"type":"message_stop"}),
+            ]))
+            .await;
+            assert_eq!(
+                json!(
+                    attempt
+                        .expect("replacement must preserve faithful capture")
+                        .content
+                ),
+                json!([{"type":"thinking","thinking":"why","signature":"last"}])
+            );
+            assert!(matches!(
+                events.last(),
+                Some(SamplingEvent::Completed { .. })
+            ));
+        }
     }
 
     #[tokio::test]

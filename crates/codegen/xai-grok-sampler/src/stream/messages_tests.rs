@@ -532,10 +532,9 @@ async fn narration_signed_thinking_block_reemits_on_narration_channel() {
     }
 }
 
-/// The first `SignatureDelta` replaces a start-seeded signature (a gateway sending both must not
-/// double it into passback); later deltas append so a split signature survives whole.
+/// Signature deltas replace the start-seeded signature and each prior delta.
 #[tokio::test]
-async fn start_seeded_signature_is_replaced_then_deltas_append() {
+async fn start_seeded_signature_is_replaced_by_last_delta() {
     let events: Vec<Result<MessageStreamEvent, SamplingError>> = vec![
         Ok(message_start()),
         Ok(MessageStreamEvent::ContentBlockStart {
@@ -570,7 +569,7 @@ async fn start_seeded_signature_is_replaced_then_deltas_append() {
             _ => None,
         })
         .collect();
-    assert_eq!(sigs, vec!["part-apart-b"]);
+    assert_eq!(sigs, vec!["part-b"]);
 }
 
 #[test]
@@ -1870,10 +1869,9 @@ async fn signature_before_thinking_keeps_stream_alive() {
     }
 }
 
-/// Repeated signature deltas remain recoverable and preserve the complete opaque token.
-/// Provenance: xli@3d4a08271e + audited-ledger xli@6d3784158c — duplicate_signature_delta_warns_and_concats.
+/// Repeated signature deltas remain recoverable and keep the last opaque token.
 #[tokio::test]
-async fn duplicate_signature_delta_preserves_complete_signature() {
+async fn duplicate_signature_delta_keeps_last_signature() {
     let events: Vec<Result<MessageStreamEvent, SamplingError>> = vec![
         Ok(message_start()),
         Ok(thinking_block_start(0)),
@@ -1894,18 +1892,14 @@ async fn duplicate_signature_delta_preserves_complete_signature() {
             _ => None,
         })
         .collect();
-    assert_eq!(
-        sigs,
-        vec!["sig-1sig-2"],
-        "all streamed signature fragments survive"
-    );
+    assert_eq!(sigs, vec!["sig-2"], "the last signature delta wins");
     match evs.last().unwrap() {
         SamplingEvent::Completed { response, .. } => {
             let r = response
                 .reasoning_items()
                 .next()
                 .expect("reasoning preserved");
-            assert_eq!(r.encrypted_content.as_deref(), Some("sig-1sig-2"));
+            assert_eq!(r.encrypted_content.as_deref(), Some("sig-2"));
         }
         other => panic!("expected Completed (recoverable), got {other:?}"),
     }

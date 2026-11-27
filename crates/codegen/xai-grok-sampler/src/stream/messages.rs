@@ -62,8 +62,6 @@ struct BlockState {
     authoritative_args: Option<String>,
     thinking_acc: String,
     signature: String,
-    /// The first `SignatureDelta` replaces a start-seeded signature (no doubling); later deltas append.
-    signature_delta_seen: bool,
     /// A `signature_delta` already arrived for this block (R2
     /// `DuplicateSignatureDelta` guard input; xli `signature_seen`).
     signature_seen: bool,
@@ -398,7 +396,7 @@ pub(crate) fn stream_messages_tracked<'a>(
                                 authoritative_args: None,
                                 thinking_acc: thinking.clone(),
                                 signature: signature.clone(),
-                                signature_delta_seen: false, signature_seen: !signature.is_empty(),
+                                signature_seen: !signature.is_empty(),
                                 discovery_raw: None,
                             },
                         );
@@ -421,7 +419,7 @@ pub(crate) fn stream_messages_tracked<'a>(
                                 authoritative_args: None,
                                 thinking_acc: String::new(),
                                 signature: String::new(),
-                                signature_delta_seen: false, signature_seen: false,
+                                signature_seen: false,
                                 discovery_raw: None,
                             },
                         );
@@ -460,7 +458,7 @@ pub(crate) fn stream_messages_tracked<'a>(
                                 },
                                 thinking_acc: String::new(),
                                 signature: String::new(),
-                                signature_delta_seen: false, signature_seen: false,
+                                signature_seen: false,
                                 discovery_raw: None,
                             },
                         );
@@ -511,7 +509,7 @@ pub(crate) fn stream_messages_tracked<'a>(
                                 authoritative_args: authoritative,
                                 thinking_acc: String::new(),
                                 signature: String::new(),
-                                signature_delta_seen: false, signature_seen: false,
+                                signature_seen: false,
                                 discovery_raw: Some(raw),
                             },
                         );
@@ -549,7 +547,7 @@ pub(crate) fn stream_messages_tracked<'a>(
                                 authoritative_args: None,
                                 thinking_acc: String::new(),
                                 signature: String::new(),
-                                signature_delta_seen: false, signature_seen: false,
+                                signature_seen: false,
                                 discovery_raw: Some(raw),
                             },
                         );
@@ -591,7 +589,7 @@ pub(crate) fn stream_messages_tracked<'a>(
                                     authoritative_args: None,
                                     thinking_acc: String::new(),
                                     signature: String::new(),
-                                    signature_delta_seen: false, signature_seen: false,
+                                    signature_seen: false,
                                     discovery_raw: None,
                                 },
                             );
@@ -680,11 +678,7 @@ pub(crate) fn stream_messages_tracked<'a>(
                                 ) {
                                     tracing::warn!(violation = ?v, "messages-stream:invariant");
                                 }
-                                if !state.signature_delta_seen {
-                                    state.signature_delta_seen = true;
-                                    state.signature.clear();
-                                }
-                                state.signature.push_str(&signature);
+                                state.signature = signature;
                                 state.signature_seen = true;
                             }
                             StreamDelta::TextDelta { text } => {
