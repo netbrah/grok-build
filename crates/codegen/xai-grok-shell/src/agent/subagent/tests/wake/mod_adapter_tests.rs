@@ -255,13 +255,22 @@ async fn t9_v2_spawn_folds_message_steers_and_wakes_with_deferred_start() {
             let first_result = spawn.await.unwrap().expect("spawn");
             assert!(first_result.success, "{:?}", first_result.error);
             assert!(
-                first_result
-                    .output
-                    .starts_with("reply:WAIT_FOR_ACTIVE_MSG\n\ninbox body:vsid="),
-                "prompt fold missing: {}",
-                first_result.output
+                first_result.backgrounded,
+                "native v2 spawn acknowledges before completion"
             );
-            assert!(first_result.output.contains("|steered:"));
+            let first_snapshot = backend
+                .query(&id, true, Some(20_000))
+                .await
+                .expect("completed initial spawn");
+            let first_output = match first_snapshot.status {
+                SubagentSnapshotStatus::Completed { output, .. } => output,
+                other => panic!("expected completed initial spawn, got {other:?}"),
+            };
+            assert!(
+                first_output.starts_with("reply:WAIT_FOR_ACTIVE_MSG\n\ninbox body:vsid="),
+                "prompt fold missing: {first_output}"
+            );
+            assert!(first_output.contains("|steered:"));
             while gateway_rx.try_recv().is_ok() {}
 
             // (c) idle wake ⇒ deferred start settles, resume key = request.id ⇒ same vendor session.
