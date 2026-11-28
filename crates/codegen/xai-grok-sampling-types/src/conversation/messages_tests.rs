@@ -6811,6 +6811,73 @@ fn uk0d_server_discovery(names: &[&str]) -> Vec<ConversationItem> {
     .collect()
 }
 
+#[test]
+fn messages_inactive_server_search_replays_complete_v2_with_vendor_ids() {
+    let search_id = "srvtoolu_vrtx_f5";
+    let native = [
+        serde_json::json!({"type":"server_tool_use","id":search_id,"name":"tool_search_tool_bm25","input":{"query":"probe cluster","limit":5}}),
+        serde_json::json!({"type":"tool_search_tool_result","tool_use_id":search_id,"content":{"type":"tool_search_tool_search_result","tool_references":[{"type":"tool_reference","tool_name":"refprobe__cluster_probe"}]}}),
+    ];
+    let mut items = vec![ConversationItem::user("Find the cluster capability")];
+    items.extend(native.into_iter().map(|raw| ConversationItem::Discovery {
+        item: ToolSearchItem::from_wire(raw).unwrap(),
+    }));
+    items.extend([
+        ConversationItem::assistant_tool_calls(vec![ToolCall {
+            id: "toolu_f5".into(),
+            name: "refprobe__cluster_probe".into(),
+            arguments: "{\"cluster\":\"vsim\",\"command\":\"version\"}".into(),
+        }]),
+        ConversationItem::tool_result("toolu_f5", "probe ok: cluster=vsim command=version"),
+        ConversationItem::user("Use the discovered capability again"),
+    ]);
+    let mut tool = d2_tool("refprobe__cluster_probe");
+    tool.exposure = ToolExposure::Deferred;
+    let mut request = ConversationRequest::from_items(items)
+        .with_model("claude-opus-5.5")
+        .with_tools(vec![tool.clone()])
+        .with_max_output_tokens(4096);
+    request.search_admission = Some(SearchAdmission::for_row(true, &request.tools));
+    let body = build_messages_request(&request);
+    let encoded = crate::request_validation::validate_and_encode_messages_request(&body).unwrap();
+    let wire: serde_json::Value = serde_json::from_slice(encoded.as_bytes()).unwrap();
+    assert_eq!(
+        wire["messages"][1]["content"],
+        serde_json::json!([
+            {"type":"tool_use","id":search_id,"name":"tool_search_tool_bm25","input":{"query":"probe cluster","limit":5}}
+        ])
+    );
+    assert_eq!(
+        wire["messages"][2]["content"],
+        serde_json::json!([
+            {"type":"tool_result","tool_use_id":search_id,"content":[{"type":"tool_reference","tool_name":"refprobe__cluster_probe"}],"cache_control":{"type":"ephemeral"}}
+        ])
+    );
+    assert_eq!(wire["tools"][0]["input_schema"], tool.parameters);
+    assert_eq!(wire["tools"][0]["defer_loading"], true);
+    assert_eq!(
+        wire["tools"].as_array().unwrap().last().unwrap()["type"],
+        "tool_search_tool_bm25_20251119"
+    );
+    assert!(
+        !wire["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|message| message["content"].as_array().unwrap())
+            .any(|block| ["server_tool_use", "tool_search_tool_result"]
+                .contains(&block["type"].as_str().unwrap_or_default()))
+    );
+    let mut half_rewrite = wire;
+    half_rewrite["messages"][1]["content"][0]["type"] = "server_tool_use".into();
+    let half_rewrite: crate::messages::MessagesRequest =
+        serde_json::from_value(half_rewrite).unwrap();
+    assert!(
+        crate::request_validation::validate_and_encode_messages_request(&half_rewrite).is_err(),
+        "a raw server call must not be paired with a client result"
+    );
+}
+
 fn uk0d_history(
     definitions: Vec<serde_json::Value>,
     server_names: &[&str],

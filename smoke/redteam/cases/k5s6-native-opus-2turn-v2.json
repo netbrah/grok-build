@@ -1,0 +1,161 @@
+{
+  "schema_version": 1,
+  "id": "K5S6-NATIVE-OPUS-2TURN-V2",
+  "title": "Messages server search emits a native call/result pair, executes the discovered refprobe tool, and reuses it on a second turn.",
+  "bead": "apex-koxd",
+  "suite": "wire-shape",
+  "tier": "slim",
+  "driver": "acp",
+  "model": "claude-opus-5.5",
+  "wire": "messages",
+  "cwd": "/Users/palanisd/Projects/upstream/wt/grok-build-responses",
+  "config_patch": {
+    "mcp_servers/refprobe/command": "/Users/palanisd/Projects/upstream/wt/grok-build-responses/smoke/redteam/fixtures/refprobe_mcp.py",
+    "model/claude-opus-5.5/supports_search_tool": true
+  },
+  "watchdog_s": 900,
+  "est_calls": 6,
+  "wirecap": true,
+  "steps": [
+    {
+      "op": "turn",
+      "prompt": "Search your available tools for one that can probe a cluster, then call it with arguments cluster 'vsim' and command 'version'. After the tool result is in hand, reply with exactly two lines: line 1: K5S6-NATIVE-OPUS-2TURN-SEED; line 2: the exact text the tool returned."
+    },
+    {
+      "op": "turn",
+      "prompt": "Without searching again, call the same cluster probe tool discovered earlier with cluster 'vsim' and command 'help'. After its new result is in hand, reply with exactly two lines: line 1: K5S6-NATIVE-OPUS-2TURN-DONE; line 2: the exact text the tool just returned."
+    }
+  ],
+  "assert": {
+    "exit": 0,
+    "ndjson": [
+      {
+        "id": "no_error",
+        "op": "absent",
+        "event": "acp_error"
+      },
+      {
+        "id": "two_ends",
+        "op": "count",
+        "event": "acp_end",
+        "min": 2
+      },
+      {
+        "id": "seed",
+        "op": "text_contains",
+        "value": "K5S6-NATIVE-OPUS-2TURN-SEED"
+      },
+      {
+        "id": "done",
+        "op": "text_contains",
+        "value": "K5S6-NATIVE-OPUS-2TURN-DONE"
+      },
+      {
+        "id": "payload",
+        "op": "text_contains",
+        "value": "probe ok: cluster=vsim command=version"
+      },
+      {
+        "id": "continued_payload",
+        "op": "text_contains",
+        "value": "probe ok: cluster=vsim command=help"
+      }
+    ],
+    "wire": [
+      {
+        "id": "ns_declared",
+        "kind": "grep",
+        "file": "req-*.json",
+        "where": {
+          "method": "POST",
+          "path": "/v1/messages",
+          "body.model": "claude-opus-5.5"
+        },
+        "any": true,
+        "grep": "tool_search_tool_",
+        "label": "PREMISE: an Anthropic tool-search tool is declared on an opus request. 0 hits = native search not admitted; VACUOUS."
+      },
+      {
+        "id": "ns_deferred",
+        "kind": "grep",
+        "file": "req-*.json",
+        "where": {
+          "method": "POST",
+          "path": "/v1/messages",
+          "body.model": "claude-opus-5.5"
+        },
+        "any": true,
+        "grep": "defer_loading",
+        "label": "PREMISE: at least one tool rides deferred."
+      },
+      {
+        "id": "ns_server_call",
+        "kind": "grep",
+        "file": "resp-*.jsonl",
+        "where": {
+          "method": "POST",
+          "path": "/v1/messages",
+          "body.model": "claude-opus-5.5"
+        },
+        "any": true,
+        "regex": true,
+        "grep": "\\\\\"type\\\\\"\\s*:\\s*\\\\\"server_tool_use\\\\\"",
+        "label": "A response must emit a server_tool_use content block, not only usage or a declaration."
+      },
+      {
+        "id": "ns_server_result",
+        "kind": "grep",
+        "file": "resp-*.jsonl",
+        "where": {
+          "method": "POST",
+          "path": "/v1/messages",
+          "body.model": "claude-opus-5.5"
+        },
+        "any": true,
+        "regex": true,
+        "grep": "\\\\\"type\\\\\"\\s*:\\s*\\\\\"tool_search_tool_result\\\\\"",
+        "label": "A response must contain the provider's native search result."
+      },
+      {
+        "id": "ns_reference_continuation",
+        "kind": "grep",
+        "file": "req-*.json",
+        "where": {
+          "method": "POST",
+          "path": "/v1/messages",
+          "body.model": "claude-opus-5.5"
+        },
+        "any": true,
+        "regex": true,
+        "grep": "\"type\"\\s*:\\s*\"tool_reference\"",
+        "label": "The next request must retain usable tool-reference history; text-only recall is not continuation proof."
+      },
+      {
+        "id": "opus_200",
+        "kind": "resp_status",
+        "file": "req-*.json",
+        "where": {
+          "method": "POST",
+          "path": "/v1/messages",
+          "body.model": "claude-opus-5.5"
+        },
+        "which": "last"
+      }
+    ]
+  },
+  "timeouts": {
+    "turn_s": 600,
+    "acp_init_s": 180,
+    "acp_set_model_s": 180,
+    "mcp_startup_s": 30
+  },
+  "retry": {
+    "on_status": [
+      502,
+      503
+    ],
+    "max_attempts": 1,
+    "backoff_s": 30,
+    "recheck_models": false
+  }
+}
