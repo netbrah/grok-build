@@ -558,6 +558,7 @@ fn test_tool_result_with_images_to_anthropic() {
         ConversationItem::Assistant(AssistantItem {
             content: String::new().into(),
             tool_calls: vec![ToolCall {
+                namespace: None,
                 id: "call_1".into(),
                 name: "read_file".to_string(),
                 arguments: "{}".into(),
@@ -658,6 +659,7 @@ fn fixture_f() -> ConversationRequest {
             ConversationItem::Assistant(AssistantItem {
                 content: "assistant reply one".into(),
                 tool_calls: vec![ToolCall {
+                    namespace: None,
                     id: "call_f1".into(),
                     name: "read_file".into(),
                     arguments: r#"{"path":"x"}"#.into(),
@@ -866,6 +868,7 @@ fn m_tool_result(id: &str) -> crate::messages::ContentBlock {
 
 fn mk_call(id: &str) -> ToolCall {
     ToolCall {
+        namespace: None,
         id: id.into(),
         name: "shell".to_string(),
         arguments: r#"{"cmd":"ls"}"#.into(),
@@ -2665,6 +2668,7 @@ fn request_rejects_non_data_images_and_non_object_tool_arguments() {
         ConversationItem::Assistant(AssistantItem {
             content: String::new().into(),
             tool_calls: vec![ToolCall {
+                namespace: None,
                 id: "rg_1".into(),
                 name: "t".into(),
                 arguments: "[]".into(),
@@ -2710,6 +2714,7 @@ fn tool_arguments_parseable_non_object_coerced_to_empty_object() {
             ConversationItem::Assistant(AssistantItem {
                 content: String::new().into(),
                 tool_calls: vec![ToolCall {
+                    namespace: None,
                     id: "rn_1".into(),
                     name: "t".into(),
                     arguments: arguments.into(),
@@ -2875,6 +2880,7 @@ fn r8_fixture(model_id: Option<&str>, request_model: Option<&str>) -> Conversati
         ConversationItem::Assistant(AssistantItem {
             content: "portable answer".into(),
             tool_calls: vec![ToolCall {
+                namespace: None,
                 id: "rt_1".into(),
                 name: "read_file".into(),
                 arguments: r#"{"path":"x"}"#.into(),
@@ -2995,6 +3001,7 @@ fn fixture_g() -> ConversationRequest {
             ConversationItem::Assistant(AssistantItem {
                 content: "let me check".into(),
                 tool_calls: vec![ToolCall {
+                    namespace: None,
                     id: "call_g1".into(),
                     name: "read_file".into(),
                     arguments: "[]".into(), // parseable NON-object: R2's {} coercion is in the bytes
@@ -6483,6 +6490,7 @@ fn k0_no_plan_requests() -> Vec<(&'static str, k0_types::ConversationRequest)> {
     let mut ordinary_call = Item::assistant("checking the account");
     if let Item::Assistant(assistant) = &mut ordinary_call {
         assistant.tool_calls.push(k0_types::ToolCall {
+            namespace: None,
             id: "client_k0".into(),
             name: "lookup".into(),
             arguments: "{\"query\":\"account\"}".into(),
@@ -6824,6 +6832,7 @@ fn messages_inactive_server_search_replays_complete_v2_with_vendor_ids() {
     }));
     items.extend([
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "toolu_f5".into(),
             name: "refprobe__cluster_probe".into(),
             arguments: "{\"cluster\":\"vsim\",\"command\":\"version\"}".into(),

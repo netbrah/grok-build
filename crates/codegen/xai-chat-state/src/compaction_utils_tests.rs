@@ -542,6 +542,7 @@ fn extract_messages_since_last_real_user_ignores_synthetic_boundary() {
     let conv = vec![
         ConversationItem::user("<user_query>\ndo stuff\n</user_query>"),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call_AAA".into(),
             name: "search_replace".to_string(),
             arguments: "{}".into(),
@@ -549,6 +550,7 @@ fn extract_messages_since_last_real_user_ignores_synthetic_boundary() {
         ConversationItem::tool_result("call_AAA", "ok"),
         ConversationItem::system_reminder("⚠️ SYSTEM REMINDER"),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call_BBB".into(),
             name: "search_replace".to_string(),
             arguments: "{}".into(),
@@ -827,6 +829,7 @@ async fn compaction_state_context_build_uses_real_user_and_real_tail() {
             "<user_info>OS: macos</user_info>\n\n<user_query>\nfix the bug\n</user_query>",
         ),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call_X".into(),
             name: "edit".to_string(),
             arguments: "{}".into(),
@@ -834,6 +837,7 @@ async fn compaction_state_context_build_uses_real_user_and_real_tail() {
         ConversationItem::tool_result("call_X", "done"),
         ConversationItem::system_reminder("⚠️ SYSTEM REMINDER"),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call_Y".into(),
             name: "edit".to_string(),
             arguments: "{}".into(),
@@ -1062,12 +1066,14 @@ async fn for_compaction_drops_recent_messages_preserves_query() {
             "<user_info>OS: macos</user_info>\n\n<user_query>\nimplement feature X\n</user_query>",
         ),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "tc1".into(),
             name: "read_file".to_string(),
             arguments: "{}".into(),
         }]),
         ConversationItem::tool_result("tc1", "a".repeat(5000).as_str()),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "tc2".into(),
             name: "search_replace".to_string(),
             arguments: "{}".into(),
@@ -1557,6 +1563,7 @@ fn sanitize_strips_orphaned_tool_result() {
         ConversationItem::tool_result("call_ORPHAN", "result"),
         // Valid pair
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call_VALID".into(),
             name: "read_file".to_string(),
             arguments: "{}".into(),
@@ -1579,6 +1586,7 @@ fn sanitize_keeps_assistant_with_unanswered_tool_calls() {
         ConversationItem::system("sys"),
         ConversationItem::user("prompt"),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call_UNANSWERED".into(),
             name: "run_cmd".to_string(),
             arguments: "{}".into(),
@@ -1595,6 +1603,7 @@ fn sanitize_strips_result_before_call() {
         ConversationItem::system("sys"),
         ConversationItem::tool_result("call_X", "premature result"),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call_X".into(),
             name: "read_file".to_string(),
             arguments: "{}".into(),
@@ -1614,6 +1623,7 @@ fn validate_detects_result_before_call() {
     let items = vec![
         ConversationItem::tool_result("call_X", "premature"),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call_X".into(),
             name: "edit".to_string(),
             arguments: "{}".into(),
@@ -1628,6 +1638,7 @@ fn validate_passes_valid_history() {
     let items = vec![
         ConversationItem::system("sys"),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call_A".into(),
             name: "edit".to_string(),
             arguments: "{}".into(),
@@ -1643,6 +1654,7 @@ fn sanitize_noop_on_valid_conversation() {
         ConversationItem::system("sys"),
         ConversationItem::user("prompt"),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call_A".into(),
             name: "edit".to_string(),
             arguments: "{}".into(),
@@ -1656,6 +1668,7 @@ fn sanitize_noop_on_valid_conversation() {
 }
 fn call(id: &str) -> xai_grok_sampling_types::ToolCall {
     xai_grok_sampling_types::ToolCall {
+        namespace: None,
         id: id.into(),
         name: "read_file".to_string(),
         arguments: "{}".into(),
@@ -2001,11 +2014,13 @@ async fn build_compacted_history_multi_turn_with_parallel_tool_calls() {
             content: "I'll read both files for you.".into(),
             tool_calls: vec![
                 ToolCall {
+                    namespace: None,
                     id: "call_1".into(),
                     name: "read_file".to_string(),
                     arguments: r#"{"target_file":"src/main.rs"}"#.into(),
                 },
                 ToolCall {
+                    namespace: None,
                     id: "call_2".into(),
                     name: "read_file".to_string(),
                     arguments: r#"{"target_file":"src/lib.rs"}"#.into(),
@@ -2034,12 +2049,14 @@ async fn build_compacted_history_multi_turn_with_parallel_tool_calls() {
             content: "I'll fix the typo and run tests.".into(),
             tool_calls: vec![
                 ToolCall {
+                    namespace: None,
                     id: "call_3".into(),
                     name: "edit_file".to_string(),
                     arguments: r#"{"target_file":"src/main.rs","new_string":"Hello, world!"}"#
                         .into(),
                 },
                 ToolCall {
+                    namespace: None,
                     id: "call_4".into(),
                     name: "run_terminal_cmd".to_string(),
                     arguments: r#"{"command":"cargo test"}"#.into(),
@@ -2844,6 +2861,7 @@ fn prepare_for_summarization_drops_reasoning_sibling_on_mutated_assistant() {
         ConversationItem::Assistant(AssistantItem {
             content: "I'll search.".into(),
             tool_calls: vec![ToolCall {
+                namespace: None,
                 id: "tc1".into(),
                 name: "grep".into(),
                 arguments: "{}".into(),
@@ -2929,6 +2947,7 @@ fn prepare_for_summarization_handles_multi_assistant_mixed_conversation() {
         ConversationItem::Assistant(AssistantItem {
             content: "calling grep".into(),
             tool_calls: vec![ToolCall {
+                namespace: None,
                 id: "tc1".into(),
                 name: "grep".into(),
                 arguments: "{}".into(),
@@ -3018,6 +3037,7 @@ fn prepare_for_summarization_is_idempotent() {
         ConversationItem::Assistant(AssistantItem {
             content: "hi".into(),
             tool_calls: vec![ToolCall {
+                namespace: None,
                 id: "tc1".into(),
                 name: "ls".into(),
                 arguments: "{}".into(),
@@ -3098,6 +3118,7 @@ fn prepare_conversation_for_segment_keeps_tool_io_unlike_summary() {
         ConversationItem::system("sys"),
         user,
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "c1".into(),
             name: "read_file".to_string(),
             arguments: r#"{"target_file":"a.rs"}"#.into(),
@@ -3139,6 +3160,7 @@ fn verbatim_keeps_tool_calls_args_and_results() {
         ConversationItem::system("sys"),
         ConversationItem::user("read a.rs"),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "c1".into(),
             name: "read_file".to_string(),
             arguments: r#"{"target_file":"a.rs"}"#.into(),
@@ -3184,6 +3206,7 @@ fn verbatim_reasoning_kept_unless_messages_backend() {
                 .into(),
             ),
             ConversationItem::assistant_tool_calls(vec![ToolCall {
+                namespace: None,
                 id: "c1".into(),
                 name: "grep".to_string(),
                 arguments: "{}".into(),
@@ -3219,6 +3242,7 @@ fn verbatim_truncates_trailing_incomplete_tool_call() {
         ConversationItem::system("sys"),
         ConversationItem::user("go"),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "c1".into(),
             name: "read_file".to_string(),
             arguments: r#"{"target_file":"a.rs"}"#.into(),
@@ -3226,6 +3250,7 @@ fn verbatim_truncates_trailing_incomplete_tool_call() {
         ConversationItem::tool_result("c1", "fn main() {}"),
         // Trailing, no matching ToolResult — results never arrived.
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "c2".into(),
             name: "grep".to_string(),
             arguments: "{}".into(),
@@ -3249,6 +3274,7 @@ fn verbatim_keeps_trailing_complete_tool_run() {
     let conv = vec![
         ConversationItem::system("sys"),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "c1".into(),
             name: "read_file".to_string(),
             arguments: "{}".into(),
@@ -3302,6 +3328,7 @@ fn fit_drops_leading_orphan_tool_result() {
     let conv = vec![
         ConversationItem::system("sys"),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "c1".into(),
             name: "read_file".to_string(),
             arguments: big.into(),
@@ -3327,6 +3354,7 @@ fn fit_truncates_oversized_tail_result_in_place() {
         ConversationItem::user("old"),
         ConversationItem::assistant("old answer"),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "c1".into(),
             name: "read_file".to_string(),
             arguments: "{}".into(),
@@ -4047,6 +4075,7 @@ fn strip_displaced_tool_results_runs_through_a_discovery_pair() {
     let mut history = vec![
         ConversationItem::user("q"),
         ConversationItem::assistant_tool_calls(vec![xai_grok_sampling_types::ToolCall {
+            namespace: None,
             id: "call_1".into(),
             name: "search".to_string(),
             arguments: "{}".into(),
@@ -4176,6 +4205,7 @@ fn last_resort_tail_recovery_never_returns_a_bare_discovery_half() {
     let mut history = vec![ConversationItem::user("q")];
     history.push(ConversationItem::assistant_tool_calls(vec![
         xai_grok_sampling_types::ToolCall {
+            namespace: None,
             id: "call_1".into(),
             name: "search".to_string(),
             arguments: "{}".into(),

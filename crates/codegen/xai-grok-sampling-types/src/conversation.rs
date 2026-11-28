@@ -937,6 +937,9 @@ impl ReasoningContent {
 /// A tool call made by the assistant that the client must execute locally.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCall {
+    /// Provider namespace, retained for Responses replay and omitted on other wires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
     /// Unique identifier for this tool call
     pub id: Arc<str>,
     /// Name of the function to call
@@ -3423,6 +3426,7 @@ mod compaction_item_bridge_tests {
         );
         // An assistant tool-only turn has empty text content, so it maps to `None`
         let tool_only = ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "tc1".into(),
             name: "read_file".into(),
             arguments: "{}".into(),
@@ -3433,6 +3437,7 @@ mod compaction_item_bridge_tests {
     #[test]
     fn has_tool_requests_only_for_assistant_with_tool_calls() {
         let with_tools = ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "tc1".into(),
             name: "read_file".into(),
             arguments: "{}".into(),
@@ -3717,6 +3722,7 @@ mod tests {
             ConversationItem::Assistant(AssistantItem {
                 content: std::sync::Arc::<str>::from("answer with a tool call"),
                 tool_calls: vec![ToolCall {
+                    namespace: None,
                     id: std::sync::Arc::<str>::from("fc_y"),
                     name: "run_terminal_command".to_string(),
                     arguments: std::sync::Arc::<str>::from(r#"{"command":"ls"}"#),
@@ -3808,6 +3814,7 @@ mod tests {
                 ConversationItem::Assistant(AssistantItem {
                     content: std::sync::Arc::<str>::from("answer with a tool call"),
                     tool_calls: vec![ToolCall {
+                        namespace: None,
                         id: std::sync::Arc::<str>::from("fc_y"),
                         name: "run_terminal_command".to_string(),
                         arguments: std::sync::Arc::<str>::from(r#"{"command":"ls"}"#),
@@ -4287,6 +4294,7 @@ mod tests {
             ConversationItem::system("System"),
             ConversationItem::user("User 1"), // prompt 0
             ConversationItem::assistant_tool_calls(vec![ToolCall {
+                namespace: None,
                 id: "call_1".into(),
                 name: "bash".to_string(),
                 arguments: "{}".into(),
@@ -4602,11 +4610,13 @@ mod tests {
             content: format!("I'll read the file at {worktree}/src/main.rs").into(),
             tool_calls: vec![
                 ToolCall {
+                    namespace: None,
                     id: "call_1".into(),
                     name: "read_file".to_string(),
                     arguments: format!(r#"{{"target_file":"{worktree}/src/main.rs"}}"#).into(),
                 },
                 ToolCall {
+                    namespace: None,
                     id: "call_2".into(),
                     name: "search_replace".to_string(),
                     arguments: format!(
@@ -4614,6 +4624,7 @@ mod tests {
                     ).into(),
                 },
                 ToolCall {
+                    namespace: None,
                     id: "call_3".into(),
                     name: "run_terminal_cmd".to_string(),
                     arguments: format!(
@@ -4694,6 +4705,7 @@ mod tests {
             ConversationItem::Assistant(AssistantItem {
                 content: format!("I'll fix the bug in {worktree}/src/main.rs").into(),
                 tool_calls: vec![ToolCall {
+                    namespace: None,
                     id: "call_2".into(),
                     name: "search_replace".to_string(),
                     arguments: format!(
@@ -4782,6 +4794,7 @@ mod tests {
             ConversationItem::Assistant(AssistantItem {
                 content: format!("I previously edited {root}/src/main.rs").into(),
                 tool_calls: vec![ToolCall {
+                    namespace: None,
                     id: "call_1".into(),
                     name: "read_file".to_string(),
                     arguments: format!(r#"{{"target_file":"{root}/src/main.rs"}}"#).into(),
@@ -4899,11 +4912,13 @@ mod tests {
 
         let mut items = vec![ConversationItem::assistant_tool_calls(vec![
             ToolCall {
+                namespace: None,
                 id: "call_1".into(),
                 name: "read_file".to_string(),
                 arguments: format!(r#"{{"target_file":"{worktree}/src/main.rs"}}"#).into(),
             },
             ToolCall {
+                namespace: None,
                 id: "call_2".into(),
                 name: "grep".to_string(),
                 arguments: format!(r#"{{"pattern":"TODO","path":"{worktree}/src"}}"#).into(),
@@ -5029,6 +5044,7 @@ mod tests {
         // Tool-call-only response: no text content, no fallback needed.
         let response = ConversationResponse {
             items: vec![ConversationItem::assistant_tool_calls(vec![ToolCall {
+                namespace: None,
                 id: "1".into(),
                 name: "read_file".to_string(),
                 arguments: "{}".into(),
@@ -5968,6 +5984,7 @@ mod tests {
     #[test]
     fn empty_reason_none_when_has_tool_calls() {
         let resp = make_response(ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "tc1".into(),
             name: "read_file".into(),
             arguments: "{}".into(),
@@ -6032,6 +6049,7 @@ mod tests {
             r
         };
         let call = |arguments: &str| ToolCall {
+            namespace: None,
             id: "tc1".into(),
             name: "do_thing".into(),
             arguments: arguments.into(),
@@ -6127,6 +6145,7 @@ mod tests {
         };
         let complete_tools = ctx(ConversationItem::assistant_tool_calls(vec![
             ToolCall {
+                namespace: None,
                 id: "tc1".into(),
                 name: "do_thing".into(),
                 arguments: "{\"x\": 1}".into(),
@@ -6827,6 +6846,7 @@ mod tests {
     #[test]
     fn codex_raw_replacement_indexes_follow_flattened_assistant_items() {
         let assistant = ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: Arc::<str>::from("call_1"),
             name: "exec".to_owned(),
             arguments: Arc::<str>::from("{}"),

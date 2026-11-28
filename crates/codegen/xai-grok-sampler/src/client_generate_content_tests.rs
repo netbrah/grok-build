@@ -63,6 +63,7 @@ fn history() -> Vec<ConversationItem> {
         ConversationItem::user("go"),
         signed_reasoning("earlier thought", "SIG_OLD"),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call_1".into(),
             name: "lookup".into(),
             arguments: r#"{"q":"a"}"#.into(),

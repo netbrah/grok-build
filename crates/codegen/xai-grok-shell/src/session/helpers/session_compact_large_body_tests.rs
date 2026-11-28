@@ -105,6 +105,7 @@ async fn responses_large_tool_result_images_fit_transport_limit() {
     for (index, marker) in MARKERS.iter().enumerate() {
         let call_id = format!("call-{index}");
         source.push(ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: call_id.as_str().into(),
             name: "read_file".into(),
             arguments: format!(r#"{{"target_file":"image-{index}.png"}}"#).into(),

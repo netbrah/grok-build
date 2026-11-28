@@ -7451,6 +7451,7 @@ mod tests {
         let mut ordinary_call = Item::assistant("checking the account");
         if let Item::Assistant(assistant) = &mut ordinary_call {
             assistant.tool_calls.push(k0_types::ToolCall {
+                namespace: None,
                 id: "client_k0".into(),
                 name: "lookup".into(),
                 arguments: "{\"query\":\"account\"}".into(),

@@ -948,6 +948,7 @@ async fn family_switch_responses_target_skips_compact_and_preserves_history() {
                     .into(),
                 ),
                 ConversationItem::assistant_tool_calls(vec![xai_grok_sampling_types::ToolCall {
+                    namespace: None,
                     id: std::sync::Arc::<str>::from("call_xai_minted_id"),
                     name: "run_terminal_command".to_string(),
                     arguments: std::sync::Arc::<str>::from(r#"{"command":"ls"}"#),
@@ -1283,6 +1284,7 @@ async fn family_switch_compacts_lossy_with_new_model() {
                     .into(),
                 ),
                 ConversationItem::assistant_tool_calls(vec![xai_grok_sampling_types::ToolCall {
+                    namespace: None,
                     id: std::sync::Arc::<str>::from("call_xai_minted_id"),
                     name: "run_terminal_command".to_string(),
                     arguments: std::sync::Arc::<str>::from(r#"{"command":"ls"}"#),
@@ -1463,6 +1465,7 @@ async fn e2e_auto_compact_413_steps_ladder_then_sticky_size_suppress() {
                 ConversationItem::system("sys"),
                 ConversationItem::user("hello"),
                 ConversationItem::assistant_tool_calls(vec![xai_grok_sampling_types::ToolCall {
+                    namespace: None,
                     id: std::sync::Arc::<str>::from("call_1"),
                     name: "run_terminal_command".to_string(),
                     arguments: std::sync::Arc::<str>::from(r#"{"command":"ls"}"#),

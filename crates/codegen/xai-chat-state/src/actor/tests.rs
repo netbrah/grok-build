@@ -1862,6 +1862,7 @@ async fn build_request_repairs_dangling_tool_calls() {
         ConversationItem::system("sys"),
         ConversationItem::user("do something"),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call_1".into(),
             name: "my_tool".to_string(),
             arguments: "{}".into(),
@@ -2020,11 +2021,13 @@ async fn build_request_with_multiple_tool_calls_and_results() {
         ConversationItem::user("do things"),
         ConversationItem::assistant_tool_calls(vec![
             ToolCall {
+                namespace: None,
                 id: "call_1".into(),
                 name: "tool_a".to_string(),
                 arguments: "{}".into(),
             },
             ToolCall {
+                namespace: None,
                 id: "call_2".into(),
                 name: "tool_b".to_string(),
                 arguments: "{}".into(),
@@ -2077,16 +2080,19 @@ async fn parallel_tool_calls_accept_first_reject_second_skip_third() {
             content: "I'll read the file, fix it, and run tests.".into(),
             tool_calls: vec![
                 ToolCall {
+                    namespace: None,
                     id: "call_1".into(),
                     name: "read_file".to_string(),
                     arguments: r#"{"target_file":"src/main.rs"}"#.into(),
                 },
                 ToolCall {
+                    namespace: None,
                     id: "call_2".into(),
                     name: "edit_file".to_string(),
                     arguments: r#"{"target_file":"src/main.rs","new_string":"fixed"}"#.into(),
                 },
                 ToolCall {
+                    namespace: None,
                     id: "call_3".into(),
                     name: "run_terminal_cmd".to_string(),
                     arguments: r#"{"command":"cargo test"}"#.into(),
@@ -2222,16 +2228,19 @@ async fn parallel_tool_calls_with_rejection_has_no_dangling_calls() {
     h.handle
         .push_assistant_response(ConversationItem::assistant_tool_calls(vec![
             ToolCall {
+                namespace: None,
                 id: "call_1".into(),
                 name: "read_file".to_string(),
                 arguments: "{}".into(),
             },
             ToolCall {
+                namespace: None,
                 id: "call_2".into(),
                 name: "edit_file".to_string(),
                 arguments: "{}".into(),
             },
             ToolCall {
+                namespace: None,
                 id: "call_3".into(),
                 name: "run_terminal_cmd".to_string(),
                 arguments: "{}".into(),
@@ -2301,16 +2310,19 @@ async fn parallel_tool_calls_with_rejection_persists_all_items() {
     h.handle
         .push_assistant_response(ConversationItem::assistant_tool_calls(vec![
             ToolCall {
+                namespace: None,
                 id: "call_1".into(),
                 name: "read_file".to_string(),
                 arguments: "{}".into(),
             },
             ToolCall {
+                namespace: None,
                 id: "call_2".into(),
                 name: "edit_file".to_string(),
                 arguments: "{}".into(),
             },
             ToolCall {
+                namespace: None,
                 id: "call_3".into(),
                 name: "run_terminal_cmd".to_string(),
                 arguments: "{}".into(),
@@ -2360,16 +2372,19 @@ async fn dangling_tool_calls_after_crash_are_repaired_on_load() {
             content: std::sync::Arc::<str>::from(""),
             tool_calls: vec![
                 ToolCall {
+                    namespace: None,
                     id: "call_1".into(),
                     name: "read_file".to_string(),
                     arguments: r#"{"target_file":"src/main.rs"}"#.into(),
                 },
                 ToolCall {
+                    namespace: None,
                     id: "call_2".into(),
                     name: "edit_file".to_string(),
                     arguments: r#"{"target_file":"src/main.rs","new_string":"fixed"}"#.into(),
                 },
                 ToolCall {
+                    namespace: None,
                     id: "call_3".into(),
                     name: "run_terminal_cmd".to_string(),
                     arguments: r#"{"command":"cargo test"}"#.into(),
@@ -2471,11 +2486,13 @@ async fn dangling_tool_calls_repair_is_consistent_between_state_and_request() {
         ConversationItem::user("do stuff"),
         ConversationItem::assistant_tool_calls(vec![
             ToolCall {
+                namespace: None,
                 id: "call_1".into(),
                 name: "read_file".to_string(),
                 arguments: "{}".into(),
             },
             ToolCall {
+                namespace: None,
                 id: "call_2".into(),
                 name: "edit_file".to_string(),
                 arguments: "{}".into(),
@@ -2520,16 +2537,19 @@ async fn all_tool_calls_dangling_after_crash() {
         ConversationItem::user("do everything"),
         ConversationItem::assistant_tool_calls(vec![
             ToolCall {
+                namespace: None,
                 id: "call_1".into(),
                 name: "read_file".to_string(),
                 arguments: "{}".into(),
             },
             ToolCall {
+                namespace: None,
                 id: "call_2".into(),
                 name: "edit_file".to_string(),
                 arguments: "{}".into(),
             },
             ToolCall {
+                namespace: None,
                 id: "call_3".into(),
                 name: "run_terminal_cmd".to_string(),
                 arguments: "{}".into(),
@@ -2608,16 +2628,19 @@ async fn live_cancel_before_any_tool_execution_repairs_on_next_user_message() {
     h.handle
         .push_assistant_response(ConversationItem::assistant_tool_calls(vec![
             ToolCall {
+                namespace: None,
                 id: "call_1".into(),
                 name: "read_file".to_string(),
                 arguments: r#"{"target_file":"src/main.rs"}"#.into(),
             },
             ToolCall {
+                namespace: None,
                 id: "call_2".into(),
                 name: "edit_file".to_string(),
                 arguments: "{}".into(),
             },
             ToolCall {
+                namespace: None,
                 id: "call_3".into(),
                 name: "run_terminal_cmd".to_string(),
                 arguments: r#"{"command":"cargo test"}"#.into(),
@@ -2706,16 +2729,19 @@ async fn live_cancel_after_partial_tool_results_repairs_remaining() {
     h.handle
         .push_assistant_response(ConversationItem::assistant_tool_calls(vec![
             ToolCall {
+                namespace: None,
                 id: "call_1".into(),
                 name: "read_file".to_string(),
                 arguments: "{}".into(),
             },
             ToolCall {
+                namespace: None,
                 id: "call_2".into(),
                 name: "edit_file".to_string(),
                 arguments: "{}".into(),
             },
             ToolCall {
+                namespace: None,
                 id: "call_3".into(),
                 name: "run_terminal_cmd".to_string(),
                 arguments: "{}".into(),
@@ -2829,6 +2855,7 @@ async fn harness_trace_items_ride_own_turn_not_the_live_capture() {
     // into the main turn capture — it rides its own harness trace turn.
     h.handle.append_harness_trace_items(vec![
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "verifier-1".into(),
             name: "spawn_subagent".into(),
             arguments: "{}".into(),
@@ -2890,6 +2917,7 @@ async fn harness_trace_recorded_before_capture_seals_into_own_turn() {
     // (the goal planner runs during setup_goal, ahead of begin_turn_capture).
     h.handle.append_harness_trace_items(vec![
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "planner-1".into(),
             name: "spawn_subagent".into(),
             arguments: "{}".into(),
@@ -2943,6 +2971,7 @@ async fn harness_trace_turns_separate_per_flush_and_drain_clears() {
     let pair = |id: &str| {
         vec![
             ConversationItem::assistant_tool_calls(vec![ToolCall {
+                namespace: None,
                 id: id.into(),
                 name: "spawn_subagent".into(),
                 arguments: "{}".into(),
@@ -3137,6 +3166,7 @@ async fn turn_capture_survives_integrity_repair_prefix_shrink() {
     // Prefix holds three removable duplicate ToolResults, one per tool call.
     // Dedup keeps the last result per id, shrinking the prefix by three when repair runs.
     let call = |id: &'static str| ToolCall {
+        namespace: None,
         id: id.into(),
         name: "t".into(),
         arguments: "{}".into(),
@@ -3298,6 +3328,7 @@ async fn has_dangling_tool_calls_reflects_unanswered_calls() {
     // stays dangling (mirrors a turn parked mid-tool / on a permission prompt).
     h.handle
         .push_assistant_response(ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call_1".into(),
             name: "my_tool".to_string(),
             arguments: "{}".into(),
@@ -3514,6 +3545,7 @@ async fn get_trailing_assistant_report_stops_at_tool_boundary() {
         .push_assistant_response(ConversationItem::assistant("pre-tool commentary"));
     h.handle
         .push_assistant_response(ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call_1".into(),
             name: "my_tool".to_string(),
             arguments: "{}".into(),
@@ -3774,6 +3806,7 @@ async fn get_trailing_assistant_report_joins_into_a_tool_calling_tail() {
         .push_user_message(ConversationItem::length_continue_reminder("continue"));
     // The continuation finishes the sentence and then calls a tool.
     let mut tail = ConversationItem::assistant_tool_calls(vec![ToolCall {
+        namespace: None,
         id: "call_1".into(),
         name: "my_tool".to_string(),
         arguments: "{}".into(),
@@ -3816,6 +3849,7 @@ async fn get_trailing_assistant_report_survives_trailing_tool_results() {
         .push_assistant_response(ConversationItem::assistant("commentary then stop"));
     h.handle
         .push_assistant_response(ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call_1".into(),
             name: "my_tool".to_string(),
             arguments: "{}".into(),
@@ -5298,6 +5332,7 @@ async fn build_request_budgets_tool_images_on_request_copy_only() {
     );
     let source = vec![
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call-1".into(),
             name: "read_file".into(),
             arguments: r#"{"target_file":"image.png"}"#.into(),
@@ -5556,6 +5591,7 @@ async fn repair_history_command_strips_orphan_and_persists() {
         // ← assistant owning call_LOST is missing (skipped corrupt line)
         ConversationItem::tool_result("call_LOST", "orphaned"),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call_OK".into(),
             name: "read_file".to_string(),
             arguments: "{}".into(),
@@ -6168,6 +6204,7 @@ async fn repair_history_does_not_answer_a_discovery_pair_with_a_synthetic_result
     let h = TestHarness::with_conversation(vec![
         ConversationItem::user("q"),
         ConversationItem::assistant_tool_calls(vec![xai_grok_sampling_types::ToolCall {
+            namespace: None,
             id: "call_1".into(),
             name: "search".to_string(),
             arguments: "{}".into(),
@@ -7290,6 +7327,7 @@ async fn bound_build_preserves_legacy_bytes_and_builder_effects() {
                 let mut legacy = TestHarness::with_config(bound_build_items(), row.config.clone());
                 let pending = ConversationItem::assistant_tool_calls(vec![
                     xai_grok_sampling_types::ToolCall {
+                        namespace: None,
                         id: "bound-dangling".into(),
                         name: "zebra_builtin".into(),
                         arguments: "{}".into(),
@@ -10621,6 +10659,7 @@ async fn native_history_bound_builder_maps_retained_and_request_only_effects() {
         let mut items = bound_build_items();
         items.push(ConversationItem::assistant_tool_calls(vec![
             xai_grok_sampling_types::ToolCall {
+                namespace: None,
                 id: "durable-sentinel-call".into(),
                 name: "read_file".into(),
                 arguments: "{}".into(),
@@ -10754,6 +10793,7 @@ async fn native_history_actor_missing_entry_refuses_before_integrity_effects() {
     };
     actor.state.conversation = vec![ConversationItem::assistant_tool_calls(vec![
         xai_grok_sampling_types::ToolCall {
+            namespace: None,
             id: "unpaired-before-refusal".into(),
             name: "read_file".into(),
             arguments: "{}".into(),
@@ -11788,6 +11828,7 @@ fn s3l_output_items(attempt: &s3l_history::NativeAttemptEvidence) -> Vec<Convers
             } else if raw["type"] == "tool_use" {
                 ConversationItem::assistant_tool_calls(vec![
                     xai_grok_sampling_types::conversation::ToolCall {
+                        namespace: None,
                         id: raw["id"].as_str().unwrap().into(),
                         name: raw["name"].as_str().unwrap().into(),
                         arguments: raw["input"].to_string().into(),

@@ -9,6 +9,159 @@ use crate::tool_overrides::*;
 use assert_matches::assert_matches;
 
 #[test]
+fn function_call_namespace_survives_capture_storage_and_replay() {
+    for (name, namespace) in [
+        ("lookup_shipping_eta", Some("functions")),
+        ("deploy", Some("ops")),
+        ("a__b", None),
+        ("lookup_shipping_eta", Some("")),
+    ] {
+        let mut function = serde_json::json!({
+            "type": "function_call", "call_id": "call_namespace",
+            "name": name, "arguments": "{}"
+        });
+        if let Some(namespace) = namespace {
+            function["namespace"] = serde_json::json!(namespace);
+        }
+        let definition = serde_json::json!({
+            "type": "function", "name": name, "parameters": {"type": "object"}, "defer_loading": true
+        });
+        let loaded_definition = if namespace == Some("ops") {
+            serde_json::json!({"type": "namespace", "name": "ops", "description": "deployment operations", "tools": [definition]})
+        } else {
+            definition
+        };
+        let mut output = Vec::new();
+        if namespace.is_some() {
+            output.extend([
+                serde_json::json!({"type": "tool_search_call", "id": "tsc_namespace", "call_id": "search_namespace",
+                    "execution": "client", "status": "completed", "arguments": {"query": name}}),
+                serde_json::json!({"type": "tool_search_output", "id": "tso_namespace", "call_id": "search_namespace",
+                    "execution": "client", "status": "completed", "tools": [loaded_definition.clone()]}),
+            ]);
+        }
+        output.push(function.clone());
+        let response: rs::Response = serde_json::from_value(serde_json::json!({
+            "id": "resp_namespace", "created_at": 0, "model": "gpt-5.6-sol",
+            "object": "response", "status": "completed", "output": output
+        }))
+        .unwrap();
+        let mut items = response_to_conversation_items(response).unwrap();
+        items.push(ConversationItem::tool_result("call_namespace", "ok"));
+        let saved = serde_json::to_vec(&items).unwrap();
+        let resumed: Vec<ConversationItem> = serde_json::from_slice(&saved).unwrap();
+        let mut request = ConversationRequest::from_items(resumed).with_model("gpt-5.6-sol");
+        if namespace.is_none() {
+            request.tools.push(ToolSpec {
+                name: name.into(),
+                description: None,
+                parameters: serde_json::json!({"type": "object"}),
+                exposure: ToolExposure::Immediate,
+            });
+        }
+        let encoded: rs::CreateResponse = (&request).into();
+        let mut body = serde_json::to_value(encoded).unwrap();
+        for replacement in request.raw_responses_input_replacements(ResponsesReplayDialect::Codex) {
+            body["input"][replacement.input_item_index] = replacement.value;
+        }
+        let replay = body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["type"] == "function_call")
+            .unwrap();
+        assert_eq!(
+            replay, &function,
+            "provider namespace must survive the encoded replay"
+        );
+        if namespace.is_some() {
+            assert_eq!(body["input"][1]["type"], "tool_search_output");
+            assert_eq!(body["input"][1]["tools"][0], loaded_definition);
+        }
+        assert_eq!(serde_json::to_vec(&request.items).unwrap(), saved);
+    }
+}
+
+#[test]
+fn old_stored_function_call_does_not_infer_namespace_from_name() {
+    let old = serde_json::json!({"id": "old_call", "name": "a__b", "arguments": "{}"});
+    let call: ToolCall = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&call).unwrap(), old);
+    let request = ConversationRequest::from_items(vec![
+        ConversationItem::assistant_tool_calls(vec![call]),
+        ConversationItem::tool_result("old_call", "ok"),
+    ]);
+    let encoded: rs::CreateResponse = (&request).into();
+    let body = serde_json::to_value(encoded).unwrap();
+    assert!(body["input"][0].get("namespace").is_none());
+    assert_eq!(body["input"][0]["name"], "a__b");
+}
+
+#[test]
+fn function_call_namespace_is_wire_specific_without_rewriting_switch_history() {
+    use super::projection::{Boundary, TargetRoute, project_switch_history};
+    let items: Vec<ConversationItem> = serde_json::from_value(serde_json::json!([
+        {"type": "assistant", "content": "", "tool_calls": [
+            {"id": "call_switch", "name": "deploy", "arguments": "{}", "namespace": "ops"}
+        ]},
+        {"type": "tool_result", "tool_call_id": "call_switch", "content": "ok", "is_error": false}
+    ]))
+    .unwrap();
+    let saved = serde_json::to_vec(&items).unwrap();
+    let route = TargetRoute::new(
+        crate::ApiBackend::Messages,
+        Boundary::Vertex,
+        SearchAdmission::for_row(false, &[] as &[ToolSpec]),
+    );
+    let projected =
+        project_switch_history(&items, "claude-opus-5.5", Boundary::Vertex, None, &route);
+    assert_eq!(serde_json::to_vec(&projected.items).unwrap(), saved);
+    let request = ConversationRequest::from_items(projected.items)
+        .with_model("claude-opus-5.5")
+        .with_tools(vec![ToolSpec {
+            name: "deploy".into(),
+            description: None,
+            parameters: serde_json::json!({"type": "object"}),
+            exposure: ToolExposure::Immediate,
+        }]);
+    let messages = serde_json::to_value(build_messages_request(&request)).unwrap();
+    let call = messages["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["content"].as_array().unwrap())
+        .find(|block| block["type"] == "tool_use")
+        .unwrap();
+    assert_eq!(call["type"], "tool_use");
+    assert_eq!(call["name"], "deploy");
+    assert!(call.get("namespace").is_none());
+    let chat: ChatCompletionRequest = request.clone().into();
+    let chat = serde_json::to_value(chat).unwrap();
+    assert_eq!(
+        chat["messages"][0]["tool_calls"][0]["function"],
+        serde_json::json!({"name": "deploy", "arguments": "{}"})
+    );
+    let gemini = serde_json::to_value(build_generate_content_request(&request)).unwrap();
+    let call = gemini["contents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|content| content["parts"].as_array().unwrap())
+        .find_map(|part| part.get("functionCall"))
+        .unwrap();
+    assert_eq!(
+        call,
+        &serde_json::json!({"id": "call_switch", "name": "deploy", "args": {}})
+    );
+    let responses: rs::CreateResponse = (&request).into();
+    assert_eq!(
+        serde_json::to_value(responses).unwrap()["input"][0]["namespace"],
+        "ops"
+    );
+    assert_eq!(serde_json::to_vec(&request.items).unwrap(), saved);
+}
+
+#[test]
 fn test_conversation_request_to_responses_api() {
     let req = ConversationRequest::from_items(vec![
         ConversationItem::system("System prompt"),
@@ -1447,6 +1600,7 @@ fn test_tool_calls_to_responses_api() {
         ConversationItem::system("System"),
         ConversationItem::user("User"),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call_1".into(),
             name: "bash".to_string(),
             arguments: r#"{"command": "ls"}"#.into(),
@@ -1479,6 +1633,7 @@ fn test_tool_result_to_responses_api() {
         ConversationItem::system("System"),
         ConversationItem::user("User"),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call_1".into(),
             name: "bash".to_string(),
             arguments: r#"{"command": "ls"}"#.into(),
@@ -1518,11 +1673,13 @@ fn test_multiple_tool_results_to_responses_api() {
         ConversationItem::user("Run these commands"),
         ConversationItem::assistant_tool_calls(vec![
             ToolCall {
+                namespace: None,
                 id: "call_1".into(),
                 name: "bash".to_string(),
                 arguments: r#"{"command": "ls"}"#.into(),
             },
             ToolCall {
+                namespace: None,
                 id: "call_2".into(),
                 name: "bash".to_string(),
                 arguments: r#"{"command": "pwd"}"#.into(),
@@ -1921,6 +2078,7 @@ fn test_malformed_tool_arguments_sanitized_in_responses_api() {
     let bad_args = r#"{"file_path": "/testbed/cxx_polynomial/include/emsr/remez.h", "old_string": "", new_string": "x"}"#;
 
     let tool_call = ToolCall {
+        namespace: None,
         id: "call_bad".into(),
         name: "search_replace".to_string(),
         arguments: bad_args.into(),
@@ -2106,6 +2264,7 @@ fn test_tool_result_with_images_to_responses_api() {
         ConversationItem::system("System"),
         ConversationItem::user("Read this image"),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call_1".into(),
             name: "read_file".to_string(),
             arguments: r#"{"target_file": "photo.png"}"#.into(),
@@ -2158,6 +2317,7 @@ fn test_tool_result_without_images_stays_text() {
     let req = ConversationRequest::from_items(vec![
         ConversationItem::user("Run ls"),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call_1".into(),
             name: "bash".to_string(),
             arguments: r#"{"command": "ls"}"#.into(),
@@ -2189,6 +2349,7 @@ fn lowered_tool_result_output(item: ConversationItem) -> rs::FunctionCallOutput 
     let req = ConversationRequest::from_items(vec![
         ConversationItem::user("Read this image"),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call_1".into(),
             name: "read_file".to_string(),
             arguments: r#"{"target_file": "photo.png"}"#.into(),
@@ -2887,6 +3048,7 @@ fn empty_content_assistant_with_tool_calls_and_reasoning() {
         ConversationItem::Assistant(AssistantItem {
             content: Arc::<str>::from(""),
             tool_calls: vec![ToolCall {
+                namespace: None,
                 id: Arc::<str>::from("call_1"),
                 name: "read_file".to_string(),
                 arguments: Arc::<str>::from("{}"),

@@ -1544,6 +1544,7 @@ async fn side_question_trims_reasoning_orphaned_by_mid_turn_truncation() {
                 ConversationItem::Assistant(AssistantItem {
                     content: String::new().into(),
                     tool_calls: vec![ToolCall {
+                        namespace: None,
                         id: "tc1".into(),
                         name: "read_file".into(),
                         arguments: "{}".into(),

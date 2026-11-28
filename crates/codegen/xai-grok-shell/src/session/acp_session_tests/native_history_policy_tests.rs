@@ -10698,6 +10698,7 @@ async fn native_history_durable_and_send_boundaries_remain_distinct() {
             let mut history = session.actor.chat_state_handle.get_conversation().await;
             history.push(ConversationItem::assistant_tool_calls(vec![
                 xai_grok_sampling_types::ToolCall {
+                    namespace: None,
                     id: "S3-durable-sentinel".into(),
                     name: "read_file".into(),
                     arguments: "{}".into(),

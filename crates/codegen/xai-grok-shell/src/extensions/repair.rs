@@ -183,6 +183,7 @@ mod tests {
             ConversationItem::user("prompt"),
             ConversationItem::tool_result("call_LOST", "orphaned result"),
             ConversationItem::assistant_tool_calls(vec![ToolCall {
+                namespace: None,
                 id: "call_OK".into(),
                 name: "read_file".to_string(),
                 arguments: "{}".into(),

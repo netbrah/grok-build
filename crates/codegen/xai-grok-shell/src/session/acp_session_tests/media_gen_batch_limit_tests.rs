@@ -175,6 +175,7 @@ async fn over_cap_report_classifies_modest_vs_egregious() {
             let over = DEFAULT_MAX_PARALLEL_IMAGE_GEN + 1;
             let calls: Vec<xai_grok_sampling_types::ToolCall> = (0..over)
                 .map(|i| xai_grok_sampling_types::ToolCall {
+                    namespace: None,
                     id: format!("img_{i}").into(),
                     name: "image_gen".into(),
                     arguments: "{}".into(),
@@ -193,6 +194,7 @@ async fn over_cap_report_classifies_modest_vs_egregious() {
             let spam: Vec<xai_grok_sampling_types::ToolCall> = (0..DEFAULT_MAX_PARALLEL_IMAGE_GEN
                 * 2)
                 .map(|i| xai_grok_sampling_types::ToolCall {
+                    namespace: None,
                     id: format!("spam_{i}").into(),
                     name: "image_gen".into(),
                     arguments: "{}".into(),
@@ -204,6 +206,7 @@ async fn over_cap_report_classifies_modest_vs_egregious() {
 
             let under: Vec<xai_grok_sampling_types::ToolCall> = (0..DEFAULT_MAX_PARALLEL_IMAGE_GEN)
                 .map(|i| xai_grok_sampling_types::ToolCall {
+                    namespace: None,
                     id: format!("ok_{i}").into(),
                     name: "image_gen".into(),
                     arguments: "{}".into(),

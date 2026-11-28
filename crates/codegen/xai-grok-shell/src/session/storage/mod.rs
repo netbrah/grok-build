@@ -577,6 +577,7 @@ pub(crate) mod chat_rebuild {
 
             self.tool_args.insert(id.clone(), args.clone());
             self.agent_tool_calls.push(ToolCall {
+                namespace: None,
                 id: std::sync::Arc::<str>::from(id),
                 name: tc.title.clone(),
                 arguments: std::sync::Arc::<str>::from(args),

@@ -7363,6 +7363,7 @@ mod tests {
     fn repair_dangling_tool_calls_is_transparent_to_a_discovery_pair() {
         let mut items = vec![
             ConversationItem::assistant_tool_calls(vec![ToolCall {
+                namespace: None,
                 id: "call_real".into(),
                 name: "read_file".into(),
                 arguments: "{}".into(),

@@ -38,6 +38,7 @@ impl From<ChatRequestMessage> for ConversationItem {
                     .tool_calls
                     .into_iter()
                     .map(|tc| ToolCall {
+                        namespace: None,
                         id: Arc::<str>::from(tc.id.unwrap_or_default()),
                         name: tc.function.name,
                         arguments: Arc::<str>::from(tc.function.arguments),
@@ -257,6 +258,7 @@ impl From<ChatResponseMessage> for ConversationItem {
             .tool_calls
             .into_iter()
             .map(|tc| ToolCall {
+                namespace: None,
                 id: Arc::<str>::from(tc.id),
                 name: tc.function.name,
                 arguments: Arc::<str>::from(tc.function.arguments),

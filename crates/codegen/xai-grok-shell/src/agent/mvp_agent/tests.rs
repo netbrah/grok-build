@@ -380,6 +380,7 @@ fn harness_pair(id: &str) -> Vec<xai_grok_sampling_types::conversation::Conversa
     use xai_grok_sampling_types::conversation::ConversationItem;
     vec![
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: id.into(),
             name: "task".into(),
             arguments: "{}".into(),

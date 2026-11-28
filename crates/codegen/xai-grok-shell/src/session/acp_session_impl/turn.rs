@@ -4504,6 +4504,7 @@ mod identical_tool_call_run_tests {
     #[test]
     fn step_signature_ignores_key_order_and_call_order() {
         let call = |name: &str, args: &str| xai_grok_sampling_types::conversation::ToolCall {
+            namespace: None,
             id: "id".into(),
             name: name.to_string(),
             arguments: args.into(),
@@ -4839,6 +4840,7 @@ mod last_sample_span_tests {
         };
         if with_tool_call && let Some(a) = response.assistant_mut() {
             a.tool_calls.push(ToolCall {
+                namespace: None,
                 id: "call-1".into(),
                 name: "bash".to_string(),
                 arguments: "{}".into(),

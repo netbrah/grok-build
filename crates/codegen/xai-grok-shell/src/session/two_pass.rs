@@ -292,6 +292,7 @@ mod tests {
         let mut assistant = ConversationItem::assistant("call");
         if let ConversationItem::Assistant(a) = &mut assistant {
             a.tool_calls.push(ToolCall {
+                namespace: None,
                 id: "tc1".into(),
                 name: "bash".into(),
                 arguments: "{}".into(),

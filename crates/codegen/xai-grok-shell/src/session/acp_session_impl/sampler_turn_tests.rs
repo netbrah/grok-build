@@ -5238,6 +5238,7 @@ async fn messages_server_search_withholds_bridge_identities() {
                 request.items.extend([
                     ConversationItem::assistant_tool_calls(vec![
                         xai_grok_sampling_types::ToolCall {
+                            namespace: None,
                             id: "historic-bridge".into(),
                             name: "bridge__discover".into(),
                             arguments: "{\"query\":\"lookup\"}".into(),
@@ -7871,6 +7872,7 @@ fn a6_ordinary_history() -> Vec<ConversationItem> {
         let mut assistant = ConversationItem::assistant("");
         if let ConversationItem::Assistant(message) = &mut assistant {
             message.tool_calls = vec![xai_grok_sampling_types::ToolCall {
+                namespace: None,
                 id: id.into(),
                 name: name.into(),
                 arguments: args.to_string().into(),
@@ -7974,6 +7976,7 @@ async fn bridge_cutover_preserves_prose_history_and_dispatch() {
         let mut unavailable_call = ConversationItem::assistant("");
         if let ConversationItem::Assistant(message) = &mut unavailable_call {
             message.tool_calls = vec![xai_grok_sampling_types::ToolCall {
+                namespace: None,
                 id: "a6-unavailable".into(),
                 name: "missing__tool".into(),
                 arguments: "{}".into(),

@@ -1503,6 +1503,7 @@ fn verbatim_fork_falls_back_to_summary_on_incomplete_tail() {
             ConversationItem::Assistant(AssistantItem {
                 content: String::new().into(),
                 tool_calls: vec![ToolCall {
+                    namespace: None,
                     id: "tc1".into(),
                     name: "bash".into(),
                     arguments: "{}".into(),

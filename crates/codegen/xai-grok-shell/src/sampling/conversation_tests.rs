@@ -51,6 +51,7 @@ fn fork_filter_consecutive_users_with_tool_calls() {
         ConversationItem::Assistant(AssistantItem {
             content: String::new().into(),
             tool_calls: vec![ToolCall {
+                namespace: None,
                 id: "tc1".into(),
                 name: "bash".into(),
                 arguments: "{}".into(),
@@ -78,6 +79,7 @@ fn fork_filter_preserves_complete_tool_turn() {
         ConversationItem::Assistant(AssistantItem {
             content: String::new().into(),
             tool_calls: vec![ToolCall {
+                namespace: None,
                 id: "tc1".into(),
                 name: "bash".into(),
                 arguments: "{}".into(),
@@ -102,6 +104,7 @@ fn fork_filter_strips_incomplete_tool_turn() {
         ConversationItem::Assistant(AssistantItem {
             content: String::new().into(),
             tool_calls: vec![ToolCall {
+                namespace: None,
                 id: "tc1".into(),
                 name: "bash".into(),
                 arguments: "{}".into(),
@@ -157,11 +160,13 @@ fn fork_filter_keeps_multi_tool_turn_with_reasoning_between_results() {
             content: String::new().into(),
             tool_calls: vec![
                 ToolCall {
+                    namespace: None,
                     id: "tc1".into(),
                     name: "bash".into(),
                     arguments: "{}".into(),
                 },
                 ToolCall {
+                    namespace: None,
                     id: "tc2".into(),
                     name: "grep".into(),
                     arguments: "{}".into(),
@@ -232,6 +237,7 @@ fn fork_filter_keeps_a_turn_that_has_a_discovery_pair_inside_its_result_run() {
         ConversationItem::system("sys"),
         ConversationItem::user("find the crm tools"),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call_1".into(),
             name: "read_file".to_string(),
             arguments: "{}".into(),
@@ -279,6 +285,7 @@ fn fork_filter_keeps_a_turn_that_has_a_discovery_pair_inside_its_result_run() {
         ConversationItem::system("sys"),
         ConversationItem::user("q"),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call_2".into(),
             name: "read_file".to_string(),
             arguments: "{}".into(),
@@ -531,6 +538,7 @@ fn gate_pair_shapes() -> Vec<(&'static str, Vec<xai_grok_sampling_types::Convers
                 ConversationItem::system("sys"),
                 ConversationItem::user("find the crm tools"),
                 ConversationItem::assistant_tool_calls(vec![ToolCall {
+                    namespace: None,
                     id: "call_gate_1".into(),
                     name: "read_file".to_string(),
                     arguments: "{}".into(),

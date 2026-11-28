@@ -148,6 +148,7 @@ fn image_compaction_history() -> Vec<ConversationItem> {
             },
         ]),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call-image-sentinel".into(),
             name: "read_file".into(),
             arguments: r#"{"target_file":"image.png"}"#.into(),

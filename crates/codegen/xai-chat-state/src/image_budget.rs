@@ -357,6 +357,7 @@ mod tests {
                 data_image('U', 500),
             ]),
             ConversationItem::assistant_tool_calls(vec![ToolCall {
+                namespace: None,
                 id: "call-1".into(),
                 name: "read_file".into(),
                 arguments: r#"{"target_file":"image.png"}"#.into(),
@@ -375,6 +376,7 @@ mod tests {
             ),
             ConversationItem::user_with_parts(vec![data_image('N', 500)]),
             ConversationItem::assistant_tool_calls(vec![ToolCall {
+                namespace: None,
                 id: "call-2".into(),
                 name: "read_file".into(),
                 arguments: r#"{"target_file":"new.png"}"#.into(),

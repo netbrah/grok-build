@@ -992,6 +992,7 @@ mod tests {
         ConversationItem::Assistant(AssistantItem {
             content: "".into(),
             tool_calls: vec![xai_grok_sampling_types::ToolCall {
+                namespace: None,
                 id: "call_1".into(),
                 name: "read_file".to_string(),
                 arguments: "{\"target_file\":\"x\"}".into(),
