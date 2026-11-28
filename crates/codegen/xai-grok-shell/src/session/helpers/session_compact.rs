@@ -17,6 +17,14 @@ pub use xai_chat_state::compaction_utils::{
     extract_messages_since_last_user, extract_real_user_queries, is_synthetic_extracted_query,
 };
 
+/// Declarations and admission selected from one captured compaction row.
+#[derive(Clone, Default)]
+pub(crate) struct CompactionToolSurface {
+    pub tools: Vec<ToolSpec>,
+    pub hosted_tools: Vec<HostedTool>,
+    pub search_admission: Option<xai_grok_sampling_types::SearchAdmission>,
+}
+
 pub(crate) async fn send_compact_messages_request(
     client: &OaiCompatClient,
     request: ConversationRequest,
@@ -523,8 +531,7 @@ pub(crate) async fn generate_session_compact(
         crate::session::helpers::prepared_compaction_history::CompactionHistoryInput,
     >,
     compaction_tool_tokens: u64,
-    tools: Vec<ToolSpec>,
-    hosted_tools: Vec<HostedTool>,
+    tool_surface: CompactionToolSurface,
     client: OaiCompatClient,
     session_id: acp::SessionId,
     sampling_config: &SamplingConfig,
@@ -551,6 +558,11 @@ pub(crate) async fn generate_session_compact(
         );
     }
     let chat_history = prepared_history.items;
+    let CompactionToolSurface {
+        tools,
+        hosted_tools,
+        search_admission,
+    } = tool_surface;
     let num_messages = chat_history.len();
     let wire_tool_choice = match tool_choice {
         crate::util::config::CompactionToolChoice::Auto => ToolChoice::auto(),
@@ -677,6 +689,7 @@ pub(crate) async fn generate_session_compact(
                 tool_choice: (!tools.is_empty()).then_some(conversation_tool_choice),
                 tools,
                 hosted_tools,
+                search_admission,
                 model: Some(sampling_config.model.to_owned()),
                 temperature: Some(1.0),
                 reasoning_effort: sampling_config.reasoning_effort,
@@ -822,6 +835,7 @@ pub(crate) async fn generate_session_compact(
                 // Prefix-cache alignment (see doc comment).
                 tools,
                 hosted_tools,
+                search_admission,
                 model: Some(sampling_config.model.to_owned()),
                 temperature: Some(1.0),
                 reasoning_effort: sampling_config.reasoning_effort,
@@ -913,6 +927,7 @@ pub(crate) async fn generate_session_compact(
                 // Prefix-cache alignment (see doc comment).
                 tools,
                 hosted_tools,
+                search_admission,
                 tool_choice: Some(conversation_tool_choice),
                 model: Some(sampling_config.model.to_owned()),
                 temperature: Some(1.0),

@@ -114,8 +114,7 @@ async fn chat_completions_compaction_extracts_summary_after_reasoning_delta() {
     let output = generate_session_compact(
         chat_history,
         0,
-        vec![],
-        vec![],
+        CompactionToolSurface::default(),
         client,
         acp::SessionId::new("test-session"),
         &config,
@@ -235,8 +234,7 @@ async fn chat_completions_compaction_does_not_panic_on_reasoning_sibling() {
     let result = generate_session_compact(
         chat_history,
         0,
-        vec![],
-        vec![],
+        CompactionToolSurface::default(),
         client,
         acp::SessionId::new("test-session"),
         &config,
@@ -302,8 +300,10 @@ async fn chat_completions_below_trigger_preserves_images_and_tools() {
     generate_session_compact(
         chat_history.clone(),
         0,
-        tools,
-        vec![],
+        CompactionToolSurface {
+            tools,
+            ..Default::default()
+        },
         client,
         acp::SessionId::new("test-session"),
         &config,
@@ -320,8 +320,7 @@ async fn chat_completions_below_trigger_preserves_images_and_tools() {
     generate_session_compact(
         chat_history,
         0,
-        vec![],
-        vec![],
+        CompactionToolSurface::default(),
         client,
         acp::SessionId::new("test-session"),
         &config,
@@ -465,8 +464,11 @@ async fn responses_below_trigger_preserves_images_and_tools() {
     generate_session_compact(
         chat_history.clone(),
         0,
-        tools,
-        hosted,
+        CompactionToolSurface {
+            tools,
+            hosted_tools: hosted,
+            search_admission: None,
+        },
         client,
         acp::SessionId::new("test-session"),
         &config,
@@ -482,8 +484,7 @@ async fn responses_below_trigger_preserves_images_and_tools() {
     generate_session_compact(
         chat_history,
         0,
-        vec![],
-        vec![],
+        CompactionToolSurface::default(),
         client,
         acp::SessionId::new("test-session"),
         &config,
@@ -572,8 +573,7 @@ async fn stalled_compaction_stream_times_out_as_transient() {
     let result = generate_session_compact(
         chat_history,
         0,
-        vec![],
-        vec![],
+        CompactionToolSurface::default(),
         client,
         acp::SessionId::new("test-session"),
         &config,
@@ -659,8 +659,7 @@ async fn completed_then_stalled_stream_errors_no_salvage() {
     let result = generate_session_compact(
         chat_history,
         0,
-        vec![],
-        vec![],
+        CompactionToolSurface::default(),
         client,
         acp::SessionId::new("test-session"),
         &config,
@@ -748,8 +747,7 @@ async fn substantial_partial_errors_no_salvage() {
     let result = generate_session_compact(
         chat_history,
         0,
-        vec![],
-        vec![],
+        CompactionToolSurface::default(),
         client,
         acp::SessionId::new("test-session"),
         &config,
@@ -834,8 +832,7 @@ async fn thin_partial_retries_on_stall() {
     let result = generate_session_compact(
         chat_history,
         0,
-        vec![],
-        vec![],
+        CompactionToolSurface::default(),
         client,
         acp::SessionId::new("test-session"),
         &config,

@@ -1659,9 +1659,8 @@ fn replay_dialect_for(
     }
 }
 
-/// 14-field allowlist for a remote-compaction-v2 request body: everything
-/// else (temperature, max_output_tokens, ...) is stripped before the request
-/// leaves the process.
+/// Remote-compaction-v2 fields, including the trigger's required output budget.
+/// Other generation knobs are omitted.
 fn retain_codex_remote_compaction_v2_request_fields(
     request_body: &mut serde_json::Value,
 ) -> Result<()> {
@@ -1687,6 +1686,7 @@ fn retain_codex_remote_compaction_v2_request_fields(
                 | "store"
                 | "stream"
                 | "client_metadata"
+                | "max_output_tokens"
         )
     });
     body.retain(|key, value| {
@@ -3662,7 +3662,17 @@ impl SamplingClient {
             xai_grok_sampling_types::ResponsesReplayDialect::Codex,
         );
 
+        let max_output_tokens = request
+            .max_output_tokens
+            .or(self.defaults.max_completion_tokens)
+            .unwrap_or(20_000);
+        if include_compaction_trigger && max_output_tokens < 20_000 {
+            return Err(SamplingError::InvalidConfiguration(
+                "Codex compaction_trigger requires max_output_tokens of at least 20000",
+            ));
+        }
         let mut inner: rs::CreateResponse = request.into();
+        inner.max_output_tokens = Some(max_output_tokens);
         inner.instructions = (!instructions.is_empty()).then(|| instructions.to_owned());
         inner.parallel_tool_calls = Some(true);
         if inner.prompt_cache_key.is_none() {
@@ -7925,7 +7935,7 @@ mod tests {
         r####"{"include":["reasoning.encrypted_content","no_inline_citations"],"input":[{"type":"message","role":"system","content":"v3n5 fixed system"},{"type":"message","role":"developer","content":[{"type":"input_text","text":"<multi_agent_mode>Multi-agent mode: explicit_request_only — subagents may be spawned only when the user explicitly requests.</multi_agent_mode>"}]},{"type":"message","role":"user","content":"v3n5 fixed user history"}],"max_output_tokens":128,"model":"gpt-5.6-sol","prompt_cache_key":"","reasoning":{"summary":"concise"},"store":false,"stream":true,"tools":[{"type":"function","name":"v3n5_lookup","parameters":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"],"additionalProperties":false},"description":"Fixed local test tool"}]}"####,
         r####"{"include":["reasoning.encrypted_content","no_inline_citations"],"input":[{"type":"message","role":"system","content":"v3n5 fixed system"},{"type":"message","role":"developer","content":[{"type":"input_text","text":"<multi_agent_mode>Multi-agent mode: explicit_request_only — subagents may be spawned only when the user explicitly requests.</multi_agent_mode>"}]},{"type":"message","role":"user","content":"v3n5 fixed user history"}],"max_output_tokens":128,"model":"gpt-5.6-sol","prompt_cache_key":"v3n5-conv","reasoning":{"summary":"concise"},"store":false,"stream":true,"tools":[{"type":"function","name":"v3n5_lookup","parameters":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"],"additionalProperties":false},"description":"Fixed local test tool"}]}"####,
         r####"{"include":["reasoning.encrypted_content","no_inline_citations"],"input":[{"type":"message","role":"system","content":"v3n5 fixed system"},{"type":"message","role":"developer","content":[{"type":"input_text","text":"<multi_agent_mode>Multi-agent mode: explicit_request_only — subagents may be spawned only when the user explicitly requests.</multi_agent_mode>"}]},{"type":"message","role":"user","content":"v3n5 fixed user history"}],"max_output_tokens":128,"model":"","reasoning":{"summary":"concise"},"store":false,"stream":true,"tools":[{"type":"function","name":"v3n5_lookup","parameters":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"],"additionalProperties":false},"description":"Fixed local test tool"}]}"####,
-        r####"{"include":["reasoning.encrypted_content"],"input":[{"type":"message","role":"developer","content":[{"type":"input_text","text":"<multi_agent_mode>explicit_request_only</multi_agent_mode>"}]},{"type":"message","role":"user","content":"v3n5 fixed user history"},{"type":"compaction_trigger"}],"instructions":"v3n5 fixed compaction instructions","model":"gpt-5.6-sol","parallel_tool_calls":true,"prompt_cache_key":"v3n5-cache-affinity","reasoning":{"summary":"concise"},"store":false,"stream":true,"tools":[{"type":"function","name":"v3n5_lookup","parameters":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"],"additionalProperties":false},"description":"Fixed local test tool"}],"tool_choice":"auto"}"####,
+        r####"{"include":["reasoning.encrypted_content"],"input":[{"type":"message","role":"developer","content":[{"type":"input_text","text":"<multi_agent_mode>explicit_request_only</multi_agent_mode>"}]},{"type":"message","role":"user","content":"v3n5 fixed user history"},{"type":"compaction_trigger"}],"instructions":"v3n5 fixed compaction instructions","max_output_tokens":20000,"model":"gpt-5.6-sol","parallel_tool_calls":true,"prompt_cache_key":"v3n5-cache-affinity","reasoning":{"summary":"concise"},"store":false,"stream":true,"tools":[{"type":"function","name":"v3n5_lookup","parameters":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"],"additionalProperties":false},"description":"Fixed local test tool"}],"tool_choice":"auto"}"####,
         r####"{"model":"claude-opus-5","messages":[{"role":"user","content":[{"type":"text","text":"v3n5 fixed user history","cache_control":{"type":"ephemeral"}}]}],"max_tokens":128,"system":[{"type":"text","text":"v3n5 fixed system","cache_control":{"type":"ephemeral","ttl":"1h"}}],"tools":[{"name":"v3n5_lookup","description":"Fixed local test tool","input_schema":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"],"additionalProperties":false}}],"metadata":{"user_id":"v3n5-metadata-user"}}"####,
         r####"{"model":"claude-opus-5","messages":[{"role":"user","content":[{"type":"text","text":"v3n5 fixed user history","cache_control":{"type":"ephemeral"}}]}],"max_tokens":128,"system":[{"type":"text","text":"v3n5 fixed system","cache_control":{"type":"ephemeral","ttl":"1h"}}],"tools":[{"name":"v3n5_lookup","description":"Fixed local test tool","input_schema":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"],"additionalProperties":false}}],"stream":true,"metadata":{"user_id":"v3n5-metadata-user"}}"####,
     ];
@@ -7971,15 +7981,15 @@ mod tests {
         r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["751"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-configured-conv",""],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
         r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["782"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-configured-conv","v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
         r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["740"],"content-type":["application/json"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-model-override":[""],"x-grok-req-id":[""],"x-grok-session-id":[""]}"####,
-        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["724"],"content-type":["application/json"],"x-codex-beta-features":["remote_compaction_v2"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":[""],"x-grok-session-id":[""]}"####,
-        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["724"],"content-type":["application/json"],"x-codex-beta-features":["remote_compaction_v2"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":[""],"x-grok-session-id":[""],"x-grok-transient-retry":[""],"x-grok-turn-idx":[""]}"####,
-        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["724"],"content-type":["application/json"],"x-codex-beta-features":["remote_compaction_v2"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
-        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["724"],"content-type":["application/json"],"x-codex-beta-features":["remote_compaction_v2"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
-        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["724"],"content-type":["application/json"],"x-codex-beta-features":["remote_compaction_v2"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":[""],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
-        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["724"],"content-type":["application/json"],"x-codex-beta-features":["remote_compaction_v2"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":[""],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
-        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["724"],"content-type":["application/json"],"x-codex-beta-features":["remote_compaction_v2"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
-        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["724"],"content-type":["application/json"],"x-codex-beta-features":["remote_compaction_v2"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-configured-conv",""],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
-        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["724"],"content-type":["application/json"],"x-codex-beta-features":["remote_compaction_v2"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-configured-conv","v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["750"],"content-type":["application/json"],"x-codex-beta-features":["remote_compaction_v2"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":[""],"x-grok-session-id":[""]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["750"],"content-type":["application/json"],"x-codex-beta-features":["remote_compaction_v2"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":[""],"x-grok-session-id":[""],"x-grok-transient-retry":[""],"x-grok-turn-idx":[""]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["750"],"content-type":["application/json"],"x-codex-beta-features":["remote_compaction_v2"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["750"],"content-type":["application/json"],"x-codex-beta-features":["remote_compaction_v2"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["750"],"content-type":["application/json"],"x-codex-beta-features":["remote_compaction_v2"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":[""],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["750"],"content-type":["application/json"],"x-codex-beta-features":["remote_compaction_v2"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":[""],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["750"],"content-type":["application/json"],"x-codex-beta-features":["remote_compaction_v2"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["750"],"content-type":["application/json"],"x-codex-beta-features":["remote_compaction_v2"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-configured-conv",""],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["750"],"content-type":["application/json"],"x-codex-beta-features":["remote_compaction_v2"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-configured-conv","v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
         r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["506"],"content-type":["application/json"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":[""],"x-grok-session-id":[""]}"####,
         r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["506"],"content-type":["application/json"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":[""],"x-grok-session-id":[""],"x-grok-transient-retry":[""],"x-grok-turn-idx":[""]}"####,
         r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["506"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
@@ -8016,7 +8026,7 @@ mod tests {
         r####"{"accept":["text/event-stream"],"content-length":["520"],"content-type":["application/json"],"x-api-key":["v3n5-synthetic-credential"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
         r####"{"accept":["text/event-stream"],"content-length":["520"],"content-type":["application/json"],"x-api-key":["v3n5-synthetic-credential"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-configured-conv",""],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
         r####"{"accept":["text/event-stream"],"content-length":["520"],"content-type":["application/json"],"x-api-key":["v3n5-synthetic-credential"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-configured-conv","v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
-        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["724"],"content-type":["application/json"],"x-codex-beta-features":["remote_compaction_v2"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":[""],"x-grok-session-id":["v3n5-session"]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["750"],"content-type":["application/json"],"x-codex-beta-features":["remote_compaction_v2"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":[""],"x-grok-session-id":["v3n5-session"]}"####,
         r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["768"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-client-version":[""],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
         r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["768"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":[""],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
         r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["768"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-group-id":[""],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
@@ -8410,7 +8420,11 @@ mod tests {
             xai_grok_sampling_types::ConversationItem::user("v3n5 fixed user history"),
         ]);
         request.model = Some(model.to_owned());
-        request.max_output_tokens = Some(128);
+        request.max_output_tokens = Some(if path == V3n5Path::RemoteV2 {
+            20_000
+        } else {
+            128
+        });
         request.user_id = Some("v3n5-metadata-user".to_owned());
         request.cache_ttl = Some("1h".to_owned());
         request.tools = vec![xai_grok_sampling_types::ToolSpec {
@@ -13017,7 +13031,7 @@ mod tests {
     // Codex remote compaction v2
     // -----------------------------------------------------------------------
 
-    /// Provenance: open-grok@240c99c9 xai-grok-sampler/src/client.rs:4518 :: codex_remote_compaction_v2_body_keeps_stream_contract_fields (verbatim)
+    /// Provenance: open-grok@240c99c9 xai-grok-sampler/src/client.rs:4518 :: codex_remote_compaction_v2_body_keeps_stream_contract_fields (adapted: retain the required output budget)
     #[test]
     fn codex_remote_compaction_v2_body_keeps_stream_contract_fields() {
         let mut body = serde_json::json!({
@@ -13048,7 +13062,7 @@ mod tests {
             serde_json::json!(["reasoning.encrypted_content"])
         );
         assert!(body.get("temperature").is_none());
-        assert!(body.get("max_output_tokens").is_none());
+        assert_eq!(body["max_output_tokens"], 1234);
     }
 
     /// Provenance: open-grok@240c99c9 xai-grok-sampler/src/client.rs:4551 :: idless_compaction_output_uses_typed_sentinel_only (adapted: the worktree repair pass is `repair_output_item`)
@@ -13298,6 +13312,41 @@ mod tests {
             expected, suppressed_body,
             "suppressing the trigger must change ONLY the trigger item"
         );
+    }
+
+    #[test]
+    fn f10_codex_compaction_trigger_retains_supported_output_cap() {
+        let client = codex_compaction_body_test_client();
+        for cap in [None, Some(20_000), Some(24_000)] {
+            let mut request = ConversationRequest::from_items(vec![
+                xai_grok_sampling_types::ConversationItem::user("compact me"),
+            ]);
+            request.max_output_tokens = cap;
+            let body = client
+                .codex_compaction_request_body(&request, "", true, &mut DAnchorState::default())
+                .unwrap();
+            assert_eq!(body["max_output_tokens"], cap.unwrap_or(20_000));
+        }
+    }
+
+    #[test]
+    fn f10_codex_compaction_trigger_refuses_lower_output_cap() {
+        let client = codex_compaction_body_test_client();
+        let mut request =
+            ConversationRequest::from_items(vec![xai_grok_sampling_types::ConversationItem::user(
+                "compact me",
+            )]);
+        request.max_output_tokens = Some(19_999);
+        let result =
+            client.codex_compaction_request_body(&request, "", true, &mut DAnchorState::default());
+        assert!(
+            result.is_err(),
+            "a task cap below 20k must not be widened or sent with a trigger"
+        );
+        let fallback = client
+            .codex_compaction_request_body(&request, "", false, &mut DAnchorState::default())
+            .unwrap();
+        assert_eq!(fallback["max_output_tokens"], 19_999);
     }
 
     /// Codex-dialect client fixture for the compaction body builder unit test (no I/O: `new` only resolves the HTTP client and default headers).

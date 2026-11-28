@@ -2099,6 +2099,7 @@ async fn codex_remote_compaction_v2_uses_responses_stream_contract() {
     let mut config = responses_config(server.base_url(), None);
     config.model_family = Some("codex".into());
     config.model = "gpt-5.6-sol".into();
+    config.max_completion_tokens = Some(24_000);
     config.reasoning_effort = Some(xai_grok_sampling_types::ReasoningEffort::High);
     config
         .extra_headers
@@ -2249,6 +2250,7 @@ async fn codex_remote_compaction_v2_carries_live_auth_and_splices_next_turn() {
     let mut config = responses_config(server.base_url(), None);
     config.model_family = Some("codex".into());
     config.model = "gpt-5.6-sol".into();
+    config.max_completion_tokens = Some(24_000);
     config
         .extra_headers
         .insert("x-openai-originator".into(), "grok-shell".into());
@@ -2334,6 +2336,7 @@ async fn codex_remote_compaction_v2_classifies_failures_without_sampler_retry() 
         let mut config = responses_config(server.base_url(), None);
         config.model_family = Some("codex".into());
         config.model = "gpt-5.6-sol".into();
+        config.max_completion_tokens = Some(24_000);
         let client = xai_grok_sampler::SamplingClient::new(config).expect("codex client");
         let request = ConversationRequest::from_items(vec![ConversationItem::user("compact me")])
             .with_model("gpt-5.6-sol");

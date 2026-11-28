@@ -202,8 +202,10 @@ async fn responses_large_tool_result_images_fit_transport_limit() {
     let output = generate_session_compact(
         prepared,
         0,
-        tools,
-        vec![],
+        CompactionToolSurface {
+            tools,
+            ..Default::default()
+        },
         client,
         acp::SessionId::new("large-body-test"),
         &config,
