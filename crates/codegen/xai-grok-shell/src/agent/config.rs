@@ -3500,11 +3500,8 @@ fn fill_from_endpoint_defaults(entry: &mut ModelEntry, endpoints: &EndpointsConf
         );
     }
 }
-/// Model keys from the pre-bake seed (fc7d64a). Surviving bundled entries
-/// in this set donate context, agent type and backend to prefetched rows.
-/// No historical seed key remains in the current bake. The replacements
-/// grok-4.7 and gpt-6.1-sol are not donors. Endpoint defaults still reach every
-/// bundled row; header-key donation is a separate mechanism.
+/// Historical model keys from the pre-bake seed (fc7d64a), retained for
+/// compatibility controls. Every same-key bundled row can now donate.
 pub(crate) const PRE_BAKE_SEED_KEYS: [&str; 3] = ["grok-4.6", "grok-4.5", "gpt-5.6-sol"];
 
 /// Assemble the final model map. Priority (highest wins):
@@ -3585,6 +3582,10 @@ pub(crate) fn resolve_model_list(
             }
         }
         resolved = prefetched;
+    }
+    for entry in resolved.values_mut() {
+        fill_from_catalog_inference(entry);
+        fill_from_endpoint_defaults(entry, &cfg.endpoints);
     }
     let mut explicit_api_backend_keys = std::collections::HashSet::new();
     let mut explicit_supports_effort_false_keys = std::collections::HashSet::new();
@@ -3735,11 +3736,6 @@ pub(crate) fn resolve_model_list(
             }
         }
     }
-    // merge: fills run after sibling menu donation so an inherited menu is not replaced by slug inference.
-    for entry in resolved.values_mut() {
-        fill_from_catalog_inference(entry);
-        fill_from_endpoint_defaults(entry, &cfg.endpoints);
-    }
     if let Some(ref global_agent_type) = cfg.models.agent_type {
         tracing::warn!(
             global_agent_type = %global_agent_type,
@@ -3755,6 +3751,7 @@ pub(crate) fn resolve_model_list(
     apply_global_scalar_defaults(&mut resolved, &cfg.models);
     for key in &explicit_supports_effort_false_keys {
         if let Some(entry) = resolved.get_mut(*key) {
+            entry.info.supports_reasoning_effort = false;
             entry.info.reasoning_efforts.clear();
             entry.info.reasoning_effort = None;
             entry.info.reasoning_effort_server_default = false;
@@ -3982,16 +3979,7 @@ fn model_authority_view(
     } else {
         Some(default_model_entries(endpoints))
     };
-    // CATALOG-BAKE-1 (apex-071): the donor contract is the pre-bake seed
-    // keys only — the generated additions ride the fallback but never
-    // donate (mirrors `resolve_model_list`'s `bundled_donor`).
-    // ZC-PREBAKE-SEAM-1 (apex-b0f): donation is the ONLY surviving
-    // pre-bake-specific seam — the resolution-seam exemption below was
-    // retired, so `PRE_BAKE_SEED_KEYS` gates donation alone here.
-    let donor = bundled
-        .as_ref()
-        .and_then(|entries| entries.get(key))
-        .filter(|_| PRE_BAKE_SEED_KEYS.contains(&key));
+    let donor = bundled.as_ref().and_then(|entries| entries.get(key));
     // AUTHORITY-47B-1 (apex-72c): the BUNDLED row for this key — any key
     // (pre-bake seed or generated addition), mirroring the resolver's
     // Layer-1 base (`resolved.extend(seed)`). For non-prefetched keys
@@ -6005,7 +5993,6 @@ impl ModelEntry {
             auth_provider: None,
             api_base_url: None,
         };
-        fill_from_catalog_inference(&mut entry);
         fill_from_endpoint_defaults(&mut entry, endpoints);
         entry
     }
