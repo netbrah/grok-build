@@ -233,6 +233,7 @@ pub fn stream_chat_completions<'a>(
         let tool_calls: Vec<ToolCall> = tool_call_acc
             .into_values()
             .map(|(id, name, arguments)| ToolCall {
+                namespace: None,
                 id: std::sync::Arc::<str>::from(id),
                 name,
                 arguments: std::sync::Arc::<str>::from(arguments),

@@ -8042,6 +8042,7 @@ mod tests {
                 item: super::super::tool_search::ToolSearchItem::from_wire(call).unwrap(),
             },
             ConversationItem::assistant_tool_calls(vec![super::super::ToolCall {
+                namespace: None,
                 id: "toolu_s3f".into(),
                 name: "alpha__lookup".into(),
                 arguments: "{}".into(),

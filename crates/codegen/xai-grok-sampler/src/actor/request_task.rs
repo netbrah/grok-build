@@ -3100,6 +3100,7 @@ mod tests {
             unreachable!("helper builds a trailing Assistant item");
         };
         a.tool_calls = vec![xai_grok_sampling_types::ToolCall {
+            namespace: None,
             id: "call_1".into(),
             name: "do_thing".into(),
             arguments: arguments.into(),

@@ -35,6 +35,7 @@ fn assistant_with_tool_call(text: &str, name: &str, args: &str) -> ConversationI
     ConversationItem::Assistant(AssistantItem {
         content: text.into(),
         tool_calls: vec![ToolCall {
+            namespace: None,
             id: "call-1".into(),
             name: name.to_string(),
             arguments: args.into(),
@@ -262,6 +263,7 @@ fn flatten_orders_reasoning_before_content_and_tools() {
         "I should read the file first",
         "let me check",
         vec![ToolCall {
+            namespace: None,
             id: "call-1".into(),
             name: "read_file".into(),
             arguments: "{\"path\":\"x\"}".into(),
@@ -316,6 +318,7 @@ fn flatten_drops_reasoning_when_include_reasoning_is_false() {
         "plan: read first",
         "ok",
         vec![ToolCall {
+            namespace: None,
             id: "call-1".into(),
             name: "read_file".into(),
             arguments: "{\"path\":\"x\"}".into(),
@@ -339,6 +342,7 @@ fn flatten_keeps_reasoning_when_include_reasoning_is_true() {
         "plan: read first",
         "ok",
         vec![ToolCall {
+            namespace: None,
             id: "call-1".into(),
             name: "read_file".into(),
             arguments: "{\"path\":\"x\"}".into(),
@@ -502,6 +506,7 @@ fn window_assistant_text_pin_skips_empty_assistant_turns() {
     let empty_asst = ConversationItem::Assistant(xai_grok_sampling_types::AssistantItem {
         content: String::new().into(),
         tool_calls: vec![xai_grok_sampling_types::ToolCall {
+            namespace: None,
             id: "c".into(),
             name: "read_file".into(),
             arguments: "{}".into(),

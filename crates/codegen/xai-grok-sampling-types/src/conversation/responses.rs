@@ -66,6 +66,7 @@ pub fn response_to_conversation_items(
             rs::OutputItem::FunctionCall(fc) => {
                 // Tied to the assistant turn: a ToolResult must follow each one in conversation order, so they are not siblings
                 tool_calls.push(ToolCall {
+                    namespace: fc.namespace,
                     id: Arc::<str>::from(fc.call_id),
                     name: fc.name,
                     arguments: Arc::<str>::from(fc.arguments),
@@ -630,7 +631,7 @@ pub(super) fn conversation_item_to_input_items(item: &ConversationItem) -> Vec<r
                         arguments: arguments.as_ref().to_owned(),
                         id: None,
                         status: None,
-                        namespace: None,
+                        namespace: tc.namespace.clone(),
                         caller: None,
                         r#async: None,
                     },

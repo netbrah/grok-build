@@ -369,6 +369,7 @@ pub(crate) fn build_subagent_trace_items(
     })
     .to_string();
     let call = ConversationItem::assistant_tool_calls(vec![ToolCall {
+        namespace: None,
         id: std::sync::Arc::from(subagent_id),
         name: task_tool_name.to_string(),
         arguments: std::sync::Arc::from(arguments),

@@ -71,6 +71,7 @@ fn mixed_items() -> Vec<ConversationItem> {
     vec![
         discovery(native_call()),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: ORDINARY_ID.into(),
             name: "read_file".to_owned(),
             arguments: ORDINARY_ARGUMENTS.into(),

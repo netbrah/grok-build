@@ -1072,16 +1072,19 @@ fn malformed_tool_call_arguments_degrade_to_empty_object() {
         ConversationItem::user("go"),
         ConversationItem::assistant_tool_calls(vec![
             ToolCall {
+                namespace: None,
                 id: "c1".into(),
                 name: "a".into(),
                 arguments: "not json".into(),
             },
             ToolCall {
+                namespace: None,
                 id: "c2".into(),
                 name: "b".into(),
                 arguments: "[1,2]".into(),
             },
             ToolCall {
+                namespace: None,
                 id: "c3".into(),
                 name: "c".into(),
                 arguments: r#"{"k":1}"#.into(),

@@ -2031,6 +2031,7 @@ impl From<crate::messages::MessagesResponse> for ConversationItem {
                     id, name, input, ..
                 } => {
                     tool_calls.push(ToolCall {
+                        namespace: None,
                         id: Arc::<str>::from(id),
                         name,
                         arguments: Arc::<str>::from(

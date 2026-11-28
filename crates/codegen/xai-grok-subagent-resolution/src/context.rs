@@ -410,6 +410,7 @@ mod tests {
             a.tool_calls = tool_names
                 .iter()
                 .map(|name| ToolCall {
+                    namespace: None,
                     id: format!("tc-{name}").into(),
                     name: name.to_string(),
                     arguments: "{}".into(),
@@ -691,6 +692,7 @@ mod tests {
         let mut item = ConversationItem::assistant("");
         if let ConversationItem::Assistant(ref mut a) = item {
             a.tool_calls = vec![ToolCall {
+                namespace: None,
                 id: "tc-1".into(),
                 name: "read_file".to_string(),
                 arguments: long_args.clone().into(),

@@ -970,6 +970,7 @@ mod tests {
                 ConversationItem::Assistant(AssistantItem {
                     content: "assistant reply one".into(),
                     tool_calls: vec![ToolCall {
+                        namespace: None,
                         id: "call_f1".into(),
                         name: "read_file".into(),
                         arguments: r#"{"path":"x"}"#.into(),

@@ -141,6 +141,7 @@ fn test_chat_response_message_to_conversation_item() {
 #[test]
 fn test_tool_calls_roundtrip_to_chat_request() {
     let tool_call = ToolCall {
+        namespace: None,
         id: "call_abc123".into(),
         name: "read_file".to_string(),
         arguments: r#"{"path": "/foo.txt", "limit": 100}"#.into(),
@@ -178,16 +179,19 @@ fn test_tool_calls_roundtrip_to_chat_request() {
 fn test_multiple_tool_calls_roundtrip() {
     let tool_calls = vec![
         ToolCall {
+            namespace: None,
             id: "call_1".into(),
             name: "read_file".to_string(),
             arguments: r#"{"path": "/a.txt"}"#.into(),
         },
         ToolCall {
+            namespace: None,
             id: "call_2".into(),
             name: "bash".to_string(),
             arguments: r#"{"command": "ls -la"}"#.into(),
         },
         ToolCall {
+            namespace: None,
             id: "call_3".into(),
             name: "grep".to_string(),
             arguments: r#"{"pattern": "TODO", "path": "."}"#.into(),
@@ -223,6 +227,7 @@ fn test_assistant_with_content_and_tool_calls() {
     let assistant = AssistantItem {
         content: "Let me help you with that.".into(),
         tool_calls: vec![ToolCall {
+            namespace: None,
             id: "call_1".into(),
             name: "read_file".to_string(),
             arguments: r#"{"path": "/test.txt"}"#.into(),
@@ -364,6 +369,7 @@ fn test_malformed_tool_arguments_sanitized_to_empty_object_in_chat_request() {
     );
 
     let tool_call = ToolCall {
+        namespace: None,
         id: "functions.search_replace:10".into(),
         name: "search_replace".to_string(),
         arguments: bad_args.into(),
@@ -389,6 +395,7 @@ fn test_malformed_tool_arguments_sanitized_to_empty_object_in_chat_request() {
 fn test_valid_tool_arguments_pass_through_unchanged_in_chat_request() {
     let valid_args = r#"{"file_path": "/foo.rs", "old_string": "a", "new_string": "b"}"#;
     let tool_call = ToolCall {
+        namespace: None,
         id: "call_1".into(),
         name: "search_replace".to_string(),
         arguments: valid_args.into(),
@@ -518,6 +525,7 @@ fn test_sanitize_non_ascii_args_preview_does_not_panic() {
     let malformed = format!("{{\"old_string\": \"{filler}\" missing_key}}");
 
     let tool_call = ToolCall {
+        namespace: None,
         id: "call_1".into(),
         name: "search_replace".to_string(),
         arguments: malformed.clone().into(),
@@ -535,6 +543,7 @@ fn test_sanitize_non_ascii_args_preview_does_not_panic() {
     );
     // Also confirm valid non-ASCII passes through unchanged.
     let tool_call_valid = ToolCall {
+        namespace: None,
         id: "call_2".into(),
         name: "search_replace".to_string(),
         arguments: bad_args.clone().into(),

@@ -1817,6 +1817,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn streamed_function_call_namespace_survives_storage_and_encoded_replay() {
+        let function = serde_json::json!({
+            "type": "function_call", "call_id": "call_namespace", "name": "deploy",
+            "arguments": "{\"release\":1}", "namespace": "ops"
+        });
+        let response: rs::Response = serde_json::from_value(serde_json::json!({
+            "id": "resp_namespace", "created_at": 0, "model": "gpt-5.6-sol",
+            "object": "response", "status": "completed", "output": [function.clone()]
+        }))
+        .unwrap();
+        let mut added = function_call_added_event(0, "call_namespace", "deploy");
+        if let rs::ResponseStreamEvent::ResponseOutputItemAdded(event) = &mut added
+            && let rs::OutputItem::FunctionCall(call) = &mut event.item
+        {
+            call.namespace = Some("ops".into());
+        }
+        let raw = stream::iter(vec![
+            Ok(added),
+            Ok(function_call_args_delta_event(0, "{\"release\":")),
+            Ok(function_call_args_delta_event(0, "1}")),
+            Ok(rs::ResponseStreamEvent::ResponseCompleted(
+                rs::ResponseCompletedEvent {
+                    response,
+                    sequence_number: 3,
+                },
+            )),
+        ])
+        .boxed();
+        let events = collect(stream_responses(
+            raw,
+            None,
+            rid(),
+            Duration::from_secs(60),
+            None,
+        ))
+        .await;
+        let response = events
+            .iter()
+            .find_map(|event| match event {
+                SamplingEvent::Completed { response, .. } => Some(response),
+                _ => None,
+            })
+            .expect("stream completed");
+        let saved = serde_json::to_vec(&response.items).unwrap();
+        let mut resumed: Vec<ConversationItem> = serde_json::from_slice(&saved).unwrap();
+        resumed.push(ConversationItem::tool_result("call_namespace", "ok"));
+        let request = xai_grok_sampling_types::ConversationRequest::from_items(resumed);
+        let encoded: rs::CreateResponse = (&request).into();
+        let body = serde_json::to_value(encoded).unwrap();
+        let replay = body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["type"] == "function_call")
+            .unwrap();
+        assert_eq!(replay, &function);
+    }
+
+    #[tokio::test]
     async fn function_call_emits_initial_id_name_then_arg_deltas() {
         let events: Vec<Result<rs::ResponseStreamEvent, SamplingError>> = vec![
             Ok(function_call_added_event(0, "call_xyz", "do_thing")),
@@ -2126,6 +2185,7 @@ mod tests {
         let mut with_real_call = pair.clone();
         with_real_call.push(ConversationItem::assistant_tool_calls(vec![
             xai_grok_sampling_types::ToolCall {
+                namespace: None,
                 id: "call_real".into(),
                 name: "read_file".to_string(),
                 arguments: "{}".into(),

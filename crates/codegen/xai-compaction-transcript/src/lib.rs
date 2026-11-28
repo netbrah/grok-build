@@ -872,6 +872,7 @@ mod tests {
     fn parity_turn_stats_matches_basic_counts() {
         use xai_grok_sampling_types::{AssistantItem, ToolCall};
         let tc = |name: &str, args: &str| ToolCall {
+            namespace: None,
             id: "t".into(),
             name: name.to_string(),
             arguments: args.into(),

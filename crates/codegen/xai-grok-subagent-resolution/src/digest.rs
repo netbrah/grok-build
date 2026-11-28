@@ -444,6 +444,7 @@ mod tests {
         let mut a = ConversationItem::assistant("running a command");
         if let ConversationItem::Assistant(ref mut item) = a {
             item.tool_calls = vec![ToolCall {
+                namespace: None,
                 id: "tc-1".into(),
                 name: "bash".to_string(),
                 arguments: json!({"command": "ls -la"}).to_string().into(),

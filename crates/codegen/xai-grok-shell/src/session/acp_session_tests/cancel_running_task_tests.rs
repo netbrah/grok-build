@@ -1494,6 +1494,7 @@ async fn cancel_with_dangling_tool_call_skips_interrupt_reminder() {
             let actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
             actor.chat_state_handle.push_assistant_response(
                 ConversationItem::assistant_tool_calls(vec![xai_grok_sampling_types::ToolCall {
+                    namespace: None,
                     id: "call-1".into(),
                     name: "run_terminal_cmd".into(),
                     arguments: "{}".into(),
@@ -3042,6 +3043,7 @@ async fn send_now_answers_blocking_spawn_with_background_notice() {
             actor.tool_context.subagent_event_tx = Some(event_tx);
             actor.chat_state_handle.push_assistant_response(
                 ConversationItem::assistant_tool_calls(vec![xai_grok_sampling_types::ToolCall {
+                    namespace: None,
                     id: "call-1".into(),
                     name: "spawn_subagent".into(),
                     arguments: "{}".into(),

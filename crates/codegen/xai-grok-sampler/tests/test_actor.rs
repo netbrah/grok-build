@@ -2026,6 +2026,7 @@ async fn await_event_matching(
 fn xai_function_exec_history_request() -> ConversationRequest {
     ConversationRequest::from_items(vec![
         ConversationItem::assistant_tool_calls(vec![xai_grok_sampling_types::ToolCall {
+            namespace: None,
             id: "call-xai-exec".into(),
             name: "exec".into(),
             arguments: r#"{"source":"return 42"}"#.into(),

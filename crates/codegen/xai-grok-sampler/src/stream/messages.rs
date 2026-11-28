@@ -803,6 +803,7 @@ pub(crate) fn stream_messages_tracked<'a>(
                             }
                             BlockType::ToolUse => {
                                 assistant_tool_calls.push(ToolCall {
+                                    namespace: None,
                                     id: std::sync::Arc::<str>::from(state.tool_id),
                                     name: state.tool_name,
                                     // R7: the authoritative `input` wins over
@@ -1000,6 +1001,7 @@ pub(crate) fn stream_messages_tracked<'a>(
                             .pop_first()
                             .expect("the carve-out above checked exactly one open block");
                         assistant_tool_calls.push(ToolCall {
+                            namespace: None,
                             id: std::sync::Arc::<str>::from(state.tool_id),
                             name: state.tool_name,
                             arguments: std::sync::Arc::<str>::from(

@@ -137,6 +137,40 @@ async fn update_current_model_persists_leaves_and_clears_effort_and_window() {
     assert_eq!(summary.context_window, None);
 }
 #[tokio::test]
+async fn function_call_namespace_survives_real_jsonl_resume_and_replay() {
+    use xai_grok_sampling_types::{ConversationRequest, response_to_conversation_items, rs};
+    let temp_dir = TempDir::new().unwrap();
+    let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
+    let info = create_test_info();
+    adapter.init_session(&info, default_model_id()).await.unwrap();
+    let function = serde_json::json!({
+        "type": "function_call", "call_id": "call_namespace", "name": "deploy",
+        "arguments": "{}", "namespace": "ops"
+    });
+    let response: rs::Response = serde_json::from_value(serde_json::json!({
+        "id": "resp_namespace", "created_at": 0, "model": "gpt-5.6-sol",
+        "object": "response", "status": "completed", "output": [function.clone()]
+    })).unwrap();
+    let mut items = response_to_conversation_items(response).unwrap();
+    items.push(ConversationItem::tool_result("call_namespace", "ok"));
+    for item in &items {
+        adapter.append_chat_message(&info, item).await.unwrap();
+    }
+    let path = adapter.session_dir(&info).join(crate::session::storage::CHAT_HISTORY_FILE);
+    let before = std::fs::read(&path).unwrap();
+    let assistant: serde_json::Value = serde_json::from_slice(before.split(|byte| *byte == b'\n').next().unwrap()).unwrap();
+    assert_eq!(assistant["tool_calls"][0]["namespace"], "ops");
+    let loaded = adapter.load_session_without_updates(&info).await.unwrap();
+    let request = ConversationRequest::from_items(loaded.chat_history);
+    let encoded: rs::CreateResponse = (&request).into();
+    let body = serde_json::to_value(encoded).unwrap();
+    let replay = body["input"].as_array().unwrap().iter()
+        .find(|item| item["type"] == "function_call").unwrap();
+    assert_eq!(replay, &function);
+    assert_eq!(std::fs::read(path).unwrap(), before);
+}
+
+#[tokio::test]
 async fn test_jsonl_round_trip() {
     let temp_dir = TempDir::new().unwrap();
     let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());

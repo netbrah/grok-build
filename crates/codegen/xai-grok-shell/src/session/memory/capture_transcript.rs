@@ -344,6 +344,7 @@ mod tests {
             let mut assistant = ConversationItem::assistant(format!("step {step}"));
             if let ConversationItem::Assistant(a) = &mut assistant {
                 a.tool_calls.push(xai_grok_sampling_types::ToolCall {
+                    namespace: None,
                     id: Arc::from(format!("call-{step}")),
                     name: "read_file".to_owned(),
                     arguments: Arc::from(format!("{{\"path\":\"src/file{step}.rs\"}}")),

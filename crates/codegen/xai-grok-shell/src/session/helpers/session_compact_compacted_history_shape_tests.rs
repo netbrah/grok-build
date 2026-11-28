@@ -50,6 +50,7 @@ async fn test_compacted_history_raw_strings() {
         ConversationItem::Assistant(AssistantItem {
             content: "I'll read the file now.".into(),
             tool_calls: vec![ToolCall {
+                namespace: None,
                 id: "tc1".into(),
                 name: "read_file".into(),
                 arguments: r#"{"target_file": "src/auth.rs"}"#.into(),
@@ -62,6 +63,7 @@ async fn test_compacted_history_raw_strings() {
         ConversationItem::Assistant(AssistantItem {
             content: "Found the bug, applying fix.".into(),
             tool_calls: vec![ToolCall {
+                namespace: None,
                 id: "tc2".into(),
                 name: "search_replace".into(),
                 arguments:
@@ -222,6 +224,7 @@ async fn grok_build_compaction_drops_working_tail_regression_206460() {
         ConversationItem::Assistant(AssistantItem {
             content: "reading the file".into(),
             tool_calls: vec![ToolCall {
+                namespace: None,
                 id: "tc1".into(),
                 name: "read_file".into(),
                 arguments: r#"{"target_file": "src/auth.rs"}"#.into(),
@@ -290,6 +293,7 @@ fn sanitize_then_validate_produces_valid_history() {
         ConversationItem::tool_result("call_ORPHAN", "Tool call omitted..."),
         // Valid pair
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call_OK".into(),
             name: "edit".to_string(),
             arguments: "{}".into(),

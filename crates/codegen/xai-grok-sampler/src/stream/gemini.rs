@@ -195,6 +195,7 @@ pub fn stream_generate_content<'a>(
                     };
                     let tool_index = u32::try_from(assistant_tool_calls.len()).unwrap_or(u32::MAX);
                     assistant_tool_calls.push(ToolCall {
+                        namespace: None,
                         id: std::sync::Arc::<str>::from(id.as_str()),
                         name: call.name.clone(),
                         arguments: std::sync::Arc::<str>::from(arguments.as_str()),

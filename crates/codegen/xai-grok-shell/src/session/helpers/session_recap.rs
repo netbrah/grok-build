@@ -517,6 +517,7 @@ mod tests {
         let tool_loop = vec![
             ConversationItem::user("fix it".to_string()),
             ConversationItem::assistant_tool_calls(vec![ToolCall {
+                namespace: None,
                 id: Arc::from("c1"),
                 name: "read_file".into(),
                 arguments: Arc::from("{}"),
@@ -712,6 +713,7 @@ mod tests {
     fn mk_tool_call(id: &str, args: &str) -> xai_grok_sampling_types::ToolCall {
         use std::sync::Arc;
         xai_grok_sampling_types::ToolCall {
+            namespace: None,
             id: Arc::from(id),
             name: "read_file".into(),
             arguments: Arc::from(args),
