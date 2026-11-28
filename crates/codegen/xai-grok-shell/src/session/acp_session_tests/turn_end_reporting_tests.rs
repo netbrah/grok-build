@@ -1234,14 +1234,16 @@ async fn fork_snapshot_and_children_exclude_registered_mcp() {
             description: "Parent MCP with a parent-only schema",
         }, serde_json::json!({"type":"object","properties":{"parent":{"type":"boolean"}},"required":["parent"],"additionalProperties":false}));
         let (commands, _) = parent.spawn_loop().await;
-        let mut snapshot = Vec::new();
+        let mut snapshot = super::ToolSpecBundle::default();
         for plan_active in [false, true] {
             if plan_active { assert!(parent.actor.plan_mode.lock().activate_from_tool()); }
             let (respond_to, reply) = tokio::sync::oneshot::channel();
             commands.send(SessionCommand::SnapshotToolDefinitions { respond_to }).unwrap();
             let captured = tokio::time::timeout(std::time::Duration::from_secs(5), reply).await.unwrap().unwrap();
-            snapshot = captured.bundle.specs;
-            assert_eq!(serde_json::to_value(&snapshot).unwrap(), serde_json::to_value(&expected_snapshot).unwrap(),
+            snapshot = captured.bundle;
+            assert!(snapshot.has_valid_identity());
+            assert!(snapshot.native_inputs.is_none(), "U4 parent snapshot does not issue a native envelope");
+            assert_eq!(serde_json::to_value(&snapshot.specs).unwrap(), serde_json::to_value(&expected_snapshot).unwrap(),
                 "U4 actual parent snapshot keeps exact projected builtins and excludes registered MCP");
         }
         let structured = ToolSpec {
@@ -1265,7 +1267,7 @@ async fn fork_snapshot_and_children_exclude_registered_mcp() {
             child.agent.replace(test_agent_with_tools(Vec::new()).await);
             child.startup_hints.is_subagent = is_subagent;
             child.startup_hints.subagent_type = is_subagent.then(|| "explore".into());
-            child.forked_tool_override = Some(super::ToolSpecBundle::without_identity(snapshot.clone()));
+            child.forked_tool_override = Some(snapshot.clone());
             let (manager, _home) = manager_with_entries();
             manager.insert_test_entry("snapshot-child", entry_with_deferred_tools(
                 "snapshot-child", flag, &["builtin__renamed"],
@@ -1287,13 +1289,13 @@ async fn fork_snapshot_and_children_exclude_registered_mcp() {
             binding.credentials.api_key = Some("snapshot-child-fixture-key".into());
             child.chat_state_handle.install_transport_binding(binding.clone()).await.unwrap();
             child.chat_state_handle.replace_conversation(vec![ConversationItem::user("return the fork answer")]);
-            let expected: Vec<_> = snapshot.iter().filter(|spec| {
+            let expected: Vec<_> = snapshot.specs.iter().filter(|spec| {
                 !is_subagent || !["ask_user_question", "workflow"].contains(&spec.name.as_str())
             }).cloned().chain([structured.clone()]).collect();
             let (prepared, _) = child.prepare_native_tool_candidates_timed().await;
             assert_eq!(serde_json::to_value(&prepared.mcp_specs).unwrap(), serde_json::to_value([&local_mcp]).unwrap());
             let candidates: NativeToolCandidates = child.tool_candidates_for_turn(
-                child.turn_native_tool_candidates(&prepared.builtin_defs, &prepared.mcp_specs),
+                child.turn_native_tool_candidates(&prepared),
                 Some(structured.parameters.clone()),
             );
             let mut row = binding.config.clone();
@@ -1363,7 +1365,7 @@ async fn fork_snapshot_and_children_exclude_registered_mcp() {
                 "name": structured.name, "description": structured.description, "input_schema": structured.parameters,
             })], "U4 fork structured output never acquires MCP membership");
             assert_eq!(serde_json::to_value(&child.forked_tool_override.as_ref().unwrap().specs).unwrap(),
-                serde_json::to_value(&snapshot).unwrap(), "bare fork carrier is unchanged");
+                serde_json::to_value(&snapshot.specs).unwrap(), "parent fork carrier is unchanged");
         }
         commands.send(SessionCommand::Shutdown(crate::session::ShutdownKind::Graceful)).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), commands.closed()).await.unwrap();
@@ -1627,7 +1629,7 @@ fn parent_golden_record(case: &str, value: serde_json::Value) {
         | "fork/responses-admission-on"
         | "fork/same-bound-row"
         | "fork/same-named-unrelated-child-registration" => Some(
-            r####"{"model":"r12-parent","messages":[{"role":"user","content":[{"type":"text","text":"Find the parent schema"}]},{"role":"assistant","content":[{"type":"tool_use","id":"call_parent_capture","name":"search_tool","input":{"query":"parent schema"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_parent_capture","content":[{"type":"tool_reference","tool_name":"historic__lookup"}]}]},{"role":"assistant","content":[{"type":"text","text":"[tool_search results] 1 tool"},{"type":"text","text":"Found both schema families"}]},{"role":"user","content":[{"type":"text","text":"Check the second step"}]},{"role":"assistant","content":[{"type":"text","text":"Second step complete"}]},{"role":"user","content":[{"type":"text","text":"Check the third step","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"text","text":"Third step complete"}]},{"role":"user","content":[{"type":"text","text":"Continue the fork after discovery"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="},"cache_control":{"type":"ephemeral"}}]}],"max_tokens":512,"system":[{"type":"text","text":"Parent capture system"},{"type":"text","text":"The following deferred tools are now available via search_tool. Their schemas are NOT loaded — calling them directly will fail with InputValidationError. Use search_tool with query \"select:<name>[,<name>...]\" to load tool schemas before calling them:\nhistoric__lookup","cache_control":{"type":"ephemeral"}}],"tools":[{"name":"search_tool","description":"Fetches full schema definitions for deferred tools so they can be called.\n\nDeferred tools appear by name in <system-reminder> messages. Until fetched, only the name is known — there is no parameter schema, so the tool cannot be invoked. This tool takes a query, matches it against the deferred tool list, and returns the matched tools' complete JSONSchema definitions inside a <functions> block. Once a tool's schema appears in that result, it is callable exactly like any tool defined at the top of the prompt.\n\nResult format: each matched tool appears as one <function>{\"description\": \"...\", \"name\": \"...\", \"parameters\": {...}}</function> line inside the <functions> block — the same encoding as the tool list at the top of this prompt.\n\nQuery forms:\n- \"select:Read,Edit,Grep\" — fetch these exact tools by name\n- \"notebook jupyter\" — keyword search, up to max_results best matches\n- \"+slack send\" — require \"slack\" in the name, rank by remaining terms","input_schema":{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"query":{"description":"Query to find deferred tools. Use \"select:<tool_name>\" for direct selection, or keywords to search.","type":"string"},"max_results":{"description":"Maximum number of results to return (default: 5)","default":5,"type":"number"}},"required":["query","max_results"],"additionalProperties":false}},{"name":"use_tool","description":"Call an MCP integration tool.\n\nThe `tool_name` must be the qualified `server__tool` name (e.g., `linear__save_issue`). The `tool_input` must conform exactly to the tool's input schema as returned by `search_tool`.","input_schema":{"$schema":"http://json-schema.org/draft-07/schema#","required":["tool_name","tool_input"],"properties":{"tool_name":{"description":"The qualified name of the integration tool to call (e.g., \"linear__save_issue\").\nMust be a tool previously discovered via `search_tool`.","type":"string"},"tool_input":{"description":"The arguments to pass to the tool, as a JSON object.\nUse the parameter schema returned by `search_tool` to construct this.","type":"object","additionalProperties":true}},"type":"object"}},{"name":"z_builtin","description":"z_builtin","input_schema":{"type":"object","properties":{"value":{"type":"string","description":"z_builtin"}},"required":["value"],"additionalProperties":false},"defer_loading":true},{"name":"builtin__renamed","description":"builtin__renamed","input_schema":{"type":"object","properties":{"value":{"type":"string","description":"builtin__renamed"}},"required":["value"],"additionalProperties":false}},{"name":"DeferredToolPlaceholder","description":"Reserved placeholder that keeps deferred tool loading active; never call this tool.","input_schema":{"type":"object","properties":{}},"defer_loading":true},{"name":"historic__lookup","description":"Frozen historical lookup","input_schema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false},"defer_loading":true},{"type":"tool_search_tool_bm25_20251119","name":"tool_search_tool_bm25"}],"stream":true,"metadata":{"user_id":"3bb0043ea6227e7cb2e918da9aaa6dd78d5a9847c9aef422a9b814ad4776b61c"}}"####,
+            r####"{"model":"r12-parent","messages":[{"role":"user","content":[{"type":"text","text":"Find the parent schema"}]},{"role":"assistant","content":[{"type":"tool_use","id":"call_parent_capture","name":"search_tool","input":{"query":"parent schema"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_parent_capture","content":[{"type":"tool_reference","tool_name":"historic__lookup"}]}]},{"role":"assistant","content":[{"type":"text","text":"[tool_search results] 1 tool"},{"type":"text","text":"Found both schema families"}]},{"role":"user","content":[{"type":"text","text":"Check the second step"}]},{"role":"assistant","content":[{"type":"text","text":"Second step complete"}]},{"role":"user","content":[{"type":"text","text":"Check the third step","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"text","text":"Third step complete"}]},{"role":"user","content":[{"type":"text","text":"Continue the fork after discovery"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="},"cache_control":{"type":"ephemeral"}}]}],"max_tokens":512,"system":[{"type":"text","text":"Parent capture system"},{"type":"text","text":"The following deferred tools are now available via search_tool. Their schemas are NOT loaded — calling them directly will fail with InputValidationError. Use search_tool with query \"select:<name>[,<name>...]\" to load tool schemas before calling them:\nhistoric__lookup","cache_control":{"type":"ephemeral"}}],"tools":[{"name":"search_tool","description":"Fetches full schema definitions for deferred tools so they can be called.\n\nDeferred tools appear by name in <system-reminder> messages. Until fetched, only the name is known — there is no parameter schema, so the tool cannot be invoked. This tool takes a query, matches it against the deferred tool list, and returns the matched tools' complete JSONSchema definitions inside a <functions> block. Once a tool's schema appears in that result, it is callable exactly like any tool defined at the top of the prompt.\n\nResult format: each matched tool appears as one <function>{\"description\": \"...\", \"name\": \"...\", \"parameters\": {...}}</function> line inside the <functions> block — the same encoding as the tool list at the top of this prompt.\n\nQuery forms:\n- \"select:Read,Edit,Grep\" — fetch these exact tools by name\n- \"notebook jupyter\" — keyword search, up to max_results best matches\n- \"+slack send\" — require \"slack\" in the name, rank by remaining terms","input_schema":{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"query":{"description":"Query to find deferred tools. Use \"select:<tool_name>\" for direct selection, or keywords to search.","type":"string"},"max_results":{"description":"Maximum number of results to return (default: 5)","default":5,"type":"number"}},"required":["query","max_results"],"additionalProperties":false}},{"name":"use_tool","description":"Call a discovered MCP integration tool with `tool_name` and `tool_input`. Arguments must match the discovered schema from `search_tool`.","input_schema":{"type":"object","properties":{"tool_name":{"description":"Discovered MCP target name","type":"string"},"tool_input":{"description":"Inline remote arguments; use the discovered input schema","type":"object","additionalProperties":true}},"required":["tool_name","tool_input"]}},{"name":"z_builtin","description":"z_builtin","input_schema":{"type":"object","properties":{"value":{"type":"string","description":"z_builtin"}},"required":["value"],"additionalProperties":false},"defer_loading":true},{"name":"builtin__renamed","description":"builtin__renamed","input_schema":{"type":"object","properties":{"value":{"type":"string","description":"builtin__renamed"}},"required":["value"],"additionalProperties":false}},{"name":"DeferredToolPlaceholder","description":"Reserved placeholder that keeps deferred tool loading active; never call this tool.","input_schema":{"type":"object","properties":{}},"defer_loading":true},{"name":"historic__lookup","description":"Frozen historical lookup","input_schema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false},"defer_loading":true},{"type":"tool_search_tool_bm25_20251119","name":"tool_search_tool_bm25"}],"stream":true,"metadata":{"user_id":"3bb0043ea6227e7cb2e918da9aaa6dd78d5a9847c9aef422a9b814ad4776b61c"}}"####,
         ),
         _ => None,
     };
@@ -2024,7 +2026,10 @@ async fn interim_messages_fork_override_matches_committed_parent() {
         let (respond_to, reply) = tokio::sync::oneshot::channel();
         commands.send(SessionCommand::SnapshotToolDefinitions { respond_to }).unwrap();
         let snapshot = tokio::time::timeout(std::time::Duration::from_secs(30), reply).await.unwrap().unwrap();
-        let snapshot = snapshot.bundle.specs;
+        let snapshot_bundle = snapshot.bundle;
+        assert!(snapshot_bundle.has_valid_identity());
+        assert!(snapshot_bundle.native_inputs.is_none());
+        let snapshot = snapshot_bundle.specs.clone();
         assert!(snapshot.iter().any(|tool| tool.name == "search_tool"));
         assert!(snapshot.iter().any(|tool| tool.name == "use_tool"));
         assert!(!snapshot.iter().any(|tool| ["alpha__lookup", "zeta__fetch", "policy__root_message"].contains(&tool.name.as_str())));
@@ -2038,7 +2043,7 @@ async fn interim_messages_fork_override_matches_committed_parent() {
             let actor = std::sync::Arc::get_mut(&mut fixture.actor).unwrap();
             actor.startup_hints.is_subagent = true;
             actor.startup_hints.subagent_type = Some("explore".into());
-            actor.forked_tool_override = Some(super::ToolSpecBundle::without_identity(snapshot.clone()));
+            actor.forked_tool_override = Some(snapshot_bundle.clone());
             if registration != "matching" {
                 actor.agent.replace(test_agent_with_tools(Vec::new()).await);
                 if registration == "unrelated" {
@@ -2059,7 +2064,8 @@ async fn interim_messages_fork_override_matches_committed_parent() {
             actor.chat_state_handle.install_transport_binding(fixture.binding.clone()).await.unwrap();
             let selected = actor.tool_candidates_for_turn(xai_chat_state::NativeToolCandidates::builtins_only(Vec::new()), None)
                 .select_for_row(&fixture.binding.config);
-            assert_eq!(serde_json::to_value(&selected).unwrap(), serde_json::to_value(&snapshot).unwrap());
+            let expected_selected = snapshot_bundle.for_backend(&fixture.binding.config.api_backend).specs.clone();
+            assert_eq!(serde_json::to_value(&selected).unwrap(), serde_json::to_value(&expected_selected).unwrap());
             let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
             actor.sampler_handle = xai_grok_sampler::SamplerActor::spawn(
                 actor.turn_sampler_config_from_binding(&fixture.binding).await,
@@ -2099,7 +2105,7 @@ async fn interim_messages_fork_override_matches_committed_parent() {
             assert!(outcome.is_ok(), "parent fork refused: {:?}", outcome.err());
             let request = xai_grok_sampling_types::ConversationRequest {
                 tools: selected,
-                search_admission: Some(xai_grok_sampling_types::SearchAdmission::for_row(true, &snapshot)),
+                search_admission: Some(xai_grok_sampling_types::SearchAdmission::for_row(true, &expected_selected)),
                 model: Some(fixture.binding.config.model.clone()),
                 ..Default::default()
             };
@@ -2210,10 +2216,17 @@ async fn a3_fork_surface(snapshot: &super::ToolSpecBundle, registration: &str, a
     );
     assert_eq!(binding.credentials, fixture.binding.credentials);
     assert_eq!(original.search_admission.unwrap().admitted(), admitted);
+    assert!(original.native_bound_preparation.is_none());
+    let expected_tools: Vec<_> = snapshot
+        .specs
+        .iter()
+        .filter(|spec| snapshot.has_valid_identity() || spec.name == "send_message")
+        .cloned()
+        .collect();
     assert_eq!(
         serde_json::to_value(&original.tools).unwrap(),
-        serde_json::to_value(&snapshot.specs).unwrap(),
-        "A3 fork keeps exact parent coordinates, schemas, exposure and empty MCP membership"
+        serde_json::to_value(&expected_tools).unwrap(),
+        "A3 fork keeps exact resolvable parent coordinates, schemas, exposure and empty MCP membership"
     );
     let installed = fixture
         .actor
@@ -2316,7 +2329,7 @@ async fn responses_fork_override_bridge_cutover() {
             ToolConfig::for_tool::<xai_grok_tools::implementations::use_tool::UseTool>().with_name("bridge__invoke"),
         ]).await);
         parent.actor.models_manager.insert_test_entry("r12-parent",
-            entry_with_deferred_tools("r12-parent", true, &["bridge__invoke", "z_builtin"]));
+            entry_with_deferred_tools("r12-parent", true, &["bridge__invoke", "z_builtin", "send_message"]));
         parent.actor.models_manager.set_current_model_id(acp::ModelId::new("r12-parent"));
         for (name, namespace, kind) in [
             ("z_builtin", ToolNamespace::GrokBuild, ToolKind::Other),
@@ -2324,6 +2337,7 @@ async fn responses_fork_override_bridge_cutover() {
             ("search_tool", ToolNamespace::GrokBuild, ToolKind::Other),
             ("use_tool", ToolNamespace::GrokBuild, ToolKind::Other),
             ("policy__root_message", ToolNamespace::GrokBuild, ToolKind::ActiveAgentMessage),
+            ("send_message", ToolNamespace::GrokBuild, ToolKind::ActiveAgentMessage),
             ("ask_user_question", ToolNamespace::GrokBuild, ToolKind::Other),
             ("workflow", ToolNamespace::GrokBuild, ToolKind::Workflow),
             ("alpha__lookup", ToolNamespace::MCP, ToolKind::Other),
@@ -2336,6 +2350,8 @@ async fn responses_fork_override_bridge_cutover() {
             let snapshot = tokio::time::timeout(std::time::Duration::from_secs(30), reply).await.unwrap().unwrap()
                 .filter_for_subagent();
             assert!(snapshot.has_valid_identity());
+            assert!(snapshot.native_inputs.is_none());
+            assert!(snapshot.specs.iter().any(|spec| spec.name == "send_message" && spec.exposure == xai_grok_sampling_types::ToolExposure::Deferred));
             assert!(!snapshot.specs.iter().any(|spec| ["alpha__lookup", "policy__root_message", "ask_user_question", "workflow"].contains(&spec.name.as_str())));
             for name in ["bridge__discover", "bridge__invoke", "search_tool", "use_tool", "builtin__renamed"] {
                 assert!(snapshot.specs.iter().any(|spec| spec.name == name), "A3 parent snapshot anti-vacuity: {name}");
@@ -2432,9 +2448,17 @@ async fn a4_fork_companion_scenarios(
                 None,
             )
             .select_for_row(&fixture.binding.config);
+        let expected_selected = if bundle.has_valid_identity() {
+            bundle
+                .for_backend(&fixture.binding.config.api_backend)
+                .specs
+                .clone()
+        } else {
+            Vec::new()
+        };
         assert_eq!(
             serde_json::to_value(&selected).unwrap(),
-            serde_json::to_value(&snapshot).unwrap()
+            serde_json::to_value(&expected_selected).unwrap()
         );
         let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
         actor.sampler_handle = xai_grok_sampler::SamplerActor::spawn(
@@ -2458,6 +2482,7 @@ async fn a4_fork_companion_scenarios(
             )
             .unwrap();
         let live = parent_golden_live_binding(&fixture, scenario, backend, flag);
+        let _trace = SessionActor::a3_trace_outer(None);
         let drainer = fixture.actor.clone();
         let drain = tokio::task::spawn_local(async move {
             while let Some(event) = event_rx.recv().await {
@@ -2512,26 +2537,53 @@ async fn a4_fork_companion_scenarios(
         drain.abort();
         let _ = drain.await;
         assert!(outcome.is_ok(), "parent fork refused: {:?}", outcome.err());
-        let request = xai_grok_sampling_types::ConversationRequest {
-            tools: selected,
-            search_admission: Some(xai_grok_sampling_types::SearchAdmission::for_row(
-                true, &snapshot,
-            )),
-            model: Some(fixture.binding.config.model.clone()),
-            ..Default::default()
-        };
+        let builds = SessionActor::a3_take_outer_builds();
+        assert_eq!(builds.len(), 1);
+        let (request, binding) = &builds[0];
+        assert_eq!(
+            serde_json::to_value(&binding.config).unwrap(),
+            serde_json::to_value(&fixture.binding.config).unwrap()
+        );
+        assert_eq!(binding.credentials, fixture.binding.credentials);
+        assert_eq!(
+            serde_json::to_value(&request.tools).unwrap(),
+            serde_json::to_value(&expected_selected).unwrap()
+        );
+        assert!(bundle.native_inputs.is_none());
+        assert!(request.native_bound_preparation.is_none());
         assert_eq!(
             serde_json::to_value(&fixture.actor.forked_tool_override.as_ref().unwrap().specs)
                 .unwrap(),
             serde_json::to_value(&snapshot).unwrap()
         );
-        parent_golden_capture_body(
-            &format!("fork/{scenario}"),
-            &fixture,
-            &request,
-            "actual parent SnapshotToolDefinitions reply through the unchanged fork selector, validated against HTTP; ImageBudget gate holds the turn before the bound-build reply is consumed",
-            parent_registry.clone(),
-        );
+        if bundle.has_valid_identity() {
+            parent_golden_capture_body(
+                &format!("fork/{scenario}"),
+                &fixture,
+                request,
+                "actual bound fork request with the captured parent companion and row; ImageBudget holds the turn before its bound-build reply is consumed",
+                parent_registry.clone(),
+            );
+        } else {
+            assert!(!request.search_admission.unwrap().admitted());
+            assert!(fixture.live_wire.exchanges.borrow().is_empty());
+            let exchanges = fixture.wire.exchanges.borrow();
+            assert_eq!(exchanges.len(), 1);
+            assert!(
+                exchanges[0]
+                    .parsed_body
+                    .get("tools")
+                    .is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty))
+            );
+            let mut expected =
+                xai_grok_sampling_types::conversation::build_messages_request(request);
+            expected.set_stream(Some(true));
+            assert_eq!(
+                exchanges[0].parsed_body,
+                serde_json::to_value(expected).unwrap(),
+                "A4 invalid companion degrades through the complete legacy Messages encoder",
+            );
+        }
         cancel.cancel();
     }
 }

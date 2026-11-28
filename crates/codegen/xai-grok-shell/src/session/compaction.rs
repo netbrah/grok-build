@@ -4618,7 +4618,7 @@ mod binding_tests {
         row.api_backend = ApiBackend::Messages;
         row.supports_search_tool = true;
         let selected = actor
-            .turn_native_tool_candidates(&prepared.builtin_defs, &prepared.mcp_specs)
+            .turn_native_tool_candidates(&prepared)
             .select_for_row(&row);
         let selected_mcp: Vec<_> = selected
             .into_iter()

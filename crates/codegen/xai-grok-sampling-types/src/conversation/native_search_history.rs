@@ -2502,6 +2502,43 @@ impl NativeEligibleInputs {
             })
     }
 
+    /// Match the admitted Messages carrier schema without changing registry coordinates.
+    pub fn for_messages_carrier(
+        &self,
+        specs: &mut [super::ToolSpec],
+    ) -> Result<Self, NativeUnavailable> {
+        if !self.matches_specs(specs) {
+            return Err(NativeUnavailable::UnknownIdentity);
+        }
+        let mut entries = self.entries.clone();
+        for entry in &mut entries {
+            let spec = specs
+                .get_mut(entry.position)
+                .ok_or(NativeUnavailable::UnknownIdentity)?;
+            if spec.name != super::messages::TOOL_SEARCH_CARRIER_NAME {
+                continue;
+            }
+            let schema = super::messages::tool_search_d2_input_schema();
+            if spec.parameters == schema {
+                continue;
+            }
+            spec.parameters = schema;
+            let schema_bytes: Arc<[u8]> =
+                encode_native(&spec.parameters, NATIVE_SOURCE_BYTES)?.into();
+            let schema_digest = super::projection::native_content_digest(&schema_bytes);
+            *entry = NativeEligibleEntry::checked(
+                entry.position,
+                entry.namespace_kind,
+                entry.qualified_namespace.clone(),
+                entry.child_name.clone(),
+                spec.clone(),
+                schema_bytes,
+                schema_digest,
+            )?;
+        }
+        Self::checked(entries, self.candidates)
+    }
+
     /// Positions refer to the original snapshot, never a name-based lookup.
     pub fn select(
         &self,
@@ -6453,7 +6490,9 @@ mod tests {
         assert!(!restored.domain().complete());
         assert_eq!(
             NativeFinalizationEvidence::request_digest(
-                &crate::ConversationRequest::from_items(vec![crate::ConversationItem::user("test")]),
+                &crate::ConversationRequest::from_items(vec![crate::ConversationItem::user(
+                    "test"
+                )]),
                 &crate::ApiBackend::GenerateContent,
             ),
             Err(NativePlanRefusal::InvalidQualification),

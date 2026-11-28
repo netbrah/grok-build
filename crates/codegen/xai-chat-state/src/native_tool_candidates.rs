@@ -17,6 +17,7 @@ pub struct NativeToolCandidates {
     /// UNCAPTURED transport input, which is not `Inactive`; the guarded build
     /// entrypoint refuses it. It lives beside, never inside, `native_inputs`.
     history_entry: Option<crate::types::NativeHistoryEntry>,
+    messages_variant: Option<Box<Self>>,
 }
 
 impl NativeToolCandidates {
@@ -27,6 +28,7 @@ impl NativeToolCandidates {
             mcp_membership: BTreeSet::new(),
             native_inputs: None,
             history_entry: None,
+            messages_variant: None,
         }
     }
 
@@ -37,7 +39,14 @@ impl NativeToolCandidates {
             mcp_membership,
             native_inputs: None,
             history_entry: None,
+            messages_variant: None,
         }
+    }
+
+    /// Attach the same snapshot's inline-only declaration form; the root keeps its captured history entry.
+    pub fn with_messages_variant(mut self, variant: Self) -> Self {
+        self.messages_variant = Some(Box::new(variant));
+        self
     }
 
     /// Select MCP exposure using the captured request row.
@@ -46,7 +55,17 @@ impl NativeToolCandidates {
     }
 
     /// Transform prepared specs, preserving membership only for surviving tools.
-    pub fn map_specs(mut self, transform: impl FnOnce(Vec<ToolSpec>) -> Vec<ToolSpec>) -> Self {
+    pub fn map_specs(self, mut transform: impl FnMut(Vec<ToolSpec>) -> Vec<ToolSpec>) -> Self {
+        self.map_specs_inner(&mut transform)
+    }
+
+    fn map_specs_inner(
+        mut self,
+        transform: &mut dyn FnMut(Vec<ToolSpec>) -> Vec<ToolSpec>,
+    ) -> Self {
+        if let Some(variant) = self.messages_variant.take() {
+            self.messages_variant = Some(Box::new(variant.map_specs_inner(transform)));
+        }
         self.specs = transform(self.specs);
         self.native_inputs = None;
         // `history_entry` is deliberately untouched: an arbitrary spec map may
@@ -107,7 +126,14 @@ impl NativeToolCandidates {
             mcp_membership: BTreeSet::new(),
             native_inputs: None,
             history_entry: self.history_entry,
+            messages_variant: None,
         }
+    }
+
+    /// Transfer projected declarations without replacing the caller's captured history entry.
+    pub fn replace_declarations(self, mut projected: Self) -> Self {
+        projected.history_entry = self.history_entry;
+        projected
     }
 
     /// Guarded bound-build entrypoint: the row selection plus the retained
@@ -133,7 +159,7 @@ impl NativeToolCandidates {
     }
 
     pub fn select_with_identity(
-        self,
+        mut self,
         config: &SamplingConfig,
     ) -> (
         Vec<ToolSpec>,
@@ -143,6 +169,11 @@ impl NativeToolCandidates {
             >,
         >,
     ) {
+        if config.api_backend == ApiBackend::Messages
+            && let Some(variant) = self.messages_variant.take()
+        {
+            self = *variant;
+        }
         let include_mcp = config.api_backend == ApiBackend::Messages && config.supports_search_tool;
         let mut positions = Vec::new();
         let mut specs = Vec::new();
@@ -158,12 +189,28 @@ impl NativeToolCandidates {
         }
         let inputs = self
             .native_inputs
-            .and_then(|inputs| inputs.select_exposure(&positions, &specs).ok())
+            .and_then(|inputs| {
+                let selected = inputs.select_exposure(&positions, &specs).ok()?;
+                if config.api_backend == ApiBackend::Messages
+                    && xai_grok_sampling_types::SearchAdmission::for_row(
+                        config.supports_search_tool,
+                        &specs,
+                    )
+                    .admitted()
+                {
+                    selected.for_messages_carrier(&mut specs).ok()
+                } else {
+                    Some(selected)
+                }
+            })
             .map(std::sync::Arc::new);
         (specs, inputs)
     }
 
     pub fn filter_positions(mut self, positions: &[usize]) -> Self {
+        if let Some(variant) = self.messages_variant.take() {
+            self.messages_variant = Some(Box::new(variant.filter_positions(positions)));
+        }
         let specs: Option<Vec<_>> = positions
             .iter()
             .map(|position| self.specs.get(*position).cloned())

@@ -807,8 +807,8 @@ async fn native_candidates_wait_for_final_mcp_prefix_snapshot() {
         let mut row = a.chat_state_handle.capture_transport_binding().await.unwrap().config;
         row.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
         row.supports_search_tool = true;
-        let tools = a.turn_native_tool_candidates(&prepared.builtin_defs, &prepared.mcp_specs).select_for_row(&row);
-        let expected: Vec<_> = a.turn_base_tool_specs(&prepared.builtin_defs).into_iter().chain(
+        let tools = a.turn_native_tool_candidates(&prepared).select_for_row(&row);
+        let expected: Vec<_> = a.turn_base_tool_specs(&prepared.for_backend(&row.api_backend).builtin_defs).into_iter().chain(
             ["linear__early", "linear__final"].map(|name| xai_grok_sampling_types::ToolSpec {
                 name: name.into(), description: Some("Final-prefix MCP fixture".into()), parameters: schema.clone(), exposure: xai_grok_sampling_types::ToolExposure::Deferred,
             })
@@ -816,6 +816,6 @@ async fn native_candidates_wait_for_final_mcp_prefix_snapshot() {
         assert_eq!(serde_json::to_value(&tools).unwrap(), serde_json::to_value(&expected).unwrap(), "U3 post-wait candidates must include the final registered qualified schema");
         let (again, paid_again) = a.prepare_native_tool_candidates_timed().await;
         assert_eq!(paid_again, 0, "completed initialization does not repay the wait");
-        assert_eq!(serde_json::to_value(a.turn_native_tool_candidates(&again.builtin_defs, &again.mcp_specs).select_for_row(&row)).unwrap(), serde_json::to_value(expected).unwrap());
+        assert_eq!(serde_json::to_value(a.turn_native_tool_candidates(&again).select_for_row(&row)).unwrap(), serde_json::to_value(expected).unwrap());
     }).await;
 }

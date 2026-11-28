@@ -275,8 +275,7 @@ pub(crate) fn clean_orphaned_blocks_by_adjacency(messages: &mut Vec<crate::messa
 /// (the builder's assistant blocks are Thinking/Text/ToolUse only): the
 /// compact-JSON byte count / BYTES_PER_TOKEN.
 fn item_token_estimate(msg: &crate::messages::Message) -> u64 {
-    let item_json =
-        serde_json::to_vec(msg).expect("Message serializes (N3's own prelude)");
+    let item_json = serde_json::to_vec(msg).expect("Message serializes (N3's own prelude)");
     xai_token_estimation::estimate_tokens(&String::from_utf8_lossy(&item_json))
 }
 
@@ -331,8 +330,7 @@ pub(crate) fn strip_thinking_blocks(
         // mutable content borrow below (borrow-checker). Only the all-older
         // replay arm consumes it; every other arm leaves it false (unused).
         let within_cap = if i < last_idx && replay_older {
-            item_token_estimate(msg)
-                <= crate::request_validation::MAX_MODEL_CONTEXT_ITEM_TOKENS
+            item_token_estimate(msg) <= crate::request_validation::MAX_MODEL_CONTEXT_ITEM_TOKENS
         } else {
             false
         };
@@ -736,7 +734,7 @@ fn image_source_or_fallback(url: &str) -> Result<crate::messages::ImageSource, S
 /// against the built registry's `client_name`
 /// (`xai-grok-tools/src/registry/types.rs:1398`). No such test exists yet, so
 /// that leg stays open and this value is a manual mirror of `SEARCH_TOOL_NAME`.
-const TOOL_SEARCH_CARRIER_NAME: &str = "search_tool";
+pub(super) const TOOL_SEARCH_CARRIER_NAME: &str = "search_tool";
 
 /// R-2 (apex-waj.36 cut 2; SPEC-W2 R-2.1, G-7): the fixed advertisement
 /// sentence, VERBATIM — the dash is U+2014 (an ASCII `-` is the T-2.1
@@ -807,7 +805,7 @@ Query forms:
 /// `#[serde(alias = "max_results")]`) rather than by re-spelling this schema —
 /// the alternative silently discarded the key the declaration requires.
 /// `declared_max_results_spelling_reaches_the_limit_field` pins the pairing.
-fn tool_search_d2_input_schema() -> serde_json::Value {
+pub(super) fn tool_search_d2_input_schema() -> serde_json::Value {
     serde_json::json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
@@ -885,9 +883,8 @@ fn d2_answer_reference_names(item: &tool_search::ToolSearchItem) -> Vec<String> 
 
 pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::MessagesRequest {
     use crate::messages::{
-        ContentBlock, Message, MessageContent, MessageRole, MessagesRequest,
-        MessagesRequestParts, OutputConfig, SystemParam, TextBlock, ToolChoiceParam, ToolParam,
-        ToolResultContent,
+        ContentBlock, Message, MessageContent, MessageRole, MessagesRequest, MessagesRequestParts,
+        OutputConfig, SystemParam, TextBlock, ToolChoiceParam, ToolParam, ToolResultContent,
     };
     use crate::presence::RequestPresence;
 
@@ -1254,7 +1251,9 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                 // same-tag items) keep coalescing exactly as pre-cut.
                 let class = u.synthetic_reason.clone();
                 let cm_present = pending_user_cm || class == SyntheticReason::CompactionMeta;
-                if cm_present && !pending_user.is_empty() && pending_user_class.as_ref() != Some(&class)
+                if cm_present
+                    && !pending_user.is_empty()
+                    && pending_user_class.as_ref() != Some(&class)
                 {
                     flush_user(&mut pending_user, &mut messages);
                 }
@@ -1413,31 +1412,23 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                             // declared search carrier tool (G-19; CC1/CC2).
                             // Replay it only when the caller's static region
                             // declares it — see `d2_carrier_declared`.
-                            _ => d2_carrier_declared
-                                .then(|| TOOL_SEARCH_CARRIER_NAME.to_owned()),
+                            _ => d2_carrier_declared.then(|| TOOL_SEARCH_CARRIER_NAME.to_owned()),
                         };
-                        let id = item
-                            .call_id()
-                            .or_else(|| item.id())
-                            .map(str::to_owned);
+                        let id = item.call_id().or_else(|| item.id()).map(str::to_owned);
                         match (name, id) {
-                            (Some(name), Some(id)) => pending_assistant.push(
-                                ContentBlock::ToolUse {
+                            (Some(name), Some(id)) => {
+                                pending_assistant.push(ContentBlock::ToolUse {
                                     id,
                                     name,
                                     // The search payload verbatim (R-5.1):
                                     // `arguments` on the Responses family,
                                     // `input` on the Messages family —
                                     // `arguments()` covers both.
-                                    input: item
-                                        .arguments()
-                                        .cloned()
-                                        .unwrap_or_default()
-                                        .into(),
+                                    input: item.arguments().cloned().unwrap_or_default().into(),
                                     caller: None,
                                     cache_control: None,
-                                },
-                            ),
+                                })
+                            }
                             _ => {
                                 tracing::warn!(
                                     "D2 discovery call half degraded to the \
@@ -1467,16 +1458,14 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                                 // assistant buffer — otherwise the
                                 // tool_result is an orphan the adjacency
                                 // pass strips (G-20), so degrade instead.
-                                pending_assistant
-                                    .iter()
-                                    .any(|b| {
-                                        matches!(
-                                            b,
-                                            ContentBlock::ToolUse {
-                                                id: emitted, ..
-                                            } if emitted == id
-                                        )
-                                    })
+                                pending_assistant.iter().any(|b| {
+                                    matches!(
+                                        b,
+                                        ContentBlock::ToolUse {
+                                            id: emitted, ..
+                                        } if emitted == id
+                                    )
+                                })
                             });
                         match paired_id {
                             Some(tool_use_id) => {
@@ -1539,8 +1528,7 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                     Some(m) => m,
                     None => forward_model[item_idx],
                 };
-                let r8_suppressed = r8_active
-                    && matches!(owner_model, Some(m) if m != model_slug);
+                let r8_suppressed = r8_active && matches!(owner_model, Some(m) if m != model_slug);
                 if !r8_suppressed && (!thinking.is_empty() || !signature.is_empty()) {
                     pending_assistant.push(ContentBlock::Thinking {
                         thinking,
@@ -1667,25 +1655,28 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
         let mut mapped: Vec<ToolParam> = req
             .tools
             .iter()
-            .map(|t| ToolParam::Custom(crate::messages::ToolCustom {
-                name: t.name.clone(),
-                description: t.description.clone(),
-                input_schema: t.parameters.clone(),
-                cache_control: None,
-                // MSGDEFERLOWER-1 (apex-lk0d): the Messages twin of
-                // `conversation/responses.rs:834`. A static client tool whose
-                // `exposure` (`conversation.rs:922`) the shell already set to
-                // `Deferred` — `turn_base_tool_specs`,
-                // `xai-grok-shell/src/session/acp_session_impl/sampler_turn.rs:361`
-                // — rides an ADMITTED row with `defer_loading: true`. It keeps its
-                // full declaration: the lowering withholds it from the provider's
-                // eager corpus, it never drops it from `tools[]`. Every other cell
-                // emits `None`, which serialises no key (`src/messages.rs:620`), so
-                // an un-admitted row and an admitted row with nothing withheld stay
-                // byte-identical to pre-cut (the scope rule). `Some(false)` is
-                // unrepresentable here, which is R-1.6's donor divergence.
-                defer_loading: (admitted && t.exposure == ToolExposure::Deferred).then_some(true),
-            }))
+            .map(|t| {
+                ToolParam::Custom(crate::messages::ToolCustom {
+                    name: t.name.clone(),
+                    description: t.description.clone(),
+                    input_schema: t.parameters.clone(),
+                    cache_control: None,
+                    // MSGDEFERLOWER-1 (apex-lk0d): the Messages twin of
+                    // `conversation/responses.rs:834`. A static client tool whose
+                    // `exposure` (`conversation.rs:922`) the shell already set to
+                    // `Deferred` — `turn_base_tool_specs`,
+                    // `xai-grok-shell/src/session/acp_session_impl/sampler_turn.rs:361`
+                    // — rides an ADMITTED row with `defer_loading: true`. It keeps its
+                    // full declaration: the lowering withholds it from the provider's
+                    // eager corpus, it never drops it from `tools[]`. Every other cell
+                    // emits `None`, which serialises no key (`src/messages.rs:620`), so
+                    // an un-admitted row and an admitted row with nothing withheld stay
+                    // byte-identical to pre-cut (the scope rule). `Some(false)` is
+                    // unrepresentable here, which is R-1.6's donor divergence.
+                    defer_loading: (admitted && t.exposure == ToolExposure::Deferred)
+                        .then_some(true),
+                })
+            })
             .collect();
         // F5 per-tool breakpoint: the marker spends the free 4th marker
         // slot on the LAST CLIENT tool. Union-forced re-wrap (MSGW F1):
@@ -1897,16 +1888,12 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
     let dptu = req.disable_parallel_tool_use;
     let tool_choice: Option<ToolChoiceParam> = match req.tool_choice.as_ref() {
         Some(tc) => Some(match tc {
-            ConversationToolChoice::Auto => {
-                ToolChoiceParam::Auto {
-                    disable_parallel_tool_use: dptu,
-                }
-            }
-            ConversationToolChoice::Required => {
-                ToolChoiceParam::Any {
-                    disable_parallel_tool_use: dptu,
-                }
-            }
+            ConversationToolChoice::Auto => ToolChoiceParam::Auto {
+                disable_parallel_tool_use: dptu,
+            },
+            ConversationToolChoice::Required => ToolChoiceParam::Any {
+                disable_parallel_tool_use: dptu,
+            },
             ConversationToolChoice::Function(name) => ToolChoiceParam::Tool {
                 name: name.clone(),
                 disable_parallel_tool_use: dptu,
@@ -1916,7 +1903,9 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
         }),
         // Operator declared the toggle with no explicit choice: emit explicit auto (behavior-preserving
         // — auto is the default) carrying the toggle.
-        None => dptu.map(|v| ToolChoiceParam::Auto { disable_parallel_tool_use: Some(v) }),
+        None => dptu.map(|v| ToolChoiceParam::Auto {
+            disable_parallel_tool_use: Some(v),
+        }),
     };
 
     // WIRE-NEUTRAL-2 (apex-ayl.86): ultra is resolved at the REQUEST level,
@@ -1928,8 +1917,7 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
     // pre-cut `to_messages_api` path, zero-diff (M2).
     let effort = match req.reasoning_effort {
         Some(crate::ReasoningEffort::Ultra) => Some(
-            req
-                .ultra_wire_effort
+            req.ultra_wire_effort
                 .unwrap_or(crate::ReasoningEffort::Max)
                 .as_str()
                 .to_string(),
@@ -2003,10 +1991,9 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
         stop_sequences: req.stop_sequences.clone(),
         thinking,
         output_config,
-        metadata: req
-            .user_id
-            .clone()
-            .map(|uid| crate::messages::Metadata { user_id: RequestPresence::value(uid) }),
+        metadata: req.user_id.clone().map(|uid| crate::messages::Metadata {
+            user_id: RequestPresence::value(uid),
+        }),
         // MGW F1 (apex-ayl.115): the config-declared servers ride the
         // wire in BETA param form (r#type "url").
         mcp_servers: req.mcp_servers.clone().map(|decls| {

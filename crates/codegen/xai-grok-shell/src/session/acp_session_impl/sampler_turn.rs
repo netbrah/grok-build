@@ -322,6 +322,17 @@ pub(super) struct PreparedTurnTools {
             xai_grok_sampling_types::conversation::native_search_history::NativeEligibleInputs,
         >,
     >,
+    messages_variant: Option<Box<Self>>,
+}
+
+impl PreparedTurnTools {
+    pub(super) fn for_backend(&self, backend: &xai_grok_sampling_types::ApiBackend) -> &Self {
+        if *backend == xai_grok_sampling_types::ApiBackend::Messages {
+            self.messages_variant.as_deref().unwrap_or(self)
+        } else {
+            self
+        }
+    }
 }
 
 pub(super) struct PrimaryNativeReceipt {
@@ -337,7 +348,7 @@ pub(super) enum BridgeDeclarationSource {
 
 #[derive(Clone)]
 pub(super) struct BridgeDeclarationProjection {
-    bundle: ToolSpecBundle,
+    pub(super) bundle: ToolSpecBundle,
     mcp_membership: std::collections::BTreeSet<String>,
     appended: Vec<ToolSpec>,
     appended_native_entries: Vec<
@@ -420,24 +431,28 @@ impl BridgeDeclarationProjection {
     }
 
     pub(super) fn candidates(&self) -> xai_chat_state::NativeToolCandidates {
-        let specs: Vec<_> = self
-            .bundle
-            .specs
-            .iter()
-            .chain(&self.appended)
-            .cloned()
-            .collect();
+        let candidates = self.candidates_for_bundle(&self.bundle);
+        if let Some(variant) = &self.bundle.messages_variant {
+            candidates.with_messages_variant(self.candidates_for_bundle(variant))
+        } else {
+            candidates
+        }
+    }
+
+    fn candidates_for_bundle(
+        &self,
+        bundle: &ToolSpecBundle,
+    ) -> xai_chat_state::NativeToolCandidates {
+        let specs: Vec<_> = bundle.specs.iter().chain(&self.appended).cloned().collect();
         let native_inputs = if self.appended_native_entries.is_empty() {
-            self.bundle.native_inputs.clone()
+            bundle.native_inputs.clone()
         } else {
             (|| {
-                let mut entries = match &self.bundle.native_inputs {
-                    Some(inputs) if inputs.matches_specs(&self.bundle.specs) => {
+                let mut entries = match &bundle.native_inputs {
+                    Some(inputs) if inputs.matches_specs(&bundle.specs) => {
                         inputs.entries().to_vec()
                     }
-                    None if self.bundle.specs.is_empty() && self.bundle.has_valid_identity() => {
-                        Vec::new()
-                    }
+                    None if bundle.specs.is_empty() && bundle.has_valid_identity() => Vec::new(),
                     _ => return None,
                 };
                 for entry in &self.appended_native_entries {
@@ -571,8 +586,6 @@ impl SessionActor {
     }
 
     pub(super) async fn prepare_native_tool_candidates_timed(&self) -> (PreparedTurnTools, u64) {
-        use xai_grok_tools::types::tool::ToolNamespace;
-
         let prep_span = region::Region::from_span(tracing::info_span!(
             "turn.tool_prep",
             mcp_wait_ms = tracing::field::Empty,
@@ -582,16 +595,53 @@ impl SessionActor {
         let prep_start = tokio::time::Instant::now();
         let mcp_wait_ms = self.wait_for_tool_preparation().await;
         let bridge = self.agent.borrow().tool_bridge().clone();
-        let snapshot = bridge.tools_with_identity();
+        let variants = bridge.tool_definition_variants();
+        let snapshot: Vec<_> = variants
+            .iter()
+            .map(|entry| (entry.definition.clone(), entry.namespace, entry.kind))
+            .collect();
+        let messages_snapshot: Vec<_> = variants
+            .into_iter()
+            .map(|entry| (entry.inline_mcp_definition, entry.namespace, entry.kind))
+            .collect();
         #[cfg(test)]
-        tests::after_native_candidate_snapshot(
-            &snapshot
-                .iter()
-                .map(|(definition, namespace, _)| (definition.clone(), *namespace))
-                .collect::<Vec<_>>(),
-        )
-        .await;
-        let inventory: child_tool_projection::ToolIdentityInventory = snapshot.into();
+        {
+            let config = self.chat_state_handle.get_sampling_config().await;
+            let traced = if config.is_some_and(|config| {
+                config.api_backend == xai_grok_sampling_types::ApiBackend::Messages
+            }) {
+                &messages_snapshot
+            } else {
+                &snapshot
+            };
+            tests::after_native_candidate_snapshot(
+                &traced
+                    .iter()
+                    .map(|(definition, namespace, _)| (definition.clone(), *namespace))
+                    .collect::<Vec<_>>(),
+            )
+            .await;
+        }
+        let mut prepared = self.native_tools_from_inventory(snapshot.into());
+        prepared.messages_variant = Some(Box::new(
+            self.native_tools_from_inventory(messages_snapshot.into()),
+        ));
+        let tool_count =
+            self.turn_base_tool_specs(&prepared.builtin_defs).len() + prepared.mcp_specs.len();
+        prep_span.span().record("mcp_wait_ms", mcp_wait_ms as i64);
+        prep_span
+            .span()
+            .record("total_prep_ms", prep_start.elapsed().as_millis() as i64);
+        prep_span.span().record("tool_count", tool_count as i64);
+        prep_span.close();
+        (prepared, mcp_wait_ms)
+    }
+
+    fn native_tools_from_inventory(
+        &self,
+        inventory: child_tool_projection::ToolIdentityInventory,
+    ) -> PreparedTurnTools {
+        use xai_grok_tools::types::tool::ToolNamespace;
         let native_inputs = if inventory.is_empty() {
             None
         } else {
@@ -676,24 +726,15 @@ impl SessionActor {
             .collect();
         mcp_entries.sort_by(|a, b| a.1.name.cmp(&b.1.name));
         let (mcp_coordinates, mcp_specs): (Vec<_>, Vec<_>) = mcp_entries.into_iter().unzip();
-        let tool_count = self.turn_base_tool_specs(&builtin_defs).len() + mcp_specs.len();
-        prep_span.span().record("mcp_wait_ms", mcp_wait_ms as i64);
-        prep_span
-            .span()
-            .record("total_prep_ms", prep_start.elapsed().as_millis() as i64);
-        prep_span.span().record("tool_count", tool_count as i64);
-        prep_span.close();
-        (
-            PreparedTurnTools {
-                builtin_defs,
-                mcp_specs,
-                inventory,
-                builtin_coordinates,
-                mcp_coordinates,
-                native_inputs,
-            },
-            mcp_wait_ms,
-        )
+        PreparedTurnTools {
+            builtin_defs,
+            mcp_specs,
+            inventory,
+            builtin_coordinates,
+            mcp_coordinates,
+            native_inputs,
+            messages_variant: None,
+        }
     }
 
     pub(super) fn prepared_tool_bundle(&self, prepared: &PreparedTurnTools) -> ToolSpecBundle {
@@ -719,19 +760,28 @@ impl SessionActor {
             .as_ref()
             .and_then(|inputs| inputs.select_exposure(&positions, &specs).ok())
             .map(std::sync::Arc::new);
-        ToolSpecBundle::from_selected(prepared.inventory.clone(), selected)
-            .with_native_inputs(inputs)
+        let bundle = ToolSpecBundle::from_selected(prepared.inventory.clone(), selected)
+            .with_native_inputs(inputs);
+        if let Some(variant) = &prepared.messages_variant {
+            bundle.with_messages_variant(self.prepared_tool_bundle(variant))
+        } else {
+            bundle
+        }
     }
 
     pub(super) fn turn_native_tool_candidates(
         &self,
-        builtin_defs: &[ToolDefinition],
-        mcp_specs: &[ToolSpec],
+        prepared: &PreparedTurnTools,
     ) -> xai_chat_state::NativeToolCandidates {
-        let mut specs = self.turn_base_tool_specs(builtin_defs);
-        let membership = mcp_specs.iter().map(|spec| spec.name.clone()).collect();
-        specs.extend_from_slice(mcp_specs);
-        xai_chat_state::NativeToolCandidates::with_mcp_membership(specs, membership)
+        BridgeDeclarationProjection::prepared(
+            self.prepared_tool_bundle(prepared),
+            prepared
+                .mcp_specs
+                .iter()
+                .map(|spec| spec.name.clone())
+                .collect(),
+        )
+        .candidates()
     }
 
     pub(super) async fn prepare_tool_definitions_timed(&self) -> (Vec<ToolDefinition>, u64) {
@@ -872,23 +922,36 @@ impl SessionActor {
 
     pub(super) fn prepare_parent_tool_bundle(&self) -> ToolSpecBundle {
         let bridge = self.agent.borrow().tool_bridge().clone();
-        let inventory: child_tool_projection::ToolIdentityInventory =
-            bridge.tools_with_identity().into();
-        let plan_active = self.plan_mode.lock().is_active();
-        let selected = inventory
+        let variants = bridge.tool_definition_variants();
+        let full: Vec<_> = variants
             .iter()
-            .enumerate()
-            .filter(|(_, (_, namespace, _))| {
-                *namespace != xai_grok_tools::types::tool::ToolNamespace::MCP
-            })
-            .flat_map(|(coordinate, (definition, _, _))| {
-                let definitions =
-                    filter_cursor_tools_by_plan_mode(vec![definition.clone()], plan_active);
-                self.turn_base_tool_specs(&definitions)
+            .map(|entry| (entry.definition.clone(), entry.namespace, entry.kind))
+            .collect();
+        let messages: Vec<_> = variants
+            .into_iter()
+            .map(|entry| (entry.inline_mcp_definition, entry.namespace, entry.kind))
+            .collect();
+        self.parent_tool_bundle_from_inventory(full.into())
+            .with_messages_variant(self.parent_tool_bundle_from_inventory(messages.into()))
+    }
+
+    fn parent_tool_bundle_from_inventory(
+        &self,
+        inventory: child_tool_projection::ToolIdentityInventory,
+    ) -> ToolSpecBundle {
+        let prepared = self.native_tools_from_inventory(inventory.clone());
+        let selected: Vec<_> = prepared
+            .builtin_coordinates
+            .iter()
+            .copied()
+            .zip(&prepared.builtin_defs)
+            .flat_map(|(coordinate, definition)| {
+                self.turn_base_tool_specs(std::slice::from_ref(definition))
                     .into_iter()
                     .map(move |spec| (coordinate, spec))
-            });
-        ToolSpecBundle::from_selected(inventory.clone(), selected)
+            })
+            .collect();
+        ToolSpecBundle::from_selected(inventory, selected)
             .child_safe(child_tool_projection::ChildToolProjection::VerbatimMirror)
     }
 
