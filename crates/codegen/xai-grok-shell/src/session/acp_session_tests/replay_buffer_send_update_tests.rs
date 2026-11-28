@@ -657,6 +657,152 @@ async fn preserve_switch_applies_the_live_selection_while_supported() {
         })
         .await;
 }
+#[tokio::test(flavor = "current_thread")]
+async fn context_windows_apply_and_persist_for_all_backends() {
+    use crate::agent::config::{
+        Config, resolve_credentials, resolve_model_list, sampling_config_for_model,
+        to_acp_model_info,
+    };
+    use xai_grok_sampler::{ApiBackend, AuthScheme};
+    tokio::task::LocalSet::new().run_until(async {
+        for (backend, auth_scheme) in [
+            (ApiBackend::Messages, AuthScheme::XApiKey),
+            (ApiBackend::Responses, AuthScheme::Bearer),
+            (ApiBackend::GenerateContent, AuthScheme::XGoogApiKey),
+        ] {
+            let url = "https://window-matrix.example.invalid/v1";
+            let raw: toml::Value = toml::from_str(&format!(
+                "[model.window-matrix]\nmodel = \"window-matrix\"\nbase_url = \"{url}\"\napi_key = \"window-matrix-key\"\napi_backend = {}\nauth_scheme = {}\ncontext_windows = [262144, 1000000]\n",
+                serde_json::to_string(&backend).unwrap(),
+                serde_json::to_string(&auth_scheme).unwrap(),
+            )).unwrap();
+            let cfg = Config::new_from_toml_cfg(&raw).unwrap();
+            let models = resolve_model_list(&cfg, None);
+            let entry = models.get("window-matrix").unwrap();
+            let windows = vec![std::num::NonZeroU64::new(262_144).unwrap(),
+                std::num::NonZeroU64::new(1_000_000).unwrap()];
+            assert_eq!((entry.info.context_window.get(), &entry.info.context_windows,
+                &entry.info.api_backend, &entry.info.auth_scheme, entry.info.base_url.as_str()),
+                (262_144, &windows, &backend, &auth_scheme, url));
+            let acp_models = to_acp_model_info(&models);
+            let meta = acp_models.get(&acp::ModelId::new("window-matrix")).unwrap().meta.as_ref().unwrap();
+            assert_eq!(meta.get("contextWindows"), Some(&serde_json::json!([262144, 1000000])));
+            assert_eq!(meta.get("totalContextTokens"), Some(&serde_json::json!(262144)));
+            let ReplaySendUpdateFixture { mut actor, mut persistence_rx, .. } =
+                make_replay_send_update_fixture().await;
+            let directory = tempfile::TempDir::new().unwrap();
+            actor.session_info.id = acp::SessionId::new(format!("window-matrix-{backend:?}"));
+            actor.session_info.cwd = directory.path().to_string_lossy().into_owned();
+            let info = crate::session::info::Info {
+                id: actor.session_info.id.clone(),
+                cwd: actor.session_info.cwd.clone(),
+            };
+            let persistence_deps = || crate::session::persistence::SessionDeps {
+                sampling_client: xai_grok_sampler::SamplingClient::new(sampling_config_for_model(
+                    entry, resolve_credentials(entry, None), None, None, None, None,
+                )).unwrap(),
+                storage_mode: crate::config::StorageMode::Local,
+                auth_manager: None,
+                relay_sync: None,
+                gateway: None,
+                session_summary_model: "window-matrix".to_owned(),
+                registry_title_sync: None,
+                search_index: crate::session::storage::search::SharedSearchIndex::never_indexed(),
+                session_kind: None,
+            };
+            let (persistence, _) = crate::session::persistence::new(
+                &info, acp::ModelId::new("window-matrix"), persistence_deps(),
+            ).await.unwrap();
+            let (chat_events, _chat_rx) = mpsc::unbounded_channel();
+            let cancel = tokio_util::sync::CancellationToken::new();
+            actor.chat_state_handle = xai_chat_state::ChatStateActor::spawn(
+                vec![], xai_grok_sampling_types::SamplingConfig::default(),
+                Box::new(crate::session::chat_persistence::ChannelChatPersistence::new(
+                    persistence.tx.clone(),
+                )), chat_events, cancel.clone(),
+            );
+            let actor = Arc::new(actor);
+            actor.models_manager.insert_test_entry("window-matrix", entry.clone());
+            for window in &windows {
+                let sampler = sampling_config_for_model(entry, resolve_credentials(entry, None),
+                    None, None, None, None);
+                actor.handle_set_session_model(crate::session::SessionModelSwitch {
+                    skip_prompt_rewrite: true,
+                    context_window_selection: crate::session::SwitchContextWindow::Set(Some(*window)),
+                    supported_context_windows: windows.clone(),
+                    ..test_model_switch(sampler)
+                }).await.unwrap();
+                let binding = actor.chat_state_handle.capture_transport_binding().await.unwrap();
+                assert_eq!((binding.config.context_window.get(), binding.config.api_backend,
+                    binding.config.base_url.as_str(),
+                    actor.compaction.context_window_selection.load(std::sync::atomic::Ordering::Relaxed),
+                    binding.credentials.api_key.as_deref()),
+                    (window.get(), backend.clone(), url, window.get(), Some("window-matrix-key")));
+                let saved_message = std::iter::from_fn(|| persistence_rx.try_recv().ok())
+                    .find(|msg| matches!(msg, PersistenceMsg::CurrentModel { .. }))
+                    .expect("selected window is persisted");
+                let saved = match &saved_message {
+                    PersistenceMsg::CurrentModel { context_window, .. } => *context_window,
+                    _ => unreachable!(),
+                };
+                assert_eq!(saved, Some(Some(*window)));
+                persistence.tx.send(saved_message).unwrap();
+                let (respond_to, flushed) = tokio::sync::oneshot::channel();
+                persistence.tx.send(PersistenceMsg::FlushAndAck { respond_to }).unwrap();
+                tokio::time::timeout(Duration::from_secs(5), flushed)
+                    .await.unwrap().unwrap().unwrap();
+                let (loaded, resumed_persistence) = crate::session::persistence::load_light(
+                    &info, None, false, persistence_deps(),
+                ).await.unwrap();
+                assert_eq!(
+                    (&loaded.summary.current_model_id, loaded.summary.context_window),
+                    (&acp::ModelId::new("window-matrix"), Some(*window)),
+                );
+                let mut resumed = make_replay_send_update_fixture().await.actor;
+                resumed.session_info.id = loaded.summary.info.id.clone();
+                resumed.session_info.cwd = loaded.summary.info.cwd.clone();
+                let (resumed_events, _resumed_rx) = mpsc::unbounded_channel();
+                let resumed_cancel = tokio_util::sync::CancellationToken::new();
+                resumed.chat_state_handle = xai_chat_state::ChatStateActor::spawn(
+                    loaded.chat_history, xai_grok_sampling_types::SamplingConfig::default(),
+                    Box::new(crate::session::chat_persistence::ChannelChatPersistence::new(
+                        resumed_persistence.tx.clone(),
+                    )), resumed_events, resumed_cancel.clone(),
+                );
+                let resumed = Arc::new(resumed);
+                let resumed_key = loaded.summary.current_model_id.0.to_string();
+                let resumed_entry = models.get(&resumed_key).unwrap();
+                resumed.models_manager.insert_test_entry(&resumed_key, resumed_entry.clone());
+                assert_eq!(resumed.compaction.context_window_selection.load(
+                    std::sync::atomic::Ordering::Relaxed,
+                ), 0);
+                resumed.handle_set_session_model(crate::session::SessionModelSwitch {
+                    skip_prompt_rewrite: true,
+                    context_window_selection: crate::session::SwitchContextWindow::Set(
+                        loaded.summary.context_window,
+                    ),
+                    supported_context_windows: resumed_entry.info.context_windows.clone(),
+                    ..test_model_switch(sampling_config_for_model(
+                        resumed_entry, resolve_credentials(resumed_entry, None),
+                        None, None, None, None,
+                    ))
+                }).await.unwrap();
+                let resumed_binding = resumed.chat_state_handle.capture_transport_binding()
+                    .await.unwrap();
+                assert_eq!((
+                    resumed_binding.config.context_window.get(), resumed_binding.config.api_backend,
+                    resumed_binding.config.base_url.as_str(),
+                    resumed.compaction.context_window_selection.load(
+                        std::sync::atomic::Ordering::Relaxed,
+                    ), resumed_binding.credentials.api_key.as_deref(),
+                ), (window.get(), backend.clone(), url, window.get(), Some("window-matrix-key")));
+                resumed_cancel.cancel();
+            }
+            cancel.cancel();
+        }
+    }).await;
+}
+
 /// Stores `window` as the selection and returns a config that uses it.
 fn selected_window_config(
     actor: &SessionActor,
