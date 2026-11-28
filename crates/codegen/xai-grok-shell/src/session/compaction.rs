@@ -13,8 +13,9 @@ use crate::session::helpers::CompactionStateContext;
 use crate::session::helpers::compaction_context::CompactionInputs;
 use crate::session::helpers::compaction_context::to_system_reminder;
 use crate::session::helpers::session_compact::{
-    COMPACT_FAILED_PREFIX, CompactOutput, CompactionOutcome, build_compaction_prompt,
-    generate_session_compact, is_context_length_error, retain_session_asset_files,
+    COMPACT_FAILED_PREFIX, CompactOutput, CompactionOutcome, CompactionToolSurface,
+    build_compaction_prompt, generate_session_compact, is_context_length_error,
+    retain_session_asset_files,
 };
 use crate::session::persistence::PersistenceMsg;
 use crate::session::two_pass::{
@@ -255,6 +256,42 @@ impl SessionActor {
                 .and_then(|entry| entry.info.model_family.clone())
         })
     }
+    pub(super) async fn prepare_compaction_tool_surface(
+        &self,
+        binding: &xai_chat_state::RequestTransportBinding,
+    ) -> Result<CompactionToolSurface, acp::Error> {
+        let (prepared, _) = self.prepare_native_tool_candidates_timed().await;
+        let projection = self
+            .bridge_projection_for_turn(
+                Some(&prepared),
+                None,
+                super::child_tool_projection::ChildMessagingGrant::Ungranted,
+            )
+            .ok_or_else(|| {
+                acp::Error::internal_error().data("native compaction projection is unavailable")
+            })?;
+        let (tools, inputs) = projection
+            .candidates()
+            .select_with_identity(&binding.config);
+        let mut request = ConversationRequest::default().with_tools(tools);
+        request.native_eligible_inputs = inputs;
+        request.search_admission = Some(xai_grok_sampling_types::SearchAdmission::for_row(
+            binding.config.supports_search_tool,
+            &request.tools,
+        ));
+        self.project_bound_bridge_declarations(&mut request, binding, &projection)
+            .map_err(|error| {
+                acp::Error::internal_error().data(format!(
+                    "native compaction tool preparation failed: {error}",
+                ))
+            })?;
+        Ok(CompactionToolSurface {
+            tools: request.tools,
+            hosted_tools: self.hosted_tools_for_turn(),
+            search_admission: request.search_admission,
+        })
+    }
+
     /// The prompt is already embedded, so this bypasses the single-pass sampler and calls `generate_session_compact` directly.
     /// Agent `RefCell` borrows are only taken for synchronous snapshots (never held across `.await`).
     /// A long-lived borrow would race with turn/compact/cancel and panic on double-borrow.
@@ -275,23 +312,28 @@ impl SessionActor {
                 return None;
             }
         };
-        let tool_defs = self.prepare_tool_definitions().await;
-        let tools = self.turn_base_tool_specs(&tool_defs);
-        let compaction_tool_tokens = xai_chat_state::estimate_tool_specs_tokens(&tools);
+        let tool_surface = match self.prepare_compaction_tool_surface(&binding).await {
+            Ok(surface) => surface,
+            Err(error) => {
+                tracing::warn!(%error, "two_pass: failed to prepare native tool surface");
+                return None;
+            }
+        };
+        let compaction_tool_tokens =
+            xai_chat_state::estimate_tool_specs_tokens(&tool_surface.tools);
         let wall_clock_budget_secs = self
             .agent
             .borrow()
             .compaction_policy()
             .wall_clock_budget_secs;
-        let hosted_tools = self.hosted_tools_for_turn();
         #[cfg(test)]
         binding_tests::record_inputs(binding_tests::GeneratorInputs {
             site: "two-pass",
             history: history.clone(),
-            tools: tools.clone(),
-            hosted: hosted_tools.clone(),
+            tools: tool_surface.tools.clone(),
+            hosted: tool_surface.hosted_tools.clone(),
             token_kind: "specs",
-            token_input: serde_json::to_value(&tools).unwrap(),
+            token_input: serde_json::to_value(&tool_surface.tools).unwrap(),
             tool_tokens: compaction_tool_tokens,
             config: sampling_config.clone(),
             client_backend: client.api_backend(),
@@ -303,8 +345,7 @@ impl SessionActor {
         match generate_session_compact(
             history,
             compaction_tool_tokens,
-            tools,
-            hosted_tools,
+            tool_surface,
             client,
             self.session_info.id.clone(),
             &sampling_config,
@@ -1064,8 +1105,7 @@ impl SessionActor {
         auto_trigger: bool,
         estimated_input_tokens: u64,
         context_window: u64,
-        compaction_tools: Vec<xai_grok_sampling_types::ToolSpec>,
-        compaction_hosted_tools: Vec<xai_grok_sampling_types::HostedTool>,
+        tool_surface: CompactionToolSurface,
         compaction_tool_tokens: u64,
         segment_messages: &[ConversationItem],
         tokens_before: u64,
@@ -1130,8 +1170,10 @@ impl SessionActor {
         }
         let mut request = xai_grok_sampling_types::ConversationRequest::from_items(compact_input)
             .with_model(sampling_config.model.clone())
-            .with_tools(compaction_tools);
-        request.hosted_tools = compaction_hosted_tools;
+            .with_tools(tool_surface.tools);
+        request.hosted_tools = tool_surface.hosted_tools;
+        request.search_admission = tool_surface.search_admission;
+        request.max_output_tokens = sampling_config.max_completion_tokens;
         request.reasoning_effort = sampling_config.reasoning_effort;
         request.x_grok_session_id = Some(self.session_info.id.0.to_string());
         #[cfg(test)]
@@ -1743,30 +1785,19 @@ impl SessionActor {
         let sampling_client = self
             .prepare_chat_completion_from_binding(&mut binding, false)
             .await?;
-        let backend_search_active = self.backend_search_active();
-        let effective_tool_defs: Vec<xai_grok_sampling_types::ToolDefinition> = self
-            .prepare_tool_definitions()
-            .await
-            .into_iter()
-            .filter(|td| !backend_search_active || td.function.name != "web_search")
-            .collect();
+        let tool_surface = self.prepare_compaction_tool_surface(&binding).await?;
         let compaction_tool_tokens =
-            xai_chat_state::estimate_tool_definitions_tokens(&effective_tool_defs);
+            xai_chat_state::estimate_tool_specs_tokens(&tool_surface.tools);
         #[cfg(test)]
-        let compaction_token_input = serde_json::to_value(&effective_tool_defs).unwrap();
-        let compaction_tools: Vec<xai_grok_sampling_types::ToolSpec> = effective_tool_defs
-            .into_iter()
-            .map(xai_grok_sampling_types::ToolSpec::from)
-            .collect();
-        let compaction_hosted_tools: Vec<xai_grok_sampling_types::HostedTool> =
-            self.hosted_tools_for_turn();
+        let compaction_token_input = serde_json::to_value(&tool_surface.tools).unwrap();
+        let compaction_tools = tool_surface.tools.clone();
         #[cfg(test)]
         binding_tests::record_inputs(binding_tests::GeneratorInputs {
             site: "full",
             history: simplified_messages.clone(),
             tools: compaction_tools.clone(),
-            hosted: compaction_hosted_tools.clone(),
-            token_kind: "definitions",
+            hosted: tool_surface.hosted_tools.clone(),
+            token_kind: "specs",
             token_input: compaction_token_input,
             tool_tokens: compaction_tool_tokens,
             config: sampling_config.clone(),
@@ -1811,12 +1842,14 @@ impl SessionActor {
         let estimated_input_tokens =
             xai_chat_state::estimate_conversation_tokens(&simplified_messages);
         let auto_trigger = matches!(trigger, xai_grok_telemetry::events::CompactionTrigger::Auto);
-        // Codex remote compaction v2 (provider-side): default-on for the codex family
-        // on the Responses backend; the policy flag or a non-codex model stays local.
-        if self.agent.borrow().compaction_policy().remote_compaction_v2
+        // A lower output cap cannot carry the remote-v2 trigger; retain the local engine's budget.
+        let remote_v2_selected = self.agent.borrow().compaction_policy().remote_compaction_v2
             && sampling_config.api_backend == ApiBackend::Responses
-            && let Some("codex") = self.codex_model_family(&sampling_config.model).as_deref()
-        {
+            && self.codex_model_family(&sampling_config.model).as_deref() == Some("codex");
+        let remote_v2_cap_supported = sampling_config
+            .max_completion_tokens
+            .is_none_or(|cap| cap >= 20_000);
+        if remote_v2_selected && remote_v2_cap_supported {
             return self
                 .run_codex_remote_compact(
                     &codex_provider_conversation,
@@ -1827,8 +1860,7 @@ impl SessionActor {
                     auto_trigger,
                     estimated_input_tokens,
                     context_window,
-                    compaction_tools,
-                    compaction_hosted_tools,
+                    tool_surface,
                     compaction_tool_tokens,
                     &segment_messages,
                     tokens_before,
@@ -1840,6 +1872,14 @@ impl SessionActor {
                 )
                 .await;
         }
+        if remote_v2_selected {
+            tracing::warn!(
+                model = %sampling_config.model,
+                max_output_tokens = ?sampling_config.max_completion_tokens,
+                minimum_remote_output_tokens = 20_000,
+                "remote-v2 output cap is below the trigger minimum; using local compaction within the captured budget"
+            );
+        }
         let wall_clock_budget_secs = self
             .agent
             .borrow()
@@ -1848,8 +1888,7 @@ impl SessionActor {
         let sampler = crate::session::helpers::full_replace_compaction::ShellCompactionSampler::new(
             use_short_prompt,
             user_context.clone(),
-            compaction_tools.clone(),
-            compaction_hosted_tools.clone(),
+            tool_surface.clone(),
             compaction_tool_tokens,
             sampling_client,
             self.session_info.id.clone(),
@@ -3620,7 +3659,11 @@ mod binding_tests {
         a.config.reasoning_effort = Some(ReasoningEffort::High);
         a.config.ultra_wire_effort = Some(ReasoningEffort::Medium);
         a.config.supports_search_tool = case.admitted;
-        a.config.max_completion_tokens = Some(8192);
+        a.config.max_completion_tokens = Some(if case.expected_engine == ExpectedEngine::Remote {
+            24_000
+        } else {
+            8192
+        });
         a.config.temperature = Some(0.375);
         a.config.top_p = (case.backend != ApiBackend::Messages).then_some(0.625);
         a.config.max_retries = Some(0);
@@ -3703,12 +3746,13 @@ mod binding_tests {
     struct LegacySurface {
         tools: Vec<ToolSpec>,
         hosted: Vec<HostedTool>,
+        search_admission: Option<xai_grok_sampling_types::SearchAdmission>,
         token_kind: &'static str,
         token_input: serde_json::Value,
         tokens: u64,
     }
 
-    async fn legacy_surface(actor: &SessionActor, two_pass: bool) -> LegacySurface {
+    async fn legacy_surface(actor: &SessionActor) -> LegacySurface {
         let bridge = actor.agent.borrow().tool_bridge().clone();
         assert!(
             bridge
@@ -3721,7 +3765,7 @@ mod binding_tests {
         let defs = actor.prepare_tool_definitions().await;
         assert!(!defs.iter().any(|d| d.function.name == "mcp__u7__lookup"));
         let hosted = actor.hosted_tools_for_turn();
-        assert!(!hosted.is_empty());
+        assert_eq!(hosted.is_empty(), !actor.backend_search_active());
         let active = actor.backend_search_active();
         let full_defs: Vec<ToolDefinition> = defs
             .iter()
@@ -3741,22 +3785,14 @@ mod binding_tests {
             serde_json::to_value(&full).unwrap(),
             "legacy conversions must be distinguishable"
         );
-        if two_pass {
-            LegacySurface {
-                tokens: xai_chat_state::estimate_tool_specs_tokens(&prepared),
-                token_kind: "specs",
-                token_input: serde_json::to_value(&prepared).unwrap(),
-                tools: prepared,
-                hosted,
-            }
-        } else {
-            LegacySurface {
-                tokens: xai_chat_state::estimate_tool_definitions_tokens(&full_defs),
-                token_kind: "definitions",
-                token_input: serde_json::to_value(&full_defs).unwrap(),
-                tools: full,
-                hosted,
-            }
+        let (request, _) = f10_primary_request(actor).await;
+        LegacySurface {
+            tokens: xai_chat_state::estimate_tool_specs_tokens(&request.tools),
+            token_kind: "specs",
+            token_input: serde_json::to_value(&request.tools).unwrap(),
+            tools: request.tools,
+            hosted,
+            search_admission: request.search_admission,
         }
     }
 
@@ -3874,6 +3910,8 @@ mod binding_tests {
                 .with_model(fixture.a.config.model.clone())
                 .with_tools(surface.tools.clone());
             expected.hosted_tools = surface.hosted.clone();
+            expected.search_admission = surface.search_admission;
+            expected.max_output_tokens = fixture.a.config.max_completion_tokens;
             expected.reasoning_effort = fixture.a.config.reasoning_effort;
             expected.x_grok_session_id = Some(fixture.actor.session_info.id.0.to_string());
             assert_eq!(
@@ -3916,7 +3954,7 @@ mod binding_tests {
 
     async fn exercise_sender(case: Case, two_pass: bool) {
         let fixture = fixture(&case).await;
-        let surface = legacy_surface(&fixture.actor, two_pass).await;
+        let surface = legacy_surface(&fixture.actor).await;
         let mut baseline_tools = None;
         for interleave in [false, true] {
             fixture
@@ -4242,7 +4280,7 @@ mod binding_tests {
             .actor
             .models_manager
             .insert_test_entry(&fixture.b.config.model, entry);
-        let surface = legacy_surface(&fixture.actor, false).await;
+        let surface = legacy_surface(&fixture.actor).await;
         let expected_config = fixture
             .actor
             .assemble_sampler_config_without_refresh(&fixture.a)
@@ -4426,6 +4464,8 @@ mod binding_tests {
             .with_model(fixture.a.config.model.clone())
             .with_tools(surface.tools);
         expected_request.hosted_tools = surface.hosted;
+        expected_request.search_admission = surface.search_admission;
+        expected_request.max_output_tokens = fixture.a.config.max_completion_tokens;
         expected_request.reasoning_effort = fixture.a.config.reasoning_effort;
         expected_request.x_grok_session_id = Some(fixture.actor.session_info.id.0.to_string());
         assert_eq!(
@@ -4514,7 +4554,7 @@ mod binding_tests {
             .await;
     }
 
-    async fn candidate_builtin_surface(actor: &SessionActor, two_pass: bool) -> LegacySurface {
+    async fn candidate_builtin_surface(actor: &SessionActor) -> LegacySurface {
         let defs = actor.prepare_tool_definitions().await;
         assert!(
             defs.iter()
@@ -4553,23 +4593,7 @@ mod binding_tests {
         );
         let hosted = actor.hosted_tools_for_turn();
         assert_eq!(hosted.is_empty(), !active);
-        if two_pass {
-            LegacySurface {
-                token_kind: "specs",
-                token_input: serde_json::to_value(&prepared).unwrap(),
-                tokens: xai_chat_state::estimate_tool_specs_tokens(&prepared),
-                tools: prepared,
-                hosted,
-            }
-        } else {
-            LegacySurface {
-                token_kind: "definitions",
-                token_input: serde_json::to_value(&filtered).unwrap(),
-                tokens: xai_chat_state::estimate_tool_definitions_tokens(&filtered),
-                tools: ordinary,
-                hosted,
-            }
-        }
+        legacy_surface(actor).await
     }
 
     async fn register_compaction_candidate(actor: &SessionActor) {
@@ -4638,7 +4662,7 @@ mod binding_tests {
         for fixture in [&baseline, &candidate] {
             fixture.actor.supports_backend_search.set(backend_search);
         }
-        let surface = candidate_builtin_surface(&baseline.actor, two_pass).await;
+        let surface = candidate_builtin_surface(&baseline.actor).await;
         register_compaction_candidate(&candidate.actor).await;
         let mut baseline_wire_tools = None;
         for (index, (fixture, interleave)) in
@@ -4662,6 +4686,7 @@ mod binding_tests {
                 .actor
                 .assemble_sampler_config_without_refresh(&fixture.a)
                 .await;
+            let expected_surface = legacy_surface(&fixture.actor).await;
             let guard = TraceGuard::new(
                 interleave.then(|| fixture.b.clone()),
                 fixture.refresh_count.clone(),
@@ -4676,17 +4701,40 @@ mod binding_tests {
             assert_eq!(
                 (serde_json::to_value(&inputs.tools).unwrap(), &inputs.hosted),
                 (
-                    serde_json::to_value(&surface.tools).unwrap(),
-                    &surface.hosted
+                    serde_json::to_value(&expected_surface.tools).unwrap(),
+                    &expected_surface.hosted
                 ),
-                "U5 complete compaction surface equals its isolated builtin baseline"
+                "U5 complete compaction surface equals the captured-row primary surface"
+            );
+            let without_new_mcp: Vec<_> = inputs
+                .tools
+                .iter()
+                .filter(|spec| spec.name != "u5__lookup")
+                .cloned()
+                .collect();
+            assert_eq!(
+                serde_json::to_value(&without_new_mcp).unwrap(),
+                serde_json::to_value(&surface.tools).unwrap()
+            );
+            let candidate_count = inputs
+                .tools
+                .iter()
+                .filter(|spec| spec.name == "u5__lookup")
+                .count();
+            assert_eq!(
+                candidate_count,
+                usize::from(index > 0 && case.backend == ApiBackend::Messages && case.admitted)
             );
             assert_eq!(
                 (inputs.token_kind, &inputs.token_input, inputs.tool_tokens),
-                (surface.token_kind, &surface.token_input, surface.tokens),
-                "U5 compaction token accounting keeps its distinct builtin input"
+                (
+                    expected_surface.token_kind,
+                    &expected_surface.token_input,
+                    expected_surface.tokens
+                ),
+                "U5 compaction token accounting follows the captured native surface"
             );
-            assert_inputs(fixture, &case, &trace, &surface, &config, two_pass);
+            assert_inputs(fixture, &case, &trace, &expected_surface, &config, two_pass);
             assert!(
                 fixture.server_b.requests().is_empty(),
                 "U5 sender never selects the installed B transport"
@@ -4706,13 +4754,22 @@ mod binding_tests {
             assert_eq!(request.header("x-u7-row"), Some("a"));
             let body = request.body.as_ref().unwrap();
             assert_eq!(body["model"], fixture.a.config.model);
+            let without_new_mcp = serde_json::Value::Array(
+                body["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|tool| tool["name"] != "u5__lookup")
+                    .cloned()
+                    .collect(),
+            );
             if let Some(expected) = &baseline_wire_tools {
                 assert_eq!(
-                    &body["tools"], expected,
-                    "U5 complete sent tools add no candidate-induced MCP or native entry"
+                    &without_new_mcp, expected,
+                    "U5 the eligible MCP addition preserves every builtin and native declaration"
                 );
             } else {
-                baseline_wire_tools = Some(body["tools"].clone());
+                baseline_wire_tools = Some(without_new_mcp);
             }
             assert_binding(
                 &fixture
@@ -4770,6 +4827,271 @@ mod binding_tests {
         }
         tokio::task::LocalSet::new()
             .run_until(exercise_candidate_rows(false))
+            .await;
+    }
+
+    async fn f10_primary_request(
+        actor: &SessionActor,
+    ) -> (ConversationRequest, RequestTransportBinding) {
+        use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
+        let (prepared, _) = actor.prepare_native_tool_candidates_timed().await;
+        let projection = actor
+            .bridge_projection_for_turn(
+                Some(&prepared),
+                None,
+                super::super::child_tool_projection::ChildMessagingGrant::Ungranted,
+            )
+            .unwrap();
+        let candidates = projection
+            .candidates()
+            .with_history_entry(xai_chat_state::NativeHistoryEntry::send_only(
+                NativeHistoryRequirement::Inactive,
+            ))
+            .unwrap();
+        let (mut request, binding) = actor
+            .chat_state_handle
+            .build_request_with_binding(
+                candidates,
+                None,
+                false,
+                None,
+                "f10-conversation".into(),
+                "f10-primary".into(),
+            )
+            .await
+            .unwrap();
+        actor
+            .project_bound_bridge_declarations(&mut request, &binding, &projection)
+            .unwrap();
+        request.hosted_tools = actor.hosted_tools_for_turn();
+        (request, binding)
+    }
+
+    async fn f10_primary_body(fixture: &Fixture) -> (ConversationRequest, serde_json::Value) {
+        use futures_util::StreamExt;
+        let actor = &fixture.actor;
+        let (request, mut binding) = f10_primary_request(actor).await;
+        let client = actor
+            .prepare_chat_completion_from_binding(&mut binding, false)
+            .await
+            .unwrap();
+        match binding.config.api_backend {
+            ApiBackend::Messages => {
+                let (mut stream, _) = client
+                    .conversation_stream_messages(request.clone())
+                    .await
+                    .unwrap();
+                while let Some(event) = stream.next().await {
+                    event.unwrap();
+                }
+            }
+            ApiBackend::Responses => {
+                let (mut stream, _, _) = client
+                    .conversation_stream_responses(request.clone(), &mut None)
+                    .await
+                    .unwrap();
+                while let Some(event) = stream.next().await {
+                    event.unwrap();
+                }
+            }
+            backend => panic!("unexpected F10 test backend: {backend:?}"),
+        }
+        let body = fixture
+            .server_a
+            .requests()
+            .last()
+            .unwrap()
+            .body
+            .clone()
+            .unwrap();
+        (request, body)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn f10_compaction_and_next_primary_use_bound_native_surface() {
+        const NAME: &str = "session::acp_session::compaction::binding_tests::f10_compaction_and_next_primary_use_bound_native_surface";
+        if isolated(NAME) {
+            return;
+        }
+        tokio::task::LocalSet::new().run_until(async {
+            for (backend, admitted, remote, two_pass) in [
+                (ApiBackend::Messages, true, false, false),
+                (ApiBackend::Messages, true, false, true),
+                (ApiBackend::Messages, false, false, false),
+                (ApiBackend::Responses, true, false, false),
+                (ApiBackend::Responses, true, true, false),
+                (ApiBackend::Responses, false, true, false),
+            ] {
+                let case = Case {
+                    backend: backend.clone(), admitted, session_token: false, remote,
+                    family: remote.then_some("codex"),
+                    expected_engine: if remote { ExpectedEngine::Remote } else { ExpectedEngine::Local },
+                };
+                let mut fixture = fixture(&case).await;
+                register_compaction_candidate(&fixture.actor).await;
+                fixture.a.config.max_completion_tokens = Some(24_000);
+                fixture.actor.chat_state_handle.install_transport_binding(fixture.a.clone()).await.unwrap();
+                if backend == ApiBackend::Responses {
+                    let loaded: Vec<ConversationItem> = serde_json::from_value(serde_json::json!([
+                        {"type": "discovery", "item": {
+                            "type": "tool_search_call", "id": "f10_search_item", "call_id": "f10_search",
+                            "execution": "client", "status": "completed", "arguments": {"query": "lookup"}
+                        }},
+                        {"type": "discovery", "item": {
+                            "type": "tool_search_output", "id": "f10_search_output", "call_id": "f10_search",
+                            "execution": "client", "status": "completed", "tools": [{
+                                "type": "function", "name": "u5__lookup", "description": "stub MCP tool",
+                                "parameters": {"type": "object", "properties": {"query": {"type": "string"}},
+                                    "required": ["query"], "additionalProperties": false}, "defer_loading": true
+                            }]
+                        }}
+                    ])).unwrap();
+                    fixture.history.splice(3..3, loaded);
+                    fixture.actor.chat_state_handle.replace_conversation(fixture.history.clone());
+                    fixture.actor.chat_state_handle.get_conversation().await;
+                }
+                let (primary, before) = f10_primary_body(&fixture).await;
+                let guard = TraceGuard::new(Some(fixture.b.clone()), fixture.refresh_count.clone());
+                if remote {
+                    fixture.server_a.enqueue_response("/v1/responses", compact_success());
+                }
+                if two_pass {
+                    assert!(fixture.actor.two_pass_sample(two_pass_history(&fixture.history)).await.is_some());
+                } else {
+                    fixture.actor.run_compact().await.unwrap();
+                }
+                let trace = guard.take();
+                assert_eq!(trace.captured.len(), 1);
+                assert_binding(&trace.captured[0], &fixture.a);
+                assert!(fixture.server_b.requests().is_empty());
+                let requests = fixture.server_a.requests();
+                let compact = requests.last().unwrap().body.as_ref().unwrap();
+                assert_eq!(compact["tools"], before["tools"], "F10 compact declares the primary native surface");
+                let inputs = trace.inputs.as_ref().unwrap();
+                assert_eq!(serde_json::to_value(&inputs.tools).unwrap(), serde_json::to_value(&primary.tools).unwrap());
+                assert_eq!(primary.search_admission.unwrap().admitted(), admitted);
+                if backend == ApiBackend::Messages && admitted {
+                    let tools = compact["tools"].as_array().unwrap();
+                    let mcp = tools.iter().find(|tool| tool["name"] == "u5__lookup").unwrap();
+                    assert_eq!(mcp["defer_loading"], true);
+                    assert!(tools.iter().any(|tool| tool["type"] == "tool_search_tool_bm25_20251119"));
+                }
+                if remote {
+                    assert_eq!(trace.remote_request.as_ref().unwrap().search_admission, primary.search_admission);
+                    assert!(compact["max_output_tokens"].as_u64().unwrap() >= 20_000);
+                    assert_eq!(compact["tool_choice"], "auto");
+                    let input = compact["input"].as_array().unwrap();
+                    let call = input.iter().position(|item| item["type"] == "tool_search_call").unwrap();
+                    assert_eq!(input[call]["call_id"], "f10_search");
+                    assert_eq!(input[call + 1]["type"], "tool_search_output");
+                    assert_eq!(input[call + 1]["call_id"], "f10_search");
+                }
+                fixture.actor.chat_state_handle.install_transport_binding(fixture.a.clone()).await.unwrap();
+                fixture.actor.chat_state_handle.push_user_message(ConversationItem::user("Re-search lookup and continue"));
+                let (next, after) = f10_primary_body(&fixture).await;
+                assert_eq!(next.search_admission, primary.search_admission);
+                assert_eq!(after["tools"], before["tools"], "F10 next primary re-prepares native declarations");
+            }
+        }).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn f10_fork_compaction_uses_inherited_native_surface() {
+        const NAME: &str = "session::acp_session::compaction::binding_tests::f10_fork_compaction_uses_inherited_native_surface";
+        if isolated(NAME) {
+            return;
+        }
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let case = Case {
+                    backend: ApiBackend::Messages,
+                    admitted: true,
+                    session_token: false,
+                    remote: false,
+                    family: None,
+                    expected_engine: ExpectedEngine::Local,
+                };
+                let mut fixture = fixture(&case).await;
+                let (prepared, _) = fixture.actor.prepare_native_tool_candidates_timed().await;
+                let inherited = fixture.actor.prepared_tool_bundle(&prepared);
+                let actor = Arc::get_mut(&mut fixture.actor).unwrap();
+                actor.startup_hints.is_subagent = true;
+                actor.startup_hints.subagent_type = Some("explore".into());
+                actor.forked_tool_override = Some(inherited);
+                register_compaction_candidate(&fixture.actor).await;
+                let (primary, before) = f10_primary_body(&fixture).await;
+                assert!(!primary.tools.iter().any(|tool| tool.name == "u5__lookup"));
+                assert!(
+                    fixture
+                        .actor
+                        .two_pass_sample(two_pass_history(&fixture.history))
+                        .await
+                        .is_some()
+                );
+                let requests = fixture.server_a.requests();
+                let compact = requests.last().unwrap().body.as_ref().unwrap();
+                assert_eq!(
+                    compact["tools"], before["tools"],
+                    "F10 fork compaction must not expose post-snapshot tools"
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn f10_lower_task_cap_finishes_through_local_compaction() {
+        const NAME: &str = "session::acp_session::compaction::binding_tests::f10_lower_task_cap_finishes_through_local_compaction";
+        if isolated(NAME) {
+            return;
+        }
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let case = Case {
+                    backend: ApiBackend::Responses,
+                    admitted: true,
+                    session_token: false,
+                    remote: true,
+                    family: Some("codex"),
+                    expected_engine: ExpectedEngine::Local,
+                };
+                let mut fixture = fixture(&case).await;
+                fixture.b.config.max_completion_tokens = Some(24_000);
+                let guard = TraceGuard::new(Some(fixture.b.clone()), fixture.refresh_count.clone());
+                fixture.actor.run_compact().await.unwrap();
+                let trace = guard.take();
+                assert!(
+                    trace.remote_request.is_none(),
+                    "a lower cap uses the existing local fallback"
+                );
+                assert!(fixture.server_b.requests().is_empty());
+                let requests = fixture.server_a.requests();
+                assert_eq!(requests.len(), 1);
+                let body = requests[0].body.as_ref().unwrap();
+                assert_eq!(body["max_output_tokens"], 8192);
+                assert!(
+                    body["input"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|item| item["type"] != "compaction_trigger")
+                );
+                assert!(
+                    body["tools"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|tool| tool["type"] == "tool_search")
+                );
+                assert!(
+                    fixture
+                        .actor
+                        .chat_state_handle
+                        .get_conversation()
+                        .await
+                        .len()
+                        >= 2
+                );
+            })
             .await;
     }
 }

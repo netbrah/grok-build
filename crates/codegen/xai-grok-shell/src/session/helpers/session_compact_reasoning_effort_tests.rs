@@ -162,8 +162,7 @@ async fn compaction_request_body(
     let output = generate_session_compact(
         chat_history,
         0,
-        vec![],
-        vec![],
+        CompactionToolSurface::default(),
         client,
         acp::SessionId::new("reasoning-effort-test"),
         &config,
