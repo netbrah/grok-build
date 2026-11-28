@@ -9254,7 +9254,6 @@ fn endpoint_default_model_family_non_codex_still_fills() {
 /// can apply — the pre-P2.0 expectation (endpoint default fills family) is gone.
 #[test]
 fn p1_route_matrix_donor_wins_over_endpoint_defaults() {
-    let historical = grok_bake_is_historical();
     let raw: toml::Value = toml::from_str(
         r#"
             [endpoints]
@@ -9274,7 +9273,8 @@ fn p1_route_matrix_donor_wins_over_endpoint_defaults() {
         )]);
         let resolved = resolve_model_list(&cfg, Some(prefetched));
         let entry = resolved.get(dm).expect("model must exist");
-        if historical && dm == "grok-4.6" {
+        // Upstream 2bdd1d6a config.rs:2843-2858 includes every same-key bundled donor.
+        if default_model_entries(&cfg.endpoints).contains_key(dm) {
             assert_eq!(
                 entry.info.context_window.get(),
                 524_288,
@@ -12106,22 +12106,24 @@ fn row_swap_sol_non_donor_keeps_wire_semantics() {
                 (Some("codex"), ApiBackend::Responses)
             );
             assert!(!entry.info.supports_search_tool);
+            // Upstream 2bdd1d6a config.rs:2843-2858 fills raw placeholders from bundled rows.
             assert_eq!(
                 entry.info.context_window.get(),
                 table
                     .get(key)
                     .and_then(|row| row.context_window)
-                    .map_or(DEFAULT_CONTEXT_WINDOW, |value| value.get()),
-                "{key}: q36i supplies caps; bundled non-donors cannot fill an empty table"
+                    .map_or(seed[key].info.context_window.get(), |value| value.get()),
+                "{key}: q36i caps win; the same-key bundle fills an empty table"
             );
             assert_eq!(
                 entry.info.max_completion_tokens,
                 table.get(key).and_then(|row| row.max_completion_tokens)
             );
             let view = model_authority_view(&cfg, key, &Some(prefetched), entry);
+            // Upstream 2bdd1d6a config.rs:2844,2863-2864 donates the same-key backend too.
             assert_eq!(
                 (view.api_backend.value, view.api_backend.source),
-                (ApiBackend::Responses, FieldSource::CatalogInference)
+                (ApiBackend::Responses, FieldSource::Donor)
             );
             let sampler = sampling_config_for_model(
                 entry,
@@ -12371,6 +12373,11 @@ fn grok_47_rename_retires_all_baked_donors() {
             let resolved = resolve_model_list(&cfg, Some(rows.clone()));
             let entry = &resolved[key];
             let view = model_authority_view(&cfg, key, &Some(rows), entry);
+            let donor = seed.get(key);
+            // Upstream 2bdd1d6a config.rs:2843-2858 retains current same-key donors after renames.
+            let expected_window = donor.map_or(endpoint.unwrap_or(256_000), |entry| {
+                entry.info.context_window.get()
+            });
             assert_eq!(
                 (
                     entry.info.context_window.get(),
@@ -12378,15 +12385,18 @@ fn grok_47_rename_retires_all_baked_donors() {
                     view.context_window.source
                 ),
                 (
-                    endpoint.unwrap_or(256_000),
-                    endpoint.unwrap_or(256_000),
-                    if endpoint.is_some() {
+                    expected_window,
+                    expected_window,
+                    if donor.is_some() {
+                        FieldSource::Donor
+                    } else if endpoint.is_some() {
                         FieldSource::EndpointDefaults
                     } else {
                         FieldSource::BuiltIn
                     }
                 )
             );
+            // Upstream 2bdd1d6a config.rs:2844,2863-2864 preserves donor backend authority.
             assert_eq!(
                 (
                     entry.info.api_backend.clone(),
@@ -12396,7 +12406,11 @@ fn grok_47_rename_retires_all_baked_donors() {
                 (
                     ApiBackend::Responses,
                     ApiBackend::Responses,
-                    FieldSource::CatalogInference
+                    if donor.is_some() {
+                        FieldSource::Donor
+                    } else {
+                        FieldSource::CatalogInference
+                    }
                 )
             );
             assert_eq!(entry.info.model_family.as_deref(), Some("xai"));
