@@ -84,6 +84,7 @@ struct CapturedBlock {
     raw_json: String,
     typed_json: String,
     closed: bool,
+    reasoning_ordinal: Option<usize>,
 }
 
 fn start_matches(raw: &Value, typed: &ContentBlock) -> Result<bool, CaptureError> {
@@ -527,10 +528,10 @@ pub(crate) struct AttemptCapture {
     messages_observation_bytes: u64,
     messages_reserved_bytes: u64,
     messages_failure: Option<NativeUnavailable>,
-    native_coordinates: Vec<u32>,
+    native_coordinates: Vec<(u32, Option<usize>)>,
     native_failure_block: Option<u32>,
     native_starts: u64,
-    native_reasoning: Option<u32>,
+    native_reasoning: usize,
     native_reserved_response_bytes: u64,
     native_generation_funded: bool,
 }
@@ -1130,12 +1131,19 @@ impl AttemptCapture {
                     .as_ref()?
                     .unavailable(NativeUnavailable::Capacity);
             }
-            let reasoning = completed.response.items.iter().position(|item| {
-                matches!(
-                    item,
-                    xai_grok_sampling_types::ConversationItem::Reasoning(_)
-                )
-            });
+            let reasoning =
+                completed
+                    .response
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, item)| {
+                        matches!(
+                            item,
+                            xai_grok_sampling_types::ConversationItem::Reasoning(_)
+                        )
+                        .then_some(index)
+                    });
             let assistant = completed.response.items.iter().position(|item| {
                 matches!(
                     item,
@@ -1157,13 +1165,13 @@ impl AttemptCapture {
                     });
             for (ordinal, raw) in completed.content.into_iter().enumerate() {
                 let role = match raw.get("type").and_then(Value::as_str) {
-                    Some("thinking")
-                        if self.native_coordinates.get(ordinal).copied()
-                            == self.native_reasoning =>
-                    {
-                        reasoning.map(|item| (item as u64, "Reasoning"))
-                    }
-                    Some("thinking" | "redacted_thinking") => None,
+                    Some("thinking") => self
+                        .native_coordinates
+                        .get(ordinal)
+                        .and_then(|(_, close_ordinal)| *close_ordinal)
+                        .and_then(|close_ordinal| reasoning.clone().nth(close_ordinal))
+                        .map(|item| (item as u64, "Reasoning")),
+                    Some("redacted_thinking") => None,
                     Some("server_tool_use" | "tool_search_tool_result") => {
                         discovery.next().map(|item| (item as u64, "Discovery"))
                     }
@@ -1180,7 +1188,7 @@ impl AttemptCapture {
                 };
                 let bytes = encode_native(&raw, NATIVE_BLOCK_BYTES).ok()?;
                 blocks.push(NativeCapturedBlock {
-                    wire_index: *self.native_coordinates.get(ordinal)?,
+                    wire_index: self.native_coordinates.get(ordinal)?.0,
                     arrival_ordinal: ordinal as u64,
                     raw: String::from_utf8(bytes).ok()?,
                     partial_json: None,
@@ -1337,6 +1345,7 @@ impl AttemptCapture {
                         raw_json: String::new(),
                         typed_json: String::new(),
                         closed: false,
+                        reasoning_ordinal: None,
                     },
                 );
             }
@@ -1400,7 +1409,9 @@ impl AttemptCapture {
                 if matches!(&block.typed, ContentBlock::Thinking { thinking, signature }
                     if !thinking.is_empty() || !signature.is_empty())
                 {
-                    self.native_reasoning = Some(*index);
+                    // Ordinary reasoning is emitted in block-close order.
+                    block.reasoning_ordinal = Some(self.native_reasoning);
+                    self.native_reasoning += 1;
                 }
             }
             MessageStreamEvent::MessageDelta { delta, .. } => {
@@ -1464,7 +1475,11 @@ impl AttemptCapture {
             }
         }
         if self.is_passive() {
-            self.native_coordinates = self.blocks.keys().copied().collect();
+            self.native_coordinates = self
+                .blocks
+                .iter()
+                .map(|(index, block)| (*index, block.reasoning_ordinal))
+                .collect();
         }
         Ok(std::mem::take(&mut self.blocks)
             .into_values()
@@ -2859,6 +2874,79 @@ mod tests {
             .seal_native(1, status, true, 1, None)
             .expect("MSS_U3_REAL_CAPTURE_SEAL");
         (serde_json::to_value(evidence).unwrap(), output)
+    }
+
+    #[tokio::test]
+    async fn native_reasoning_views_follow_block_close_order() {
+        for close_order in [[0, 1], [1, 0]] {
+            let mut wire = vec![
+                start(),
+                block(
+                    0,
+                    json!({"type":"thinking","thinking":"first","signature":"first-signature"}),
+                ),
+                block(
+                    1,
+                    json!({"type":"thinking","thinking":"second","signature":"second-signature"}),
+                ),
+                block(2, json!({"type":"thinking","thinking":"","signature":""})),
+                stop(2),
+                block(3, json!({"type":"redacted_thinking","data":"opaque"})),
+                stop(3),
+            ];
+            wire.extend(close_order.map(stop));
+            wire.extend([
+                block(4, json!({"type":"text","text":"done"})),
+                stop(4),
+                terminal("end_turn"),
+                json!({"type":"message_stop"}),
+            ]);
+            let (evidence, events) = mss_u3_capture_evidence(wire).await;
+            let response = events
+                .iter()
+                .find_map(|event| match event {
+                    SamplingEvent::Completed { response, .. } => Some(response),
+                    _ => None,
+                })
+                .expect("ordinary multi-block reasoning completes");
+            assert_eq!(evidence["status"], "Accepted");
+            let positions = [0, 1].map(|index| {
+                close_order
+                    .iter()
+                    .position(|closed| *closed == index)
+                    .unwrap()
+            });
+            assert_eq!(
+                evidence["view_roles"],
+                json!([
+                    [positions[0], "Reasoning"],
+                    [positions[1], "Reasoning"],
+                    null,
+                    null,
+                    [2, "Text"],
+                ])
+            );
+            for index in [0, 1] {
+                let raw: Value =
+                    serde_json::from_str(evidence["blocks"][index]["raw"].as_str().unwrap())
+                        .unwrap();
+                let view =
+                    &response.items[evidence["view_roles"][index][0].as_u64().unwrap() as usize];
+                let xai_grok_sampling_types::ConversationItem::Reasoning(reasoning) = view else {
+                    panic!("thinking source must link to ordinary reasoning");
+                };
+                assert_eq!(
+                    serde_json::to_value(&reasoning.summary).unwrap(),
+                    json!([
+                        {"type":"summary_text","text":raw["thinking"]}
+                    ])
+                );
+                assert_eq!(
+                    reasoning.encrypted_content.as_deref(),
+                    raw["signature"].as_str()
+                );
+            }
+        }
     }
 
     #[test]

@@ -1683,6 +1683,39 @@ fn auxiliary_suggest_manager(home: &std::path::Path) -> crate::agent::remote_con
     )
 }
 
+pub(super) fn assert_compact_recap_request(
+    request: &ConversationRequest,
+    history: &[ConversationItem],
+) {
+    use crate::session::helpers::session_recap;
+    let settings = crate::util::config::resolve_session_recap_settings_from_disk();
+    let transcript = session_recap::recap_transcript(
+        history,
+        settings.user_message_max_chars,
+        settings.agent_reply_max_chars,
+        settings.transcript_max_chars,
+    )
+    .expect("the fixture has a recap transcript");
+    let expected = vec![
+        ConversationItem::system(session_recap::RECAP_SYSTEM),
+        ConversationItem::user(transcript),
+    ];
+    assert_eq!(
+        serde_json::to_value(&request.items).unwrap(),
+        serde_json::to_value(expected).unwrap()
+    );
+    assert!(request.tools.is_empty());
+    assert!(request.hosted_tools.is_empty());
+    assert!(request.native_eligible_inputs.is_none());
+    assert_eq!(request.search_admission, None);
+    assert_eq!(request.ultra_wire_effort, None);
+    assert_eq!(request.prompt_cache_key, None);
+    assert_eq!(
+        request.length_policy,
+        xai_grok_sampling_types::LengthPolicy::Fail
+    );
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn recap_client_and_request_keep_captured_row() {
     const NAME: &str = "session::acp_session::recap_display_only_tests::recap_client_and_request_keep_captured_row";
@@ -1763,7 +1796,10 @@ async fn recap_client_and_request_keep_captured_row() {
             assert_eq!(sends.len(), 1, "one actual auxiliary request per caller");
             let request = &sends[0].1;
             assert_eq!(request.model.as_deref(), Some(expected_model), "recap and suggestions must retain captured request authority");
-            if matches!(call, "recap" | "btw") {
+            if call == "recap" {
+                assert_compact_recap_request(request, &before);
+                assert_eq!(request.reasoning_effort, fixture.a.config.reasoning_effort);
+            } else if call == "btw" {
                 assert_eq!((serde_json::to_value(&request.tools).unwrap(), &request.hosted_tools), (serde_json::to_value(&specs).unwrap(), &hosted), "complete prepared tool surfaces must remain unchanged");
                 assert_eq!(request.search_admission, Some(SearchAdmission::for_row(true, &specs)));
                 assert_eq!((request.reasoning_effort, request.ultra_wire_effort), (fixture.a.config.reasoning_effort, fixture.a.config.ultra_wire_effort));
@@ -1914,6 +1950,11 @@ async fn auxiliary_mcp_selection_keeps_builtin_snapshot_and_captured_row() {
                             agent.reminder_policy().clone(), agent.compaction_policy().clone(),
                             vec![xai_grok_sampling_types::HostedTool::WebSearch { options: None }], true,
                         );
+                        let marked = actor.prepare_tool_definitions().await.into_iter()
+                            .find(|definition| definition.function.name != "web_search")
+                            .unwrap().function.name;
+                        actor.models_manager.insert_test_entry("u6-operator",
+                            support::entry_with_deferred_tools("u6-operator", true, &[&marked]));
                     }
                     fixture.b.config.api_backend = next_backend.clone();
                     fixture.b.config.supports_search_tool = next_flag;
@@ -1933,17 +1974,28 @@ async fn auxiliary_mcp_selection_keeps_builtin_snapshot_and_captured_row() {
                     assert_eq!(baseline_sends[0].0, call);
                     let baseline = baseline_sends[0].1.clone();
                     drop(baseline_guard);
-                    assert!(baseline.tools.iter().any(|tool| tool.exposure == ToolExposure::Deferred));
-                    assert_eq!(baseline.tools.iter().any(|tool| tool.name == "web_search"), !backend_search);
-                    assert_eq!(!baseline.hosted_tools.is_empty(), backend_search);
+                    if call == "recap" {
+                        assert_compact_recap_request(&baseline, &history);
+                    } else {
+                        assert!(baseline.tools.iter().any(|tool| tool.exposure == ToolExposure::Deferred));
+                        assert_eq!(baseline.tools.iter().any(|tool| tool.name == "web_search"), !backend_search);
+                        assert_eq!(!baseline.hosted_tools.is_empty(), backend_search);
+                    }
                     let binding = fixture.actor.chat_state_handle.capture_transport_binding().await.unwrap();
                     assert_auxiliary_binding(&binding, &fixture.a);
-                    let (prepared, _) = fixture.actor.prepare_native_tool_candidates_timed().await;
-                    let bundle = fixture.actor.prepared_tool_bundle(&prepared);
-                    let (_, expected_native_inputs) = xai_chat_state::NativeToolCandidates::with_mcp_membership(
-                        bundle.specs,
-                        prepared.mcp_specs.iter().map(|spec| spec.name.clone()).collect(),
-                    ).with_native_inputs(bundle.native_inputs).select_with_identity(&binding.config);
+                    let expected_native_inputs = if call == "recap" {
+                        None
+                    } else {
+                        let (prepared, _) = fixture.actor.prepare_native_tool_candidates_timed().await;
+                        let prepared = prepared.for_backend(&binding.config.api_backend);
+                        let bundle = fixture.actor.prepared_tool_bundle(prepared);
+                        let (_, inputs) = xai_chat_state::NativeToolCandidates::with_mcp_membership(
+                            bundle.specs,
+                            prepared.mcp_specs.iter().map(|spec| spec.name.clone()).collect(),
+                        ).with_native_inputs(bundle.native_inputs).select_with_identity(&binding.config);
+                        assert!(inputs.is_some());
+                        inputs
+                    };
                     let guard = AuxiliaryGuard::new(fixture.b.clone());
                     match call {
                         "btw" => { fixture.actor.handle_side_question("What matters?", Vec::new()).await.unwrap(); }
@@ -1954,7 +2006,10 @@ async fn auxiliary_mcp_selection_keeps_builtin_snapshot_and_captured_row() {
                     assert_eq!(sends.len(), 1);
                     assert_eq!(sends[0].0, call);
                     let request = &sends[0].1;
-                    let eligible = backend == ApiBackend::Messages && flag;
+                    if call == "recap" {
+                        assert_compact_recap_request(request, &history);
+                    }
+                    let eligible = call == "btw" && backend == ApiBackend::Messages && flag;
                     let expected_tools: Vec<_> = baseline.tools.iter().cloned()
                         .chain(if eligible { mcp.clone() } else { Vec::new() }).collect();
                     let non_mcp: Vec<_> = request.tools.iter().filter(|tool| !mcp.iter().any(|m| m.name == tool.name)).cloned().collect();
@@ -1963,12 +2018,12 @@ async fn auxiliary_mcp_selection_keeps_builtin_snapshot_and_captured_row() {
                         "U6 actual recap and side-question sends preserve the non-MCP preparation snapshot");
                     assert_eq!(serde_json::to_value(&request.tools).unwrap(), serde_json::to_value(&expected_tools).unwrap(),
                         "U6 actual auxiliary sends must select exact qualified MCP schemas using captured A");
-                    assert_eq!(request.search_admission, Some(SearchAdmission::for_row(flag, &expected_tools)),
-                        "U6 actual auxiliary admission must use captured A, not installed B or the catalog");
+                    assert_eq!(request.search_admission,
+                        (call == "btw").then(|| SearchAdmission::for_row(flag, &expected_tools)),
+                        "U6 side-question admission uses captured A; recap stays tool-free");
                     let mut expected_request = baseline.clone();
                     expected_request.tools = expected_tools;
                     expected_request.native_eligible_inputs = expected_native_inputs;
-                    assert!(expected_request.native_eligible_inputs.is_some());
                     let native_identity = |request: &ConversationRequest| {
                         request.native_eligible_inputs.as_ref().map(|inputs| {
                             assert!(inputs.matches_specs(&request.tools));
@@ -2005,11 +2060,12 @@ async fn auxiliary_mcp_selection_keeps_builtin_snapshot_and_captured_row() {
                     } else {
                         assert_eq!(body["tools"], baseline_body["tools"], "U6 auxiliary excluded rows preserve the isolated builtin wire surface");
                     }
-                    if backend == ApiBackend::Responses {
+                    if call == "btw" && backend == ApiBackend::Responses {
                         assert_rides_parent_prefix(&body, history.clone(), call, &fixture.a.config.model);
                     }
                     assert_eq!(request.length_policy, xai_grok_sampling_types::LengthPolicy::Fail);
-                    assert_eq!(request.prompt_cache_key.as_deref(), Some(fixture.actor.session_info.id.0.as_ref()));
+                    assert_eq!(request.prompt_cache_key.as_deref(),
+                        (call == "btw").then_some(fixture.actor.session_info.id.0.as_ref()));
                     assert_eq!(serde_json::to_value(fixture.actor.chat_state_handle.get_conversation().await).unwrap(), serde_json::to_value(&history).unwrap(),
                         "U6 actual auxiliary sends remain display-only");
                     assert_auxiliary_binding(&fixture.actor.chat_state_handle.capture_transport_binding().await.unwrap(), &fixture.b);
@@ -2191,7 +2247,7 @@ fn parent_golden_record(case: &str, value: serde_json::Value) {
         | "recap/responses-admission-off"
         | "recap/responses-admission-on"
         | "recap/same-bound-row" => Some(
-            r####"{"model":"r12-parent","messages":[{"role":"user","content":[{"type":"text","text":"Find the parent schema"}]},{"role":"assistant","content":[{"type":"tool_use","id":"call_parent_capture","name":"search_tool","input":{"query":"parent schema"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_parent_capture","content":[{"type":"tool_reference","tool_name":"historic__lookup"}]}]},{"role":"assistant","content":[{"type":"tool_use","id":"srvtoolu_parent_capture","name":"tool_search_tool_bm25","input":{"query":"server schema"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"srvtoolu_parent_capture","content":[{"type":"tool_reference","tool_name":"alpha__lookup"}]}]},{"role":"assistant","content":[{"type":"text","text":"Found both schema families"}]},{"role":"user","content":[{"type":"text","text":"Check the second step"}]},{"role":"assistant","content":[{"type":"text","text":"Second step complete"}]},{"role":"user","content":[{"type":"text","text":"Check the third step","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"text","text":"Third step complete"}]},{"role":"user","content":[{"type":"text","text":"<system-reminder>Write ONE sentence recap body for a user returning from idle. Output ONLY the body (the UI adds the \"Recap —\" label). Do NOT call any tools — respond with plain text only.\n\nLANGUAGE: write the body in the language the user's own chat messages are written in (ignore reminder-tagged turns like this one; user instructions such as AGENTS.md may override). Keep code identifiers verbatim.\n\nLead with agency:\n- \"You asked …\" if the session was mainly questions, walkthroughs, or review with no landed change.\n- \"We <past-tense verb> …\" if the agent implemented, fixed, merged, or changed code/config/docs (e.g. \"We fixed …\", \"We merged …\", \"We wired …\" — not \"We did fix\" / \"We did merge\").\n- If almost nothing happened: \"You had just begun this session.\"\n\nShape: <lead>: <concrete specifics — crate/file/flag/behavior/endpoint>. ~25–40 words.\n\nSynthetic examples (style only — adapt to THIS session, do not copy):\n\nYou asked how retries work in the payment client: exponential backoff in `billing/retry.rs`, max 5 attempts, 429s only.\n\nYou asked for a walkthrough of the auth middleware change: warn-only mode in the API layer, no hard fail on missing claims.\n\nWe fixed the flaky integration test: race in `queue_worker` shutdown by awaiting the drain channel before exit.\n\nWe merged the feature branch: kept the new telemetry hooks, dropped the obsolete feature flag in `config/flags.toml`.\n\nBad (never):\n- Start with Recap / Session recap / extra labels\n- English recap for a non-English session\n- Quote or restate this reminder or any system prompt\n- Bullets, markdown, code fences, extra sentences\n- Call tools or emit tool/function calls\n- Invent work not reflected in the session</system-reminder>","cache_control":{"type":"ephemeral"}}]}],"max_tokens":512,"system":[{"type":"text","text":"Parent capture system"},{"type":"text","text":"The following deferred tools are now available via search_tool. Their schemas are NOT loaded — calling them directly will fail with InputValidationError. Use search_tool with query \"select:<name>[,<name>...]\" to load tool schemas before calling them:\nhistoric__lookup","cache_control":{"type":"ephemeral"}}],"tools":[{"name":"search_tool","description":"Fetches full schema definitions for deferred tools so they can be called.\n\nDeferred tools appear by name in <system-reminder> messages. Until fetched, only the name is known — there is no parameter schema, so the tool cannot be invoked. This tool takes a query, matches it against the deferred tool list, and returns the matched tools' complete JSONSchema definitions inside a <functions> block. Once a tool's schema appears in that result, it is callable exactly like any tool defined at the top of the prompt.\n\nResult format: each matched tool appears as one <function>{\"description\": \"...\", \"name\": \"...\", \"parameters\": {...}}</function> line inside the <functions> block — the same encoding as the tool list at the top of this prompt.\n\nQuery forms:\n- \"select:Read,Edit,Grep\" — fetch these exact tools by name\n- \"notebook jupyter\" — keyword search, up to max_results best matches\n- \"+slack send\" — require \"slack\" in the name, rank by remaining terms","input_schema":{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"query":{"description":"Query to find deferred tools. Use \"select:<tool_name>\" for direct selection, or keywords to search.","type":"string"},"max_results":{"description":"Maximum number of results to return (default: 5)","default":5,"type":"number"}},"required":["query","max_results"],"additionalProperties":false}},{"name":"use_tool","description":"Call an MCP integration tool.\n\nThe `tool_name` must be the qualified `server__tool` name (e.g., `linear__save_issue`). The `tool_input` must conform exactly to the tool's input schema as returned by `search_tool`.","input_schema":{"$schema":"http://json-schema.org/draft-07/schema#","required":["tool_name","tool_input"],"properties":{"tool_name":{"description":"The qualified name of the integration tool to call (e.g., \"linear__save_issue\").\nMust be a tool previously discovered via `search_tool`.","type":"string"},"tool_input":{"description":"The arguments to pass to the tool, as a JSON object.\nUse the parameter schema returned by `search_tool` to construct this.","type":"object","additionalProperties":true}},"type":"object"}},{"name":"z_builtin","description":"z_builtin","input_schema":{"type":"object","properties":{"value":{"type":"string","description":"z_builtin"}},"required":["value"],"additionalProperties":false},"defer_loading":true},{"name":"builtin__renamed","description":"builtin__renamed","input_schema":{"type":"object","properties":{"value":{"type":"string","description":"builtin__renamed"}},"required":["value"],"additionalProperties":false}},{"name":"policy__root_message","description":"policy__root_message","input_schema":{"type":"object","properties":{"value":{"type":"string","description":"policy__root_message"}},"required":["value"],"additionalProperties":false}},{"name":"alpha__lookup","description":"alpha__lookup","input_schema":{"type":"object","properties":{"value":{"type":"string","description":"alpha__lookup"}},"required":["value"],"additionalProperties":false},"defer_loading":true},{"name":"zeta__fetch","description":"zeta__fetch","input_schema":{"type":"object","properties":{"value":{"type":"string","description":"zeta__fetch"}},"required":["value"],"additionalProperties":false},"defer_loading":true},{"name":"DeferredToolPlaceholder","description":"Reserved placeholder that keeps deferred tool loading active; never call this tool.","input_schema":{"type":"object","properties":{}},"defer_loading":true},{"name":"historic__lookup","description":"Frozen historical lookup","input_schema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false},"defer_loading":true},{"type":"tool_search_tool_bm25_20251119","name":"tool_search_tool_bm25"}],"stream":true}"####,
+            r####"{"model":"r12-parent","messages":[{"role":"user","content":[{"type":"text","text":"User: Find the parent schema\n\nAgent: Found both schema families\n\nUser: Check the second step\n\nAgent: Second step complete\n\nUser: Check the third step\n\nAgent: Third step complete","cache_control":{"type":"ephemeral"}}]}],"max_tokens":512,"system":[{"type":"text","text":"Write ONE sentence recap body for a user returning from idle, based on the session transcript the user sends. Output ONLY the body (the UI adds the \"Recap —\" label).\n\nLANGUAGE: write the body in the language of the user's messages in the transcript. Keep code identifiers verbatim.\n\nLead with agency:\n- \"You asked …\" if the session was mainly questions, walkthroughs, or review with no landed change.\n- \"We <past-tense verb> …\" if the agent implemented, fixed, merged, or changed code/config/docs (e.g. \"We fixed …\", \"We merged …\", \"We wired …\" — not \"We did fix\" / \"We did merge\").\n- If almost nothing happened: \"You had just begun this session.\"\n\nShape: <lead>: <concrete specifics — crate/file/flag/behavior/endpoint>. ~25–40 words.\n\nSynthetic examples (style only — adapt to THIS session, do not copy):\n\nYou asked how retries work in the payment client: exponential backoff in `billing/retry.rs`, max 5 attempts, 429s only.\n\nYou asked for a walkthrough of the auth middleware change: warn-only mode in the API layer, no hard fail on missing claims.\n\nWe fixed the flaky integration test: race in `queue_worker` shutdown by awaiting the drain channel before exit.\n\nWe merged the feature branch: kept the new telemetry hooks, dropped the obsolete feature flag in `config/flags.toml`.\n\nBad (never):\n- Start with Recap / Session recap / extra labels\n- English recap for a non-English session\n- Quote or restate these instructions\n- Bullets, markdown, code fences, extra sentences\n- Invent work not reflected in the transcript","cache_control":{"type":"ephemeral"}}],"stream":true}"####,
         ),
         _ => None,
     };
@@ -2486,6 +2542,14 @@ fn parent_golden_capture_body(
         assert!(request.tools.is_empty());
         assert!(request.hosted_tools.is_empty());
         assert!(!request.search_admission.unwrap().admitted());
+    } else if case.starts_with("recap/") {
+        assert_compact_recap_request(request, &fixture.history);
+        assert!(
+            exchange
+                .parsed_body
+                .get("tools")
+                .is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty))
+        );
     } else {
         assert!(request.search_admission.unwrap().admitted());
         let tools = exchange.parsed_body["tools"].as_array().unwrap();
@@ -2578,7 +2642,7 @@ async fn parent_golden_auxiliary(surface: &str, backend: xai_grok_sampling_types
         actor.turn_summary_enabled = true;
         actor.title_refresh_enabled = true;
         let registry = parent_golden_registry(actor);
-        let selected = if surface == "title" {
+        let selected = if matches!(surface, "title" | "recap") {
             Vec::new()
         } else {
             actor
@@ -2586,7 +2650,8 @@ async fn parent_golden_auxiliary(surface: &str, backend: xai_grok_sampling_types
                 .await
                 .specs
         };
-        let original_admission = xai_grok_sampling_types::SearchAdmission::for_row(true, &selected);
+        let original_admission = (surface != "recap")
+            .then(|| xai_grok_sampling_types::SearchAdmission::for_row(true, &selected));
         let live = parent_golden_live_binding(&fixture, scenario, installed_backend, flag);
         let guard = AuxiliaryGuard::new(live.clone());
         match surface {
@@ -2643,7 +2708,7 @@ async fn parent_golden_auxiliary(surface: &str, backend: xai_grok_sampling_types
                 xai_grok_sampling_types::ConversationRequest {
                     tools: selected.clone(),
                     hosted_tools: fixture.actor.hosted_tools_for_turn(),
-                    search_admission: Some(original_admission),
+                    search_admission: original_admission,
                     model: Some(fixture.binding.config.model.clone()),
                     ..Default::default()
                 },
@@ -2661,7 +2726,7 @@ async fn parent_golden_auxiliary(surface: &str, backend: xai_grok_sampling_types
             serde_json::to_value(&request.tools).unwrap(),
             serde_json::to_value(&selected).unwrap()
         );
-        assert_eq!(request.search_admission, Some(original_admission));
+        assert_eq!(request.search_admission, original_admission);
         assert_eq!(
             serde_json::to_value(fixture.actor.chat_state_handle.get_conversation().await).unwrap(),
             serde_json::to_value(&fixture.history).unwrap(),

@@ -66,6 +66,8 @@ impl SessionActor {
 
         self.refresh_token_if_expired().await;
         let session_config = self.reconstruct_full_config().await;
+        #[cfg(test)]
+        side_call::tests::after_auxiliary_capture(self).await;
         // Resolve the helper's own endpoint and credentials; the session endpoint may not serve it.
         let aux_config = if self.models_manager.model_in_catalog(&settings.model) {
             self.resolve_aux_sampler_config(&settings.model).await
@@ -118,6 +120,8 @@ impl SessionActor {
             length_policy: xai_grok_sampling_types::LengthPolicy::Fail,
             ..Default::default()
         };
+        #[cfg(test)]
+        side_call::tests::record_auxiliary_send("turn-summary", &request);
 
         let response = match tokio::time::timeout(
             settings.timeout,

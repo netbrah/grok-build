@@ -1300,7 +1300,10 @@ async fn family_switch_compacts_lossy_with_new_model() {
                 .expect("mock inference server");
             actor
                 .handle_set_session_model(crate::session::SessionModelSwitch {
-                    sampling_config: switch_target_config("new-model", server.url()),
+                    sampling_config: xai_grok_sampler::SamplerConfig {
+                        api_backend: crate::sampling::ApiBackend::ChatCompletions,
+                        ..switch_target_config("new-model", server.url())
+                    },
                     use_concise: false,
                     is_family_switch: true,
                     apply_prompt_override: false,
@@ -1323,14 +1326,19 @@ async fn family_switch_compacts_lossy_with_new_model() {
                 "new-model",
                 "summarizer must be the NEW model"
             );
-            for message in j(body, "input").as_array().unwrap() {
+            for message in j(body, "messages").as_array().unwrap() {
                 let keys: Vec<&String> = message.as_object().unwrap().keys().collect();
                 assert!(
-                    keys.iter()
-                        .all(|k| *k == "type" || *k == "role" || *k == "content"),
+                    keys.iter().all(|k| *k == "role" || *k == "content"),
                     "lossy view must send plain text messages, got keys {keys:?} in {message}"
                 );
-                assert_eq!(j(message, "type"), "message", "non-message item: {message}");
+                assert!(
+                    matches!(
+                        j(message, "role").as_str(),
+                        Some("system" | "user" | "assistant")
+                    ),
+                    "non-message item: {message}"
+                );
                 assert!(
                     j(message, "content").is_string(),
                     "non-text content in {message}"

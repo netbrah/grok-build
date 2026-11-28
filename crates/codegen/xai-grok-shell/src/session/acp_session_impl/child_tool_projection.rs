@@ -67,6 +67,7 @@ pub struct ToolSpecBundle {
             xai_grok_sampling_types::conversation::native_search_history::NativeEligibleInputs,
         >,
     >,
+    pub(crate) messages_variant: Option<Box<Self>>,
 }
 
 fn same_spec(left: &ToolSpec, right: &ToolSpec) -> bool {
@@ -92,6 +93,33 @@ impl ToolSpecBundle {
             inventory: Some(inventory),
             companion: Some(companion),
             native_inputs: None,
+            messages_variant: None,
+        }
+    }
+
+    pub(crate) fn with_messages_variant(mut self, variant: Self) -> Self {
+        self.messages_variant = Some(Box::new(variant));
+        self
+    }
+
+    pub(crate) fn for_backend(&self, backend: &xai_grok_sampling_types::ApiBackend) -> &Self {
+        if *backend == xai_grok_sampling_types::ApiBackend::Messages {
+            self.messages_variant.as_deref().unwrap_or(self)
+        } else {
+            self
+        }
+    }
+
+    pub(crate) fn into_for_backend(
+        mut self,
+        backend: &xai_grok_sampling_types::ApiBackend,
+    ) -> Self {
+        if *backend == xai_grok_sampling_types::ApiBackend::Messages
+            && let Some(variant) = self.messages_variant.take()
+        {
+            *variant
+        } else {
+            self
         }
     }
 
@@ -130,7 +158,12 @@ impl ToolSpecBundle {
                 })
     }
 
-    pub(crate) fn filter_specs(mut self, mut filter: impl FnMut(&mut Vec<ToolSpec>)) -> Self {
+    pub(crate) fn filter_specs(self, mut filter: impl FnMut(&mut Vec<ToolSpec>)) -> Self {
+        self.filter_specs_inner(&mut filter)
+    }
+
+    fn filter_specs_inner(mut self, filter: &mut dyn FnMut(&mut Vec<ToolSpec>)) -> Self {
+        let messages_variant = self.messages_variant.take();
         let mut valid = self.has_valid_identity();
         let mut positions = Vec::new();
         // Apply retention to each original coordinate, never rediscover identity by name.
@@ -151,6 +184,18 @@ impl ToolSpecBundle {
             None
         };
         if valid {
+            if let Some(variant) = messages_variant {
+                let mut retained = positions.iter().copied().peekable();
+                let mut position = 0;
+                self.messages_variant = Some(Box::new(variant.filter_specs_inner(&mut |specs| {
+                    if retained.peek() == Some(&position) {
+                        retained.next();
+                    } else {
+                        specs.clear();
+                    }
+                    position += 1;
+                })));
+            }
             if let Some(companion) = &mut self.companion {
                 let coordinates = positions
                     .iter()

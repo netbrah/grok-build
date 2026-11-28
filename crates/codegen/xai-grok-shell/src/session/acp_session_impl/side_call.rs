@@ -156,14 +156,15 @@ impl SessionActor {
         } else {
             session_id.clone()
         };
+        let bundle = call.tools.into_for_backend(&call.backend);
         // Admission uses the captured installed flag and the selected tool surface.
         let search_admission = Some(xai_grok_sampling_types::SearchAdmission::for_row(
             call.supports_search_tool,
-            &call.tools.specs,
+            &bundle.specs,
         ));
-        let tools = call.tools.specs.clone();
-        let native_eligible_inputs = call.tools.native_inputs.clone();
-        let projection = BridgeDeclarationProjection::prepared(call.tools, Default::default());
+        let tools = bundle.specs.clone();
+        let native_eligible_inputs = bundle.native_inputs.clone();
+        let projection = BridgeDeclarationProjection::prepared(bundle, Default::default());
         let mut request = ConversationRequest {
             items: xai_chat_state::compaction_utils::ModelRequestHistory::from_raw(call.items)
                 .into_items(),
@@ -243,8 +244,18 @@ impl SessionActor {
         &self,
         binding: &xai_chat_state::RequestTransportBinding,
     ) -> ToolSpecBundle {
+        if let Some(projection) = self.bridge_projection_for_turn(
+            None,
+            None,
+            child_tool_projection::ChildMessagingGrant::Ungranted,
+        ) {
+            return projection
+                .bundle
+                .into_for_backend(&binding.config.api_backend);
+        }
         let (prepared, _) = self.prepare_native_tool_candidates_timed().await;
-        let bundle = self.prepared_tool_bundle(&prepared);
+        let prepared = prepared.for_backend(&binding.config.api_backend);
+        let bundle = self.prepared_tool_bundle(prepared);
         let (selected, inputs) = xai_chat_state::NativeToolCandidates::with_mcp_membership(
             bundle.specs.clone(),
             prepared
@@ -260,8 +271,11 @@ impl SessionActor {
             .companion
             .expect("prepared_tool_bundle constructs its identity companion")
             .coordinates;
-        ToolSpecBundle::from_selected(prepared.inventory, coordinates.into_iter().zip(selected))
-            .with_native_inputs(inputs)
+        ToolSpecBundle::from_selected(
+            prepared.inventory.clone(),
+            coordinates.into_iter().zip(selected),
+        )
+        .with_native_inputs(inputs)
     }
 
     /// Build the cache-aligned request for a recap-style side-call via [`Self::parent_cached_request`].
@@ -1268,7 +1282,7 @@ pub(super) mod tests {
             let fixture = auxiliary_fixture(ApiBackend::Messages, true).await;
             let mcp = register_auxiliary_mcp(&fixture.actor);
             let (prepared, _) = fixture.actor.prepare_native_tool_candidates_timed().await;
-            let candidates = fixture.actor.turn_native_tool_candidates(&prepared.builtin_defs, &prepared.mcp_specs);
+            let candidates = fixture.actor.turn_native_tool_candidates(&prepared);
             let selected = candidates.select_for_row(&fixture.a.config);
             assert_eq!(serde_json::to_value(&selected[selected.len() - mcp.len()..]).unwrap(), serde_json::to_value(&mcp).unwrap(),
                 "title exclusion must have registered, eligible MCP candidates to exclude");
@@ -1490,7 +1504,7 @@ pub(super) mod tests {
             | "btw/responses-admission-off"
             | "btw/responses-admission-on"
             | "btw/same-bound-row" => Some(
-                r####"{"model":"r12-parent","messages":[{"role":"user","content":[{"type":"text","text":"Find the parent schema"}]},{"role":"assistant","content":[{"type":"tool_use","id":"call_parent_capture","name":"search_tool","input":{"query":"parent schema"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_parent_capture","content":[{"type":"tool_reference","tool_name":"historic__lookup"}]}]},{"role":"assistant","content":[{"type":"tool_use","id":"srvtoolu_parent_capture","name":"tool_search_tool_bm25","input":{"query":"server schema"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"srvtoolu_parent_capture","content":[{"type":"tool_reference","tool_name":"alpha__lookup"}]}]},{"role":"assistant","content":[{"type":"text","text":"Found both schema families"}]},{"role":"user","content":[{"type":"text","text":"Check the second step"}]},{"role":"assistant","content":[{"type":"text","text":"Second step complete"}]},{"role":"user","content":[{"type":"text","text":"Check the third step","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"text","text":"Third step complete"}]},{"role":"user","content":[{"type":"text","text":"<system-reminder>This is a side question from the user. You must answer this question directly in a single response.\n\nIMPORTANT CONTEXT:\n- You are a separate, lightweight agent spawned to answer this one question\n- The main agent is NOT interrupted - it continues working independently in the background\n- You share the conversation context but are a completely separate instance\n- Do NOT reference being interrupted or what you were \"previously doing\" - that framing is incorrect\n\nCRITICAL CONSTRAINTS:\n- Do NOT call any tools, respond with plain text only\n- A tool call cannot help you: nothing runs on the user's machine and you get no turn in which to read a result\n- This is a one-off response - there will be no follow-up turns\n- You can ONLY provide information based on what you already know from the conversation context\n- NEVER say things like \"Let me try...\", \"I'll now...\", \"Let me check...\", or promise to take any action\n- If you don't know the answer, say so - do not offer to look it up or investigate\n\nSimply answer the question with the information you have.</system-reminder>\n\nWhat remains after discovery?","cache_control":{"type":"ephemeral"}}]}],"max_tokens":512,"system":[{"type":"text","text":"Parent capture system"},{"type":"text","text":"The following deferred tools are now available via search_tool. Their schemas are NOT loaded — calling them directly will fail with InputValidationError. Use search_tool with query \"select:<name>[,<name>...]\" to load tool schemas before calling them:\nhistoric__lookup","cache_control":{"type":"ephemeral"}}],"tools":[{"name":"search_tool","description":"Fetches full schema definitions for deferred tools so they can be called.\n\nDeferred tools appear by name in <system-reminder> messages. Until fetched, only the name is known — there is no parameter schema, so the tool cannot be invoked. This tool takes a query, matches it against the deferred tool list, and returns the matched tools' complete JSONSchema definitions inside a <functions> block. Once a tool's schema appears in that result, it is callable exactly like any tool defined at the top of the prompt.\n\nResult format: each matched tool appears as one <function>{\"description\": \"...\", \"name\": \"...\", \"parameters\": {...}}</function> line inside the <functions> block — the same encoding as the tool list at the top of this prompt.\n\nQuery forms:\n- \"select:Read,Edit,Grep\" — fetch these exact tools by name\n- \"notebook jupyter\" — keyword search, up to max_results best matches\n- \"+slack send\" — require \"slack\" in the name, rank by remaining terms","input_schema":{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"query":{"description":"Query to find deferred tools. Use \"select:<tool_name>\" for direct selection, or keywords to search.","type":"string"},"max_results":{"description":"Maximum number of results to return (default: 5)","default":5,"type":"number"}},"required":["query","max_results"],"additionalProperties":false}},{"name":"use_tool","description":"Call an MCP integration tool.\n\nThe `tool_name` must be the qualified `server__tool` name (e.g., `linear__save_issue`). The `tool_input` must conform exactly to the tool's input schema as returned by `search_tool`.","input_schema":{"$schema":"http://json-schema.org/draft-07/schema#","required":["tool_name","tool_input"],"properties":{"tool_name":{"description":"The qualified name of the integration tool to call (e.g., \"linear__save_issue\").\nMust be a tool previously discovered via `search_tool`.","type":"string"},"tool_input":{"description":"The arguments to pass to the tool, as a JSON object.\nUse the parameter schema returned by `search_tool` to construct this.","type":"object","additionalProperties":true}},"type":"object"}},{"name":"z_builtin","description":"z_builtin","input_schema":{"type":"object","properties":{"value":{"type":"string","description":"z_builtin"}},"required":["value"],"additionalProperties":false},"defer_loading":true},{"name":"builtin__renamed","description":"builtin__renamed","input_schema":{"type":"object","properties":{"value":{"type":"string","description":"builtin__renamed"}},"required":["value"],"additionalProperties":false}},{"name":"policy__root_message","description":"policy__root_message","input_schema":{"type":"object","properties":{"value":{"type":"string","description":"policy__root_message"}},"required":["value"],"additionalProperties":false}},{"name":"alpha__lookup","description":"alpha__lookup","input_schema":{"type":"object","properties":{"value":{"type":"string","description":"alpha__lookup"}},"required":["value"],"additionalProperties":false},"defer_loading":true},{"name":"zeta__fetch","description":"zeta__fetch","input_schema":{"type":"object","properties":{"value":{"type":"string","description":"zeta__fetch"}},"required":["value"],"additionalProperties":false},"defer_loading":true},{"name":"DeferredToolPlaceholder","description":"Reserved placeholder that keeps deferred tool loading active; never call this tool.","input_schema":{"type":"object","properties":{}},"defer_loading":true},{"name":"historic__lookup","description":"Frozen historical lookup","input_schema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false},"defer_loading":true},{"type":"tool_search_tool_bm25_20251119","name":"tool_search_tool_bm25"}],"stream":true}"####,
+                r####"{"model":"r12-parent","messages":[{"role":"user","content":[{"type":"text","text":"Find the parent schema"}]},{"role":"assistant","content":[{"type":"tool_use","id":"call_parent_capture","name":"search_tool","input":{"query":"parent schema"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_parent_capture","content":[{"type":"tool_reference","tool_name":"historic__lookup"}]}]},{"role":"assistant","content":[{"type":"tool_use","id":"srvtoolu_parent_capture","name":"tool_search_tool_bm25","input":{"query":"server schema"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"srvtoolu_parent_capture","content":[{"type":"tool_reference","tool_name":"alpha__lookup"}]}]},{"role":"assistant","content":[{"type":"text","text":"Found both schema families"}]},{"role":"user","content":[{"type":"text","text":"Check the second step"}]},{"role":"assistant","content":[{"type":"text","text":"Second step complete"}]},{"role":"user","content":[{"type":"text","text":"Check the third step","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"text","text":"Third step complete"}]},{"role":"user","content":[{"type":"text","text":"<system-reminder>This is a side question from the user. You must answer this question directly in a single response.\n\nIMPORTANT CONTEXT:\n- You are a separate, lightweight agent spawned to answer this one question\n- The main agent is NOT interrupted - it continues working independently in the background\n- You share the conversation context but are a completely separate instance\n- Do NOT reference being interrupted or what you were \"previously doing\" - that framing is incorrect\n\nCRITICAL CONSTRAINTS:\n- Do NOT call any tools, respond with plain text only\n- A tool call cannot help you: nothing runs on the user's machine and you get no turn in which to read a result\n- This is a one-off response - there will be no follow-up turns\n- You can ONLY provide information based on the conversation context and any images attached to this side question\n- NEVER say things like \"Let me try...\", \"I'll now...\", \"Let me check...\", or promise to take any action\n- If you don't know the answer, say so - do not offer to look it up or investigate\n\nSimply answer the question with the information you have.</system-reminder>\n\nWhat remains after discovery?","cache_control":{"type":"ephemeral"}}]}],"max_tokens":512,"system":[{"type":"text","text":"Parent capture system"},{"type":"text","text":"The following deferred tools are now available via search_tool. Their schemas are NOT loaded — calling them directly will fail with InputValidationError. Use search_tool with query \"select:<name>[,<name>...]\" to load tool schemas before calling them:\nhistoric__lookup","cache_control":{"type":"ephemeral"}}],"tools":[{"name":"search_tool","description":"Fetches full schema definitions for deferred tools so they can be called.\n\nDeferred tools appear by name in <system-reminder> messages. Until fetched, only the name is known — there is no parameter schema, so the tool cannot be invoked. This tool takes a query, matches it against the deferred tool list, and returns the matched tools' complete JSONSchema definitions inside a <functions> block. Once a tool's schema appears in that result, it is callable exactly like any tool defined at the top of the prompt.\n\nResult format: each matched tool appears as one <function>{\"description\": \"...\", \"name\": \"...\", \"parameters\": {...}}</function> line inside the <functions> block — the same encoding as the tool list at the top of this prompt.\n\nQuery forms:\n- \"select:Read,Edit,Grep\" — fetch these exact tools by name\n- \"notebook jupyter\" — keyword search, up to max_results best matches\n- \"+slack send\" — require \"slack\" in the name, rank by remaining terms","input_schema":{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"query":{"description":"Query to find deferred tools. Use \"select:<tool_name>\" for direct selection, or keywords to search.","type":"string"},"max_results":{"description":"Maximum number of results to return (default: 5)","default":5,"type":"number"}},"required":["query","max_results"],"additionalProperties":false}},{"name":"use_tool","description":"Call a discovered MCP integration tool with `tool_name` and `tool_input`. Arguments must match the discovered schema from `search_tool`.","input_schema":{"type":"object","properties":{"tool_name":{"description":"Discovered MCP target name","type":"string"},"tool_input":{"description":"Inline remote arguments; use the discovered input schema","type":"object","additionalProperties":true}},"required":["tool_name","tool_input"]}},{"name":"z_builtin","description":"z_builtin","input_schema":{"type":"object","properties":{"value":{"type":"string","description":"z_builtin"}},"required":["value"],"additionalProperties":false},"defer_loading":true},{"name":"builtin__renamed","description":"builtin__renamed","input_schema":{"type":"object","properties":{"value":{"type":"string","description":"builtin__renamed"}},"required":["value"],"additionalProperties":false}},{"name":"policy__root_message","description":"policy__root_message","input_schema":{"type":"object","properties":{"value":{"type":"string","description":"policy__root_message"}},"required":["value"],"additionalProperties":false}},{"name":"alpha__lookup","description":"alpha__lookup","input_schema":{"type":"object","properties":{"value":{"type":"string","description":"alpha__lookup"}},"required":["value"],"additionalProperties":false},"defer_loading":true},{"name":"zeta__fetch","description":"zeta__fetch","input_schema":{"type":"object","properties":{"value":{"type":"string","description":"zeta__fetch"}},"required":["value"],"additionalProperties":false},"defer_loading":true},{"name":"DeferredToolPlaceholder","description":"Reserved placeholder that keeps deferred tool loading active; never call this tool.","input_schema":{"type":"object","properties":{}},"defer_loading":true},{"name":"historic__lookup","description":"Frozen historical lookup","input_schema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false},"defer_loading":true},{"type":"tool_search_tool_bm25_20251119","name":"tool_search_tool_bm25"}],"stream":true}"####,
             ),
             "turn-summary/chat-admission-off"
             | "turn-summary/chat-admission-on"
@@ -1498,7 +1512,7 @@ pub(super) mod tests {
             | "turn-summary/responses-admission-off"
             | "turn-summary/responses-admission-on"
             | "turn-summary/same-bound-row" => Some(
-                r####"{"model":"r12-parent","messages":[{"role":"user","content":[{"type":"text","text":"Find the parent schema"}]},{"role":"assistant","content":[{"type":"tool_use","id":"call_parent_capture","name":"search_tool","input":{"query":"parent schema"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_parent_capture","content":[{"type":"tool_reference","tool_name":"historic__lookup"}]}]},{"role":"assistant","content":[{"type":"tool_use","id":"srvtoolu_parent_capture","name":"tool_search_tool_bm25","input":{"query":"server schema"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"srvtoolu_parent_capture","content":[{"type":"tool_reference","tool_name":"alpha__lookup"}]}]},{"role":"assistant","content":[{"type":"text","text":"Found both schema families"}]},{"role":"user","content":[{"type":"text","text":"Check the second step"}]},{"role":"assistant","content":[{"type":"text","text":"Second step complete"}]},{"role":"user","content":[{"type":"text","text":"Check the third step","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"text","text":"Third step complete"}]},{"role":"user","content":[{"type":"text","text":"<system-reminder>Write an ultra-short dashboard line that captures the AGENT'S REPLY for the last turn only — everything after the user message beginning: \"Check the third step\". Focus on what the assistant concluded, answered, recommended, or delivered — not a meta description of the turn (avoid \"Explained…\", \"Answered…\", \"Greeted…\", \"Reviewed…\"). User-role messages wrapped in reminder tags like this one are injected context, not the user.\n\nOutput ONLY the fragment: 5-12 words, plain text, glanceable on a status row. Prefer the payload: answer, finding, change, or decision needed. Do NOT call any tools — respond with plain text only.\n\nSynthetic examples (style only — adapt to THIS turn, do not copy):\n`queue_worker` shutdown race fixed; suite green\nPayment retries: exp backoff in `billing/retry.rs`, 5× on 429\nRetry backoff wired into `billing/retry.rs`; tests pending\nNeed decision: keep or drop `sqlx` cache before refactor\nBlack — matches the terminal aesthetic\n\nBad (never):\n- Lead with Explained / Answered / Greeted / Reviewed / Confirmed / Flagged / Summarized\n- Labels, quotes, bullets, markdown, code fences, multi-sentence dumps\n- Filler like \"no code changes\" or \"awaiting task\" unless that is the whole point\n- Summarize earlier turns or the whole session\n- Call tools or invent content not in the agent's reply</system-reminder>","cache_control":{"type":"ephemeral"}}]}],"max_tokens":512,"system":[{"type":"text","text":"Parent capture system"},{"type":"text","text":"The following deferred tools are now available via search_tool. Their schemas are NOT loaded — calling them directly will fail with InputValidationError. Use search_tool with query \"select:<name>[,<name>...]\" to load tool schemas before calling them:\nhistoric__lookup","cache_control":{"type":"ephemeral"}}],"tools":[{"name":"search_tool","description":"Fetches full schema definitions for deferred tools so they can be called.\n\nDeferred tools appear by name in <system-reminder> messages. Until fetched, only the name is known — there is no parameter schema, so the tool cannot be invoked. This tool takes a query, matches it against the deferred tool list, and returns the matched tools' complete JSONSchema definitions inside a <functions> block. Once a tool's schema appears in that result, it is callable exactly like any tool defined at the top of the prompt.\n\nResult format: each matched tool appears as one <function>{\"description\": \"...\", \"name\": \"...\", \"parameters\": {...}}</function> line inside the <functions> block — the same encoding as the tool list at the top of this prompt.\n\nQuery forms:\n- \"select:Read,Edit,Grep\" — fetch these exact tools by name\n- \"notebook jupyter\" — keyword search, up to max_results best matches\n- \"+slack send\" — require \"slack\" in the name, rank by remaining terms","input_schema":{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"query":{"description":"Query to find deferred tools. Use \"select:<tool_name>\" for direct selection, or keywords to search.","type":"string"},"max_results":{"description":"Maximum number of results to return (default: 5)","default":5,"type":"number"}},"required":["query","max_results"],"additionalProperties":false}},{"name":"use_tool","description":"Call an MCP integration tool.\n\nThe `tool_name` must be the qualified `server__tool` name (e.g., `linear__save_issue`). The `tool_input` must conform exactly to the tool's input schema as returned by `search_tool`.","input_schema":{"$schema":"http://json-schema.org/draft-07/schema#","required":["tool_name","tool_input"],"properties":{"tool_name":{"description":"The qualified name of the integration tool to call (e.g., \"linear__save_issue\").\nMust be a tool previously discovered via `search_tool`.","type":"string"},"tool_input":{"description":"The arguments to pass to the tool, as a JSON object.\nUse the parameter schema returned by `search_tool` to construct this.","type":"object","additionalProperties":true}},"type":"object"}},{"name":"z_builtin","description":"z_builtin","input_schema":{"type":"object","properties":{"value":{"type":"string","description":"z_builtin"}},"required":["value"],"additionalProperties":false},"defer_loading":true},{"name":"builtin__renamed","description":"builtin__renamed","input_schema":{"type":"object","properties":{"value":{"type":"string","description":"builtin__renamed"}},"required":["value"],"additionalProperties":false}},{"name":"policy__root_message","description":"policy__root_message","input_schema":{"type":"object","properties":{"value":{"type":"string","description":"policy__root_message"}},"required":["value"],"additionalProperties":false}},{"name":"alpha__lookup","description":"alpha__lookup","input_schema":{"type":"object","properties":{"value":{"type":"string","description":"alpha__lookup"}},"required":["value"],"additionalProperties":false},"defer_loading":true},{"name":"zeta__fetch","description":"zeta__fetch","input_schema":{"type":"object","properties":{"value":{"type":"string","description":"zeta__fetch"}},"required":["value"],"additionalProperties":false},"defer_loading":true},{"name":"DeferredToolPlaceholder","description":"Reserved placeholder that keeps deferred tool loading active; never call this tool.","input_schema":{"type":"object","properties":{}},"defer_loading":true},{"name":"historic__lookup","description":"Frozen historical lookup","input_schema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false},"defer_loading":true},{"type":"tool_search_tool_bm25_20251119","name":"tool_search_tool_bm25"}],"stream":true}"####,
+                r####"{"model":"r12-parent","messages":[{"role":"user","content":[{"type":"text","text":"<user_message>\nCheck the third step\n</user_message>\n\n<agent_reply>\nThird step complete\n</agent_reply>","cache_control":{"type":"ephemeral"}}]}],"max_tokens":512,"system":[{"type":"text","text":"Write an ultra-short dashboard line that captures the AGENT'S REPLY to the user's message. Focus on what the agent concluded, answered, recommended, or delivered, not a meta description of the turn (avoid \"Explained…\", \"Answered…\", \"Greeted…\", \"Reviewed…\").\n\nOutput ONLY the fragment: 5-12 words, plain text, glanceable on a status row. Prefer the payload: answer, finding, change, or decision needed.\n\nSynthetic examples (style only, do not copy):\n`queue_worker` shutdown race fixed; suite green\nPayment retries: exp backoff in `billing/retry.rs`, 5× on 429\nRetry backoff wired into `billing/retry.rs`; tests pending\nNeed decision: keep or drop `sqlx` cache before refactor\nBlack — matches the terminal aesthetic\n\nBad (never):\n- Lead with Explained / Answered / Greeted / Reviewed / Confirmed / Flagged / Summarized\n- Labels, quotes, bullets, markdown, code fences, multi-sentence dumps\n- Filler like \"no code changes\" or \"awaiting task\" unless that is the whole point\n- Invent content not in the agent's reply","cache_control":{"type":"ephemeral"}}],"stream":true}"####,
             ),
             "title-Responses/chat-admission-off"
             | "title-Responses/chat-admission-on"
@@ -1780,6 +1794,32 @@ pub(super) mod tests {
         serde_json::to_value(inventory).unwrap()
     }
 
+    fn assert_compact_turn_summary_request(request: &xai_grok_sampling_types::ConversationRequest) {
+        use crate::session::helpers::turn_summary;
+        let expected = vec![
+            xai_grok_sampling_types::ConversationItem::system(turn_summary::TURN_SUMMARY_SYSTEM),
+            xai_grok_sampling_types::ConversationItem::user(
+                turn_summary::turn_summary_user_message(
+                    "Check the third step",
+                    "Third step complete",
+                ),
+            ),
+        ];
+        assert_eq!(
+            serde_json::to_value(&request.items).unwrap(),
+            serde_json::to_value(&expected).unwrap()
+        );
+        assert!(request.tools.is_empty());
+        assert!(request.hosted_tools.is_empty());
+        assert!(request.search_admission.is_none());
+        assert!(request.native_bound_preparation.is_none());
+        assert!(request.native_history.is_none());
+        assert!(matches!(
+            request.length_policy,
+            xai_grok_sampling_types::LengthPolicy::Fail
+        ));
+    }
+
     fn parent_golden_capture_body(
         case: &str,
         fixture: &ParentGoldenFixture,
@@ -1808,10 +1848,20 @@ pub(super) mod tests {
             request.model.as_deref(),
             Some(fixture.binding.config.model.as_str())
         );
-        if case.starts_with("title-") {
+        if case.starts_with("title-") || case.starts_with("turn-summary/") {
             assert!(request.tools.is_empty());
             assert!(request.hosted_tools.is_empty());
-            assert!(!request.search_admission.unwrap().admitted());
+            assert!(
+                request
+                    .search_admission
+                    .is_none_or(|admission| !admission.admitted())
+            );
+            assert!(
+                exchange
+                    .parsed_body
+                    .get("tools")
+                    .is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty))
+            );
         } else {
             assert!(request.search_admission.unwrap().admitted());
             let tools = exchange.parsed_body["tools"].as_array().unwrap();
@@ -1904,7 +1954,7 @@ pub(super) mod tests {
             actor.turn_summary_enabled = true;
             actor.title_refresh_enabled = true;
             let registry = parent_golden_registry(actor);
-            let selected = if surface == "title" {
+            let selected = if matches!(surface, "title" | "turn-summary") {
                 Vec::new()
             } else {
                 actor
@@ -1960,35 +2010,22 @@ pub(super) mod tests {
                 _ => unreachable!(),
             }
             let sends = guard.sends();
-            let (request, source) = if surface == "turn-summary" {
-                assert!(
-                    sends.is_empty(),
-                    "the parent has no summary request observation hook"
-                );
-                // This metadata is not a second request build; the actual summary is captured at HTTP.
-                (
-                    xai_grok_sampling_types::ConversationRequest {
-                        tools: selected.clone(),
-                        hosted_tools: fixture.actor.hosted_tools_for_turn(),
-                        search_admission: Some(original_admission),
-                        model: Some(fixture.binding.config.model.clone()),
-                        ..Default::default()
-                    },
-                    "same immutable registered inventory through the production captured-row selector, validated against the actual summary HTTP body; no pre-lowering request hook exists",
-                )
-            } else {
-                assert_eq!(sends.len(), 1);
-                assert_eq!(sends[0].0, surface);
-                (
-                    sends[0].1.clone(),
-                    "actual auxiliary request observation before send",
-                )
-            };
+            assert_eq!(sends.len(), 1);
+            assert_eq!(sends[0].0, surface);
+            let request = sends[0].1.clone();
+            let source = "actual auxiliary request observation before send";
+            if surface == "turn-summary" {
+                assert!(guard.builds().is_empty());
+                assert_compact_turn_summary_request(&request);
+            }
             assert_eq!(
                 serde_json::to_value(&request.tools).unwrap(),
                 serde_json::to_value(&selected).unwrap()
             );
-            assert_eq!(request.search_admission, Some(original_admission));
+            assert_eq!(
+                request.search_admission,
+                (surface != "turn-summary").then_some(original_admission)
+            );
             assert_eq!(
                 serde_json::to_value(fixture.actor.chat_state_handle.get_conversation().await)
                     .unwrap(),
@@ -2156,30 +2193,52 @@ pub(super) mod tests {
                 }
                 _ => unreachable!(),
             }
-            let builds = guard.builds();
-            assert_eq!(builds.len(), 1, "A3 one actual auxiliary build: {surface}");
-            let original = &builds[0];
+            let builds = if matches!(surface, "recap" | "turn-summary") {
+                guard
+                    .sends()
+                    .into_iter()
+                    .map(|(_, request)| request)
+                    .collect()
+            } else {
+                guard.builds()
+            };
             assert_eq!(
-                original.search_admission.unwrap().admitted(),
-                admitted,
-                "A3 auxiliary has its own captured admission: {surface}"
+                builds.len(),
+                1,
+                "A3 one actual auxiliary request: {surface}"
             );
+            let original = &builds[0];
+            if surface == "recap" {
+                crate::session::acp_session::recap_display_only_tests::assert_compact_recap_request(
+                    original,
+                    &fixture.history,
+                );
+            } else if surface == "turn-summary" {
+                assert!(guard.builds().is_empty());
+                assert_compact_turn_summary_request(original);
+            } else {
+                assert_eq!(
+                    original.search_admission.unwrap().admitted(),
+                    admitted,
+                    "A3 auxiliary has its own captured admission: {surface}"
+                );
+                for name in [
+                    "bridge__discover",
+                    "bridge__invoke",
+                    "search_tool",
+                    "use_tool",
+                    "builtin__renamed",
+                ] {
+                    assert!(
+                        original.tools.iter().any(|spec| spec.name == name),
+                        "A3 actual auxiliary anti-vacuity: {surface}/{name}"
+                    );
+                }
+            }
             assert_eq!(
                 original.model.as_deref(),
                 Some(fixture.binding.config.model.as_str())
             );
-            for name in [
-                "bridge__discover",
-                "bridge__invoke",
-                "search_tool",
-                "use_tool",
-                "builtin__renamed",
-            ] {
-                assert!(
-                    original.tools.iter().any(|spec| spec.name == name),
-                    "A3 actual auxiliary anti-vacuity: {surface}/{name}"
-                );
-            }
             assert!(
                 !original
                     .tools
@@ -2224,7 +2283,7 @@ pub(super) mod tests {
             client.conversation_collect(original.clone()).await.unwrap();
             assert_eq!(fixture.wire.exchanges.borrow().len(), 2);
             let mut expected = fixture.wire.exchanges.borrow()[1].parsed_body.clone();
-            if admitted {
+            if admitted && surface == "btw" {
                 expected["tools"].as_array_mut().unwrap().retain(|tool| {
                     !(tool["type"] == "function"
                         && ["bridge__discover", "bridge__invoke"]
@@ -2240,16 +2299,24 @@ pub(super) mod tests {
                 "A3 auxiliary complete remaining body: {surface}"
             );
             assert_eq!(sent.parsed_body["store"], false);
-            assert_eq!(
-                sent.parsed_body["tools"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter(|tool| tool["type"] == "tool_search")
-                    .count(),
-                usize::from(admitted),
-                "A3 auxiliary preserves original native admission: {surface}"
-            );
+            if matches!(surface, "recap" | "turn-summary") {
+                assert!(
+                    sent.parsed_body
+                        .get("tools")
+                        .is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty))
+                );
+            } else {
+                assert_eq!(
+                    sent.parsed_body["tools"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|tool| tool["type"] == "tool_search")
+                        .count(),
+                    usize::from(admitted),
+                    "A3 auxiliary preserves original native admission: {surface}"
+                );
+            }
         }
     }
 

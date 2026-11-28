@@ -4925,20 +4925,12 @@ impl SessionActor {
         // Live turns pass the real grant in the turn loop. This helper stays synchronous
         // for existing callers and strips ungranted active-message tools.
         let messaging_grant = child_tool_projection::ChildMessagingGrant::Ungranted;
-        let candidates = if let Some(ref override_tools) = self.forked_tool_override {
-            let bridge = self.agent.borrow().tool_bridge().clone();
-            let mut tools = child_tool_projection::child_safe_tool_specs(
-                override_tools.specs.clone(),
-                child_tool_projection::ChildToolProjection::VerbatimMirror,
-                messaging_grant,
-                |name| bridge.tool_kind(name),
-            );
-            if self.startup_hints.is_subagent {
-                crate::agent::subagent::strip_ask_user_question_tool(&mut tools);
-                crate::agent::subagent::strip_workflow_tool(&mut tools);
-            }
-            candidates.replace_specs_without_identity(tools)
-        } else {
+        if let Some(projection) =
+            self.bridge_projection_for_turn(None, structured_output_schema.clone(), messaging_grant)
+        {
+            return candidates.replace_declarations(projection.candidates());
+        }
+        let candidates = {
             candidates.map_specs(|tools| {
                 if self.startup_hints.is_subagent {
                     let bridge = self.agent.borrow().tool_bridge().clone();
@@ -4954,7 +4946,7 @@ impl SessionActor {
             })
         };
         candidates.map_specs(|mut tools| {
-            if let Some(schema) = structured_output_schema {
+            if let Some(schema) = structured_output_schema.clone() {
                 tools.push(ToolSpec {
                     name: STRUCTURED_OUTPUT_TOOL.to_string(),
                     description: Some(
@@ -4970,7 +4962,7 @@ impl SessionActor {
         })
     }
 
-    fn bridge_projection_for_turn(
+    pub(super) fn bridge_projection_for_turn(
         &self,
         prepared: Option<&PreparedTurnTools>,
         structured_output_schema: Option<serde_json::Value>,

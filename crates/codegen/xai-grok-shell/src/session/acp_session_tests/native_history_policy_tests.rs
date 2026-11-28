@@ -136,6 +136,8 @@ impl NativeHistorySession {
         .await;
         actor.session_info = info;
         actor.max_retries = max_attempts;
+        // These fixtures declare sampler attempts, not turn-level recovery attempts.
+        actor.transient_retry_enabled = false;
         actor.memory.flush_config.enabled = false;
         actor.memory.dream_config.enabled = false;
         actor.memory.save_on_end = false;
@@ -3883,7 +3885,10 @@ async fn r18_reasoning_observation(shape: R18ReasoningShape) {
             continue;
         }
         reasoning_sources += 1;
-        let retained = raw["thinking"] == "retained-last";
+        let retained = raw["type"] == "thinking"
+            && ["thinking", "signature"]
+                .iter()
+                .any(|field| raw[*field].as_str().is_some_and(|value| !value.is_empty()));
         let coordinate = &block["coordinates"];
         let views: Vec<_> = active["view_links"]
             .as_array()
@@ -3907,9 +3912,27 @@ async fn r18_reasoning_observation(shape: R18ReasoningShape) {
             );
             assert_eq!(views[0]["role"], "Reasoning");
             let item = &full.chat_history[views[0]["view_item"].as_u64().unwrap() as usize];
-            assert!(matches!(item, ConversationItem::Reasoning(_)));
-            let encoded = serde_json::to_value(item).unwrap().to_string();
-            assert!(encoded.contains("retained-last") && !encoded.contains("discarded-first"));
+            let ConversationItem::Reasoning(reasoning) = item else {
+                panic!("committed thinking source must link to reasoning");
+            };
+            let expected_summary = if raw["thinking"]
+                .as_str()
+                .is_some_and(|text| !text.is_empty())
+            {
+                json!([{"type":"summary_text","text":raw["thinking"]}])
+            } else {
+                json!([])
+            };
+            assert_eq!(
+                serde_json::to_value(&reasoning.summary).unwrap(),
+                expected_summary
+            );
+            assert_eq!(
+                reasoning.encrypted_content.as_deref(),
+                raw["signature"]
+                    .as_str()
+                    .filter(|signature| !signature.is_empty())
+            );
         } else {
             assert!(
                 views.is_empty(),
@@ -3929,7 +3952,7 @@ async fn r18_reasoning_observation(shape: R18ReasoningShape) {
     );
     assert_eq!(
         linked_reasoning,
-        usize::from(matches!(
+        2 * usize::from(matches!(
             shape,
             R18ReasoningShape::Discarded | R18ReasoningShape::CloseOrder
         ))
@@ -12810,15 +12833,25 @@ fn mss_u4_protected_children() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        let root = tempfile::tempdir_in(std::env::temp_dir()).unwrap();
+        let mut directories = tempfile::Builder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            directories.permissions(std::fs::Permissions::from_mode(0o700));
         }
+        let root = directories.tempdir_in(std::env::temp_dir()).unwrap();
         for mode in ["ordinary", "sampling"] {
-            let home = tempfile::tempdir_in(root.path()).unwrap();
+            let home = directories.tempdir_in(root.path()).unwrap();
             let scope = xai_tty_utils::ProcessScope::new();
+            // PA1 modes must apply before the test binary initializes its redirected log.
+            #[cfg(unix)]
+            let mut command = {
+                let mut command = tokio::process::Command::new("/bin/sh");
+                command.args(["-c", "umask 077; exec \"$@\"", "mss-u4"]);
+                command.arg(std::env::current_exe().unwrap());
+                command
+            };
+            #[cfg(not(unix))]
             let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
             command
                 .args([MSS_U4_PROTECTED_SELECTOR, "--exact", "--nocapture"])
@@ -12886,7 +12919,8 @@ fn mss_u4_protected_children() {
             assert_eq!(
                 output_text.matches("MSS_U4_CHILD_ASSERTIONS_BEGIN").count(),
                 1,
-                "MSS_U4_CHILD_ASSERTION_LIVENESS"
+                "MSS_U4_CHILD_ASSERTION_LIVENESS: exit={:?}; stderr={error_text}",
+                status.code()
             );
             println!(
                 "MSS_U4_CHILD_RECEIPT {}",
