@@ -51,7 +51,7 @@ fn selftest_happy_path_passes() {
             .required_fields
             .contains(&"context_window".to_string())
     );
-    assert_eq!(report.schema_properties.len(), 52); // + optional auth_scheme
+    assert_eq!(report.schema_properties.len(), 56); // + config-only request/window/notice overrides
     assert!(
         report
             .schema_properties
