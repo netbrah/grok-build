@@ -2789,9 +2789,9 @@ impl ConversationRequest {
                 // `tool_search_output` (the 0.33.1 claim in `conversation/responses.rs`'s
                 // `Discovery` arm is false since seq 1), so the flattened typed item is
                 // a bounded placeholder; verbatim `raw()` bytes are spliced only where
-                // the row and the pair share a mint domain (Codex arm below). NO strip
-                // here — the `created_by` replay hazard and its allow-list belong to T15
-                // (`tool_search.rs` CALL_REPLAYABLE_KEYS, PLAN:1421).
+                // the row and the pair share a mint domain (Codex arm below). Legacy
+                // client-answer drop telemetry is omitted only from the outgoing copy.
+                // The `created_by` allow-list remains owned by T15.
                 ConversationItem::Discovery { item: discovery } => match dialect {
                     // U17 (coordinator ruling, ADJUDICATION round 3, 2026-10-01T19:55Z; bead apex-lkqs 2026-10-01T21:05Z): the
                     // splice as written (`Some(discovery.raw().clone())`) is REFUSED
@@ -2808,7 +2808,16 @@ impl ConversationRequest {
                     // (`fixtures/codex/CX1-toolsearch-mcp-dryrun/next-turn.json`
                     // `input[3]`/`input[4]`, `CX3-toolsearch-5.5-LIVE/next-turn.json`
                     // `input[11]`/`input[12]`).
-                    ResponsesReplayDialect::Codex => Some(discovery.raw().clone()),
+                    ResponsesReplayDialect::Codex => {
+                        let mut raw = discovery.raw().clone();
+                        if discovery.kind() == tool_search::ToolSearchKind::Output
+                            && discovery.is_client_executed()
+                            && let Some(fields) = raw.as_object_mut()
+                        {
+                            fields.remove("tools_dropped");
+                        }
+                        Some(raw)
+                    }
                     // No captured grok row models either item type; splicing an
                     // un-modelled input type is a hard 400 (the `compaction`
                     // precedent, `xai-grok-sampler/src/client.rs:2812-2820`), so keep
