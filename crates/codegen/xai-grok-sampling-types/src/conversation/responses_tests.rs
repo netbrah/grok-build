@@ -4187,6 +4187,36 @@ fn the_client_answer_splice_carries_the_real_output_on_codex_only() {
 }
 
 #[test]
+fn client_answer_splice_omits_legacy_drop_metadata_without_rewriting_storage() {
+    let call =
+        tool_search::ToolSearchItem::from_wire(serde_json::from_str(CLIENT_CALL_ITEM).unwrap())
+            .unwrap();
+    let wire = serde_json::json!({
+        "type": "tool_search_output", "call_id": "call_KGrhHQ8F7MeagVDbKnGlq6vv",
+        "status": "completed", "execution": "client", "tools": []
+    });
+    let mut stored = wire.clone();
+    stored["tools_dropped"] = serde_json::json!(8);
+    let items = vec![
+        ConversationItem::Discovery { item: call },
+        ConversationItem::Discovery {
+            item: tool_search::ToolSearchItem::from_wire(stored.clone()).unwrap(),
+        },
+    ];
+    let saved = serde_json::to_vec(&items).unwrap();
+    let loaded: Vec<ConversationItem> = serde_json::from_slice(&saved).unwrap();
+    let request = ConversationRequest::from_items(loaded);
+    let replacements = request.raw_responses_input_replacements(ResponsesReplayDialect::Codex);
+    assert_eq!(replacements.len(), 2);
+    assert_eq!(replacements[1].value, wire);
+    assert_eq!(serde_json::to_vec(&request.items).unwrap(), saved);
+    let ConversationItem::Discovery { item } = &request.items[1] else {
+        panic!("stored client answer");
+    };
+    assert_eq!(item.raw(), &stored);
+}
+
+#[test]
 fn native_history_pure_author_carrier_lowering_preserves_identity() {
     let raw = serde_json::json!({"type":"tool_search_call","id":"tsc_provider_u4","call_id":"call_u4","execution":"client","status":"completed","arguments":{"query":"lookup"}});
     let call = tool_search::ToolSearchItem::from_wire(raw.clone()).unwrap();

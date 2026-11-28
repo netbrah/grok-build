@@ -3903,7 +3903,11 @@ impl SessionActor {
                     tools,
                 );
                 let result_count = answer.tools().len();
-                let raw_output = tool_search_answer_display(&results[..result_count]);
+                let tools_dropped = results.len() - result_count;
+                let mut raw_output = tool_search_answer_display(&results[..result_count]);
+                if tools_dropped > 0 {
+                    raw_output["tools_dropped"] = serde_json::json!(tools_dropped);
+                }
                 // Harness-authored definitions are not included in provider token usage.
                 self.chat_state_handle
                     .push_unreported_model_output(ConversationItem::Discovery { item: answer });
@@ -3915,6 +3919,7 @@ impl SessionActor {
                     prompt_id = %req_id,
                     call_id = %call_id,
                     result_count,
+                    tools_dropped,
                     discovery_searches_this_turn,
                     "tool_search answer arm: appended paired tool_search_output"
                 );

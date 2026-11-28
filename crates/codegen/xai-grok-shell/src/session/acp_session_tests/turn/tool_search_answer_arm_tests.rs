@@ -1097,6 +1097,7 @@ fn assert_committed_native_card(
     call: &serde_json::Value,
     answer: &serde_json::Value,
     definitions: &[serde_json::Value],
+    tools_dropped: usize,
 ) {
     let call_id = call["call_id"].as_str().unwrap();
     let openings: Vec<_> = cards
@@ -1176,6 +1177,13 @@ fn assert_committed_native_card(
         "committed descriptions and server labels are retained"
     );
     assert_eq!(raw["result_count"], serde_json::json!(actual.len()));
+    assert_eq!(
+        raw.get("tools_dropped"),
+        (tools_dropped > 0)
+            .then(|| serde_json::json!(tools_dropped))
+            .as_ref(),
+        "dropped definitions are observable only on the off-wire card"
+    );
     assert_eq!(raw["status"], "completed");
     assert_eq!(
         final_close.fields.status,
@@ -1188,8 +1196,8 @@ fn assert_committed_native_card(
     );
     assert_eq!(
         raw.as_object().unwrap().len(),
-        3,
-        "only count, status and results are displayed"
+        3 + usize::from(tools_dropped > 0),
+        "only count, status, results and nonzero drops are displayed"
     );
     for group in groups.unwrap() {
         assert_eq!(
@@ -1237,7 +1245,7 @@ fn native_answer_card_matches_committed_tools() {
                     "each recorded schema is committed exactly once"
                 );
             }
-            assert_committed_native_card(&cards, &call, answer, &definitions);
+            assert_committed_native_card(&cards, &call, answer, &definitions, 0);
         });
     });
 }
@@ -1307,11 +1315,10 @@ fn native_answer_card_uses_byte_capped_committed_prefix() {
                 !kept.is_empty() && kept.len() < selected.len(),
                 "retain a nonempty strict prefix"
             );
-            assert_eq!(
-                answer["tools_dropped"].as_u64(),
-                Some((selected.len() - kept.len()) as u64)
+            assert!(
+                answer.get("tools_dropped").is_none(),
+                "fully encoded Responses input must not carry drop metadata"
             );
-            assert!(answer["tools_dropped"].as_u64().unwrap() > 0);
             assert!(serde_json::to_vec(answer).unwrap().len() <= MAX_DISCOVERY_ANSWER_BYTES);
             assert_eq!(
                 kept.iter().map(|tool| &tool["name"]).collect::<Vec<_>>(),
@@ -1321,7 +1328,13 @@ fn native_answer_card_uses_byte_capped_committed_prefix() {
                     .collect::<Vec<_>>(),
                 "byte capping keeps the real selected prefix in order"
             );
-            assert_committed_native_card(&cards, &call, answer, &definitions);
+            assert_committed_native_card(
+                &cards,
+                &call,
+                answer,
+                &definitions,
+                selected.len() - kept.len(),
+            );
         });
     });
 }
@@ -1362,7 +1375,7 @@ fn native_answer_card_empty_budget_and_provider_answer_preserve_semantics() {
                     answer["tools"].as_array().unwrap().len(),
                     if index < 4 { 6 } else { 0 }
                 );
-                assert_committed_native_card(&cards, call, answer, &definitions);
+                assert_committed_native_card(&cards, call, answer, &definitions, 0);
             }
             assert_eq!(cards.len(), 10, "redelivery cannot emit a second close");
 
@@ -1385,7 +1398,7 @@ fn native_answer_card_empty_budget_and_provider_answer_preserve_semantics() {
                 .await;
                 let answer = committed_native_answer(&input, &call);
                 assert_eq!(answer["tools"], serde_json::json!([]));
-                assert_committed_native_card(&cards, &call, answer, &seed);
+                assert_committed_native_card(&cards, &call, answer, &seed, 0);
                 assert_eq!(cards.len(), 2, "empty answers still open and close once");
             }
 

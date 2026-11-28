@@ -597,10 +597,9 @@ impl ToolSearchItem {
     /// TWO bounds apply to `tools`, and the split is deliberate: the `min(limit, 8)`
     /// COUNT bound is the executor's job (R4), while the `MAX_DISCOVERY_ANSWER_BYTES`
     /// BYTE bound is this constructor's — on overflow the answer keeps WHOLE entries in
-    /// the handed (score) order and drops the remainder (no partial JSON object may
-    /// reach the model), recording the dropped count as `tools_dropped` so it is
-    /// transcript-visible rather than silently absent. The input is always well-formed
-    /// (we build it), so the `expect` is safe.
+    /// the handed (score) order and drops the remainder. The caller reports the
+    /// selected-minus-kept count off-wire. The input is well-formed (we build it),
+    /// so the `expect` is safe.
     pub fn client_answer(call_id: &str, tools: Vec<Value>) -> Self {
         // Largest prefix of the handed (score-ordered) entries whose answer
         // fits `MAX_DISCOVERY_ANSWER_BYTES`, serialized the way the wire
@@ -609,17 +608,13 @@ impl ToolSearchItem {
         // single entry exceeded the cap on its own.
         let mut keep = 0;
         for k in (0..=tools.len()).rev() {
-            let dropped = tools.len() - k;
-            let mut candidate = serde_json::json!({
+            let candidate = serde_json::json!({
                 "type": TOOL_SEARCH_OUTPUT_ITEM_TYPE,
                 "call_id": call_id,
                 "status": STATUS_COMPLETED,
                 "execution": CLIENT_EXECUTION,
                 "tools": &tools[..k],
             });
-            if dropped > 0 {
-                candidate["tools_dropped"] = serde_json::json!(dropped);
-            }
             if serde_json::to_string(&candidate)
                 .expect("a JSON object serializes")
                 .len()
@@ -629,17 +624,13 @@ impl ToolSearchItem {
                 break;
             }
         }
-        let dropped = tools.len() - keep;
-        let mut raw = serde_json::json!({
+        let raw = serde_json::json!({
             "type": TOOL_SEARCH_OUTPUT_ITEM_TYPE,
             "call_id": call_id,
             "status": STATUS_COMPLETED,
             "execution": CLIENT_EXECUTION,
             "tools": &tools[..keep],
         });
-        if dropped > 0 {
-            raw["tools_dropped"] = serde_json::json!(dropped);
-        }
         Self::from_wire(raw).expect("client_answer builds a well-formed tool_search_output")
     }
 
@@ -3114,11 +3105,8 @@ mod tests {
     /// the wire serializes it: the splice replays the item's raw value) is at
     /// most `MAX_DISCOVERY_ANSWER_BYTES`.
     ///
-    /// Phase 2 — the truncation semantics that ship with the cap: an
-    /// overflowing hand-off keeps WHOLE definitions in score order and drops
-    /// the remainder (no partial JSON object may reach the model), and the
-    /// dropped count is recorded on the answer (`tools_dropped`) so it is
-    /// transcript-visible rather than silently absent.
+    /// Overflow keeps whole definitions in score order without adding
+    /// unsupported fields to the wire object.
     #[test]
     fn discovery_answer_payload_stays_under_the_byte_cap() {
         // The 8 largest tool definitions from the capture named above, in
@@ -3190,12 +3178,11 @@ mod tests {
             .get("tools")
             .and_then(Value::as_array)
             .expect("the capped answer carries its tools array");
-        let dropped = capped
-            .raw()
-            .get("tools_dropped")
-            .and_then(Value::as_u64)
-            .expect("the answer records how many definitions it dropped")
-            as usize;
+        assert!(
+            capped.raw().get("tools_dropped").is_none(),
+            "drop metadata is not a Responses input field"
+        );
+        let dropped = 16 - kept.len();
         assert_eq!(
             kept.len() + dropped,
             16,
@@ -3221,14 +3208,40 @@ mod tests {
             "call_id": "call_WAJ57D22CAPPED",
             "status": "completed",
             "execution": "client",
-            "tools": first_nine,
-            "tools_dropped": 7
+            "tools": first_nine
         }))
         .expect("the maximality candidate serializes");
         assert!(
             ninth.len() > MAX_DISCOVERY_ANSWER_BYTES,
             "9 kept definitions must not fit under the cap: the cap admits exactly \
              the first 8, not a margin around them"
+        );
+    }
+
+    #[test]
+    fn client_answer_caps_the_final_wire_object() {
+        let call_id = "call_exact_cap";
+        let first = json!({"type": "function", "name": "first", "description": ""});
+        let mut second = json!({"type": "function", "name": "second", "description": ""});
+        let envelope = json!({
+            "type": "tool_search_output", "call_id": call_id, "status": "completed",
+            "execution": "client", "tools": [&first, &second]
+        });
+        let padding = MAX_DISCOVERY_ANSWER_BYTES - serde_json::to_vec(&envelope).unwrap().len();
+        second["description"] = json!("x".repeat(padding));
+        let tools = vec![first, second, json!({"type": "function", "name": "third"})];
+        let answer = ToolSearchItem::client_answer(call_id, tools.clone());
+        assert_eq!(answer.raw()["tools"], json!(&tools[..2]));
+        assert_eq!(
+            serde_json::to_vec(answer.raw()).unwrap().len(),
+            MAX_DISCOVERY_ANSWER_BYTES
+        );
+        assert_eq!(
+            answer.raw(),
+            &json!({
+                "type": "tool_search_output", "call_id": call_id, "status": "completed",
+                "execution": "client", "tools": &tools[..2]
+            })
         );
     }
 
