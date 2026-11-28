@@ -495,7 +495,18 @@ impl SessionActor {
                 "Chat Completions native admission is unsupported; bridge declarations retained"
             );
         }
-        if *backend != xai_grok_sampling_types::ApiBackend::Responses || !admitted {
+        if !admitted
+            || !matches!(
+                backend,
+                xai_grok_sampling_types::ApiBackend::Responses
+                    | xai_grok_sampling_types::ApiBackend::Messages
+            )
+            || (*backend == xai_grok_sampling_types::ApiBackend::Messages
+                && !request
+                    .tools
+                    .iter()
+                    .any(|tool| tool.exposure == xai_grok_sampling_types::ToolExposure::Deferred))
+        {
             return Ok(());
         }
         let invalid_identity = || {
@@ -508,30 +519,38 @@ impl SessionActor {
                 }
             })
         };
-        if !projection.bundle.has_valid_identity() {
+        let bundle = projection.bundle.for_backend(backend);
+        if !bundle.has_valid_identity() {
             return Err(invalid_identity());
         }
-        let companion = projection
-            .bundle
-            .companion
-            .as_ref()
-            .ok_or_else(invalid_identity)?;
-        // The actor's Responses selector only removes the recorded MCP members.
-        let selected: Vec<_> = projection
-            .bundle
+        let companion = bundle.companion.as_ref().ok_or_else(invalid_identity)?;
+        let selected: Vec<_> = bundle
             .specs
             .iter()
             .zip(&companion.coordinates)
-            .filter(|(spec, _)| !projection.mcp_membership.contains(&spec.name))
-            .map(|(spec, coordinate)| (spec, Some(companion.inventory[*coordinate].2)))
-            .chain(projection.appended.iter().map(|spec| (spec, None)))
+            .filter(|(spec, _)| {
+                *backend == xai_grok_sampling_types::ApiBackend::Messages
+                    || !projection.mcp_membership.contains(&spec.name)
+            })
+            .map(|(_, coordinate)| Some(companion.inventory[*coordinate].2))
+            .chain(projection.appended.iter().map(|_| None))
             .collect();
+        // Selection reads only these captured row fields; preparation owns all schemas and identities.
+        let expected =
+            projection
+                .candidates()
+                .select_for_row(&xai_grok_sampling_types::SamplingConfig {
+                    api_backend: backend.clone(),
+                    supports_search_tool: admitted,
+                    ..Default::default()
+                });
         if request.tools.len() != selected.len()
+            || request.tools.len() != expected.len()
             || request
                 .tools
                 .iter()
-                .zip(&selected)
-                .any(|(actual, (expected, _))| {
+                .zip(&expected)
+                .any(|(actual, expected)| {
                     actual.name != expected.name
                         || actual.description != expected.description
                         || actual.parameters != expected.parameters
@@ -540,22 +559,32 @@ impl SessionActor {
         {
             return Err(invalid_identity());
         }
-        let mut position = 0;
-        let mut positions = Vec::new();
-        request.tools.retain(|_| {
-            let kind = selected[position].1;
-            position += 1;
-            let is_bridge = matches!(
+        let is_bridge = |kind| {
+            matches!(
                 kind,
                 Some(
                     xai_grok_tools::types::tool::ToolKind::SearchTool
                         | xai_grok_tools::types::tool::ToolKind::UseTool
                 )
-            );
-            if !is_bridge {
+            )
+        };
+        if *backend == xai_grok_sampling_types::ApiBackend::Messages
+            && !request.tools.iter().zip(&selected).any(|(tool, kind)| {
+                tool.exposure == xai_grok_sampling_types::ToolExposure::Deferred
+                    && !is_bridge(*kind)
+            })
+        {
+            return Ok(());
+        }
+        let mut position = 0;
+        let mut positions = Vec::new();
+        request.tools.retain(|_| {
+            let bridge = is_bridge(selected[position]);
+            position += 1;
+            if !bridge {
                 positions.push(position - 1);
             }
-            !is_bridge
+            !bridge
         });
         request.native_eligible_inputs = request
             .native_eligible_inputs

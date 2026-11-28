@@ -1629,7 +1629,7 @@ fn parent_golden_record(case: &str, value: serde_json::Value) {
         | "fork/responses-admission-on"
         | "fork/same-bound-row"
         | "fork/same-named-unrelated-child-registration" => Some(
-            r####"{"model":"r12-parent","messages":[{"role":"user","content":[{"type":"text","text":"Find the parent schema"}]},{"role":"assistant","content":[{"type":"tool_use","id":"call_parent_capture","name":"search_tool","input":{"query":"parent schema"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_parent_capture","content":[{"type":"tool_reference","tool_name":"historic__lookup"}]}]},{"role":"assistant","content":[{"type":"text","text":"[tool_search results] 1 tool"},{"type":"text","text":"Found both schema families"}]},{"role":"user","content":[{"type":"text","text":"Check the second step"}]},{"role":"assistant","content":[{"type":"text","text":"Second step complete"}]},{"role":"user","content":[{"type":"text","text":"Check the third step","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"text","text":"Third step complete"}]},{"role":"user","content":[{"type":"text","text":"Continue the fork after discovery"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="},"cache_control":{"type":"ephemeral"}}]}],"max_tokens":512,"system":[{"type":"text","text":"Parent capture system"},{"type":"text","text":"The following deferred tools are now available via search_tool. Their schemas are NOT loaded — calling them directly will fail with InputValidationError. Use search_tool with query \"select:<name>[,<name>...]\" to load tool schemas before calling them:\nhistoric__lookup","cache_control":{"type":"ephemeral"}}],"tools":[{"name":"search_tool","description":"Fetches full schema definitions for deferred tools so they can be called.\n\nDeferred tools appear by name in <system-reminder> messages. Until fetched, only the name is known — there is no parameter schema, so the tool cannot be invoked. This tool takes a query, matches it against the deferred tool list, and returns the matched tools' complete JSONSchema definitions inside a <functions> block. Once a tool's schema appears in that result, it is callable exactly like any tool defined at the top of the prompt.\n\nResult format: each matched tool appears as one <function>{\"description\": \"...\", \"name\": \"...\", \"parameters\": {...}}</function> line inside the <functions> block — the same encoding as the tool list at the top of this prompt.\n\nQuery forms:\n- \"select:Read,Edit,Grep\" — fetch these exact tools by name\n- \"notebook jupyter\" — keyword search, up to max_results best matches\n- \"+slack send\" — require \"slack\" in the name, rank by remaining terms","input_schema":{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"query":{"description":"Query to find deferred tools. Use \"select:<tool_name>\" for direct selection, or keywords to search.","type":"string"},"max_results":{"description":"Maximum number of results to return (default: 5)","default":5,"type":"number"}},"required":["query","max_results"],"additionalProperties":false}},{"name":"use_tool","description":"Call a discovered MCP integration tool with `tool_name` and `tool_input`. Arguments must match the discovered schema from `search_tool`.","input_schema":{"type":"object","properties":{"tool_name":{"description":"Discovered MCP target name","type":"string"},"tool_input":{"description":"Inline remote arguments; use the discovered input schema","type":"object","additionalProperties":true}},"required":["tool_name","tool_input"]}},{"name":"z_builtin","description":"z_builtin","input_schema":{"type":"object","properties":{"value":{"type":"string","description":"z_builtin"}},"required":["value"],"additionalProperties":false},"defer_loading":true},{"name":"builtin__renamed","description":"builtin__renamed","input_schema":{"type":"object","properties":{"value":{"type":"string","description":"builtin__renamed"}},"required":["value"],"additionalProperties":false}},{"name":"DeferredToolPlaceholder","description":"Reserved placeholder that keeps deferred tool loading active; never call this tool.","input_schema":{"type":"object","properties":{}},"defer_loading":true},{"name":"historic__lookup","description":"Frozen historical lookup","input_schema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false},"defer_loading":true},{"type":"tool_search_tool_bm25_20251119","name":"tool_search_tool_bm25"}],"stream":true,"metadata":{"user_id":"3bb0043ea6227e7cb2e918da9aaa6dd78d5a9847c9aef422a9b814ad4776b61c"}}"####,
+            r####"{"model":"r12-parent","messages":[{"role":"user","content":[{"type":"text","text":"Find the parent schema"}]},{"role":"assistant","content":[{"type":"text","text":"[tool_search] \"parent schema\""},{"type":"text","text":"[tool_search results] 1 tool"},{"type":"text","text":"[tool_search results] 1 tool"},{"type":"text","text":"Found both schema families"}]},{"role":"user","content":[{"type":"text","text":"Check the second step"}]},{"role":"assistant","content":[{"type":"text","text":"Second step complete"}]},{"role":"user","content":[{"type":"text","text":"Check the third step","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"text","text":"Third step complete"}]},{"role":"user","content":[{"type":"text","text":"Continue the fork after discovery"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="},"cache_control":{"type":"ephemeral"}}]}],"max_tokens":512,"system":[{"type":"text","text":"Parent capture system","cache_control":{"type":"ephemeral"}}],"tools":[{"name":"z_builtin","description":"z_builtin","input_schema":{"type":"object","properties":{"value":{"type":"string","description":"z_builtin"}},"required":["value"],"additionalProperties":false},"defer_loading":true},{"name":"builtin__renamed","description":"builtin__renamed","input_schema":{"type":"object","properties":{"value":{"type":"string","description":"builtin__renamed"}},"required":["value"],"additionalProperties":false}},{"name":"DeferredToolPlaceholder","description":"Reserved placeholder that keeps deferred tool loading active; never call this tool.","input_schema":{"type":"object","properties":{}},"defer_loading":true},{"name":"historic__lookup","description":"Frozen historical lookup","input_schema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false},"defer_loading":true},{"type":"tool_search_tool_bm25_20251119","name":"tool_search_tool_bm25"}],"stream":true,"metadata":{"user_id":"3bb0043ea6227e7cb2e918da9aaa6dd78d5a9847c9aef422a9b814ad4776b61c"}}"####,
         ),
         _ => None,
     };
@@ -1918,16 +1918,21 @@ fn parent_golden_capture_body(
     } else {
         assert!(request.search_admission.unwrap().admitted());
         let tools = exchange.parsed_body["tools"].as_array().unwrap();
-        for name in [
-            "search_tool",
-            "use_tool",
-            "historic__lookup",
-            "tool_search_tool_bm25",
-        ] {
-            assert!(
+        let server_search = fixture.binding.config.api_backend
+            == xai_grok_sampling_types::ApiBackend::Messages
+            && request.tools.iter().any(|tool| {
+                tool.exposure == xai_grok_sampling_types::ToolExposure::Deferred
+                    && !["search_tool", "use_tool"].contains(&tool.name.as_str())
+            });
+        for name in ["search_tool", "use_tool"] {
+            assert_eq!(
                 tools.iter().any(|tool| tool["name"] == name),
-                "parent declaration missing: {name}"
+                !server_search,
+                "captured Messages declaration: {name}"
             );
+        }
+        for name in ["historic__lookup", "tool_search_tool_bm25"] {
+            assert!(tools.iter().any(|tool| tool["name"] == name));
         }
         let contents: Vec<_> = exchange.parsed_body["messages"]
             .as_array()
@@ -1935,16 +1940,18 @@ fn parent_golden_capture_body(
             .iter()
             .flat_map(|message| message["content"].as_array().unwrap().iter())
             .collect();
-        assert!(
-            contents
-                .iter()
-                .any(|block| block["type"] == "tool_use" && block["name"] == "search_tool"),
-            "full canonical D2 bridge call must be present"
+        assert_eq!(
+            contents.iter().any(|block| block["type"] == "tool_use"
+                && block["id"] == "call_parent_capture"
+                && block["name"] == "search_tool"),
+            !server_search,
+            "Responses discovery requires the current Messages bridge carrier"
         );
-        assert!(
+        assert_eq!(
             contents.iter().any(|block| block["type"] == "tool_result"
                 && block["tool_use_id"] == "call_parent_capture"),
-            "full canonical D2 result must be present"
+            !server_search,
+            "Responses discovery never leaves an orphaned result"
         );
         if !case.starts_with("fork/") {
             let mcp: Vec<_> = request
