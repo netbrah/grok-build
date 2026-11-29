@@ -1283,6 +1283,47 @@ fn sampling_config_validates_cache_ttl() {
     }
 }
 #[test]
+fn gemini_code_execution_row_resolves_by_backend() {
+    for (backend, expected) in [
+        (ApiBackend::GenerateContent, "code_execution"),
+        (ApiBackend::Messages, "code_execution_20250825"),
+    ] {
+        let mut model = test_model_entry("test-model", "https://test.api/v1", None, None, None);
+        model.info.api_backend = backend;
+        model.info.server_tools = Some(" code_execution ".into());
+        let config = sampling_config_for_model(
+            &model,
+            resolve_credentials(&model, None),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(config.server_tools, Some(vec![expected.to_owned()]));
+    }
+    for members in [None, Some(""), Some("web_fetch,bogus")] {
+        let mut model = test_model_entry(
+            "gemini-3.8-flash",
+            "https://test.api/v1beta",
+            None,
+            None,
+            None,
+        );
+        model.info.api_backend = ApiBackend::GenerateContent;
+        model.info.server_tools = members.map(str::to_owned);
+        let config = sampling_config_for_model(
+            &model,
+            resolve_credentials(&model, None),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(config.server_tools, None);
+    }
+}
+
+#[test]
 fn sampling_config_scopes_no_inline_citations_include() {
     for (supports_search, backend, base_url, expected) in [
         (

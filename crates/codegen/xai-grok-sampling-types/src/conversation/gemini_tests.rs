@@ -840,6 +840,46 @@ fn function_responses_are_hoisted_and_ordered_to_the_call_order() {
 }
 
 #[test]
+fn gemini_code_execution_declared_alongside_functions() {
+    let tool = read_tool();
+    let mut req = gemini_request(vec![ConversationItem::user("go")]).with_tools(vec![tool.clone()]);
+    req.server_tools = Some(vec!["code_execution".into()]);
+    assert_eq!(
+        body(&req)["tools"],
+        serde_json::json!([
+            {"functionDeclarations": [{
+                "name": "read_file",
+                "description": "Read a file",
+                "parametersJsonSchema": tool.parameters
+            }]},
+            {"codeExecution": {}}
+        ])
+    );
+}
+
+#[test]
+fn gemini_code_execution_without_functions_is_not_function_forced() {
+    let mut req = gemini_request(vec![ConversationItem::user("go")])
+        .with_tool_choice(ConversationToolChoice::Required);
+    req.server_tools = Some(vec!["code_execution".into(), "code_execution".into()]);
+    let b = body(&req);
+    assert_eq!(b["tools"], serde_json::json!([{"codeExecution": {}}]));
+    assert!(b.get("toolConfig").is_none());
+}
+
+#[test]
+fn gemini_code_execution_unconfigured_bytes_unchanged() {
+    for members in [None, Some(Vec::new()), Some(vec!["web_fetch".into()])] {
+        let mut req = gemini_request(vec![ConversationItem::user("go")]);
+        req.server_tools = members;
+        assert_eq!(
+            serde_json::to_vec(&build_generate_content_request(&req)).unwrap(),
+            br#"{"contents":[{"role":"user","parts":[{"text":"go"}]}],"generationConfig":{"thinkingConfig":{"includeThoughts":true}}}"#.to_vec()
+        );
+    }
+}
+
+#[test]
 fn tools_become_function_declarations_with_json_schema_verbatim() {
     let tool = read_tool();
     let req = gemini_request(vec![ConversationItem::user("go")]).with_tools(vec![tool.clone()]);

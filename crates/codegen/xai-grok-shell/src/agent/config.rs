@@ -6833,26 +6833,31 @@ fn canonical_server_tool_slug<'a>(token: &'a str) -> Option<&'a str> {
     }
 }
 
-/// MGW F1 (apex-ayl.115): resolve a `server_tools` row value
-/// (comma-separated family names or dated slugs) to canonical dated type
-/// strings (SDD §3.4). Unknown slugs are SOFT-refused: `tracing::warn!`
-/// names the value and the member is skipped (the `cache_ttl`/F5
-/// precedent — no wire-type guessing; the request proceeds without the
-/// member). Order preserved; empty/whitespace tokens dropped.
-fn resolve_server_tool_slugs(model_name: &str, raw: &str) -> Vec<String> {
+/// Resolve hosted-tool members in the configured backend's vocabulary.
+/// Gemini uses undated names; Messages retains its canonical dated slugs.
+/// Unsupported members warn and skip. Order and whitespace handling are unchanged.
+fn resolve_server_tool_slugs(model_name: &str, raw: &str, backend: &ApiBackend) -> Vec<String> {
     raw.split(',')
         .map(|part| part.trim())
         .filter(|part| !part.is_empty())
-        .filter_map(|token| match canonical_server_tool_slug(token) {
-            Some(canonical) => Some(canonical.to_owned()),
-            None => {
-                tracing::warn!(
-                    model = %model_name,
-                    server_tool = token,
-                    "unrecognized server_tools slug (expected a family name or a \
-                     canonical dated type string); skipping member"
-                );
-                None
+        .filter_map(|token| {
+            let canonical = match backend {
+                ApiBackend::GenerateContent => (token == "code_execution").then_some(token),
+                ApiBackend::Messages | ApiBackend::Responses | ApiBackend::ChatCompletions => {
+                    canonical_server_tool_slug(token)
+                }
+            };
+            match canonical {
+                Some(canonical) => Some(canonical.to_owned()),
+                None => {
+                    tracing::warn!(
+                        model = %model_name,
+                        server_tool = token,
+                        ?backend,
+                        "unsupported server_tools member for configured backend; skipping member"
+                    );
+                    None
+                }
             }
         })
         .collect()
@@ -7003,14 +7008,11 @@ pub(crate) fn sampling_config_for_model(
         &api_backend,
         &credentials.base_url,
     );
-    // MGW F1 (apex-ayl.115): the `server_tools` row key is a
-    // comma-separated STRING (scalar-safe for config_patch); split +
-    // family-map + whitelist here → canonical dated type strings
-    // (unknown slugs soft-refused above). Empty/all-unknown → None
-    // (the F2 stop_sequences empty→None precedent).
+    // The scalar row key resolves to backend-specific members.
+    // An empty or unsupported-only selection stays absent on the wire.
     let server_tools = match info.server_tools.as_deref() {
         Some(raw) => {
-            let slugs = resolve_server_tool_slugs(&model_name, raw);
+            let slugs = resolve_server_tool_slugs(&model_name, raw, &api_backend);
             if slugs.is_empty() { None } else { Some(slugs) }
         }
         None => None,
