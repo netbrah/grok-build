@@ -417,13 +417,13 @@ pub fn stream_generate_content<'a>(
             // `candidatesTokenCount` excludes thoughts; the port's
             // completion_tokens is the full generated count (Responses parity).
             let completion = u.candidates_token_count.saturating_add(u.thoughts_token_count);
-            // A proxy that drops `promptTokenCount` still reports the total:
-            // recover the prompt from it. Cached tokens are a subset of the
-            // prompt by definition; a count above it is a reporting quirk.
+            // Total-based recovery already includes sandbox prompt tokens.
             let prompt = if u.prompt_token_count > 0 {
-                u.prompt_token_count
-            } else {
+                u.prompt_token_count.saturating_add(u.tool_use_prompt_token_count)
+            } else if u.total_token_count > 0 {
                 u.total_token_count.saturating_sub(completion)
+            } else {
+                u.tool_use_prompt_token_count
             };
             let total = if u.total_token_count > 0 {
                 u.total_token_count

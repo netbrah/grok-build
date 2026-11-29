@@ -532,6 +532,114 @@ async fn usage_recovers_prompt_from_total_and_clamps_cached_to_prompt() {
 }
 
 #[tokio::test]
+async fn native_code_execution_usage_counts_sandbox_prompt_once() {
+    for (metadata, prompt_tokens, total_tokens) in [
+        (
+            serde_json::json!({
+                "promptTokenCount": 31,
+                "candidatesTokenCount": 197,
+                "totalTokenCount": 402,
+                "toolUsePromptTokenCount": 174,
+            }),
+            205,
+            402,
+        ),
+        (
+            serde_json::json!({
+                "candidatesTokenCount": 197,
+                "totalTokenCount": 402,
+                "toolUsePromptTokenCount": 174,
+            }),
+            205,
+            402,
+        ),
+        (
+            serde_json::json!({
+                "promptTokenCount": 31,
+                "candidatesTokenCount": 197,
+                "toolUsePromptTokenCount": 174,
+            }),
+            205,
+            402,
+        ),
+        (
+            serde_json::json!({
+                "candidatesTokenCount": 197,
+                "toolUsePromptTokenCount": 174,
+            }),
+            174,
+            371,
+        ),
+    ] {
+        let mut c = chunk(vec![Part::text("x")], Some(FinishReason::Stop));
+        c.usage_metadata = Some(serde_json::from_value(metadata.clone()).unwrap());
+        let events = run(vec![c]).await;
+        assert_eq!(
+            completed(&events).usage,
+            Some(TokenUsage {
+                prompt_tokens,
+                completion_tokens: 197,
+                total_tokens,
+                ..Default::default()
+            }),
+            "wire usage {metadata}",
+        );
+    }
+}
+
+#[tokio::test]
+async fn native_code_execution_usage_keeps_last_cumulative_counts() {
+    let mut first = chunk(vec![Part::thought("t")], None);
+    first.usage_metadata = Some(UsageMetadata {
+        total_token_count: 17,
+        tool_use_prompt_token_count: 5,
+        ..usage(10, 2, 0, 0)
+    });
+    let mut last = chunk(vec![Part::text("x")], Some(FinishReason::Stop));
+    last.usage_metadata = Some(UsageMetadata {
+        total_token_count: 402,
+        tool_use_prompt_token_count: 174,
+        ..usage(31, 197, 0, 40)
+    });
+    let events = run(vec![first, last]).await;
+    assert_eq!(
+        completed(&events).usage,
+        Some(TokenUsage {
+            prompt_tokens: 205,
+            completion_tokens: 197,
+            total_tokens: 402,
+            cached_prompt_tokens: 40,
+            ..Default::default()
+        }),
+    );
+}
+
+#[tokio::test]
+async fn native_code_execution_usage_saturates_counts() {
+    let mut c = chunk(vec![Part::text("x")], Some(FinishReason::Stop));
+    c.usage_metadata = Some(UsageMetadata {
+        prompt_token_count: u32::MAX - 1,
+        candidates_token_count: u32::MAX - 1,
+        total_token_count: 0,
+        thoughts_token_count: 2,
+        cached_content_token_count: u32::MAX,
+        tool_use_prompt_token_count: 174,
+    });
+    let events = run(vec![c]).await;
+    assert_eq!(
+        completed(&events).usage,
+        Some(TokenUsage {
+            prompt_tokens: u32::MAX,
+            completion_tokens: u32::MAX,
+            total_tokens: u32::MAX,
+            reasoning_tokens: 2,
+            cached_prompt_tokens: u32::MAX,
+            ..Default::default()
+        }),
+    );
+}
+
+#[tokio::test]
 async fn model_metadata_is_forwarded_after_stream_started() {
     let raw = stream::iter(vec![Ok(chunk(
         vec![Part::text("a")],
