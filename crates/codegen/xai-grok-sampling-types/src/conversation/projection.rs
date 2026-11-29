@@ -112,6 +112,8 @@ pub enum DropReason {
     /// tool_call to pair with on a Vertex target (covers results paired
     /// only with a dropped backend call and pre-existing orphans alike).
     VertexUnpairedToolResult,
+    /// Native Gemini parts belong only to their owning GenerateContent model.
+    ForeignGeminiCodeExecution,
 }
 
 impl DropReason {
@@ -128,6 +130,7 @@ impl DropReason {
         match self {
             Self::VertexNonCarrierBackendCall => "vertex_non_carrier_backend_call",
             Self::VertexUnpairedToolResult => "vertex_unpaired_tool_result",
+            Self::ForeignGeminiCodeExecution => "foreign_gemini_code_execution",
         }
     }
 }
@@ -175,10 +178,10 @@ pub struct ProjectedHistory {
 /// at the call site): it feeds the switch-time gate on the one no-re-key
 /// AZ -> AZ row (design §3.4) and is inert everywhere else.
 ///
-/// `_route` (apex-waj.35, SPEC-W2 PA-1) is the target row's route tuple: which API the
+/// `route` (apex-waj.35, SPEC-W2 PA-1) is the target row's route tuple: which API the
 /// switch lands on, which boundary regime that row is, and whether its admission gate
-/// serves native discovery. It is RECEIVED here and not yet READ: the four `DiscoveryTier`
-/// arms that consume it are apex-waj.2, and `boundary` deliberately stays a separate
+/// serves native discovery. Its backend gates native Gemini code replay. The four
+/// `DiscoveryTier` arms remain apex-waj.2, and `boundary` deliberately stays a separate
 /// argument rather than folding into `route.boundary`, because it is load-bearing for the
 /// three shipped T1/T3 arms (`discovery_tier` reads the tuple, these arms read the
 /// argument) and re-deriving it here would change three shipped behaviours in one edit.
@@ -190,15 +193,14 @@ pub struct ProjectedHistory {
 /// therefore belongs with the arms on **apex-waj.2**, together with PA-29's `DropReason`
 /// variant; it is named here so the MUST is tracked rather than dropped between the two beads.
 /// The `boundary` argument could fold into the tuple once that guard exists, and not before.
-/// The underscore is therefore "unconsumed as of this cut", not "ignored by design"; the
-/// value itself reaches here from the target row through `xai-chat-state`
+/// The tuple reaches here from the target row through `xai-chat-state`
 /// (`TargetRoute::new` names the one production caller).
 pub fn project_switch_history(
     items: &[ConversationItem],
     target_model_id: &str,
     boundary: Boundary,
     target_pin: Option<&str>,
-    _route: &TargetRoute,
+    route: &TargetRoute,
 ) -> ProjectedHistory {
     // Vertex targets only, and ONE direction of the /messages build's D5 pairing
     // (`clean_orphaned_items`, conversation/messages.rs): a `tool_result` reaches
@@ -269,6 +271,20 @@ pub fn project_switch_history(
                     target_pin,
                 )));
                 reasoning_ord += 1;
+            }
+            ConversationItem::BackendToolCall(BackendToolCallItem {
+                kind: BackendToolKind::GeminiCodeExecution(native),
+            }) => {
+                if route.backend() == ApiBackend::GenerateContent
+                    && super::gemini::same_gemini_model(&native.model_id, target_model_id)
+                {
+                    projected.push(item.clone());
+                } else {
+                    drops.push(ProjectionDrop {
+                        index: idx,
+                        reason: DropReason::ForeignGeminiCodeExecution,
+                    });
+                }
             }
             ConversationItem::BackendToolCall(b)
                 if boundary == Boundary::Vertex && !is_carrier(b) =>

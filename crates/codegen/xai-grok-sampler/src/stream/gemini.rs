@@ -24,6 +24,10 @@
 //! A step with parallel function calls carries ONE signature (on the first
 //! call); the projector re-attaches it there on replay.
 //!
+//! Code-bearing turns archive their native parts in a backend item, including
+//! surrounding text. Code/result ids and signatures replay on their original
+//! parts; code signatures are never moved into a Reasoning sibling.
+//!
 //! Function-call ids: `functionCall.id` is optional on the wire (both the
 //! public API and Vertex define it; Gemini 3+ populates it). A non-empty id
 //! that is unique within the response is kept as the stored call id, so the
@@ -39,8 +43,9 @@ use futures_util::stream::{BoxStream, Stream};
 
 use xai_grok_sampling_types::gemini::{FinishReason, GenerateContentResponse};
 use xai_grok_sampling_types::{
-    AssistantItem, ConversationItem, ConversationResponse, ResponseModelMetadata, SamplingError,
-    StopReason, TokenUsage, ToolCall, rs,
+    AssistantItem, BackendToolCallItem, BackendToolKind, ConversationItem, ConversationResponse,
+    GeminiCodeExecutionItem, ResponseModelMetadata, SamplingError, StopReason, TokenUsage,
+    ToolCall, rs,
 };
 
 use crate::events::{SamplingChannel, SamplingErrorInfo, SamplingEvent};
@@ -100,6 +105,9 @@ pub fn stream_generate_content<'a>(
         let mut assistant_text = String::new();
         let mut thought_text = String::new();
         let mut assistant_tool_calls: Vec<ToolCall> = Vec::new();
+        let mut native_parts = Vec::new();
+        let mut native_code_id: Option<String> = None;
+        let mut pending_code_ids: Vec<String> = Vec::new();
         // The step's opaque signature. The first `functionCall`'s signature
         // is authoritative (parallel calls carry exactly one, on the first);
         // without calls the last signature seen (the last text part's) wins.
@@ -183,12 +191,50 @@ pub fn stream_generate_content<'a>(
             };
 
             for part in content.parts {
+                let hosted = part.executable_code.is_some() || part.code_execution_result.is_some();
+                if hosted || part.function_call.is_some() || part.thought != Some(true) {
+                    native_parts.push(part.clone());
+                }
                 let signature = part.thought_signature.filter(|s| !s.is_empty());
-                if let Some(call) = part.function_call {
+                if let Some(code) = part.executable_code {
+                    let id = code.id.filter(|id| !id.is_empty()).unwrap_or_else(mint_call_id);
+                    native_code_id.get_or_insert_with(|| id.clone());
+                    pending_code_ids.push(id.clone());
+                    if !first_token_emitted {
+                        first_token_emitted = true;
+                        yield SamplingEvent::FirstToken { request_id: request_id.clone() };
+                    }
+                    yield SamplingEvent::BackendToolCallStarted {
+                        request_id: request_id.clone(),
+                        call_id: id,
+                        name: "code_interpreter".to_owned(),
+                    };
+                } else if let Some(execution) = part.code_execution_result {
+                    let id = execution.id.as_ref().filter(|id| !id.is_empty()).cloned()
+                        .or_else(|| pending_code_ids.last().cloned()).unwrap_or_else(mint_call_id);
+                    native_code_id.get_or_insert_with(|| id.clone());
+                    if let Some(index) = pending_code_ids.iter().rposition(|pending| pending == &id) {
+                        pending_code_ids.remove(index);
+                    }
+                    let status = if execution.outcome == "OUTCOME_OK" { "completed" } else { "failed" };
+                    let mut result = serde_json::to_value(execution).ok();
+                    if let Some(serde_json::Value::Object(object)) = result.as_mut() {
+                        object.insert("status".into(), status.into());
+                    }
+                    yield SamplingEvent::BackendToolCallCompleted {
+                        request_id: request_id.clone(),
+                        call_id: id,
+                        name: "code_interpreter".to_owned(),
+                        result,
+                    };
+                } else if let Some(call) = part.function_call {
                     if call_signature.is_none() {
                         call_signature = signature.clone();
                     }
                     let id = resolve_call_id(call.id, &assistant_tool_calls);
+                    if let Some(call) = native_parts.last_mut().and_then(|part| part.function_call.as_mut()) {
+                        call.id = Some(id.clone());
+                    }
                     let arguments = match call.args {
                         Some(serde_json::Value::Null) | None => "{}".to_owned(),
                         Some(args) => serde_json::to_string(&args).unwrap_or_else(|_| "{}".to_owned()),
@@ -244,9 +290,8 @@ pub fn stream_generate_content<'a>(
                         };
                     }
                 }
-                // Other part kinds (inlineData / fileData / executableCode …)
-                // are not modelled on the assistant side and are skipped.
-                if signature.is_some() {
+                // Code signatures stay only on their original archived parts.
+                if !hosted && signature.is_some() {
                     last_signature = signature;
                 }
             }
@@ -430,6 +475,15 @@ pub fn stream_generate_content<'a>(
                 }
                 .into(),
             ));
+        }
+        if let Some(id) = native_code_id {
+            items.push(ConversationItem::BackendToolCall(BackendToolCallItem {
+                kind: BackendToolKind::GeminiCodeExecution(GeminiCodeExecutionItem {
+                    id,
+                    model_id: requested_model.clone(),
+                    parts: native_parts,
+                }),
+            }));
         }
         items.push(ConversationItem::Assistant(AssistantItem {
             content: std::sync::Arc::<str>::from(assistant_text),
