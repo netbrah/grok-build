@@ -2193,6 +2193,64 @@ fn ctx_with_parent_chat_state(
     ctx
 }
 #[tokio::test]
+async fn native_code_execution_subagent_keeps_resolved_own_row() {
+    use crate::session::acp_session::chat_state_sampling_config;
+    use std::num::NonZeroU64;
+    use xai_grok_sampling_types::{ApiBackend, ConversationItem};
+
+    let mut enabled = test_model_entry("gemini-3.8-flash");
+    enabled.info.api_backend = ApiBackend::GenerateContent;
+    enabled.info.server_tools = Some(" code_execution ".into());
+    let mut disabled = test_model_entry("gemini-4-argon");
+    disabled.info.api_backend = ApiBackend::GenerateContent;
+    let parent = sampling_config_for_model(
+        &enabled,
+        resolve_credentials(&enabled, None),
+        None,
+        None,
+        None,
+        None,
+    );
+    let mut models = indexmap::IndexMap::new();
+    models.insert("gemini-hosted".to_string(), enabled);
+    models.insert("gemini-plain".to_string(), disabled);
+    let mut ctx = ctx_with_parent_chat_state(
+        "gemini-hosted", "gemini-3.8-flash", "gemini-hosted", models,
+    );
+    ctx.sampling_config = parent.clone();
+    let window = NonZeroU64::new(256_000).unwrap();
+    ctx.parent_chat_state.as_ref().unwrap().update_sampling_config(
+        chat_state_sampling_config(&parent, 4, window, &ctx.models_manager),
+    );
+    for (definition, model_id, configured) in [
+        (ModelOverride::Override("gemini-hosted".into()), "gemini-hosted", true),
+        (ModelOverride::Override("gemini-plain".into()), "gemini-plain", false),
+        (ModelOverride::Inherit, "gemini-hosted", true),
+    ] {
+        let (child, resolved_id) = resolve_subagent_sampling_config(
+            "explore", &definition, &ctx,
+        ).await;
+        assert_eq!(resolved_id.0.as_ref(), model_id);
+        let expected = configured.then(|| vec!["code_execution".to_owned()]);
+        assert_eq!(child.server_tools, expected, "child row {model_id}");
+        let child_state = spawn_test_parent_chat_state(&child.model);
+        child_state.update_sampling_config(chat_state_sampling_config(
+            &child, 4, window, &ctx.models_manager,
+        ));
+        child_state.push_user_message(ConversationItem::user("compute with Python"));
+        let request = child_state.build_request(
+            vec![], None, false, None, "child-conv".into(), "child-request".into(),
+        ).await.unwrap();
+        let body = xai_grok_sampling_types::conversation::build_generate_content_request(&request);
+        assert_eq!(body.tools.iter().any(|tool| tool.code_execution.is_some()), configured);
+    }
+    ctx.parent_chat_state = None;
+    let (fallback, _) = resolve_subagent_sampling_config(
+        "explore", &ModelOverride::Inherit, &ctx,
+    ).await;
+    assert_eq!(fallback.server_tools, parent.server_tools);
+}
+#[tokio::test]
 async fn read_parent_sampling_config_keeps_catalog_threshold_when_routing_slug_is_also_key() {
     let mut models = indexmap::IndexMap::new();
     let mut entry = test_model_entry("grok-4.5");

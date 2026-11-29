@@ -876,7 +876,7 @@ async fn read_parent_sampling_config(
                 stop_sequences: cfg.stop_sequences.clone(),
                 disable_parallel_tool_use: cfg.disable_parallel_tool_use,
                 tool_cache_breakpoint: cfg.tool_cache_breakpoint,
-                server_tools: None,
+                server_tools: cfg.server_tools,
                 mcp_servers: None,
                 mcp_toolset_server: None,
                 stream_tool_calls: cfg.stream_tool_calls.unwrap_or(false),
