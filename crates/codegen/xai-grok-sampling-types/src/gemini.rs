@@ -310,15 +310,19 @@ impl FunctionResponsePart {
     }
 }
 
-/// Tool declaration envelope. Only client function declarations are emitted
-/// by this fork; hosted Google tools (search, code execution, ...) are not
-/// projected.
+/// Client function declarations or a provider-hosted tool.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Tool {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub function_declarations: Vec<FunctionDeclaration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_execution: Option<CodeExecution>,
 }
+
+/// Gemini's code execution tool takes no configuration fields.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CodeExecution {}
 
 /// One callable function. The parameters are sent as full JSON Schema via
 /// `parametersJsonSchema` (mutually exclusive with the OpenAPI-subset
@@ -677,6 +681,7 @@ mod tests {
                     parameters_json_schema: Some(json!({"type": "object"})),
                     parameters: None,
                 }],
+                ..Default::default()
             }],
             tool_config: Some(ToolConfig {
                 function_calling_config: Some(FunctionCallingConfig {

@@ -88,17 +88,18 @@
 //!    performance"), and the harness's sidecar calls carry low temperatures
 //!    tuned for other providers.
 //!
-//! Not projected: hosted tools (`hosted_tools`, `server_tools`,
-//! `mcp_servers` — xAI/Anthropic server-side surfaces with no Gemini
-//! equivalent here), `prompt_cache_key`, cache breakpoints, `user_id`,
+//! `server_tools` can declare Gemini's provider-hosted `codeExecution` tool.
+//! Not projected: other hosted tools (`hosted_tools`, `mcp_servers`),
+//! `prompt_cache_key`, cache breakpoints, `user_id`, and
 //! `disable_parallel_tool_use` (no wire knob).
 
 use super::*;
 use crate::ReasoningEffort;
 use crate::gemini::{
-    Content, FunctionCall, FunctionCallingConfig, FunctionCallingMode, FunctionDeclaration,
-    FunctionResponse, FunctionResponsePart, GenerateContentRequest, GenerationConfig, Part,
-    SKIP_THOUGHT_SIGNATURE_VALIDATOR, ThinkingConfig, ThinkingLevel, Tool, ToolConfig,
+    CodeExecution, Content, FunctionCall, FunctionCallingConfig, FunctionCallingMode,
+    FunctionDeclaration, FunctionResponse, FunctionResponsePart, GenerateContentRequest,
+    GenerationConfig, Part, SKIP_THOUGHT_SIGNATURE_VALIDATOR, ThinkingConfig, ThinkingLevel, Tool,
+    ToolConfig,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -265,7 +266,7 @@ pub fn build_generate_content_request(req: &ConversationRequest) -> GenerateCont
         parts: system_parts,
     });
 
-    let tools: Vec<Tool> = if req.tools.is_empty() {
+    let mut tools: Vec<Tool> = if req.tools.is_empty() {
         Vec::new()
     } else {
         vec![Tool {
@@ -279,10 +280,21 @@ pub fn build_generate_content_request(req: &ConversationRequest) -> GenerateCont
                     parameters: None,
                 })
                 .collect(),
+            ..Default::default()
         }]
     };
+    if req
+        .server_tools
+        .as_deref()
+        .is_some_and(|members| members.iter().any(|name| name == "code_execution"))
+    {
+        tools.push(Tool {
+            code_execution: Some(CodeExecution::default()),
+            ..Default::default()
+        });
+    }
 
-    let tool_config = if tools.is_empty() {
+    let tool_config = if req.tools.is_empty() {
         None
     } else {
         req.tool_choice.as_ref().map(|choice| ToolConfig {
