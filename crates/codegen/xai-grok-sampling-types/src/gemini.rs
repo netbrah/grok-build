@@ -10,14 +10,15 @@
 //! and `google/ai/generativelanguage/v1beta/{content,generative_service}.proto`.
 //!
 //! Scope: the subset this fork projects onto and decodes from — text, thought
-//! parts and their opaque `thoughtSignature`, function calls/responses, inline
-//! and file media, function declarations, tool config, generation config
+//! parts and their opaque `thoughtSignature`, function calls/responses, hosted
+//! executable code/results, inline and file media, function declarations, tool config, generation config
 //! (incl. `thinkingConfig`), usage metadata, finish reasons and prompt
 //! feedback. Every struct tolerates unknown fields (no `deny_unknown_fields`)
 //! so a wire addition never fails a parse mid-stream.
 //!
 //! Opaque reasoning. A [`Part`] is a proto `oneof` payload (`text` /
-//! `inlineData` / `fileData` / `functionCall` / `functionResponse`) plus two
+//! `inlineData` / `fileData` / `functionCall` / `functionResponse` /
+//! `executableCode` / `codeExecutionResult`) plus two
 //! metadata fields that ride ANY payload: `thought` (the part is a thought
 //! summary, not final output) and `thoughtSignature` (the model's encrypted
 //! reasoning state, to be replayed verbatim on the same part). The struct is
@@ -127,6 +128,10 @@ pub struct Part {
     pub function_call: Option<FunctionCall>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub function_response: Option<FunctionResponse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_code: Option<ExecutableCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_execution_result: Option<CodeExecutionResult>,
 }
 
 impl Part {
@@ -197,7 +202,30 @@ impl Part {
             && self.file_data.is_none()
             && self.function_call.is_none()
             && self.function_response.is_none()
+            && self.executable_code.is_none()
+            && self.code_execution_result.is_none()
     }
+}
+
+/// Code executed by Gemini's provider-hosted sandbox.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExecutableCode {
+    pub language: String,
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}
+
+/// Provider-hosted execution outcome; output can be absent on a failure.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeExecutionResult {
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
 }
 
 /// Inline media (`inlineData`): base64 payload with its IANA MIME type.
@@ -532,6 +560,44 @@ pub struct UsageMetadata {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn code_execution_parts_round_trip_with_ids_and_optional_signatures() {
+        let parts = json!([
+            {
+                "executableCode": {
+                    "language": "PYTHON",
+                    "code": "def sum_primes_below_n(n):\n    sieve = [True] * n\n    sieve[0] = sieve[1] = False\n    for i in range(2, int(n**0.5) + 1):\n        if sieve[i]:\n            for j in range(i*i, n, i):\n                sieve[j] = False\n    return sum(i for i in range(n) if sieve[i])\n\nprint(sum_primes_below_n(10000))\n",
+                    "id": "call_14881721588870329344"
+                },
+                "thoughtSignature": "code-signature"
+            },
+            {
+                "codeExecutionResult": {
+                    "outcome": "OUTCOME_OK",
+                    "output": "5736396\n",
+                    "id": "call_14881721588870329344"
+                }
+            },
+            {
+                "codeExecutionResult": {"outcome": "OUTCOME_FAILED"},
+                "thoughtSignature": "result-signature"
+            }
+        ]);
+        let decoded: Vec<Part> = serde_json::from_value(parts.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), parts);
+    }
+
+    #[test]
+    fn code_execution_parts_are_not_empty_signature_carriers() {
+        for wire in [
+            json!({"executableCode": {"language": "PYTHON", "code": "print(1)"}}),
+            json!({"codeExecutionResult": {"outcome": "OUTCOME_OK", "output": "1\n"}}),
+        ] {
+            let part: Part = serde_json::from_value(wire).unwrap();
+            assert!(!part.is_payload_empty());
+        }
+    }
 
     #[test]
     fn part_round_trips_signature_on_function_call() {
