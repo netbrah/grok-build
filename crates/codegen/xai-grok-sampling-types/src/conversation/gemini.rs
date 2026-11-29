@@ -201,8 +201,30 @@ pub fn build_generate_content_request(req: &ConversationRequest) -> GenerateCont
                 pending_user.extend(fallbacks);
             }
             ConversationItem::Assistant(a) => {
+                if model_buffer.native_assistant_seen {
+                    model_buffer.flush(&mut contents, policy);
+                }
                 flush_user(&mut pending_user, &mut contents);
                 model_buffer.owner_model = Some(a.model_id.as_deref());
+                if let Some(parts) = model_buffer.native_parts.as_mut() {
+                    parts.retain_mut(|part| {
+                        let Some(call) = part.function_call.as_mut() else {
+                            return true;
+                        };
+                        let Some(stored) = a
+                            .tool_calls
+                            .iter()
+                            .find(|stored| Some(stored.id.as_ref()) == call.id.as_deref())
+                        else {
+                            return false;
+                        };
+                        call.id = call_ids.get(stored.id.as_ref()).cloned();
+                        call.args = Some(tool_call_args(&stored.arguments, &stored.name));
+                        true
+                    });
+                    model_buffer.native_assistant_seen = true;
+                    continue;
+                }
                 if !a.content.is_empty() {
                     model_buffer.text.push(Part::text(a.content.as_ref()));
                 }
@@ -237,9 +259,16 @@ pub fn build_generate_content_request(req: &ConversationRequest) -> GenerateCont
                     model_buffer.signature = Some(sig.to_owned());
                 }
             }
-            // No Gemini client-wire site for xAI/Anthropic server-side tool
-            // records: degrade to their text summary so the transcript keeps
-            // its meaning (the Messages wire's non-carrier treatment).
+            ConversationItem::BackendToolCall(BackendToolCallItem {
+                kind: BackendToolKind::GeminiCodeExecution(native),
+            }) => {
+                if same_gemini_model(&native.model_id, model_slug) {
+                    model_buffer.flush(&mut contents, policy);
+                    flush_user(&mut pending_user, &mut contents);
+                    model_buffer.native_parts = Some(native.parts.clone());
+                }
+            }
+            // Foreign backend records have only a plaintext summary on this wire.
             ConversationItem::BackendToolCall(b) => {
                 flush_user(&mut pending_user, &mut contents);
                 let summary = b.text_summary();
@@ -369,14 +398,15 @@ pub fn build_generate_content_request(req: &ConversationRequest) -> GenerateCont
     }
 }
 
-/// Accumulator for one `model` content: parts are kept in their wire order
-/// (text, then function calls) and the step's signature is attached at
-/// flush time per the placement rule in the module docs.
+/// Accumulator for one `model` content. Native code archives keep original
+/// part order and signatures; ordinary turns attach the step's signature at flush.
 #[derive(Default)]
 struct ModelBuffer<'a> {
     text: Vec<Part>,
     calls: Vec<Part>,
     signature: Option<String>,
+    native_parts: Option<Vec<Part>>,
+    native_assistant_seen: bool,
     /// `Some(model_id)` once an Assistant joined the buffer (its `model_id`
     /// may itself be `None`); `None` = no assistant in the buffer yet.
     owner_model: Option<Option<&'a str>>,
@@ -388,6 +418,20 @@ impl ModelBuffer<'_> {
     }
 
     fn flush(&mut self, contents: &mut Vec<Content>, policy: WirePolicy) {
+        if let Some(mut parts) = self.native_parts.take() {
+            if policy.unsigned_call_sentinel {
+                for part in &mut parts {
+                    if part.function_call.is_some() && part.thought_signature.is_none() {
+                        part.thought_signature = Some(SKIP_THOUGHT_SIGNATURE_VALIDATOR.to_owned());
+                    }
+                }
+            }
+            if !parts.is_empty() {
+                contents.push(Content::model(parts));
+            }
+            *self = Self::default();
+            return;
+        }
         if self.is_empty() {
             // A signature with nothing to ride on cannot be replayed.
             *self = Self::default();

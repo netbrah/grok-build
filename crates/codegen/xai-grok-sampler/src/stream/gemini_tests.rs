@@ -588,3 +588,274 @@ fn heartbeat_classification() {
         ItemClass::End
     ));
 }
+
+fn native_code_parts() -> Vec<Part> {
+    serde_json::from_value(serde_json::json!([
+        {"text": "Computing. "},
+        {"executableCode": {"language": "PYTHON", "code": "print(21)", "id": "exec_1"}, "thoughtSignature": "SIG_CODE_1"},
+        {"codeExecutionResult": {"outcome": "OUTCOME_OK", "output": "21\n", "id": "exec_1"}},
+        {"text": "Doubling. "},
+        {"executableCode": {"language": "PYTHON", "code": "print(21 * 2)", "id": "exec_2"}, "thoughtSignature": "SIG_CODE_2"},
+        {"codeExecutionResult": {"outcome": "OUTCOME_OK", "output": "42\n", "id": "exec_2"}, "thoughtSignature": "SIG_RESULT_2"},
+        {"text": "42", "thoughtSignature": "SIG_FINAL"}
+    ]))
+    .unwrap()
+}
+
+fn replay_native_parts(response: &ConversationResponse, model: &str) -> Vec<Part> {
+    let saved = serde_json::to_string(&response.items).unwrap();
+    let reloaded: Vec<ConversationItem> = serde_json::from_str(&saved).unwrap();
+    let mut items = vec![ConversationItem::user("compute")];
+    items.extend(reloaded);
+    items.push(ConversationItem::user("use the earlier result"));
+    let request = xai_grok_sampling_types::ConversationRequest::from_items(items).with_model(model);
+    let body = xai_grok_sampling_types::conversation::build_generate_content_request(&request);
+    body.contents
+        .into_iter()
+        .filter(|content| content.role.as_deref() == Some("model"))
+        .flat_map(|content| content.parts)
+        .collect()
+}
+
+#[tokio::test]
+async fn native_code_execution_persists_and_replays_ordered_parts_after_reload() {
+    let original = native_code_parts();
+    let mut chunks: Vec<_> = original
+        .iter()
+        .cloned()
+        .map(|part| chunk(vec![part], None))
+        .collect();
+    chunks.push(chunk(vec![], Some(FinishReason::Stop)));
+    let events = run_for_model(chunks, "gemini-3.8-flash").await;
+    let response = completed(&events);
+    let backend: Vec<_> = response
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::BackendToolCall(call) => Some(call),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(backend.len(), 1, "native execution must survive storage");
+    assert_eq!(backend[0].id(), "exec_1");
+    assert!(
+        backend[0]
+            .text_summary()
+            .starts_with("[backend code_interpreter]")
+    );
+    assert_eq!(response.stop_reason, Some(StopReason::Stop));
+    assert!(response.assistant().unwrap().tool_calls.is_empty());
+    assert_eq!(
+        &*response.assistant().unwrap().content,
+        "Computing. Doubling. 42"
+    );
+    assert_eq!(replay_native_parts(response, "gemini-3.8-flash"), original);
+}
+
+#[tokio::test]
+async fn native_code_execution_failed_result_uses_backend_card_without_moving_signature() {
+    let original: Vec<Part> = serde_json::from_value(serde_json::json!([
+        {"executableCode": {"language": "PYTHON", "code": "raise ValueError()", "id": "failed_1"}, "thoughtSignature": "SIG_ONLY_CODE"},
+        {"codeExecutionResult": {"outcome": "OUTCOME_FAILED", "id": "failed_1"}}
+    ]))
+    .unwrap();
+    let events = run_for_model(
+        vec![chunk(original.clone(), Some(FinishReason::Stop))],
+        "gemini-3.8-flash",
+    )
+    .await;
+    assert!(events.iter().any(|event| matches!(
+        event,
+        SamplingEvent::BackendToolCallStarted { call_id, name, .. }
+            if call_id == "failed_1" && name == "code_interpreter"
+    )));
+    let result = events
+        .iter()
+        .find_map(|event| match event {
+            SamplingEvent::BackendToolCallCompleted {
+                call_id,
+                name,
+                result,
+                ..
+            } if call_id == "failed_1" && name == "code_interpreter" => result.as_ref(),
+            _ => None,
+        })
+        .expect("a native result must complete the backend card");
+    assert_eq!(result["status"], "failed");
+    assert_eq!(result["outcome"], "OUTCOME_FAILED");
+    assert!(result.get("output").is_none());
+    let response = completed(&events);
+    assert!(response.assistant().unwrap().tool_calls.is_empty());
+    assert!(reasoning_of(response).is_none());
+    assert_eq!(response.empty_reason(), None);
+    assert_eq!(replay_native_parts(response, "gemini-3.8-flash"), original);
+}
+
+#[tokio::test]
+async fn native_code_execution_missing_ids_round_trip_without_minting_wire_ids() {
+    let original: Vec<Part> = serde_json::from_value(serde_json::json!([
+        {"executableCode": {"language": "PYTHON", "code": "print(42)"}, "thoughtSignature": "SIG_CODE"},
+        {"codeExecutionResult": {"outcome": "OUTCOME_OK", "output": "42\n"}}
+    ]))
+    .unwrap();
+    let events = run_for_model(
+        vec![chunk(original.clone(), Some(FinishReason::Stop))],
+        "gemini-3.8-flash",
+    )
+    .await;
+    let started = events
+        .iter()
+        .find_map(|event| match event {
+            SamplingEvent::BackendToolCallStarted { call_id, .. } => Some(call_id),
+            _ => None,
+        })
+        .expect("backend card must start without a provider id");
+    let finished = events
+        .iter()
+        .find_map(|event| match event {
+            SamplingEvent::BackendToolCallCompleted { call_id, .. } => Some(call_id),
+            _ => None,
+        })
+        .expect("backend card must finish without a provider id");
+    assert!(!started.is_empty());
+    assert_eq!(started, finished);
+    assert_eq!(
+        replay_native_parts(completed(&events), "gemini-3.8-flash"),
+        original
+    );
+}
+
+#[tokio::test]
+async fn native_code_execution_switch_strips_only_foreign_backend_archive() {
+    use xai_grok_sampling_types::conversation::SearchAdmission;
+    use xai_grok_sampling_types::conversation::projection::{
+        Boundary, TargetRoute, model_boundary_class, project_switch_history,
+    };
+    use xai_grok_sampling_types::{ApiBackend, ToolSpec};
+
+    let original = native_code_parts();
+    let events = run_for_model(
+        vec![chunk(original.clone(), Some(FinishReason::Stop))],
+        "gemini-3.8-flash",
+    )
+    .await;
+    let response = completed(&events);
+    for (model, backend, boundary, retained) in [
+        (
+            "gemini-3.8-flash",
+            ApiBackend::GenerateContent,
+            Boundary::VLLenient,
+            true,
+        ),
+        (
+            "gemini-3.8-flash",
+            ApiBackend::GenerateContent,
+            Boundary::Vertex,
+            true,
+        ),
+        (
+            "gemini-4-argon",
+            ApiBackend::GenerateContent,
+            Boundary::VLLenient,
+            false,
+        ),
+        (
+            "claude-opus-5.5",
+            ApiBackend::Messages,
+            model_boundary_class("claude-opus-5.5"),
+            false,
+        ),
+        (
+            "grok-4.7",
+            ApiBackend::Responses,
+            Boundary::VLLenient,
+            false,
+        ),
+        (
+            "qwen-3.8",
+            ApiBackend::ChatCompletions,
+            Boundary::VLLenient,
+            false,
+        ),
+        (
+            "gemini-3.8-flash",
+            ApiBackend::ChatCompletions,
+            Boundary::VLLenient,
+            false,
+        ),
+    ] {
+        let route = TargetRoute::new(
+            backend,
+            boundary,
+            SearchAdmission::for_row(false, &[] as &[ToolSpec]),
+        );
+        let projected = project_switch_history(&response.items, model, boundary, None, &route);
+        let archives = projected
+            .items
+            .iter()
+            .filter(|item| matches!(item, ConversationItem::BackendToolCall(_)))
+            .count();
+        assert_eq!(archives, usize::from(retained), "target {model}");
+        assert!(projected.items.iter().any(|item| matches!(
+            item, ConversationItem::Assistant(assistant)
+                if &*assistant.content == "Computing. Doubling. 42"
+        )));
+        if retained {
+            assert!(projected.drops.is_empty());
+            let mut replay = response.clone();
+            replay.items = projected.items;
+            assert_eq!(replay_native_parts(&replay, model), original);
+        } else {
+            assert_eq!(projected.drops.len(), 1);
+            assert_eq!(
+                projected.drops[0].reason.as_str(),
+                "foreign_gemini_code_execution"
+            );
+            let repeated = project_switch_history(&projected.items, model, boundary, None, &route);
+            assert!(repeated.drops.is_empty());
+        }
+    }
+    assert!(
+        replay_native_parts(response, "gemini-4-argon")
+            .iter()
+            .all(|part| part.executable_code.is_none() && part.code_execution_result.is_none())
+    );
+}
+
+#[tokio::test]
+async fn native_code_execution_keeps_client_call_pairing_and_orphan_cleanup() {
+    let mut original = native_code_parts();
+    original.push(
+        Part::function_call(FunctionCall {
+            id: Some("client_1".into()),
+            name: "lookup".into(),
+            args: Some(serde_json::json!({"n": 42})),
+        })
+        .with_thought_signature("SIG_CLIENT"),
+    );
+    let events = run_for_model(
+        vec![chunk(original.clone(), Some(FinishReason::Stop))],
+        "gemini-3.8-flash",
+    )
+    .await;
+    let response = completed(&events);
+    assert_eq!(response.stop_reason, Some(StopReason::ToolCalls));
+    let mut items = vec![ConversationItem::user("compute")];
+    items.extend(response.items.clone());
+    items.push(ConversationItem::tool_result("client_1", "found"));
+    let request = xai_grok_sampling_types::ConversationRequest::from_items(items)
+        .with_model("gemini-3.8-flash");
+    let body = xai_grok_sampling_types::conversation::build_generate_content_request(&request);
+    assert_eq!(body.contents[1].parts, original);
+    assert_eq!(
+        body.contents[2].parts[0]
+            .function_response
+            .as_ref()
+            .unwrap()
+            .id
+            .as_deref(),
+        Some("client_1")
+    );
+    original.pop();
+    assert_eq!(replay_native_parts(response, "gemini-3.8-flash"), original);
+}

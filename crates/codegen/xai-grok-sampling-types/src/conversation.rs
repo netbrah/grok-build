@@ -561,6 +561,7 @@ impl BackendToolCallItem {
             BackendToolKind::WebSearch(ws) => ws.id.as_str(),
             BackendToolKind::XSearch(ct) => ct.id.as_str(),
             BackendToolKind::CodeInterpreter(ci) => ci.id.as_str(),
+            BackendToolKind::GeminiCodeExecution(item) => item.id.as_str(),
             BackendToolKind::CodexRawInput(item) => item.id.as_str(),
         }
     }
@@ -609,6 +610,15 @@ impl BackendToolCallItem {
                     .unwrap_or_default();
                 format!("[backend code_interpreter] {code_preview}")
             }
+            BackendToolKind::GeminiCodeExecution(item) => {
+                let code = item
+                    .parts
+                    .iter()
+                    .find_map(|part| part.executable_code.as_ref())
+                    .map(|code| code.code.as_str())
+                    .unwrap_or_default();
+                format!("[backend code_interpreter] {}", truncate_bytes(code, 100))
+            }
             BackendToolKind::CodexRawInput(item) => item.text_summary(),
         }
     }
@@ -624,6 +634,15 @@ impl BackendToolCallItem {
                     .map(str::len)
                     .unwrap_or(0),
             ),
+            BackendToolKind::GeminiCodeExecution(item) => item
+                .parts
+                .iter()
+                .filter(|part| {
+                    part.executable_code.is_some() || part.code_execution_result.is_some()
+                })
+                .fold(0usize, |len, part| {
+                    len.saturating_add(serde_json::to_string(part).map_or(0, |json| json.len()))
+                }),
             _ => self.text_summary().len(),
         }
     }
@@ -815,7 +834,17 @@ pub fn codex_cross_provider_fallback(items: &[ConversationItem], max_chars: usiz
 
 /// Discriminated union of backend-executed tool call types.
 ///
-/// Each variant wraps the native Responses API struct, enabling zero-copy round-tripping when building subsequent API requests.
+/// One Gemini turn with provider-hosted code execution.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GeminiCodeExecutionItem {
+    pub id: String,
+    /// Requested routing identity that owns the native parts and signatures.
+    pub model_id: String,
+    /// Surrounding text stays with the code to preserve part order and signature placement.
+    pub parts: Vec<crate::gemini::Part>,
+}
+
+/// Provider-native backend items, retained for same-provider replay.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "tool_type", rename_all = "snake_case")]
 pub enum BackendToolKind {
@@ -825,6 +854,8 @@ pub enum BackendToolKind {
     XSearch(rs::CustomToolCall),
     /// Server-side code interpreter execution.
     CodeInterpreter(rs::CodeInterpreterToolCall),
+    /// Gemini code execution with original native parts.
+    GeminiCodeExecution(GeminiCodeExecutionItem),
     /// Opaque replacement-history item returned by OpenAI Codex compaction.
     /// This is not rendered as a tool call; the existing backend-item carrier
     /// is used because it already persists invisible provider-native Responses
@@ -1908,6 +1939,17 @@ impl ConversationResponse {
         }) {
             return None;
         }
+        // Native execution is visible backend output even without assistant text.
+        if self.backend_tool_items().any(|item| {
+            matches!(
+                item,
+                ConversationItem::BackendToolCall(BackendToolCallItem {
+                    kind: BackendToolKind::GeminiCodeExecution(_),
+                })
+            )
+        }) {
+            return None;
+        }
         let Some(a) = self.assistant() else {
             return Some(EmptyReason::NoVisibleContent);
         };
@@ -1925,7 +1967,7 @@ impl ConversationResponse {
     }
 
     /// Check if the response is effectively empty (no content, no tool calls — a
-    /// client-executed discovery call counts as content; see [`Self::empty_reason`]).
+    /// client-executed discovery call or native code execution counts as content).
     ///
     /// Reasoning-only responses are considered empty so the retry logic resamples.
     pub fn is_empty(&self) -> bool {

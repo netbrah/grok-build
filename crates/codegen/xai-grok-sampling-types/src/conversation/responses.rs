@@ -721,6 +721,7 @@ pub(super) fn conversation_item_to_input_items(item: &ConversationItem) -> Vec<r
                 BackendToolKind::CodeInterpreter(ci) => {
                     rs::InputItem::Item(rs::Item::CodeInterpreterCall(ci.clone()))
                 }
+                BackendToolKind::GeminiCodeExecution(_) => return Vec::new(),
                 // async-openai does not model the `compaction` input item (or
                 // future replacement-history variants). Emit one typed,
                 // harmless placeholder here; the sampler replaces this exact
