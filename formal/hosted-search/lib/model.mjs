@@ -16,37 +16,80 @@ const fnEntry = (t, deferredOn) => {
   return e;
 };
 
+// The MCP bridge (search_tool/use_tool) as today's Responses rows carry it whenever at
+// least one MCP tool is connected (F2 brief :11). Shapes are placeholders: the
+// contracts only look at the names.
+export const BRIDGE = [
+  { type: 'function', name: 'search_tool', description: 'Search connected MCP tools.', parameters: { type: 'object', properties: { query: { type: 'string' } } }, strict: false },
+  { type: 'function', name: 'use_tool', description: 'Call an MCP tool found by search_tool.', parameters: { type: 'object', properties: { tool_name: { type: 'string' } } }, strict: false },
+];
+// mcp: [{ server, tools: [{ name, description, parameters }] }]
+const mcpCount = (mcp) => (mcp || []).reduce((n, s) => n + s.tools.length, 0);
+const bridgeFor = (mcp) => (mcpCount(mcp) ? structuredClone(BRIDGE) : []);
+
 // Behaviour before u2 (the baseline the off/client rows must keep, brief :32).
-export function encodeToolsToday(mode, tools, hosted) {
+export function encodeToolsToday(mode, tools, hosted, mcp = []) {
   const searchOn = mode === 'client' || mode === 'server'; // pre-u2 had no server arm; server read as client
   const out = [];
   if (searchOn) out.push(structuredClone(CLIENT_DECL));
   for (const t of tools) out.push(fnEntry(t, searchOn));
+  out.push(...bridgeFor(mcp));
+  for (const h of hosted) out.push(structuredClone(h));
+  return out;
+}
+
+// Server rows before F2 (u2 + r5), the reference every non-eligible Server row must keep
+// byte for byte (F2 brief :25-31): MCP stays behind the bridge, no namespaces.
+export function encodeServerPreF2(tools, hosted, mcp = []) {
+  const out = [];
+  if (tools.some((t) => t.deferred)) out.push({ type: 'tool_search' });
+  for (const t of tools) out.push(fnEntry(t, true));
+  out.push(...bridgeFor(mcp));
   for (const h of hosted) out.push(structuredClone(h));
   return out;
 }
 
 // u2 (brief :32): server emits the bare declaration and keeps defer_loading.
-export function encodeTools(mode, tools, hosted, mut = 'none') {
+// F2 (harness-lab PR #59 brief): on Codex-dialect Server rows with >=1 MCP member, each
+// server is a namespace mcp__<server> whose members carry defer_loading:true, and the
+// bridge is withheld. Declare iff >=1 deferred tool, members included (brief :50-52).
+// Mutants: declare_without_deferred (r5), bridge_left_in (M1), defer_on_namespace (M3),
+// gate_too_wide (M4), bridge_withheld_everywhere (M2), member_also_top_level,
+// members_not_counted (F1 predicate ignores members).
+export function encodeTools(mode, tools, hosted, mut = 'none', { mcp = [], dialect = 'codex' } = {}) {
   if (mode !== 'server') {
-    const base = encodeToolsToday(mode, tools, hosted);
+    const base = encodeToolsToday(mode, tools, hosted, mcp);
     if (mut === 'client_changed' && mode === 'client') base[0] = { ...base[0], limit: 8 };
     return base;
   }
+  const eligible = (dialect === 'codex' || mut === 'gate_too_wide') && mcpCount(mcp) > 0;
+  const namespaces = eligible
+    ? mcp.filter((s) => s.tools.length).map((s) => {
+      const ns = { type: 'namespace', name: `mcp__${s.server}`, description: `MCP server ${s.server}`,
+        tools: s.tools.map((m) => ({ type: 'function', name: m.name, description: m.description, parameters: m.parameters, defer_loading: true })) };
+      if (mut === 'defer_on_namespace') ns.defer_loading = true;
+      return ns;
+    })
+    : [];
+  const withheld = eligible ? mut !== 'bridge_left_in' : mut === 'bridge_withheld_everywhere';
+  const bridge = withheld ? [] : bridgeFor(mcp);
+  const topDup = eligible && mut === 'member_also_top_level'
+    ? mcp.flatMap((s) => s.tools.map((m) => ({ type: 'function', name: `${s.server}__${m.name}`, description: m.description, parameters: m.parameters, strict: false })))
+    : [];
+  const memberCount = mut === 'members_not_counted' ? 0 : namespaces.reduce((n, ns) => n + ns.tools.length, 0);
+  const anyDeferred = tools.some((t) => t.deferred) || memberCount > 0;
   const out = [];
   // Declare iff at least one tool is deferred (hs-live P2 400 on an empty surface).
   // `declare_without_deferred` is the pre-fix behaviour (responses.rs:919-932@6448546d).
-  const anyDeferred = tools.some((t) => t.deferred);
-  if (!anyDeferred && mut !== 'declare_without_deferred') {
-    for (const t of tools) out.push(fnEntry(t, mut !== 'drop_defer_loading'));
-    for (const h of hosted) out.push(structuredClone(h));
-    return out;
+  if (anyDeferred || mut === 'declare_without_deferred') {
+    if (mut === 'server_with_params') out.push({ type: 'tool_search', execution: 'server', description: CLIENT_DECL.description, parameters: CLIENT_DECL.parameters });
+    else out.push({ type: 'tool_search' });
+    if (mut === 'double_declaration') out.push({ type: 'tool_search' });
   }
-  if (mut === 'server_with_params') out.push({ type: 'tool_search', execution: 'server', description: CLIENT_DECL.description, parameters: CLIENT_DECL.parameters });
-  else out.push({ type: 'tool_search' });
-  if (mut === 'double_declaration') out.push({ type: 'tool_search' });
   for (const t of tools) out.push(fnEntry(t, mut !== 'drop_defer_loading'));
+  out.push(...topDup, ...bridge);
   for (const h of hosted) out.push(structuredClone(h));
+  out.push(...namespaces); // raw extra entries after the hosted tools, deterministic order (brief :44)
   return out;
 }
 
