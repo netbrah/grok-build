@@ -113,13 +113,13 @@ class Helpers(unittest.TestCase):
         routes = {name: {"origin": origin, "backend": backend, "credential_variables": ["VERIFY_GROK_TEST_CREDENTIAL"]}
                   for name, backend in (("sol", "responses"), ("opus", "messages"), ("gemini", "generate_content"))}
         try:
-            with tempfile.TemporaryDirectory(prefix="verify-grok-capture-") as directory, patch.dict(os.environ, {"VERIFY_GROK_TEST_CREDENTIAL": "offline-capture-credential"}):
+            with tempfile.TemporaryDirectory(prefix="verify-grok-capture-") as directory, patch.dict(os.environ, {"VERIFY_GROK_TEST_CREDENTIAL": "offline-fake"}):
                 bodies = [b'{"model":"sol","input":[],"store":false}', b'{"model":"opus","messages":[]}', b'{"contents":[]}']
                 paths = ["/v1/responses", "/v1/messages", "/v1beta/models/gemini:streamGenerateContent?alt=sse"]
                 with Capture(directory, routes, origin, None, max_posts=3, timeout=5) as capture:
                     for path, body in zip(paths, bodies):
                         request = urllib.request.Request(f"http://127.0.0.1:{capture.port}" + path, data=body,
-                                                         headers={"Authorization": "Bearer offline-capture-credential"})
+                                                         headers={"Authorization": "Bearer offline-fake"})
                         with urllib.request.urlopen(request, timeout=5) as response:
                             self.assertEqual(response.status, 200)
                             response.read()
