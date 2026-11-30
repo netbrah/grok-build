@@ -51,7 +51,7 @@ fn selftest_happy_path_passes() {
             .required_fields
             .contains(&"context_window".to_string())
     );
-    assert_eq!(report.schema_properties.len(), 56); // + config-only request/window/notice overrides
+    assert_eq!(report.schema_properties.len(), 57); // + tool_search enum
     assert!(
         report
             .schema_properties
@@ -62,7 +62,7 @@ fn selftest_happy_path_passes() {
             .schema_properties
             .contains(&"temperature".to_string())
     );
-    assert_eq!(report.struct_fields.len(), 25); // + optional auth_scheme
+    assert_eq!(report.struct_fields.len(), 26); // + tool_search
     assert!(report.struct_fields.contains(&"auth_scheme".to_string()));
     assert!(
         report
@@ -71,6 +71,16 @@ fn selftest_happy_path_passes() {
     );
     assert!(!gate::SCHEMA_ONLY_ALLOWED.contains(&"auth_scheme"));
     assert!(!report.required_fields.contains(&"auth_scheme".to_string()));
+    assert!(report.struct_fields.contains(&"tool_search".to_string()));
+    assert!(
+        report
+            .schema_properties
+            .contains(&"tool_search".to_string())
+    );
+    assert!(
+        !report.required_fields.contains(&"tool_search".to_string()),
+        "absent tool_search stays off; it is not curation-required"
+    );
     assert_eq!(report.struct_fields.first().map(String::as_str), Some("id"));
     assert_eq!(
         report.struct_fields.last().map(String::as_str),
@@ -244,7 +254,7 @@ fn selftest_config_only_policy_fields_stay_out_of_bake() {
 fn selftest_struct_field_parser_sanity() {
     let (_schema, lib, _baked) = real_inputs();
     let fields = gate::parse_struct_fields(&lib).expect("parse DefaultModelEntry fields");
-    assert_eq!(fields.len(), 25); // + optional auth_scheme
+    assert_eq!(fields.len(), 26); // + tool_search
     assert_eq!(fields[0], "id");
     assert_eq!(fields[1], "model");
     assert_eq!(fields.last().map(String::as_str), Some("extra_headers"));

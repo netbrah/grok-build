@@ -12,7 +12,8 @@ use std::num::NonZeroU64;
 use std::sync::LazyLock;
 
 use xai_grok_sampling_types::{
-    ApiBackend, AuthScheme, CompactionAtTokens, CompactionsRemaining, ReasoningEffort, ReasoningEffortOption,
+    ApiBackend, AuthScheme, CompactionAtTokens, CompactionsRemaining, ReasoningEffort,
+    ReasoningEffortOption, ToolSearchMode,
 };
 
 /// The raw JSON, embedded at compile time.
@@ -90,12 +91,36 @@ pub struct DefaultModelEntry {
     pub strict_responses_input: Option<bool>,
     /// Native hosted tool discovery (S3a): row advertises the model-side
     /// `tool_search` contract. Additive; absent = off.
+    ///
+    /// Legacy input. When [`Self::tool_search`] is absent, `true` maps to
+    /// Messages → [`ToolSearchMode::Server`] and Responses →
+    /// [`ToolSearchMode::Client`].
     pub supports_search_tool: Option<bool>,
+    /// Per-row tool search mode (`off` | `server` | `client`). Absent means
+    /// derive from [`Self::supports_search_tool`] and `api_backend`. The
+    /// baked grok rows leave this unset and ship [`ToolSearchMode::Off`].
+    pub tool_search: Option<ToolSearchMode>,
     /// Responses-lite declaration placement (tools ride a leading
     /// `additional_tools` input item, not top-level `tools`). Additive; absent = off.
     pub use_responses_lite: Option<bool>,
     pub cache_ttl: Option<String>,
     pub extra_headers: Option<BTreeMap<String, String>>,
+}
+
+impl DefaultModelEntry {
+    /// Resolved mode for this baked row.
+    ///
+    /// An explicit [`Self::tool_search`] wins. Otherwise
+    /// [`ToolSearchMode::from_legacy_flag`] maps `supports_search_tool`.
+    pub fn resolved_tool_search(&self) -> ToolSearchMode {
+        if let Some(mode) = self.tool_search {
+            return mode;
+        }
+        ToolSearchMode::from_legacy_flag(
+            self.supports_search_tool.unwrap_or(false),
+            self.api_backend.clone().unwrap_or_default(),
+        )
+    }
 }
 
 static DEFAULTS: LazyLock<DefaultModels> = LazyLock::new(|| {
@@ -224,6 +249,55 @@ mod tests {
             .find(|e| e.id.as_deref() == Some("gpt-5.6-terra-1m"))
             .expect("the terra 1M twin row");
         assert_eq!(absent_row.supports_search_tool, None);
+    }
+
+    /// hs-u1-enum: baked `grok-4.7` ships `tool_search = off`.
+    /// The row's `supports_search_tool` stays false and its `api_backend`
+    /// stays `responses` (no catalogue flip).
+    #[test]
+    fn baked_grok_4_7_ships_tool_search_off() {
+        let row = default_model_rows()
+            .iter()
+            .find(|entry| entry.id.as_deref() == Some("grok-4.7"))
+            .expect("baked grok-4.7 row");
+        assert_eq!(row.model, "grok-4.7");
+        assert_eq!(row.api_backend, Some(ApiBackend::Responses));
+        assert_eq!(row.supports_search_tool, Some(false));
+        assert_eq!(row.resolved_tool_search(), ToolSearchMode::Off);
+    }
+
+    /// `supports_search_tool = true` maps per wire. Reads the baked terra row;
+    /// it does not rewrite the catalogue.
+    #[test]
+    fn baked_responses_supports_search_tool_maps_to_client() {
+        let row = default_model_rows()
+            .iter()
+            .find(|entry| entry.id.as_deref() == Some("gpt-5.6-terra"))
+            .expect("baked gpt-5.6-terra row");
+        assert_eq!(row.supports_search_tool, Some(true));
+        assert_eq!(row.api_backend, Some(ApiBackend::Responses));
+        assert_eq!(row.tool_search, None);
+        assert_eq!(row.resolved_tool_search(), ToolSearchMode::Client);
+    }
+
+    #[test]
+    fn legacy_flag_maps_messages_to_server_and_responses_to_client() {
+        assert_eq!(
+            ToolSearchMode::from_legacy_flag(true, ApiBackend::Messages),
+            ToolSearchMode::Server
+        );
+        assert_eq!(
+            ToolSearchMode::from_legacy_flag(true, ApiBackend::Responses),
+            ToolSearchMode::Client
+        );
+        assert_eq!(
+            ToolSearchMode::from_legacy_flag(false, ApiBackend::Responses),
+            ToolSearchMode::Off
+        );
+        assert_eq!(
+            ToolSearchMode::from_legacy_flag(false, ApiBackend::Messages),
+            ToolSearchMode::Off
+        );
     }
 
     /// apex-mrmq deliverable 3 (ruling `map/RULINGS-o1o5.md` §D10 R4): no row of the
