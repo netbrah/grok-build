@@ -46,6 +46,10 @@ write('traces/good-u3-stored-keys-exact.jsonl', 'U3.ReplayKeysExact with stored 
   [{ ...turn2, allow_list: true,
     stored: [{ ...omit(tsc, 'id'), created_by: 'server' }, { ...tso, created_by: 'server', tools_dropped: ['x'] }],
     body: req([user, omit(tsc, 'id'), tso, fcall, fout]) }]);
+const compaction = { type: 'compaction', id: 'cmp_0001', encrypted_content: 'opaque-v2-summary' };
+write('traces/good-u4-research-after-remote.jsonl', 'U4.NoRawAfterRemote: post-remote body (user tail + compaction), then a new user turn that re-searches (OAI2 q6)',
+  [{ ...turn2, allow_list: true, body: req([user, compaction]) },
+   { ...turn2, allow_list: true, body: req([user, compaction, user, tsc, tso, fcall, fout]) }]);
 write('traces/good-u3-eager-after-server.jsonl', 'eager fc without namespace after a server output; scoped namespace rule PASS',
   [{ ...turn2, body: req([user, tsc, tso, fcall, fout, eager, eagerOut]) }]);
 write('traces/good-u3-allow-list-nested-null.jsonl', 'measured key sets, nested output_schema:null passes the allow-list',
@@ -77,5 +81,7 @@ mo('m18-replay-drops-status', 'U3.ReplayKeysExact', [{ ...turn2, allow_list: tru
 mo('m19-stored-status-dropped', 'U3.ReplayKeysExact', [{ ...turn2, allow_list: true,
   stored: [{ ...tsc, created_by: 'server' }, { ...tso, created_by: 'server', tools_dropped: [] }],
   body: req([user, tsc, omit(tso, 'status'), fcall, fout]) }]);
+// r4: the pair reappears right after the compaction item (job trace line 6 tamper t5)
+mo('m20-pair-after-compaction', 'U4.NoRawAfterRemote', [{ ...turn2, allow_list: true, body: req([user, user, compaction, tsc, tso]) }]);
 m('m16-f1-history-under-wire-adjacent', 'U3.WireAdjacent', [{ ...turn2, wire_adjacent: true, body: req([user, tsc, inj, tso, fcall, fout]) }]);
 m('m12-double-declaration', 'U2.ExactlyOneDeclaration', [{ ...turn1, body: req([user], [{ type: 'tool_search' }, { type: 'tool_search' }, clone(fn)]) }]);
