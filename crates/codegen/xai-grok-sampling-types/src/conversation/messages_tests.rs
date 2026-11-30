@@ -2353,6 +2353,109 @@ fn thinking_run_t5_non_claude_owner_not_forwarded() {
     );
 }
 
+fn assistant_with_tool_call(text: &str, call_id: &str, model: &str) -> ConversationItem {
+    ConversationItem::Assistant(AssistantItem {
+        content: text.into(),
+        tool_calls: vec![ToolCall {
+            namespace: None,
+            id: call_id.into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+        }],
+        model_id: Some(model.into()),
+        model_fingerprint: None,
+        reasoning_effort: None,
+    })
+}
+
+fn block_types(blocks: &[serde_json::Value]) -> Vec<&str> {
+    blocks
+        .iter()
+        .map(|b| b["type"].as_str().unwrap_or("?"))
+        .collect()
+}
+
+/// f1 (harness-lead review of grok-build#8; ant probe harness-lab#45): a
+/// Reasoning item that FOLLOWS its assistant (fixture G's sibling shape) is
+/// emitted BEFORE that assistant's text/tool_use. Appending it after the
+/// tool_use sends [text, tool_use, thinking], which Messages flags as
+/// prefix_binding_mismatch (stale thinking) and documents as a possible 400.
+#[test]
+fn thinking_run_f1_following_sibling_thinking_leads_its_assistant() {
+    let req = ConversationRequest::from_items(vec![
+        ConversationItem::user("q1"),
+        assistant_with_tool_call("let me check", "call_f1", "claude-opus-9"),
+        mk_reasoning("sibling-think", Some("sig-sibling")),
+        ConversationItem::tool_result("call_f1", "fn main() {}"),
+        ConversationItem::user("q2"),
+    ])
+    .with_model("claude-sonnet-5");
+    let assistants = replay_assistant_blocks(&replay_json_messages(&req));
+    let turn = thinking_run_by_text(&assistants, "let me check");
+    assert_eq!(
+        block_types(turn),
+        vec!["thinking", "text", "tool_use"],
+        "the forwarded thinking leads its assistant's text/tool_use: {turn:?}"
+    );
+    assert_eq!(turn[0]["signature"], "sig-sibling");
+}
+
+/// f1: two following siblings both lead the assistant and keep item order.
+#[test]
+fn thinking_run_f1_following_siblings_keep_item_order() {
+    let req = ConversationRequest::from_items(vec![
+        ConversationItem::user("q1"),
+        assistant_with_tool_call("let me check", "call_f1", "claude-opus-9"),
+        mk_reasoning("first-think", Some("sig-first")),
+        mk_reasoning("second-think", Some("sig-second")),
+        ConversationItem::tool_result("call_f1", "fn main() {}"),
+        ConversationItem::user("q2"),
+    ])
+    .with_model("claude-sonnet-5");
+    let assistants = replay_assistant_blocks(&replay_json_messages(&req));
+    let turn = thinking_run_by_text(&assistants, "let me check");
+    assert_eq!(
+        block_types(turn),
+        vec!["thinking", "thinking", "text", "tool_use"],
+        "{turn:?}"
+    );
+    assert_eq!(turn[0]["signature"], "sig-first");
+    assert_eq!(turn[1]["signature"], "sig-second");
+}
+
+/// f1: a Reasoning that OPENS its turn (Claude's own stream order) still
+/// leads (pin: already the c1d87640 behavior), and no assistant message in
+/// golden G carries a thinking block after a non-thinking block (RED at
+/// c1d87640: [text, tool_use, thinking, text]).
+#[test]
+fn thinking_run_f1_leading_reasoning_and_golden_g_order() {
+    let req = ConversationRequest::from_items(vec![
+        ConversationItem::user("q1"),
+        mk_reasoning("lead-think", Some("sig-lead")),
+        assistant_with_tool_call("let me check", "call_f1", "claude-sonnet-5"),
+        ConversationItem::tool_result("call_f1", "fn main() {}"),
+        ConversationItem::user("q2"),
+    ])
+    .with_model("claude-sonnet-5");
+    let assistants = replay_assistant_blocks(&replay_json_messages(&req));
+    let turn = thinking_run_by_text(&assistants, "let me check");
+    assert_eq!(
+        block_types(turn),
+        vec!["thinking", "text", "tool_use"],
+        "{turn:?}"
+    );
+
+    for blocks in replay_assistant_blocks(&replay_json_messages(&fixture_g())) {
+        let first_other = blocks.iter().position(|b| b["type"] != "thinking");
+        if let Some(i) = first_other {
+            assert!(
+                blocks[i..].iter().all(|b| b["type"] != "thinking"),
+                "golden G: thinking after a non-thinking block: {blocks:?}"
+            );
+        }
+    }
+}
+
 // ============================================================================
 // (c) Trailing-assistant repair — S-014
 // ============================================================================

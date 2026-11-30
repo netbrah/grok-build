@@ -1200,6 +1200,15 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
     // current pending_assistant buffer since the last flush (System/User/
     // ToolResult). None = the buffer holds no assistant yet.
     let mut buffer_assistant_model: Option<Option<&str>> = None;
+    // f1 (grok-build#8 review; ant probe harness-lab#45): where a Reasoning
+    // that FOLLOWS its buffered assistant is inserted — the index of that
+    // assistant's first block in pending_assistant, advanced past each
+    // thinking block inserted there so sibling order is kept. Appending
+    // after the assistant's text/tool_use sends [text, tool_use, thinking],
+    // which Messages flags prefix_binding_mismatch (the thinking reaches the
+    // model stale) and documents as a possible 400. None = no assistant in
+    // the current buffer since the last flush; the block is then appended.
+    let mut buffer_thinking_at: Option<usize> = None;
 
     let sanitize_tool_call_id = |id: &str| -> String {
         id.chars()
@@ -1264,6 +1273,7 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
             ConversationItem::System(s) => {
                 flush_assistant(&mut pending_assistant, &mut messages);
                 buffer_assistant_model = None;
+                buffer_thinking_at = None;
                 // R1 edge: System flushes the pending user run (no message
                 // is produced).
                 flush_user(&mut pending_user, &mut messages);
@@ -1278,6 +1288,7 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
             ConversationItem::User(u) => {
                 flush_assistant(&mut pending_assistant, &mut messages);
                 buffer_assistant_model = None;
+                buffer_thinking_at = None;
                 // R1: accumulate instead of pushing a fresh user message per
                 // item (xli append_to_role merge, wire.rs:1071) — consecutive
                 // user-role content becomes ONE user message.
@@ -1305,6 +1316,7 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                 pending_user_cm = false;
                 pending_user_class = None;
                 buffer_assistant_model = Some(a.model_id.as_deref());
+                buffer_thinking_at = Some(pending_assistant.len());
                 if !a.content.is_empty() {
                     pending_assistant.push(ContentBlock::Text {
                         text: a.content.as_ref().to_owned(),
@@ -1327,6 +1339,7 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
             ConversationItem::ToolResult(t) => {
                 flush_assistant(&mut pending_assistant, &mut messages);
                 buffer_assistant_model = None;
+                buffer_thinking_at = None;
                 let content = if t.images.is_empty() {
                     ToolResultContent::Text(t.content.as_ref().to_owned())
                 } else {
@@ -1513,6 +1526,7 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                                 // the pair is adjacent whatever item follows
                                 // (G-20).
                                 flush_assistant(&mut pending_assistant, &mut messages);
+                                buffer_thinking_at = None;
                                 pending_user.push(ContentBlock::ToolResult {
                                     tool_use_id,
                                     content: ToolResultContent::Blocks(
@@ -1574,10 +1588,18 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                         projection::model_boundary_class(m) != projection::Boundary::Vertex
                     });
                 if !r8_suppressed && (!thinking.is_empty() || !signature.is_empty()) {
-                    pending_assistant.push(ContentBlock::Thinking {
+                    let block = ContentBlock::Thinking {
                         thinking,
                         signature,
-                    });
+                    };
+                    // f1: lead the owning buffered assistant's blocks.
+                    match buffer_thinking_at.as_mut() {
+                        Some(at) if *at <= pending_assistant.len() => {
+                            pending_assistant.insert(*at, block);
+                            *at += 1;
+                        }
+                        _ => pending_assistant.push(block),
+                    }
                 }
             }
         }
