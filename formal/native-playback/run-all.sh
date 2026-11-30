@@ -12,10 +12,10 @@ for cfg in cfg/$pat.cfg cfg-reuse/$pat.cfg ${PENDING:+cfg-pending/$pat.cfg}; do
   case $name in
     SHR_*) tla=StaleHistoryRetry ;; SA_*) tla=SiteAgreement ;; NP_*) tla=NativePlayback ;;
     SR_f1_*) tla=StripRetry ;; SR_f2_*) tla=ReplayCutover ;; TR_*) tla=$name ;;
-    RT_*) tla=R23Turn ;; FL_*) tla=FormLatch ;;
+    RT_*) tla=R23Turn ;; FL_*) tla=FormLatch ;; FC_*) tla=CipherSwitch ;;
     *) echo "unknown $name" >&2; continue ;;
   esac
-  ( cd spec && timeout 600 java -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -deadlock -workers 4 -noGenerateSpecTE \
+  ( cd spec && timeout 600 java ${JOPTS:-} -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -deadlock -workers ${WORKERS:-4} -noGenerateSpecTE \
       -metadir "/tmp/tlc-np-$name" -config "../$cfg" "$tla.tla" ) > "logs/$name.log" 2>&1
   ec=$?
   res=$(grep -oE "Invariant [A-Za-z0-9_]+ is violated|No error has been found|Error: .*" "logs/$name.log" | head -1)

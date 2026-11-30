@@ -237,7 +237,10 @@ ThinkingContiguousLiteral == ~lastSend.litGap
 NoDropInOpenTurn == ~lastSend.openCut
 \* f3: T1 (own search raw-sent, now D2) is never sent split
 NoRawSentSplit == ~lastSend.rawSplit
-\* orphan (owner-None) reasoning replayed
+\* RETIRED by apex ruling 14 (harness-lab swarm/native-playback/HANDOFF-apex-harness.md:279-324
+\* @d9d937d): orphan (owner-None) reasoning may replay. kept for the record, run only as
+\* FL_latch_orphan__NoOrphanReplay (expected violated). replaced by
+\* CipherSwitch!NoForeignCiphertextAfterProjectedSwitch.
 NoOrphanReplay == ~lastSend.orphanSent
 \* ---- brief tests as reachability witnesses (expected VIOLATED) ------------
 \* f1: latch blocks a turn that would be Selected, then a compaction, then Selected
