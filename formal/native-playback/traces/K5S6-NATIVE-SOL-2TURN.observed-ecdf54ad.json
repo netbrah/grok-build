@@ -1,0 +1,25 @@
+{
+ "id": "K5S6-NATIVE-SOL-2TURN",
+ "source": "grok-plans 4f9a73d:ledger.md:31136 (k5-s6 ecdf54ad live review 2026-11-25)",
+ "kind": "observed-ecdf54ad",
+ "steps": [
+  {
+   "op": "turn",
+   "b": "resp",
+   "sst": "T",
+   "out": "refused_wire_staged",
+   "mode": "any",
+   "raw": "any",
+   "d2": "any"
+  },
+  {
+   "op": "turn",
+   "b": "resp",
+   "sst": "T",
+   "out": "refused_wire_staged",
+   "mode": "any",
+   "raw": "any",
+   "d2": "any"
+  }
+ ]
+}

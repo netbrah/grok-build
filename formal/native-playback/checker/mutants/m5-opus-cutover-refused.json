@@ -1,0 +1,27 @@
+{
+ "id": "m5-opus-cutover-refused",
+ "mode": "perRow",
+ "cut": "demote",
+ "why": "turn-level cutover refusal on a demote build",
+ "kind": "mutant",
+ "steps": [
+  {
+   "op": "turn",
+   "b": "msgs",
+   "sst": "T",
+   "out": "ok",
+   "mode": "any",
+   "raw": "any",
+   "d2": "any"
+  },
+  {
+   "op": "turn",
+   "b": "msgs",
+   "sst": "T",
+   "out": "refused_cutover",
+   "mode": "any",
+   "raw": "any",
+   "d2": "any"
+  }
+ ]
+}
