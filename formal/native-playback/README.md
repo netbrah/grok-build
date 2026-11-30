@@ -81,3 +81,15 @@ pass counts are exact; counts on a violation vary by a few states between runs (
 - hazard `NoNonClaudeSig` (non-Claude ciphertext as a Claude signature): violated by h1 and h2skip with R8 off; R8 on or item3 closes it for Some owners, not for owner-None ciphertext minted by a non-Claude model.
 - projection owner skips None assistants (`projection.rs:354-363`), the encoder's does not (`messages.rs:1145-1150,1527-1530`): with h1, a projected switch keeps another model's orphan ciphertext (`FC_h1__NoForeignMinterAfterProjectedSwitch`, 9 states).
 - h2code (resume path at 48d5b010) has no hole of its own: projection runs iff the resolved model differs from the spawn model.
+
+## FOR-8: ruling 15 addenda 2-3 (t4''), carve-out B, project-at-next-send vs turn-end, mint-tag gate
+
+- sources: harness-lab `swarm/native-playback/HANDOFF-apex-harness.md` r15 `:330-380@833b1e4`, add.2 `@e74e128`/`@d8a8462`, add.3 `@ddbdb40`; `HANDOFF-oai-harness-cipherswitch.md@eda72aa`. code `feat/native-playback@48d5b010`, `projection.rs:358-363@f8d726aa`.
+- R8 `"t4pp"` = t4'' (shared forward skip-None owner `SOwner`; on a Claude request suppress a non-Claude owner or a signed block with no Some owner). `"item3"` = forward-unchanged comparison. `"t4p"` = t4' (withdrawn, flagged). `"t4ppb"` = owner from the item's own response only (~ add.5's optional narrowing, needs øp).
+- generator: `LEGACY TRUE, DOOM FALSE` = add.2 (legacy no-model_id records only). `DOOM TRUE` = r14 generator, rows tagged `FLAGGEDr14`.
+- `NFC_R15` reads the owner with today's encoder rule; `NFC_R15H` reads it with t4'''s helper. `cc=True` rows use MODELS = CLAUDE = {c1,c2} to isolate carve-out B.
+- PROV400: foreign-provider ciphertext on the wire counts a 400 (`errs`). Messages: family 2 drops all Reasoning (`wipes`), once. Responses: enc arm strips the payload, retries, store untouched, repeats on every send. family 3 (non-rs id, second 400) is not modelled.
+- receipts `logs/summary-for8-P{1,2,3,4,5old}.tsv`, `logs/summary-for8-FL.tsv`; traces `python3 checker/fc-trace.py logs/<row>.log`.
+- `spec/expect.tsv` is a regression baseline (observed verdicts), not a spec.
+- run: `./gen-cfgs.py && ./run-list.sh <tag> 'FC_p2_*'` (one cfg at a time, -Xmx1000m, 1 worker), then `./check-expect.sh logs/summary-<tag>.tsv`.
+- `W_Hook` rows are insensitive (ProjFacts is all-FALSE when a hook strips only foreign items). the policy rows show the hook works by differential: same space, `switch` violates, `nextP` passes.
