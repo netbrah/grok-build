@@ -76,9 +76,11 @@ pub fn parse_mcp_tool_name(name: &str) -> Option<(String, String)> {
 
 /// Qualify `server` + raw MCP `tool` for the session catalog.
 ///
-/// Segments are nonempty `[A-Za-z0-9_-]+` ([`xai_tool_protocol::ToolId`] charset)
-/// and must not themselves contain the `__` delimiter.
-/// The server prefixes the catalog key and must start with a letter or underscore.
+/// Segments are nonempty `[A-Za-z0-9_-]+` ([`xai_tool_protocol::ToolId`] charset).
+/// The server prefixes the catalog key, must start with a letter or underscore,
+/// and must not contain the `__` delimiter (otherwise `member_wire_name`'s
+/// first-delimiter split is ambiguous). A tool segment may contain `__`
+/// (e.g. `get__item`).
 /// The raw tool segment may start with a digit (`auth__2fa_enable`).
 /// The concatenated key may exceed the 64-char provider function-name limit.
 pub fn qualify_mcp_tool_name(server: &str, tool: &str) -> Result<String, McpToolAdmissionError> {
@@ -87,20 +89,16 @@ pub fn qualify_mcp_tool_name(server: &str, tool: &str) -> Result<String, McpTool
             name: server.to_owned(),
         });
     }
-    // Catalog keys are `server__tool`. A segment that itself contains `__`
-    // would make `member_wire_name`'s first-delimiter split ambiguous
-    // (`responses.rs`), so reject at registration (hs-f2 name rule (a)).
+    // A server containing `__` would make `member_wire_name`'s first-delimiter
+    // split ambiguous (`responses.rs`). The error carries the server name.
+    // A tool segment may contain `__` (e.g. `get__item`); with a
+    // delimiter-free server, split_once at the first `__` is unambiguous.
     if server.contains(MCP_TOOL_NAME_DELIMITER) {
         return Err(McpToolAdmissionError::InvalidServerName {
             name: server.to_owned(),
         });
     }
     if !is_mcp_name_segment(tool) {
-        return Err(McpToolAdmissionError::InvalidToolName {
-            name: tool.to_owned(),
-        });
-    }
-    if tool.contains(MCP_TOOL_NAME_DELIMITER) {
         return Err(McpToolAdmissionError::InvalidToolName {
             name: tool.to_owned(),
         });
@@ -113,8 +111,13 @@ pub fn qualify_mcp_tool_name(server: &str, tool: &str) -> Result<String, McpTool
             max: MCP_QUALIFIED_NAME_MAX_CHARS,
         });
     }
-    if parse_mcp_qualified_name(&qualified).is_none() {
-        return Err(McpToolAdmissionError::InvalidOrAmbiguousQualifiedName { qualified });
+    // Reject joins that don't round-trip through split_once, e.g. `foo_` +
+    // `bar` => `foo___bar`. A tool containing `__` does round-trip.
+    match qualified.split_once(MCP_TOOL_NAME_DELIMITER) {
+        Some((got_server, got_tool)) if got_server == server && got_tool == tool => {}
+        _ => {
+            return Err(McpToolAdmissionError::InvalidOrAmbiguousQualifiedName { qualified });
+        }
     }
     Ok(qualified)
 }
