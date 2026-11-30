@@ -11,10 +11,12 @@
 //!    **R1 same-role merge** — consecutive user-role content (user text
 //!    blocks AND tool_result blocks) accumulates into ONE user message
 //!    (xli `append_to_role`, wire.rs:1071; Vertex/proxy-class shape
-//!    determinism), and **R8 model-identity suppression** — an assistant
-//!    item whose `model_id` mismatches the request model slug suppresses
-//!    its sibling `Reasoning` items' Thinking blocks until the next
-//!    Assistant/System flush (no-op for a None/empty request model);
+//!    determinism), and **R8 model-identity suppression** — a Reasoning
+//!    item's Thinking block is suppressed only when its owning assistant's
+//!    `model_id` is `Some(m)` and `model_boundary_class(m)` is not
+//!    `Boundary::Vertex` (a non-Claude owner). Claude-owned blocks are
+//!    forwarded, including from a different Claude model. owner-None is
+//!    forwarded. A None/empty request model makes the rule a no-op;
 //! 3. **message-level adjacency cleanup** (MW-1 D5 stage 3,
 //!    [`clean_orphaned_blocks_by_adjacency`]) — a `tool_use` survives only
 //!    if the immediately following user message carries its `tool_result`,
@@ -33,15 +35,15 @@
 //! 6. **thinking replay** (MW-1 D5 stage 5,
 //!    [`strip_thinking_blocks`]) — `replay_older` (the row key
 //!    `thinking_replay`: `None`/default = ON, `"off"` = legacy) selects the
-//!    policy: all-older CAP-AWARE verbatim replay (an older assistant's
-//!    signed (text, signature) pairs + non-empty-`data` `RedactedThinking`
-//!    ride, gated all-or-nothing per message by the N3 per-item cap; a
-//!    thinking-only older message never rides) or the LEGACY one-request
-//!    strip (non-latest messages lose all thinking blocks; the latest keeps
-//!    a block only as a verbatim pair; signature-only blocks dropped;
-//!    `RedactedThinking` dropped). Emptied assistant messages are removed in
-//!    both. R8's suppression runs BEFORE this strip (the strip is a superset
-//!    gate over what R8 leaves behind);
+//!    policy: cap-aware verbatim replay, where the cap drops thinking only
+//!    as an oldest contiguous run of assistant messages before the last real
+//!    user message (over the N3 per-item cap, or no non-thinking block), and
+//!    never inside the open turn; or the LEGACY one-request strip (non-latest
+//!    messages lose all thinking blocks; the latest keeps a block only as a
+//!    verbatim pair; signature-only blocks dropped; `RedactedThinking`
+//!    dropped). Emptied assistant messages are removed in both. R8's
+//!    suppression runs BEFORE this strip (the strip is a superset gate over
+//!    what R8 leaves behind);
 //! 7. **trailing-assistant repair** (MW-1 D5 stage 6,
 //!    [`repair_trailing_assistant`]) — a history ending on an assistant
 //!    message gets a synthetic user sentinel (`[Awaiting tool result]` /
@@ -296,20 +298,34 @@ fn item_token_estimate(msg: &crate::messages::Message) -> u64 {
 /// are dropped at every position (the pre-108.1 predicate — the true
 /// rollback). Assistant messages left empty by the strip are removed.
 ///
-/// `replay_older = true` (default) is the ALL-OLDER cap-aware verbatim
-/// replay (D1/D2): an OLDER assistant's safe set rides verbatim — the
-/// signed (thinking, signature) pairs (both fields non-empty) and the
-/// non-empty-`data` `RedactedThinking` blocks (ADJ-1: the docs mandate the
-/// echo; never dropped, even over cap) — gated ALL-OR-NOTHING per message
-/// by the N3 per-item cap (`item_token_estimate` ≤
-/// `MAX_MODEL_CONTEXT_ITEM_TOKENS`, inclusive); unsigned and signature-only
-/// blocks are dropped at every position. The orphan-shape rule: an older
-/// message carrying NO non-thinking block (a thinking-only message) never
-/// rides. The LATEST arm is predicate-only (NOT cap-gated) and gains the
-/// ADJ-1 `RedactedThinking` flip: a non-empty-`data` redacted block rides
-/// verbatim; the empty-`data` V1 dead shape is dropped. R8's suppression
-/// runs BEFORE this strip, so a suppressed block never reaches the replay
-/// decision.
+/// `replay_older = true` (default) replays signed `(thinking, signature)`
+/// pairs (both fields non-empty) and non-empty-`data` `RedactedThinking`
+/// blocks (ADJ-1: the docs mandate the echo). Unsigned and signature-only
+/// blocks are dropped at every position.
+///
+/// The cap drops thinking only as an oldest contiguous run (apex ruling 13).
+/// `k` is the newest assistant message *before the last real user message*
+/// whose thinking would be dropped — the pre-decision item estimate is over
+/// `MAX_MODEL_CONTEXT_ITEM_TOKENS`, or the message has thinking and no
+/// non-thinking block (redacted counts as non-thinking). Every assistant
+/// message at or before `k` loses its `Thinking` blocks. A message after `k`
+/// is not dropped. Items are immutable and `k` only moves forward as history
+/// grows, so "once out, keep out" holds by recomputation.
+///
+/// The open turn is exempt: no thinking drop in any assistant message after
+/// the last real user message. That is the whole open turn, every D2 half,
+/// not only the last assistant message. A user message that contains only
+/// `tool_result` blocks is not a real user message, so it does not end the
+/// turn. An open-turn message over the cap is left intact. The N3 gate in
+/// `validate_and_encode_messages_request` (`check_message_tokens`) then
+/// returns `ItemTokenLimitExceeded` when the estimate is strictly over
+/// 100_000. That error is non-retryable; the sampler classifies
+/// `SamplingError::RequestValidation` as terminal and does not send. There
+/// is no second strip.
+///
+/// `RedactedThinking` still rides on a cap drop (no cap branch for redacted).
+/// R8's suppression runs BEFORE this strip, so a suppressed block never
+/// reaches the replay decision.
 pub(crate) fn strip_thinking_blocks(
     messages: &mut Vec<crate::messages::Message>,
     replay_older: bool,
@@ -322,23 +338,34 @@ pub(crate) fn strip_thinking_blocks(
     else {
         return;
     };
+    // Newest older assistant whose thinking the cap or the orphan rule would
+    // drop. Open-turn indexes are not candidates, so `i <= k` never selects
+    // one. `None` when every older message keeps its signed thinking.
+    let drop_through = if replay_older {
+        let open_from = messages.iter().rposition(is_real_user_message);
+        let mut k = None;
+        for (i, msg) in messages.iter().enumerate() {
+            if !matches!(msg.role, MessageRole::Assistant) || open_from.is_some_and(|user| i > user)
+            {
+                continue;
+            }
+            if older_thinking_drop_point(msg) {
+                k = Some(i);
+            }
+        }
+        k
+    } else {
+        None
+    };
     for (i, msg) in messages.iter_mut().enumerate() {
         if !matches!(msg.role, MessageRole::Assistant) {
             continue;
         }
-        // The N3 cap estimate needs &msg, so it is computed BEFORE the
-        // mutable content borrow below (borrow-checker). Only the all-older
-        // replay arm consumes it; every other arm leaves it false (unused).
-        let within_cap = if i < last_idx && replay_older {
-            item_token_estimate(msg) <= crate::request_validation::MAX_MODEL_CONTEXT_ITEM_TOKENS
-        } else {
-            false
-        };
         let MessageContent::Blocks(blocks) = &mut msg.content else {
             continue;
         };
-        if i < last_idx {
-            if !replay_older {
+        if !replay_older {
+            if i < last_idx {
                 // Legacy strip: non-latest assistant loses ALL thinking
                 // blocks (byte-identical to the pre-108.1 behavior).
                 blocks.retain(|b| {
@@ -348,61 +375,69 @@ pub(crate) fn strip_thinking_blocks(
                     )
                 });
             } else {
-                // Cap-aware all-older verbatim replay (§3.3.1): the safe
-                // set (signed pairs + non-empty redacted) rides only when
-                // the message has a verbatim pair AND at least one
-                // non-thinking block (redacted counts) AND the pre-decision
-                // item estimate is within the N3 cap (inclusive).
-                let verbatim_pairs = blocks.iter().any(|b| {
-                    matches!(
-                        b,
-                        ContentBlock::Thinking { thinking, signature }
-                            if !thinking.is_empty() && !signature.is_empty()
-                    )
-                });
-                let has_non_thinking = blocks
-                    .iter()
-                    .any(|b| !matches!(b, ContentBlock::Thinking { .. }));
-                let replay = verbatim_pairs && has_non_thinking && within_cap;
-                if replay {
-                    blocks.retain(|b| match b {
-                        ContentBlock::Thinking {
-                            thinking,
-                            signature,
-                        } => !thinking.is_empty() && !signature.is_empty(),
-                        ContentBlock::RedactedThinking { data } => !data.is_empty(),
-                        _ => true,
-                    });
-                } else {
-                    // Cap-gate drop (ALL pairs of this message), the orphan
-                    // shape, or nothing to replay: unsigned/signature-only
-                    // thinking is dropped; redacted blocks ride (no cap
-                    // branch for redacted — ADJ-1).
-                    blocks.retain(|b| !matches!(b, ContentBlock::Thinking { .. }));
-                }
+                retain_replayable_thinking(blocks);
             }
+        } else if drop_through.is_some_and(|k| i <= k) {
+            // Oldest-prefix drop. Redacted blocks ride (ADJ-1).
+            blocks.retain(|b| !matches!(b, ContentBlock::Thinking { .. }));
         } else {
-            // Latest assistant: predicate-only (NOT cap-gated). Only the
-            // verbatim (text, signature) pair survives; unsigned and
-            // signature-only blocks are dropped. The ADJ-1 flip: a
-            // non-empty-`data` redacted block rides verbatim (the docs
-            // mandate the echo — the V1 arm is dead at ingestion, so this
-            // holds structurally at zero current cost); the empty-`data`
-            // V1 dead shape is dropped.
-            blocks.retain(|b| match b {
-                ContentBlock::Thinking {
-                    thinking,
-                    signature,
-                } => !thinking.is_empty() && !signature.is_empty(),
-                ContentBlock::RedactedThinking { data } => !data.is_empty(),
-                _ => true,
-            });
+            // After k, or in the open turn: predicate only. Not cap-gated.
+            retain_replayable_thinking(blocks);
         }
     }
     // Remove assistant messages left empty by the strip.
     messages.retain(|m| {
         !(matches!(m.role, MessageRole::Assistant)
             && matches!(&m.content, MessageContent::Blocks(blocks) if blocks.is_empty()))
+    });
+}
+
+/// A user message that carries something other than `tool_result` blocks.
+/// Tool-result-only messages are the `U` of a D2 split inside a turn.
+fn is_real_user_message(msg: &crate::messages::Message) -> bool {
+    use crate::messages::{ContentBlock, MessageContent, MessageRole};
+    if !matches!(msg.role, MessageRole::User) {
+        return false;
+    }
+    match &msg.content {
+        MessageContent::Text(_) => true,
+        MessageContent::Blocks(blocks) => blocks
+            .iter()
+            .any(|b| !matches!(b, ContentBlock::ToolResult { .. })),
+    }
+}
+
+/// Older assistant whose thinking the cap, or the thinking-only orphan rule,
+/// would drop. Messages with no `Thinking` block are not drop points.
+fn older_thinking_drop_point(msg: &crate::messages::Message) -> bool {
+    use crate::messages::{ContentBlock, MessageContent};
+    let MessageContent::Blocks(blocks) = &msg.content else {
+        return false;
+    };
+    let has_thinking = blocks
+        .iter()
+        .any(|b| matches!(b, ContentBlock::Thinking { .. }));
+    if !has_thinking {
+        return false;
+    }
+    let has_non_thinking = blocks
+        .iter()
+        .any(|b| !matches!(b, ContentBlock::Thinking { .. }));
+    if !has_non_thinking {
+        return true;
+    }
+    item_token_estimate(msg) > crate::request_validation::MAX_MODEL_CONTEXT_ITEM_TOKENS
+}
+
+fn retain_replayable_thinking(blocks: &mut Vec<crate::messages::ContentBlock>) {
+    use crate::messages::ContentBlock;
+    blocks.retain(|b| match b {
+        ContentBlock::Thinking {
+            thinking,
+            signature,
+        } => !thinking.is_empty() && !signature.is_empty(),
+        ContentBlock::RedactedThinking { data } => !data.is_empty(),
+        _ => true,
     });
 }
 
@@ -1131,15 +1166,19 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
     let mut pending_user_cm = false;
     let mut pending_user_class: Option<SyntheticReason> = None;
 
-    // R8: model-identity thinking suppression (apex-ayl.108.1) — a Reasoning
-    // item's Thinking block is suppressed iff its OWNING assistant's model_id
-    // is Some(m) with m != the request slug. The owner is the assistant the
-    // reasoning joins: the assistant already in the current pending buffer
-    // (a Reasoning that FOLLOWS its assistant) when present, else the nearest
-    // FORWARD assistant (a Reasoning that OPENS a fresh assistant turn).
-    // owner-None / no owner ⇒ NO suppression (NOT fail-closed). A
-    // None/empty request model makes the rule a no-op (a None-model request
-    // is invalid anyway; the guard must not silently strip signed thinking).
+    // R8 (Messages arm only; apex ruling 14 item 3, øp 07:04 ET): suppress a
+    // Reasoning item's Thinking block only when its OWNING assistant's
+    // model_id is Some(m) and that owner is not Claude
+    // (`model_boundary_class(m) != Boundary::Vertex`). Claude-owned blocks
+    // are forwarded, including from a different Claude model; the API drops
+    // ones it cannot use. The owner is the assistant the reasoning joins:
+    // the assistant already in the current pending buffer (a Reasoning that
+    // FOLLOWS its assistant) when present, else the nearest FORWARD assistant
+    // (a Reasoning that OPENS a fresh assistant turn). owner-None / no owner
+    // ⇒ NO suppression (NOT fail-closed). A None/empty request model makes
+    // the rule a no-op (a None-model request is invalid anyway; the guard
+    // must not silently strip signed thinking). Gemini's own strip is not
+    // this arm.
     let model_slug = req.model.as_deref().unwrap_or_default();
     let r8_active = !model_slug.is_empty();
     // Forward-owner model (look-ahead): per item index, the nearest FORWARD
@@ -1521,14 +1560,19 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                 // R8: the reasoning's owner is the assistant in the current
                 // buffer (it FOLLOWS that assistant) when one is present,
                 // else the nearest FORWARD assistant (it OPENS a fresh turn).
-                // Suppress iff the owner's model_id is Some(m) with m != the
-                // request slug; owner-None / no owner ⇒ NO suppression (NOT
-                // fail-closed). The assistant's text + tool_use always stand.
+                // Suppress only a non-Claude owner: `Some(m)` whose
+                // `model_boundary_class` is not `Vertex`. Claude-owned blocks
+                // are forwarded even when `m` is not the request slug.
+                // owner-None / no owner ⇒ NO suppression (NOT fail-closed).
+                // The assistant's text + tool_use always stand.
                 let owner_model: Option<&str> = match buffer_assistant_model {
                     Some(m) => m,
                     None => forward_model[item_idx],
                 };
-                let r8_suppressed = r8_active && matches!(owner_model, Some(m) if m != model_slug);
+                let r8_suppressed = r8_active
+                    && matches!(owner_model, Some(m) if {
+                        projection::model_boundary_class(m) != projection::Boundary::Vertex
+                    });
                 if !r8_suppressed && (!thinking.is_empty() || !signature.is_empty()) {
                     pending_assistant.push(ContentBlock::Thinking {
                         thinking,
