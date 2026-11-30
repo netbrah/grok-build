@@ -2314,7 +2314,7 @@ fn thinking_run_t4_skip_none_crosses_turn_to_later_owner() {
     let orphan_thinking = orphan
         .iter()
         .find(|b| b["type"] == "thinking")
-        .expect("owner-None signed thinking is forwarded");
+        .expect("skip-None crosses the None assistant and the user turn to the later claude-sonnet-5 owner, so the block is forwarded");
     assert_eq!(orphan_thinking["thinking"], "orphan-think");
     assert_eq!(orphan_thinking["signature"], "sig-none");
     let sigs: Vec<Option<&str>> = assistants
@@ -2324,7 +2324,7 @@ fn thinking_run_t4_skip_none_crosses_turn_to_later_owner() {
     assert_eq!(
         sigs,
         vec![Some("sig-prior"), Some("sig-none"), Some("sig-current")],
-        "owner-None takes its place in the kept run: {assistants:?}"
+        "the block resolved to the later Claude owner takes its place in the kept run: {assistants:?}"
     );
 }
 

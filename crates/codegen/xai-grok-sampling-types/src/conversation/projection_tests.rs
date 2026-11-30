@@ -1051,3 +1051,41 @@ fn vertex_ledger_explains_every_change_to_a_record_it_keeps() {
         );
     }
 }
+
+/// o2 pin (øp's t4″ ruling: "o2 survives as a pin", harness-lab
+/// knowledge/lead/sitrep.md:57@65564b9; apex r15 addendum 3; harness-lead
+/// #8 review nit 1). A signed reasoning item, then a neutral `model_id: None`
+/// assistant, then the `Some(target)` assistant: projection's owner skips the
+/// None assistant and resolves to the target, so the item is T0 — kept
+/// verbatim. An owner that stops at the first assistant even when it is None
+/// (the projection-only "Mp" mutant) resolves to no owner, fails closed as
+/// foreign, and strips it.
+#[test]
+fn o2_reasoning_then_neutral_none_then_target_stays_t0() {
+    let target = "claude-sonnet-5";
+    let items = vec![
+        ConversationItem::user("q1"),
+        super::test_support::reasoning_sibling("rs_o2", "o2-think", Some("sig-o2")),
+        ConversationItem::assistant("[neutral render]"),
+        ConversationItem::assistant_with_model("target answer", target),
+        ConversationItem::user("q2"),
+    ];
+    let history = project_switch_history(
+        &items,
+        target,
+        Boundary::Vertex,
+        None,
+        &inert_route(Boundary::Vertex),
+    );
+    let out = proj_items(&history);
+    let projected = out
+        .iter()
+        .find(|item| matches!(item, ConversationItem::Reasoning(_)))
+        .expect("o2: the reasoning item survives projection");
+    assert_eq!(
+        as_value(projected),
+        as_value(&items[1]),
+        "o2: skip-None owner resolves to the target, so the item is T0 verbatim \
+         (id + signature kept): {out:?}"
+    );
+}
