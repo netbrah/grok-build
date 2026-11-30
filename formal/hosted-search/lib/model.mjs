@@ -55,7 +55,7 @@ export function providerResponse(shape, fnName) {
     { id: `tso_${hex()}`, type: 'tool_search_output', status: 'completed', call_id: null, execution: 'server', created_by: 'server',
       tools: [{ type: 'function', name: fnName, defer_loading: true, parameters: { type: 'object', properties: {} } }] },
   ];
-  const fc = () => ({ type: 'function_call', call_id: `call_${hex()}`, name: fnName, namespace: fnName, arguments: '{}' });
+  const fc = () => ({ type: 'function_call', call_id: `call_${hex()}`, name: fnName, namespace: fnName, arguments: '{}', created_by: 'server' });
   if (shape === 'search') return [...pair(), fc()];
   return [...pair(), ...pair(), fc(), fc()]; // search2
 }
@@ -83,7 +83,7 @@ export function replay(history, mut = 'none') {
   for (const it of history) {
     if (mut === 'skip_server_replay' && it.type === 'tool_search_output' && it.execution === 'server') continue;
     const c = structuredClone(it);
-    if (mut !== 'replay_created_by' && (c.type === 'tool_search_call' || c.type === 'tool_search_output')) delete c.created_by;
+    if (mut !== 'replay_created_by' && !(mut === 'strip_discovery_only' && c.type === 'function_call')) delete c.created_by; // every item (oai-harness :32-36)
     if (mut === 'drop_namespace_replay' && c.type === 'function_call') delete c.namespace;
     enc.push(c);
   }

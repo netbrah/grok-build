@@ -78,8 +78,10 @@ export function checkByteIdentical(bodyText, baselineText) {
 export function checkReplayInput(input) {
   const out = [];
   if (!Array.isArray(input)) return out;
+  // created_by 400s on tool_search_call, tool_search_output and function_call
+  // (harness-lab swarm/hosted-search-impl/HANDOFF-oai-harness.md:32-36), so every item is checked.
   input.forEach((it, i) => {
-    if (!R_HOSTED.has(typeOf(it))) return;
+    if (!it || typeof it !== 'object') return;
     for (const k of RESPONSE_ONLY_KEYS)
       if (k in it) out.push(v('U3.ReplayStripsResponseOnly', `input[${i}].${k}`, 'response-only key replayed (measured 400, brief :20)'));
   });
