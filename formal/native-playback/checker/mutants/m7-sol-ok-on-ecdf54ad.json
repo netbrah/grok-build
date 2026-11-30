@@ -1,0 +1,18 @@
+{
+ "id": "m7-sol-ok-on-ecdf54ad",
+ "mode": "constSelected",
+ "cut": "leave",
+ "why": "K5S6-SMOKE-SOL passes on the 11-25 build",
+ "kind": "mutant",
+ "steps": [
+  {
+   "op": "turn",
+   "b": "resp",
+   "sst": "any",
+   "out": "ok",
+   "mode": "any",
+   "raw": "any",
+   "d2": "any"
+  }
+ ]
+}
