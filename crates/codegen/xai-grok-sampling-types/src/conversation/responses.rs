@@ -813,17 +813,32 @@ fn content_parts_to_easy_input_content(parts: &[ContentPart]) -> rs::EasyInputCo
 /// route, or an admitted route with no deferred tool — emits `defer_loading: None`,
 /// which serializes to no key, so those routes stay byte-identical to the
 /// pre-lowering output (plan scope rule).
-fn build_responses_tools(req: &ConversationRequest) -> Vec<rs::Tool> {
-    let admitted = req.search_admission.is_some_and(SearchAdmission::admitted);
+fn lowers_responses_defer(
+    admission: Option<SearchAdmission>,
+    tool_search: crate::ToolSearchMode,
+) -> bool {
     // Responses `server` keeps the admission bit false so the client-shaped
     // declaration is not emitted. Defer still lowers on that mode.
-    let lowers_defer = admitted || req.tool_search == crate::ToolSearchMode::Server;
-    let tools: Vec<rs::Tool> = req
-        .tools
+    admission.is_some_and(SearchAdmission::admitted) || tool_search == crate::ToolSearchMode::Server
+}
+
+/// Function tools that reach the Responses `tools` array.
+/// Hosted-name collisions are dropped, then `defer_loading` is lowered.
+/// `log_collisions` is set only by [`build_responses_tools`], so a request
+/// that also asks whether that list carries `defer_loading` does not warn twice.
+fn emitted_responses_function_tools(
+    tools: &[ToolSpec],
+    hosted_tools: &[HostedTool],
+    admission: Option<SearchAdmission>,
+    tool_search: crate::ToolSearchMode,
+    log_collisions: bool,
+) -> Vec<rs::Tool> {
+    let lowers_defer = lowers_responses_defer(admission, tool_search);
+    tools
         .iter()
         .filter(|t| {
-            let collides = req.hosted_tools.iter().any(|h| h.wire_name() == t.name);
-            if collides {
+            let collides = hosted_tools.iter().any(|h| h.wire_name() == t.name);
+            if collides && log_collisions {
                 tracing::warn!(
                     tool = %t.name,
                     "dropping function tool that collides with a backend-hosted tool"
@@ -843,9 +858,37 @@ fn build_responses_tools(req: &ConversationRequest) -> Vec<rs::Tool> {
                 allowed_callers: None,
             })
         })
-        .collect();
+        .collect()
+}
 
-    tools
+/// True when the emitted function list, after the collision drop and the
+/// deferral lowering, contains `defer_loading: true`.
+pub(super) fn emitted_list_carries_defer_loading(emitted: &[rs::Tool]) -> bool {
+    emitted.iter().any(|tool| match tool {
+        rs::Tool::Function(function) => function.defer_loading == Some(true),
+        _ => false,
+    })
+}
+
+pub(super) fn server_declares_hosted_tool_search(
+    tools: &[ToolSpec],
+    hosted_tools: &[HostedTool],
+    admission: Option<SearchAdmission>,
+    tool_search: crate::ToolSearchMode,
+) -> bool {
+    let emitted =
+        emitted_responses_function_tools(tools, hosted_tools, admission, tool_search, false);
+    emitted_list_carries_defer_loading(&emitted)
+}
+
+fn build_responses_tools(req: &ConversationRequest) -> Vec<rs::Tool> {
+    emitted_responses_function_tools(
+        &req.tools,
+        &req.hosted_tools,
+        req.search_admission,
+        req.tool_search,
+        true,
+    )
 }
 
 /// Every hosted tool as a raw JSON entry, which the sampler client splices into the serialized `tools` array.
@@ -920,15 +963,20 @@ pub fn extra_tool_entries_for_route(
     hosted_tools: &[HostedTool],
     admission: Option<SearchAdmission>,
     tool_search: crate::ToolSearchMode,
+    tools: &[ToolSpec],
 ) -> Vec<serde_json::Value> {
-    // Responses `server` emits the bare declaration even when the admission bit
-    // is false (that bit stays closed so this branch is not the client shape).
-    // An empty surface still declares: the hosted entry is the search tool.
+    // Responses `server` emits the bare declaration when the emitted function
+    // list carries `defer_loading`. The admission bit stays false so this is
+    // not the client shape. Zero deferred tools: hosted entries only.
     if tool_search == crate::ToolSearchMode::Server {
-        return extra_tool_entries_with_declaration(
+        let declaration = server_declares_hosted_tool_search(
+            tools,
             hosted_tools,
-            Some(hosted_tool_search_declaration()),
-        );
+            admission,
+            tool_search,
+        )
+        .then(hosted_tool_search_declaration);
+        return extra_tool_entries_with_declaration(hosted_tools, declaration);
     }
     if !admission.is_some_and(SearchAdmission::admitted) {
         return extra_tool_entries_with_declaration(hosted_tools, None);
@@ -964,7 +1012,12 @@ pub(super) fn responses_route_body(req: &ConversationRequest) -> serde_json::Val
     let mut body = serde_json::to_value(rs::CreateResponse::from(req))
         .expect("CreateResponse serializes");
     let extras =
-        extra_tool_entries_for_route(&req.hosted_tools, req.search_admission, req.tool_search);
+        extra_tool_entries_for_route(
+            &req.hosted_tools,
+            req.search_admission,
+            req.tool_search,
+            &req.tools,
+        );
     splice_responses_extra_tools(&mut body, extras);
     body
 }

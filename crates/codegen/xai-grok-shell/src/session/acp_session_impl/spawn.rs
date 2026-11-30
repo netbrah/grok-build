@@ -3362,6 +3362,7 @@ mod boot_search_admission_tests {
             &request.hosted_tools,
             request.search_admission,
             request.tool_search,
+            &request.tools,
         );
         assert_eq!(
             entries
@@ -3427,6 +3428,7 @@ mod boot_search_admission_tests {
                     &request.hosted_tools,
                     request.search_admission,
                     request.tool_search,
+                    &request.tools,
                 ))
                 .expect("entries serialize");
             assert!(
