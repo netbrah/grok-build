@@ -230,6 +230,8 @@ impl SessionActor {
             std::mem::take(&mut strip.urls)
         };
         let outcome = self.chat_state_handle.strip_conversation_images(urls).await;
+        // h1 N4: a failed strip write leaves the disk behind memory.
+        self.note_strip_rewrite_outcome(&outcome);
         let still_owned = self
             .pending_image_strip
             .lock()

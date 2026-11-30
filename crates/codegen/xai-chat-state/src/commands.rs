@@ -255,6 +255,16 @@ pub enum ChatStateCommand {
         reply: tokio::sync::oneshot::Sender<crate::StripOutcome>,
     },
 
+    /// Rewrite the stored history from the in-memory conversation and reply after
+    /// the disk ack (h1 B1, apex ruling 15 addendum 13). The shell sends this only
+    /// after a `ProjectSwitchHistory` came back `WriteFailed`: memory is already
+    /// projected, so a retried projection is `NoMatch` and writes nothing.
+    /// `Applied { stripped: 0 }` once the write lands, `WriteFailed { stripped: 0 }`
+    /// otherwise.
+    RewriteHistoryAcked {
+        reply: tokio::sync::oneshot::Sender<crate::StripOutcome>,
+    },
+
     /// Atomically align the leading `System` message with `prompt`, persisting inside the actor.
     /// Serializes with turn pushes so a mid-turn reconnect cannot lose updates the way RMW would.
     /// A changed head re-bases `total_tokens`; acceptable because it invalidates the KV prefix anyway.
