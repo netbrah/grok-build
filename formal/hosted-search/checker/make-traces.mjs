@@ -50,6 +50,9 @@ const compaction = { type: 'compaction', id: 'cmp_0001', encrypted_content: 'opa
 write('traces/good-u4-research-after-remote.jsonl', 'U4.NoRawAfterRemote: post-remote body (user tail + compaction), then a new user turn that re-searches (OAI2 q6)',
   [{ ...turn2, allow_list: true, body: req([user, compaction]) },
    { ...turn2, allow_list: true, body: req([user, compaction, user, tsc, tso, fcall, fout]) }]);
+write('traces/good-u2-server-deferred-iff.jsonl', 'U2 declare iff >=1 deferred: one deferred tool declares; zero deferred tools do not declare',
+  [{ wire: 'responses', mode: 'server', deferred: ['lookup_shipping_eta'], body: req([user], [{ type: 'tool_search' }, clone(fn)]) },
+   { wire: 'responses', mode: 'server', deferred: [], body: req([user], [(({ defer_loading, ...r }) => r)(clone(fn))]) }]);
 write('traces/good-u3-eager-after-server.jsonl', 'eager fc without namespace after a server output; scoped namespace rule PASS',
   [{ ...turn2, body: req([user, tsc, tso, fcall, fout, eager, eagerOut]) }]);
 write('traces/good-u3-allow-list-nested-null.jsonl', 'measured key sets, nested output_schema:null passes the allow-list',
@@ -85,3 +88,6 @@ mo('m19-stored-status-dropped', 'U3.ReplayKeysExact', [{ ...turn2, allow_list: t
 mo('m20-pair-after-compaction', 'U4.NoRawAfterRemote', [{ ...turn2, allow_list: true, body: req([user, user, compaction, tsc, tso]) }]);
 m('m16-f1-history-under-wire-adjacent', 'U3.WireAdjacent', [{ ...turn2, wire_adjacent: true, body: req([user, tsc, inj, tso, fcall, fout]) }]);
 m('m12-double-declaration', 'U2.ExactlyOneDeclaration', [{ ...turn1, body: req([user], [{ type: 'tool_search' }, { type: 'tool_search' }, clone(fn)]) }]);
+// hs-live P2 (EL 2026-11-30): a server row with zero deferred tools must not declare.
+const eagerFn = (({ defer_loading, ...r }) => r)(clone(fn));
+mo('m21-declaration-without-deferred', 'U2.ExactlyOneDeclaration', [{ wire: 'responses', mode: 'server', deferred: [], body: req([user], [{ type: 'tool_search' }, eagerFn]) }]);
