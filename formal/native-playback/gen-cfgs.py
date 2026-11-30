@@ -91,7 +91,10 @@ rt("kpu3_t5_mut_apex", "apex", "defect", "none", "TRUE", ["Site3Agree"], d="cfg-
 FLI = ["NoRawReplayWhileLatched", "LatchClearsOnlyAtCompaction", "ResumeRestoresLatch",
        "NoFlipExceptAfterCompaction", "NoMixedSend", "F2Safe", "MB_NoWireStaged", "NoSigBreak",
        "ThinkingContiguous", "NoDropInOpenTurn", "NoRawSentSplit", "F2Test", "F6Test",
-       "NoFlipStrict", "ThinkingContiguousLiteral", "NoOrphanReplay"]
+       "NoFlipStrict", "ThinkingContiguousLiteral"]
+# NoOrphanReplay RETIRED by apex ruling 14 (HANDOFF-apex-harness.md:279-324@d9d937d): orphans may
+# replay. one retired row stays (FL_latch_orphan__NoOrphanReplay, expected violated); the replacement
+# NoForeignCiphertextAfterProjectedSwitch lives in CipherSwitch (FC_*).
 FLW = ["W_f1", "W_f2", "W_f3", "W_f5", "W_f6", "W_RawReturn", "W_Continue"]
 def fl(tag, fix="latch", mut="none", src="flag", fork="TRUE", dsc="FALSE", orph="FALSE", mt=3, invs=FLI):
     for inv in invs:
@@ -99,7 +102,7 @@ def fl(tag, fix="latch", mut="none", src="flag", fork="TRUE", dsc="FALSE", orph=
           ("DSC", dsc), ("ORPHAN", orph), ("MaxItems", 2), ("MaxTurns", mt)], [inv])
 fl("latch"); fl("latch", invs=FLW)
 fl("latch_dsc", dsc="TRUE"); fl("latch_dsc", dsc="TRUE", invs=["W_f6"])
-fl("latch_orphan", orph="TRUE"); fl("latch_orphan", orph="TRUE", invs=["W_Orphan"])
+fl("latch_orphan", orph="TRUE"); fl("latch_orphan", orph="TRUE", invs=["W_Orphan", "NoOrphanReplay"])
 fl("latch_nofork", fork="FALSE")
 fl("latch_boundary", src="boundary")
 fl("demote", fix="demote"); fl("item", fix="item")
@@ -113,5 +116,30 @@ fl("latch_big", mt=4, invs=FLI[:13])
 fl("mut_noClear", mut="noClear", invs=["W_f1"]); fl("latch_dsc", dsc="TRUE", invs=["W_f1", "W_RawReturn"])
 fl("latch_boundary", src="boundary", invs=["W_RawReturn"]); fl("item", fix="item", invs=["W_RawReturn"])
 fl("latch_big", mt=4, invs=["W_RawReturn", "W_f1"])
+
+# ---- CipherSwitch (FC): apex ruling 14, NoForeignCiphertextAfterProjectedSwitch, holes h1/h2, item 3 ----
+FCI = ["NoForeignCiphertextAfterProjectedSwitch", "NFC_AnySwitch", "NFC_Scoped", "NFC_ScopedAny",
+       "NoForeignMinterAfterProjectedSwitch", "NoForeignMinterCt", "NoNonClaudeSig", "NoOrphanReplay_RETIRED"]
+def fc(tag, h1="FALSE", h2="off", r8="off", doom="TRUE", pre="TRUE", az=False, mut="none", invs=FCI):
+    models, claude, azs = ('{"c1", "g1", "g2"}', '{"c1"}', '{"g1", "g2"}') if az else ('{"c1", "c2", "g1"}', '{"c1", "c2"}', '{"g1"}')
+    for inv in invs:
+        w(f"FC_{tag}__{inv}", [("MODELS", models), ("CLAUDE", claude), ("AZ", azs), ("H1", h1), ("H2", f'"{h2}"'),
+          ("R8", f'"{r8}"'), ("DOOM", doom), ("PRE", pre), ("AZKEEP", "TRUE" if az else "FALSE"),
+          ("MUT", f'"{mut}"'), ("MaxItems", 3), ("MaxSends", 4), ("MaxSwitch", 3)], ["TypeOK", inv])
+for r8 in ["off", "on", "item3"]:
+    pfx = "" if r8 == "off" else f"{r8}_"
+    for orph in [True, False]:
+        o = dict() if orph else dict(doom="FALSE", pre="FALSE")
+        sfx = "" if orph else "_noorph"
+        fc(f"{pfx}base{sfx}", r8=r8, **o)
+        fc(f"{pfx}h1{sfx}", h1="TRUE", r8=r8, **o)
+        fc(f"{pfx}h2skip{sfx}", h2="skip", r8=r8, **o)
+        fc(f"{pfx}h2code{sfx}", h2="code", r8=r8, **o)
+        fc(f"{pfx}h1_h2code{sfx}", h1="TRUE", h2="code", r8=r8, **o)
+fc("base", invs=["W_ProjWork", "W_OrphanCt", "W_OrphanCtAfterProj", "W_SendAfterProj"])
+fc("h1", h1="TRUE", invs=["W_Mid"]); fc("h2skip", h2="skip", invs=["W_Mid"])
+fc("h2code", h2="code", invs=["W_ProjWork"])
+fc("azkeep", az=True); fc("azkeep", az=True, invs=["W_ProjWork"])
+fc("mut_noProject", mut="noProject"); fc("mut_noneKept", mut="noneKept")
 
 print(len([f for f in os.listdir("cfg") if f.endswith(".cfg")]), "cfgs")
