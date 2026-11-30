@@ -196,6 +196,13 @@ pub const CLIENT_EXECUTION: &str = "client";
 /// not yet the emitter's; that asymmetry is on the `apex-waj.3` lane.
 pub const SERVER_EXECUTION: &str = "server";
 
+/// Model-authored search text, distinguished by its wire argument.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolSearchTerm<'a> {
+    Query(&'a str),
+    Pattern(&'a str),
+}
+
 /// How much of a model-authored query [`ToolSearchItem::text_summary`] echoes.
 pub const MAX_SUMMARY_QUERY_BYTES: usize = 200;
 
@@ -1060,6 +1067,21 @@ impl ToolSearchItem {
         self.arguments()?.get("query").and_then(Value::as_str)
     }
 
+    /// The search text for display; raw arguments remain unchanged for replay.
+    pub fn search_term(&self) -> Option<ToolSearchTerm<'_>> {
+        if self.kind == ToolSearchKind::ServerToolUse
+            && self.raw.get("name").and_then(Value::as_str) == Some("tool_search_tool_regex")
+        {
+            self.arguments()?
+                .get("pattern")
+                .and_then(Value::as_str)
+                .map(ToolSearchTerm::Pattern)
+                .or_else(|| self.query().map(ToolSearchTerm::Query))
+        } else {
+            self.query().map(ToolSearchTerm::Query)
+        }
+    }
+
     /// The `limit` of a call, if the value reads as a `u64`.
     ///
     /// That is `Value::as_u64`, which is narrower than "integral": `"limit": 8.0` and a negative
@@ -1119,16 +1141,18 @@ impl ToolSearchItem {
     /// stays intact for replay regardless of what this returns.
     pub fn text_summary(&self) -> String {
         match self.kind {
-            // Same call shape, both families: the echoed query is the whole
-            // summary (apex-xk51).
-            ToolSearchKind::Call | ToolSearchKind::ServerToolUse => match self.query() {
-                Some(query) if query.len() > MAX_SUMMARY_QUERY_BYTES => format!(
-                    "[tool_search] {:?}…",
-                    super::truncate_bytes(query, MAX_SUMMARY_QUERY_BYTES)
-                ),
-                Some(query) => format!("[tool_search] {query:?}"),
-                None => "[tool_search] (no query)".to_owned(),
-            },
+            ToolSearchKind::Call | ToolSearchKind::ServerToolUse => {
+                let (label, value) = match self.search_term() {
+                    Some(ToolSearchTerm::Query(value)) => ("[tool_search]", value),
+                    Some(ToolSearchTerm::Pattern(value)) => ("[tool_search regex]", value),
+                    None => return "[tool_search] (no query)".to_owned(),
+                };
+                if value.len() > MAX_SUMMARY_QUERY_BYTES {
+                    format!("{label} {:?}…", super::truncate_bytes(value, MAX_SUMMARY_QUERY_BYTES))
+                } else {
+                    format!("{label} {value:?}")
+                }
+            }
             ToolSearchKind::Output => {
                 let mut namespaces = 0;
                 let mut callables = 0;

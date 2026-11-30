@@ -119,6 +119,7 @@ fn client_block(index: usize, payload: &str) -> Value {
 fn provider_content(case: &Case) -> Vec<Value> {
     let mut open = VecDeque::new();
     let mut blocks = Vec::new();
+    let mut searches = 0;
     for (index, kind) in case.kinds.iter().enumerate() {
         let raw = match kind {
             Kind::Thinking | Kind::OmittedThinking => json!({
@@ -133,8 +134,13 @@ fn provider_content(case: &Case) -> Vec<Value> {
             Kind::ServerToolUse => {
                 let id = format!("srvtoolu_{index}");
                 open.push_back(id.clone());
-                json!({"type":"server_tool_use", "id":id,
-                    "name":"tool_search_tool_regex", "input":{"pattern":case.payload}})
+                let (name, input) = if searches % 2 == 0 {
+                    ("tool_search_tool_regex", json!({"pattern":case.payload}))
+                } else {
+                    ("tool_search_tool_bm25", json!({"query":case.payload}))
+                };
+                searches += 1;
+                json!({"type":"server_tool_use", "id":id, "name":name, "input":input})
             }
             Kind::ToolSearchToolResult => json!({"type":"tool_search_tool_result",
                 "tool_use_id":open.pop_front().expect("generator pairs search results"),
@@ -213,7 +219,7 @@ fn wire_events(content: &[Value], deltas: bool) -> Vec<Value> {
     frames
 }
 
-fn contract_request() -> ConversationRequest {
+fn contract_request(provider: &[Value]) -> ConversationRequest {
     ConversationRequest {
         model: Some(MODEL.into()),
         tools: vec![ToolSpec {
@@ -222,7 +228,11 @@ fn contract_request() -> ConversationRequest {
             parameters: json!({"type":"object","properties":{"value":{"type":"string"}}}),
             exposure: ToolExposure::Deferred,
         }],
-        server_tools: Some(vec!["tool_search_tool_regex_20251119".into()]),
+        server_tools: Some(if provider.iter().any(|block| block["name"] == "tool_search_tool_bm25") {
+            vec!["tool_search_tool_bm25_20251119".into(), "tool_search_tool_regex_20251119".into()]
+        } else {
+            vec!["tool_search_tool_regex_20251119".into()]
+        }),
         ..Default::default()
     }
 }
@@ -334,7 +344,7 @@ async fn replay(case: &Case) -> (Vec<Value>, Vec<Value>) {
         &provider,
         &wire_events(&provider, case.deltas),
         case.chunk_bytes,
-        contract_request(),
+        contract_request(&provider),
     )
     .await;
     (provider, replayed_content(&body))
@@ -482,7 +492,7 @@ fn p2_parallel_search_pairs() {
                         &provider,
                         &wire_events(&provider, deltas),
                         case.chunk_bytes,
-                        contract_request(),
+                        contract_request(&provider),
                     ));
                     if count == 1 && !reverse {
                         println!(
@@ -501,6 +511,42 @@ fn p2_parallel_search_pairs() {
             }
         }
     }
+}
+
+#[test]
+fn captured_regex_search_assembly_and_d2_replay() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../tests/fixtures/messages-order/claude-opus-5.5-regex-search.json"
+    ))
+    .unwrap();
+    let provider = fixture["content"].as_array().unwrap();
+    let frames = fixture["frames"].as_array().unwrap();
+    let rt = runtime();
+    let parsed = frames.iter().map(|frame| {
+        crate::client::parse_messages_stream_event(&frame.to_string())
+    }).collect::<Vec<_>>();
+    let events = rt.block_on(stream_messages_tracked(
+        stream::iter(parsed).boxed(), None, RequestId::from("regex-capture"),
+        Duration::from_secs(1), None,
+    ).collect::<Vec<_>>());
+    let response = events.iter().find_map(|event| match event {
+        SamplingEvent::Completed { response, .. } => Some(response),
+        _ => None,
+    }).expect("captured regex response completes");
+    let discovery = response.items.iter().filter_map(ConversationItem::discovery).collect::<Vec<_>>();
+    assert_eq!(discovery.iter().map(|item| item.raw().clone()).collect::<Vec<_>>(), provider[..2]);
+    assert_eq!(discovery[0].call_id(), discovery[1].call_id());
+    let displays = events.iter().filter_map(|event| match event {
+        SamplingEvent::MessagesToolSearchDisplay { item, .. } => Some(item),
+        _ => None,
+    }).collect::<Vec<_>>();
+    assert_eq!(displays, discovery);
+    let mut request = contract_request(provider);
+    request.tools[0].name = "fleet__storage_volume_size".into();
+    request.tools[0].parameters = fixture["tools"][0]["input_schema"].clone();
+    let body = rt.block_on(encoded_replay(provider, frames, 3, request));
+    assert_eq!(replayed_content(&body), d2_oracle(provider));
+    assert_eq!(discovery[0].text_summary(), "[tool_search regex] \"^fleet__storage_volume_size$\"");
 }
 
 #[test]

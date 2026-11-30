@@ -5441,10 +5441,10 @@ fn declared_search_carrier_name_resolves_in_the_registry_surface() {
     // (it declares no carrier of its own), plus the R-1 materialised set and the
     // R-7 placeholder. The carrier-absent half of the rule is pinned by
     // `carrier_absent_admitted_row_declares_no_search_carrier`.
-    // The R-7 placeholder and the apex-nfdb vendor declaration are the two
-    // allow-listed exceptions: neither is dispatched locally (the placeholder is
+    // The R-7 placeholder and both vendor search declarations are the
+    // allow-listed exceptions: none is dispatched locally (the placeholder is
     // never called, `conversation/messages.rs:1567`; the vendor entry is executed
-    // by the provider), so neither has a dispatcher name to resolve to.
+    // by the provider), so none has a dispatcher name to resolve to.
     let answer_names: BTreeSet<String> = ["lookup_shipping_eta"]
         .into_iter()
         .map(str::to_owned)
@@ -5453,7 +5453,7 @@ fn declared_search_carrier_name_resolves_in_the_registry_surface() {
         .union(&answer_names)
         .cloned()
         .chain(std::iter::once("DeferredToolPlaceholder".to_owned()))
-        .chain(std::iter::once(NFDB_SEARCH_NAME.to_owned()))
+        .chain([NFDB_SEARCH_NAME.to_owned(), "tool_search_tool_regex".to_owned()])
         .collect();
     let tools = d2_tool_names(&msgs);
     for name in &tools {
@@ -5784,8 +5784,8 @@ fn nfdb_n1_admitted_row_declares_the_vendor_search_entry() {
         .collect();
     assert_eq!(
         servers.len(),
-        1,
-        "an admitted row must declare exactly one server tool, the vendor search entry: {:?}",
+        2,
+        "an admitted row must declare both vendor search variants: {:?}",
         msgs.tools().expect("tools projected")
     );
 
@@ -6022,8 +6022,8 @@ fn nfdb_n6_admitted_row_never_declares_the_vendor_entry_twice() {
             .iter()
             .filter_map(|t| t.get("name").and_then(serde_json::Value::as_str))
             .count(),
-        5,
-        "three static tools + the placeholder + exactly one vendor declaration: {tools:#?}"
+        6,
+        "three static tools + the placeholder + both vendor declarations: {tools:#?}"
     );
 }
 
@@ -6156,8 +6156,8 @@ fn lk0d_a_admitted_row_lowers_deferred_exposure_on_a_static_tool() {
     );
     assert_eq!(
         lk0d_defer_flags(&withheld),
-        vec![None, Some(true), None, Some(true), None],
-        "[t0, t1(withheld), t2, DeferredToolPlaceholder, vendor] — the R-7 \
+        vec![None, Some(true), None, Some(true), None, None],
+        "[t0, t1(withheld), t2, DeferredToolPlaceholder, bm25, regex] — the R-7 \
          placeholder is KEPT (donor parity, R-7.4; the ruling in brief §5 is \
          unmade, so the default applies) and the vendor entry stays non-deferred"
     );
@@ -6219,16 +6219,15 @@ fn lk0d_b_byte_identity_when_nothing_is_withheld() {
     let plain_admitted = nfdb_admitted(nfdb_req(lk0d_surface_all_immediate()));
     assert_eq!(
         lk0d_defer_flags(&plain_admitted),
-        vec![None, None, None, Some(true), None],
+        vec![None, None, None, Some(true), None, None],
         "an admitted row that withholds nothing must add no key to any static entry"
     );
 
     // The same admitted surface measured against HEAD's BYTES rather than against
     // key absence — brief §4 check 2 names both surfaces, and all three `HEAD_*`
     // literals in this file (nfdb_n2's two, plus the one above) pin un-admitted
-    // bodies. Strip the two entries admission itself appends — R-7's placeholder
-    // (`conversation/messages.rs:1569-1581`) and the apex-nfdb vendor member
-    // (`:1741-1774`) — out of the encoder's own admitted body and what is left of
+    // bodies. Strip the placeholder and both vendor search declarations
+    // out of the encoder's own admitted body and what is left of
     // `tools[]` must be HEAD's static region verbatim. Derived from this encoder's
     // output plus the literal above, so it is not a hand-built expectation.
     let mut admitted_body = serde_json::to_value(build_messages_request(&plain_admitted)).unwrap();
@@ -6238,14 +6237,15 @@ fn lk0d_b_byte_identity_when_nothing_is_withheld() {
         .expect("tools[] projected");
     admitted_tools.retain(|t| {
         t.get("name").and_then(serde_json::Value::as_str) != Some("DeferredToolPlaceholder")
-            && t.get("type").and_then(serde_json::Value::as_str) != Some(NFDB_SEARCH_TYPE)
+            && !matches!(t.get("type").and_then(serde_json::Value::as_str),
+                Some(NFDB_SEARCH_TYPE | "tool_search_tool_regex_20251119"))
     });
     let head_body: serde_json::Value = serde_json::from_str(HEAD_STATIC_REGION).unwrap();
     assert_eq!(
         serde_json::to_string(admitted_tools).unwrap(),
         serde_json::to_string(&head_body["tools"]).unwrap(),
         "the admitted row with nothing withheld must serialise the same static-region \
-         bytes as HEAD once the two appended entries are removed; got {admitted_tools:?}"
+         bytes as HEAD once the appended entries are removed; got {admitted_tools:?}"
     );
 }
 
@@ -6288,7 +6288,7 @@ fn lk0d_c_no_entry_ever_carries_defer_loading_false() {
 /// HTTP 400). This test says out loud what the encoder does: it does NOT withhold
 /// the deferral when every static tool is deferred — it emits every static entry
 /// with `defer_loading: true`, and the admitted row escapes the 400 only because
-/// the apex-nfdb vendor append is the one non-deferred member in the array. The
+/// both vendor search declarations remain non-deferred. The
 /// H-12 lint is observe-only in release (`xai-grok-sampler/src/client.rs:1845-1870`),
 /// so nothing here repairs such a body.
 #[test]
@@ -6300,9 +6300,9 @@ fn lk0d_d_all_deferred_admitted_surface_emits_every_static_entry_deferred() {
     ]));
     assert_eq!(
         lk0d_defer_flags(&all_withheld),
-        vec![Some(true), Some(true), Some(true), Some(true), None],
-        "the encoder lowers every withheld static tool and keeps exactly one \
-         non-deferred entry, the vendor declaration"
+        vec![Some(true), Some(true), Some(true), Some(true), None, None],
+        "the encoder lowers every withheld static tool and keeps both \
+         vendor search declarations non-deferred"
     );
 
     let mut body = serde_json::to_value(build_messages_request(&all_withheld)).unwrap();
@@ -6316,14 +6316,13 @@ fn lk0d_d_all_deferred_admitted_surface_emits_every_static_entry_deferred() {
         "the shipped body clears H-12 only via the vendor entry: {body}"
     );
 
-    // Non-vacuity: drop that one member from OUR OWN body and the same body is
-    // the provider's 400. Without this leg the assertion above would pass for a
-    // body that could never trip the rule in the first place.
+    // Removing both non-deferred search declarations leaves the rejected all-deferred shape.
     let tools = body
         .get_mut("tools")
         .and_then(serde_json::Value::as_array_mut)
         .expect("tools[] projected");
-    tools.retain(|t| t.get("type").and_then(serde_json::Value::as_str) != Some(NFDB_SEARCH_TYPE));
+    tools.retain(|t| !matches!(t.get("type").and_then(serde_json::Value::as_str),
+        Some(NFDB_SEARCH_TYPE | "tool_search_tool_regex_20251119")));
     let violations = crate::conversation::outbound_lint::lint_outbound_request(
         crate::conversation::projection::Boundary::Vertex,
         &body,
@@ -6367,6 +6366,7 @@ fn lk0d_e_deferred_static_entries_do_not_move_the_placeholder_or_the_append() {
             "t2",
             "DeferredToolPlaceholder",
             NFDB_SEARCH_NAME,
+            "tool_search_tool_regex",
         ],
         "static region, then the R-7 placeholder, then the vendor append (after the \
          R-6 stamp site — see nfdb_n4)"
@@ -6866,8 +6866,10 @@ fn messages_inactive_server_search_replays_complete_v2_with_vendor_ids() {
     assert_eq!(wire["tools"][0]["defer_loading"], true);
     assert_eq!(
         wire["tools"].as_array().unwrap().last().unwrap()["type"],
-        "tool_search_tool_bm25_20251119"
+        "tool_search_tool_regex_20251119"
     );
+    let tools = wire["tools"].as_array().unwrap();
+    assert_eq!(tools[tools.len() - 2]["type"], "tool_search_tool_bm25_20251119");
     assert!(
         !wire["messages"]
             .as_array()
@@ -7170,6 +7172,7 @@ fn uk0d_tool_bearing_requests_preserve_deferred_contract() {
         },"required":["query"],"additionalProperties":false},"defer_loading":true
     });
     let bm25 = json!({"type":"tool_search_tool_bm25_20251119","name":"tool_search_tool_bm25"});
+    let regex = json!({"type":"tool_search_tool_regex_20251119","name":"tool_search_tool_regex"});
     let web_fetch = json!({"type":"web_fetch_20260309","name":"web_fetch"});
     let cases = vec![
         (
@@ -7183,6 +7186,7 @@ fn uk0d_tool_bearing_requests_preserve_deferred_contract() {
                 placeholder.clone(),
                 historical.clone(),
                 bm25.clone(),
+                regex.clone(),
             ],
         ),
         (
@@ -7196,6 +7200,7 @@ fn uk0d_tool_bearing_requests_preserve_deferred_contract() {
                 placeholder.clone(),
                 historical.clone(),
                 bm25.clone(),
+                regex.clone(),
             ],
         ),
         (
@@ -7222,6 +7227,7 @@ fn uk0d_tool_bearing_requests_preserve_deferred_contract() {
                 placeholder.clone(),
                 historical.clone(),
                 bm25.clone(),
+                regex.clone(),
             ],
         ),
         (
@@ -7247,14 +7253,14 @@ fn uk0d_tool_bearing_requests_preserve_deferred_contract() {
             Vec::new(),
             admitted,
             None,
-            vec![placeholder.clone(), historical.clone(), bm25.clone()],
+            vec![placeholder.clone(), historical.clone(), bm25.clone(), regex.clone()],
         ),
         (
             "explicit-bm25-not-duplicated",
             vec![d2_tool("base_z")],
             admitted,
             Some(vec!["tool_search_tool_bm25_20251119".into()]),
-            vec![cached_z, placeholder, historical, bm25],
+            vec![cached_z, placeholder, historical, bm25, regex],
         ),
     ];
     // These complete expected bodies are independent of the D2 builder.
@@ -8019,4 +8025,55 @@ fn messages_replay_preserves_identity_and_rejects_bad_joins() {
         k2_native_blocks(&wrong_join).is_empty(),
         "native result joins are validated across the full retained body"
     );
+}
+
+#[test]
+fn regex_admitted_messages_declares_both_variants_once() {
+    let expected = vec![
+        serde_json::json!({"type":"tool_search_tool_bm25_20251119","name":"tool_search_tool_bm25"}),
+        serde_json::json!({"type":"tool_search_tool_regex_20251119","name":"tool_search_tool_regex"}),
+    ];
+    let request = nfdb_admitted(nfdb_req(nfdb_tools()));
+    let searches = |request: &ConversationRequest| {
+        nfdb_tools_json(request)
+            .into_iter()
+            .filter(|tool| tool["type"].as_str().is_some_and(|kind| kind.starts_with("tool_search_tool_")))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(searches(&request), expected);
+    for selected in [vec![0], vec![1], vec![0, 1], vec![1, 0]] {
+        let mut configured = request.clone();
+        configured.server_tools = Some(selected.into_iter().map(|index| {
+            expected[index]["type"].as_str().unwrap().to_owned()
+        }).collect());
+        let actual = searches(&configured);
+        assert_eq!(actual.len(), 2);
+        for tool in &expected {
+            assert_eq!(actual.iter().filter(|entry| *entry == tool).count(), 1);
+        }
+    }
+}
+
+#[test]
+fn regex_discovery_summary_preserves_the_pattern() {
+    let pattern = r"^fleet__storage_(volume_size|snapshot_create)$";
+    let raw = serde_json::json!({
+        "type":"server_tool_use", "id":"srvtoolu_regex_summary",
+        "name":"tool_search_tool_regex", "input":{"pattern":pattern,"limit":2}
+    });
+    let item = super::tool_search::ToolSearchItem::from_wire(raw.clone()).unwrap();
+    assert_eq!(item.text_summary(), format!("[tool_search regex] {pattern:?}"));
+    assert_eq!(item.query(), None);
+    assert_eq!(item.raw(), &raw);
+}
+
+#[test]
+fn regex_legacy_query_only_summary_is_preserved() {
+    let raw = serde_json::json!({
+        "type":"server_tool_use", "id":"srvtoolu_regex_legacy",
+        "name":"tool_search_tool_regex", "input":{"query":"kinds"}
+    });
+    let item = super::tool_search::ToolSearchItem::from_wire(raw.clone()).unwrap();
+    assert_eq!(item.text_summary(), "[tool_search] \"kinds\"");
+    assert_eq!(item.raw(), &raw);
 }

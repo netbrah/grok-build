@@ -1905,6 +1905,27 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                 },
             ));
         }
+        // Keep BM25 first in the automatic pair to preserve its existing prefix.
+        if admitted
+            && !mapped.iter().any(|tool| {
+                matches!(
+                    tool,
+                    ToolParam::Server(
+                        crate::messages::ToolServer::ToolSearchToolRegex20251119 { .. }
+                    )
+                )
+            })
+        {
+            mapped.push(ToolParam::Server(
+                crate::messages::ToolServer::ToolSearchToolRegex20251119 {
+                    name: "tool_search_tool_regex".to_owned(),
+                    allowed_callers: None,
+                    cache_control: None,
+                    defer_loading: None,
+                    strict: None,
+                },
+            ));
+        }
         if mapped.is_empty() {
             None
         } else {
