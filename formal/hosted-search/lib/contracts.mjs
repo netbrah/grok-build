@@ -75,19 +75,61 @@ export function checkByteIdentical(bodyText, baselineText) {
 }
 
 // ---- u3: replayed input ----------------------------------------------------
-// Top-level keys measured in a 200 replay (harness-lab knowledge/openai/probes/out/
-// first-party/P1-mini/h_t2a_verbatim.req.json@0a8f2a5 input[2], input[3]); equal to
-// the Responses input-param schema (FORMAL-ANSWERS.md §2@b0a45ae6). Nested tools[]
-// entries pass through verbatim (that replay carried tools[0].output_schema: null).
-export const CALL_REPLAYABLE_KEYS = ['arguments', 'call_id', 'execution', 'id', 'status', 'type'];
-export const OUTPUT_REPLAYABLE_KEYS = ['call_id', 'execution', 'id', 'status', 'tools', 'type'];
+// Top-level replay allow-lists, pinned to the code: grok-build
+// crates/codegen/xai-grok-sampling-types/src/conversation/tool_search.rs:230-231
+// (CALL_REPLAYABLE_KEYS) and :238-239 (OUTPUT_REPLAYABLE_KEYS) @1b82c588.
+// They equal the Responses input-param property sets (refs/openai__openai-openapi/
+// openapi.yaml:86567-86603, 86698-86736@abe304d) and the keys of a measured 200
+// replay (harness-lab knowledge/openai/probes/out/first-party/P1-mini/
+// h_t2a_verbatim.req.json@0a8f2a5 input[2], input[3]). Nested tools[] entries pass
+// through verbatim (that replay carried tools[0].output_schema: null).
+export const CALL_REPLAYABLE_KEYS = Object.freeze(['arguments', 'call_id', 'execution', 'id', 'status', 'type']);
+export const OUTPUT_REPLAYABLE_KEYS = Object.freeze(['call_id', 'execution', 'id', 'status', 'tools', 'type']);
+
+// The set a server-minted half is stored with, when the trace carries no stored
+// copy: first-party server items carry every allow-listed key (plus response-only
+// ones) (harness-lab swarm/hosted-search-impl/HANDOFF-oai-harness-u2u4.md:30@b3f06f4;
+// P1-mini/h_t2a_verbatim.req.json@0a8f2a5; grok-build hosted_search_u3.rs:45-68@1b82c588).
+const FIRST_PARTY_SERVER_STORED = { [TSC]: CALL_REPLAYABLE_KEYS, [TSO]: OUTPUT_REPLAYABLE_KEYS };
+
+// U3.ReplayKeysExact (EL, 2026-11-30 07:38 ET): for each replayed tool_search_call /
+// tool_search_output, keys(replayed) == keys(stored) ∩ allow-list. Set equality: a
+// key missing from the replay fails, an extra key fails.
+// `stored`: optional array of the stored discovery items, matched to the replayed
+// halves by kind and order (k-th call ↔ k-th stored call). Without it, a server half
+// is compared to FIRST_PARTY_SERVER_STORED and a client half is not checked here
+// (U3.AllowListKeys still bounds it from above).
+export function checkReplayKeysExact(input, stored) {
+  const out = [];
+  if (!Array.isArray(input)) return out;
+  const byKind = { [TSC]: [], [TSO]: [] };
+  if (Array.isArray(stored)) for (const s of stored) if (s && byKind[typeOf(s)]) byKind[typeOf(s)].push(s);
+  const seen = { [TSC]: 0, [TSO]: 0 };
+  input.forEach((it, i) => {
+    const k = typeOf(it);
+    if (k !== TSC && k !== TSO) return;
+    const allowed = k === TSC ? CALL_REPLAYABLE_KEYS : OUTPUT_REPLAYABLE_KEYS;
+    const src = Array.isArray(stored) ? byKind[k][seen[k]++] : undefined;
+    let storedKeys;
+    if (src) storedKeys = Object.keys(src);
+    else if (!Array.isArray(stored) && isServer(it)) storedKeys = FIRST_PARTY_SERVER_STORED[k];
+    else return;
+    const want = new Set(storedKeys.filter((x) => allowed.includes(x)));
+    const got = new Set(Object.keys(it));
+    for (const x of want) if (!got.has(x)) out.push(v('U3.ReplayKeysExact', `input[${i}].${x}`, `allow-listed stored key missing from the replayed ${k}`));
+    for (const x of got) if (!want.has(x)) out.push(v('U3.ReplayKeysExact', `input[${i}].${x}`, `replayed ${k} key is not in stored ∩ allow-list`));
+  });
+  return out;
+}
 
 // opts.wireAdjacent: also require each server call to be immediately followed by
 //   its output (the pre-r2 rule; now an advisory query, see README).
-// opts.allowList: also require tsc/tso top-level keys within the measured sets.
-export function checkReplayInput(input, { wireAdjacent = false, allowList = false } = {}) {
+// opts.allowList: also require tsc/tso top-level keys within the measured sets, and
+//   U3.ReplayKeysExact (opts.stored: the stored discovery items, see above).
+export function checkReplayInput(input, { wireAdjacent = false, allowList = false, stored } = {}) {
   const out = [];
   if (!Array.isArray(input)) return out;
+  if (allowList) out.push(...checkReplayKeysExact(input, stored));
   // created_by 400s on tool_search_call, tool_search_output and function_call
   // (harness-lab swarm/hosted-search-impl/HANDOFF-oai-harness.md:32-36@0382e12), so every item is checked.
   input.forEach((it, i) => {
@@ -197,7 +239,7 @@ export function checkLine(line) {
   if (line.wire === 'responses') {
     if (line.mode) out.push(...checkDeclaration(line.body, line.mode));
     if (line.mode === 'server') out.push(...checkDeferLoading(line.body, line.deferred || []));
-    out.push(...checkReplayInput(line.body?.input, { wireAdjacent: !!line.wire_adjacent, allowList: !!line.allow_list }));
+    out.push(...checkReplayInput(line.body?.input, { wireAdjacent: !!line.wire_adjacent, allowList: !!line.allow_list, stored: line.stored }));
   }
   return out;
 }
