@@ -1172,6 +1172,15 @@ impl SessionActor {
         }
         // Once per request build, outside the attempt loop. A retry must keep
         // strip-once's removals; re-projecting the raw input would put Reasoning back.
+        // #17 nit 1: the installed v2 user tail comes from the raw input's user items.
+        // Only the request is projected; bytes bound for the store stay raw.
+        let raw_user_tail = pending_switch.as_ref().map(|_| {
+            compact_input
+                .iter()
+                .filter(|item| matches!(item, ConversationItem::User(_)))
+                .cloned()
+                .collect::<Vec<_>>()
+        });
         if let Some(target) = pending_switch.as_ref() {
             compact_input = super::project_request_items(compact_input, target);
         }
@@ -1223,7 +1232,10 @@ impl SessionActor {
                         self.signals_handle()
                             .record_token_usage(usage.completion_tokens, usage.reasoning_tokens);
                     }
-                    build_codex_remote_compaction_v2_history(&request.items, result.compaction_item)
+                    build_codex_remote_compaction_v2_history(
+                        raw_user_tail.as_deref().unwrap_or(&request.items),
+                        result.compaction_item,
+                    )
                 });
             match result {
                 Ok(items) => {

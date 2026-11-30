@@ -815,6 +815,22 @@ async fn remote_v2_compaction_request_projected_when_armed() {
                     items_json(&installed).contains("opaque-compact"),
                     "strict={strict} installed v2 history is missing the server compaction item"
                 );
+                // #17 nit 1: the installed user tail is the raw store's user items, byte
+                // for byte. Only the request is projected; store-bound bytes stay raw.
+                let users = |items: &[ConversationItem]| {
+                    items_json(
+                        &items
+                            .iter()
+                            .filter(|item| matches!(item, ConversationItem::User(_)))
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                    )
+                };
+                assert_eq!(
+                    users(&installed),
+                    users(&fx.history),
+                    "strict={strict} installed v2 user tail differs from the raw store's user items"
+                );
                 assert!(
                     installed
                         .iter()
