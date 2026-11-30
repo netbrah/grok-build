@@ -75,25 +75,51 @@ export function checkByteIdentical(bodyText, baselineText) {
 }
 
 // ---- u3: replayed input ----------------------------------------------------
-export function checkReplayInput(input) {
+// Top-level keys measured in a 200 replay (harness-lab knowledge/openai/probes/out/
+// first-party/P1-mini/h_t2a_verbatim.req.json@0a8f2a5 input[2], input[3]); equal to
+// the Responses input-param schema (FORMAL-ANSWERS.md §2@b0a45ae6). Nested tools[]
+// entries pass through verbatim (that replay carried tools[0].output_schema: null).
+export const CALL_REPLAYABLE_KEYS = ['arguments', 'call_id', 'execution', 'id', 'status', 'type'];
+export const OUTPUT_REPLAYABLE_KEYS = ['call_id', 'execution', 'id', 'status', 'tools', 'type'];
+
+// opts.wireAdjacent: also require each server call to be immediately followed by
+//   its output (the pre-r2 rule; now an advisory query, see README).
+// opts.allowList: also require tsc/tso top-level keys within the measured sets.
+export function checkReplayInput(input, { wireAdjacent = false, allowList = false } = {}) {
   const out = [];
   if (!Array.isArray(input)) return out;
   // created_by 400s on tool_search_call, tool_search_output and function_call
-  // (harness-lab swarm/hosted-search-impl/HANDOFF-oai-harness.md:32-36), so every item is checked.
+  // (harness-lab swarm/hosted-search-impl/HANDOFF-oai-harness.md:32-36@0382e12), so every item is checked.
   input.forEach((it, i) => {
     if (!it || typeof it !== 'object') return;
     for (const k of RESPONSE_ONLY_KEYS)
       if (k in it) out.push(v('U3.ReplayStripsResponseOnly', `input[${i}].${k}`, 'response-only key replayed (measured 400, brief :20)'));
+    if (allowList && (typeOf(it) === TSC || typeOf(it) === TSO)) {
+      const allowed = typeOf(it) === TSC ? CALL_REPLAYABLE_KEYS : OUTPUT_REPLAYABLE_KEYS;
+      for (const k of Object.keys(it))
+        if (!allowed.includes(k)) out.push(v('U3.AllowListKeys', `input[${i}].${k}`, `key outside the ${typeOf(it)} input-param set`));
+    }
   });
-  // positional pairing of server items (null call_id)
+  // Wire pairing (Engineering Lead's decision, harness-lab PR #32; first-party
+  // probes swarm/hosted-search-impl/HANDOFF-oai-harness-u2u4.md:19-26@b3f06f4,
+  // n=1 each): each server call is matched with the next unpaired server output
+  // anywhere in the input, in either order. Kind and count are checked.
+  // U3.StorageOrder is the separate code-side rule: the tree pairs a call with
+  // the next server output LATER in history
+  // (grok-build xai-grok-sampling-types/src/conversation/tool_search.rs:2496-2511@f8d726a).
+  let open = 0; let calls = 0; let outsN = 0;
   input.forEach((it, i) => {
     if (typeOf(it) === TSC && isServer(it)) {
-      const n = input[i + 1];
-      if (!(typeOf(n) === TSO && isServer(n))) out.push(v('U3.PairingKept', `input[${i}]`, 'server tool_search_call not immediately followed by its server output'));
+      open++; calls++;
+      if (wireAdjacent) {
+        const n = input[i + 1];
+        if (!(typeOf(n) === TSO && isServer(n))) out.push(v('U3.WireAdjacent', `input[${i}]`, 'server call not immediately followed by its output'));
+      }
     }
     if (typeOf(it) === TSO && isServer(it)) {
-      const p = input[i - 1];
-      if (!(typeOf(p) === TSC && isServer(p))) out.push(v('U3.PairingKept', `input[${i}]`, 'server tool_search_output without the call before it'));
+      outsN++;
+      if (open === 0) out.push(v('U3.StorageOrder', `input[${i}]`, 'server tool_search_output before any open server call'));
+      else open--;
     }
     // a client-executed output must answer a client call with its call_id;
     // one that answers nothing while a server call precedes it is the harness
@@ -104,13 +130,27 @@ export function checkReplayInput(input) {
       if (!answersClient && serverBefore) out.push(v('U3.NoClientAnswerForServer', `input[${i}]`, 'client output with no client call, after a server call'));
     }
   });
-  // function_call namespace after a server discovery, and call/output pairing
-  let sawServerOutput = false;
+  if (calls !== outsN) out.push(v('U3.PairingKept', 'input', `${calls} server tool_search_call vs ${outsN} server tool_search_output`));
+  // namespace: only for a function_call whose name a server output in this input
+  // loaded (its tools[]); eager functions are exempt (FORMAL-ANSWERS.md@b0a45ae6
+  // "What I checked"). The measured 400 fires only while that output is present
+  // (HANDOFF-oai-harness.md:42-44@0382e12).
+  const loaded = new Set();
+  for (const it of input)
+    if (typeOf(it) === TSO && isServer(it))
+      for (const t of Array.isArray(it.tools) ? it.tools : []) if (t && t.name) loaded.add(t.name);
+  const loadedSoFar = new Set();
   input.forEach((it, i) => {
-    if (typeOf(it) === TSO && isServer(it)) sawServerOutput = true;
+    if (typeOf(it) === TSO && isServer(it))
+      for (const t of Array.isArray(it.tools) ? it.tools : []) if (t && t.name) loadedSoFar.add(t.name);
     if (typeOf(it) === 'function_call') {
-      if (sawServerOutput && (it.namespace === undefined || it.namespace === null || it.namespace === ''))
-        out.push(v('U3.NamespaceKept', `input[${i}]`, 'function_call after a server discovery lost namespace (measured 400, brief :21)'));
+      if (loaded.has(it.name) && (it.namespace === undefined || it.namespace === null || it.namespace === ''))
+        out.push(v('U3.NamespaceKept', `input[${i}]`, 'function_call loaded by a server tool_search_output lost namespace (measured 400, brief :21)'));
+      // code-side order: the loading output precedes the call (same exchange)
+      const fco = input.findIndex((x, j) => j > i && typeOf(x) === 'function_call_output' && x.call_id === it.call_id);
+      const span = input.slice(i + 1, fco < 0 ? input.length : fco);
+      if (!loadedSoFar.has(it.name) && span.some((x) => typeOf(x) === TSO && isServer(x) && (x.tools || []).some((t) => t && t.name === it.name)))
+        out.push(v('U3.StorageOrder', `input[${i}]`, 'function_call precedes the server output that loads it'));
       const outs = input.filter((x, j) => j > i && typeOf(x) === 'function_call_output' && x.call_id === it.call_id);
       if (outs.length !== 1) out.push(v('U3.PairingKept', `input[${i}]`, `function_call has ${outs.length} outputs`));
     }
@@ -157,7 +197,7 @@ export function checkLine(line) {
   if (line.wire === 'responses') {
     if (line.mode) out.push(...checkDeclaration(line.body, line.mode));
     if (line.mode === 'server') out.push(...checkDeferLoading(line.body, line.deferred || []));
-    out.push(...checkReplayInput(line.body?.input));
+    out.push(...checkReplayInput(line.body?.input, { wireAdjacent: !!line.wire_adjacent, allowList: !!line.allow_list }));
   }
   return out;
 }

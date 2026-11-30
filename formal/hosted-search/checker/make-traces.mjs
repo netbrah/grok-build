@@ -35,6 +35,16 @@ const write = (rel, header, lines) => {
   writeFileSync(p, [`// ${header}`, ...lines.map(line)].join('\n') + '\n');
 };
 
+const inj = { type: 'message', role: 'system', content: 'harness-injected row' };
+const eager = { type: 'function_call', call_id: 'call_0002', name: 'eager_fn', arguments: '{}' };
+const eagerOut = { type: 'function_call_output', call_id: 'call_0002', output: 'r' };
+const tsoNull = { ...tso, tools: [{ ...clone(fn), output_schema: null }] };
+write('traces/good-u3-f1-injected-row.jsonl', 'F-1 history: a harness row between the halves; order pairing PASS (wire_adjacent off)',
+  [{ ...turn2, body: req([user, tsc, inj, tso, fcall, fout]) }]);
+write('traces/good-u3-eager-after-server.jsonl', 'eager fc without namespace after a server output; scoped namespace rule PASS',
+  [{ ...turn2, body: req([user, tsc, tso, fcall, fout, eager, eagerOut]) }]);
+write('traces/good-u3-allow-list-nested-null.jsonl', 'measured key sets, nested output_schema:null passes the allow-list',
+  [{ ...turn2, allow_list: true, body: req([user, tsc, tsoNull, fcall, fout]) }]);
 write('traces/good-u2-u3-u4.jsonl', 'spec-shaped: server decl, replay stripped and paired, switch drops hosted pair', [pair, turn1, turn2, msgs]);
 
 const m = (name, rule, lines) => write(`mutants/${name}.jsonl`, `expect FAIL ${rule}`, lines);
@@ -43,7 +53,7 @@ m('m1-created-by-replayed', 'U3.ReplayStripsResponseOnly', [withInput([user, { .
 m('m13-created-by-on-function-call', 'U3.ReplayStripsResponseOnly', [withInput([user, tsc, tso, { ...fcall, created_by: 'server' }, fout])]);
 m('m2-namespace-missing', 'U3.NamespaceKept', [withInput([user, tsc, tso, (({ namespace, ...r }) => r)(fcall), fout])]);
 m('m3-server-output-skipped', 'U3.PairingKept', [withInput([user, tsc, fcall, fout])]);
-m('m4-fc-before-output', 'U3.PairingKept', [withInput([user, tsc, fcall, tso, fout])]);
+m('m4-fc-before-output', 'U3.StorageOrder', [withInput([user, tsc, fcall, tso, fout])]);
 m('m5-client-answer-for-server', 'U3.NoClientAnswerForServer', [withInput([user, tsc, tso, fcall, fout, { type: 'tool_search_output', execution: 'client', call_id: 'call_x', status: 'completed', tools: [] }])]);
 m('m6-server-decl-with-params', 'U2.ServerBare', [{ ...pair, server: req([user], [{ type: 'tool_search', execution: 'server', description: CLIENT_DECL.description, parameters: CLIENT_DECL.parameters }, clone(fn)]) }]);
 m('m7-defer-loading-dropped', 'U2.DeferLoadingKept', [{ ...turn1, body: req([user], [{ type: 'tool_search' }, (({ defer_loading, ...r }) => r)(fn)]) }]);
@@ -51,4 +61,7 @@ m('m8-client-row-changed', 'U2.OnlyDeclarationDiffers', [{ ...pair, client: req(
 m('m9-hosted-on-messages', 'U4.NoMixedSend', [{ wire: 'messages', body: { model: 'm', messages: [{ role: 'assistant', content: [clone(tsc), clone(tso)] }] } }]);
 m('m10-messages-hosted-on-responses', 'U4.NoMixedSend', [withInput([user, { type: 'server_tool_use', id: 'srvtoolu_1', name: 'tool_search_tool_bm25', input: { query: 'eta' } }, { type: 'tool_search_tool_result', tool_use_id: 'srvtoolu_1', content: {} }, fcall, fout])]);
 m('m11-half-pair-after-projection', 'U3.PairingKept', [withInput([user, tso, fcall, fout])]);
+m('m14-output-before-call', 'U3.StorageOrder', [withInput([user, tso, tsc, fcall, fout])]);
+m('m15-allow-list-extra-key', 'U3.AllowListKeys', [{ ...turn2, allow_list: true, body: req([user, { ...tsc, encrypted_content: 'x' }, tso, fcall, fout]) }]);
+m('m16-f1-history-under-wire-adjacent', 'U3.WireAdjacent', [{ ...turn2, wire_adjacent: true, body: req([user, tsc, inj, tso, fcall, fout]) }]);
 m('m12-double-declaration', 'U2.ExactlyOneDeclaration', [{ ...turn1, body: req([user], [{ type: 'tool_search' }, { type: 'tool_search' }, clone(fn)]) }]);

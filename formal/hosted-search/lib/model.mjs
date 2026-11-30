@@ -46,6 +46,7 @@ export const body = (tools, input = []) => ({ model: 'm', input, tools, store: f
 
 // ---- u3 ----------------------------------------------------------------------
 let seq = 0;
+export const INJECTED = { type: 'message', role: 'system', content: 'harness-injected row' };
 const hex = () => (++seq).toString(16).padStart(8, '0');
 // Provider response for one turn on a server row (brief :19). Shapes mirror spec/HostedReplay.tla.
 export function providerResponse(shape, fnName) {
@@ -56,7 +57,10 @@ export function providerResponse(shape, fnName) {
       tools: [{ type: 'function', name: fnName, defer_loading: true, parameters: { type: 'object', properties: {} } }] },
   ];
   const fc = () => ({ type: 'function_call', call_id: `call_${hex()}`, name: fnName, namespace: fnName, arguments: '{}', created_by: 'server' });
+  const eager = () => ({ type: 'function_call', call_id: `call_${hex()}`, name: 'eager_fn', arguments: '{}' });
   if (shape === 'search') return [...pair(), fc()];
+  if (shape === 'search_inj') { const [c, o] = pair(); return [c, INJECTED, o, fc()]; } // F-1 history
+  if (shape === 'search_eager') return [...pair(), fc(), eager()];
   return [...pair(), ...pair(), fc(), fc()]; // search2
 }
 
@@ -78,15 +82,23 @@ export function answer(items, mut = 'none') {
   return out;
 }
 
+const CALL_KEYS = ['arguments', 'call_id', 'execution', 'id', 'status', 'type'];
+const OUTPUT_KEYS = ['call_id', 'execution', 'id', 'status', 'tools', 'type'];
 export function replay(history, mut = 'none') {
   const enc = [];
   for (const it of history) {
     if (mut === 'skip_server_replay' && it.type === 'tool_search_output' && it.execution === 'server') continue;
-    const c = structuredClone(it);
+    let c = structuredClone(it);
     if (mut !== 'replay_created_by' && !(mut === 'strip_discovery_only' && c.type === 'function_call')) delete c.created_by; // every item (oai-harness :32-36)
+    // top-level allow-list for discovery items (FORMAL-ANSWERS §2); nested tools[] verbatim
+    const allow = c.type === 'tool_search_call' ? CALL_KEYS : c.type === 'tool_search_output' ? OUTPUT_KEYS : null;
+    if (allow && mut !== 'replay_created_by' && mut !== 'no_allow_list') c = Object.fromEntries(Object.entries(c).filter(([k]) => allow.includes(k)));
     if (mut === 'drop_namespace_replay' && c.type === 'function_call') delete c.namespace;
     enc.push(c);
   }
+  if (mut === 'misorder_replay')
+    for (let i = 0; i + 1 < enc.length; i++)
+      if (enc[i].type === 'tool_search_call' && enc[i + 1].type === 'tool_search_output') { [enc[i], enc[i + 1]] = [enc[i + 1], enc[i]]; i++; }
   if (mut === 'reorder_replay')
     for (let i = 0; i + 1 < enc.length; i++)
       if (enc[i].type === 'tool_search_output' && enc[i + 1].type === 'function_call') { [enc[i], enc[i + 1]] = [enc[i + 1], enc[i]]; i++; }
@@ -116,17 +128,24 @@ export function project(history, target, mut = 'none') {
   return history.filter((it) => {
     if (!foreign(it)) return true;
     if (mut === 'project_one_direction' && target === 'responses') return true;
+    if (mut === 'project_m_to_r_only' && target === 'messages') return true;
     if (mut === 'project_half_pair' && (it.type === 'tool_search_output' || it.type === 'tool_search_tool_result')) return true;
     return false;
   }).map((x) => structuredClone(x));
 }
 
-// Compaction: cut at a user boundary; prefix goes to the compactor, tail kept.
-export function compact(history, cutIdx, mut = 'none') {
-  const userCuts = [0, ...history.map((x, i) => (x.role === 'user' ? i : -1)).filter((i) => i > 0), history.length];
-  const cut = mut === 'cut_anywhere' ? cutIdx % (history.length + 1) : userCuts[cutIdx % userCuts.length];
+// Local compaction: the cut never splits a group (hosted pair, fc/fco, or a row
+// injected between halves). `grp` tags group members (set by the harness runner).
+export function compactLocal(history, cutIdx, mut = 'none') {
+  const ok = (c) => !history.some((a, i) => i < c && a.grp !== undefined && history.slice(c).some((b) => b.grp === a.grp));
+  const cuts = [...Array(history.length + 1).keys()].filter((c) => mut === 'cut_anywhere' || ok(c));
+  const cut = cuts[cutIdx % cuts.length];
   const keep = (it) => !(mut === 'compact_drops_hosted' && origin(it.type));
-  const req = history.slice(0, cut).filter(keep);
-  const tail = history.slice(cut).filter(keep);
-  return { req, history: [{ type: 'message', role: 'user', content: '[summary]' }, ...tail] };
+  return { req: history.slice(0, cut).filter(keep), history: [{ type: 'message', role: 'user', content: '[summary]', summary: true }, ...history.slice(cut).filter(keep)] };
+}
+// Remote Codex v2: whole history sent; result = genuine user tail + one compaction item
+// (grok-build xai-chat-state/src/compaction_utils.rs:1484-1505@f8d726a).
+export function compactRemote(history, mut = 'none') {
+  const keep = (it) => (it.role === 'user' && !it.summary) || (mut === 'remote_keeps_hosted' && origin(it.type));
+  return { req: history.slice(), history: [...history.filter(keep).map((x) => structuredClone(x)), { type: 'compaction', encrypted_content: 'opaque' }] };
 }

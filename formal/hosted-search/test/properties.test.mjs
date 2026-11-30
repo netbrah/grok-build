@@ -27,24 +27,24 @@ for (const mut of ['server_with_params', 'drop_defer_loading', 'double_declarati
 }
 
 // ---- u3 --------------------------------------------------------------------
-function runU3(shapes, mut) {
+function runU3(shapes, mut, opts = {}) {
   const hist = [];
   const violations = [];
   for (const s of shapes) {
     hist.push({ type: 'message', role: 'user', content: 'q' });
-    violations.push(...C.checkReplayInput(M.replay(hist, mut)));
+    violations.push(...C.checkReplayInput(M.replay(hist, mut), opts));
     const resp = M.ingest(M.providerResponse(s, 'lookup_eta'), mut);
     hist.push(...resp);
     if (s !== 'text') {
       hist.push(...M.answer(resp, mut));
-      violations.push(...C.checkReplayInput(M.replay(hist, mut)));
+      violations.push(...C.checkReplayInput(M.replay(hist, mut), opts));
     }
   }
   return violations;
 }
-const u3Prop = (mut) => fc.property(A.shapes, (shapes) => runU3(shapes, mut).length === 0);
-test('u3: replay strips created_by, keeps pairing and namespace, no client answer', () => {
-  assert.equal(holds(u3Prop('none')).failed, false);
+const u3Prop = (mut, opts) => fc.property(A.shapes, (shapes) => runU3(shapes, mut, opts).length === 0);
+test('u3: replay strips created_by (allow-list), keeps order pairing and namespace, no client answer', () => {
+  assert.equal(holds(u3Prop('none', { allowList: true })).failed, false);
 });
 const u3Mut = {
   replay_created_by: 'U3.ReplayStripsResponseOnly',
@@ -53,7 +53,7 @@ const u3Mut = {
   drop_namespace_replay: 'U3.NamespaceKept',
   drop_output_ingest: 'U3.PairingKept',
   skip_server_replay: 'U3.PairingKept',
-  reorder_replay: 'U3.PairingKept',
+  misorder_replay: 'U3.StorageOrder',
   client_answer: 'U3.NoClientAnswerForServer',
 };
 for (const [mut, rule] of Object.entries(u3Mut)) {
@@ -64,28 +64,63 @@ for (const [mut, rule] of Object.entries(u3Mut)) {
     assert.ok(rules.has(rule), `rules hit: ${[...rules]}`);
   });
 }
+test('u3: the F-1 injected-row history passes order pairing and fails only the advisory WireAdjacent', () => {
+  assert.deepEqual(runU3(['search_inj'], 'none'), []);
+  const rules = new Set(runU3(['search_inj'], 'none', { wireAdjacent: true }).map((x) => x.rule));
+  assert.deepEqual([...rules], ['U3.WireAdjacent']);
+});
+test('u3: swapped server halves pass wire pairing (EL, PR #32) and fail only the code-side U3.StorageOrder', () => {
+  const r = M.ingest(M.providerResponse('search', 'lookup_eta'));
+  const swapped = [{ type: 'message', role: 'user', content: 'q' }, r[1], r[0], r[2], ...M.answer(r)].map((x) => { const c = structuredClone(x); delete c.created_by; return c; });
+  const rules = new Set(C.checkReplayInput(swapped).map((x) => x.rule));
+  assert.deepEqual([...rules], ['U3.StorageOrder']);
+});
+test('u3: an eager function after a server output is not a namespace violation (r2 scoping)', () => {
+  assert.deepEqual(runU3(['search_eager'], 'none'), []);
+  // the pre-r2 unscoped rule would have flagged it: an fc without namespace after a server output exists
+  const sent = M.replay((() => { const r = M.ingest(M.providerResponse('search_eager', 'lookup_eta')); return [...r, ...M.answer(r)]; })());
+  const afterServer = sent.findIndex((x) => x.type === 'tool_search_output');
+  assert.ok(sent.some((x, i) => i > afterServer && x.type === 'function_call' && !x.namespace), 'false-positive witness present');
+});
+test('u3: allow-list strip keeps nested output_schema:null and the checker accepts it', () => {
+  const r = M.ingest(M.providerResponse('search', 'lookup_eta'));
+  r[1].tools[0].output_schema = null;
+  r[1].created_by = 'server';
+  const sent = M.replay([{ type: 'message', role: 'user', content: 'q' }, ...r, ...M.answer(r)]);
+  assert.equal(sent[2].tools[0].output_schema, null);
+  assert.deepEqual(C.checkReplayInput(sent, { allowList: true }), []);
+});
 
 // ---- u4 --------------------------------------------------------------------
 function runU4(ops, mut, startWire = 'responses') {
   let wire = startWire;
   let hist = [];
-  const born = new Set(); const gone = new Set(); const seen = new Set();
+  let g = 0;
+  const born = new Set(); const gone = new Set(); const seen = new Set(); const preRemote = new Set();
   const viol = [];
   const send = () => {
     viol.push(...C.checkNoMixedSend({ input: hist }, wire));
-    // pairing must survive projection and compaction (U4-c)
     viol.push(...C.checkReplayInput(M.replay(hist)).filter((x) => x.rule === 'U3.PairingKept'));
-    const ids = new Set(hist.map((x) => x.id || x.tool_use_id).filter(Boolean));
+    const ids = new Set(hist.map((x) => x.id).filter(Boolean));
     for (const id of born) if (!ids.has(id) && !gone.has(id) && !seen.has(id)) viol.push({ rule: 'U4.SurvivesCompaction', at: id });
+    for (const id of preRemote) if (ids.has(id)) viol.push({ rule: 'U4.NoRawAfterRemote', at: id });
   };
   for (const o of ops) {
     if (o.op === 'turn') {
       send();
       hist.push({ type: 'message', role: 'user', content: 'q' });
+      const grp = ++g;
       const items = !o.search ? [{ type: 'message', role: 'assistant', content: 'a' }]
-        : wire === 'responses' ? (() => { const r = M.providerResponse('search', 'f'); return [...r, ...M.answer(r)]; })()
-        : M.messagesSearchTurn('f');
-      for (const it of items) if (['tool_search_call', 'tool_search_output', 'server_tool_use'].includes(it.type)) born.add(it.id);
+        : wire === 'responses'
+          ? (() => { const r = M.ingest(M.providerResponse(o.inj ? 'search_inj' : 'search', 'f')); return [...r, ...M.answer(r)]; })()
+          : M.messagesSearchTurn('f');
+      for (const it of items) {
+        if (['tool_search_call', 'tool_search_output', 'server_tool_use', 'tool_search_tool_result'].includes(it.type)) {
+          if (!it.id) it.id = `tstr_${grp}`;
+          born.add(it.id);
+        }
+      }
+      if (o.search) for (const it of items) it.grp = grp;
       hist.push(...items);
     } else if (o.op === 'switch') {
       const target = wire === 'responses' ? 'messages' : 'responses';
@@ -93,8 +128,13 @@ function runU4(ops, mut, startWire = 'responses') {
       const keep = new Set(next.map((x) => x.id).filter(Boolean));
       for (const it of hist) if (it.id && born.has(it.id) && !keep.has(it.id)) gone.add(it.id);
       hist = next; wire = target;
-    } else {
-      const r = M.compact(hist, o.cut, mut);
+    } else if (o.op === 'compact' && o.remote && wire === 'responses') {
+      for (const it of hist) if (it.id && born.has(it.id)) preRemote.add(it.id);
+      const r = M.compactRemote(hist, mut);
+      for (const it of r.req) if (it.id && !(mut === 'compact_drops_hosted' && born.has(it.id))) seen.add(it.id);
+      hist = r.history;
+    } else if (o.op === 'compact') {
+      const r = M.compactLocal(hist, o.cut, mut);
       for (const it of r.req) if (it.id) seen.add(it.id);
       hist = r.history;
     }
@@ -103,14 +143,16 @@ function runU4(ops, mut, startWire = 'responses') {
   return viol;
 }
 const u4Prop = (mut) => fc.property(A.ops, fc.constantFrom('responses', 'messages'), (ops, w) => runU4(ops, mut, w).length === 0);
-test('u4: no mixed send, hosted items survive compaction, pairing survives projection', () => {
+test('u4: no mixed send, hosted items survive compaction (local and remote v2), pairing survives projection', () => {
   assert.equal(holds(u4Prop('none')).failed, false);
 });
 const u4Mut = {
   compact_drops_hosted: 'U4.SurvivesCompaction',
   cut_anywhere: 'U3.PairingKept',
   project_one_direction: 'U4.NoMixedSend',
+  project_m_to_r_only: 'U4.NoMixedSend',
   project_half_pair: 'U3.PairingKept',
+  remote_keeps_hosted: 'U4.NoRawAfterRemote',
   today_no_arm: 'U4.NoMixedSend',
 };
 for (const [mut, rule] of Object.entries(u4Mut)) {
