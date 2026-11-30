@@ -40,12 +40,9 @@ pub const SCHEMA_ONLY_ALLOWED: &[&str] = &[
     // Transport / routing — session-level config, not row curation.
     "agent_type",
     "api_base_url",
-    "base_url",
     "env_http_headers",
     "model_provider",
     "query_params",
-    // Session picker choices; baked window menus are a separate catalog extension.
-    "context_windows",
     // Sampling / session behavior — config.toml resolver level.
     "disable_parallel_tool_use",
     // Responses summary policy is an operator request override.
@@ -74,10 +71,9 @@ pub const SCHEMA_ONLY_ALLOWED: &[&str] = &[
     "notice",
     "show_model_fingerprint",
     "supported_in_api",
-    // F1 server tools / MCP (apex-ayl.115) — config-only surface.
+    // MCP tool-set bindings remain config-only.
     "mcp_servers",
     "mcp_toolset_server",
-    "server_tools",
     // Hosted tool search deferral (apex-waj.86, S3a) — the operator's per-row
     // list of tool NAMES to withhold (`defer_loading`) on the admitted route.
     // Probe-evidence driven: no model ships with tools pre-withheld, so it is
@@ -100,6 +96,10 @@ pub const CATALOG_REQUIRED_EXCLUDES: &[&str] = &[
     "context_window",
     "max_completion_tokens",
     "auth_scheme",
+    // Optional per-row menus and native transport settings.
+    "context_windows",
+    "base_url",
+    "server_tools",
 ];
 
 /// Outcome of a gate run: every drift error (empty = pass) + the derived

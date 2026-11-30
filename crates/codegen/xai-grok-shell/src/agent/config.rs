@@ -4819,8 +4819,8 @@ pub struct ModelVariant {
 /// CATALOG-BAKE-1 (apex-071, D2): map one embedded-catalog row (the
 /// enriched `xai-grok-models::DefaultModelEntry`) into a
 /// [`ModelEntryConfig`] for the Layer-1 base. Mirrors the pre-bake
-/// seed-row mapping: the endpoint's inference base URL fills `base_url`
-/// (the artifact is deployment-independent), the generated cap aliases
+/// seed-row mapping: endpoint defaults fill `base_url` unless the row pins
+/// its own native endpoint, and the generated cap aliases
 /// fold into the runtime caps (`max_input_tokens` -> `context_window`,
 /// `max_output_tokens` -> `max_completion_tokens`, values above u32::MAX
 /// dropped), and the feed provenance fields stay `None` — they are
@@ -4830,6 +4830,17 @@ pub(crate) fn entry_config_from_default_row(
     row: &crate::models::DefaultModelEntry,
     endpoints: &EndpointsConfig,
 ) -> ModelEntryConfig {
+    let scalar = row
+        .context_window
+        .or_else(|| row.max_input_tokens.and_then(NonZeroU64::new));
+    let (context_window, context_windows) =
+        context_window_choices(scalar, row.context_windows.as_deref().unwrap_or_default())
+            .unwrap_or_else(|| {
+                (
+                    NonZeroU64::new(200_000).expect("200000 is non-zero"),
+                    Vec::new(),
+                )
+            });
     ModelEntryConfig {
         id: row.id.clone(),
         model: row.model.clone(),
@@ -4838,14 +4849,17 @@ pub(crate) fn entry_config_from_default_row(
         strict_responses_input: row.strict_responses_input.unwrap_or(false),
         supports_search_tool: row.supports_search_tool.unwrap_or(false),
         use_responses_lite: row.use_responses_lite.unwrap_or(false),
-        base_url: endpoints.resolve_inference_base_url(),
-        api_base_url: Some(endpoints.xai_api_base_url.clone()),
+        base_url: row
+            .base_url
+            .clone()
+            .unwrap_or_else(|| endpoints.resolve_inference_base_url()),
+        api_base_url: row
+            .base_url
+            .is_none()
+            .then(|| endpoints.xai_api_base_url.clone()),
         name: row.name.clone(),
         description: row.description.clone(),
-        context_window: row
-            .context_window
-            .or_else(|| row.max_input_tokens.and_then(NonZeroU64::new))
-            .unwrap_or_else(|| NonZeroU64::new(200_000).expect("200000 is non-zero")),
+        context_window,
         feed_max_input_tokens: None,
         feed_max_output_tokens: None,
         feed_api_backend: None,
@@ -4894,17 +4908,16 @@ pub(crate) fn entry_config_from_default_row(
         // surface is config.toml).
         // MGW F5 (apex-ayl.114): same ruling for the two tool-control keys
         // (disable_parallel_tool_use / tools_cache_breakpoint).
-        // MGW F1 (apex-ayl.115): same ruling for the three server-tool keys
-        // (server_tools / mcp_servers / mcp_toolset_server).
+        // MCP server and tool-set bindings remain config-only.
         top_k: None,
         stop_sequences: None,
         disable_parallel_tool_use: None,
         tools_cache_breakpoint: None,
-        server_tools: None,
+        server_tools: row.server_tools.clone(),
         mcp_servers: None,
         mcp_toolset_server: None,
         notice: None,
-        context_windows: Vec::new(),
+        context_windows,
         max_request_bytes: None,
         reasoning_effort_server_default: false,
         reasoning_summary: None,
