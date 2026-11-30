@@ -40,6 +40,7 @@ write('traces/good-u2-u3-u4.jsonl', 'spec-shaped: server decl, replay stripped a
 const m = (name, rule, lines) => write(`mutants/${name}.jsonl`, `expect FAIL ${rule}`, lines);
 const withInput = (input) => ({ ...turn2, body: req(input) });
 m('m1-created-by-replayed', 'U3.ReplayStripsResponseOnly', [withInput([user, { ...tsc, created_by: 'server' }, tso, fcall, fout])]);
+m('m13-created-by-on-function-call', 'U3.ReplayStripsResponseOnly', [withInput([user, tsc, tso, { ...fcall, created_by: 'server' }, fout])]);
 m('m2-namespace-missing', 'U3.NamespaceKept', [withInput([user, tsc, tso, (({ namespace, ...r }) => r)(fcall), fout])]);
 m('m3-server-output-skipped', 'U3.PairingKept', [withInput([user, tsc, fcall, fout])]);
 m('m4-fc-before-output', 'U3.PairingKept', [withInput([user, tsc, fcall, tso, fout])]);
