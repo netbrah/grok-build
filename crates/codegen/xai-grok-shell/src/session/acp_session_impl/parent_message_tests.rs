@@ -982,7 +982,9 @@ async fn safe_point_slots_reject_past_named_cap() {
             ))
             .await;
             assert_eq!(
-                ActiveMessageAdmission::Rejected,
+                ActiveMessageAdmission::SteerSlotsFull {
+                    max_slots: super::MAX_PARENT_SAFE_POINT_SLOTS,
+                },
                 admission_response(await_with_timeout(response_rx).await)
             );
         }

@@ -300,6 +300,87 @@ pub mod native {
     }
 
     impl NativeCheckpoint {
+        fn qualification_for(
+            &self,
+            group: &NativeGroupRecord,
+            route: &xai_grok_sampling_types::conversation::projection::TargetRoute,
+            domain: &NativeReplayDomain,
+            unadmitted_boundary: xai_grok_sampling_types::conversation::projection::Boundary,
+        ) -> (
+            xai_grok_sampling_types::conversation::projection::DiscoveryOrigin,
+            NativeQualification,
+        ) {
+            use xai_grok_sampling_types::conversation::projection::DiscoveryOrigin;
+            let admitted = self.source.producing_bindings.iter().any(|binding| {
+                binding.origin_ref == group.origin_ref
+                    && binding
+                        .origin
+                        .get("status")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("Known")
+                    && binding.receipt.as_deref() == Some("offline-approved")
+            });
+            let shape = NativeReplayShape {
+                family: if group.family == "Messages" {
+                    NativeReplayFamily::MessagesServer
+                } else {
+                    NativeReplayFamily::ResponsesClient
+                },
+                keyless_server: group.keyless_server_fifo,
+                output_id_present: false,
+                completed: group.state == "Completed",
+                result_error: false,
+                referenced_members: 0,
+            };
+            let (boundary, owner_model_id, source, receipt) = if admitted {
+                (
+                    route.boundary(),
+                    Some(domain.model.clone()),
+                    Some(domain.clone()),
+                    Some(xai_grok_sampling_types::conversation::projection::NativeShapeReceipt {
+                        target: domain.clone(),
+                        shape: shape.clone(),
+                        receipt_id: "offline-approved".into(),
+                    }),
+                )
+            } else {
+                (unadmitted_boundary, None, None, None)
+            };
+            (
+                DiscoveryOrigin {
+                    boundary,
+                    owner_model_id,
+                },
+                NativeQualification {
+                    source,
+                    target: Some(domain.clone()),
+                    request: Some(domain.clone()),
+                    original_admission: route.admission(),
+                    shape,
+                    receipt,
+                    intact_membership: true,
+                    current_backing: false,
+                    faithful_identity: false,
+                },
+            )
+        }
+
+        pub(crate) fn qualified_group_actions(
+            &self,
+            request: &xai_grok_sampling_types::ConversationRequest,
+            route: &xai_grok_sampling_types::conversation::projection::TargetRoute,
+            domain: &NativeReplayDomain,
+        ) -> Result<Vec<xai_grok_sampling_types::conversation::projection::NativeHistoryAction>, NativeUnavailable>
+        {
+            let core = self.core_for_request(
+                request,
+                route,
+                domain,
+                &NativePendingContext::default(),
+            )?;
+            Ok(core.decision.groups.into_iter().map(|group| group.action).collect())
+        }
+
         fn core_for_request(
             &self,
             request: &xai_grok_sampling_types::ConversationRequest,
@@ -307,7 +388,6 @@ pub mod native {
             domain: &NativeReplayDomain,
             pending: &NativePendingContext,
         ) -> Result<NativeHistoryCore, NativeUnavailable> {
-            use xai_grok_sampling_types::conversation::projection::Boundary;
             let selected: Vec<_> = self
                 .source
                 .ordered_blocks
@@ -341,33 +421,11 @@ pub mod native {
                     prior_f: None,
                 },
                 |group| {
-                    (
-                        DiscoveryOrigin {
-                            boundary: Boundary::Vertex,
-                            owner_model_id: None,
-                        },
-                        NativeQualification {
-                            source: None,
-                            target: Some(domain.clone()),
-                            request: Some(domain.clone()),
-                            original_admission: route.admission(),
-                            shape: NativeReplayShape {
-                                family: if group.family == "Messages" {
-                                    NativeReplayFamily::MessagesServer
-                                } else {
-                                    NativeReplayFamily::ResponsesClient
-                                },
-                                keyless_server: group.keyless_server_fifo,
-                                output_id_present: false,
-                                completed: group.state == "Completed",
-                                result_error: false,
-                                referenced_members: 0,
-                            },
-                            receipt: None,
-                            intact_membership: true,
-                            current_backing: false,
-                            faithful_identity: false,
-                        },
+                    self.qualification_for(
+                        group,
+                        route,
+                        domain,
+                        xai_grok_sampling_types::conversation::projection::Boundary::Vertex,
                     )
                 },
             )
@@ -593,34 +651,7 @@ pub mod native {
                     prior_f: None,
                 },
                 |group| {
-                    (
-                        DiscoveryOrigin {
-                            boundary: route.boundary(),
-                            owner_model_id: None,
-                        },
-                        NativeQualification {
-                            source: None,
-                            target: Some(domain.clone()),
-                            request: Some(domain.clone()),
-                            original_admission: admission,
-                            shape: NativeReplayShape {
-                                family: if group.family == "Messages" {
-                                    NativeReplayFamily::MessagesServer
-                                } else {
-                                    NativeReplayFamily::ResponsesClient
-                                },
-                                keyless_server: group.keyless_server_fifo,
-                                output_id_present: false,
-                                completed: group.state == "Completed",
-                                result_error: false,
-                                referenced_members: 0,
-                            },
-                            receipt: None,
-                            intact_membership: true,
-                            current_backing: false,
-                            faithful_identity: false,
-                        },
-                    )
+                    previous.qualification_for(group, &route, &domain, route.boundary())
                 },
             )
             .map_err(|reason| reason.reason)?;
@@ -1534,6 +1565,32 @@ pub mod native {
         }
     }
 
+    pub(crate) fn approved_receipt_id(receipt: &str) -> Result<(), NativeUnavailable> {
+        // Offline catalog entry. A nonempty id is not approval.
+        if receipt != "offline-approved" {
+            return Err(NativeUnavailable::InvalidReference);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn known_producing_origin(origin: &serde_json::Value) -> Result<(), NativeUnavailable> {
+        let object = origin.as_object().ok_or(NativeUnavailable::InvalidReference)?;
+        if object.len() != 5 {
+            return Err(NativeUnavailable::InvalidReference);
+        }
+        if object.get("status").and_then(serde_json::Value::as_str) != Some("Known")
+            || object.get("version").and_then(serde_json::Value::as_i64) != Some(1)
+        {
+            return Err(NativeUnavailable::InvalidReference);
+        }
+        for key in ["backend", "model", "endpoint_path"] {
+            if object.get(key).and_then(serde_json::Value::as_str).is_none_or(str::is_empty) {
+                return Err(NativeUnavailable::InvalidReference);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) struct NativeActorLease {
         pub capability: NativeCaptureLease,
         pub pending: Vec<Arc<NativeAttemptEvidence>>,
@@ -1543,6 +1600,8 @@ pub mod native {
         pub publication: NativePrimaryPublication,
         pub primary_pending: Option<NativePrimaryPending>,
         pub primary_decision: Option<NativePrimaryDecision>,
+        pub origin: Option<serde_json::Value>,
+        pub receipt: Option<String>,
     }
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum NativePrimaryPublication {
@@ -3127,6 +3186,8 @@ pub mod native {
                 items,
                 inputs,
                 NativePrimaryPublication::Legacy,
+                None,
+                None,
             )
         }
 
@@ -3137,6 +3198,8 @@ pub mod native {
             items: &[ConversationItem],
             inputs: Option<&NativeEligibleInputs>,
             publication: NativePrimaryPublication,
+            origin: Option<&serde_json::Value>,
+            receipt: Option<&str>,
         ) -> Result<Self, NativeUnavailable> {
             let generation = previous
                 .map_or(0, |p| p.record.generation)
@@ -3290,9 +3353,25 @@ pub mod native {
             };
             let old_link_count = active.view_links.len();
             let old_accounting_count = ledger.accounting.len();
-            let origin = serde_json::json!({"status":"Unknown","reason":"producing identity unavailable before U3"});
-            let descriptor =
-                serde_json::json!({"request":lease.request(),"generation":null,"origin":origin});
+            let stored_origin = match origin {
+                Some(origin) => {
+                    known_producing_origin(origin)?;
+                    origin.clone()
+                }
+                None => serde_json::json!({"status":"Unknown","reason":"producing identity unavailable before U3"}),
+            };
+            let binding_generation = origin.map(|_| lease.ordinal());
+            let stored_receipt = match receipt {
+                Some(receipt) => {
+                    approved_receipt_id(receipt)?;
+                    Some(receipt.to_owned())
+                }
+                None => None,
+            };
+            let mut descriptor = serde_json::json!({"request":lease.request(),"generation":binding_generation,"origin":stored_origin.clone()});
+            if let Some(receipt) = &stored_receipt {
+                descriptor["receipt_id"] = serde_json::json!(receipt);
+            }
             let origin_ref = add_json(
                 &mut blobs,
                 &mut blob_kinds,
@@ -3307,8 +3386,9 @@ pub mod native {
             {
                 source.producing_bindings.push(NativeProducingBinding {
                     request: lease.request().into(),
-                    generation: None,
-                    origin,
+                    generation: binding_generation,
+                    origin: stored_origin,
+                    receipt: stored_receipt,
                     origin_ref: origin_ref.clone(),
                 });
             }
@@ -4206,16 +4286,20 @@ pub mod native {
                 let descriptor: serde_json::Value =
                     serde_json::from_slice(value(&binding.origin_ref)?)
                         .map_err(|_| NativeUnavailable::InvalidReference)?;
-                if descriptor
-                    != serde_json::json!({"request":binding.request,"generation":binding.generation,"origin":binding.origin})
-                    || binding.generation.is_none()
-                        && binding
-                            .origin
-                            .get("status")
-                            .and_then(serde_json::Value::as_str)
-                            != Some("Unknown")
-                {
+                let mut expected = serde_json::json!({"request":binding.request,"generation":binding.generation,"origin":binding.origin});
+                if let Some(receipt) = &binding.receipt {
+                    approved_receipt_id(receipt)?;
+                    expected["receipt_id"] = serde_json::json!(receipt);
+                }
+                if descriptor != expected {
                     return Err(NativeUnavailable::InvalidReference);
+                }
+                match binding.origin.get("status").and_then(serde_json::Value::as_str) {
+                    Some("Unknown") if binding.generation.is_none() => {}
+                    Some("Known") if binding.generation.is_some() => {
+                        known_producing_origin(&binding.origin)?;
+                    }
+                    _ => return Err(NativeUnavailable::InvalidReference),
                 }
             }
             let source_member = |coordinate: &NativeSourceCoordinate| -> Result<&NativeRawBlock, NativeUnavailable> {
@@ -4862,6 +4946,8 @@ pub mod native {
                 items,
                 inputs,
                 NativePrimaryPublication::Deferred,
+                None,
+                None,
             )?;
             let pending = candidate
                 .pending_primary(&probe, std::slice::from_ref(&accepted), items)?

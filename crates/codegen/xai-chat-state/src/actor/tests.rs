@@ -7888,6 +7888,247 @@ async fn persisted_versioned_native_record() {
     assert_eq!(stored.ledger.usage[0].observed["output_tokens"], 0);
 }
 
+fn known_origin(backend: &str) -> serde_json::Value {
+    serde_json::json!({
+        "status": "Known",
+        "version": 1,
+        "backend": backend,
+        "model": "test-model",
+        "endpoint_path": "/v1/messages",
+    })
+}
+
+#[tokio::test]
+async fn known_producing_origin_is_retained_on_readback() {
+    let mut h = TestHarness::new();
+    let raw = serde_json::json!({
+        "type":"server_tool_use","id":"srvtoolu_known_origin","name":"tool_search_tool_regex",
+        "input":{"query":"account"}
+    });
+    let item = xai_grok_sampling_types::tool_search::ToolSearchItem::from_wire(raw.clone()).unwrap();
+    let output = ConversationItem::Discovery { item };
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let lease = h
+        .handle
+        .begin_native_capture("mock".into(), "known-origin".into(), 1)
+        .await
+        .unwrap();
+    let ordinal = lease.ordinal();
+    let forged = serde_json::json!({"status":"Known","version":1,"backend":"messages"});
+    assert!(
+        h.handle
+            .admit_producing_origin("known-origin".into(), lease.clone(), forged)
+            .await
+            .is_err(),
+        "an incomplete origin is refused"
+    );
+    h.handle
+        .admit_producing_origin("known-origin".into(), lease.clone(), known_origin("messages"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        h.handle
+            .admit_producing_origin("known-origin".into(), lease.clone(), known_origin("other"))
+            .await,
+        Err(NativeUnavailable::ConflictingObservation)
+    ));
+    let captured = NativeAttemptEvidence {
+        attempt: 1, admitted: true, response_started: true,
+        provider_response_id: Some(serde_json::json!("msg_known_origin")), source_stop_reason: Some("end_turn".into()),
+        stream_complete: true, status: NativeResponseStatus::Accepted,
+        blocks: vec![NativeCapturedBlock {
+            wire_index: 0, arrival_ordinal: 0, raw: raw.to_string(), partial_json: None, state: NativeBlockState::ClosedFaithful,
+        }],
+        usage: std::collections::BTreeMap::from([("input_tokens".into(), serde_json::json!(10)), ("output_tokens".into(), serde_json::json!(0))]),
+        messages_metadata: NativeMessagesCapture::CompatibilityUnrecorded,
+        latency_ms: Some(1), http_dispatches: 1, observed_bytes: 100, failed_block: None,
+        view_roles: vec![Some((0, "Discovery".into()))],
+        view_digests: vec![crate::persistence::native::history_boundary(std::slice::from_ref(&output)).unwrap().digest],
+    };
+    h.handle
+        .append_native_evidence(
+            "known-origin".into(),
+            lease,
+            NativeEvidenceEvent::Attempt(std::sync::Arc::new(captured)),
+        )
+        .await
+        .unwrap();
+    h.handle.push_model_output(output);
+    h.handle.get_conversation().await;
+    let stored = h.handle.read_native_history().await.unwrap().checkpoint.unwrap();
+    let binding = &stored.source.producing_bindings[0];
+    assert_eq!(binding.origin["status"], "Known");
+    assert_eq!(binding.origin["backend"], "messages");
+    assert_eq!(binding.origin["version"], 1);
+    assert_eq!(binding.generation, Some(ordinal));
+}
+
+#[tokio::test]
+async fn approved_receipt_is_retained_on_readback() {
+    let h = TestHarness::new();
+    let raw = serde_json::json!({
+        "type":"server_tool_use","id":"srvtoolu_receipt","name":"tool_search_tool_regex",
+        "input":{"query":"account"}
+    });
+    let item = xai_grok_sampling_types::tool_search::ToolSearchItem::from_wire(raw.clone()).unwrap();
+    let output = ConversationItem::Discovery { item };
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let lease = h
+        .handle
+        .begin_native_capture("mock".into(), "receipt-ingress".into(), 1)
+        .await
+        .unwrap();
+    assert!(
+        h.handle
+            .admit_qualification_receipt("receipt-ingress".into(), lease.clone(), "positive".into())
+            .await
+            .is_err(),
+        "a nonempty id is not approval"
+    );
+    h.handle
+        .admit_qualification_receipt(
+            "receipt-ingress".into(),
+            lease.clone(),
+            "offline-approved".into(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        h.handle
+            .admit_qualification_receipt(
+                "receipt-ingress".into(),
+                lease.clone(),
+                "offline-approved".into(),
+            )
+            .await,
+        Err(NativeUnavailable::ConflictingObservation)
+    ));
+    let captured = NativeAttemptEvidence {
+        attempt: 1, admitted: true, response_started: true,
+        provider_response_id: Some(serde_json::json!("msg_receipt")), source_stop_reason: Some("end_turn".into()),
+        stream_complete: true, status: NativeResponseStatus::Accepted,
+        blocks: vec![NativeCapturedBlock {
+            wire_index: 0, arrival_ordinal: 0, raw: raw.to_string(), partial_json: None, state: NativeBlockState::ClosedFaithful,
+        }],
+        usage: std::collections::BTreeMap::from([("input_tokens".into(), serde_json::json!(10))]),
+        messages_metadata: NativeMessagesCapture::CompatibilityUnrecorded,
+        latency_ms: Some(1), http_dispatches: 1, observed_bytes: 100, failed_block: None,
+        view_roles: vec![Some((0, "Discovery".into()))],
+        view_digests: vec![crate::persistence::native::history_boundary(std::slice::from_ref(&output)).unwrap().digest],
+    };
+    h.handle
+        .append_native_evidence(
+            "receipt-ingress".into(),
+            lease,
+            NativeEvidenceEvent::Attempt(std::sync::Arc::new(captured)),
+        )
+        .await
+        .unwrap();
+    h.handle.push_model_output(output);
+    h.handle.get_conversation().await;
+    let stored = h.handle.read_native_history().await.unwrap().checkpoint.unwrap();
+    assert_eq!(
+        stored.source.producing_bindings[0].receipt.as_deref(),
+        Some("offline-approved")
+    );
+    assert_eq!(stored.source.producing_bindings[0].origin["status"], "Unknown");
+}
+
+fn keep_route() -> (
+    xai_grok_sampling_types::conversation::projection::TargetRoute,
+    xai_grok_sampling_types::conversation::projection::NativeReplayDomain,
+) {
+    use xai_grok_sampling_types::conversation::projection::{
+        Boundary, NativeReplayDialect, NativeReplayDomain, TargetRoute,
+    };
+    use xai_grok_sampling_types::{ApiBackend, SearchAdmission};
+    let admission = SearchAdmission {
+        supports_search_tool: true,
+        has_searchable_tools: true,
+    };
+    let route = TargetRoute::new(ApiBackend::Messages, Boundary::Vertex, admission);
+    let domain = NativeReplayDomain {
+        backend: ApiBackend::Messages,
+        dialect: NativeReplayDialect::Messages,
+        model: "vertex-row".into(),
+        row: "vertex-row".into(),
+        provider: "offline".into(),
+        deployment: "local".into(),
+        deployment_revision: "1".into(),
+        endpoint: "http://127.0.0.1/v1/messages".into(),
+        principal: "offline".into(),
+    };
+    (route, domain)
+}
+
+async fn capture_completed_group(h: &TestHarness, request: &str, admit: bool) -> std::sync::Arc<crate::persistence::native::NativeCheckpoint> {
+    let call = serde_json::json!({
+        "type":"server_tool_use","id":"srvtoolu_keep","name":"tool_search_tool_regex",
+        "input":{"query":"account"}
+    });
+    let result = serde_json::json!({
+        "type":"tool_search_tool_result","tool_use_id":"srvtoolu_keep",
+        "content":{"type":"tool_search_tool_search_result","tool_references":[]}
+    });
+    let call_item = xai_grok_sampling_types::tool_search::ToolSearchItem::from_wire(call.clone()).unwrap();
+    let result_item = xai_grok_sampling_types::tool_search::ToolSearchItem::from_wire(result.clone()).unwrap();
+    let call_output = ConversationItem::Discovery { item: call_item };
+    let result_output = ConversationItem::Discovery { item: result_item };
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let lease = h.handle.begin_native_capture("mock".into(), request.into(), 1).await.unwrap();
+    if admit {
+        h.handle
+            .admit_producing_origin(request.into(), lease.clone(), known_origin("messages"))
+            .await
+            .unwrap();
+        h.handle
+            .admit_qualification_receipt(request.into(), lease.clone(), "offline-approved".into())
+            .await
+            .unwrap();
+    }
+    let captured = NativeAttemptEvidence {
+        attempt: 1, admitted: true, response_started: true,
+        provider_response_id: Some(serde_json::json!("msg_keep")), source_stop_reason: Some("end_turn".into()),
+        stream_complete: true, status: NativeResponseStatus::Accepted,
+        blocks: vec![
+            NativeCapturedBlock { wire_index: 0, arrival_ordinal: 0, raw: call.to_string(), partial_json: None, state: NativeBlockState::ClosedFaithful },
+            NativeCapturedBlock { wire_index: 1, arrival_ordinal: 1, raw: result.to_string(), partial_json: None, state: NativeBlockState::ClosedFaithful },
+        ],
+        usage: std::collections::BTreeMap::from([("input_tokens".into(), serde_json::json!(10))]),
+        messages_metadata: NativeMessagesCapture::CompatibilityUnrecorded,
+        latency_ms: Some(1), http_dispatches: 1, observed_bytes: 180, failed_block: None,
+        view_roles: vec![Some((0, "Discovery".into())), Some((1, "Discovery".into()))],
+        view_digests: vec![
+            crate::persistence::native::history_boundary(std::slice::from_ref(&call_output)).unwrap().digest,
+            crate::persistence::native::history_boundary(std::slice::from_ref(&result_output)).unwrap().digest,
+        ],
+    };
+    h.handle.append_native_evidence(request.into(), lease, NativeEvidenceEvent::Attempt(std::sync::Arc::new(captured))).await.unwrap();
+    h.handle.push_model_output(call_output);
+    h.handle.push_model_output(result_output);
+    h.handle.get_conversation().await;
+    h.handle.read_native_history().await.unwrap().checkpoint.unwrap()
+}
+
+#[tokio::test]
+async fn admitted_completed_group_keeps_on_replay() {
+    use xai_grok_sampling_types::conversation::projection::NativeHistoryAction;
+    let (route, domain) = keep_route();
+    let request = xai_grok_sampling_types::ConversationRequest::default();
+    let admitted = capture_completed_group(&TestHarness::new(), "keep-admitted", true).await;
+    let actions = admitted.qualified_group_actions(&request, &route, &domain).unwrap();
+    assert!(
+        actions.contains(&NativeHistoryAction::Keep),
+        "an admitted completed group keeps, actions={actions:?}"
+    );
+    let plain = capture_completed_group(&TestHarness::new(), "keep-plain", false).await;
+    let plain_actions = plain.qualified_group_actions(&request, &route, &domain).unwrap();
+    assert!(
+        !plain_actions.contains(&NativeHistoryAction::Keep),
+        "a group without origin and receipt does not keep, actions={plain_actions:?}"
+    );
+}
+
 fn u2_native_attempt(
     attempt: u64,
     payload: String,
@@ -9914,6 +10155,7 @@ fn native_identity_links_reject_invalid_coordinates_and_charge_each_member() {
                     request: "foreign-request".into(),
                     generation: None,
                     origin: descriptor["origin"].clone(),
+                    receipt: None,
                     origin_ref: reference.clone(),
                 });
                 snapshot["binding"] = serde_json::to_value(reference).unwrap();
@@ -10518,6 +10760,8 @@ fn u5a_primary_capacity_controls() {
                 &[],
                 inputs.as_deref(),
                 NativePrimaryPublication::Deferred,
+                None,
+                None,
             )
             .unwrap();
             assert!(pending.active.view_links.is_empty());
@@ -10601,6 +10845,8 @@ fn u5a_primary_capacity_controls() {
                     &[],
                     inputs.as_deref(),
                     NativePrimaryPublication::Deferred,
+                    None,
+                    None,
                 );
                 assert_eq!(
                     result.is_ok(),
@@ -11912,6 +12158,8 @@ fn s3l_base(
         &[],
         None,
         S3lPublication::Legacy,
+        None,
+        None,
     )
     .unwrap();
     let mut items = s3l_output_items(&attempt);
@@ -11945,6 +12193,8 @@ fn s3l_capture(
         items,
         None,
         publication,
+        None,
+        None,
     )
 }
 
@@ -12117,6 +12367,8 @@ fn native_capture_joins_continuation_result_to_live_group() {
             &[],
             None,
             Deferred,
+            None,
+            None,
         )
         .unwrap();
         let intent = pending
@@ -12150,6 +12402,8 @@ fn native_capture_joins_continuation_result_to_live_group() {
             &[],
             None,
             Legacy,
+            None,
+            None,
         )
         .unwrap();
         s3l_no_join(&empty, &result, &prior, "r2", "C-1 (f) no call");
@@ -12284,6 +12538,8 @@ fn native_continuation_join_preflight_matches_capture_at_last_fit() {
         &[],
         None,
         Legacy,
+        None,
+        None,
     )
     .unwrap();
     let (_, items, call) = s3l_base(S3lProfile::Observed, &["c1"]);

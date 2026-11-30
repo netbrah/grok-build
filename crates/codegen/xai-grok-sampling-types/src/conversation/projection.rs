@@ -1291,6 +1291,28 @@ fn native_policy_backing(
     Ok(backed)
 }
 
+/// Send-only neutral text for one native discovery. Auxiliary callers use this
+/// instead of the query summary, and it does not write a durable disposition.
+pub fn send_only_neutral_text(raw: &serde_json::Value) -> String {
+    let kind = match raw.get("type").and_then(serde_json::Value::as_str) {
+        Some("tool_search_tool_result" | "tool_search_output") => {
+            super::native_search_history::NativeNeutralKind::Result
+        }
+        _ => super::native_search_history::NativeNeutralKind::Call,
+    };
+    let count = raw
+        .pointer("/content/tool_references")
+        .or_else(|| raw.get("tools"))
+        .and_then(serde_json::Value::as_array)
+        .map(|items| items.len() as u64);
+    native_render_neutral(
+        kind,
+        super::native_search_history::NativeNeutralStatus::Completed,
+        count,
+    )
+    .text
+}
+
 fn native_render_neutral(
     kind: super::native_search_history::NativeNeutralKind,
     status: super::native_search_history::NativeNeutralStatus,
@@ -1667,6 +1689,11 @@ pub(super) fn prepare_native_history_reproject(
                 .primary
                 .iter()
                 .all(|member| member.2.faithful_identity);
+            if let Some(receipt) = qualified.receipt.as_mut() {
+                if receipt.receipt_id == "offline-approved" {
+                    receipt.shape = qualified.shape.clone();
+                }
+            }
             let tier = discovery_tier(target_model_id, target, &origin, &qualified);
             let policy = match tier {
                 DiscoveryTier::Keep => NativeHistoryAction::Keep,
