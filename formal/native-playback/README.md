@@ -88,8 +88,20 @@ pass counts are exact; counts on a violation vary by a few states between runs (
 - R8 `"t4pp"` = t4'' (shared forward skip-None owner `SOwner`; on a Claude request suppress a non-Claude owner or a signed block with no Some owner). `"item3"` = forward-unchanged comparison. `"t4p"` = t4' (withdrawn, flagged). `"t4ppb"` = owner from the item's own response only (~ add.5's optional narrowing, needs øp).
 - generator: `LEGACY TRUE, DOOM FALSE` = add.2 (legacy no-model_id records only). `DOOM TRUE` = r14 generator, rows tagged `FLAGGEDr14`.
 - `NFC_R15` reads the owner with today's encoder rule; `NFC_R15H` reads it with t4'''s helper. `cc=True` rows use MODELS = CLAUDE = {c1,c2} to isolate carve-out B.
-- PROV400: foreign-provider ciphertext on the wire counts a 400 (`errs`). Messages: family 2 drops all Reasoning (`wipes`), once. Responses: enc arm strips the payload, retries, store untouched, repeats on every send. family 3 (non-rs id, second 400) is not modelled.
+- PROV400: foreign-provider ciphertext on the wire counts a 400 (`errs`). Messages: family 2 drops all Reasoning (`wipes`), once. Responses: enc arm strips the payload, retries, store untouched, repeats on every send. family 3 (non-rs id, second 400): see FOR-8 round 2.
 - receipts `logs/summary-for8-P{1,2,3,4,5old}.tsv`, `logs/summary-for8-FL.tsv`; traces `python3 checker/fc-trace.py logs/<row>.log`.
 - `spec/expect.tsv` is a regression baseline (observed verdicts), not a spec.
 - run: `./gen-cfgs.py && ./run-list.sh <tag> 'FC_p2_*'` (one cfg at a time, -Xmx1000m, 1 worker), then `./check-expect.sh logs/summary-<tag>.tsv`.
 - `W_Hook` rows are insensitive (ProjFacts is all-FALSE when a hook strips only foreign items). the policy rows show the hook works by differential: same space, `switch` violates, `nextP` passes.
+
+## FOR-8 round 2: add.5 narrowing, family 3, marker @3fa7e079, gap A
+
+- sources: add.5 `HANDOFF-apex-harness.md:618-711@b032844` (narrowing :648; n4 :650, n5 :651, n6 :652, t5b :658). øp ruling `knowledge/lead/sitrep.md:59@eb4f0ff` (10:05 ET): legacy hole accepted, n5 not taken, gap A a review blocker. marker code `feat/h1-project@3fa7e079` (read with git show only).
+- `spec/OwnerHelper.tla`: the owner helper over positional histories (U, TR, S, A(m), R, D). RULE fwd / narrow (add.5) / prevbuf / stalebuf (mutants) / today; SLUG t5b / bug0937 / f8. invariants N1-N6, T5b, O2; T5bCross is an observation. n5 rows stay as "not taken (øp)". rows `OH_*`.
+- `OWNERFIX "narrow"` + `R8 "t4ppb"` = add.5 narrowing in the encoder and projection (owner = the item's own response's Some assistant; unresolved = foreign). rows `FC_q1_*` (narrow vs proxy).
+- `FAM3 TRUE` = family 3 on a lenient Responses row: any Claude-minted item carries a non-rs id even with ciphertext stripped -> one more 400, every Reasoning dropped and stored (`drops3`). baked codex rows are strict, so family 3 is off there.
+- `PEND "impl"` = the 3fa7e079 marker: persisted presence file plus in-memory mirror; armed by a mid-turn switch; consumed before the main build; cleared on idle projection; survives crash and same-model resume; side calls build without the hook. rows `FC_q3_*`.
+- gap A: `dur` is the stored copy. `PFAIL TRUE` lets one send-path projection end in ok (Applied/NoMatch), wf (WriteFailed: memory stripped, store not) or au (ActorUnavailable: nothing). `CLEARALL TRUE` = as implemented (clear on every outcome); FALSE = clear on ok only. one failure per run (`fails` budget 1). crash and resume reload `dur`. rows `FC_qa_*_implI_*`, `FC_qa_*_implII_*`.
+- `SIDEHOOK TRUE` (OPTIONAL, not in code): a side call with the marker set builds from a projected copy, no store write. rows `FC_qa_*_OPTsidehook_*`.
+- receipts `logs/summary-r2-{Q1oh,Q1,Q3,QA,reg,Q13final}.tsv`. `check-expect.sh` counts a constant invariant reported "is equal to FALSE" as violated.
+- accepted residue (øp 10:05, sitrep.md:59@eb4f0ff): the no-switch legacy hole, rows `FC_p2_leg_t4pp_h1__*` (third column in `spec/expect.tsv`). n5 dropped (not taken).

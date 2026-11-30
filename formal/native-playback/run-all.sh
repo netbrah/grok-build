@@ -12,7 +12,7 @@ for cfg in cfg/$pat.cfg cfg-reuse/$pat.cfg ${PENDING:+cfg-pending/$pat.cfg}; do
   case $name in
     SHR_*) tla=StaleHistoryRetry ;; SA_*) tla=SiteAgreement ;; NP_*) tla=NativePlayback ;;
     SR_f1_*) tla=StripRetry ;; SR_f2_*) tla=ReplayCutover ;; TR_*) tla=$name ;;
-    RT_*) tla=R23Turn ;; FL_*) tla=FormLatch ;; FC_*) tla=CipherSwitch ;;
+    RT_*) tla=R23Turn ;; FL_*) tla=FormLatch ;; FC_*) tla=CipherSwitch ;; OH_*) tla=OwnerHelper ;;
     *) echo "unknown $name" >&2; continue ;;
   esac
   ( cd spec && timeout 600 java ${JOPTS:-} -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -deadlock -workers ${WORKERS:-4} -noGenerateSpecTE \

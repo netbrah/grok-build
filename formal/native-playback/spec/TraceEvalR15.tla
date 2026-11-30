@@ -13,11 +13,11 @@ CS(cv, ep, w, h) == INSTANCE CipherSwitch WITH MODELS <- {"c1", "c2", "g1"}, CLA
    AZ <- {"g1"}, H1 <- TRUE, H2 <- "off", R8 <- "off", DOOM <- TRUE, PRE <- TRUE, AZKEEP <- FALSE,
    MUT <- "none", OWNERFIX <- FIX, POLICY <- "switch", PEND <- "mem", CRASH <- FALSE, SIDE <- FALSE,
    LEGACY <- FALSE, GATE <- FALSE, PINCASE <- "untagged", PROV400 <- FALSE, P5INIT <- FALSE,
-   NEUT <- FALSE, INITCASE <- "none",
+   NEUT <- FALSE, INITCASE <- "none", FAM3 <- FALSE, PFAIL <- FALSE, CLEARALL <- TRUE, SIDEHOOK <- FALSE,
    MaxItems <- 3, MaxSends <- 4, MaxSwitch <- 3,
    cur <- cv, inTurn <- TRUE, hist <- h, epoch <- ep, lastAct <- "send", wire <- w, sends <- 1,
    switches <- 1, resumes <- 0, didWork <- FALSE, pend <- FALSE, projFor <- cv, pj <- NoPj,
-   errs <- 0, wipes <- 0
+   errs <- 0, wipes <- 0, drops3 <- 0, dur <- h, fails <- 0
 \* len 5, state 5: MidSwitch c1->c2 then Send; wire = c1/c1+ct (pre), epoch unproj
 W5 == <<Wi("c1", "c1", TRUE, TRUE)>>
 H5 == <<It("c1", "c1", TRUE, TRUE)>>

@@ -124,7 +124,7 @@ FCI = ["NoForeignCiphertextAfterProjectedSwitch", "NFC_AnySwitch", "NFC_Scoped",
        "O1_OrphanStripped", "O2_T0Kept", "O3_GateNotBypassed"]
 def fc(tag, h1="FALSE", h2="off", r8="off", doom="TRUE", pre="TRUE", az=False, mut="none", invs=FCI,
        fix="skip", pol="switch", pend="mem", crash="FALSE", side="FALSE", legacy="FALSE", gate="FALSE",
-       pins="untagged", p400="FALSE", p5="FALSE", msw=3, neut="FALSE", ic="none", ms=4, cc=False):
+       pins="untagged", p400="FALSE", p5="FALSE", msw=3, neut="FALSE", ic="none", ms=4, cc=False, fam3="FALSE", pfail="FALSE", clearall="TRUE", sidehook="FALSE"):
     models, claude, azs = ('{"c1", "g1", "g2"}', '{"c1"}', '{"g1", "g2"}') if az else ('{"c1", "c2", "g1"}', '{"c1", "c2"}', '{"g1"}')
     if cc: models, claude, azs = '{"c1", "c2"}', '{"c1", "c2"}', '{}'  # Claude-only: isolates carve-out B
     for inv in invs:
@@ -132,7 +132,7 @@ def fc(tag, h1="FALSE", h2="off", r8="off", doom="TRUE", pre="TRUE", az=False, m
           ("R8", f'"{r8}"'), ("DOOM", doom), ("PRE", pre), ("AZKEEP", "TRUE" if az else "FALSE"),
           ("MUT", f'"{mut}"'), ("OWNERFIX", f'"{fix}"'), ("POLICY", f'"{pol}"'), ("PEND", f'"{pend}"'),
           ("CRASH", crash), ("SIDE", side), ("LEGACY", legacy), ("GATE", gate), ("PINCASE", f'"{pins}"'),
-          ("PROV400", p400), ("P5INIT", p5), ("NEUT", neut), ("INITCASE", f'"{ic}"'), ("MaxItems", 3), ("MaxSends", ms), ("MaxSwitch", msw)], ["TypeOK", inv])
+          ("PROV400", p400), ("P5INIT", p5), ("NEUT", neut), ("INITCASE", f'"{ic}"'), ("FAM3", fam3), ("PFAIL", pfail), ("CLEARALL", clearall), ("SIDEHOOK", sidehook), ("MaxItems", 3), ("MaxSends", ms), ("MaxSwitch", msw)], ["TypeOK", inv])
 for fx in ["skip", "nearest"]:
     fp = "" if fx == "skip" else "fix_"
     for r8 in ["off", "on", "item3"]:
@@ -234,5 +234,50 @@ for pc in ["untagged", "same", "mismatch", "oneT", "oneI"]:
     fc(f"gate4_{pc}_h1", h1="TRUE", r8="t4pp", doom="FALSE", pre="FALSE", gate="TRUE", pins=pc, p400="TRUE", msw=1, invs=P4I)
     fc(f"gate4_{pc}_leg_base", r8="t4pp", doom="FALSE", legacy="TRUE", gate="TRUE", pins=pc, p400="TRUE", msw=0,
        invs=["NoClaudeCtOnResponses", "No400"])
+
+# FOR-8 r2 Q1: OwnerHelper unit cases (add.5 :618-711@b032844): n1-n6, t5b, o2 per owner rule x slug rule
+OHI = ["N1", "N2", "N3", "N4a", "N4b", "N5", "N6", "T5b", "O2", "T5bCross"]
+for rule in ["fwd", "narrow", "prevbuf", "stalebuf", "today"]:
+    for slug in ["t5b", "bug0937", "f8"]:
+        for inv in OHI:
+            w(f"OH_{rule}_{slug}__{inv}", [("RULE", f'"{rule}"'), ("SLUG", f'"{slug}"')], [inv])
+
+# FOR-8 r2 Q1: real add.5 narrowing (shared helper: encoder t4ppb half + projection "narrow") vs the t4ppb proxy
+for gn, gk in P2G.items():
+    for shp, kw in {"h1": dict(h1="TRUE"), "h2skip": dict(h2="skip"), "base": {}}.items():
+        fc(f"q1_{gn}_narrow_{shp}", r8="t4ppb", fix="narrow", invs=P2I, **gk, **kw)
+        fc(f"q1_{gn}_proxy_{shp}", r8="t4ppb", invs=P2I, **gk, **kw)
+
+# FOR-8 r2 Q2/Q3: family 3 (lenient Responses row) and the implemented marker (@3fa7e079) on the P3 cases
+Q3I = ["NoNonClaudeSig", "NoClaudeCtOnResponses", "P5_NoOrphanSig", "R13_OpenTurnClaudeKept",
+       "No400", "Err1", "Err2", "Err3", "NoWipe", "NoDrop3", "Drop1"]
+Q3P = {"switch": dict(), "nextP": dict(pol="nextSend", pend="persist"), "nextM": dict(pol="nextSend", pend="mem"),
+       "impl": dict(pol="nextSend", pend="impl")}
+for f3, f3n in [("FALSE", "strict"), ("TRUE", "fam3")]:
+    for pn, pk in Q3P.items():
+        if f3 == "FALSE" and pn == "switch": continue   # = P3 switch rows (regression)
+        for cn, ck in P3C.items():
+            fc(f"q3_{f3n}_{pn}_{cn}", r8="t4pp", doom="FALSE", pre="FALSE", gate="TRUE", p400="TRUE", neut="TRUE", msw=1,
+               fam3=f3, invs=Q3I, **pk, **ck)
+        fc(f"q3_{f3n}_{pn}_p5", r8="t4pp", doom="FALSE", legacy="TRUE", gate="TRUE", p400="TRUE", neut="TRUE", msw=1,
+           h1="TRUE", p5="TRUE", fam3=f3, invs=Q3I, **pk)
+# marker vs persisted-derived on a mid-turn round trip (two switches)
+for pn in ["nextP", "impl"]:
+    fc(f"q3_strict_{pn}_h1rt", r8="t4pp", doom="FALSE", pre="FALSE", gate="TRUE", p400="TRUE", neut="TRUE", msw=2, h1="TRUE",
+       invs=["NoNonClaudeSig", "NoClaudeCtOnResponses", "No400"], **Q3P[pn])
+
+# FOR-8 r2 steering (10:16): gap A variants on the implemented marker. implI = clears on every outcome
+# (as at 3fa7e079), implII = clears on Applied/NoMatch only. optional SIDEHOOK on the side window (labelled OPT).
+QAP = {"implI": dict(pol="nextSend", pend="impl", pfail="TRUE", clearall="TRUE"),
+       "implII": dict(pol="nextSend", pend="impl", pfail="TRUE", clearall="FALSE")}
+for f3, f3n in [("FALSE", "strict"), ("TRUE", "fam3")]:
+    for pn, pk in QAP.items():
+        for cn, ck in P3C.items():
+            fc(f"qa_{f3n}_{pn}_{cn}", r8="t4pp", doom="FALSE", pre="FALSE", gate="TRUE", p400="TRUE", neut="TRUE", msw=1,
+               fam3=f3, invs=Q3I, **pk, **ck)
+        fc(f"qa_{f3n}_{pn}_p5", r8="t4pp", doom="FALSE", legacy="TRUE", gate="TRUE", p400="TRUE", neut="TRUE", msw=1,
+           h1="TRUE", p5="TRUE", fam3=f3, invs=Q3I, **pk)
+    fc(f"qa_{f3n}_OPTsidehook_impl_side", r8="t4pp", doom="FALSE", pre="FALSE", gate="TRUE", p400="TRUE", neut="TRUE", msw=1,
+       h1="TRUE", side="TRUE", fam3=f3, pol="nextSend", pend="impl", sidehook="TRUE", invs=Q3I)
 
 print(len([f for f in os.listdir("cfg") if f.endswith(".cfg")]), "cfgs")
