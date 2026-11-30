@@ -252,7 +252,11 @@ fn temp_sibling(path: &Path) -> PathBuf {
 }
 
 /// Rebuild the derived `chat_history.jsonl` cache from `updates.jsonl`, the durable source of truth.
-/// A session then restores from its update stream alone.
+///
+/// A session then restores from its update stream alone — EXCEPT for discovery rows,
+/// which the update stream cannot carry at all. See [`chat_rebuild::RebuildOutcome`] and
+/// `chat_rebuild::rebuild_chat_history` for the fail-closed rule that keeps that gap from
+/// being a silent A-26 drop.
 pub(crate) mod chat_rebuild {
     use std::collections::{HashMap, HashSet};
     use std::io;
@@ -265,14 +269,53 @@ pub(crate) mod chat_rebuild {
         AssistantItem, ContentPart, ConversationItem, SyntheticReason, ToolCall, UserItem,
     };
 
+    /// What one [`rebuild_chat_history`] pass did.
+    ///
+    /// `lost_discovery_rows` is returned rather than only logged for the same reason the
+    /// loader's counter is (cut review W21R1-01): a claim that lives solely in a
+    /// `tracing` field is a claim no test can defend.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub(crate) struct RebuildOutcome {
+        /// Items in the cache the pass ended up standing.
+        pub(crate) items: usize,
+        /// Discovery rows the durable update stream cannot reproduce, and that a publish
+        /// would therefore have destroyed. Non-zero means the pass refused to publish.
+        pub(crate) lost_discovery_rows: usize,
+        /// Whether the rebuilt cache replaced the previous one.
+        pub(crate) published: bool,
+    }
+
     /// Rebuild `chat_history.jsonl` from `updates.jsonl` alone. Builds a temp file and renames it over the target.
     /// A failed rebuild leaves the existing cache intact rather than a truncated partial that load would trust.
-    pub(crate) fn rebuild_chat_history(dir: &Path) -> io::Result<usize> {
+    ///
+    /// **A-26 fail-closed rule (cut review WAJ21R2-01, a second F-7-class BLOCK).** The
+    /// reducer's arm set is `UserMessageChunk` / `AgentMessageChunk` / `ToolCall` /
+    /// `ToolCallUpdate` plus `CompactionCheckpoint`, and `SessionUpdate` (both the ACP and
+    /// the xai enum) has NO discovery-bearing variant, so a rebuild emits ZERO discovery
+    /// rows — provably, not by omission. A cache that already carries a
+    /// `tool_search_call` / `tool_search_output` pair would therefore be replaced by a
+    /// history with no record of any loaded tool, every resumed request going out as if no
+    /// tools had ever been loaded, with nothing to show the loss. That is the A-26 silent
+    /// drop this campaign's ruling names, so the pass now compares the rows it can emit
+    /// against the rows already on disk and REFUSES to publish when it would lose any,
+    /// reporting the count instead. Reachable on every resume via
+    /// `jsonl::ensure_chat_history` and after every pull via `remote::pull`'s unconditional
+    /// rebuild.
+    ///
+    /// FIXING it (not this cut): give the update stream a discovery-bearing variant so the
+    /// reducer can re-emit the provider bytes, or copy the surviving rows into the rebuild
+    /// at a position that keeps each pair whole. Both need apex-waj.5 to mint a Discovery
+    /// item from a live response first — nothing in-tree can today (`conversation/responses.rs`
+    /// decode seam, F-7 BLOCK).
+    pub(crate) fn rebuild_chat_history(dir: &Path) -> io::Result<RebuildOutcome> {
         use std::io::{Seek, Write};
 
+        let _native_guard =
+            super::jsonl::guard_non_native_history_target(&dir.join(CHAT_HISTORY_FILE))?;
         let updates_path = dir.join(UPDATES_FILE);
         let Some(iter) = UpdatesIterator::open(&updates_path)? else {
-            return Ok(0);
+            // No stream at all: nothing was rebuilt and nothing was lost.
+            return Ok(RebuildOutcome::default());
         };
 
         let chat_path = dir.join(CHAT_HISTORY_FILE);
@@ -281,6 +324,25 @@ pub(crate) mod chat_rebuild {
         let mut writer = std::io::BufWriter::new(file);
         let mut reducer = ChatReducer::new();
 
+        /// One row out, counting the discovery rows this pass could put on disk.
+        /// Structurally 0 today: the reducer has no arm that can mint one (see the fn's
+        /// doc). Counting it rather than asserting it means a future arm that DOES emit
+        /// discovery rows closes the gap without touching the guard below.
+        fn emit(
+            item: &ConversationItem,
+            writer: &mut std::io::BufWriter<std::fs::File>,
+            emitted_discovery: &mut usize,
+        ) {
+            if item.discovery().is_some() {
+                *emitted_discovery += 1;
+            }
+            if let Ok(line) = serde_json::to_string(item) {
+                let _ = writer.write_all(line.as_bytes());
+                let _ = writer.write_all(b"\n");
+            }
+        }
+
+        let mut emitted_discovery = 0usize;
         for result in iter {
             let update = match result {
                 Ok(u) => u,
@@ -288,25 +350,20 @@ pub(crate) mod chat_rebuild {
             };
 
             for item in reducer.process(&update) {
-                if let Ok(line) = serde_json::to_string(&item) {
-                    let _ = writer.write_all(line.as_bytes());
-                    let _ = writer.write_all(b"\n");
-                }
+                emit(&item, &mut writer, &mut emitted_discovery);
             }
 
             // CompactionCheckpoint: truncate file and reset
             if reducer.should_truncate() {
                 reducer.clear_truncate_flag();
+                emitted_discovery = 0;
                 let _ = writer.seek(std::io::SeekFrom::Start(0));
                 let _ = writer.get_mut().set_len(0);
             }
         }
 
         for item in reducer.flush() {
-            if let Ok(line) = serde_json::to_string(&item) {
-                let _ = writer.write_all(line.as_bytes());
-                let _ = writer.write_all(b"\n");
-            }
+            emit(&item, &mut writer, &mut emitted_discovery);
         }
 
         if let Err(e) = writer.flush() {
@@ -314,11 +371,66 @@ pub(crate) mod chat_rebuild {
             return Err(e);
         }
         drop(writer);
+
+        // A-26 fail-closed gate (cut review WAJ21R2-01): never publish a cache that
+        // silently loses a provider-minted discovery row.
+        let (on_disk_discovery, on_disk_rows) = count_chat_rows(&chat_path)?;
+        if on_disk_discovery > emitted_discovery {
+            let lost = on_disk_discovery - emitted_discovery;
+            let _ = std::fs::remove_file(&tmp_path);
+            tracing::error!(
+                lost_discovery_rows = lost,
+                on_disk_rows,
+                rebuilt_rows = reducer.count(),
+                path = %chat_path.display(),
+                "refused to rebuild chat_history.jsonl: updates.jsonl carries no \
+                 discovery-bearing variant, so publishing would drop the provider's \
+                 loaded-tool-set pair(s) and every later request would read as if no \
+                 tools were ever loaded (apex-waj.18 A-26, apex-waj.21 WAJ21R2-01); \
+                 keeping the existing cache"
+            );
+            return Ok(RebuildOutcome {
+                items: on_disk_rows,
+                lost_discovery_rows: lost,
+                published: false,
+            });
+        }
+
         if let Err(e) = std::fs::rename(&tmp_path, &chat_path) {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(e);
         }
-        Ok(reducer.count())
+        Ok(RebuildOutcome {
+            items: reducer.count(),
+            lost_discovery_rows: 0,
+            published: true,
+        })
+    }
+
+    /// `(discovery_rows, total_rows)` of an existing `chat_history.jsonl`.
+    ///
+    /// Discovery rows are counted at the BYTE level with the loader's own head test, so a
+    /// row too damaged to parse still counts as a row this rebuild would destroy — the
+    /// conservative direction for a loss guard.
+    fn count_chat_rows(path: &Path) -> io::Result<(usize, usize)> {
+        let contents = match std::fs::read(path) {
+            Ok(contents) => contents,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((0, 0)),
+            Err(e) => return Err(e),
+        };
+        let mut discovery = 0usize;
+        let mut total = 0usize;
+        for line in contents.split(|b| *b == b'\n') {
+            let line = line.trim_ascii();
+            if line.is_empty() {
+                continue;
+            }
+            total += 1;
+            if super::jsonl::raw_line_is_discovery_row(line) {
+                discovery += 1;
+            }
+        }
+        Ok((discovery, total))
     }
 
     /// Turn boundaries: a switch from user to agent flushes the user item, and a switch from agent to user flushes the agent item.
@@ -465,6 +577,7 @@ pub(crate) mod chat_rebuild {
 
             self.tool_args.insert(id.clone(), args.clone());
             self.agent_tool_calls.push(ToolCall {
+                namespace: None,
                 id: std::sync::Arc::<str>::from(id),
                 name: tc.title.clone(),
                 arguments: std::sync::Arc::<str>::from(args),
@@ -530,10 +643,17 @@ pub(crate) mod chat_rebuild {
                 return None;
             }
             let content = std::mem::take(&mut self.user_parts);
+            let synthetic_reason = if interjection {
+                SyntheticReason::Interjection
+            } else {
+                SyntheticReason::Human
+            };
             let item = ConversationItem::User(UserItem {
                 content,
-                synthetic_reason: interjection.then_some(SyntheticReason::Interjection),
-                ..Default::default()
+                synthetic_reason,
+                cwd_generation: None,
+                prior_turn_interrupt: None,
+                prompt_index: None,
             });
             self.item_count += 1;
             Some(item)
@@ -1183,6 +1303,13 @@ pub trait StorageAdapter: Send + Sync {
         session_title: String,
     ) -> io::Result<bool>;
 
+    /// Persist the winning root identity atomically under the summary lock.
+    async fn stamp_session_identity(
+        &self,
+        info: &Info,
+        identity: crate::session::persistence::SessionIdentity,
+    ) -> io::Result<crate::session::persistence::SessionIdentity>;
+
     /// Stamp `session_kind` only if the session has none yet, atomically under the summary lock.
     /// A kind already on disk (crash-recovered dir, concurrent writer) is preserved.
     async fn set_session_kind_if_absent(&self, info: &Info, kind: String) -> io::Result<()>;
@@ -1256,21 +1383,21 @@ pub trait StorageAdapter: Send + Sync {
         )))
     }
 
-    /// Update the current model in summary (delegates to `update_current_model_and_agent` with `agent_name = None`).
+    /// Update the current model in summary (delegates to `update_current_model_and_agent` with no agent change).
     async fn update_current_model(&self, info: &Info, model_id: &acp::ModelId) -> io::Result<()> {
-        self.update_current_model_and_agent(info, model_id, None, None)
+        self.update_current_model_and_agent(info, model_id, None, None, None)
             .await
     }
 
-    /// Update the current model and agent name in summary.
-    /// `agent_name` is the resolved agent definition name, persisted so session resume doesn't depend on the mutable model catalog.
-    /// `None` leaves the existing `agent_name` unchanged (used by legacy callers that only update the model ID).
+    /// Update the current model and, when `agent` is set, the session's selected agent.
+    /// Persisted so session resume doesn't depend on the mutable model catalog.
     async fn update_current_model_and_agent(
         &self,
         info: &Info,
         model_id: &acp::ModelId,
-        agent_name: Option<&str>,
+        agent: Option<&crate::session::persistence::PersistedAgent>,
         reasoning_effort: Option<Option<ReasoningEffort>>,
+        context_window: Option<Option<std::num::NonZeroU64>>,
     ) -> io::Result<()>;
 
     /// Update the collection ID for telemetry tracing
@@ -1387,6 +1514,24 @@ pub trait StorageAdapter: Send + Sync {
     async fn merge_rewind_points_from(&self, info: &Info, target_index: usize) -> io::Result<()>;
 
     /// Replace the entire chat history (used for compaction and rewind)
+    async fn guarded_legacy_replace(
+        &self,
+        _info: &Info,
+        _history: &[ConversationItem],
+    ) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "storage cannot guard a legacy snapshot",
+        ))
+    }
+    async fn replace_chat_history_for_strip(
+        &self,
+        info: &Info,
+        history: &[ConversationItem],
+    ) -> io::Result<()> {
+        self.backup_chat_history_before_strip(info).await?;
+        self.replace_chat_history(info, history).await
+    }
     async fn replace_chat_history(
         &self,
         info: &Info,
@@ -1396,6 +1541,51 @@ pub trait StorageAdapter: Send + Sync {
     /// Copy the on-disk chat history before a destructive image-strip rewrite (first backup wins), mirroring the `*.corrupt` quarantine.
     /// Required, not defaulted: a new adapter must choose explicitly how its data stays recoverable.
     async fn backup_chat_history_before_strip(&self, info: &Info) -> io::Result<()>;
+    async fn read_native_history(
+        &self,
+        info: &Info,
+    ) -> Result<
+        xai_chat_state::persistence::native::NativeRead,
+        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+    >;
+    async fn persist_native_projection_and_ack(
+        &self,
+        _info: &Info,
+        _write: xai_chat_state::persistence::native::NativeProjectionWrite,
+    ) -> Result<
+        xai_grok_sampling_types::conversation::native_search_history::NativeCompoundAck,
+        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+    > {
+        Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence)
+    }
+
+    async fn retire_native_projection_recovery(
+        &self,
+        _info: &Info,
+        _pending: xai_chat_state::persistence::native::NativePendingProtection,
+    ) -> Result<(), xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>
+    {
+        Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence)
+    }
+    async fn persist_native_checkpoint_and_ack(
+        &self,
+        info: &Info,
+        write: xai_chat_state::persistence::native::NativeWrite,
+        _pending: Option<xai_chat_state::persistence::native::NativePendingProtection>,
+    ) -> Result<
+        xai_chat_state::persistence::native::NativeAppendAck,
+        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+    > {
+        self.persist_native_generation_and_ack(info, write).await
+    }
+    async fn persist_native_generation_and_ack(
+        &self,
+        info: &Info,
+        write: xai_chat_state::persistence::native::NativeWrite,
+    ) -> Result<
+        xai_chat_state::persistence::native::NativeAppendAck,
+        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+    >;
 
     /// Copy session data from source to target, transforming session IDs
     async fn copy_session_data(
@@ -1488,8 +1678,7 @@ pub(crate) async fn strip_rewrite_gated(
     info: &Info,
     messages: &[ConversationItem],
 ) -> io::Result<()> {
-    storage.backup_chat_history_before_strip(info).await?;
-    storage.replace_chat_history(info, messages).await
+    storage.replace_chat_history_for_strip(info, messages).await
 }
 
 pub use jsonl::JsonlStorageAdapter;
@@ -1673,11 +1862,18 @@ pub fn strip_context_wrappers(update: acp::SessionUpdate) -> acp::SessionUpdate 
             let open = format!("<{tag}>");
             let close = format!("</{tag}>");
             if let Some(start) = t.text.find(&open)
-                && let Some(rel_end) = t.text[start + open.len()..].find(&close)
+                && let Some(rel_end) = t
+                    .text
+                    .get(start + open.len()..)
+                    .and_then(|s| s.find(&close))
             {
                 let end = start + open.len() + rel_end;
                 let remove_end = end + close.len();
-                t.text = format!("{}{}", &t.text[..start], t.text[remove_end..].trim_start());
+                t.text = format!(
+                    "{}{}",
+                    t.text.get(..start).unwrap_or(""),
+                    t.text.get(remove_end..).unwrap_or("").trim_start()
+                );
             }
         }
     }
@@ -1920,7 +2116,7 @@ pub fn collect_assistant_text(
                                 while end > 0 && !text_content.text.is_char_boundary(end) {
                                     end -= 1;
                                 }
-                                &text_content.text[..end]
+                                text_content.text.get(..end).unwrap_or("")
                             } else {
                                 &text_content.text
                             };
@@ -1998,7 +2194,8 @@ pub fn collect_tool_metadata(iter: impl Iterator<Item = io::Result<SessionUpdate
                             if budget == 0 {
                                 continue;
                             }
-                            let truncated = &tc.title[..tc.title.len().min(budget)];
+                            let truncated =
+                                tc.title.get(..tc.title.len().min(budget)).unwrap_or("");
                             chars_emitted += truncated.len();
                             meta.push(truncated.to_string());
                         }
@@ -2012,7 +2209,8 @@ pub fn collect_tool_metadata(iter: impl Iterator<Item = io::Result<SessionUpdate
                                 if budget == 0 {
                                     continue;
                                 }
-                                let truncated = &path_str[..path_str.len().min(budget)];
+                                let truncated =
+                                    path_str.get(..path_str.len().min(budget)).unwrap_or("");
                                 meta.push(truncated.to_string());
                                 chars_emitted += truncated.len();
                             }
@@ -2229,7 +2427,7 @@ mod tests {
                                 _ => None,
                             })
                             .collect(),
-                        u.synthetic_reason == Some(SyntheticReason::Interjection),
+                        u.synthetic_reason == SyntheticReason::Interjection,
                     )),
                     _ => None,
                 })
@@ -2826,8 +3024,11 @@ mod tests {
         let f = write_updates_file(&[&chunk, &other]);
 
         let events = collect_events(f.path());
-        assert_eq!(events[0], PromptExtractEvent::user_text("hello world"));
-        assert_eq!(events[1], PromptExtractEvent::NotUserMessage);
+        assert_eq!(
+            events.first(),
+            Some(&PromptExtractEvent::user_text("hello world"))
+        );
+        assert_eq!(events.get(1), Some(&PromptExtractEvent::NotUserMessage));
     }
 
     #[test]
@@ -2844,9 +3045,12 @@ mod tests {
         let f = write_updates_file(&[&c1, &c2, &end]);
 
         let events = collect_events(f.path());
-        assert_eq!(events[0], PromptExtractEvent::user_text("part1 "));
-        assert_eq!(events[1], PromptExtractEvent::user_text("part2"));
-        assert_eq!(events[2], PromptExtractEvent::NotUserMessage);
+        assert_eq!(
+            events.first(),
+            Some(&PromptExtractEvent::user_text("part1 "))
+        );
+        assert_eq!(events.get(1), Some(&PromptExtractEvent::user_text("part2")));
+        assert_eq!(events.get(2), Some(&PromptExtractEvent::NotUserMessage));
     }
 
     #[test]
@@ -2863,9 +3067,9 @@ mod tests {
         let f = write_updates_file(&[&chunk, &end, &rewind]);
 
         let events = collect_events(f.path());
-        assert_eq!(events[0], PromptExtractEvent::user_text("p1"));
-        assert_eq!(events[1], PromptExtractEvent::NotUserMessage);
-        assert_eq!(events[2], PromptExtractEvent::RewindTo(0));
+        assert_eq!(events.first(), Some(&PromptExtractEvent::user_text("p1")));
+        assert_eq!(events.get(1), Some(&PromptExtractEvent::NotUserMessage));
+        assert_eq!(events.get(2), Some(&PromptExtractEvent::RewindTo(0)));
     }
 
     #[test]
@@ -2877,7 +3081,10 @@ mod tests {
 
         let events = collect_events(f.path());
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0], PromptExtractEvent::user_text("hello"));
+        assert_eq!(
+            events.first(),
+            Some(&PromptExtractEvent::user_text("hello"))
+        );
     }
 
     #[test]
@@ -2890,8 +3097,8 @@ mod tests {
 
         let events = collect_events(f.path());
         assert_eq!(events.len(), 2);
-        assert_eq!(events[0], PromptExtractEvent::NotUserMessage);
-        assert_eq!(events[1], PromptExtractEvent::user_text("ok"));
+        assert_eq!(events.first(), Some(&PromptExtractEvent::NotUserMessage));
+        assert_eq!(events.get(1), Some(&PromptExtractEvent::user_text("ok")));
     }
 
     #[test]
@@ -3071,8 +3278,11 @@ mod tests {
         // Keep through P1 (indices 0,1); cut at start of P2 run.
         let cut = truncate_for_prompt_by(&updates, 1, rewind_step_for_update);
         assert_eq!(cut, 6);
+        let Some(cut_update) = updates.get(cut) else {
+            panic!("expected update at cut {cut}: {updates:?}");
+        };
         assert!(matches!(
-            &updates[cut],
+            cut_update,
             SessionUpdate::Acp(n) if matches!(
                 &n.update,
                 acp::SessionUpdate::UserMessageChunk(c)
@@ -3292,10 +3502,10 @@ mod tests {
         let result = filter_rewind_lines(lines);
 
         assert_eq!(result.len(), 4);
-        assert!(result[0].contains("first"));
-        assert!(result[1].contains("resp1"));
-        assert!(result[2].contains("replacement"));
-        assert!(result[3].contains("resp3"));
+        assert!(result.first().is_some_and(|s| s.contains("first")));
+        assert!(result.get(1).is_some_and(|s| s.contains("resp1")));
+        assert!(result.get(2).is_some_and(|s| s.contains("replacement")));
+        assert!(result.get(3).is_some_and(|s| s.contains("resp3")));
     }
 
     #[test]
@@ -3352,7 +3562,7 @@ mod tests {
         let result = filter_rewind_lines(lines);
 
         assert_eq!(result.len(), 1);
-        assert!(result[0].contains("fresh start"));
+        assert!(result.first().is_some_and(|s| s.contains("fresh start")));
     }
 
     #[test]
@@ -3409,9 +3619,9 @@ mod tests {
         let result = filter_rewind_lines(lines);
 
         assert_eq!(result.len(), 3);
-        assert!(result[0].contains("p1"));
-        assert!(result[1].contains("r1"));
-        assert!(result[2].contains("final"));
+        assert!(result.first().is_some_and(|s| s.contains("p1")));
+        assert!(result.get(1).is_some_and(|s| s.contains("r1")));
+        assert!(result.get(2).is_some_and(|s| s.contains("final")));
     }
 
     /// The raw-line filter and the typed filter must truncate an identical rewind timeline to the same surviving updates, in the same order.
@@ -3493,9 +3703,9 @@ mod tests {
         let result = filter_rewind_lines(lines);
 
         assert_eq!(result.len(), 3);
-        assert!(result[0].contains("p1"));
-        assert!(result[1].contains("r1"));
-        assert!(result[2].contains("p2"));
+        assert!(result.first().is_some_and(|s| s.contains("p1")));
+        assert!(result.get(1).is_some_and(|s| s.contains("r1")));
+        assert!(result.get(2).is_some_and(|s| s.contains("p2")));
     }
 
     // ── collect_assistant_text / collect_tool_metadata tests ──────────────────
@@ -3602,6 +3812,143 @@ mod tests {
                 );
             }
             SessionUpdate::Acp(_) => panic!("expected Xai variant"),
+        }
+    }
+
+    /// apex-waj.21 r2, cut review WAJ21R2-01 — the SECOND A-26 silent-drop path, and the
+    /// one no `ConversationItem` match can see: `ensure_chat_history` rebuilds the derived
+    /// `chat_history.jsonl` from `updates.jsonl`, and the reducer's arm set mints only
+    /// `UserItem` / `AssistantItem` / `ToolResult`, because NEITHER `SessionUpdate` enum has
+    /// a discovery-bearing variant. So a rebuild emits ZERO discovery rows, and a resumed
+    /// session would lose every `tool_search_call` / `tool_search_output` record for its
+    /// whole history — the next request going out as if no tools had ever been loaded, with
+    /// nothing logged. E0004 cannot see this (it is a builder, not a match) and the cut-site
+    /// inventory cannot see it (it walks position-cuts on a conversation).
+    mod rebuild_discovery_guard {
+        use super::*;
+        use crate::sampling::ConversationItem;
+        use std::sync::Arc;
+        use xai_grok_sampling_types::conversation::tool_search::ToolSearchItem;
+
+        fn user(text: &str) -> acp::SessionUpdate {
+            acp::SessionUpdate::UserMessageChunk(acp::ContentChunk::new(acp::ContentBlock::Text(
+                acp::TextContent::new(text),
+            )))
+        }
+
+        fn agent(text: &str) -> acp::SessionUpdate {
+            acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                acp::ContentBlock::Text(acp::TextContent::new(text)),
+            ))
+        }
+
+        /// A stored discovery row, written exactly as the live turn writer writes it.
+        fn stored_discovery_line(kind: &str, call_id: &str) -> String {
+            let raw = serde_json::json!({
+                "type": kind,
+                "id": format!("{}_{call_id}", if kind.ends_with("call") { "tsc" } else { "tso" }),
+                "call_id": call_id,
+                "status": "completed",
+                "execution": "client",
+                "arguments": { "query": "crm order management", "limit": 8 },
+                "tools": [{ "type": "function", "name": "crm_fixture_tool_00" }]
+            });
+            serde_json::to_string(&ConversationItem::Discovery {
+                item: ToolSearchItem::from_wire(raw).expect("fixture is a tool_search item"),
+            })
+            .expect("a discovery row serialises")
+        }
+
+        /// A session dir whose update stream is one hosted-search turn: the user asked for
+        /// tools, the model answered. The provider's `tool_search_*` rows are NOT in this
+        /// stream — that is the whole finding.
+        fn search_turn_dir(with_cache: bool) -> tempfile::TempDir {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let sid = acp::SessionId::new(Arc::from("s"));
+            let envelopes: Vec<SessionUpdateEnvelope> = [user("find the crm tools"), agent("found them")]
+                .into_iter()
+                .map(|update| {
+                    SessionUpdateEnvelope::from_update(&SessionUpdate::Acp(Box::new(
+                        acp::SessionNotification::new(sid.clone(), update),
+                    )))
+                    .expect("envelope")
+                })
+                .collect();
+            write_jsonl_atomic(&dir.path().join(UPDATES_FILE), &envelopes).expect("updates written");
+            if with_cache {
+                let pair = format!(
+                    "{}\n{}\n",
+                    stored_discovery_line("tool_search_call", "call_rebuild_guard"),
+                    stored_discovery_line("tool_search_output", "call_rebuild_guard"),
+                );
+                std::fs::write(dir.path().join(CHAT_HISTORY_FILE), pair).expect("cache seeded");
+            }
+            dir
+        }
+
+        fn discovery_rows(path: &Path) -> usize {
+            std::fs::read_to_string(path)
+                .unwrap_or_default()
+                .lines()
+                .filter(|line| line.contains("\"type\":\"discovery\""))
+                .count()
+        }
+
+        /// The guard: a rebuild that would erase the provider's loaded-tool-set record
+        /// refuses to publish, keeps the existing cache byte-for-byte, and REPORTS the count
+        /// (returned, not merely logged — the same discipline as `dropped_discovery_lines`).
+        #[test]
+        fn a_rebuild_that_would_lose_a_stored_discovery_pair_is_refused_and_reported() {
+            let dir = search_turn_dir(true);
+            let chat_path = dir.path().join(CHAT_HISTORY_FILE);
+            let before = std::fs::read_to_string(&chat_path).expect("seeded cache");
+
+            let outcome = chat_rebuild::rebuild_chat_history(dir.path()).expect("rebuild runs");
+
+            assert_eq!(
+                (outcome.published, outcome.lost_discovery_rows),
+                (false, 2),
+                "the pass must refuse the publish and name both lost rows: {outcome:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&chat_path).expect("cache still there"),
+                before,
+                "refusing means the durable cache is untouched, not truncated"
+            );
+            assert_eq!(discovery_rows(&chat_path), 2, "the pair survives the resume");
+            assert_eq!(
+                outcome.items, 2,
+                "the reported count is the cache that is actually standing"
+            );
+            // No temp file left behind by the refused pass.
+            let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+                .expect("dir readable")
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.ends_with(".tmp"))
+                .collect();
+            assert!(leftovers.is_empty(), "refused rebuild left {leftovers:?} behind");
+        }
+
+        /// The other side of the same gate, and the disclosure: with no cache standing there
+        /// is nothing to lose, the rebuild publishes, and the rebuilt history carries NO
+        /// discovery record at all. That is not a pass — it is the apex-waj.5 BLOCK made
+        /// visible: nothing in the update stream can carry the provider's rows, so a session
+        /// whose cache is lost cannot have its loaded-tool-set state reconstructed, only
+        /// re-searched for.
+        #[test]
+        fn a_rebuild_with_nothing_to_lose_publishes_and_carries_no_discovery_record() {
+            let dir = search_turn_dir(false);
+            let chat_path = dir.path().join(CHAT_HISTORY_FILE);
+
+            let outcome = chat_rebuild::rebuild_chat_history(dir.path()).expect("rebuild runs");
+
+            assert_eq!(
+                (outcome.published, outcome.lost_discovery_rows, outcome.items),
+                (true, 0, 2),
+                "a plain turn rebuilds normally: {outcome:?}"
+            );
+            assert_eq!(discovery_rows(&chat_path), 0);
         }
     }
 }

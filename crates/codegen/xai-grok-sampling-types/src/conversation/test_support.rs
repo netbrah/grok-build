@@ -24,6 +24,7 @@ pub(super) fn agent_turn(n: usize) -> Vec<ConversationItem> {
     let id = format!("call_{n}");
     vec![
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: id.as_str().into(),
             name: "read_file".to_string(),
             arguments: r#"{"path": "src/main.rs"}"#.into(),
@@ -58,7 +59,18 @@ pub(super) fn btw_prepare_items(mut items: Vec<ConversationItem>) -> Vec<Convers
             ConversationItem::ToolResult(_) => {
                 items.pop();
             }
-            _ => break,
+            // A discovery pair is NOT an incomplete tool run: a completed
+            // `tool_search_call` + `tool_search_output` is legal on the wire and is
+            // provider state that must keep riding (A-26), so this helper stops here.
+            // The pair-atomic shape guard is the production
+            // `compaction_utils::truncate_trailing_incomplete_tool_call`, which pops a
+            // trailing UNANSWERED call together with its output.
+            ConversationItem::Discovery { .. } => break,
+            ConversationItem::System(_)
+            | ConversationItem::User(_)
+            | ConversationItem::Assistant(_)
+            | ConversationItem::BackendToolCall(_)
+            | ConversationItem::Reasoning(_) => break,
         }
     }
     items.push(ConversationItem::user("btw what is X?"));
@@ -81,6 +93,7 @@ pub(super) fn btw_mid_turn_conversation() -> Vec<ConversationItem> {
         ConversationItem::Assistant(AssistantItem {
             content: String::new().into(),
             tool_calls: vec![ToolCall {
+                namespace: None,
                 id: "call_1".into(),
                 name: "read_file".to_string(),
                 arguments: r#"{"path":"src/main.rs"}"#.into(),
@@ -101,6 +114,7 @@ pub(super) fn btw_mid_turn_conversation() -> Vec<ConversationItem> {
         ConversationItem::Assistant(AssistantItem {
             content: String::new().into(),
             tool_calls: vec![ToolCall {
+                namespace: None,
                 id: "call_2".into(),
                 name: "search_replace".to_string(),
                 arguments: "{}".into(),
@@ -118,6 +132,7 @@ pub(super) fn assistant_with_calls(calls: &[(&str, &str)]) -> ConversationItem {
         tool_calls: calls
             .iter()
             .map(|(id, name)| ToolCall {
+                namespace: None,
                 id: (*id).into(),
                 name: (*name).into(),
                 arguments: "{}".into(),
@@ -154,7 +169,7 @@ pub(super) fn reasoning_sibling(
     encrypted: Option<&str>,
 ) -> ConversationItem {
     ConversationItem::Reasoning(rs::ReasoningItem {
-        id: id.to_string(),
+        id: Some(id.to_string()),
         summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
             text: summary_text.to_string(),
         })],
@@ -169,7 +184,10 @@ pub(super) fn input_items_json(req: &ConversationRequest) -> Vec<serde_json::Val
     let cr: rs::CreateResponse = req.into();
     let mut body = serde_json::to_value(&cr).unwrap();
     patch_reasoning_text_types(&mut body);
-    body["input"].as_array().cloned().unwrap_or_default()
+    body.get("input")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
 }
 
 pub(super) fn summarise_input(items: &[serde_json::Value]) -> Vec<String> {
@@ -205,8 +223,15 @@ pub(super) fn assert_prefix_stable(base: &ConversationRequest, extended: &Conver
         ext_input.len(),
         base_input.len(),
     );
+    let Some(prefix) = ext_input.get(..base_input.len()) else {
+        panic!(
+            "extended input shorter than base: base={} ext={}",
+            base_input.len(),
+            ext_input.len()
+        );
+    };
     assert_eq!(
-        &ext_input[..base_input.len()],
+        prefix,
         base_input.as_slice(),
         "serialized input of request N must be a prefix of request N+1.\n\
              Base ({} items): {:?}\nExtended ({} items): {:?}\n\

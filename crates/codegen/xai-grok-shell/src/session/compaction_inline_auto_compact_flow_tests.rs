@@ -1,6 +1,13 @@
 use super::super::support::*;
+fn at<T>(xs: &[T], i: usize) -> &T {
+    let Some(x) = xs.get(i) else {
+        panic!("expected index {i}, len {}", xs.len());
+    };
+    x
+}
 use super::super::*;
 use super::{AutoCompactTriggerInfo, SuppressReason};
+use crate::session::SwitchContextWindow;
 use crate::session::acp_session::McpReminderMode;
 use crate::terminal::AsyncTerminalRunner;
 use crate::terminal::runner::{TerminalError, TerminalRunRequest, TerminalRunResult};
@@ -57,32 +64,21 @@ async fn create_test_actor(
         vec![],
         xai_grok_sampling_types::SamplingConfig {
             base_url: "http://localhost".to_string(),
-            mtls_cert_dir: None,
             model: "test".to_string(),
-            max_completion_tokens: None,
-            temperature: None,
-            top_p: None,
-            max_retries: None,
-            rate_limit_retry_threshold: None,
-            api_backend: Default::default(),
-            extra_headers: Default::default(),
-            conversation_group_id: None,
-            query_params: Default::default(),
-            env_http_headers: Default::default(),
             context_window: std::num::NonZeroU64::new(context_window)
                 .expect("test context_window must be non-zero"),
-            reasoning_effort: None,
             ultra_wire_effort: None,
-            stream_tool_calls: None,
             cache_ttl: None,
             thinking_replay: None,
             top_k: None,
             stop_sequences: None,
             disable_parallel_tool_use: None,
             tool_cache_breakpoint: None,
+            supports_search_tool: false,
             server_tools: None,
             mcp_servers: None,
             mcp_toolset_server: None,
+            ..Default::default()
         },
         Box::new(xai_chat_state::NullChatPersistence),
         chat_event_tx,
@@ -91,8 +87,7 @@ async fn create_test_actor(
     chat_state_handle.record_token_usage(total_tokens);
     SessionActor {
         pending_native_agent_messages: Default::default(),
-        repo_status_prefetch: crate::session::repo_status_prefix::RepoStatusPrefetchState::default(
-        ),
+        vcs_root: None,
         transient_retry_enabled: true,
         transient_retries_prompt_total: std::cell::Cell::new(0),
         transient_episode_start: std::cell::Cell::new(None),
@@ -137,25 +132,26 @@ async fn create_test_actor(
         rewind_pending_prompt: std::sync::Mutex::new(None),
         startup_hints: StartupHints::default(),
         forked_tool_override: None,
-        compaction: crate::session::compaction_config::CompactionConfig {
-            threshold_percent: std::cell::Cell::new(threshold_percent),
-            force_compact: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            context_window_override: None,
-            count: std::sync::atomic::AtomicU64::new(0),
-            auto_compact_suppressed: std::sync::atomic::AtomicU8::new(0),
-            previous_model: std::cell::Cell::new(None),
-            compaction_mode: xai_chat_state::CompactionMode::Transcript,
-            verbatim_input: true,
-            tool_choice: crate::util::config::CompactionToolChoice::Auto,
-            prefire: crate::session::compaction_config::PrefireState::default(),
-            prefix_released: std::sync::atomic::AtomicBool::new(false),
-            cancel: Default::default(),
+        compaction: test_compaction_config(threshold_percent),
+        long_reasoning_reminder: crate::session::long_reasoning_reminder::LongReasoningReminder {
+            enabled: false,
+            tokens: crate::session::long_reasoning_reminder::DEFAULT_TOKENS,
+            delay: crate::session::long_reasoning_reminder::DEFAULT_DELAY,
         },
+        long_reasoning_turn_state: Default::default(),
         memory: crate::session::memory_state::SessionMemory {
             configured_mode: None,
+            v2_config: Default::default(),
             configured_storage: None,
+            process_disabled: false,
+            config_opt_out: false,
+            v2_legacy_carryover: false,
+            prompt_sync_pending: std::sync::atomic::AtomicBool::new(false),
             flush_config: crate::config::MemoryFlushConfig::default(),
-            is_flushing: std::sync::atomic::AtomicBool::new(false),
+            is_flushing: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            capture_worker: std::cell::RefCell::new(None),
+            dream_workers: crate::session::memory_state::V2DreamWorkers::default(),
+            last_capture_failure: std::cell::RefCell::new(None),
             last_flush_compaction: std::sync::atomic::AtomicU64::new(0),
             storage: std::cell::RefCell::new(None),
             save_on_end: true,
@@ -175,6 +171,7 @@ async fn create_test_actor(
             dream_count: std::sync::atomic::AtomicU64::new(0),
             dream_success_count: std::sync::atomic::AtomicU64::new(0),
             dream_error_count: std::sync::atomic::AtomicU64::new(0),
+            token_totals: Default::default(),
         },
         session_start: std::time::Instant::now(),
         inference_idle_timeout: std::time::Duration::from_secs(300),
@@ -242,7 +239,7 @@ async fn create_test_actor(
         pending_classifier_completions: parking_lot::Mutex::new(std::collections::VecDeque::new()),
         goal_classifier_in_flight: std::sync::atomic::AtomicBool::new(false),
         managed_mcp_handle: Default::default(),
-        initial_client_mcp_servers: vec![],
+        initial_client_mcp_servers: Default::default(),
         tool_metadata_snapshot: Arc::new(std::sync::Mutex::new(Default::default())),
         mcp_announcements: Default::default(),
         mcp_reminder_mode: McpReminderMode::Delta,
@@ -269,7 +266,6 @@ async fn create_test_actor(
         turn_end_tx: Default::default(),
         client_hooks: Default::default(),
         hook_resolved_workspace_root: String::new(),
-        vcs_kind: xai_grok_workspace::session::git::VcsKind::Git,
         hook_load_errors: std::cell::RefCell::new(Vec::new()),
         plugin_registry: std::cell::RefCell::new(None),
         plugin_registry_handle: None,
@@ -378,6 +374,62 @@ async fn suppression_gates_and_reset_is_reason_scoped() {
                 .auto_compact_suppressed
                 .store(SUPPRESS_NONE, Relaxed);
             assert!(actor.check_auto_compact_needed().await.is_some());
+        })
+        .await;
+}
+#[tokio::test(flavor = "current_thread")]
+async fn schema_rejection_suppresses_auto_compaction_on_later_turns() {
+    use crate::session::compaction_config::{SUPPRESS_NONE, SUPPRESS_STICKY, SUPPRESS_TURN};
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
+            let (persistence_tx, _persistence_rx) = mpsc::unbounded_channel();
+            let actor = create_test_actor(
+                    214_000,
+                    200_000,
+                    85,
+                    gateway_tx,
+                    persistence_tx,
+                )
+                .await;
+            let schema = r#"{"error":{"message":"the summary request does not match the schema","type":"invalid_request_error"}}"#;
+            assert_eq!(
+                SessionActor::classify_suppress_reason(schema),
+                SuppressReason::Schema
+            );
+            assert_eq!(
+                SessionActor::classify_suppress_reason("mock upstream failure 400"),
+                SuppressReason::Other
+            );
+            actor
+                .suppress_auto_compaction(SuppressReason::Schema, "", 1_000, 200_000)
+                .await;
+            assert_eq!(
+                actor.compaction.auto_compact_suppressed.load(Relaxed),
+                SUPPRESS_STICKY
+            );
+            assert!(actor.check_auto_compact_needed().await.is_none());
+            let _ = actor
+                .compaction
+                .auto_compact_suppressed
+                .compare_exchange(SUPPRESS_TURN, SUPPRESS_NONE, Relaxed, Relaxed);
+            assert!(
+                actor.check_auto_compact_needed().await.is_none(),
+                "a schema rejection must keep auto-compaction off after the turn resets"
+            );
+            actor.compaction.auto_compact_suppressed.store(SUPPRESS_NONE, Relaxed);
+            actor
+                .suppress_auto_compaction(SuppressReason::Other, "", 1_000, 200_000)
+                .await;
+            let _ = actor
+                .compaction
+                .auto_compact_suppressed
+                .compare_exchange(SUPPRESS_TURN, SUPPRESS_NONE, Relaxed, Relaxed);
+            assert!(
+                actor.check_auto_compact_needed().await.is_some(),
+                "a plain summary failure must let the next turn compact"
+            );
         })
         .await;
 }
@@ -697,7 +749,11 @@ async fn suppression_emits_composed_notification() {
             let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
             let (persistence_tx, mut persistence_rx) = mpsc::unbounded_channel();
             let actor = create_test_actor(10_000, 200_000, 85, gateway_tx, persistence_tx).await;
-            let (service, replacement) = crate::sampling::error::SERVICE_NAME_REWRITES[0];
+            let Some(&(service, replacement)) =
+                crate::sampling::error::SERVICE_NAME_REWRITES.first()
+            else {
+                panic!("SERVICE_NAME_REWRITES must be non-empty");
+            };
             let detail = format!("compact failed: {service}: upstream timeout");
             actor
                 .suppress_auto_compaction(SuppressReason::Other, &detail, 1_000, 200_000)
@@ -784,22 +840,26 @@ async fn spawn_capturing_status_body_server(
                 let request_body = loop {
                     match stream.read(&mut buf).await {
                         Ok(0) | Err(_) => break String::new(),
-                        Ok(n) => raw.extend_from_slice(&buf[..n]),
+                        Ok(n) => {
+                            let Some(chunk) = buf.get(..n) else {
+                                break String::new();
+                            };
+                            raw.extend_from_slice(chunk);
+                        }
                     }
                     if let Some(header_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                        let headers =
-                            String::from_utf8_lossy(&raw[..header_end]).to_ascii_lowercase();
+                        let Some(header_bytes) = raw.get(..header_end) else {
+                            break String::new();
+                        };
+                        let headers = String::from_utf8_lossy(header_bytes).to_ascii_lowercase();
                         let content_length: usize = headers
                             .lines()
                             .find_map(|l| l.strip_prefix("content-length:"))
                             .and_then(|v| v.trim().parse().ok())
                             .unwrap_or(0);
                         let body_start = header_end + 4;
-                        if raw.len() >= body_start + content_length {
-                            break String::from_utf8_lossy(
-                                &raw[body_start..body_start + content_length],
-                            )
-                            .into_owned();
+                        if let Some(body) = raw.get(body_start..body_start + content_length) {
+                            break String::from_utf8_lossy(body).into_owned();
                         }
                     }
                 };
@@ -877,14 +937,18 @@ async fn family_switch_responses_target_skips_compact_and_preserves_history() {
             actor.chat_state_handle.replace_conversation(vec![
                 ConversationItem::system("sys"),
                 ConversationItem::user("hello"),
-                ConversationItem::Reasoning(xai_grok_sampling_types::rs::ReasoningItem {
-                    id: "tco_res-uuid_call-uuid-0".to_string(),
-                    summary: vec![],
-                    content: None,
-                    encrypted_content: Some("tco_SEALEDCIPHERTEXT".to_string()),
-                    status: None,
-                }.into()),
+                ConversationItem::Reasoning(
+                    xai_grok_sampling_types::rs::ReasoningItem {
+                        id: Some("tco_res-uuid_call-uuid-0".to_string()),
+                        summary: vec![],
+                        content: None,
+                        encrypted_content: Some("tco_SEALEDCIPHERTEXT".to_string()),
+                        status: None,
+                    }
+                    .into(),
+                ),
                 ConversationItem::assistant_tool_calls(vec![xai_grok_sampling_types::ToolCall {
+                    namespace: None,
                     id: std::sync::Arc::<str>::from("call_xai_minted_id"),
                     name: "run_terminal_command".to_string(),
                     arguments: std::sync::Arc::<str>::from(r#"{"command":"ls"}"#),
@@ -901,14 +965,11 @@ async fn family_switch_responses_target_skips_compact_and_preserves_history() {
                 .await
                 .expect("mock inference server");
             actor
-                .handle_set_session_model(
-                    switch_target_config("new-model", server.url()),
-                    false,
-                    true,
-                    false,
-                    true,
-                    85,
-                )
+                .handle_set_session_model(crate::session::SessionModelSwitch {
+                    is_family_switch: true,
+                    skip_prompt_rewrite: true,
+                    ..test_model_switch(switch_target_config("new-model", server.url()))
+                })
                 .await
                 .expect("the switch must succeed");
             assert!(
@@ -942,7 +1003,7 @@ async fn family_switch_responses_target_skips_compact_and_preserves_history() {
 #[tokio::test(flavor = "current_thread")]
 async fn family_switch_responses_target_preserves_reasoning_for_projection() {
     use xai_grok_sampling_types::conversation::projection::{
-        model_boundary_class, project_switch_history,
+        TargetRoute, model_boundary_class, project_switch_history,
     };
     let local = tokio::task::LocalSet::new();
     local
@@ -955,30 +1016,45 @@ async fn family_switch_responses_target_preserves_reasoning_for_projection() {
                 ConversationItem::system("sys"),
                 ConversationItem::user("solve 17*23"),
                 ConversationItem::Reasoning(xai_grok_sampling_types::rs::ReasoningItem {
-                    id: "rs_qwen_res-0".to_string(),
+                    id: Some("rs_qwen_res-0".to_string()),
                     summary: vec![xai_grok_sampling_types::rs::SummaryPart::SummaryText(
                         xai_grok_sampling_types::rs::SummaryTextContent {
                             text: "Let me multiply 17 and 23.".to_string(),
                         },
                     )],
-                    content: Some(vec![xai_grok_sampling_types::rs::ReasoningTextContent {
-                        text: "17*23 = 17*20 + 17*3 = 340 + 51 = 391.".to_string(),
-                    }]),
+                    // The tagged `ReasoningItemContent` is 0.42.1's shape and the only faithful
+                    // port, but the `xw_` re-key hashes exactly these bytes
+                    // (`projection.rs:487-500`), so the wrap moves the minted id. The only pin
+                    // on that id is the `xw_` prefix check below — a known-answer golden is owed
+                    // on apex-99sf, so this suite being green is NOT evidence of `xw_` stability.
+                    content: Some(vec![
+                        xai_grok_sampling_types::rs::ReasoningItemContent::ReasoningText(
+                            xai_grok_sampling_types::rs::ReasoningTextContent {
+                                text: "17*23 = 17*20 + 17*3 = 340 + 51 = 391.".to_string(),
+                            },
+                        ),
+                    ]),
                     encrypted_content: None,
                     status: None,
                 }.into()),
                 assistant_with_model("The answer is 391.", "qwen3.8-27b"),
                 ConversationItem::user("now divide by 4"),
                 ConversationItem::Reasoning(xai_grok_sampling_types::rs::ReasoningItem {
-                    id: "rs_qwen_res-1".to_string(),
+                    id: Some("rs_qwen_res-1".to_string()),
                     summary: vec![xai_grok_sampling_types::rs::SummaryPart::SummaryText(
                         xai_grok_sampling_types::rs::SummaryTextContent {
                             text: "Divide 391 by 4.".to_string(),
                         },
                     )],
-                    content: Some(vec![xai_grok_sampling_types::rs::ReasoningTextContent {
-                        text: "391/4 = 97.75.".to_string(),
-                    }]),
+                    // Tagged 0.42.1 shape — it moves the `xw_` preimage; see the note on the
+                    // first reasoning item of this history.
+                    content: Some(vec![
+                        xai_grok_sampling_types::rs::ReasoningItemContent::ReasoningText(
+                            xai_grok_sampling_types::rs::ReasoningTextContent {
+                                text: "391/4 = 97.75.".to_string(),
+                            },
+                        ),
+                    ]),
                     encrypted_content: None,
                     status: None,
                 }.into()),
@@ -990,14 +1066,11 @@ async fn family_switch_responses_target_preserves_reasoning_for_projection() {
                 .await
                 .expect("mock inference server");
             actor
-                .handle_set_session_model(
-                    switch_target_config("gpt-5.6-sol", server.url()),
-                    false,
-                    true,
-                    false,
-                    true,
-                    85,
-                )
+                .handle_set_session_model(crate::session::SessionModelSwitch {
+                    is_family_switch: true,
+                    skip_prompt_rewrite: true,
+                    ..test_model_switch(switch_target_config("gpt-5.6-sol", server.url()))
+                })
                 .await
                 .expect("the switch must succeed");
             // (a) the preemptive family-switch compact must be skipped.
@@ -1034,11 +1107,23 @@ async fn family_switch_responses_target_preserves_reasoning_for_projection() {
             }
             // (b) the .71 projection must have re-keyed the items exactly as
             // the pub ST oracle computes (the actor calls the same function).
+            // apex-waj.35 (PA-1) added the route as the 5th argument; this row is a
+            // /v1/responses target and the case pins the T1 reasoning re-key only, so
+            // the tuple carries the row's backend with an inert (un-admitted) route —
+            // exactly what the actor would assemble for a row without the flag.
             let oracle = project_switch_history(
                 &pre_switch,
                 "gpt-5.6-sol",
                 model_boundary_class("gpt-5.6-sol"),
                 None,
+                &TargetRoute::new(
+                    xai_grok_sampling_types::ApiBackend::Responses,
+                    model_boundary_class("gpt-5.6-sol"),
+                    xai_grok_sampling_types::SearchAdmission {
+                        supports_search_tool: false,
+                        has_searchable_tools: false,
+                    },
+                ),
             )
             .items;
             let pre_reasoning: Vec<_> = pre_switch
@@ -1072,7 +1157,7 @@ async fn family_switch_responses_target_preserves_reasoning_for_projection() {
                 let pre = pre_reasoning[idx];
                 let want = oracle_reasoning[idx];
                 assert!(
-                    got.id.starts_with("xw_"),
+                    got.id.as_deref().is_some_and(|id| id.starts_with("xw_")),
                     "the T1 re-key must mint an xw_ id, got {:?}",
                     got.id
                 );
@@ -1113,7 +1198,7 @@ async fn family_switch_messages_target_still_compacts_guard() {
                 ConversationItem::system("sys"),
                 ConversationItem::user("hello"),
                 ConversationItem::Reasoning(xai_grok_sampling_types::rs::ReasoningItem {
-                    id: "tco_res-uuid_call-uuid-0".to_string(),
+                    id: Some("tco_res-uuid_call-uuid-0".to_string()),
                     summary: vec![],
                     content: None,
                     encrypted_content: Some("tco_SEALEDCIPHERTEXT".to_string()),
@@ -1134,7 +1219,11 @@ async fn family_switch_messages_target_still_compacts_guard() {
                 ..Default::default()
             };
             actor
-                .handle_set_session_model(target, false, true, false, true, 85)
+                .handle_set_session_model(crate::session::SessionModelSwitch {
+                    is_family_switch: true,
+                    skip_prompt_rewrite: true,
+                    ..test_model_switch(target)
+                })
                 .await
                 .expect("compact failure is log-only; the switch must succeed");
             let requests = server.requests();
@@ -1171,6 +1260,95 @@ async fn family_switch_messages_target_still_compacts_guard() {
         })
         .await;
 }
+/// A family switch compacts with the new model over the lossy view: the request must contain nothing but plain `{role, content}` text messages.
+#[tokio::test(flavor = "current_thread")]
+async fn family_switch_compacts_lossy_with_new_model() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
+            let (persistence_tx, _persistence_rx) = mpsc::unbounded_channel();
+            let actor =
+                Arc::new(create_test_actor(10_000, 200_000, 85, gateway_tx, persistence_tx).await);
+            actor.chat_state_handle.replace_conversation(vec![
+                ConversationItem::system("sys"),
+                ConversationItem::user("hello"),
+                ConversationItem::Reasoning(
+                    xai_grok_sampling_types::rs::ReasoningItem {
+                        id: Some("tco_res-uuid_call-uuid-0".to_string()),
+                        summary: vec![],
+                        content: None,
+                        encrypted_content: Some("tco_SEALEDCIPHERTEXT".to_string()),
+                        status: None,
+                    }
+                    .into(),
+                ),
+                ConversationItem::assistant_tool_calls(vec![xai_grok_sampling_types::ToolCall {
+                    namespace: None,
+                    id: std::sync::Arc::<str>::from("call_xai_minted_id"),
+                    name: "run_terminal_command".to_string(),
+                    arguments: std::sync::Arc::<str>::from(r#"{"command":"ls"}"#),
+                }]),
+                ConversationItem::ToolResult(xai_grok_sampling_types::ToolResultItem {
+                    tool_call_id: "call_xai_minted_id".to_string(),
+                    content: std::sync::Arc::<str>::from("file listing"),
+                    images: Vec::new(),
+                    is_error: false,
+                }),
+                ConversationItem::assistant("done"),
+            ]);
+            let server = xai_grok_test_support::MockInferenceServer::start()
+                .await
+                .expect("mock inference server");
+            actor
+                .handle_set_session_model(crate::session::SessionModelSwitch {
+                    sampling_config: xai_grok_sampler::SamplerConfig {
+                        api_backend: crate::sampling::ApiBackend::ChatCompletions,
+                        ..switch_target_config("new-model", server.url())
+                    },
+                    use_concise: false,
+                    is_family_switch: true,
+                    apply_prompt_override: false,
+                    skip_prompt_rewrite: true,
+                    auto_compact_threshold_percent: 85,
+                    system_prompt_label: xai_grok_agent::DEFAULT_SYSTEM_PROMPT_LABEL.to_owned(),
+                    context_window_selection: SwitchContextWindow::Set(None),
+                    supported_context_windows: Vec::new(),
+                })
+                .await
+                .expect("compact failure is log-only; the switch must succeed");
+            let requests = server.requests();
+            assert!(
+                !requests.is_empty(),
+                "family switch must fire a compaction sample"
+            );
+            let body = at(&requests, 0).body.as_ref().unwrap();
+            assert_eq!(
+                j(body, "model"),
+                "new-model",
+                "summarizer must be the NEW model"
+            );
+            for message in j(body, "messages").as_array().unwrap() {
+                let keys: Vec<&String> = message.as_object().unwrap().keys().collect();
+                assert!(
+                    keys.iter().all(|k| *k == "role" || *k == "content"),
+                    "lossy view must send plain text messages, got keys {keys:?} in {message}"
+                );
+                assert!(
+                    matches!(
+                        j(message, "role").as_str(),
+                        Some("system" | "user" | "assistant")
+                    ),
+                    "non-message item: {message}"
+                );
+                assert!(
+                    j(message, "content").is_string(),
+                    "non-text content in {message}"
+                );
+            }
+        })
+        .await;
+}
 /// 401 auto-compact: SUPPRESS_AUTH and a reauthable RetryState (abort for /login).
 #[tokio::test(flavor = "current_thread")]
 async fn e2e_auto_compact_401_suppresses_auth_and_surfaces_reauth() {
@@ -1200,6 +1378,7 @@ async fn e2e_auto_compact_401_suppresses_auth_and_surfaces_reauth() {
                         tokens_used: 180_000,
                         context_window: 200_000,
                         percentage: 90,
+                        reason_override: None,
                     },
                     false,
                 )
@@ -1286,6 +1465,7 @@ async fn e2e_auto_compact_413_steps_ladder_then_sticky_size_suppress() {
                 ConversationItem::system("sys"),
                 ConversationItem::user("hello"),
                 ConversationItem::assistant_tool_calls(vec![xai_grok_sampling_types::ToolCall {
+                    namespace: None,
                     id: std::sync::Arc::<str>::from("call_1"),
                     name: "run_terminal_command".to_string(),
                     arguments: std::sync::Arc::<str>::from(r#"{"command":"ls"}"#),
@@ -1306,6 +1486,7 @@ async fn e2e_auto_compact_413_steps_ladder_then_sticky_size_suppress() {
                         tokens_used: 180_000,
                         context_window: 200_000,
                         percentage: 90,
+                        reason_override: None,
                     },
                     false,
                 )
@@ -1317,9 +1498,13 @@ async fn e2e_auto_compact_413_steps_ladder_then_sticky_size_suppress() {
                 3,
                 "413 must step the input ladder exactly once per stage"
             );
-            assert!(!bodies[0].is_empty(), "server must capture request bodies");
+            assert!(
+                !at(&bodies, 0).is_empty(),
+                "server must capture request bodies"
+            );
             assert_ne!(
-                bodies[2], bodies[0],
+                at(&bodies, 2),
+                at(&bodies, 0),
                 "lossy stage must send a degraded input, not the verbatim payload"
             );
             assert_eq!(
@@ -1530,7 +1715,7 @@ async fn bare_manual_compact_failure_does_not_suppress_auto() {
                 ConversationItem::system("sys"),
                 ConversationItem::user("hello"),
             ]);
-            let result = actor.run_compact(None).await;
+            let result = actor.run_compact().await;
             let err = result.expect_err("mock 400 must fail the compaction");
             assert_eq!(
                 crate::session::helpers::session_compact::compact_error_kind(&err),
@@ -1548,6 +1733,7 @@ async fn bare_manual_compact_failure_does_not_suppress_auto() {
                         tokens_used: 180_000,
                         context_window: 200_000,
                         percentage: 90,
+                        reason_override: None,
                     },
                     false,
                 )
@@ -1588,6 +1774,7 @@ async fn transient_auto_compact_failure_notifies_with_real_error() {
                         tokens_used: 180_000,
                         context_window: 200_000,
                         percentage: 90,
+                        reason_override: None,
                     },
                     false,
                 )
@@ -1630,12 +1817,26 @@ async fn transient_auto_compact_failure_notifies_with_real_error() {
         })
         .await;
 }
+/// Point the actor's sampling at a mock server that answers every request with `summary`.
+/// Callers keep the returned server bound: dropping it shuts the server down.
+async fn route_compaction_to_mock_server(
+    actor: &SessionActor,
+    summary: String,
+) -> xai_grok_test_support::MockInferenceServer {
+    let server = xai_grok_test_support::MockInferenceServer::start()
+        .await
+        .unwrap();
+    server.set_response(summary);
+    let mut cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
+    cfg.base_url = server.url();
+    actor.chat_state_handle.update_sampling_config(cfg);
+    server
+}
 /// A successful compaction lets failed-server announcements fire again.
 /// The failure reminder was dropped with the compacted context (unlike connected servers, which the compaction context carries).
 /// So the announced episodes clear and the MCP reminder goes dirty for a re-announcement at the next injection.
 #[tokio::test(flavor = "current_thread")]
 async fn compaction_rearms_failed_server_announcements() {
-    use xai_grok_test_support::MockInferenceServer;
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
@@ -1643,11 +1844,8 @@ async fn compaction_rearms_failed_server_announcements() {
             let (persistence_tx, _persistence_rx) = mpsc::unbounded_channel();
             let actor =
                 Arc::new(create_test_actor(50_000, 200_000, 85, gateway_tx, persistence_tx).await);
-            let server = MockInferenceServer::start().await.unwrap();
-            server.set_response("Summary of prior work. ".repeat(30));
-            let mut cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
-            cfg.base_url = server.url();
-            actor.chat_state_handle.update_sampling_config(cfg);
+            let _server =
+                route_compaction_to_mock_server(&actor, "Summary of prior work. ".repeat(30)).await;
             let filler = "x".repeat(8_000);
             actor.chat_state_handle.replace_conversation(vec![
                 ConversationItem::system("sys"),
@@ -1663,7 +1861,7 @@ async fn compaction_rearms_failed_server_announcements() {
             actor
                 .mcp_reminder_dirty
                 .store(false, std::sync::atomic::Ordering::Relaxed);
-            let result = actor.run_compact(None).await;
+            let result = actor.run_compact().await;
             assert!(result.is_ok(), "compaction should succeed: {result:?}");
             assert!(
                 actor.mcp_announcements.lock().failed.is_empty(),
@@ -1678,13 +1876,172 @@ async fn compaction_rearms_failed_server_announcements() {
         })
         .await;
 }
+/// The re-added last query keeps the image parts and `<image_files>` block of the turn it came from,
+/// both in the live conversation and in the persisted compaction checkpoint.
+#[tokio::test(flavor = "current_thread")]
+async fn compaction_keeps_last_user_turn_images_and_paths() {
+    const IMAGE_SENTINEL: &str = "data:image/png;base64,last-turn-image-sentinel";
+    const IMAGE_FILES_BLOCK: &str =
+        "<image_files>\n1. /tmp/test-session/assets/image-1.png\n</image_files>";
+    fn carried_image_item(items: &[ConversationItem]) -> Option<&ConversationItem> {
+        items
+            .iter()
+            .find(|item| {
+                matches!(
+                item,
+                ConversationItem::User(user)
+                    if user.synthetic_reason.is_human()
+                        && user.content.iter().any(|part| {
+                            matches!(part, ContentPart::Image { url } if url.as_ref() == IMAGE_SENTINEL)
+                        })
+            )
+            })
+    }
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
+            let (persistence_tx, mut persistence_rx) = mpsc::unbounded_channel();
+            let actor = Arc::new(
+                create_test_actor(50_000, 200_000, 85, gateway_tx, persistence_tx).await,
+            );
+            let _server = route_compaction_to_mock_server(
+                    &actor,
+                    "Summary of prior work. ".repeat(30),
+                )
+                .await;
+            let filler = "x".repeat(8_000);
+            actor
+                .chat_state_handle
+                .replace_conversation(
+                    vec![
+                ConversationItem::system("sys"),
+                ConversationItem::user(format!("u0 {filler}")),
+                ConversationItem::assistant(format!("a0 {filler}")),
+                ConversationItem::user_with_parts(vec![
+                    ContentPart::Text {
+                        text: format!(
+                            "{IMAGE_FILES_BLOCK}\n\n<user_query>\nwhat is in this screenshot?\n</user_query>"
+                        )
+                        .into(),
+                    },
+                    ContentPart::Image {
+                        url: IMAGE_SENTINEL.into(),
+                    },
+                ]),
+            ],
+                );
+            let result = actor.run_compact().await;
+            assert!(result.is_ok(), "compaction should succeed: {result:?}");
+            let conversation = actor.chat_state_handle.get_conversation().await;
+            let carried = carried_image_item(&conversation)
+                .expect("compacted history must keep a human item with the image");
+            let text = carried.text_content();
+            assert!(text.contains(IMAGE_FILES_BLOCK), "{text}");
+            assert!(
+                text.contains("<user_query>\nwhat is in this screenshot?\n</user_query>"),
+                "{text}"
+            );
+            let mut checkpoint = None;
+            while let Ok(message) = persistence_rx.try_recv() {
+                if let PersistenceMsg::CompactionCheckpoint(file) = message {
+                    checkpoint = Some(file);
+                }
+            }
+            let checkpoint = checkpoint.expect("compaction must persist a checkpoint");
+            let persisted = carried_image_item(&checkpoint.compacted_history)
+                .expect("checkpoint must keep the human item with the image");
+            assert!(persisted.text_content().contains(IMAGE_FILES_BLOCK));
+        })
+        .await;
+}
+/// Paths of earlier attachments come back as one note listing only regular files inside the session
+/// assets dir, and a second compaction re-harvests that note instead of losing it.
+#[tokio::test(flavor = "current_thread")]
+async fn compaction_paths_note_survives_second_compaction_and_filters_missing_files() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
+            let (persistence_tx, _persistence_rx) = mpsc::unbounded_channel();
+            let actor = Arc::new(
+                create_test_actor(50_000, 200_000, 85, gateway_tx, persistence_tx).await,
+            );
+            let assets_dir = crate::session::image_describe::session_assets_dir(
+                &crate::session::persistence::ensure_owner_only_session_dir(
+                        &actor.session_info,
+                    )
+                    .unwrap(),
+            );
+            crate::util::grok_home::create_dir_all_owner_only(&assets_dir).unwrap();
+            let existing = assets_dir.join("image-note-flow.png");
+            std::fs::write(&existing, b"png").unwrap();
+            let existing = existing.to_string_lossy().into_owned();
+            let missing = assets_dir
+                .join("image-gone.png")
+                .to_string_lossy()
+                .into_owned();
+            let planted = "/etc/hostname";
+            let _server = route_compaction_to_mock_server(
+                    &actor,
+                    "Summary of prior work. ".repeat(30),
+                )
+                .await;
+            let filler = "x".repeat(8_000);
+            actor
+                .chat_state_handle
+                .replace_conversation(
+                    vec![
+                ConversationItem::system("sys"),
+                ConversationItem::user(format!(
+                    "<image_files>\n1. {existing}\n2. {planted}\n</image_files>\n\n<user_query>\nu0 {filler}\n</user_query>"
+                )),
+                ConversationItem::assistant(format!("a0 {filler}")),
+                ConversationItem::user(format!(
+                    "<image_files>\n1. {missing}\n</image_files>\n\n<user_query>\nu1\n</user_query>"
+                )),
+                ConversationItem::assistant("a1"),
+                ConversationItem::user("final query"),
+            ],
+                );
+            let result = actor.run_compact().await;
+            assert!(result.is_ok(), "first compaction should succeed: {result:?}");
+            let mut conversation = actor.chat_state_handle.get_conversation().await;
+            conversation
+                .push(ConversationItem::user("<user_query>\nnext task\n</user_query>"));
+            conversation.push(ConversationItem::assistant("on it"));
+            actor.chat_state_handle.replace_conversation(conversation);
+            let result = actor.run_compact().await;
+            assert!(result.is_ok(), "second compaction should succeed: {result:?}");
+            let conversation = actor.chat_state_handle.get_conversation().await;
+            std::fs::remove_file(&existing).unwrap();
+            let notes: Vec<String> = conversation
+                .iter()
+                .filter(|item| {
+                    matches!(
+                        item,
+                        ConversationItem::User(user)
+                            if user.synthetic_reason == SyntheticReason::CompactionMeta
+                    )
+                })
+                .map(ConversationItem::text_content)
+                .filter(|text| text.starts_with("<image_files>"))
+                .collect();
+            let [note] = notes.as_slice() else {
+                panic!("exactly one paths note expected, got: {notes:?}");
+            };
+            assert_eq!(note.matches(existing.as_str()).count(), 1, "{note}");
+            assert!(!note.contains(missing.as_str()), "{note}");
+            assert!(!note.contains(planted), "{note}");
+        })
+        .await;
+}
 /// A forked session whose whole-transcript inherited prefix alone exceeds the auto-compact threshold releases the prefix on compaction.
 /// That lets the conversation actually shrink below the threshold.
 /// The release stays sticky across further compactions (no unbounded compaction loop).
 #[tokio::test(flavor = "current_thread")]
 async fn forked_prefix_released_under_pressure_and_stays_released() {
     use crate::session::compaction_config::SUPPRESS_NONE;
-    use xai_grok_test_support::MockInferenceServer;
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
@@ -1701,11 +2058,8 @@ async fn forked_prefix_released_under_pressure_and_stays_released() {
             let mut actor = create_test_actor(0, 40_000, 80, gateway_tx, persistence_tx).await;
             actor.startup_hints.inherited_prefix_len = Some(prefix_len);
             let actor = Arc::new(actor);
-            let server = MockInferenceServer::start().await.unwrap();
-            server.set_response("Summary of prior work. ".repeat(30));
-            let mut cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
-            cfg.base_url = server.url();
-            actor.chat_state_handle.update_sampling_config(cfg);
+            let _server =
+                route_compaction_to_mock_server(&actor, "Summary of prior work. ".repeat(30)).await;
             actor.chat_state_handle.replace_conversation(conv);
             let threshold_tokens = 40_000u64 * 80 / 100;
             let before = actor.chat_state_handle.get_total_tokens().await;
@@ -1713,7 +2067,7 @@ async fn forked_prefix_released_under_pressure_and_stays_released() {
                 before > threshold_tokens,
                 "seed must exceed threshold: {before} <= {threshold_tokens}"
             );
-            let result = actor.run_compact(None).await;
+            let result = actor.run_compact().await;
             assert!(result.is_ok(), "compaction should succeed: {result:?}");
             assert!(
                 actor.compaction.prefix_released.load(Relaxed),
@@ -1733,7 +2087,7 @@ async fn forked_prefix_released_under_pressure_and_stays_released() {
                 SUPPRESS_NONE,
                 "a shrunk conversation must not suppress AUTO"
             );
-            let result = actor.run_compact(None).await;
+            let result = actor.run_compact().await;
             assert!(
                 result.is_ok(),
                 "second compaction should succeed: {result:?}"
@@ -1750,18 +2104,7 @@ async fn forked_prefix_released_under_pressure_and_stays_released() {
         })
         .await;
 }
-/// The pathological case, rewritten for apex-ayl.89 (C1-lite): a
-/// candidate whose system prompt alone exceeds the per-item cap used to
-/// be installed silently — the session then bricks on EVERY subsequent
-/// turn (the N3 local rejection hits the system block pre-HTTP, so the
-/// old "compaction succeeds, session continues" expectation WAS the
-/// silent-brick defect class). Under the validate-before-install guard
-/// (Sites A/B) the same candidate now fails LOUD before anything is
-/// persisted or replaced: AUTO is suppressed stickily, the live
-/// conversation stays untouched, NO checkpoint is persisted (Site A
-/// fires first), and the manual trigger surfaces the Err through the
-/// slash path WITHOUT an AutoCompactFailed notification (manual is
-/// suppression-exempt — the notification is the AUTO-trigger contract).
+/// A system prefix exceeding the body limit must not replace or checkpoint history.
 #[tokio::test(flavor = "current_thread")]
 async fn over_cap_system_candidate_fails_loud_and_suppresses_auto() {
     use crate::session::compaction_config::SUPPRESS_STICKY;
@@ -1771,10 +2114,7 @@ async fn over_cap_system_candidate_fails_loud_and_suppresses_auto() {
         .run_until(async {
             let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
             let (persistence_tx, mut persistence_rx) = mpsc::unbounded_channel();
-            // Cap-agnostic: (MAX+1) est tokens + JSON overhead — over the
-            // per-item cap at any cap value (apex-ayl.47 bump made the
-            // old 150_000-char literal sub-cap at 100_000).
-            let huge_system = compactn3_over_cap_text(0);
+            let huge_system = compaction_over_body_limit_text(0);
             let conv = vec![
                 ConversationItem::system(huge_system),
                 ConversationItem::user("q"),
@@ -1797,10 +2137,10 @@ async fn over_cap_system_candidate_fails_loud_and_suppresses_auto() {
                 before > threshold_tokens,
                 "seed must exceed threshold: {before}"
             );
-            let result = actor.run_compact(None).await;
+            let result = actor.run_compact().await;
             assert!(
                 result.is_err(),
-                "an over-cap candidate (system prompt alone over the per-item cap) \
+                "an over-cap candidate (system prompt alone over the encoded-body limit) \
                  must fail LOUD at install — nothing may be installed (C1-lite, apex-ayl.89): \
                  {result:?}"
             );
@@ -1822,14 +2162,10 @@ async fn over_cap_system_candidate_fails_loud_and_suppresses_auto() {
             while let Ok(msg) = persistence_rx.try_recv() {
                 match &msg {
                     PersistenceMsg::CompactionCheckpoint(_) => saw_checkpoint = true,
-                    PersistenceMsg::Update(crate::session::storage::SessionUpdate::Xai(
-                        notif,
-                    )) => {
+                    PersistenceMsg::Update(crate::session::storage::SessionUpdate::Xai(notif)) => {
                         if matches!(
                             &notif.update,
-                            crate::extensions::notification::SessionUpdate::AutoCompactFailed {
-                                ..
-                            }
+                            crate::extensions::notification::SessionUpdate::AutoCompactFailed { .. }
                         ) {
                             saw_failure = true;
                         }
@@ -1845,6 +2181,66 @@ async fn over_cap_system_candidate_fails_loud_and_suppresses_auto() {
                 !saw_failure,
                 "manual trigger: the Err surfaces through the slash path — \
                  no AutoCompactFailed (that is the AUTO-trigger contract)"
+            );
+        })
+        .await;
+}
+/// The pathological case: even the released (summarized) history exceeds the threshold because the system prompt alone is over budget.
+/// A forked session then sets sticky suppression instead of clearing it, WITHOUT a user-facing failure event.
+/// So AUTO is not immediately re-enabled while the compaction itself still reports success.
+#[tokio::test(flavor = "current_thread")]
+async fn forked_release_still_over_threshold_suppresses_auto() {
+    use crate::session::compaction_config::SUPPRESS_STICKY;
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
+            let (persistence_tx, mut persistence_rx) = mpsc::unbounded_channel();
+            let huge_system = "s".repeat(150_000);
+            let conv = vec![
+                ConversationItem::system(huge_system),
+                ConversationItem::user("q"),
+                ConversationItem::assistant("a"),
+                ConversationItem::user("final query"),
+            ];
+            let prefix_len = conv.len();
+            let mut actor = create_test_actor(0, 40_000, 80, gateway_tx, persistence_tx).await;
+            actor.startup_hints.inherited_prefix_len = Some(prefix_len);
+            let actor = Arc::new(actor);
+            let _server = route_compaction_to_mock_server(&actor, "Summary. ".repeat(70)).await;
+            actor.chat_state_handle.replace_conversation(conv);
+            let threshold_tokens = 40_000u64 * 80 / 100;
+            let before = actor.chat_state_handle.get_total_tokens().await;
+            assert!(
+                before > threshold_tokens,
+                "seed must exceed threshold: {before}"
+            );
+            let result = actor.run_compact().await;
+            assert!(result.is_ok(), "compaction should succeed: {result:?}");
+            assert!(
+                actor.compaction.prefix_released.load(Relaxed),
+                "prefix must be released under pressure"
+            );
+            assert_eq!(
+                actor.compaction.auto_compact_suppressed.load(Relaxed),
+                SUPPRESS_STICKY,
+                "an over-threshold released history must set sticky suppression"
+            );
+            let mut saw_failure = false;
+            while let Ok(msg) = persistence_rx.try_recv() {
+                if let PersistenceMsg::Update(crate::session::storage::SessionUpdate::Xai(notif)) =
+                    msg
+                    && matches!(
+                        &notif.update,
+                        crate::extensions::notification::SessionUpdate::AutoCompactFailed { .. }
+                    )
+                {
+                    saw_failure = true;
+                }
+            }
+            assert!(
+                !saw_failure,
+                "successful compaction must not emit AutoCompactFailed"
             );
         })
         .await;
@@ -1869,10 +2265,13 @@ fn cancelled_error_is_typed_and_extracts_to_cancel_text() {
 #[test]
 fn compact_error_data_scrubs_and_caps_raw_producer_input() {
     use crate::session::helpers::session_compact::{CompactErrorKind, compact_error_data};
-    let (service, replacement) = crate::sampling::error::SERVICE_NAME_REWRITES[0];
+    let Some(&(service, replacement)) = crate::sampling::error::SERVICE_NAME_REWRITES.first()
+    else {
+        panic!("SERVICE_NAME_REWRITES must be non-empty");
+    };
     let raw = format!("{service} exploded:\nsecond line {}", "z".repeat(400));
     let data = compact_error_data(CompactErrorKind::Failed, &raw);
-    let message = data["message"].as_str().expect("message key");
+    let message = j(&data, "message").as_str().expect("message key");
     assert!(
         !message.contains(service),
         "service names must be scrubbed at the wire: {message}"
@@ -1885,12 +2284,18 @@ fn compact_error_data_scrubs_and_caps_raw_producer_input() {
     assert!(message.ends_with('…'), "truncation marker: {message}");
     let cased = service.to_ascii_uppercase();
     assert_eq!(
-        compact_error_data(CompactErrorKind::Failed, &format!("{cased} timed out"))["message"],
-        format!("{replacement} timed out")
+        j(
+            &compact_error_data(CompactErrorKind::Failed, &format!("{cased} timed out")),
+            "message",
+        ),
+        &format!("{replacement} timed out")
     );
     let normalized = "API error (status 400 Bad Request): invalid_image: too big";
     assert_eq!(
-        compact_error_data(CompactErrorKind::Failed, normalized)["message"],
+        j(
+            &compact_error_data(CompactErrorKind::Failed, normalized),
+            "message",
+        ),
         normalized
     );
 }
@@ -2002,6 +2407,7 @@ fn suppress_reason_as_str_is_stable() {
 mod preserve_prefix {
     use super::super::preserve_inherited_prefix;
     use super::super::project_preserved_reseed_tokens;
+    use super::at;
     use xai_grok_sampling_types::conversation::ConversationItem;
     #[test]
     fn splices_inherited_with_compacted_suffix() {
@@ -2017,7 +2423,7 @@ mod preserve_prefix {
         ];
         let items = preserve_inherited_prefix(&conversation, compacted, 3).expect("Ok");
         assert_eq!(items.len(), 4);
-        assert!(matches!(items[0], ConversationItem::System(_)));
+        assert!(matches!(at(&items, 0), ConversationItem::System(_)));
     }
     /// Invariant: a head-only prefix lets compaction shrink the conversation; a whole-transcript prefix does not.
     /// That pinned floor is what causes the compaction loop.
@@ -2247,7 +2653,7 @@ async fn xw_orphan_compact_model_bound_400_arms_strip_retry() {
                 ConversationItem::system("sys"),
                 ConversationItem::user("hello"),
                 ConversationItem::Reasoning(xai_grok_sampling_types::rs::ReasoningItem {
-                    id: "tco_xw_orphan_0".to_string(),
+                    id: Some("tco_xw_orphan_0".to_string()),
                     summary: vec![xai_grok_sampling_types::rs::SummaryPart::SummaryText(
                         xai_grok_sampling_types::rs::SummaryTextContent {
                             text: "xw_orphan_model_bound_reasoning".to_string(),
@@ -2267,6 +2673,7 @@ async fn xw_orphan_compact_model_bound_400_arms_strip_retry() {
                         tokens_used: 180_000,
                         context_window: 200_000,
                         percentage: 90,
+                        reason_override: None,
                     },
                     false,
                 )
@@ -2294,14 +2701,40 @@ async fn xw_orphan_compact_model_bound_400_arms_strip_retry() {
 // apex-ayl.89 (COMPACT-N3-1) — C1-lite RED phase
 // ============================================================================
 
-/// apex-ayl.89 (cap-agnostic): over-cap content sized FROM the constant
-/// `MAX_MODEL_CONTEXT_ITEM_TOKENS` (self-adjusting — never a hardcoded
-/// cap number). At any cap value this is (MAX+1) tokens + slack.
-fn compactn3_over_cap_text(slack: usize) -> String {
-    "x".repeat((xai_grok_sampling_types::request_validation::MAX_MODEL_CONTEXT_ITEM_TOKENS + 1)
-        as usize
-        * 4
-        + slack)
+#[tokio::test(flavor = "current_thread")]
+async fn responses_compaction_installs_a_150k_estimate_item() {
+    tokio::task::LocalSet::new().run_until(async {
+        let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
+        let (persistence_tx, mut persistence_rx) = mpsc::unbounded_channel();
+        let actor = Arc::new(create_test_actor(180_000, 200_000, 85, gateway_tx, persistence_tx).await);
+        let server = xai_grok_test_support::MockInferenceServer::start().await.unwrap();
+        let mut cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
+        cfg.base_url = server.url();
+        cfg.api_backend = xai_grok_sampling_types::ApiBackend::Responses;
+        actor.chat_state_handle.update_sampling_config(cfg);
+        server.set_response("s".repeat(600));
+        let query = format!("large-real-query {}", "q".repeat(150_000 * 4));
+        actor.chat_state_handle.replace_conversation(vec![
+            ConversationItem::system("sys"), ConversationItem::user(query.clone()),
+            ConversationItem::assistant("ok"),
+        ]);
+        actor.run_compact_only(AutoCompactTriggerInfo {
+            tokens_used: 180_000, context_window: 200_000, percentage: 90, reason_override: None,
+        }, false).await.expect("a large item below the request body cap must install after Responses compaction");
+        let history = actor.chat_state_handle.get_conversation().await;
+        assert!(history.iter().any(|item| item.text_content().contains(&query)));
+        let checkpoint = std::iter::from_fn(|| persistence_rx.try_recv().ok())
+            .any(|message| matches!(message, PersistenceMsg::CompactionCheckpoint(_)));
+        assert!(checkpoint, "the accepted large candidate is persisted");
+    }).await;
+}
+
+fn compaction_over_body_limit_text(slack: usize) -> String {
+    "x".repeat(
+        xai_grok_sampling_types::request_validation::MAX_ENCODED_MESSAGES_REQUEST_BYTES as usize
+            + 1
+            + slack,
+    )
 }
 
 /// apex-ayl.89 (RED 3/6 shared): drive AUTO compaction through the rig
@@ -2312,7 +2745,7 @@ fn compactn3_over_cap_text(slack: usize) -> String {
 /// WAS emitted with the actionable cap message (fix-pass 1 M1 ordering:
 /// the notification goes out BEFORE the sticky store, else the
 /// run_compact_only Err arm's `!is_suppressed()` gate silences it).
-async fn compactn3_assert_caps_loud_fail(
+async fn compaction_assert_limits_loud_fail(
     actor: &Arc<SessionActor>,
     persistence_rx: &mut mpsc::UnboundedReceiver<PersistenceMsg>,
     seed_len: usize,
@@ -2323,6 +2756,7 @@ async fn compactn3_assert_caps_loud_fail(
                 tokens_used: 180_000,
                 context_window: 200_000,
                 percentage: 90,
+                reason_override: None,
             },
             false,
         )
@@ -2357,7 +2791,7 @@ async fn compactn3_assert_caps_loud_fail(
             PersistenceMsg::Update(SessionUpdate::Xai(notif)) => {
                 if let XaiSessionUpdate::AutoCompactFailed { error } = &notif.update {
                     assert!(
-                        error.contains("violates the wire per-item cap"),
+                        error.contains("violates the wire request limits"),
                         "the notification must carry the actionable cap message: {error}"
                     );
                     assert!(
@@ -2380,153 +2814,111 @@ async fn compactn3_assert_caps_loud_fail(
     );
 }
 
-/// apex-ayl.89 (RED 3b): apply path — a candidate history that fails the
-/// per-item caps (a single over-cap REAL item; C3c never truncates or
-/// splits real items) ⇒ `run_compact_inner` returns Err, the
-/// conversation is NOT replaced, NO checkpoint is persisted, AUTO is
-/// suppressed stickily, and the AutoCompactFailed notification is
-/// emitted.
-///
-/// PRE-CUT: no guard — the over-cap history is silently installed (the
-/// brick) and `run_compact_only` returns Ok ⇒ this test fails.
+/// An oversized protected query is rejected before replacement/checkpoint persistence.
 #[tokio::test(flavor = "current_thread")]
-async fn compactn3_red3b_over_cap_real_item_loud_fail() {
+async fn compaction_over_body_limit_real_item_loud_fail() {
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
             let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
             let (persistence_tx, mut persistence_rx) = mpsc::unbounded_channel();
-            let actor = Arc::new(
-                create_test_actor(180_000, 200_000, 85, gateway_tx, persistence_tx).await,
-            );
+            let actor =
+                Arc::new(create_test_actor(180_000, 200_000, 85, gateway_tx, persistence_tx).await);
             let server = xai_grok_test_support::MockInferenceServer::start()
                 .await
                 .expect("mock inference server");
-            let mut cfg = actor
-                .chat_state_handle
-                .get_sampling_config()
-                .await
-                .unwrap();
+            let mut cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
             cfg.base_url = server.url();
             actor.chat_state_handle.update_sampling_config(cfg);
             // Small, non-degenerate summary; the over-cap item is the REAL query.
             server.set_response("s".repeat(600));
             actor.chat_state_handle.replace_conversation(vec![
                 ConversationItem::system("sys"),
-                ConversationItem::user(compactn3_over_cap_text(4)),
+                ConversationItem::user(compaction_over_body_limit_text(4)),
                 ConversationItem::assistant("ok"),
             ]);
-            compactn3_assert_caps_loud_fail(&actor, &mut persistence_rx, 3).await;
+            compaction_assert_limits_loud_fail(&actor, &mut persistence_rx, 3).await;
         })
         .await;
 }
 
-/// apex-ayl.89 (RED 6b): apply path — repeated same-class: the session
-/// has NO real user turn, so the producer emits its two CM items
-/// (prefix + summary) ADJACENT; same class ⇒ merged under C3c into ONE
-/// over-cap message ⇒ Site A fails LOUD (auto notification + sticky +
-/// Err). PRE-CUT: silent brick — the installed history rejects the next
-/// turn locally. The summary (the rig-controllable CM) carries the
-/// over-cap size from the constant; the exact 2×(MAX/2+1)*4 shape is
-/// pinned at the helper level (RED 6a) — the producer's prefix CM is
-/// template-rendered and not size-controllable in this rig.
+/// Same-class summary metadata exceeding the body limit must not be installed.
 #[tokio::test(flavor = "current_thread")]
-async fn compactn3_red6b_same_class_cm_run_loud_fail() {
+async fn compaction_over_body_limit_same_class_cm_loud_fail() {
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
             let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
             let (persistence_tx, mut persistence_rx) = mpsc::unbounded_channel();
-            let actor = Arc::new(
-                create_test_actor(180_000, 200_000, 85, gateway_tx, persistence_tx).await,
-            );
+            let actor =
+                Arc::new(create_test_actor(180_000, 200_000, 85, gateway_tx, persistence_tx).await);
             let server = xai_grok_test_support::MockInferenceServer::start()
                 .await
                 .expect("mock inference server");
-            let mut cfg = actor
-                .chat_state_handle
-                .get_sampling_config()
-                .await
-                .unwrap();
+            let mut cfg = actor.chat_state_handle.get_sampling_config().await.unwrap();
             cfg.base_url = server.url();
             actor.chat_state_handle.update_sampling_config(cfg);
             // The summary CM carries the over-cap size (same-class merge
             // with the small prefix CM ⇒ the coalesced run exceeds the cap).
-            server.set_response(compactn3_over_cap_text(4));
+            server.set_response(compaction_over_body_limit_text(4));
             actor.chat_state_handle.replace_conversation(vec![
                 ConversationItem::system("sys"),
                 ConversationItem::system_reminder("reminder"),
             ]);
-            compactn3_assert_caps_loud_fail(&actor, &mut persistence_rx, 2).await;
+            compaction_assert_limits_loud_fail(&actor, &mut persistence_rx, 2).await;
         })
         .await;
 }
 
-/// apex-ayl.89 (RED 3a): the guard helper itself — a single over-cap
-/// REAL item sized from the constant (`compactn3_over_cap_text`) ⇒
-/// `projected_caps_ok` fails with `ItemTokenLimitExceeded`. PRE-CUT: the
-/// helper does not exist ⇒ compile failure = RED.
+/// The projected install guard rejects a single item exceeding the body limit.
 #[tokio::test(flavor = "current_thread")]
-async fn compactn3_red3a_projected_caps_ok_rejects_over_cap_real_item() {
+async fn compaction_over_body_limit_projected_guard_rejects_real_item() {
     use xai_grok_sampling_types::request_validation::RequestValidationError;
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
             let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
             let (persistence_tx, _persistence_rx) = mpsc::unbounded_channel();
-            let actor = Arc::new(
-                create_test_actor(10_000, 200_000, 85, gateway_tx, persistence_tx).await,
-            );
+            let actor =
+                Arc::new(create_test_actor(10_000, 200_000, 85, gateway_tx, persistence_tx).await);
             let err = actor
-                .projected_caps_ok(&[ConversationItem::user(compactn3_over_cap_text(4))])
+                .projected_caps_ok(&[ConversationItem::user(compaction_over_body_limit_text(4))])
                 .await
                 .expect_err(
                     "a single over-cap real item must fail the projected caps check \
                      (C3c never truncates or splits real items)",
                 );
             assert!(
-                matches!(
-                    err,
-                    RequestValidationError::ItemTokenLimitExceeded { .. }
-                ),
-                "the failure must be the N3 per-item cap: {err}"
+                matches!(err, RequestValidationError::EncodedBodyTooLarge { .. }),
+                "the failure must be the encoded-body limit: {err}"
             );
         })
         .await;
 }
 
-/// apex-ayl.89 (RED 6a): the same-class shape at the helper level — two
-/// CM items each `(MAX/2 + 1) * 4` bytes (each sub-cap alone). Same class
-/// ⇒ C3c keeps them merged (same-class merging is kept by design) ⇒ the
-/// coalesced item exceeds the cap ⇒ `projected_caps_ok` fails loud. This
-/// is the guardrail's value beyond the pinned shape: the over-cap
-/// residual of a same-class run is C1-lite's job, never a silent brick.
-/// PRE-CUT: the helper does not exist ⇒ compile failure = RED.
+/// Coalescing same-class metadata cannot bypass the encoded-body limit.
 #[tokio::test(flavor = "current_thread")]
-async fn compactn3_red6a_same_class_cm_merge_over_cap() {
+async fn compaction_over_body_limit_same_class_cm_merge() {
     use xai_grok_sampling_types::request_validation::RequestValidationError;
-    use xai_grok_sampling_types::{
-        build_messages_request, ConversationRequest,
-    };
+    use xai_grok_sampling_types::{ConversationRequest, build_messages_request};
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
             let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
             let (persistence_tx, _persistence_rx) = mpsc::unbounded_channel();
-            let actor = Arc::new(
-                create_test_actor(10_000, 200_000, 85, gateway_tx, persistence_tx).await,
-            );
-            let piece = (xai_grok_sampling_types::request_validation::MAX_MODEL_CONTEXT_ITEM_TOKENS
-                / 2
-                + 1) as usize
-                * 4;
+            let actor =
+                Arc::new(create_test_actor(10_000, 200_000, 85, gateway_tx, persistence_tx).await);
+            let piece =
+                (xai_grok_sampling_types::request_validation::MAX_ENCODED_MESSAGES_REQUEST_BYTES
+                    / 2
+                    + 1) as usize;
             let items = vec![
                 ConversationItem::system("sys"),
                 ConversationItem::user_meta("m".repeat(piece)),
                 ConversationItem::user_meta("n".repeat(piece)),
             ];
             // Same class ⇒ one merged user message (C3c keeps same-class
-            // merging); the merged estimate is over the per-item cap.
+            // merging); the merged estimate is over the encoded-body limit.
             let projected = build_messages_request(&ConversationRequest {
                 items: items.clone(),
                 model: Some("claude-sonnet-5".to_string()),
@@ -2541,19 +2933,162 @@ async fn compactn3_red6a_same_class_cm_merge_over_cap() {
                 user_count, 1,
                 "same-class CM items must project as ONE merged user message"
             );
-            let err = actor
-                .projected_caps_ok(&items)
-                .await
-                .expect_err(
-                    "the coalesced same-class CM run exceeds the per-item cap — \
+            let err = actor.projected_caps_ok(&items).await.expect_err(
+                "the coalesced same-class CM run exceeds the encoded-body limit — \
                      the install must be rejected (C1-lite)",
-                );
+            );
             assert!(
+                matches!(err, RequestValidationError::EncodedBodyTooLarge { .. }),
+                "the failure must be the encoded-body limit: {err}"
+            );
+        })
+        .await;
+}
+/// The legacy "call `search_tool` first … NEVER guess parameter names …" sentence has a second,
+/// independent render site. `run_compact_inner` builds the `McpToolNames` value (the
+/// `let mcp_tool_names: Option<McpToolNames>` gate in `session/compaction.rs`) that
+/// `to_system_reminder` formats into the
+/// `## Connected MCP Servers` section (`session/helpers/compaction_context.rs:244`). `5411b8fa`
+/// gated only the turn path (`acp_session_impl/mcp.rs:722`), so an admitted row got the
+/// local-tool-search instruction back after the first `/compress`.
+///
+/// The two arms live in ONE test because a lone assert-absent test is vacuous at this site: the
+/// `else` branch discards unresolved `${{ tools.by_kind.* }}` placeholders (its
+/// `.filter(|s| !s.is_empty() && !s.contains("by_kind"))` guards), so an
+/// actor with no registered `TemplateRenderer` yields `mcp_tool_names == None` in BOTH arms and the
+/// negative arm would pass on unfixed code. Arm A asserts the span is PRESENT — the fixture proving
+/// the render path is live — before arm B may be believed for lacking it. Both arms must still carry
+/// the server list, which `session/helpers/compaction_context.rs:237` gates separately, so closing
+/// the hint cannot regress the MCP-tool visibility closed under apex-ckqr.
+#[tokio::test(flavor = "current_thread")]
+async fn compaction_legacy_mcp_hint_gated_on_supports_search_tool() {
+    use std::collections::HashMap;
+    use xai_grok_test_support::MockInferenceServer;
+    use xai_grok_tools::types::template_renderer::TemplateRenderer;
+    use xai_grok_tools::types::tool::ToolKind;
+    /// What `ab_config.v1.json` pins as `legacy_reminder_pin`: 199 chars / 201 UTF-8 bytes once
+    /// `${{ tools.by_kind.* }}` has resolved to the two names the renderer below supplies.
+    const LEGACY_HINT: &str = "To use MCP tools, you MUST call `search_tool` first to retrieve the tool's input schema before calling `use_tool`. NEVER guess parameter names — always use the exact schema returned by `search_tool`.";
+    const SERVER_SECTION: &str = "## Connected MCP Servers";
+    const SERVER_LINE: &str = "- demo (2 tools)";
+    /// Compact a session whose live model is the catalog row `model`, and return the
+    /// `SyntheticReason::SystemReminder` item the compacted history installs.
+    async fn compact_over_row(model: &str, row_admits_search: bool) -> String {
+        let (manager, _tmp) = manager_with_entries();
+        manager.insert_test_entry("hts-legacy", entry_with_search_flag("hts-legacy", false));
+        manager.insert_test_entry("hts-native", entry_with_search_flag("hts-native", true));
+        assert_eq!(
+            manager.model_supports_search_tool(model),
+            row_admits_search,
+            "the catalog row `{model}` does not answer the flag this arm needs"
+        );
+        let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
+        let (persistence_tx, _persistence_rx) = mpsc::unbounded_channel();
+        let mut actor = create_test_actor(50_000, 200_000, 85, gateway_tx, persistence_tx).await;
+        actor.models_manager = manager;
+        let server = MockInferenceServer::start().await.expect("mock server");
+        server.set_response("Summary of prior work. ".repeat(30));
+        let mut cfg = actor
+            .chat_state_handle
+            .get_sampling_config()
+            .await
+            .expect("the test actor carries a sampling config");
+        cfg.base_url = server.url();
+        cfg.model = model.to_owned();
+        cfg.supports_search_tool = actor
+            .models_manager
+            .model_supports_search_tool(cfg.model.as_str());
+        actor.chat_state_handle.update_sampling_config(cfg);
+        // Two tools on one server. `connected_server_summaries()` reads this snapshot, and a
+        // non-empty result is what both the `else` branch and the server section need.
+        {
+            let mut snapshot = actor.tool_metadata_snapshot.lock().unwrap();
+            snapshot.tools = vec![
+                crate::session::tool_index::ToolMetadata {
+                    qualified_name: "demo__echo".to_string(),
+                    server_name: "demo".to_string(),
+                    tool_name: "echo".to_string(),
+                    description: "echo".to_string(),
+                    parameters: vec![],
+                    input_schema: serde_json::json!({ "type": "object" }),
+                },
+                crate::session::tool_index::ToolMetadata {
+                    qualified_name: "demo__ping".to_string(),
+                    server_name: "demo".to_string(),
+                    tool_name: "ping".to_string(),
+                    description: "ping".to_string(),
+                    parameters: vec![],
+                    input_schema: serde_json::json!({ "type": "object" }),
+                },
+            ];
+            snapshot.servers = vec![crate::session::tool_index::ServerMetadata {
+                name: "demo".to_string(),
+                description: None,
+            }];
+            snapshot.mcp_initialized = true;
+        }
+        // The anti-vacuity half of the fixture: resolve the two placeholders so the `else` branch
+        // can actually produce names. Without it every arm is `None` for an unrelated reason.
+        let renderer = TemplateRenderer::new(
+            HashMap::from([
+                (ToolKind::SearchTool, "search_tool".to_owned()),
+                (ToolKind::UseTool, "use_tool".to_owned()),
+            ]),
+            HashMap::new(),
+        );
+        actor.tool_bridge_handle().update_resource(renderer).await;
+        let filler = "x".repeat(8_000);
+        actor.chat_state_handle.replace_conversation(vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user(format!("u0 {filler}")),
+            ConversationItem::assistant(format!("a0 {filler}")),
+            ConversationItem::user("final query"),
+        ]);
+        let actor = Arc::new(actor);
+        let result = actor.run_compact().await;
+        assert!(result.is_ok(), "compaction should succeed: {result:?}");
+        actor
+            .chat_state_handle
+            .get_conversation()
+            .await
+            .iter()
+            .find(|item| {
                 matches!(
-                    err,
-                    RequestValidationError::ItemTokenLimitExceeded { .. }
-                ),
-                "the failure must be the N3 per-item cap: {err}"
+                    item,
+                    ConversationItem::User(user)
+                        if user.synthetic_reason == SyntheticReason::SystemReminder
+                )
+            })
+            .map(ConversationItem::text_content)
+            .expect("compaction must install a system-reminder item")
+    }
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let arm_a = compact_over_row("hts-legacy", false).await;
+            let arm_b = compact_over_row("hts-native", true).await;
+            assert!(
+                arm_a.contains(SERVER_SECTION) && arm_a.contains(SERVER_LINE),
+                "arm A must carry the connected-server list:\n{arm_a}"
+            );
+            assert!(
+                arm_a.contains(LEGACY_HINT),
+                "arm A (row without `supports_search_tool`) MUST still deliver the legacy hint — \
+                 if it is absent the fixture is dead, not the code fixed:\n{arm_a}"
+            );
+            assert!(
+                !arm_b.contains(LEGACY_HINT),
+                "arm B (row with `supports_search_tool`) must NOT deliver the legacy hint \
+                 post-compaction:\n{arm_b}"
+            );
+            assert!(
+                arm_b.contains(SERVER_SECTION) && arm_b.contains(SERVER_LINE),
+                "arm B must keep the connected-server list — the hint is gated, the list is not:\n{arm_b}"
+            );
+            assert_eq!(
+                arm_b,
+                arm_a.replace(&format!("\n{LEGACY_HINT}"), ""),
+                "the gated sentence must be the ONLY difference between the two arms"
             );
         })
         .await;

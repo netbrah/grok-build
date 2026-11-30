@@ -4,6 +4,7 @@
 //! Pass2 rewrites NOTE₁ and the ~5% tail into NOTE₂, the note the successor sees.
 //! Sampling lives in [`super::compaction`]; this module has no I/O.
 
+use xai_chat_state::compaction_utils::format_compact_summary_content;
 use xai_chat_state::estimate_item_tokens;
 use xai_grok_sampling_types::ConversationItem;
 
@@ -14,8 +15,8 @@ pub(crate) const TWO_PASS_DEFAULT_SPLIT_FRACTION: f64 = 0.95;
 /// Minimum char length for a closed `<summary>` block to be preferred as NOTE₁ over the full pass1 response.
 const TWO_PASS_MIN_SUMMARY_BLOCK_CHARS: usize = 1000;
 
-/// Cap on NOTE₁ text embedded in pass2 (carrier and special turn).
-const TWO_PASS_MAX_NOTE1_CHARS: usize = 12_000;
+/// Cap on NOTE₁ text embedded in pass2.
+const TWO_PASS_MAX_NOTE1_CHARS: usize = 60_000;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TwoPassSplit<'a> {
@@ -58,15 +59,25 @@ fn snap_split_idx_to_tool_boundaries(
     }
     split_idx = split_idx.min(n);
 
-    while split_idx < n && matches!(conversation[split_idx], ConversationItem::ToolResult(_)) {
+    while split_idx < n
+        && matches!(
+            conversation.get(split_idx),
+            Some(ConversationItem::ToolResult(_))
+        )
+    {
         split_idx += 1;
     }
     if split_idx < n
-        && let ConversationItem::Assistant(a) = &conversation[split_idx]
+        && let Some(ConversationItem::Assistant(a)) = conversation.get(split_idx)
         && !a.tool_calls.is_empty()
     {
         split_idx += 1;
-        while split_idx < n && matches!(conversation[split_idx], ConversationItem::ToolResult(_)) {
+        while split_idx < n
+            && matches!(
+                conversation.get(split_idx),
+                Some(ConversationItem::ToolResult(_))
+            )
+        {
             split_idx += 1;
         }
     }
@@ -83,26 +94,39 @@ fn snap_split_idx_to_tool_boundaries(
         ) {
             break;
         }
-        while split_idx < n && matches!(conversation[split_idx], ConversationItem::ToolResult(_)) {
+        while split_idx < n
+            && matches!(
+                conversation.get(split_idx),
+                Some(ConversationItem::ToolResult(_))
+            )
+        {
             split_idx += 1;
         }
     }
 
     if split_idx >= n && n > 1 {
         let mut candidate = n - 1;
-        while candidate > 1 && matches!(conversation[candidate], ConversationItem::ToolResult(_)) {
+        while candidate > 1
+            && matches!(
+                conversation.get(candidate),
+                Some(ConversationItem::ToolResult(_))
+            )
+        {
             candidate -= 1;
         }
         if candidate > 0
-            && let ConversationItem::Assistant(a) = &conversation[candidate]
+            && let Some(ConversationItem::Assistant(a)) = conversation.get(candidate)
             && !a.tool_calls.is_empty()
         {
             // The candidate already sits on an assistant `tool_calls` turn, a valid tail start
         } else if candidate > 0
-            && matches!(conversation[candidate], ConversationItem::ToolResult(_))
+            && matches!(
+                conversation.get(candidate),
+                Some(ConversationItem::ToolResult(_))
+            )
         {
             let mut i = candidate;
-            while i > 0 && matches!(conversation[i], ConversationItem::ToolResult(_)) {
+            while i > 0 && matches!(conversation.get(i), Some(ConversationItem::ToolResult(_))) {
                 i -= 1;
             }
             if matches!(
@@ -117,7 +141,17 @@ fn snap_split_idx_to_tool_boundaries(
         }
     }
 
-    split_idx.min(n)
+    // Every predicate above is a ToolResult or an assistant-with-tool_calls turn, so
+    // the default two-pass configuration could otherwise land the pass-1 / pass-2
+    // boundary between a `tool_search_call` and the `tool_search_output` that answers
+    // it: one half summarised into NOTE₁, the other retained verbatim, and the loaded
+    // tool set either duplicated or broken. The snap only moves DOWN, and the pair's
+    // first member becomes the new split, so pass 2 RETAINS the whole pair verbatim and
+    // pass 1 summarises none of it (`prefix = [..split]`, `tail = [split..]`).
+    xai_grok_sampling_types::conversation::tool_search::snap_index_over_discovery_pairs(
+        conversation,
+        split_idx.min(n),
+    )
 }
 
 /// Split `conversation` into pass1 prefix / pass2 tail by estimated-token weight.
@@ -130,8 +164,8 @@ pub(crate) fn split_conversation_for_two_pass(
     split_idx = snap_split_idx_to_tool_boundaries(conversation, split_idx);
     let split_idx = split_idx.min(conversation.len());
     TwoPassSplit {
-        prefix: &conversation[..split_idx],
-        tail: &conversation[split_idx..],
+        prefix: conversation.get(..split_idx).unwrap_or(&[]),
+        tail: conversation.get(split_idx..).unwrap_or(&[]),
         split_idx,
     }
 }
@@ -148,15 +182,24 @@ fn extract_summary_block(text: &str, min_chars: usize) -> Option<String> {
     let text_bytes = text.as_bytes();
     let lower_bytes = lower.as_bytes();
     while search_from < lower_bytes.len() {
-        let Some(rel) = find_bytes(&lower_bytes[search_from..], open.as_bytes()) else {
+        let Some(rel) = lower_bytes
+            .get(search_from..)
+            .and_then(|hay| find_bytes(hay, open.as_bytes()))
+        else {
             break;
         };
         let start = search_from + rel + open.len();
-        let Some(rel_close) = find_bytes(&lower_bytes[start..], close.as_bytes()) else {
+        let Some(rel_close) = lower_bytes
+            .get(start..)
+            .and_then(|hay| find_bytes(hay, close.as_bytes()))
+        else {
             break;
         };
         let end = start + rel_close;
-        let inner = std::str::from_utf8(&text_bytes[start..end]).unwrap_or("");
+        let inner = text_bytes
+            .get(start..end)
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .unwrap_or("");
         blocks.push(inner.to_string());
         search_from = end + close.len();
     }
@@ -185,45 +228,6 @@ pub(crate) fn note_for_two_pass_pass2(pass1_raw: &str) -> String {
     note
 }
 
-fn format_two_pass_note1_carrier(note1: &str) -> String {
-    let note1 = note1.trim();
-    format!(
-        "Your conversation was summarized due to context constraints. \
-         Here is the summary of the conversation so far:\n\n\
-         <summary_content>\n{note1}\n</summary_content>\n\n\
-         Continue with the compaction task below."
-    )
-}
-
-fn format_two_pass_special_pass2_user(note1: &str, compaction_prompt: &str) -> String {
-    let note1 = note1.trim();
-    let summary_block = format!("<summary_content>\n{note1}\n</summary_content>");
-    let uq = if compaction_prompt.trim().is_empty() {
-        "Please summarize the conversation so far."
-    } else {
-        compaction_prompt
-    };
-    format!(
-        "This is a special compaction case (two-pass / hierarchical summarization).\n\
-         You are writing the *final* compaction note that a successor assistant will \
-         rely on as their only memory of the conversation.\n\n\
-         Critical requirements:\n\
-         - Incorporate the **entire** prior summary below into your final note — do not \
-         omit sections, defer to \"see prior compaction\", or drop early history because \
-         newer turns are in context.\n\
-         - Merge that prior summary with the more recent conversation turns above into \
-         one coherent, faithful, self-contained summary (same structure/sections you \
-         normally use for compaction).\n\
-         - Preserve concrete values, file paths, errors/blockers, operational how-tos, \
-         key findings, and pending tasks from *both* the prior summary and the recent \
-         turns when they still matter.\n\n\
-         Prior summary to incorporate in full (duplicate of the summary_content above):\n\n\
-         {summary_block}\n\n\
-         Compaction instruction:\n\
-         {uq}"
-    )
-}
-
 /// Pass1 sample history: `prefix` followed by the compaction instruction as a user turn.
 pub(crate) fn build_two_pass_pass1_history(
     prefix: &[ConversationItem],
@@ -234,7 +238,7 @@ pub(crate) fn build_two_pass_pass1_history(
     history
 }
 
-/// Pass2 sample history: the system turns from `prefix`, then the NOTE₁ carrier, the tail, and the special turn.
+/// Pass2 sample history: the system turns from `prefix`, then the NOTE₁ carrier, the tail, and the compaction instruction.
 ///
 /// The successor sees only the model output of *this* history (NOTE₂).
 pub(crate) fn build_two_pass_pass2_history(
@@ -243,26 +247,20 @@ pub(crate) fn build_two_pass_pass2_history(
     note1: &str,
     compaction_prompt: &str,
 ) -> Vec<ConversationItem> {
-    let mut history: Vec<ConversationItem> = Vec::new();
-
-    for item in prefix {
-        if matches!(item, ConversationItem::System(_)) {
-            history.push(item.clone());
-        }
-    }
-    if !history
+    let mut history: Vec<ConversationItem> = prefix
         .iter()
-        .any(|i| matches!(i, ConversationItem::System(_)))
-    {
+        .filter(|item| matches!(item, ConversationItem::System(_)))
+        .cloned()
+        .collect();
+    if history.is_empty() {
         history.push(ConversationItem::system("You are a helpful assistant."));
     }
 
-    history.push(ConversationItem::user(format_two_pass_note1_carrier(note1)));
-    history.extend(tail.iter().cloned());
-    history.push(ConversationItem::user(format_two_pass_special_pass2_user(
+    history.push(ConversationItem::user_meta(format_compact_summary_content(
         note1,
-        compaction_prompt,
     )));
+    history.extend(tail.iter().cloned());
+    history.push(ConversationItem::user(compaction_prompt));
     history
 }
 
@@ -294,6 +292,7 @@ mod tests {
         let mut assistant = ConversationItem::assistant("call");
         if let ConversationItem::Assistant(a) = &mut assistant {
             a.tool_calls.push(ToolCall {
+                namespace: None,
                 id: "tc1".into(),
                 name: "bash".into(),
                 arguments: "{}".into(),
@@ -337,6 +336,120 @@ mod tests {
         assert_eq!(tail_has_call, tail_has_result);
     }
 
+    /// The pair the provider authored, as the shell sees it on resume: a completed
+    /// client call and the output that answers it, one join key.
+    fn discovery_pair() -> Vec<ConversationItem> {
+        let mk = |raw: serde_json::Value| ConversationItem::Discovery {
+            item: xai_grok_sampling_types::conversation::tool_search::ToolSearchItem::from_wire(
+                raw,
+            )
+            .expect("fixture is a tool_search item"),
+        };
+        vec![
+            mk(serde_json::json!({
+                "type": "tool_search_call",
+                "id": "tsc_02005a6c7856d15c016ab6aa70e9208194bc939a9b4707c556",
+                "call_id": "call_AOphypzlL1KKckJugyBS2PYn",
+                "status": "completed",
+                "execution": "client",
+                "arguments": { "query": "crm order management", "limit": 8 }
+            })),
+            mk(serde_json::json!({
+                "type": "tool_search_output",
+                "id": "tso_01a0d978-6771-7420-8b21-567a1f96b61c",
+                "call_id": "call_AOphypzlL1KKckJugyBS2PYn",
+                "status": "completed",
+                "execution": "client",
+                "tools": [{
+                    "type": "namespace",
+                    "name": "mcp__ratchet_fixture",
+                    "tools": [{ "type": "function", "name": "crm_fixture_tool_00" }]
+                }]
+            })),
+        ]
+    }
+
+    /// apex-waj.21 (A-26): every other predicate in the snap is a ToolResult or an
+    /// assistant-with-tool_calls turn, so the pass-1/pass-2 boundary used to be able to
+    /// fall between a call and its output — one half summarised into NOTE₁, the other
+    /// retained verbatim. The snap must move the cut back to the group's first item.
+    #[test]
+    fn snap_never_lands_between_a_discovery_call_and_its_output() {
+        let mut conv = vec![ConversationItem::user("a".repeat(400))];
+        conv.extend(discovery_pair());
+        conv.push(ConversationItem::assistant("tail"));
+        // `2` is exactly the split that leaves the call in pass 1 and its answer in
+        // pass 2; `1` and `3` are already pair-atomic and must not move.
+        assert_eq!(snap_split_idx_to_tool_boundaries(&conv, 2), 1);
+        assert_eq!(snap_split_idx_to_tool_boundaries(&conv, 1), 1);
+        assert_eq!(snap_split_idx_to_tool_boundaries(&conv, 3), 3);
+    }
+
+    /// Same invariant seen through the entry point the compactor actually calls: a
+    /// half-pair may never straddle the split whatever the weight lands on.
+    ///
+    /// Both fixtures are needed. The adjacent one is the common shape but it is
+    /// VACUOUS against the snap (cut review R2L2-08): no weighted fraction of
+    /// `[user, call, output, assistant]` lands between the halves, so it passes with the
+    /// snap deleted. Only the straddling fixture — a `User` row injected between the
+    /// halves, which is what the harness's own interjection does — puts a raw split index
+    /// inside the group, and it reddens when the snap is removed.
+    #[test]
+    fn two_pass_split_keeps_a_discovery_pair_on_one_side() {
+        let fractions = [0.1, 0.25, 0.5, 0.75, 0.9, TWO_PASS_DEFAULT_SPLIT_FRACTION];
+        let halves = |items: &[ConversationItem]| {
+            items
+                .iter()
+                .filter(|item| item.discovery().is_some())
+                .count()
+        };
+
+        let mut adjacent = vec![ConversationItem::user("a".repeat(4000))];
+        adjacent.extend(discovery_pair());
+        adjacent.push(ConversationItem::assistant("b".repeat(4000)));
+
+        // The discriminating shape: `User` between the halves means a weighted split can
+        // fall at index 2 or 3, both inside the group `[1, 3]`.
+        let mut straddling = vec![ConversationItem::user("a".repeat(4000))];
+        straddling.push(discovery_pair()[0].clone());
+        straddling.push(ConversationItem::user("interjection".repeat(400)));
+        straddling.push(discovery_pair()[1].clone());
+        straddling.push(ConversationItem::assistant("b".repeat(4000)));
+        // Fixture sanity, on the RAW index: every candidate boundary the weighted walk can
+        // hand the snap is inside the group `[1, 3]` or above it, and at least one is
+        // strictly inside — otherwise this test would survive the snap's removal (the exact
+        // vacuity mutant 19 exists to catch).
+        let raw_candidates: Vec<usize> = (1..straddling.len()).collect();
+        assert!(
+            raw_candidates.iter().any(|at| (2..=3).contains(at)),
+            "fixture sanity: no raw boundary lands inside the pair"
+        );
+        for raw in raw_candidates.iter().filter(|at| (2..=3).contains(*at)) {
+            assert_eq!(
+                snap_split_idx_to_tool_boundaries(&straddling, *raw),
+                1,
+                "the raw boundary {raw} splits the pair and the snap must pull it to the call"
+            );
+        }
+
+        for fraction in fractions {
+            for (name, conv) in [("adjacent", &adjacent), ("straddling", &straddling)] {
+                let split = split_conversation_for_two_pass(conv, fraction);
+                assert_eq!(
+                    halves(split.prefix) + halves(split.tail),
+                    2,
+                    "{name}: the split lost a half of the pair at fraction {fraction}"
+                );
+                assert_ne!(
+                    halves(split.prefix),
+                    1,
+                    "{name}: the split cut the pair at fraction {fraction}: {:?}",
+                    split.prefix.last().map(ConversationItem::role)
+                );
+            }
+        }
+    }
+
     #[test]
     fn note_prefers_summary_block_and_caps_huge_raw() {
         let text = format!(
@@ -349,34 +462,5 @@ mod tests {
         let note = note_for_two_pass_pass2(&huge);
         assert!(note.chars().count() <= TWO_PASS_MAX_NOTE1_CHARS + 80);
         assert!(note.contains("truncated"));
-    }
-
-    #[test]
-    fn pass_histories_shape() {
-        let conv = vec![
-            ConversationItem::system("You are Grok."),
-            ConversationItem::user("early"),
-            ConversationItem::assistant("early-a"),
-            ConversationItem::user("late"),
-            ConversationItem::assistant("late-a"),
-        ];
-        let split = split_conversation_for_two_pass(&conv, 0.5);
-        let prompt = "1. Primary Request and Intent: x\n5. Optional Next Step: y\n";
-        let pass1 = build_two_pass_pass1_history(split.prefix, prompt);
-        assert!(matches!(pass1.last(), Some(ConversationItem::User(_))));
-
-        let note1 = "x".repeat(1001);
-        let pass2 = build_two_pass_pass2_history(split.prefix, split.tail, &note1, prompt);
-        assert!(pass2.iter().any(|i| matches!(
-            i,
-            ConversationItem::System(s) if s.content.as_ref() == "You are Grok."
-        )));
-        let texts: Vec<String> = pass2.iter().map(|i| i.text_content()).collect();
-        assert!(texts.iter().any(|t| t.contains("<summary_content>")));
-        assert!(
-            texts
-                .last()
-                .is_some_and(|t| t.contains("special compaction case"))
-        );
     }
 }

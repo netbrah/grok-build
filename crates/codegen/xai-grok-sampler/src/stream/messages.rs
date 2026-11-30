@@ -11,12 +11,14 @@ use futures_util::stream::{BoxStream, Stream};
 
 use xai_grok_sampling_types::messages::{self, MessageStreamEvent, StopDetails};
 use xai_grok_sampling_types::presence::WirePresence;
+use xai_grok_sampling_types::tool_search::ToolSearchItem;
 use xai_grok_sampling_types::{
     AssistantItem, ConversationItem, ConversationResponse, ResponseModelMetadata, SamplingError,
     StopReason, TokenUsage, ToolCall, rs,
 };
 
 use crate::events::{SamplingChannel, SamplingErrorInfo, SamplingEvent};
+use crate::messages_continuation::{AttemptCapture, CompletedAttempt, MessagesStreamFrame};
 use crate::metrics::InferenceLatencyStats;
 use crate::types::RequestId;
 
@@ -27,6 +29,7 @@ fn stream_delta_type(delta: &messages::StreamDelta) -> &'static str {
         messages::StreamDelta::InputJsonDelta { .. } => "input_json_delta",
         messages::StreamDelta::ThinkingDelta { .. } => "thinking_delta",
         messages::StreamDelta::SignatureDelta { .. } => "signature_delta",
+        messages::StreamDelta::CitationsDelta { .. } => "citations_delta",
     }
 }
 
@@ -62,6 +65,11 @@ struct BlockState {
     /// A `signature_delta` already arrived for this block (R2
     /// `DuplicateSignatureDelta` guard input; xli `signature_seen`).
     signature_seen: bool,
+    /// apex-xk51 (R1): the discovery block's start-frame fields, kept so
+    /// `ContentBlockStop` can reconstruct the EXACT provider block (with the
+    /// accumulated `input` for `server_tool_use`) and hand it to
+    /// `ToolSearchItem::from_wire`. `None` for every non-discovery block.
+    discovery_raw: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,6 +87,13 @@ enum BlockType {
     /// not misclassified as the fatal never-started-index class, but inert
     /// otherwise (deltas swallowed, stop no-op — pre-MW-3 observable behavior).
     Inert,
+    /// apex-xk51 (R1): a provider-minted hosted-tool-search block —
+    /// `server_tool_use` (the CALL) or `tool_search_tool_result` (the
+    /// ANSWER). The start registers the index (R2: its later
+    /// `input_json_delta` / `content_block_stop` must not trip the fatal
+    /// unopened-index class); the deltas accumulate the `input`; the stop
+    /// decodes the reconstructed block onto the Discovery carrier.
+    Discovery,
 }
 
 /// Transform a raw Anthropic Messages API stream into a stream of [`SamplingEvent`]s.
@@ -89,6 +104,48 @@ pub fn stream_messages<'a>(
     model_metadata: Option<ResponseModelMetadata>,
     request_id: RequestId,
     idle_timeout: Duration,
+) -> impl Stream<Item = SamplingEvent> + Send + 'a {
+    stream_messages_tracked(
+        raw_stream
+            .map(|event| event.map(MessagesStreamFrame::from))
+            .boxed(),
+        model_metadata,
+        request_id,
+        idle_timeout,
+        None,
+    )
+}
+
+/// Whether a thinking block's signature marks it as narration, a progress update for the user.
+///
+/// Models that write progress updates over the Anthropic Messages API send those mid-turn notes as thinking blocks.
+/// Under `display: "summarized"` the API gives no documented way to tell them from reasoning.
+/// The signature, however, begins with a readable header naming the block kind, `"thinking"` or `"narration"`, ahead of the opaque payload; this checks the decoded prefix for that word.
+/// If the header layout ever changes, the block falls back to plain reasoning display.
+fn signature_marks_narration(signature: &str) -> bool {
+    use base64::Engine as _;
+    // The kind string sits about 15 bytes into the decoded header
+    // 48 base64 chars decode to 36 bytes, enough to cover the header's variable-width length varints
+    let prefix_len = signature.len().min(48);
+    let Some(prefix) = signature.get(..prefix_len) else {
+        return false;
+    };
+    let aligned_len = prefix.len() - prefix.len() % 4;
+    let Some(aligned) = prefix.get(..aligned_len) else {
+        return false;
+    };
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD_NO_PAD.decode(aligned) else {
+        return false;
+    };
+    bytes.windows(b"narration".len()).any(|w| w == b"narration")
+}
+
+pub(crate) fn stream_messages_tracked<'a>(
+    raw_stream: BoxStream<'a, Result<MessagesStreamFrame, SamplingError>>,
+    model_metadata: Option<ResponseModelMetadata>,
+    request_id: RequestId,
+    idle_timeout: Duration,
+    mut capture: Option<&'a mut AttemptCapture>,
 ) -> impl Stream<Item = SamplingEvent> + Send + 'a {
     async_stream::stream! {
         use messages::{ContentBlock, StreamDelta};
@@ -148,12 +205,10 @@ pub fn stream_messages<'a>(
         // projection, names the unrecognized string
         let mut final_wire_stop_reason: Option<messages::StopReason> = None;
 
-        // Assistant-response accumulators (built up as ContentBlockStop events fire)
-        // Reasoning is collected into a synthesized `rs::ReasoningItem`
-        // It is emitted as a sibling `ConversationItem::Reasoning` before the trailing Assistant
         let mut assistant_text = String::new();
         let mut assistant_tool_calls: Vec<ToolCall> = Vec::new();
-        let mut assistant_reasoning: Option<rs::ReasoningItem> = None;
+        // Signed thinking must keep its position relative to server search blocks.
+        let mut items: Vec<ConversationItem> = Vec::new();
 
         // Index counters
         let mut chunk_index: u64 = 0;
@@ -211,6 +266,23 @@ pub fn stream_messages<'a>(
                 }
             };
 
+            if let Some(capture) = capture.as_deref_mut()
+                && let Err(error) = capture.observe(&event)
+            {
+                capture.failure = Some(error);
+                if !capture.is_passive() {
+                    yield SamplingEvent::Failed {
+                        request_id: request_id.clone(),
+                        error: SamplingErrorInfo::from(&SamplingError::StreamError {
+                            error_type: "unfaithful_messages_capture".to_owned(),
+                            message: error.message().to_owned(),
+                            code: None,
+                        }),
+                    };
+                    return;
+                }
+            }
+            let event = event.event;
             let event_has_content = messages_event_has_meaningful_content(&event);
 
             match event {
@@ -247,14 +319,14 @@ pub fn stream_messages<'a>(
                             .copied()
                             .unwrap_or(0);
                     if let Some(cc) = message.usage.cache_creation.as_ref() {
-                        final_cache_creation_5m_input_tokens = cc.ephemeral_5m_input_tokens;
-                        final_cache_creation_1h_input_tokens = cc.ephemeral_1h_input_tokens;
+                        final_cache_creation_5m_input_tokens = cc.ephemeral_5m_input_tokens.as_ref().copied().unwrap_or(0);
+                        final_cache_creation_1h_input_tokens = cc.ephemeral_1h_input_tokens.as_ref().copied().unwrap_or(0);
                     }
                     final_reasoning_tokens = message
                         .usage
                         .output_tokens_details
                         .as_ref()
-                        .map(|d| d.thinking_tokens)
+                        .and_then(|details| details.thinking_tokens.as_ref()).copied()
                         .unwrap_or(0);
                     // L107/L108 (Q6/Q7): preserve the exact start state; the
                     // terminal delta REPLACES both (container = non-null replace,
@@ -320,6 +392,7 @@ pub fn stream_messages<'a>(
                                 thinking_acc: thinking.clone(),
                                 signature: signature.clone(),
                                 signature_seen: !signature.is_empty(),
+                                discovery_raw: None,
                             },
                         );
                         if !first_token_emitted {
@@ -342,6 +415,7 @@ pub fn stream_messages<'a>(
                                 thinking_acc: String::new(),
                                 signature: String::new(),
                                 signature_seen: false,
+                                discovery_raw: None,
                             },
                         );
                         if !first_token_emitted {
@@ -380,6 +454,7 @@ pub fn stream_messages<'a>(
                                 thinking_acc: String::new(),
                                 signature: String::new(),
                                 signature_seen: false,
+                                discovery_raw: None,
                             },
                         );
 
@@ -392,14 +467,108 @@ pub fn stream_messages<'a>(
                             arguments_delta: None,
                         };
                     }
+                    ContentBlock::ServerToolUse { id, name, input, caller } => {
+                        // apex-xk51 (R1/R2): the provider's hosted-tool-search
+                        // CALL. Register the index (R2: its later
+                        // `input_json_delta` / `content_block_stop` must not
+                        // trip the fatal unopened-index class) and keep the
+                        // start raw so the stop reconstructs the exact block
+                        // with the accumulated `input`.
+                        let authoritative = if input.is_object()
+                            && !input.as_object().unwrap().is_empty()
+                        {
+                            // A non-empty start `input` is the authoritative
+                            // search payload (wins over the streamed deltas),
+                            // mirroring the ToolUse R7 rule.
+                            Some(input.to_string())
+                        } else {
+                            None
+                        };
+                        let mut raw = serde_json::json!({
+                            "type": "server_tool_use",
+                            "id": id,
+                            "name": name,
+                            "input": input,
+                        });
+                        if let Some(caller) = caller {
+                            raw["caller"] = serde_json::json!(caller);
+                        }
+                        blocks.insert(
+                            index,
+                            BlockState {
+                                block_type: BlockType::Discovery,
+                                text_acc: String::new(),
+                                tool_name: String::new(),
+                                tool_id: String::new(),
+                                args_acc: String::new(),
+                                authoritative_args: authoritative,
+                                thinking_acc: String::new(),
+                                signature: String::new(),
+                                signature_seen: false,
+                                discovery_raw: Some(raw),
+                            },
+                        );
+                        // The model's search request is real model progress.
+                        if !first_token_emitted {
+                            first_token_emitted = true;
+                            yield SamplingEvent::FirstToken {
+                                request_id: request_id.clone(),
+                            };
+                        }
+                    }
+                    ContentBlock::ToolSearchToolResult {
+                        tool_use_id,
+                        content,
+                        ..
+                    } => {
+                        // apex-xk51 (R1/R2): the provider's hosted-tool-search
+                        // ANSWER. `content` is complete at start (no deltas
+                        // follow), so the raw is the whole block. Register the
+                        // index (R2) so its stop is not fatal. No FirstToken:
+                        // the answer is tool data, not model generation.
+                        let raw = serde_json::json!({
+                            "type": "tool_search_tool_result",
+                            "tool_use_id": tool_use_id,
+                            "content": content,
+                        });
+                        blocks.insert(
+                            index,
+                            BlockState {
+                                block_type: BlockType::Discovery,
+                                text_acc: String::new(),
+                                tool_name: String::new(),
+                                tool_id: String::new(),
+                                args_acc: String::new(),
+                                authoritative_args: None,
+                                thinking_acc: String::new(),
+                                signature: String::new(),
+                                signature_seen: false,
+                                discovery_raw: Some(raw),
+                            },
+                        );
+                    }
                         // Encrypted reasoning the model chose to redact; not
                         // forwarded (no consumer claims redacted_thinking
                         // support), but RECORDED as inert so its stop is not
                         // misclassified as the fatal never-started-index class.
+                        // N-4: `ToolReference` is harness-SENT transcript data
+                        // (the provider never mints it in a response) — open it
+                        // inert (no FirstToken), same as the other non-model
+                        // data blocks.
                         ContentBlock::RedactedThinking { .. }
                         | ContentBlock::Image { .. }
                         | ContentBlock::ToolResult { .. }
+                        | ContentBlock::ToolReference { .. }
                         | ContentBlock::Unknown { .. } => {
+                            if let ContentBlock::Unknown { kind } = &content_block {
+                                let kind = kind.chars().take(128).collect::<String>();
+                                yield SamplingEvent::Failed {
+                                    request_id: request_id.clone(),
+                                    error: SamplingErrorInfo::from(&SamplingError::serialization_message(
+                                        format!("unsupported Messages block kind {kind:?}"))),
+                                };
+                                return;
+                            }
                             let block_type = match content_block {
                                 ContentBlock::Unknown { .. } => BlockType::Unknown,
                                 _ => BlockType::Inert,
@@ -416,6 +585,7 @@ pub fn stream_messages<'a>(
                                     thinking_acc: String::new(),
                                     signature: String::new(),
                                     signature_seen: false,
+                                    discovery_raw: None,
                                 },
                             );
                         }
@@ -427,6 +597,19 @@ pub fn stream_messages<'a>(
                 MessageStreamEvent::ContentBlockDelta { index, delta } => {
                     if terminal_delta_seen {
                         block_event_after_terminal = true;
+                    }
+                    if matches!(&delta, StreamDelta::CitationsDelta { .. })
+                        && (terminal_delta_seen || blocks.get(&index)
+                            .is_some_and(|state| state.block_type != BlockType::Text)) {
+                        yield SamplingEvent::Failed {
+                            request_id: request_id.clone(),
+                            error: SamplingErrorInfo::from(&SamplingError::StreamError {
+                                error_type: "invalid_citation_index".to_owned(),
+                                message: format!("citations_delta requires an open text index {index}"),
+                                code: None,
+                            }),
+                        };
+                        return;
                     }
                     let delta_type = stream_delta_type(&delta);
                     if let Some(v) =
@@ -462,7 +645,8 @@ pub fn stream_messages<'a>(
                             // are swallowed, never fatal.
                         } else {
                         match delta {
-                            StreamDelta::ThinkingDelta { thinking } => {
+                            StreamDelta::CitationsDelta { .. } => {}
+                            StreamDelta::ThinkingDelta { thinking, .. } => {
                                 if !thinking.is_empty() {
                                     state.thinking_acc.push_str(&thinking);
                                     if !first_token_emitted {
@@ -489,8 +673,6 @@ pub fn stream_messages<'a>(
                                 ) {
                                     tracing::warn!(violation = ?v, "messages-stream:invariant");
                                 }
-                                // Last-wins (xli concatenates — documented
-                                // divergence in messages_invariants.rs).
                                 state.signature = signature;
                                 state.signature_seen = true;
                             }
@@ -574,6 +756,17 @@ pub fn stream_messages<'a>(
                                         signature: state.signature.clone(),
                                     };
                                 }
+                                if !state.thinking_acc.is_empty()
+                                    && signature_marks_narration(&state.signature)
+                                {
+                                    chunk_index += 1;
+                                    yield SamplingEvent::ChannelToken {
+                                        request_id: request_id.clone(),
+                                        channel: SamplingChannel::Narration,
+                                        text: state.thinking_acc.clone(),
+                                        chunk_index,
+                                    };
+                                }
                                 if !state.thinking_acc.is_empty() || !state.signature.is_empty() {
                                     // Anthropic Messages API `Thinking` blocks uniquely carry an encrypted `signature` distinct from the text
                                     // Either field may be empty
@@ -592,17 +785,20 @@ pub fn stream_messages<'a>(
                                     } else {
                                         Some(state.signature)
                                     };
-                                    assistant_reasoning = Some(rs::ReasoningItem {
-                                        id: String::new(),
+                                    items.push(ConversationItem::Reasoning(rs::ReasoningItem {
+                                        // 0.42.1 widened `id` to `Option<String>`; keep the synthesized
+                                        // empty id as `Some("")` so replayed bytes are unchanged.
+                                        id: Some(String::new()),
                                         summary,
                                         content: None,
                                         encrypted_content,
                                         status: None,
-                                    });
+                                    }.into()));
                                 }
                             }
                             BlockType::ToolUse => {
                                 assistant_tool_calls.push(ToolCall {
+                                    namespace: None,
                                     id: std::sync::Arc::<str>::from(state.tool_id),
                                     name: state.tool_name,
                                     // R7: the authoritative `input` wins over
@@ -614,6 +810,47 @@ pub fn stream_messages<'a>(
                                     ),
                                 });
                             }
+                            // apex-xk51 (R1): reconstruct the exact provider
+                            // block and decode it onto the Discovery carrier.
+                            // For `server_tool_use` the `input` is rebuilt
+                            // from the authoritative start (if any) or the
+                            // accumulated `input_json_delta`;
+                            // `tool_search_tool_result` carries its full
+                            // `content` from start (no deltas). The arm never
+                            // fatals (brief §0): a reconstruction that does not
+                            // parse is dropped, not an error.
+                            BlockType::Discovery => {
+                                let raw = state.discovery_raw;
+                                let authoritative_args = state.authoritative_args;
+                                let args_acc = state.args_acc;
+                                if let Some(mut raw) = raw {
+                                    if raw
+                                        .get("type")
+                                        .and_then(serde_json::Value::as_str)
+                                        == Some("server_tool_use")
+                                    {
+                                        let input_str =
+                                            authoritative_args.unwrap_or(args_acc);
+                                        if !input_str.is_empty() {
+                                            if let Ok(v) =
+                                                serde_json::from_str::<serde_json::Value>(
+                                                    &input_str,
+                                                )
+                                            {
+                                                raw["input"] = v;
+                                            }
+                                        }
+                                    }
+                                    if let Ok(item) = ToolSearchItem::from_wire(raw) {
+                                        let native_search = item.raw().get("type").and_then(serde_json::Value::as_str) == Some("tool_search_tool_result")
+                                            || matches!(item.raw().get("name").and_then(serde_json::Value::as_str), Some("tool_search_tool_bm25" | "tool_search_tool_regex"));
+                                        if native_search {
+                                            yield SamplingEvent::MessagesToolSearchDisplay { request_id: request_id.clone(), item: item.clone() };
+                                        }
+                                        items.push(ConversationItem::Discovery { item });
+                                    }
+                                }
+                            }
                             // D3 phantom / inert: the stop is a no-op.
                             BlockType::Unknown | BlockType::Inert => {}
                         }
@@ -623,29 +860,19 @@ pub fn stream_messages<'a>(
                 MessageStreamEvent::MessageDelta { delta, usage } => {
                     // L110 (Q9): terminal replacement — the delta's whole state
                     // (Missing/Null/Value) replaces the start value; never overlays.
-                    final_stop_details = delta.stop_details.clone();
                     // L105 (Q4): a non-null delta container replaces the start
                     // value; omission or null retains the exact start state.
                     if let Some(container) = delta.container.as_ref() {
                         final_container = WirePresence::value(container.clone());
                     }
-                    // Keep the exact wire string so consumers can echo it.
-                    final_raw_stop_reason = delta
-                        .stop_reason
-                        .as_ref()
-                        .map(messages::StopReason::wire_str);
-                    // L4282 (46b R3): capture the raw wire terminal for the
-                    // post-loop unknown-value check (the projection below is
-                    // lossy: an unrecognized value projects to Stop)
-                    final_wire_stop_reason = delta.stop_reason.clone();
-                    // The matched stop sequence arrives on the same terminal delta (present only on a `stop_sequence` stop); carry it verbatim
-                    if delta.stop_sequence.is_some() {
-                        final_stop_sequence = delta.stop_sequence.clone();
-                    }
-                    // A delta carrying a stop_reason IS the terminal delta
-                    // (grammar: one terminal per stream — spec L1976-1978)
-                    if let Some(sr) = delta.stop_reason {
+                    if let Some(sr) = delta.stop_reason.as_ref() {
+                        final_stop_details = delta.stop_details.clone();
+                        final_raw_stop_reason = Some(sr.wire_str());
+                        final_wire_stop_reason = Some(sr.clone());
+                        final_stop_sequence = delta.stop_sequence.as_ref().cloned();
                         terminal_delta_seen = true;
+                        // The public wrapper supplies no capture and retains the fatal pause path.
+                        if capture.is_none() || !matches!(&sr, messages::StopReason::PauseTurn) {
                         final_stop_reason = Some(match sr {
                             messages::StopReason::EndTurn => StopReason::Stop,
                             messages::StopReason::MaxTokens => StopReason::Length,
@@ -681,6 +908,7 @@ pub fn stream_messages<'a>(
                             // string
                             messages::StopReason::Unknown(_) => StopReason::Stop,
                         });
+                        }
                     }
                     let output_incoming = usage.output_tokens;
                     let input_incoming = usage.input_tokens.as_ref().copied();
@@ -723,8 +951,9 @@ pub fn stream_messages<'a>(
                     }
                     // Override the message_start value when the terminal delta
                     // carries its own decomposition (preserve otherwise).
-                    if let Some(details) = usage.output_tokens_details.as_ref() {
-                        final_reasoning_tokens = details.thinking_tokens;
+                    if let Some(thinking) = usage.output_tokens_details.as_ref()
+                        .and_then(|details| details.thinking_tokens.as_ref()) {
+                        final_reasoning_tokens = *thinking;
                     }
                 }
 
@@ -767,6 +996,7 @@ pub fn stream_messages<'a>(
                             .pop_first()
                             .expect("the carve-out above checked exactly one open block");
                         assistant_tool_calls.push(ToolCall {
+                            namespace: None,
                             id: std::sync::Arc::<str>::from(state.tool_id),
                             name: state.tool_name,
                             arguments: std::sync::Arc::<str>::from(
@@ -836,7 +1066,9 @@ pub fn stream_messages<'a>(
         // L4282 (46b R3): a terminal without a stop_reason is a stream-protocol
         // error. Absent and JSON-null are indistinguishable at the DTO (A3) —
         // both are errors; the stream never completes without a typed terminal.
-        if final_stop_reason.is_none() {
+        let captured_pause = capture.is_some()
+            && matches!(final_wire_stop_reason, Some(messages::StopReason::PauseTurn));
+        if final_stop_reason.is_none() && !captured_pause {
             let err = SamplingError::StreamError {
                 error_type: "stop_reason_absent".to_owned(),
                 message: "the terminal message_delta carried no stop_reason".to_owned(),
@@ -956,10 +1188,6 @@ pub fn stream_messages<'a>(
             reasoning_effort: None,
         });
 
-        let mut items: Vec<ConversationItem> = Vec::new();
-        if let Some(r) = assistant_reasoning {
-            items.push(ConversationItem::Reasoning(r.into()));
-        }
         items.push(assistant_item);
 
         let stream_end = Instant::now();
@@ -996,12 +1224,40 @@ pub fn stream_messages<'a>(
             cost_usd_ticks: None,
             message_chunks_emitted: message_chunk_count,
             doom_loop_signals: Vec::new(),
-            stop_message: final_stop_details.as_ref().and_then(|d| d.explanation.clone()),
+            stop_message: final_stop_details.as_ref().and_then(|d| d.explanation.as_ref().cloned()),
             message_id: final_message_id,
             raw_stop_reason: final_raw_stop_reason,
             stop_sequence: final_stop_sequence,
         };
 
+        if let Some(capture) = capture.as_deref_mut()
+            && (!capture.is_passive() || capture.failure.is_none()) {
+            match capture.finish(&response) {
+                Ok(content) => capture.completed = Some(CompletedAttempt {
+                    content,
+                    response: response.clone(),
+                    metrics: metrics.clone(),
+                }),
+                Err(error) if capture.is_passive() => {
+                    capture.failure = Some(error);
+                }
+                Err(error) => {
+                    capture.failure = Some(error);
+                    yield SamplingEvent::Failed {
+                        request_id: request_id.clone(),
+                        error: SamplingErrorInfo::from(&SamplingError::StreamError {
+                            error_type: "unfaithful_messages_capture".to_owned(),
+                            message: error.message().to_owned(),
+                            code: None,
+                        }),
+                    };
+                    return;
+                }
+            }
+        }
+        if captured_pause {
+            return;
+        }
         yield SamplingEvent::Completed {
             request_id: request_id.clone(),
             response: Box::new(response),

@@ -107,7 +107,7 @@ pub enum AuthType {
 
 /// Credential/secret fields that the actor stores opaquely.
 /// Not part of secret-free `SamplingConfig`. The actor stores and returns them — it never interprets them.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Credentials {
     /// API key for authentication.
     pub api_key: Option<String>,
@@ -143,6 +143,158 @@ pub struct ConversationCounts {
     pub assistant: usize,
     /// Number of `ToolResult` items.
     pub tool_result: usize,
+    /// Number of `Discovery` items — `tool_search_call` / `tool_search_output`
+    /// halves, counted separately (a complete pair is 2).
+    ///
+    /// This one is deliberately surfaced where `System` / `BackendToolCall` /
+    /// `Reasoning` are not: the pair is the provider's own record of which tools it
+    /// has loaded for this session (A-26), so an operator debugging a
+    /// "the model claims a tool it was never given" desync needs to see whether the
+    /// history still carries it.
+    pub discovery: usize,
+}
+
+#[derive(Clone)]
+pub struct RequestTransportBinding {
+    pub config: SamplingConfig,
+    pub credentials: Credentials,
+}
+
+impl std::fmt::Debug for RequestTransportBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestTransportBinding")
+            .field("model", &self.config.model)
+            .field("base_url", &self.config.base_url)
+            .field("api_backend", &self.config.api_backend)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Memory-only owner capability backed by an actor-issued seal.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NativeHistoryOwnerToken {
+    seal: xai_grok_sampling_types::conversation::native_search_history::NativeHistoryIssuedSeal,
+}
+
+impl NativeHistoryOwnerToken {
+    pub(crate) fn new(
+        seal: xai_grok_sampling_types::conversation::native_search_history::NativeHistoryIssuedSeal,
+    ) -> Self {
+        Self { seal }
+    }
+    pub(crate) fn seal(
+        &self,
+    ) -> &xai_grok_sampling_types::conversation::native_search_history::NativeHistoryIssuedSeal
+    {
+        &self.seal
+    }
+    pub(crate) fn actor_instance(&self) -> u64 {
+        self.seal.actor_nonce()
+    }
+    pub(crate) fn lineage(&self) -> &str {
+        self.seal.lineage()
+    }
+    pub(crate) fn run(&self) -> u64 {
+        self.seal.run()
+    }
+}
+
+impl std::fmt::Debug for NativeHistoryOwnerToken {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("NativeHistoryOwnerToken")
+            .field("seal", &self.seal)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug)]
+pub struct NativeHistoryOwnerGuard {
+    token: NativeHistoryOwnerToken,
+}
+
+impl NativeHistoryOwnerGuard {
+    pub(crate) fn new(token: NativeHistoryOwnerToken) -> Self {
+        Self { token }
+    }
+    pub fn token(&self) -> NativeHistoryOwnerToken {
+        self.token.clone()
+    }
+}
+
+impl Drop for NativeHistoryOwnerGuard {
+    fn drop(&mut self) {
+        self.token.seal.finish();
+    }
+}
+
+/// Why the caller is building: send-only, owning primary, or switch-store.
+///
+/// `SendOnly` carries no token because it grants no durable write authority.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeHistoryEntryIntent {
+    SendOnly,
+    OwningPrimary(NativeHistoryOwnerToken),
+    SwitchStore(NativeHistoryOwnerToken),
+}
+
+/// The explicitly captured requirement/intent a bound build must carry.
+///
+/// Host-only and never serialized. Presence is a captured decision; absence on
+/// the candidates means *uncaptured transport input*, which is not Inactive.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NativeHistoryEntry {
+    requirement:
+        xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement,
+    intent: NativeHistoryEntryIntent,
+}
+
+impl NativeHistoryEntry {
+    pub fn captured(
+        requirement: xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement,
+        intent: NativeHistoryEntryIntent,
+    ) -> Self {
+        Self {
+            requirement,
+            intent,
+        }
+    }
+
+    pub fn requirement(
+        &self,
+    ) -> xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement
+    {
+        self.requirement
+    }
+
+    pub fn intent(&self) -> &NativeHistoryEntryIntent {
+        &self.intent
+    }
+
+    pub fn send_only(
+        requirement: xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement,
+    ) -> Self {
+        Self::captured(requirement, NativeHistoryEntryIntent::SendOnly)
+    }
+}
+
+impl std::fmt::Debug for NativeHistoryEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeHistoryEntry")
+            .field("requirement", &self.requirement)
+            .field("intent", &self.intent)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SamplingFieldPatch {
+    pub context_window: Option<NonZeroU64>,
+    pub max_completion_tokens: Option<Option<u32>>,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<Option<xai_grok_sampling_types::ReasoningEffort>>,
+    pub ultra_wire_effort: Option<Option<xai_grok_sampling_types::ReasoningEffort>>,
+    pub supports_search_tool: Option<bool>,
 }
 
 /// Info returned when auto-compact threshold is exceeded.
@@ -166,31 +318,11 @@ mod tests {
             conversation: vec![],
             sampling_config: SamplingConfig {
                 base_url: "https://api.example.com".to_string(),
-                mtls_cert_dir: None,
                 model: "test-model".to_string(),
-                max_completion_tokens: None,
-                temperature: None,
-                top_p: None,
                 max_retries: Some(6),
                 rate_limit_retry_threshold: Some(4),
-                api_backend: Default::default(),
-                extra_headers: Default::default(),
-                conversation_group_id: None,
-                query_params: Default::default(),
-                env_http_headers: Default::default(),
                 context_window: NonZeroU64::new(128_000).unwrap(),
-                reasoning_effort: None,
-                ultra_wire_effort: None,
-                stream_tool_calls: None,
-                cache_ttl: None,
-                thinking_replay: None,
-                top_k: None,
-                stop_sequences: None,
-                disable_parallel_tool_use: None,
-                tool_cache_breakpoint: None,
-                server_tools: None,
-                mcp_servers: None,
-                mcp_toolset_server: None,
+                ..Default::default()
             },
             prompt_index: 0,
             total_tokens: 0,
@@ -230,31 +362,11 @@ mod tests {
             ],
             sampling_config: SamplingConfig {
                 base_url: "https://api.example.com".to_string(),
-                mtls_cert_dir: None,
                 model: "grok-3".to_string(),
                 max_completion_tokens: Some(4096),
                 temperature: Some(0.7),
-                top_p: None,
-                max_retries: None,
-                rate_limit_retry_threshold: None,
-                api_backend: Default::default(),
-                extra_headers: Default::default(),
-                conversation_group_id: None,
-                query_params: Default::default(),
-                env_http_headers: Default::default(),
                 context_window: NonZeroU64::new(128_000).unwrap(),
-                reasoning_effort: None,
-                ultra_wire_effort: None,
-                stream_tool_calls: None,
-                cache_ttl: None,
-                thinking_replay: None,
-                top_k: None,
-                stop_sequences: None,
-                disable_parallel_tool_use: None,
-                tool_cache_breakpoint: None,
-                server_tools: None,
-                mcp_servers: None,
-                mcp_toolset_server: None,
+                ..Default::default()
             },
             prompt_index: 5,
             total_tokens: 1234,

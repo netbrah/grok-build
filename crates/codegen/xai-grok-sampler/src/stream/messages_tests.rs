@@ -6,10 +6,16 @@ use futures_util::stream;
 use std::pin::pin;
 use xai_grok_sampling_types::messages::{
     CacheCreation, ContentBlock, MessageDeltaBody, MessageDeltaUsage, MessagesResponse,
-    MessagesUsage,
-    OutputTokensDetails, StopDetails, StreamDelta, StreamError,
+    MessagesUsage, OutputTokensDetails, StopDetails, StreamDelta, StreamError,
 };
 use xai_grok_sampling_types::presence::WirePresence;
+
+fn nth<T>(xs: &[T], i: usize) -> &T {
+    let Some(x) = xs.get(i) else {
+        panic!("expected item {i}, got {} items", xs.len());
+    };
+    x
+}
 
 fn rid() -> RequestId {
     RequestId::from("msg-test")
@@ -23,10 +29,13 @@ fn message_start() -> MessageStreamEvent {
             role: "assistant".into(),
             content: vec![],
             model: "messages-compatible-model".into(),
-            stop_reason: None,
+            stop_reason: WirePresence::null(),
+            stop_sequence: WirePresence::missing(),
             usage: MessagesUsage {
                 input_tokens: 10,
                 output_tokens: 0,
+                server_tool_use: Default::default(),
+                extra: Default::default(),
                 cache_creation_input_tokens: WirePresence::missing(),
                 cache_read_input_tokens: WirePresence::missing(),
                 output_tokens_details: WirePresence::missing(),
@@ -52,16 +61,15 @@ fn message_start() -> MessageStreamEvent {
 /// The refusal stop-details value used by the G16-G19 terminal-replacement proofs.
 fn refusal_stop_details(explanation: &str) -> StopDetails {
     StopDetails {
-        r#type: Some("refusal".to_owned()),
-        category: Some("frontier_llm".to_owned()),
-        explanation: Some(explanation.to_owned()),
+        r#type: WirePresence::value("refusal".to_owned()),
+        category: WirePresence::value("frontier_llm".to_owned()),
+        explanation: WirePresence::value(explanation.to_owned()),
+        extra: Default::default(),
     }
 }
 
 /// 46c helper: base start event with the `stop_details` carrier varied; all other carriers missing.
-fn message_start_with_stop_details(
-    stop_details: WirePresence<StopDetails>,
-) -> MessageStreamEvent {
+fn message_start_with_stop_details(stop_details: WirePresence<StopDetails>) -> MessageStreamEvent {
     MessageStreamEvent::MessageStart {
         message: MessagesResponse {
             id: "msg_46c".into(),
@@ -69,10 +77,13 @@ fn message_start_with_stop_details(
             role: "assistant".into(),
             content: vec![],
             model: "messages-compatible-model".into(),
-            stop_reason: None,
+            stop_reason: WirePresence::null(),
+            stop_sequence: WirePresence::missing(),
             usage: MessagesUsage {
                 input_tokens: 10,
                 output_tokens: 0,
+                server_tool_use: Default::default(),
+                extra: Default::default(),
                 cache_creation_input_tokens: WirePresence::missing(),
                 cache_read_input_tokens: WirePresence::missing(),
                 output_tokens_details: WirePresence::missing(),
@@ -85,18 +96,18 @@ fn message_start_with_stop_details(
 }
 
 /// 46c helper: base terminal delta with the `stop_details` carrier varied; all other carriers missing.
-fn message_delta_with_stop_details(
-    stop_details: WirePresence<StopDetails>,
-) -> MessageStreamEvent {
+fn message_delta_with_stop_details(stop_details: WirePresence<StopDetails>) -> MessageStreamEvent {
     MessageStreamEvent::MessageDelta {
         delta: MessageDeltaBody {
-            stop_reason: Some(messages::StopReason::EndTurn),
-            stop_sequence: None,
+            stop_reason: WirePresence::value(messages::StopReason::EndTurn),
+            stop_sequence: WirePresence::missing(),
             stop_details,
             container: WirePresence::missing(),
         },
         usage: MessageDeltaUsage {
             output_tokens: 1,
+            server_tool_use: Default::default(),
+            extra: Default::default(),
             input_tokens: WirePresence::missing(),
             cache_read_input_tokens: WirePresence::missing(),
             cache_creation_input_tokens: WirePresence::missing(),
@@ -106,9 +117,7 @@ fn message_delta_with_stop_details(
 }
 
 /// 46c helper: base start event with the `container` carrier varied; all other carriers missing.
-fn message_start_with_container(
-    container: WirePresence<serde_json::Value>,
-) -> MessageStreamEvent {
+fn message_start_with_container(container: WirePresence<serde_json::Value>) -> MessageStreamEvent {
     MessageStreamEvent::MessageStart {
         message: MessagesResponse {
             id: "msg_46c".into(),
@@ -116,10 +125,13 @@ fn message_start_with_container(
             role: "assistant".into(),
             content: vec![],
             model: "messages-compatible-model".into(),
-            stop_reason: None,
+            stop_reason: WirePresence::null(),
+            stop_sequence: WirePresence::missing(),
             usage: MessagesUsage {
                 input_tokens: 10,
                 output_tokens: 0,
+                server_tool_use: Default::default(),
+                extra: Default::default(),
                 cache_creation_input_tokens: WirePresence::missing(),
                 cache_read_input_tokens: WirePresence::missing(),
                 output_tokens_details: WirePresence::missing(),
@@ -132,18 +144,18 @@ fn message_start_with_container(
 }
 
 /// 46c helper: base terminal delta with the `container` carrier varied; all other carriers missing.
-fn message_delta_with_container(
-    container: WirePresence<serde_json::Value>,
-) -> MessageStreamEvent {
+fn message_delta_with_container(container: WirePresence<serde_json::Value>) -> MessageStreamEvent {
     MessageStreamEvent::MessageDelta {
         delta: MessageDeltaBody {
-            stop_reason: Some(messages::StopReason::EndTurn),
-            stop_sequence: None,
+            stop_reason: WirePresence::value(messages::StopReason::EndTurn),
+            stop_sequence: WirePresence::missing(),
             stop_details: WirePresence::missing(),
             container,
         },
         usage: MessageDeltaUsage {
             output_tokens: 1,
+            server_tool_use: Default::default(),
+            extra: Default::default(),
             input_tokens: WirePresence::missing(),
             cache_read_input_tokens: WirePresence::missing(),
             cache_creation_input_tokens: WirePresence::missing(),
@@ -157,6 +169,7 @@ fn text_block_start(index: u32) -> MessageStreamEvent {
         index,
         content_block: ContentBlock::Text {
             text: String::new(),
+            citations: xai_grok_sampling_types::presence::WirePresence::missing(),
             cache_control: None,
         },
     }
@@ -173,16 +186,49 @@ fn block_stop(index: u32) -> MessageStreamEvent {
     MessageStreamEvent::ContentBlockStop { index }
 }
 
+/// The event sequence for one thinking block: start, one text delta, one signature delta, stop.
+fn thinking_block(
+    index: u32,
+    text: &str,
+    sig: &str,
+) -> Vec<Result<MessageStreamEvent, SamplingError>> {
+    vec![
+        Ok(MessageStreamEvent::ContentBlockStart {
+            index,
+            content_block: ContentBlock::Thinking {
+                thinking: String::new(),
+                signature: String::new(),
+            },
+        }),
+        Ok(MessageStreamEvent::ContentBlockDelta {
+            index,
+            delta: StreamDelta::ThinkingDelta {
+                thinking: text.into(),
+                estimated_tokens: WirePresence::missing(),
+            },
+        }),
+        Ok(MessageStreamEvent::ContentBlockDelta {
+            index,
+            delta: StreamDelta::SignatureDelta {
+                signature: sig.into(),
+            },
+        }),
+        Ok(block_stop(index)),
+    ]
+}
+
 fn message_delta_with_stop(stop: messages::StopReason) -> MessageStreamEvent {
     MessageStreamEvent::MessageDelta {
         delta: MessageDeltaBody {
-            stop_reason: Some(stop),
-            stop_sequence: None,
+            stop_reason: WirePresence::value(stop),
+            stop_sequence: WirePresence::missing(),
             stop_details: WirePresence::missing(),
             container: WirePresence::missing(),
         },
         usage: MessageDeltaUsage {
             output_tokens: 5,
+            server_tool_use: Default::default(),
+            extra: Default::default(),
             input_tokens: WirePresence::value(10),
             cache_read_input_tokens: WirePresence::missing(),
             cache_creation_input_tokens: WirePresence::missing(),
@@ -195,17 +241,20 @@ fn message_delta_with_stop(stop: messages::StopReason) -> MessageStreamEvent {
 fn message_delta_refusal_with_explanation(explanation: &str) -> MessageStreamEvent {
     MessageStreamEvent::MessageDelta {
         delta: MessageDeltaBody {
-            stop_reason: Some(messages::StopReason::Refusal),
-            stop_sequence: None,
+            stop_reason: WirePresence::value(messages::StopReason::Refusal),
+            stop_sequence: WirePresence::missing(),
             stop_details: WirePresence::value(StopDetails {
-                r#type: Some("refusal".to_string()),
-                category: Some("frontier_llm".to_string()),
-                explanation: Some(explanation.to_string()),
+                r#type: WirePresence::value("refusal".to_string()),
+                category: WirePresence::value("frontier_llm".to_string()),
+                explanation: WirePresence::value(explanation.to_string()),
+                extra: Default::default(),
             }),
             container: WirePresence::missing(),
         },
         usage: MessageDeltaUsage {
             output_tokens: 0,
+            server_tool_use: Default::default(),
+            extra: Default::default(),
             input_tokens: WirePresence::value(10),
             cache_read_input_tokens: WirePresence::missing(),
             cache_creation_input_tokens: WirePresence::missing(),
@@ -221,6 +270,18 @@ async fn collect(s: impl Stream<Item = SamplingEvent>) -> Vec<SamplingEvent> {
         out.push(ev);
     }
     out
+}
+
+/// The tokens the stream emitted on one channel, in order.
+fn channel_tokens(evs: &[SamplingEvent], channel: SamplingChannel) -> Vec<&str> {
+    evs.iter()
+        .filter_map(|e| match e {
+            SamplingEvent::ChannelToken {
+                channel: c, text, ..
+            } if *c == channel => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// R3: a stream that ends without `message_stop` is truncated — the pre-MW-3
@@ -254,6 +315,23 @@ async fn empty_stream_fails_truncated_without_done() {
 }
 
 #[tokio::test]
+async fn empty_stream_yields_started_then_retryable_failure() {
+    let raw = stream::iter(Vec::<Result<MessageStreamEvent, SamplingError>>::new()).boxed();
+    let events = collect(stream_messages(raw, None, rid(), Duration::from_secs(60))).await;
+    assert_eq!(events.len(), 2);
+    assert!(matches!(
+        nth(&events, 0),
+        SamplingEvent::StreamStarted { .. }
+    ));
+    let SamplingEvent::Failed { error, .. } = nth(&events, 1) else {
+        panic!("empty stream must not report successful completion");
+    };
+    assert!(error.is_retryable);
+    assert!(error.message.contains("stream_truncated"));
+    assert!(error.message.contains("without done"));
+}
+
+#[tokio::test]
 async fn text_block_assembles_into_completed_response() {
     let events: Vec<Result<MessageStreamEvent, SamplingError>> = vec![
         Ok(message_start()),
@@ -267,17 +345,7 @@ async fn text_block_assembles_into_completed_response() {
     let raw = stream::iter(events).boxed();
     let evs = collect(stream_messages(raw, None, rid(), Duration::from_secs(60))).await;
 
-    let text_tokens: Vec<&str> = evs
-        .iter()
-        .filter_map(|e| match e {
-            SamplingEvent::ChannelToken {
-                channel: SamplingChannel::Text,
-                text,
-                ..
-            } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect();
+    let text_tokens = channel_tokens(&evs, SamplingChannel::Text);
     assert_eq!(text_tokens, vec!["Hello, ", "world!"]);
 
     match evs.last().unwrap() {
@@ -310,6 +378,7 @@ async fn thinking_block_emits_reasoning_channel_and_preserved_in_response() {
         index: 0,
         delta: StreamDelta::ThinkingDelta {
             thinking: "let me think...".into(),
+            estimated_tokens: WirePresence::missing(),
         },
     };
     let sig_delta = MessageStreamEvent::ContentBlockDelta {
@@ -336,17 +405,7 @@ async fn thinking_block_emits_reasoning_channel_and_preserved_in_response() {
     let raw = stream::iter(events).boxed();
     let evs = collect(stream_messages(raw, None, rid(), Duration::from_secs(60))).await;
 
-    let reasoning_tokens: Vec<&str> = evs
-        .iter()
-        .filter_map(|e| match e {
-            SamplingEvent::ChannelToken {
-                channel: SamplingChannel::Reasoning,
-                text,
-                ..
-            } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect();
+    let reasoning_tokens = channel_tokens(&evs, SamplingChannel::Reasoning);
     assert_eq!(reasoning_tokens, vec!["let me think..."]);
 
     match evs.last().unwrap() {
@@ -355,7 +414,10 @@ async fn thinking_block_emits_reasoning_channel_and_preserved_in_response() {
                 .reasoning_items()
                 .next()
                 .expect("reasoning sibling preserved");
-            let rs::SummaryPart::SummaryText(t) = &r.summary[0];
+            let Some(part) = r.summary.first() else {
+                panic!("expected a summary part");
+            };
+            let rs::SummaryPart::SummaryText(t) = part;
             assert_eq!(t.text, "let me think...");
             assert_eq!(r.encrypted_content.as_deref(), Some("abc123"));
         }
@@ -367,30 +429,6 @@ async fn thinking_block_emits_reasoning_channel_and_preserved_in_response() {
 /// The event fires at the block's stop, so per-index signatures reach the headless reducer instead of collapsing to one.
 #[tokio::test]
 async fn multiple_thinking_blocks_emit_per_block_signatures_in_order() {
-    let thinking_block = |index: u32, text: &str, sig: &str| {
-        vec![
-            Ok(MessageStreamEvent::ContentBlockStart {
-                index,
-                content_block: ContentBlock::Thinking {
-                    thinking: String::new(),
-                    signature: String::new(),
-                },
-            }),
-            Ok(MessageStreamEvent::ContentBlockDelta {
-                index,
-                delta: StreamDelta::ThinkingDelta {
-                    thinking: text.into(),
-                },
-            }),
-            Ok(MessageStreamEvent::ContentBlockDelta {
-                index,
-                delta: StreamDelta::SignatureDelta {
-                    signature: sig.into(),
-                },
-            }),
-            Ok(block_stop(index)),
-        ]
-    };
     let mut events: Vec<Result<MessageStreamEvent, SamplingError>> = vec![Ok(message_start())];
     events.extend(thinking_block(0, "first", "sig-1"));
     events.push(Ok(text_block_start(1)));
@@ -416,6 +454,139 @@ async fn multiple_thinking_blocks_emit_per_block_signatures_in_order() {
     );
 }
 
+/// A base64 signature whose readable header names the block kind.
+/// Real Anthropic Messages API signatures carry "thinking" or "narration" there.
+fn signature_with_kind(kind: &[u8]) -> String {
+    use base64::Engine as _;
+    let mut bytes = vec![
+        0x08, 0x04, 0x12, 0xf3, 0x06, 0x0a, 0x11, 0x08, 0x11, 0x18, 0x02, 0x38,
+    ];
+    bytes.extend_from_slice(&[0x01, 0x42, kind.len().try_into().expect("kind fits u8")]);
+    bytes.extend_from_slice(kind);
+    // A fake ciphertext tail. `signature_marks_narration` decodes only the first 48 chars
+    bytes.extend_from_slice(&[0xab; 40]);
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// A narration-signed thinking block re-emits its full text on the Narration channel at its stop.
+/// A "thinking"-signed block never reaches the Narration channel.
+#[tokio::test]
+async fn narration_signed_thinking_block_reemits_on_narration_channel() {
+    let mut events: Vec<Result<MessageStreamEvent, SamplingError>> = vec![Ok(message_start())];
+    events.extend(thinking_block(
+        0,
+        "internal reasoning",
+        &signature_with_kind(b"thinking"),
+    ));
+    events.extend(thinking_block(
+        1,
+        "Found the bug; fixing auth.py next.",
+        &signature_with_kind(b"narration"),
+    ));
+    // An empty narration-signed block must emit nothing on the Narration channel
+    events.extend(thinking_block(2, "", &signature_with_kind(b"narration")));
+    events.push(Ok(text_block_start(3)));
+    events.push(Ok(text_delta(3, "final answer")));
+    events.push(Ok(block_stop(3)));
+    events.push(Ok(message_delta_with_stop(messages::StopReason::EndTurn)));
+    events.push(Ok(MessageStreamEvent::MessageStop));
+
+    let raw = stream::iter(events).boxed();
+    let evs = collect(stream_messages(raw, None, rid(), Duration::from_secs(60))).await;
+
+    let narration_tokens = channel_tokens(&evs, SamplingChannel::Narration);
+    assert_eq!(
+        narration_tokens,
+        vec!["Found the bug; fixing auth.py next."]
+    );
+
+    // Both non-empty blocks still stream on the Reasoning channel
+    let reasoning_tokens = channel_tokens(&evs, SamplingChannel::Reasoning);
+    assert_eq!(
+        reasoning_tokens,
+        vec!["internal reasoning", "Found the bug; fixing auth.py next."]
+    );
+
+    match evs.last().expect("stream yields events") {
+        SamplingEvent::Completed { response, .. } => {
+            // Narration stays out of the assistant text. On the wire it is a thinking block
+            assert_eq!(response.assistant_text(), "final answer");
+            // Every thinking block survives into passback in order; narration must not evict the reasoning block
+            let summaries: Vec<String> = response
+                .reasoning_items()
+                .map(|r| {
+                    r.summary
+                        .iter()
+                        .map(|rs::SummaryPart::SummaryText(t)| t.text.as_str())
+                        .collect()
+                })
+                .collect();
+            assert_eq!(
+                summaries,
+                vec![
+                    "internal reasoning",
+                    "Found the bug; fixing auth.py next.",
+                    ""
+                ]
+            );
+        }
+        other => panic!("expected Completed, got {other:?}"),
+    }
+}
+
+/// Signature deltas replace the start-seeded signature and each prior delta.
+#[tokio::test]
+async fn start_seeded_signature_is_replaced_by_last_delta() {
+    let events: Vec<Result<MessageStreamEvent, SamplingError>> = vec![
+        Ok(message_start()),
+        Ok(MessageStreamEvent::ContentBlockStart {
+            index: 0,
+            content_block: ContentBlock::Thinking {
+                thinking: String::new(),
+                signature: "seeded".into(),
+            },
+        }),
+        Ok(MessageStreamEvent::ContentBlockDelta {
+            index: 0,
+            delta: StreamDelta::SignatureDelta {
+                signature: "part-a".into(),
+            },
+        }),
+        Ok(MessageStreamEvent::ContentBlockDelta {
+            index: 0,
+            delta: StreamDelta::SignatureDelta {
+                signature: "part-b".into(),
+            },
+        }),
+        Ok(block_stop(0)),
+        Ok(MessageStreamEvent::MessageStop),
+    ];
+    let raw = stream::iter(events).boxed();
+    let evs = collect(stream_messages(raw, None, rid(), Duration::from_secs(60))).await;
+
+    let sigs: Vec<&str> = evs
+        .iter()
+        .filter_map(|e| match e {
+            SamplingEvent::ReasoningCompleted { signature, .. } => Some(signature.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sigs, vec!["part-b"]);
+}
+
+#[test]
+fn signature_kind_header_classifies_narration() {
+    assert!(!signature_marks_narration(""));
+    assert!(!signature_marks_narration("abc123"));
+    assert!(!signature_marks_narration("!!!not-base64!!!"));
+    assert!(!signature_marks_narration(&signature_with_kind(
+        b"thinking"
+    )));
+    assert!(signature_marks_narration(&signature_with_kind(
+        b"narration"
+    )));
+}
+
 #[tokio::test]
 async fn tool_use_block_assembles_into_tool_call() {
     let tool_start = MessageStreamEvent::ContentBlockStart {
@@ -425,6 +596,7 @@ async fn tool_use_block_assembles_into_tool_call() {
             name: "do_thing".into(),
             input: serde_json::json!({}),
             // Set: a parser matching only the absent case must fail here.
+            caller: None,
             cache_control: Some(xai_grok_sampling_types::messages::CacheControl::ephemeral()),
         },
     };
@@ -471,20 +643,20 @@ async fn tool_use_block_assembles_into_tool_call() {
         })
         .collect();
     assert_eq!(deltas.len(), 3);
-    assert_eq!(deltas[0].0, 0);
-    assert_eq!(deltas[0].1.as_deref(), Some("call_xyz"));
-    assert_eq!(deltas[0].2.as_deref(), Some("do_thing"));
-    assert_eq!(deltas[0].3, None);
-    assert_eq!(deltas[1].3.as_deref(), Some("{\"x\":"));
-    assert_eq!(deltas[2].3.as_deref(), Some("1}"));
+    assert_eq!(nth(&deltas, 0).0, 0);
+    assert_eq!(nth(&deltas, 0).1.as_deref(), Some("call_xyz"));
+    assert_eq!(nth(&deltas, 0).2.as_deref(), Some("do_thing"));
+    assert_eq!(nth(&deltas, 0).3, None);
+    assert_eq!(nth(&deltas, 1).3.as_deref(), Some("{\"x\":"));
+    assert_eq!(nth(&deltas, 2).3.as_deref(), Some("1}"));
 
     match evs.last().unwrap() {
         SamplingEvent::Completed { response, .. } => {
             let calls = response.tool_calls();
             assert_eq!(calls.len(), 1);
-            assert_eq!(calls[0].id.as_ref(), "call_xyz");
-            assert_eq!(calls[0].name, "do_thing");
-            assert_eq!(calls[0].arguments.as_ref(), "{\"x\":1}");
+            assert_eq!(nth(calls, 0).id.as_ref(), "call_xyz");
+            assert_eq!(nth(calls, 0).name, "do_thing");
+            assert_eq!(nth(calls, 0).arguments.as_ref(), "{\"x\":1}");
             assert_eq!(response.stop_reason, Some(StopReason::ToolCalls));
         }
         other => panic!("expected Completed, got {other:?}"),
@@ -586,7 +758,8 @@ async fn pause_turn_terminal_fails_with_dedicated_error() {
         other => panic!("expected Failed(UnsupportedStopControl), got {other:?}"),
     }
     assert!(
-        !evs.iter().any(|e| matches!(e, SamplingEvent::Completed { .. })),
+        !evs.iter()
+            .any(|e| matches!(e, SamplingEvent::Completed { .. })),
         "a pause_turn turn must never yield a Completed outcome"
     );
 }
@@ -601,7 +774,7 @@ async fn unknown_stop_reason_terminal_is_stream_protocol_error() {
         Ok(text_delta(0, "partial answer")),
         Ok(block_stop(0)),
         Ok(message_delta_with_stop(messages::StopReason::Unknown(
-            "mystery_reason".to_string()
+            "mystery_reason".to_string(),
         ))),
         Ok(MessageStreamEvent::MessageStop),
     ];
@@ -643,6 +816,7 @@ async fn max_tokens_with_tool_use_keeps_length_stop() {
             id: "call_cut".into(),
             name: "do_thing".into(),
             input: serde_json::json!({}),
+            caller: None,
             cache_control: None,
         },
     };
@@ -682,6 +856,7 @@ async fn max_tokens_tool_use_without_arg_deltas_collects_empty_arguments() {
             id: "call_no_args".into(),
             name: "do_thing".into(),
             input: serde_json::json!({}),
+            caller: None,
             cache_control: None,
         },
     };
@@ -699,7 +874,10 @@ async fn max_tokens_tool_use_without_arg_deltas_collects_empty_arguments() {
         SamplingEvent::Completed { response, .. } => {
             assert_eq!(response.stop_reason, Some(StopReason::Length));
             assert_eq!(response.tool_calls().len(), 1);
-            assert_eq!(response.tool_calls()[0].arguments.as_ref(), "");
+            let Some(call) = response.tool_calls().first() else {
+                panic!("expected a tool call");
+            };
+            assert_eq!(call.arguments.as_ref(), "");
         }
         other => panic!("expected Completed(Length), got {other:?}"),
     }
@@ -758,6 +936,7 @@ async fn refusal_with_completed_tools_keeps_refusal_terminal() {
             id: "call_refused".into(),
             name: "do_thing".into(),
             input: serde_json::json!({}),
+            caller: None,
             cache_control: None,
         },
     };
@@ -802,13 +981,15 @@ async fn refusal_with_completed_tools_keeps_refusal_terminal() {
 async fn terminal_stop_reason_absent_is_stream_protocol_error() {
     let terminal_no_stop = MessageStreamEvent::MessageDelta {
         delta: MessageDeltaBody {
-            stop_reason: None,
-            stop_sequence: None,
+            stop_reason: WirePresence::null(),
+            stop_sequence: WirePresence::missing(),
             stop_details: WirePresence::missing(),
             container: WirePresence::missing(),
         },
         usage: MessageDeltaUsage {
             output_tokens: 5,
+            server_tool_use: Default::default(),
+            extra: Default::default(),
             input_tokens: WirePresence::value(10),
             cache_read_input_tokens: WirePresence::missing(),
             cache_creation_input_tokens: WirePresence::missing(),
@@ -838,6 +1019,7 @@ async fn context_full_with_completed_tools_keeps_context_full_terminal() {
             id: "call_full".into(),
             name: "do_thing".into(),
             input: serde_json::json!({}),
+            caller: None,
             cache_control: None,
         },
     };
@@ -867,7 +1049,11 @@ async fn context_full_with_completed_tools_keeps_context_full_terminal() {
                 Some(StopReason::ContextWindowExceeded),
                 "context-full keeps its typed terminal (not Length, not ToolCalls)"
             );
-            assert_eq!(response.tool_calls().len(), 1, "the tool call stays on the item");
+            assert_eq!(
+                response.tool_calls().len(),
+                1,
+                "the tool call stays on the item"
+            );
         }
         other => panic!("expected Completed(ContextWindowExceeded), got {other:?}"),
     }
@@ -905,6 +1091,7 @@ async fn max_tokens_with_open_final_tool_block_completes() {
             id: "call_open".into(),
             name: "do_thing".into(),
             input: serde_json::json!({}),
+            caller: None,
             cache_control: None,
         },
     };
@@ -926,7 +1113,11 @@ async fn max_tokens_with_open_final_tool_block_completes() {
                 Some(StopReason::Length),
                 "the pinned exception shape completes as Length"
             );
-            assert_eq!(response.tool_calls().len(), 1, "the open tool block is carried");
+            assert_eq!(
+                response.tool_calls().len(),
+                1,
+                "the open tool block is carried"
+            );
             assert_eq!(
                 response.tool_calls()[0].arguments.as_ref(),
                 r#"{"x": "trunc"#,
@@ -948,6 +1139,7 @@ async fn carve_out_rejects_overlapping_open_blocks() {
             id: "call_a".into(),
             name: "do_thing".into(),
             input: serde_json::json!({}),
+            caller: None,
             cache_control: None,
         },
     };
@@ -957,6 +1149,7 @@ async fn carve_out_rejects_overlapping_open_blocks() {
             id: "call_b".into(),
             name: "do_thing".into(),
             input: serde_json::json!({}),
+            caller: None,
             cache_control: None,
         },
     };
@@ -1052,8 +1245,8 @@ async fn model_metadata_yielded_after_stream_started() {
     ))
     .await;
 
-    assert!(matches!(evs[0], SamplingEvent::StreamStarted { .. }));
-    assert!(matches!(evs[1], SamplingEvent::ModelMetadata { .. }));
+    assert!(matches!(nth(&evs, 0), SamplingEvent::StreamStarted { .. }));
+    assert!(matches!(nth(&evs, 1), SamplingEvent::ModelMetadata { .. }));
 }
 
 #[test]
@@ -1080,10 +1273,13 @@ fn message_start_with_cache(
             role: "assistant".into(),
             content: vec![],
             model: "messages-compatible-model".into(),
-            stop_reason: None,
+            stop_reason: WirePresence::null(),
+            stop_sequence: WirePresence::missing(),
             usage: MessagesUsage {
                 input_tokens: input,
                 output_tokens: 0,
+                server_tool_use: Default::default(),
+                extra: Default::default(),
                 cache_creation_input_tokens: WirePresence::value(cache_creation),
                 cache_read_input_tokens: WirePresence::value(cache_read),
                 output_tokens_details: WirePresence::missing(),
@@ -1103,13 +1299,15 @@ fn message_delta_with_cache(
 ) -> MessageStreamEvent {
     MessageStreamEvent::MessageDelta {
         delta: MessageDeltaBody {
-            stop_reason: Some(messages::StopReason::EndTurn),
-            stop_sequence: None,
+            stop_reason: WirePresence::value(messages::StopReason::EndTurn),
+            stop_sequence: WirePresence::missing(),
             stop_details: WirePresence::missing(),
             container: WirePresence::missing(),
         },
         usage: MessageDeltaUsage {
             output_tokens: output,
+            server_tool_use: Default::default(),
+            extra: Default::default(),
             input_tokens: input,
             cache_read_input_tokens: cache_read,
             cache_creation_input_tokens: cache_creation,
@@ -1214,14 +1412,17 @@ fn message_start_with_thinking(input: u32, thinking_tokens: u32) -> MessageStrea
             role: "assistant".into(),
             content: vec![],
             model: "messages-compatible-model".into(),
-            stop_reason: None,
+            stop_reason: WirePresence::null(),
+            stop_sequence: WirePresence::missing(),
             usage: MessagesUsage {
                 input_tokens: input,
                 output_tokens: 0,
+                server_tool_use: Default::default(),
+                extra: Default::default(),
                 cache_creation_input_tokens: WirePresence::missing(),
                 cache_read_input_tokens: WirePresence::missing(),
                 output_tokens_details: WirePresence::value(OutputTokensDetails {
-                    thinking_tokens,
+                    thinking_tokens: WirePresence::value(thinking_tokens),
                 }),
                 cache_creation: WirePresence::missing(),
             },
@@ -1237,13 +1438,15 @@ fn message_delta_with_thinking(
 ) -> MessageStreamEvent {
     MessageStreamEvent::MessageDelta {
         delta: MessageDeltaBody {
-            stop_reason: Some(messages::StopReason::EndTurn),
-            stop_sequence: None,
+            stop_reason: WirePresence::value(messages::StopReason::EndTurn),
+            stop_sequence: WirePresence::missing(),
             stop_details: WirePresence::missing(),
             container: WirePresence::missing(),
         },
         usage: MessageDeltaUsage {
             output_tokens: output,
+            server_tool_use: Default::default(),
+            extra: Default::default(),
             input_tokens: WirePresence::missing(),
             cache_read_input_tokens: WirePresence::missing(),
             cache_creation_input_tokens: WirePresence::missing(),
@@ -1291,7 +1494,9 @@ async fn thinking_tokens_delta_overrides_message_start() {
         block_stop(0),
         message_delta_with_thinking(
             7,
-            WirePresence::value(OutputTokensDetails { thinking_tokens: 40 }),
+            WirePresence::value(OutputTokensDetails {
+                thinking_tokens: xai_grok_sampling_types::presence::WirePresence::value(40),
+            }),
         ),
         MessageStreamEvent::MessageStop,
     ])
@@ -1340,6 +1545,7 @@ fn thinking_delta(index: u32, thinking: &str) -> MessageStreamEvent {
         index,
         delta: StreamDelta::ThinkingDelta {
             thinking: thinking.into(),
+            estimated_tokens: WirePresence::missing(),
         },
     }
 }
@@ -1360,6 +1566,7 @@ fn tool_use_start(index: u32, id: &str, name: &str) -> MessageStreamEvent {
             id: id.into(),
             name: name.into(),
             input: serde_json::json!({}),
+            caller: None,
             cache_control: None,
         },
     }
@@ -1415,7 +1622,7 @@ fn assert_failed_stream_error(evs: &[SamplingEvent], error_type: &str, phrase: &
 ///
 /// Provenance: hyper-grok-build@45e984f3 — packages/ai/xai-grok-sampler/src/client.rs :: decode_messages_sse_frame_skips_unknown_content_block_kinds (re-expressed, transform half; the serde half mapping the unknown kind to the phantom variant is the sampling-types R1 test unknown_content_block_kind_opens_phantom_block; grok deviates from HY's Ping mapping per the D3 ruling)
 #[tokio::test]
-async fn unknown_kind_phantom_block_stream_completes() {
+async fn unknown_typed_block_stream_fails_without_phantom_success() {
     let phantom_start = MessageStreamEvent::ContentBlockStart {
         index: 1,
         content_block: ContentBlock::Unknown {
@@ -1433,19 +1640,49 @@ async fn unknown_kind_phantom_block_stream_completes() {
         Ok(message_delta_with_stop(messages::StopReason::EndTurn)),
         Ok(MessageStreamEvent::MessageStop),
     ];
-    let raw = stream::iter(events).boxed();
-    let evs = collect(stream_messages(raw, None, rid(), Duration::from_secs(60))).await;
-
-    match evs.last().unwrap() {
-        SamplingEvent::Completed { response, .. } => {
-            assert_eq!(
-                response.assistant().map(|a| a.content.as_ref()),
-                Some("real"),
-                "phantom deltas are swallowed; only the text block survives"
-            );
-        }
-        other => panic!("expected Completed (D3 phantom-open), got {other:?}"),
-    }
+    let evs = collect(stream_messages(
+        stream::iter(events).boxed(),
+        None,
+        rid(),
+        Duration::from_secs(60),
+    ))
+    .await;
+    let failures: Vec<_> = evs
+        .iter()
+        .filter_map(|event| match event {
+            SamplingEvent::Failed { error, .. } => Some(error),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(
+        failures[0].kind,
+        crate::events::SamplingErrorKind::Serialization
+    );
+    assert!(!failures[0].is_retryable && failures[0].message.contains("brand_new_block"));
+    assert!(
+        !evs.iter()
+            .any(|event| matches!(event, SamplingEvent::Completed { .. }))
+    );
+    let known = vec![
+        Ok(message_start()),
+        Ok(text_block_start(0)),
+        Ok(text_delta(0, "real")),
+        Ok(block_stop(0)),
+        Ok(message_delta_with_stop(messages::StopReason::EndTurn)),
+        Ok(MessageStreamEvent::MessageStop),
+    ];
+    let evs = collect(stream_messages(
+        stream::iter(known).boxed(),
+        None,
+        rid(),
+        Duration::from_secs(60),
+    ))
+    .await;
+    assert!(
+        matches!(evs.last(), Some(SamplingEvent::Completed { response, .. })
+        if response.assistant().map(|item| item.content.as_ref()) == Some("real"))
+    );
 }
 
 /// A delta on an index that never received a start is true wire corruption:
@@ -1635,11 +1872,7 @@ async fn signature_before_thinking_keeps_stream_alive() {
     }
 }
 
-/// A second `signature_delta` for the same block is recoverable (xli
-/// `DuplicateSignatureDelta`). grok accumulation divergence from xli (documented):
-/// the transform is LAST-WINS (xli concatenates "sig1sig2").
-///
-/// Provenance: xli@3d4a08271e + audited-ledger xli@6d3784158c — codex-rs/provider-anthropic/tests/stream_invariants.rs :: duplicate_signature_delta_warns_and_concats (re-expressed on the grok transform, HI-C5-005-adjacent; grok last-wins, xli concat — divergence documented in the guard module)
+/// Repeated signature deltas remain recoverable and keep the last opaque token.
 #[tokio::test]
 async fn duplicate_signature_delta_keeps_last_signature() {
     let events: Vec<Result<MessageStreamEvent, SamplingError>> = vec![
@@ -1662,7 +1895,7 @@ async fn duplicate_signature_delta_keeps_last_signature() {
             _ => None,
         })
         .collect();
-    assert_eq!(sigs, vec!["sig-2"], "grok is last-wins (xli concats)");
+    assert_eq!(sigs, vec!["sig-2"], "the last signature delta wins");
     match evs.last().unwrap() {
         SamplingEvent::Completed { response, .. } => {
             let r = response
@@ -1857,6 +2090,7 @@ fn tool_use_start_with_input(
             id: id.into(),
             name: name.into(),
             input,
+            caller: None,
             cache_control: None,
         },
     }
@@ -2220,9 +2454,9 @@ async fn container_start_crossed_with_missing_null_value_deltas() {
                 SamplingEvent::Failed { error, .. } => panic!(
                     "start {start:?} x delta {delta:?}: the stream must complete, got Failed({error:?})"
                 ),
-                other => panic!(
-                    "start {start:?} x delta {delta:?}: expected Completed, got {other:?}"
-                ),
+                other => {
+                    panic!("start {start:?} x delta {delta:?}: expected Completed, got {other:?}")
+                }
             }
         }
     }
@@ -2313,7 +2547,9 @@ async fn usage_overlay_output_tokens_details_missing_null_value() {
         ("null", WirePresence::null(), 40),
         (
             "value",
-            WirePresence::value(OutputTokensDetails { thinking_tokens: 44 }),
+            WirePresence::value(OutputTokensDetails {
+                thinking_tokens: xai_grok_sampling_types::presence::WirePresence::value(44),
+            }),
             44,
         ),
     ];
@@ -2342,10 +2578,13 @@ async fn usage_delta_output_tokens_replaces_not_accumulates() {
             role: "assistant".into(),
             content: vec![],
             model: "messages-compatible-model".into(),
-            stop_reason: None,
+            stop_reason: WirePresence::null(),
+            stop_sequence: WirePresence::missing(),
             usage: MessagesUsage {
                 input_tokens: 10,
                 output_tokens: 1,
+                server_tool_use: Default::default(),
+                extra: Default::default(),
                 cache_creation_input_tokens: WirePresence::missing(),
                 cache_read_input_tokens: WirePresence::missing(),
                 output_tokens_details: WirePresence::missing(),
@@ -2390,16 +2629,21 @@ fn message_start_with_ttl_split(
             role: "assistant".into(),
             content: vec![],
             model: "messages-compatible-model".into(),
-            stop_reason: None,
+            stop_reason: WirePresence::null(),
+            stop_sequence: WirePresence::missing(),
             usage: MessagesUsage {
                 input_tokens: input,
                 output_tokens: 0,
+                server_tool_use: Default::default(),
+                extra: Default::default(),
                 cache_creation_input_tokens: WirePresence::value(cache_creation),
                 cache_read_input_tokens: WirePresence::missing(),
                 output_tokens_details: WirePresence::missing(),
                 cache_creation: WirePresence::value(CacheCreation {
-                    ephemeral_5m_input_tokens: ephemeral_5m,
-                    ephemeral_1h_input_tokens: ephemeral_1h,
+                    ephemeral_5m_input_tokens:
+                        xai_grok_sampling_types::presence::WirePresence::value(ephemeral_5m),
+                    ephemeral_1h_input_tokens:
+                        xai_grok_sampling_types::presence::WirePresence::value(ephemeral_1h),
                 }),
             },
             container: WirePresence::missing(),
@@ -2455,7 +2699,11 @@ async fn absent_cache_creation_reports_zero_ttl_split_end_to_end() {
     ])
     .await;
 
-    assert_eq!(usage.prompt_tokens, 100 + 500 + 200, "full prompt sum unchanged");
+    assert_eq!(
+        usage.prompt_tokens,
+        100 + 500 + 200,
+        "full prompt sum unchanged"
+    );
     assert_eq!(usage.cached_prompt_tokens, 500, "cache-read sum unchanged");
     assert_eq!(
         usage.cache_creation_prompt_tokens, 200,
@@ -2468,5 +2716,998 @@ async fn absent_cache_creation_reports_zero_ttl_split_end_to_end() {
     assert_eq!(
         usage.cache_creation_1h_input_tokens, 0,
         "no split reported ⇒ 1h is 0"
+    );
+}
+
+// ========================================================================
+// apex-xk51 (HTS-MSG-DECODE-1) R1: the streaming Messages arm decodes the
+// provider's hosted-tool-search pair onto the Discovery carrier.
+//
+// RED-first over the banked VERBATIM provider capture resp-001.raw — real
+// bytes through the REAL production parse site (serde_json::from_str::<
+// MessageStreamEvent>, client.rs:3354) and the real stream transform. A
+// hand-built frame is NOT the fixture of record here. Pre-cut the arm SILENTLY
+// drops both provider-minted kinds (they open as `Unknown` phantoms and are
+// swallowed at `ContentBlockStop`), so this fails BY SILENCE — zero discovery
+// items — NOT by a stream error (brief §0: the arm must stay non-fatal).
+// ========================================================================
+#[tokio::test]
+async fn resp001_raw_decodes_server_tool_use_and_result_to_discovery() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/resp-001.raw");
+    let sse = std::fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("resp-001.raw missing at {path}: {e}"));
+    let mut events: Vec<Result<MessageStreamEvent, SamplingError>> = Vec::new();
+    for line in sse.lines() {
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data == "[DONE]" {
+            continue;
+        }
+        events.push(
+            serde_json::from_str::<MessageStreamEvent>(data).map_err(SamplingError::Serialization),
+        );
+    }
+    assert!(!events.is_empty(), "fixture produced no parseable events");
+    let raw = stream::iter(events).boxed();
+    let evs = collect(stream_messages(raw, None, rid(), Duration::from_secs(60))).await;
+
+    match evs.last().unwrap() {
+        SamplingEvent::Completed { response, .. } => {
+            let discovery: Vec<_> = response
+                .items
+                .iter()
+                .filter_map(|item| item.discovery())
+                .collect();
+            assert_eq!(
+                discovery.len(),
+                2,
+                "both provider-minted discovery blocks must decode onto the carrier \
+                 (silence, not error); got {}",
+                discovery.len()
+            );
+            // CALL half precedes the ANSWER half; both carry the same provider-minted
+            // `srvtoolu_` join key (wire invariant 6).
+            assert_eq!(discovery[0].kind().item_type(), "server_tool_use");
+            assert_eq!(discovery[1].kind().item_type(), "tool_search_tool_result");
+            assert_eq!(
+                discovery[0].call_id(),
+                discovery[1].call_id(),
+                "the pair must join on the provider-minted handle"
+            );
+        }
+        other => panic!("stream did not complete (RED must be by silence, not error): {other:?}"),
+    }
+}
+
+// ========================================================================
+// apex-xk51 (HTS-MSG-DECODE-1) R2 + R5.
+//
+// R2 — index bookkeeping survives the new provider-minted block types: every
+//   start registers its index, so neither `content_block_delta`
+//   (input_json_delta) nor `content_block_stop` on a discovery index trips the
+//   fatal `unopened_index` arm. BOTH transitions are pinned (the delta on the
+//   CALL, which streams its `input`; the stop on the ANSWER, complete at start).
+// R5 — mutants, each killed by its own test:
+//   - re-fataling either variant (a start that yields `Failed`) kills the
+//     "would_fail_stream" test (it asserts the terminal is `Completed`);
+//   - re-swallowing each at `ContentBlockStop` (a stop that drops the item)
+//     kills the "drops_" test (it asserts exactly one discovery item).
+// ========================================================================
+
+fn server_tool_use_start(index: u32) -> MessageStreamEvent {
+    MessageStreamEvent::ContentBlockStart {
+        index,
+        content_block: ContentBlock::ServerToolUse {
+            id: "srvtoolu_test_01".into(),
+            name: "tool_search_tool_bm25".into(),
+            input: serde_json::json!({}),
+            caller: None,
+        },
+    }
+}
+
+fn tool_search_tool_result_start(index: u32) -> MessageStreamEvent {
+    MessageStreamEvent::ContentBlockStart {
+        index,
+        content_block: ContentBlock::ToolSearchToolResult {
+            tool_use_id: "srvtoolu_test_01".into(),
+            content: serde_json::json!({
+                "type": "tool_search_tool_search_result",
+                "tool_references": [
+                    {"type": "tool_reference", "tool_name": "lookup_shipping_eta"}
+                ]
+            }),
+        },
+    }
+}
+
+/// The discovery items decoded off a completed response, in order.
+fn decoded_discovery(
+    response: &xai_grok_sampling_types::ConversationResponse,
+) -> Vec<&xai_grok_sampling_types::tool_search::ToolSearchItem> {
+    response
+        .items
+        .iter()
+        .filter_map(|item| item.discovery())
+        .collect()
+}
+
+/// R2 (delta transition): an `input_json_delta` on a discovery
+/// (`server_tool_use`) index must not trip the fatal `unopened_index` arm — the
+/// start registered the index. The stream completes, decodes the CALL, and the
+/// streamed `input` is reconstructed onto the carrier.
+#[tokio::test]
+async fn r2_input_json_delta_on_discovery_index_does_not_fatal() {
+    let events: Vec<Result<MessageStreamEvent, SamplingError>> = vec![
+        Ok(message_start()),
+        Ok(server_tool_use_start(0)),
+        Ok(MessageStreamEvent::ContentBlockDelta {
+            index: 0,
+            delta: StreamDelta::InputJsonDelta {
+                partial_json: "{\"query\": \"wea".into(),
+            },
+        }),
+        Ok(MessageStreamEvent::ContentBlockDelta {
+            index: 0,
+            delta: StreamDelta::InputJsonDelta {
+                partial_json: "ther\"}".into(),
+            },
+        }),
+        Ok(block_stop(0)),
+        Ok(message_delta_with_stop(messages::StopReason::EndTurn)),
+        Ok(MessageStreamEvent::MessageStop),
+    ];
+    let raw = stream::iter(events).boxed();
+    let evs = collect(stream_messages(raw, None, rid(), Duration::from_secs(60))).await;
+    match evs.last().unwrap() {
+        SamplingEvent::Completed { response, .. } => {
+            let discovery = decoded_discovery(response);
+            assert_eq!(discovery.len(), 1, "the CALL must decode (R2 stop)");
+            assert_eq!(discovery[0].kind().item_type(), "server_tool_use");
+            assert_eq!(
+                discovery[0].query(),
+                Some("weather"),
+                "the streamed `input` must be reconstructed onto the carrier (R2 delta)"
+            );
+        }
+        other => {
+            panic!("input_json_delta / stop on a discovery index fataled (R2 violated): {other:?}")
+        }
+    }
+}
+
+/// R2 (stop transition): a `content_block_stop` on a discovery
+/// (`tool_search_tool_result`) index must not trip the fatal `unopened_index`
+/// arm — the start registered the index. The ANSWER is complete at start (no
+/// deltas), so the stop is the transition under test.
+#[tokio::test]
+async fn r2_content_block_stop_on_discovery_index_does_not_fatal() {
+    let events: Vec<Result<MessageStreamEvent, SamplingError>> = vec![
+        Ok(message_start()),
+        Ok(tool_search_tool_result_start(0)),
+        Ok(block_stop(0)),
+        Ok(message_delta_with_stop(messages::StopReason::EndTurn)),
+        Ok(MessageStreamEvent::MessageStop),
+    ];
+    let raw = stream::iter(events).boxed();
+    let evs = collect(stream_messages(raw, None, rid(), Duration::from_secs(60))).await;
+    match evs.last().unwrap() {
+        SamplingEvent::Completed { response, .. } => {
+            let discovery = decoded_discovery(response);
+            assert_eq!(discovery.len(), 1, "the ANSWER must decode (R2 stop)");
+            assert_eq!(discovery[0].kind().item_type(), "tool_search_tool_result");
+        }
+        other => panic!("content_block_stop on a discovery index fataled (R2 violated): {other:?}"),
+    }
+}
+
+/// R5 (re-fatal `server_tool_use`): if the start arm yielded `Failed`, the
+/// terminal would be a failure — this asserts it is `Completed`.
+#[tokio::test]
+async fn r5_re_fatal_server_tool_use_start_would_fail_stream() {
+    let events: Vec<Result<MessageStreamEvent, SamplingError>> = vec![
+        Ok(message_start()),
+        Ok(server_tool_use_start(0)),
+        Ok(block_stop(0)),
+        Ok(message_delta_with_stop(messages::StopReason::EndTurn)),
+        Ok(MessageStreamEvent::MessageStop),
+    ];
+    let raw = stream::iter(events).boxed();
+    let evs = collect(stream_messages(raw, None, rid(), Duration::from_secs(60))).await;
+    match evs.last().unwrap() {
+        SamplingEvent::Completed { .. } => {}
+        SamplingEvent::Failed { error, .. } => {
+            panic!(
+                "a re-fatal `server_tool_use` start yielded Failed (R5): kind={:?}",
+                error.kind
+            )
+        }
+        other => panic!("unexpected terminal: {other:?}"),
+    }
+}
+
+/// R5 (re-fatal `tool_search_tool_result`): if the start arm yielded `Failed`,
+/// the terminal would be a failure — this asserts it is `Completed`.
+#[tokio::test]
+async fn r5_re_fatal_tool_search_tool_result_start_would_fail_stream() {
+    let events: Vec<Result<MessageStreamEvent, SamplingError>> = vec![
+        Ok(message_start()),
+        Ok(tool_search_tool_result_start(0)),
+        Ok(block_stop(0)),
+        Ok(message_delta_with_stop(messages::StopReason::EndTurn)),
+        Ok(MessageStreamEvent::MessageStop),
+    ];
+    let raw = stream::iter(events).boxed();
+    let evs = collect(stream_messages(raw, None, rid(), Duration::from_secs(60))).await;
+    match evs.last().unwrap() {
+        SamplingEvent::Completed { .. } => {}
+        SamplingEvent::Failed { error, .. } => {
+            panic!(
+                "a re-fatal `tool_search_tool_result` start yielded Failed (R5): kind={:?}",
+                error.kind
+            )
+        }
+        other => panic!("unexpected terminal: {other:?}"),
+    }
+}
+
+/// R5 (re-swallow `server_tool_use` at stop): if the stop arm were a no-op, the
+/// CALL would be lost — this asserts exactly one discovery item of the CALL kind.
+#[tokio::test]
+async fn r5_re_swallow_server_tool_use_at_stop_drops_call() {
+    let events: Vec<Result<MessageStreamEvent, SamplingError>> = vec![
+        Ok(message_start()),
+        Ok(server_tool_use_start(0)),
+        Ok(block_stop(0)),
+        Ok(message_delta_with_stop(messages::StopReason::EndTurn)),
+        Ok(MessageStreamEvent::MessageStop),
+    ];
+    let raw = stream::iter(events).boxed();
+    let evs = collect(stream_messages(raw, None, rid(), Duration::from_secs(60))).await;
+    match evs.last().unwrap() {
+        SamplingEvent::Completed { response, .. } => {
+            let discovery = decoded_discovery(response);
+            assert_eq!(
+                discovery.len(),
+                1,
+                "a re-swallow stop would drop the CALL (R5); got {} discovery items",
+                discovery.len()
+            );
+            assert_eq!(discovery[0].kind().item_type(), "server_tool_use");
+        }
+        other => panic!("expected Completed, got {other:?}"),
+    }
+}
+
+/// R5 (re-swallow `tool_search_tool_result` at stop): if the stop arm were a
+/// no-op, the ANSWER would be lost — this asserts exactly one discovery item of
+/// the ANSWER kind.
+#[tokio::test]
+async fn r5_re_swallow_tool_search_tool_result_at_stop_drops_answer() {
+    let events: Vec<Result<MessageStreamEvent, SamplingError>> = vec![
+        Ok(message_start()),
+        Ok(tool_search_tool_result_start(0)),
+        Ok(block_stop(0)),
+        Ok(message_delta_with_stop(messages::StopReason::EndTurn)),
+        Ok(MessageStreamEvent::MessageStop),
+    ];
+    let raw = stream::iter(events).boxed();
+    let evs = collect(stream_messages(raw, None, rid(), Duration::from_secs(60))).await;
+    match evs.last().unwrap() {
+        SamplingEvent::Completed { response, .. } => {
+            let discovery = decoded_discovery(response);
+            assert_eq!(
+                discovery.len(),
+                1,
+                "a re-swallow stop would drop the ANSWER (R5); got {} discovery items",
+                discovery.len()
+            );
+            assert_eq!(discovery[0].kind().item_type(), "tool_search_tool_result");
+        }
+        other => panic!("expected Completed, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn messages_native_display_preserves_discovery_and_ordinary_calls() {
+    let source = include_str!("../../tests/fixtures/resp-001.raw");
+    let raw: Vec<_> = source
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .filter(|data| data.trim() != "[DONE]")
+        .map(|data| serde_json::from_str::<MessageStreamEvent>(data.trim()).unwrap())
+        .collect();
+    let request = rid();
+    let events = collect(stream_messages(
+        stream::iter(raw.clone().into_iter().map(Ok)).boxed(),
+        None,
+        request.clone(),
+        Duration::from_secs(60),
+    ))
+    .await;
+    assert!(events.iter().all(|event| event.request_id() == &request));
+    let displays: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            SamplingEvent::MessagesToolSearchDisplay { item, .. } => Some(item),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(displays.len(), 2);
+    let SamplingEvent::Completed { response, .. } = events.last().unwrap() else {
+        panic!("completed fixture");
+    };
+    let discovery: Vec<_> = response
+        .items
+        .iter()
+        .filter_map(ConversationItem::discovery)
+        .collect();
+    assert_eq!(discovery, displays);
+    assert_eq!(
+        discovery[0].raw(),
+        &serde_json::json!({
+            "type": "server_tool_use", "id": "srvtoolu_vrtx_01Hh2DfGwhjyYDSnUWDFveu3", "name": "tool_search_tool_bm25",
+            "input": {"query": "shipping ETA estimated delivery date order"}
+        })
+    );
+    assert_eq!(
+        discovery[1].raw(),
+        &serde_json::json!({
+            "type": "tool_search_tool_result", "tool_use_id": "srvtoolu_vrtx_01Hh2DfGwhjyYDSnUWDFveu3",
+            "content": {"type": "tool_search_tool_search_result", "tool_references": [{"type": "tool_reference", "tool_name": "lookup_shipping_eta"}]}
+        })
+    );
+    assert_eq!(discovery[0].call_id(), discovery[1].call_id());
+    let ordinary: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            SamplingEvent::ToolCallDelta {
+                tool_index,
+                id,
+                name,
+                arguments_delta,
+                ..
+            } => Some((
+                *tool_index,
+                id.clone(),
+                name.clone(),
+                arguments_delta.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert!(!ordinary.is_empty());
+    let without_discovery: Vec<_> = raw
+        .into_iter()
+        .filter(|event| {
+            !matches!(
+                event,
+                MessageStreamEvent::ContentBlockStart { index: 1 | 2, .. }
+                    | MessageStreamEvent::ContentBlockDelta { index: 1 | 2, .. }
+                    | MessageStreamEvent::ContentBlockStop { index: 1 | 2 }
+            )
+        })
+        .map(Ok)
+        .collect();
+    let controls = collect(stream_messages(
+        stream::iter(without_discovery).boxed(),
+        None,
+        request.clone(),
+        Duration::from_secs(60),
+    ))
+    .await;
+    let ordinary_control: Vec<_> = controls
+        .iter()
+        .filter_map(|event| match event {
+            SamplingEvent::ToolCallDelta {
+                tool_index,
+                id,
+                name,
+                arguments_delta,
+                ..
+            } => Some((
+                *tool_index,
+                id.clone(),
+                name.clone(),
+                arguments_delta.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ordinary, ordinary_control);
+    let SamplingEvent::Completed {
+        response: control, ..
+    } = controls.last().unwrap()
+    else {
+        panic!("ordinary completed");
+    };
+    let calls = |response: &ConversationResponse| {
+        response
+            .tool_calls()
+            .iter()
+            .map(|call| (call.id.clone(), call.name.clone(), call.arguments.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(calls(response), calls(control));
+
+    for name in [
+        "unrelated_server_tool",
+        "tool_search_tool_regex",
+        "tool_search_tool_bm25",
+    ] {
+        let raw = vec![
+            MessageStreamEvent::ContentBlockStart {
+                index: 0,
+                content_block: ContentBlock::ServerToolUse {
+                    id: "authoritative-search".into(),
+                    name: name.into(),
+                    input: serde_json::json!({"query": "authoritative", "limit": 2}),
+                    caller: None,
+                },
+            },
+            MessageStreamEvent::ContentBlockDelta {
+                index: 0,
+                delta: StreamDelta::InputJsonDelta {
+                    partial_json: "{\"query\":\"fragmented\"}".into(),
+                },
+            },
+            MessageStreamEvent::ContentBlockStop { index: 0 },
+        ];
+        let events = collect(stream_messages(
+            stream::iter(raw.into_iter().map(Ok)).boxed(),
+            None,
+            request.clone(),
+            Duration::from_secs(60),
+        ))
+        .await;
+        let displays: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                SamplingEvent::MessagesToolSearchDisplay { item, .. } => Some(item),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(displays.len(), usize::from(name != "unrelated_server_tool"));
+        if let Some(item) = displays.first() {
+            assert_eq!(item.query(), Some("authoritative"));
+            assert_eq!(item.limit(), Some(2));
+        }
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, SamplingEvent::ToolCallDelta { .. }))
+        );
+    }
+}
+
+#[tokio::test]
+async fn native_history_capture_handoff_preserves_boundaries() {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    use xai_grok_test_support::{MockInferenceServer, ScriptedResponse, SseEvent};
+    let server = MockInferenceServer::start().await.unwrap();
+    let raw_blocks = vec![
+        serde_json::json!({"type":"text","text":"before"}),
+        serde_json::json!({"type":"server_tool_use","id":"srvtoolu_ordered","name":"tool_search_tool_regex","input":{"query":"account"}}),
+        serde_json::json!({"type":"text","text":"after"}),
+    ];
+    let mut frames = vec![serde_json::json!({"type":"message_start","message":{
+        "id":"msg_ordered","type":"message","role":"assistant","model":"test","content":[],"stop_reason":null,"usage":{"input_tokens":1,"output_tokens":0}}})];
+    for (index, block) in raw_blocks.iter().enumerate() {
+        frames.push(
+            serde_json::json!({"type":"content_block_start","index":index,"content_block":block}),
+        );
+        frames.push(serde_json::json!({"type":"content_block_stop","index":index}));
+    }
+    frames.push(serde_json::json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}));
+    frames.push(serde_json::json!({"type":"message_stop"}));
+    server.enqueue_response(
+        "/v1/messages",
+        ScriptedResponse::sse(
+            frames
+                .iter()
+                .map(|frame| SseEvent::data(frame.to_string()))
+                .collect(),
+        ),
+    );
+    let config = crate::config::SamplerConfig {
+        base_url: server.url(),
+        model: "test".into(),
+        api_key: Some("test-key".into()),
+        api_backend: crate::client::ApiBackend::Messages,
+        max_completion_tokens: Some(4096),
+        max_retries: Some(0),
+        ..Default::default()
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let sampler = crate::actor::SamplerActor::spawn(
+        config.clone(),
+        crate::config::RetryPolicy {
+            max_retries: 0,
+            ..Default::default()
+        },
+        tx,
+    );
+    let id = crate::types::RequestId::random();
+    let lease = NativeCaptureLease::issue(
+        "ordered-fixture".into(),
+        id.as_str().into(),
+        1,
+        1,
+        NATIVE_SOURCE_BYTES,
+    );
+    let request = xai_grok_sampling_types::ConversationRequest {
+        items: vec![xai_grok_sampling_types::ConversationItem::user(
+            "find the account",
+        )],
+        ..Default::default()
+    };
+    let ordinary = sampler
+        .submit_and_collect_with_config(
+            crate::types::RequestId::random(),
+            request.clone(),
+            config.clone(),
+        )
+        .await
+        .result
+        .expect("R10 F4: ordinary typed output remains intact")
+        .0;
+    assert_eq!(ordinary.assistant_text(), "before\nafter");
+    assert_eq!(ordinary.usage.as_ref().unwrap().completion_tokens, 2);
+    let output = |response: &xai_grok_sampling_types::ConversationResponse| {
+        serde_json::json!({
+            "items": response.items, "usage": response.usage, "stop_reason": response.stop_reason,
+            "message_id": response.message_id, "raw_stop_reason": response.raw_stop_reason,
+            "stop_message": response.stop_message, "stop_sequence": response.stop_sequence,
+            "cost_usd_ticks": response.cost_usd_ticks, "message_chunks_emitted": response.message_chunks_emitted,
+        })
+    };
+    let ordinary = output(&ordinary);
+    server.enqueue_response(
+        "/v1/messages",
+        ScriptedResponse::sse(
+            frames
+                .iter()
+                .map(|frame| SseEvent::data(frame.to_string()))
+                .collect(),
+        ),
+    );
+    let result = tokio::time::timeout(
+        Duration::from_secs(30),
+        sampler.submit_and_collect_with_native_capture(id, request, config, lease),
+    )
+    .await
+    .unwrap();
+    let tracked_output = result
+        .result
+        .as_ref()
+        .ok()
+        .map(|(response, _)| output(response));
+    if let Some(tracked_output) = &tracked_output {
+        assert_eq!(
+            tracked_output, &ordinary,
+            "R10 F4: capture must leave every ordinary output field intact"
+        );
+    }
+    eprintln!("R10 F4: ordinary typed output and usage intact before handoff capture assertion");
+    assert_eq!(server.messages_request_count(), 2);
+    let mut attempts = Vec::new();
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match event {
+            SamplingEvent::NativeAttemptEvidence {
+                evidence: NativeEvidenceEvent::Attempt(attempt),
+                ..
+            } => attempts.push(attempt),
+            SamplingEvent::NativeAttemptEvidence {
+                evidence: NativeEvidenceEvent::End,
+                ..
+            } => break,
+            _ => {}
+        }
+    }
+    assert_eq!(attempts.len(), 1);
+    let attempt = &attempts[0];
+    assert!(
+        attempt.admitted && attempt.response_started && attempt.stream_complete,
+        "R10 F4: ordinary output survives but ordered capture linkage is missing"
+    );
+    assert_eq!(
+        attempt.provider_response_id,
+        Some(serde_json::json!("msg_ordered"))
+    );
+    assert_eq!(attempt.source_stop_reason.as_deref(), Some("end_turn"));
+    assert_eq!(attempt.blocks.len(), 3);
+    assert_eq!(
+        attempt.view_roles.len(),
+        3,
+        "R10 F4: the source-to-view boundary must survive handoff"
+    );
+    let recorded: Vec<serde_json::Value> = attempt
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(index, block)| {
+            assert_eq!(block.wire_index as usize, index);
+            assert_eq!(block.arrival_ordinal as usize, index);
+            assert_eq!(block.state, NativeBlockState::ClosedFaithful);
+            serde_json::from_str(&block.raw).unwrap()
+        })
+        .collect();
+    assert_eq!(
+        recorded, raw_blocks,
+        "whole ordered response must survive pre-flatten handoff"
+    );
+    assert_eq!(
+        tracked_output,
+        Some(ordinary),
+        "R10 F4: faithful captured output equals the untracked typed control"
+    );
+}
+
+#[test]
+fn native_history_transient_capture_limits() {
+    use crate::messages_continuation::{AttemptCapture, CaptureError, MessagesStreamFrame};
+    use xai_grok_sampling_types::messages::MessageStreamEvent;
+    use xai_grok_sampling_types::request_validation::{
+        MAX_ENCODED_MESSAGES_REQUEST_BYTES, MAX_MESSAGES_REQUEST_ITEMS,
+    };
+    let ping = "{\"type\":\"ping\"}";
+    for over in [0, 1] {
+        let mut capture = AttemptCapture::default();
+        let mut first = ping.to_owned();
+        first.push_str(
+            &" ".repeat(MAX_ENCODED_MESSAGES_REQUEST_BYTES as usize - 2 * ping.len() + over),
+        );
+        capture
+            .observe(&MessagesStreamFrame::decoded(MessageStreamEvent::Ping, &first).unwrap())
+            .unwrap();
+        let result =
+            capture.observe(&MessagesStreamFrame::decoded(MessageStreamEvent::Ping, ping).unwrap());
+        assert_eq!(
+            result,
+            if over == 0 {
+                Ok(())
+            } else {
+                Err(CaptureError::LimitExceeded)
+            },
+            "U2: actual observed event-data bytes include whitespace and refuse the first excess byte"
+        );
+    }
+    let frame = |value: serde_json::Value| {
+        let data = value.to_string();
+        MessagesStreamFrame::decoded(
+            serde_json::from_str::<MessageStreamEvent>(&data).unwrap(),
+            &data,
+        )
+        .unwrap()
+    };
+    let start = frame(serde_json::json!({"type":"message_start","message":{
+        "id":"msg_count","type":"message","role":"assistant","model":"test","content":[],
+        "stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":0}}}));
+    let mut capture = AttemptCapture::default();
+    capture.observe(&start).unwrap();
+    for index in 0..MAX_MESSAGES_REQUEST_ITEMS {
+        capture
+            .observe(&frame(
+                serde_json::json!({"type":"content_block_start","index":index,
+            "content_block":{"type":"text","text":""}}),
+            ))
+            .unwrap();
+        capture
+            .observe(&frame(
+                serde_json::json!({"type":"content_block_stop","index":index}),
+            ))
+            .unwrap();
+    }
+    assert_eq!(
+        capture.observe(&frame(
+            serde_json::json!({"type":"content_block_start","index":MAX_MESSAGES_REQUEST_ITEMS,
+        "content_block":{"type":"text","text":""}})
+        )),
+        Err(CaptureError::LimitExceeded),
+        "U2: transient block starts do not reset when earlier blocks close"
+    );
+}
+
+fn native_history_parent_pause_frames() -> Vec<serde_json::Value> {
+    serde_json::json!([{"type": "message_start", "message": {"id": "msg_1", "type": "message", "role": "assistant", "content": [], "model": "messages-compatible-model", "stop_reason": null, "usage": {"input_tokens": 10, "output_tokens": 0}}}, {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}, {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "partial answer"}}, {"type": "content_block_stop", "index": 0}, {"type": "message_delta", "delta": {"stop_reason": "pause_turn"}, "usage": {"output_tokens": 5, "input_tokens": 10}}, {"type": "message_stop"}]).as_array().unwrap().clone()
+}
+
+#[test]
+fn native_history_parent_pause_fixture_matches_transport() {
+    let parent = vec![
+        message_start(),
+        text_block_start(0),
+        text_delta(0, "partial answer"),
+        block_stop(0),
+        message_delta_with_stop(messages::StopReason::PauseTurn),
+        MessageStreamEvent::MessageStop,
+    ];
+    let actual: Vec<_> = parent
+        .into_iter()
+        .map(|frame| serde_json::to_value(frame).unwrap())
+        .collect();
+    assert_eq!(
+        actual,
+        native_history_parent_pause_frames(),
+        "R10 F4: actor transport uses the exact unchanged parent pause fixture"
+    );
+}
+
+fn mss_u5_schema_frames() -> Vec<serde_json::Value> {
+    use serde_json::json;
+    vec![
+        json!({"type":"message_start","message":{"id":"mss-u5","type":"message",
+            "role":"assistant","model":"test","content":[],"stop_reason":null,
+            "usage":{"input_tokens":3,"output_tokens":0}}}),
+        json!({"type":"content_block_start","index":3,"content_block":{"type":"text","text":"safe"}}),
+        json!({"type":"content_block_stop","index":3}),
+        json!({"type":"content_block_start","index":7,"content_block":{"type":"server_tool_use",
+            "id":"srvtoolu_mss5","name":"tool_search_tool_bm25","input":{"query":"read"},
+            "caller":{"type":"direct","opaque":{"order":[2,1]}}}}),
+        json!({"type":"content_block_stop","index":7}),
+        json!({"type":"content_block_start","index":9,"content_block":{"type":"tool_search_tool_result",
+            "tool_use_id":"srvtoolu_mss5","content":{"type":"tool_search_tool_search_result","tool_references":[]}}}),
+        json!({"type":"content_block_stop","index":9}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}),
+        json!({"type":"message_stop"}),
+    ]
+}
+
+fn mss_u5_unknown_cases() -> Vec<(&'static str, usize, serde_json::Value)> {
+    use serde_json::json;
+    vec![
+        ("top", 1, json!({"type":"future_event","value":"liveness"})),
+        (
+            "block",
+            1,
+            json!({"type":"content_block_start","index":2,
+            "content_block":{"type":"future_block","opaque":"not-liveness"}}),
+        ),
+        (
+            "delta",
+            2,
+            json!({"type":"content_block_delta","index":3,
+            "delta":{"type":"future_delta","text":"not-liveness"}}),
+        ),
+        (
+            "singular",
+            2,
+            json!({"type":"content_block_delta","index":3,
+            "delta":{"type":"citation_delta","citation":{"type":"char_location","cited_text":"x",
+                "document_index":0,"document_title":null,"start_char_index":0,"end_char_index":1}}}),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn mss_u5_unknown_semantics_fail_on_public_and_tracked_paths() {
+    for (case, position, unknown) in mss_u5_unknown_cases() {
+        for tracked in [false, true] {
+            let mut wire = mss_u5_schema_frames();
+            wire.insert(position, unknown.clone());
+            let parsed: Vec<_> = wire
+                .iter()
+                .map(|frame| crate::client::parse_messages_stream_event(&frame.to_string()))
+                .collect();
+            let mut capture = crate::messages_continuation::AttemptCapture::default();
+            let output = if tracked {
+                collect(stream_messages_tracked(
+                    stream::iter(parsed).boxed(),
+                    None,
+                    rid(),
+                    Duration::from_secs(10),
+                    Some(&mut capture),
+                ))
+                .await
+            } else {
+                collect(stream_messages(
+                    stream::iter(
+                        parsed
+                            .into_iter()
+                            .map(|frame| frame.map(|frame| frame.event)),
+                    )
+                    .boxed(),
+                    None,
+                    rid(),
+                    Duration::from_secs(10),
+                ))
+                .await
+            };
+            let failures: Vec<_> = output
+                .iter()
+                .filter_map(|event| match event {
+                    SamplingEvent::Failed { error, .. } => Some(error),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                failures.len(),
+                1,
+                "MSS_U5_PUBLIC_UNKNOWN_FAILED case={case} tracked={tracked}"
+            );
+            assert_eq!(
+                failures[0].kind,
+                crate::events::SamplingErrorKind::Serialization,
+                "MSS_U5_UNKNOWN_SERIALIZATION_CLASS case={case} tracked={tracked}"
+            );
+            assert!(!failures[0].is_retryable, "MSS_U5_UNKNOWN_NONRETRYABLE");
+            assert!(
+                !output
+                    .iter()
+                    .any(|event| matches!(event, SamplingEvent::Completed { .. })),
+                "MSS_U5_UNKNOWN_NO_COMPLETED"
+            );
+            if tracked {
+                assert!(
+                    capture.completed.is_none(),
+                    "MSS_U5_UNKNOWN_NO_FAITHFUL_SUFFIX"
+                );
+            }
+        }
+    }
+    let mut typed: Vec<_> = mss_u5_schema_frames()
+        .iter()
+        .map(|frame| serde_json::from_value::<MessageStreamEvent>(frame.clone()).unwrap())
+        .collect();
+    typed.insert(
+        1,
+        MessageStreamEvent::ContentBlockStart {
+            index: 2,
+            content_block: ContentBlock::Unknown {
+                kind: "future_typed_block".into(),
+            },
+        },
+    );
+    typed.insert(2, MessageStreamEvent::ContentBlockStop { index: 2 });
+    let output = collect(stream_messages(
+        stream::iter(typed.into_iter().map(Ok)).boxed(),
+        None,
+        rid(),
+        Duration::from_secs(10),
+    ))
+    .await;
+    let failures: Vec<_> = output
+        .iter()
+        .filter_map(|event| match event {
+            SamplingEvent::Failed { error, .. } => Some(error),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(failures.len(), 1, "MSS_U5_TABLE_TYPED_UNKNOWN_FAILED");
+    assert_eq!(
+        failures[0].kind,
+        crate::events::SamplingErrorKind::Serialization
+    );
+    assert!(!failures[0].is_retryable);
+    assert!(
+        !output
+            .iter()
+            .any(|event| matches!(event, SamplingEvent::Completed { .. })),
+        "MSS_U5_TABLE_TYPED_UNKNOWN_NO_COMPLETED"
+    );
+}
+
+#[tokio::test]
+async fn mss_u5_direct_typed_unknown_cannot_complete() {
+    let mut events: Vec<_> = mss_u5_schema_frames()
+        .iter()
+        .map(|frame| serde_json::from_value::<MessageStreamEvent>(frame.clone()).unwrap())
+        .collect();
+    events.insert(
+        1,
+        MessageStreamEvent::ContentBlockStart {
+            index: 2,
+            content_block: ContentBlock::Unknown {
+                kind: "future_typed_block".into(),
+            },
+        },
+    );
+    events.insert(2, MessageStreamEvent::ContentBlockStop { index: 2 });
+    let output = collect(stream_messages(
+        stream::iter(events.into_iter().map(Ok)).boxed(),
+        None,
+        rid(),
+        Duration::from_secs(10),
+    ))
+    .await;
+    let failures: Vec<_> = output
+        .iter()
+        .filter_map(|event| match event {
+            SamplingEvent::Failed { error, .. } => Some(error),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(failures.len(), 1, "MSS_U5_TYPED_UNKNOWN_FAILED");
+    assert_eq!(
+        failures[0].kind,
+        crate::events::SamplingErrorKind::Serialization
+    );
+    assert!(!failures[0].is_retryable);
+    assert!(
+        !output
+            .iter()
+            .any(|event| matches!(event, SamplingEvent::Completed { .. })),
+        "MSS_U5_TYPED_UNKNOWN_NO_COMPLETED"
+    );
+}
+
+#[tokio::test]
+async fn mss_u5_tracked_unknown_capture_is_unavailable() {
+    for (_, position, unknown) in mss_u5_unknown_cases() {
+        let mut wire = mss_u5_schema_frames();
+        wire.insert(position, unknown);
+        let parsed: Vec<_> = wire
+            .iter()
+            .map(|frame| crate::client::parse_messages_stream_event(&frame.to_string()))
+            .collect();
+        let mut capture = crate::messages_continuation::AttemptCapture::default();
+        let output = collect(stream_messages_tracked(
+            stream::iter(parsed).boxed(),
+            None,
+            rid(),
+            Duration::from_secs(10),
+            Some(&mut capture),
+        ))
+        .await;
+        assert!(
+            capture.completed.is_none(),
+            "MSS_U5_TRACKED_PRESERVATION_UNAVAILABLE"
+        );
+        assert!(
+            !output
+                .iter()
+                .any(|event| matches!(event, SamplingEvent::Completed { .. })),
+            "MSS_U5_TRACKED_PRESERVATION_NO_COMPLETED"
+        );
+    }
+}
+
+#[tokio::test]
+async fn mss_u5_ping_does_not_reset_meaningful_idle() {
+    let ping: MessageStreamEvent = serde_json::from_str(r#"{"type":"ping"}"#).unwrap();
+    assert!(
+        matches!(
+            crate::stream_classify::message_event_class(&ping),
+            crate::span_timing::ItemClass::Other
+        ),
+        "MSS_U5_PING_CLASSIFIER_NOT_PROGRESS"
+    );
+    // Ready events exercise the real meaningful-content deadline without a sleep or a fake clock.
+    let events = vec![
+        Ok(message_start()),
+        Ok(ping),
+        Ok(message_delta_with_stop(messages::StopReason::EndTurn)),
+        Ok(MessageStreamEvent::MessageStop),
+    ];
+    let output = collect(stream_messages(
+        stream::iter(events).boxed(),
+        None,
+        rid(),
+        Duration::ZERO,
+    ))
+    .await;
+    let failures: Vec<_> = output
+        .iter()
+        .filter_map(|event| match event {
+            SamplingEvent::Failed { error, .. } => Some(error),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(failures.len(), 1, "MSS_U5_PING_MEANINGFUL_IDLE_EXPIRES");
+    assert_eq!(
+        failures[0].kind,
+        crate::events::SamplingErrorKind::IdleTimeout
+    );
+    assert!(
+        !output
+            .iter()
+            .any(|event| matches!(event, SamplingEvent::Completed { .. })),
+        "MSS_U5_PING_IDLE_NO_COMPLETED"
     );
 }

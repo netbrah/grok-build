@@ -241,8 +241,7 @@ impl SessionActor {
         };
         let cwd = std::path::Path::new(&self.session_info.cwd);
         let session_id = self.session_info.id.0.as_ref();
-        let (_, oauth_config_map) =
-            crate::util::config::load_mcp_servers_with_oauth(cwd, &self.rebuild_spec.compat);
+        let oauth_config_map = self.spawn_oauth_config_map(cwd);
         let byo_config = oauth_config_map.get(server_name).cloned();
         let event_writer = self.events.writer();
         let ctx = crate::session::mcp_servers::McpSpawnCtx::for_session(
@@ -306,7 +305,22 @@ impl SessionActor {
         );
         Ok(arc)
     }
+    pub(super) async fn retry_native_mcp_auth(
+        &self,
+        opportunity: &mut super::turn::NativeMcpRecoveryOpportunity,
+    ) {
+        if opportunity.consume() {
+            #[cfg(test)]
+            self.a5_observe_consumed(opportunity.is_consumed());
+            self.retry_auth_required_servers().await;
+        }
+    }
+
     pub(super) async fn retry_auth_required_servers(&self) {
+        #[cfg(test)]
+        if self.a5_observe_mcp_recovery().await {
+            return;
+        }
         let servers_to_retry: Vec<String> = {
             let state = self.mcp_state.lock().await;
             state.auth_required.iter().cloned().collect()
@@ -680,6 +694,25 @@ impl SessionActor {
         {
             return;
         }
+        let has_restored_fingerprints = !self.mcp_announcements.lock().fingerprints.is_empty();
+        let has_live_servers = !self.connected_server_summaries().is_empty();
+        {
+            let mcp_state = self.mcp_state.lock().await;
+            let has_pending_servers =
+                !mcp_state.configs.is_empty() || !mcp_state.pending_acp_server_names().is_empty();
+            let has_settled_failure =
+                !mcp_state.init_failed.is_empty() || !mcp_state.auth_required.is_empty();
+            let is_unresolved_restore =
+                !has_settled_failure && !has_live_servers && has_restored_fingerprints;
+            if has_pending_servers
+                && !mcp_state.is_initialized()
+                && (mcp_state.is_initializing()
+                    || mcp_state.is_init_abandoned()
+                    || is_unresolved_restore)
+            {
+                return;
+            }
+        }
         use xai_grok_tools::implementations::search_tool::fingerprint_servers;
         self.mcp_reminder_dirty
             .store(false, std::sync::atomic::Ordering::Relaxed);
@@ -716,7 +749,15 @@ impl SessionActor {
             connected_names.retain(|name| !mcp_state.has_failure_record(name));
             classify_failed_servers(&mcp_state, &connected_names)
         };
-        let hint = self.rendered_mcp_hint().await;
+        let model_id = self.current_model_id().await;
+        let hint = if self
+            .models_manager
+            .model_supports_search_tool(model_id.as_str())
+        {
+            None
+        } else {
+            self.rendered_mcp_hint().await
+        };
         let announcements_changed = self.latch_and_push_mcp_reminder(
             &server_summaries,
             new_fingerprints,
@@ -1459,13 +1500,46 @@ impl SessionActor {
         crate::session::tool_index::Bm25ToolSearchIndex::new(self.tool_metadata_snapshot.clone())
             .list_server_summaries()
     }
+    /// The session's tool-search results for a query, over the live tool-metadata snapshot.
+    /// H2 executor (apex-waj.57, D7): the answer corpus for a client-executed
+    /// `tool_search_call`. Sibling of [`Self::connected_server_summaries`], which reads
+    /// the same `tool_metadata_snapshot` clone. An empty snapshot yields an empty result
+    /// list (the honest zero R3 requires), not an error.
+    pub(crate) fn tool_search_results(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Vec<xai_grok_tools::types::tool_index::ToolSearchResult> {
+        use xai_grok_tools::types::tool_index::ToolSearchIndex;
+        crate::session::tool_index::Bm25ToolSearchIndex::new(self.tool_metadata_snapshot.clone())
+            .search_snapshot(query, limit)
+            .results
+    }
     /// Render the tool usage hint appended to every injected MCP reminder body, with the session's tool names substituted.
     /// Shared by the injector and the `/context` estimate.
     /// `None` when the template fails to render.
-    async fn rendered_mcp_hint(&self) -> Option<String> {
+    pub(super) async fn rendered_mcp_hint(&self) -> Option<String> {
+        let file_supported = !self.mcp_file_forms_hidden().await
+            && self
+                .tool_bridge_handle()
+                .shared_resources()
+                .await
+                .lock()
+                .await
+                .get::<xai_grok_tools::types::resources::Params<
+                    xai_grok_tools::implementations::use_tool::UseToolParams,
+                >>()
+                .is_some_and(|params| params.0.supports_file_input());
         let hint_template = "\nTo use MCP tools, you MUST call `${{ tools.by_kind.search_tool }}` first to retrieve the tool's input schema before calling `${{ tools.by_kind.use_tool }}`. NEVER guess parameter names — always use the exact schema returned by `${{ tools.by_kind.search_tool }}`.";
+        let hint_template = if file_supported {
+            format!(
+                "{hint_template}\nFor large MCP arguments, prepare one complete UTF-8 JSON file and call `${{{{ tools.by_kind.use_tool }}}}` with {{\"${{{{ params.use_tool.file }}}}\":\"/tmp/mcp-call.json\"}}; the document contains canonical tool_name and object tool_input. Alternatively supply the target plus `${{{{ params.use_tool.tool_input_file }}}}` for an arguments-only object. File reads require Read permission before MCP approval."
+            )
+        } else {
+            hint_template.to_owned()
+        };
         self.tool_bridge_handle()
-            .render_prompt(hint_template, &serde_json::json!({}))
+            .render_prompt(&hint_template, &serde_json::json!({}))
             .await
     }
     /// The full MCP announcement for the current server set, for `/context` accounting.
@@ -1480,6 +1554,7 @@ impl SessionActor {
         }
         Some(McpAnnouncementSnapshot {
             text,
+            accounting_scope: "full-list estimate; not exact persisted Delta history or next-request bytes",
             server_count: server_summaries.len(),
         })
     }
@@ -1487,6 +1562,7 @@ impl SessionActor {
 /// The MCP server announcement as rendered by `mcp_announcement_snapshot`.
 /// The MCP counterpart of `SkillListingSnapshot`.
 pub(super) struct McpAnnouncementSnapshot {
+    pub(super) accounting_scope: &'static str,
     /// The announcement body: server listing plus the tool usage hint.
     pub(super) text: String,
     pub(super) server_count: usize,

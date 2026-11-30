@@ -40,12 +40,13 @@ pub const SCHEMA_ONLY_ALLOWED: &[&str] = &[
     // Transport / routing — session-level config, not row curation.
     "agent_type",
     "api_base_url",
-    "base_url",
     "env_http_headers",
     "model_provider",
     "query_params",
     // Sampling / session behavior — config.toml resolver level.
     "disable_parallel_tool_use",
+    // Responses summary policy is an operator request override.
+    "reasoning_summary",
     "stop_sequences",
     "stream_tool_calls",
     "temperature",
@@ -59,17 +60,26 @@ pub const SCHEMA_ONLY_ALLOWED: &[&str] = &[
     "use_concise",
     // Retry / limit tuning.
     "inference_idle_timeout_secs",
+    // Request-body budget, not a provider token cap.
+    "max_request_bytes",
     "max_retries",
     "rate_limit_retry_threshold",
     "subagent_rate_limit_max_attempts",
     // Display / visibility.
     "hidden",
+    // Config notice override; the embedded catalog carries no notice payload.
+    "notice",
     "show_model_fingerprint",
     "supported_in_api",
-    // F1 server tools / MCP (apex-ayl.115) — config-only surface.
+    // MCP tool-set bindings remain config-only.
     "mcp_servers",
     "mcp_toolset_server",
-    "server_tools",
+    // Hosted tool search deferral (apex-waj.86, S3a) — the operator's per-row
+    // list of tool NAMES to withhold (`defer_loading`) on the admitted route.
+    // Probe-evidence driven: no model ships with tools pre-withheld, so it is
+    // never a baked catalog parameter (the `ModelInfo` default is empty and is
+    // `skip_serializing_if = is_empty`). Config-only, like the sampling knobs.
+    "deferred_tools",
 ];
 
 /// `struct ∩ schema` members excluded from the curation-required set:
@@ -77,9 +87,20 @@ pub const SCHEMA_ONLY_ALLOWED: &[&str] = &[
 /// - `description`: free-form prose, explicitly optional in curation;
 /// - `context_window` / `max_completion_tokens`: C-class generated caps —
 ///   the proxy is truth (the Python gate forbids them on on-proxy overlay
-///   rows, `FORBIDDEN_OVERLAY_FIELDS`).
-pub const CATALOG_REQUIRED_EXCLUDES: &[&str] =
-    &["model", "description", "context_window", "max_completion_tokens"];
+///   rows, `FORBIDDEN_OVERLAY_FIELDS`);
+/// - `auth_scheme`: optional credential transport; absent preserves the
+///   resolver's bearer default without a catalog-wide null field.
+pub const CATALOG_REQUIRED_EXCLUDES: &[&str] = &[
+    "model",
+    "description",
+    "context_window",
+    "max_completion_tokens",
+    "auth_scheme",
+    // Optional per-row menus and native transport settings.
+    "context_windows",
+    "base_url",
+    "server_tools",
+];
 
 /// Outcome of a gate run: every drift error (empty = pass) + the derived
 /// constants (single source of truth = the schema, no hardcoded copies).
@@ -123,12 +144,16 @@ pub fn schema_effort_values(schema_text: &str) -> Result<Vec<String>, String> {
         .and_then(|d| d.get("ReasoningEffort"))
         .and_then(|r| r.get("enum"))
         .and_then(|e| e.as_array())
-        .ok_or_else(|| "config.schema.json: missing #/definitions/ReasoningEffort/enum".to_string())?;
+        .ok_or_else(|| {
+            "config.schema.json: missing #/definitions/ReasoningEffort/enum".to_string()
+        })?;
     entries
         .iter()
         .map(|v| v.as_str().map(str::to_string))
         .collect::<Option<Vec<String>>>()
-        .ok_or_else(|| "config.schema.json: ReasoningEffort.enum entries must be strings".to_string())
+        .ok_or_else(|| {
+            "config.schema.json: ReasoningEffort.enum entries must be strings".to_string()
+        })
 }
 
 /// `DefaultModelEntry` field names from `src/lib.rs` source, declaration
@@ -141,9 +166,7 @@ pub fn parse_struct_fields(lib_text: &str) -> Result<Vec<String>, String> {
     for line in lib_text.lines() {
         let trimmed = line.trim();
         if !in_struct {
-            if trimmed.starts_with(&format!("pub struct {STRUCT_NAME}"))
-                && trimmed.ends_with('{')
-            {
+            if trimmed.starts_with(&format!("pub struct {STRUCT_NAME}")) && trimmed.ends_with('{') {
                 in_struct = true;
                 depth = 1;
             }
@@ -186,7 +209,9 @@ pub fn parse_struct_fields(lib_text: &str) -> Result<Vec<String>, String> {
         let valid = first.is_some_and(|c| c.is_ascii_lowercase() || c == '_')
             && ident.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
         if !valid {
-            return Err(format!("param-gate: unexpected line in {STRUCT_NAME}: {trimmed}"));
+            return Err(format!(
+                "param-gate: unexpected line in {STRUCT_NAME}: {trimmed}"
+            ));
         }
         fields.push(ident.to_string());
     }
@@ -197,8 +222,8 @@ pub fn parse_struct_fields(lib_text: &str) -> Result<Vec<String>, String> {
 
 /// Distinct keys across `default_models.json` `models[*]` rows, sorted.
 pub fn baked_row_keys(baked_text: &str) -> Result<Vec<String>, String> {
-    let baked: Value =
-        serde_json::from_str(baked_text).map_err(|e| format!("default_models.json: invalid JSON: {e}"))?;
+    let baked: Value = serde_json::from_str(baked_text)
+        .map_err(|e| format!("default_models.json: invalid JSON: {e}"))?;
     let models = baked
         .get("models")
         .and_then(|m| m.as_array())
@@ -276,8 +301,7 @@ pub fn run_gate(schema_text: &str, lib_text: &str, baked_text: &str) -> GateRepo
     // EFFORT_VALUES = #/definitions/ReasoningEffort.enum.
     let mut required_fields: Vec<String> = Vec::new();
     for field in &struct_fields {
-        if schema_properties.contains(field)
-            && !CATALOG_REQUIRED_EXCLUDES.contains(&field.as_str())
+        if schema_properties.contains(field) && !CATALOG_REQUIRED_EXCLUDES.contains(&field.as_str())
         {
             required_fields.push(field.clone());
         }

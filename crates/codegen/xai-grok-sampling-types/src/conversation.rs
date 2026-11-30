@@ -4,17 +4,37 @@
 //! Each backend owns its own wire conversion in a sibling module.
 
 mod chat_completions;
+mod gemini;
 mod messages;
+pub mod native_search_history;
 pub mod outbound_lint;
 pub mod projection;
 mod responses;
 mod rules_generated;
+pub mod tool_name;
+pub mod tool_search;
 
 pub use chat_completions::{conversation_item_to_chat_message, conversation_to_chat_messages};
+pub use gemini::{
+    build_generate_content_request, is_thinking_level_model, rewrite_const_as_enum,
+    same_gemini_model, thinking_config,
+};
 pub use messages::build_messages_request;
 pub use responses::{
-    extra_tool_entries, patch_reasoning_empty_ids, patch_reasoning_text_types,
+    DeclaredToolSurface, SearchAdmission, TOOL_SEARCH_DECLARATION_TYPE, extra_tool_entries,
+    extra_tool_entries_for_route, patch_reasoning_empty_ids, patch_reasoning_text_types,
     response_to_conversation_items,
+};
+// Not in the crate's public API: nothing outside this crate calls it (AGENTS §7, keep crate
+// API surfaces small). The surface half of an admission is meant to come from
+// `SearchAdmission::for_row`, not from a hand-computed call, so the only reader left is
+// `projection`'s test module — hence `#[cfg(test)]`, which keeps a re-export nothing in `src/`
+// consumes from warning `unused_imports` in every production build of this crate.
+#[cfg(test)]
+pub(crate) use responses::has_searchable_tools;
+pub use tool_name::{
+    FLAT_TOOL_NAME_DELIMITER, MCP_NAMESPACE_PREFIX, NameResolutionError, Resolution, ToolName,
+    ToolResolutionMap, WireToolName, flat_tool_name, parse_flat_tool_name,
 };
 
 use std::sync::Arc;
@@ -32,7 +52,10 @@ pub fn truncate_bytes(s: &str, max_bytes: usize) -> &str {
     while !s.is_char_boundary(end) {
         end -= 1;
     }
-    &s[..end]
+    let Some(prefix) = s.get(..end) else {
+        return "";
+    };
+    prefix
 }
 
 /// A provider that validates `function.arguments` rejects the whole request, so one malformed call from an earlier turn breaks every turn after it.
@@ -176,6 +199,9 @@ pub fn apply_enc_affinity_gate(
                     }
                 }
             }
+            // Reasoning with no ciphertext: nothing to gate (the guarded arm above
+            // took every item that had any).
+            ConversationItem::Reasoning(_) => {}
             ConversationItem::BackendToolCall(b) => {
                 if let BackendToolKind::CodexRawInput(raw) = &b.kind
                     && raw.raw.get("encrypted_content").is_some()
@@ -183,7 +209,17 @@ pub fn apply_enc_affinity_gate(
                     carriers += 1;
                 }
             }
-            _ => {}
+            // A client-authored discovery item carries no `encrypted_content`: the
+            // pair is a call + a tool list, not ciphertext. Named rather than
+            // counted-as-carrier on purpose — this gate is not the place that would
+            // ever mutate those bytes even if a provider minted a ciphertext-bearing
+            // discovery item (wire invariant 6: opaque handles are never rewritten).
+            ConversationItem::Discovery { .. } => {}
+            // Neither item can hold ciphertext.
+            ConversationItem::System(_)
+            | ConversationItem::User(_)
+            | ConversationItem::Assistant(_)
+            | ConversationItem::ToolResult(_) => {}
         }
     }
     (stripped, retained, carriers)
@@ -223,7 +259,16 @@ pub fn stamp_reasoning_mint_tag(items: &mut [ConversationItem], pin: Option<&str
                     raw.mint_tag = pin.map(str::to_owned);
                 }
             }
-            _ => {}
+            // No mint tag on a discovery item: it carries no ciphertext, so there is
+            // no mint domain to record, and stamping a field into `raw` would rewrite
+            // provider bytes (wire invariant 6) and break the byte-exact replay the
+            // variant exists to guarantee.
+            ConversationItem::Discovery { .. } => {}
+            // Items with no ciphertext and no provenance field.
+            ConversationItem::System(_)
+            | ConversationItem::User(_)
+            | ConversationItem::Assistant(_)
+            | ConversationItem::ToolResult(_) => {}
         }
     }
 }
@@ -249,20 +294,63 @@ pub enum ConversationItem {
     /// XW-ENC-AFFINITY-1 mint provenance) so no field is dropped on the
     /// way through and the mint tag round-trips with the storage form.
     Reasoning(ReasoningItemStore),
+    /// One native tool-discovery item (`tool_search_call` or
+    /// `tool_search_output`), held verbatim (apex-waj.1, variant per apex-waj.18).
+    ///
+    /// WHY A VARIANT AND NOT A FIELD (ruling:
+    /// `plans/harness/hosted-tool-search/ratchet-capture/RULING-apex-waj-18-ir-shape.md`):
+    /// the provider reads `tool_search_output` back out of the conversation history
+    /// and reconstructs the loaded tool set SERVER-side (A-26, measured in
+    /// `ratchet-capture/captures/2026-09-25-ratchet-live/wire2-live3/req-004.json`:
+    /// 12 tools sent, 14 echoed, and the two extras appear ONLY inside that item).
+    /// A payload that can ride along silently inside another item can therefore be
+    /// dropped silently, and the corruption is invisible on our side — the provider
+    /// simply behaves as though different tools exist. A variant forces every
+    /// consumer to decide; an `Option<ToolDiscovery>` field does not.
+    ///
+    /// A-26 is binding on every arm that sees this variant: NEVER strip or drop a
+    /// discovery item on any path (persist, compact, project, switch, encode,
+    /// render). An arm that discards one must be a deliberate, commented, tested
+    /// decision.
+    ///
+    /// SHAPE: `item` is a NAMED FIELD, not a newtype payload. This enum is
+    /// internally tagged on `type`, and [`tool_search::ToolSearchItem`] serialises
+    /// its provider bytes verbatim — bytes that already carry `type`. A flattened
+    /// newtype would therefore emit two `type` keys, and a reader that has parsed
+    /// the line into a `Value` keeps only the LAST one (the provider's tag), so the
+    /// row no longer names a known variant and `chat_history.jsonl`'s `skip_line`
+    /// loses that half of the pair with nothing but a warning. Pinned by
+    /// `tool_search::tests::a_newtype_discovery_variant_would_emit_two_type_tags_and_a_loader_would_drop_them`.
+    ///
+    /// The bytes are handles, not content (wire invariant 6): the ids (`tsc_*`,
+    /// `tso_*`) and the `call_id` join key are copied, never rewritten.
+    Discovery { item: tool_search::ToolSearchItem },
 }
 
 /// System message content
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemItem {
     pub content: Arc<str>,
+    /// `Primary` is omitted on write and filled in when absent, so the leading prompt serializes as it did before this field existed.
+    #[serde(
+        default = "SyntheticReason::primary",
+        skip_serializing_if = "SyntheticReason::is_primary"
+    )]
+    pub synthetic_reason: SyntheticReason,
 }
 
-/// Reason why a `UserItem` was synthesized by the runtime rather than typed by a real user.
+/// Origin of a `UserItem` or `SystemItem`: typed by the user, the request's system prompt, or synthesized by the runtime for one of the listed reasons.
 /// Stored so downstream code (pruning, replay, analytics) can tell synthetic injections from real input without parsing message text.
-/// Old clients can then still read sessions written by newer versions.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// The two non-synthetic origins ([`Self::Human`], [`Self::Primary`]) live here so the field is never optional; each item type defaults to its own when the field is absent.
+/// The wire field name stays `synthetic_reason` so old clients keep reading new sessions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SyntheticReason {
+    /// Typed by the user.
+    #[default]
+    Human,
+    /// The system prompt that opens the conversation, ahead of every other item.
+    Primary,
     /// Metadata injected by the compaction pipeline (e.g., re-read file contents).
     CompactionMeta,
     /// Runtime-injected `<system-reminder>` message.
@@ -308,25 +396,56 @@ pub enum SyntheticReason {
     /// Working-directory switch context appended after a session relocation.
     /// Carries a generation marker so recovery can detect an existing append.
     WorkingDirectorySwitch,
+    /// Human-authored text relayed from a parent session. Stays a `User` item.
+    /// Reserved ahead of its producer so shipped readers classify it before anything writes it; today it shares [`Self::AgentMessage`].
+    ParentHumanMessage,
+    /// The startup `<user_info>` / rules / VCS-status prefix inserted after the primary prompt.
+    /// Reserved ahead of its producer; today the prefix is an untagged `Human` item that the legacy turn walkers skip by position.
+    SessionPrefix,
+    /// The direct-bash (`!cmd`) command-and-output history message.
+    /// Reserved ahead of its producer; today it is an untagged `Human` item.
+    DirectBash,
+    /// The goal rules and tracking policy that accompany a `/goal` objective.
+    /// Reserved ahead of its producer; today rules and objective share one untagged `Human` item.
+    GoalSetup,
     /// Catch-all for unknown/future variants.
     #[serde(other)]
     Unknown,
 }
 
 impl SyntheticReason {
-    /// Whether a user item with this reason **starts a prompt turn**, meaning the turn pipeline pushed it while consuming a `prompt_index` slot.
-    /// That covers auto-wake and other server-initiated turns, as opposed to a mid-turn injection that never incremented the index.
+    /// Serde default for `SystemItem.synthetic_reason`; `#[serde(default = "...")]` takes a function path, not a variant.
+    pub fn primary() -> Self {
+        Self::Primary
+    }
+
+    pub fn is_human(&self) -> bool {
+        *self == Self::Human
+    }
+
+    pub fn is_primary(&self) -> bool {
+        *self == Self::Primary
+    }
+
+    /// Whether an item with this reason **starts a prompt turn**, meaning the turn pipeline pushed it while consuming a `prompt_index` slot.
+    /// That covers real prompts, auto-wake and other server-initiated turns, as opposed to a mid-turn injection that never incremented the index.
     /// Unknown future reasons fail safe as boundaries so older readers cannot merge a newer conversational origin into a prior turn.
     pub fn starts_prompt_turn(&self) -> bool {
         match self {
-            Self::AgentMessage
+            Self::Human
+            | Self::AgentMessage
+            | Self::ParentHumanMessage
+            | Self::DirectBash
+            | Self::GoalSetup
             | Self::Unknown
             | Self::TaskCompleted
             | Self::SubagentCompleted
             | Self::NotificationDrain
             | Self::GoalClassifierNudge
             | Self::SchedulerFired => true,
-            Self::CompactionMeta
+            Self::Primary
+            | Self::SessionPrefix
+            | Self::CompactionMeta
             | Self::SystemReminder
             | Self::LengthContinue
             | Self::ProjectInstructions
@@ -341,7 +460,7 @@ impl SyntheticReason {
 }
 
 /// How the user *fatally* interrupted (cancelled) the turn immediately preceding this *real* user message.
-/// Set only on genuine user messages (`synthetic_reason == None`) that directly follow a cancelled turn.
+/// Set only on genuine user messages (`synthetic_reason == Human`) that directly follow a cancelled turn.
 /// Automatic terminations (hook-denied, max-turns) are not user interrupts and never set this.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -361,11 +480,9 @@ pub enum PriorTurnInterrupt {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UserItem {
     pub content: Vec<ContentPart>,
-    /// Set when this item was synthesized by the runtime rather than typed by a real user.
-    /// `None` for all genuine user messages.
-    /// Uses `skip_serializing_if` so old JSONL sessions that lack this field deserialize correctly (`serde(default)` fills in `None`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub synthetic_reason: Option<SyntheticReason>,
+    /// `Human` is omitted on write and filled in when absent, so real user turns serialize as they did when this field was optional.
+    #[serde(default, skip_serializing_if = "SyntheticReason::is_human")]
+    pub synthetic_reason: SyntheticReason,
     /// Relocation generation for a working-directory switch reminder.
     /// Structural metadata keeps recovery dedup independent of reminder text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -444,6 +561,7 @@ impl BackendToolCallItem {
             BackendToolKind::WebSearch(ws) => ws.id.as_str(),
             BackendToolKind::XSearch(ct) => ct.id.as_str(),
             BackendToolKind::CodeInterpreter(ci) => ci.id.as_str(),
+            BackendToolKind::GeminiCodeExecution(item) => item.id.as_str(),
             BackendToolKind::CodexRawInput(item) => item.id.as_str(),
         }
     }
@@ -452,15 +570,26 @@ impl BackendToolCallItem {
     pub fn text_summary(&self) -> String {
         match &self.kind {
             BackendToolKind::WebSearch(ws) => {
-                let action_desc = match &ws.action {
-                    rs::WebSearchToolCallAction::Search(s) => format!("search: {}", s.query),
-                    rs::WebSearchToolCallAction::OpenPage(o) => {
+                let action_desc = match ws.action.as_ref() {
+                    Some(rs::WebSearchToolCallAction::Search(s)) => {
+                        let query = s
+                            .queries
+                            .as_deref()
+                            .map(|qs| qs.join(", "))
+                            .or_else(|| s.query.clone())
+                            .unwrap_or_default();
+                        format!("search: {query}")
+                    }
+                    Some(rs::WebSearchToolCallAction::OpenPage(o)) => {
                         format!("open: {}", o.url.as_deref().unwrap_or("?"))
                     }
-                    rs::WebSearchToolCallAction::Find(f)
-                    | rs::WebSearchToolCallAction::FindInPage(f) => {
+                    Some(
+                        rs::WebSearchToolCallAction::Find(f)
+                        | rs::WebSearchToolCallAction::FindInPage(f),
+                    ) => {
                         format!("find \"{}\" in {}", f.pattern, f.url)
                     }
+                    None => String::new(),
                 };
                 format!("[backend web_search] {action_desc}")
             }
@@ -473,13 +602,22 @@ impl BackendToolCallItem {
                     .as_deref()
                     .map(|c| {
                         if c.len() > 100 {
-                            format!("{}...", &c[..100])
+                            format!("{}...", truncate_bytes(c, 100))
                         } else {
                             c.to_string()
                         }
                     })
                     .unwrap_or_default();
                 format!("[backend code_interpreter] {code_preview}")
+            }
+            BackendToolKind::GeminiCodeExecution(item) => {
+                let code = item
+                    .parts
+                    .iter()
+                    .find_map(|part| part.executable_code.as_ref())
+                    .map(|code| code.code.as_str())
+                    .unwrap_or_default();
+                format!("[backend code_interpreter] {}", truncate_bytes(code, 100))
             }
             BackendToolKind::CodexRawInput(item) => item.text_summary(),
         }
@@ -496,6 +634,15 @@ impl BackendToolCallItem {
                     .map(str::len)
                     .unwrap_or(0),
             ),
+            BackendToolKind::GeminiCodeExecution(item) => item
+                .parts
+                .iter()
+                .filter(|part| {
+                    part.executable_code.is_some() || part.code_execution_result.is_some()
+                })
+                .fold(0usize, |len, part| {
+                    len.saturating_add(serde_json::to_string(part).map_or(0, |json| json.len()))
+                }),
             _ => self.text_summary().len(),
         }
     }
@@ -644,6 +791,12 @@ pub fn codex_cross_provider_fallback(items: &[ConversationItem], max_chars: usiz
                 kind: BackendToolKind::CodexRawInput(raw),
             }) if raw.cross_provider_fallback.is_some() => "Prior compacted context",
             ConversationItem::BackendToolCall(_) => continue,
+            // Provider-owned loaded-tool state, deliberately absent from the
+            // plaintext fallback: the set only means anything to the Responses
+            // provider that minted it (A-26 is a Responses-wire concern), the
+            // fallback's budget is small, and echoing the marker would churn the
+            // prefix for no signal on the row that finally reads it.
+            ConversationItem::Discovery { .. } => continue,
         };
         let text = item.text_content();
         if text.trim().is_empty() {
@@ -681,7 +834,17 @@ pub fn codex_cross_provider_fallback(items: &[ConversationItem], max_chars: usiz
 
 /// Discriminated union of backend-executed tool call types.
 ///
-/// Each variant wraps the native Responses API struct, enabling zero-copy round-tripping when building subsequent API requests.
+/// One Gemini turn with provider-hosted code execution.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GeminiCodeExecutionItem {
+    pub id: String,
+    /// Requested routing identity that owns the native parts and signatures.
+    pub model_id: String,
+    /// Surrounding text stays with the code to preserve part order and signature placement.
+    pub parts: Vec<crate::gemini::Part>,
+}
+
+/// Provider-native backend items, retained for same-provider replay.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "tool_type", rename_all = "snake_case")]
 pub enum BackendToolKind {
@@ -691,6 +854,8 @@ pub enum BackendToolKind {
     XSearch(rs::CustomToolCall),
     /// Server-side code interpreter execution.
     CodeInterpreter(rs::CodeInterpreterToolCall),
+    /// Gemini code execution with original native parts.
+    GeminiCodeExecution(GeminiCodeExecutionItem),
     /// Opaque replacement-history item returned by OpenAI Codex compaction.
     /// This is not rendered as a tool call; the existing backend-item carrier
     /// is used because it already persists invisible provider-native Responses
@@ -762,7 +927,7 @@ impl ReasoningContent {
         Some(Self {
             text,
             encrypted: r.encrypted_content.as_deref().map(Arc::<str>::from),
-            id: Some(Arc::<str>::from(r.id.as_str())),
+            id: r.id.as_deref().map(Arc::<str>::from),
         })
     }
 
@@ -771,11 +936,13 @@ impl ReasoningContent {
         self.text.is_none() && self.encrypted.is_none()
     }
 
-    fn join_content(content: &Option<Vec<rs::ReasoningTextContent>>) -> Option<Arc<str>> {
+    fn join_content(content: &Option<Vec<rs::ReasoningItemContent>>) -> Option<Arc<str>> {
         let parts = content.as_ref()?;
         let joined: String = parts
             .iter()
-            .map(|p| p.text.as_str())
+            .filter_map(|p| match p {
+                rs::ReasoningItemContent::ReasoningText(t) => Some(t.text.as_str()),
+            })
             .collect::<Vec<_>>()
             .join("\n");
         (!joined.is_empty()).then_some(Arc::<str>::from(joined))
@@ -801,12 +968,27 @@ impl ReasoningContent {
 /// A tool call made by the assistant that the client must execute locally.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCall {
+    /// Provider namespace, retained for Responses replay and omitted on other wires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
     /// Unique identifier for this tool call
     pub id: Arc<str>,
     /// Name of the function to call
     pub name: String,
     /// JSON-encoded arguments
     pub arguments: Arc<str>,
+}
+
+/// How a tool is exposed to the model on the Responses wire.
+/// `Immediate` (default) = declared in `tools[]` today; `Deferred` =
+/// discoverable only via native `tool_search` (S3a) / `tool_reference` (S3b).
+/// Additive: old code and old history are untouched by construction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolExposure {
+    #[default]
+    Immediate,
+    Deferred,
 }
 
 /// Tool/function definition for the model
@@ -819,6 +1001,9 @@ pub struct ToolSpec {
     pub description: Option<String>,
     /// JSON Schema for the parameters
     pub parameters: serde_json::Value,
+    /// Exposure mode (additive; serde default Immediate — old JSONL unaffected).
+    #[serde(default)]
+    pub exposure: ToolExposure,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -875,6 +1060,7 @@ impl From<ToolDefinition> for ToolSpec {
             name: td.function.name,
             description: td.function.description,
             parameters: td.function.parameters,
+            exposure: ToolExposure::default(),
         }
     }
 }
@@ -957,6 +1143,53 @@ pub struct ConversationRequest {
     /// Backend-hosted tools (sent as native Responses API tool types).
     /// These are executed server-side by the agentic sampler during inference.
     pub hosted_tools: Vec<HostedTool>,
+    /// The search admission of the route this request is being sent on
+    /// (bead apex-waj.35, requirement 4; rulings D1 and D5 in
+    /// `map/RULINGS-o1o5.md`). `None` (default) = no admitted route has been
+    /// taken, so the request is on the un-admitted route and carries no hosted
+    /// `tool_search` declaration — byte-identical to the pre-apex-waj.35 body.
+    ///
+    /// This is per-REQUEST and must stay so. `ClientDefaults` is assembled once
+    /// from `SamplerConfig`, while the row changes mid-session through
+    /// `update_sampling_config`, so a boolean carried on the client would go
+    /// stale at the first row switch; the admission therefore travels beside the
+    /// `hosted_tools` it governs and is read by the three Responses-wire
+    /// `extra_tool_entries_for_route` call sites in `xai-grok-sampler/src/client.rs`.
+    ///
+    /// Two production writers, one per request family. Each pairs its two signals through
+    /// `SearchAdmission::for_row`, so `has_searchable_tools` stays the sole producer of the surface
+    /// half (ruling D1) whichever door a request came through:
+    ///
+    /// - the turn: `xai-chat-state`'s `build_conversation_request`
+    ///   (`xai-chat-state/src/actor/request_builder.rs:88`), whose row half is the flag of the
+    ///   `SamplingConfig` naming this request's row (`request_builder.rs:89`) — it rides the row, so
+    ///   boot, resume and switch all refresh it in one message (ruling "O3, run 5");
+    /// - the cache-aligned auxiliary call: `xai-grok-shell`'s `parent_cached_request`
+    ///   (`xai-grok-shell/src/session/acp_session_impl/side_call.rs:139`, fn at `side_call.rs:108`),
+    ///   whose row half comes off the live CATALOG (`side_call.rs:140` `model_supports_search_tool`)
+    ///   rather than off a config, so it equals the flag those writes installed (bring-up
+    ///   `acp_session_impl/spawn.rs:114`, switch `acp_session_impl/model_switch.rs:73`) at install
+    ///   time only — a catalog refresh moves the row with no write; window owed on apex-waj.35.
+    ///
+    /// Both take the surface half from the tools THAT request declares — not from the switch-time
+    /// tool-bridge snapshot the route tuple was assembled from. Recomputing it per request is also
+    /// what keeps a tool-less auxiliary request un-admitted even on an admitting row, so that
+    /// request's prompt-cache prefix does not move: `acp_session_impl/title_refresh.rs:134` passes
+    /// `tools: Vec::new()` and stays un-admitted, therefore byte-identical. Requests hand-built
+    /// outside either writer take `None` from this type's `Default` (`conversation.rs:1053`), and a
+    /// cache-aligned door that attaches the main turn's tools has to derive this field itself or its
+    /// `tools` array diverges from the turn's — the prefix shift the door exists to avoid. Two such
+    /// doors still take `Default` and are owed on apex-waj.35: the Responses arm of
+    /// `helpers/session_compact.rs:630`, because `generate_session_compact` is handed the sampler's
+    /// `SamplerConfig`, which carries no row flag, so closing it needs the admission threaded from
+    /// its two production callers (`session/compaction.rs:273`,
+    /// `session/helpers/full_replace_compaction.rs:133`); and the Codex remote-compaction request
+    /// built at `session/compaction.rs:1039-1042`, which attaches `hosted_tools` and leaves this
+    /// field alone on a path `prompt_cache_key` makes cache-aligned (`session/compaction.rs:1045-1046`)
+    /// and whose body builder already reads it (`xai-grok-sampler/src/client.rs:2736`).
+    pub search_admission: Option<SearchAdmission>,
+    /// Host provenance only; absence grants no native identity or replay authority.
+    pub native_eligible_inputs: Option<std::sync::Arc<native_search_history::NativeEligibleInputs>>,
     /// Config-selected server-tool union members (canonical dated type
     /// strings, validated at the config layer; "mcp_toolset" requires
     /// `mcp_toolset_server`) (MSGW F1, apex-ayl.115).
@@ -1018,6 +1251,9 @@ pub struct ConversationRequest {
     /// Optional opaque tracing context (e.g., where to persist the finalized request payload).
     /// Consumers downcast via `trace.as_ref().unwrap().as_any().downcast_ref::<T>()`.
     pub trace: Option<Box<dyn TraceContext>>,
+    /// Caller span's W3C `traceparent`; the sampler parents its streaming HTTP span under it.
+    /// Non-streaming calls ignore it.
+    pub traceparent: Option<String>,
     /// Reasoning effort level for reasoning models.
     pub reasoning_effort: Option<crate::ReasoningEffort>,
     /// Menu-derived wire value for a locally-carried `ultra` (PROACTIVE-ULTRA-1 /
@@ -1044,6 +1280,13 @@ pub struct ConversationRequest {
     /// of an UNMUTATED request reuses the bytes verbatim (NIT-2); every
     /// post-encode request mutation clears it via [`Self::invalidate_encoded`].
     pub encoded: Option<crate::request_validation::EncodedMessagesRequest>,
+    /// Request-local authority, independent of the optional encoded body and proof.
+    pub native_history: Option<crate::request_validation::NativeHistoryRequest>,
+    /// Tentative preparation for a Selected bound build (waj2-U8), captured
+    /// independently of the final plan. `Default` stays `None`; the Inactive
+    /// route keeps it `None`, so legacy and bound request Debug stay identical.
+    pub native_bound_preparation:
+        Option<crate::conversation::native_search_history::NativeBoundPreparation>,
 }
 
 impl ConversationRequest {
@@ -1058,6 +1301,10 @@ impl ConversationRequest {
     /// so the next attempt re-encodes the mutated request.
     pub fn invalidate_encoded(&mut self) {
         self.encoded = None;
+        // Retain the immutable capture; only the final carrier proof is invalidated.
+        if let Some(native) = &mut self.native_history {
+            native.invalidate_plan();
+        }
     }
 
     /// Provenance: hyper-grok-build@45e984f3 packages/ai/xai-grok-sampling-types/src/conversation.rs:1005 :: strip_model_bound_state (adapted; two struct absences documented below — ledger §CROSSWIRE-1)
@@ -1172,7 +1419,7 @@ pub fn is_sentinel_web_search_action(action: &rs::WebSearchToolCallAction) -> bo
     matches!(
         action,
         rs::WebSearchToolCallAction::Search(search)
-            if search.query.is_empty()
+            if search.query.as_deref().map_or(false, str::is_empty)
                 && search.sources.as_ref().is_none_or(|sources| sources.is_empty())
     )
 }
@@ -1288,7 +1535,15 @@ pub fn drop_model_bound_items(items: &mut Vec<ConversationItem>) -> usize {
         .iter()
         .filter_map(|item| match item {
             ConversationItem::BackendToolCall(call) => Some(call.id().to_owned()),
-            _ => None,
+            // Nothing else contributes an id this strip co-drops. A Discovery
+            // `call_id` is named out: it joins a `tool_search_output`, not a
+            // `ToolResult`, and no `ToolResult` is ever paired to it.
+            ConversationItem::Discovery { .. }
+            | ConversationItem::System(_)
+            | ConversationItem::User(_)
+            | ConversationItem::Assistant(_)
+            | ConversationItem::ToolResult(_)
+            | ConversationItem::Reasoning(_) => None,
         })
         .collect();
     let before = items.len();
@@ -1297,7 +1552,20 @@ pub fn drop_model_bound_items(items: &mut Vec<ConversationItem>) -> usize {
         ConversationItem::ToolResult(result) => {
             !dropped_backend_call_ids.contains(result.tool_call_id.as_str())
         }
-        _ => true,
+        // A-26, named rather than inherited from the old wildcard: a discovery pair
+        // is provider-side loaded-tool state, NOT model-bound continuation state. The
+        // provider reconstructs the loaded set from `tool_search_output` in history, so
+        // dropping it here would desynchronise the provider invisibly. Consequence
+        // this strip cannot fix (recorded in `projection.rs`'s DiscoveryTier doc): the
+        // reactive net is a strict ONE retry, and on a history whose only strippable
+        // state is the discovery pair this returns `0` and the retry fails closed
+        // (`xai-grok-sampler/src/retry.rs:135-136`), so a foreign row that rejects
+        // `tool_search` items cannot be rescued by stripping. Teaching the net that
+        // class needs wire evidence per row class (wire invariant C4), not a wildcard.
+        ConversationItem::Discovery { .. } => true,
+        ConversationItem::System(_) | ConversationItem::User(_) | ConversationItem::Assistant(_) => {
+            true
+        }
     });
     before.saturating_sub(items.len())
 }
@@ -1326,7 +1594,17 @@ pub fn drop_orphaned_tool_results(items: &mut Vec<ConversationItem>) -> usize {
                 .map(|call| call.id.to_string())
                 .collect::<Vec<_>>(),
             ConversationItem::BackendToolCall(call) => vec![call.id().to_string()],
-            _ => Vec::new(),
+            // A discovery `call_id` is deliberately NOT a live-call owner: a client
+            // `tool_search` is answered by a `tool_search_output`, never by a
+            // `function_call_output`, so counting it here would keep a genuinely
+            // orphaned `function_call_output` on the wire — the exact Azure
+            // `Invalid 'input[N].call_id'` 400 this pass exists to remove. The pair
+            // itself is never orphan-checked here (H-8 owns that, at the lint).
+            ConversationItem::Discovery { .. }
+            | ConversationItem::System(_)
+            | ConversationItem::User(_)
+            | ConversationItem::ToolResult(_)
+            | ConversationItem::Reasoning(_) => Vec::new(),
         })
         .collect();
     let before = items.len();
@@ -1375,6 +1653,10 @@ fn strip_images_where(
                     ContentPart::Image { .. } | ContentPart::Text { .. } => true,
                 });
             }
+            // A discovery item has no `ContentPart` at all — its payload is opaque
+            // provider JSON — so it can carry no image to strip, and the strip
+            // passes must not touch it (A-26).
+            ConversationItem::Discovery { .. } => {}
             // Exhaustive on purpose, the items here and the content parts above
             // A future image-bearing variant of either must choose its strip behavior here, not silently keep images
             ConversationItem::System(_)
@@ -1453,7 +1735,7 @@ impl From<FinishReason> for StopReason {
 /// Token usage statistics, normalized across OpenAI Chat Completions, OpenAI Responses, and
 /// Anthropic Messages backends. `prompt_tokens` is always the FULL prompt size (uncached + cache
 /// reads + cache writes) and `cached_prompt_tokens` is only the cache-hit subset; do not subtract.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenUsage {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
@@ -1566,7 +1848,15 @@ impl ConversationResponse {
     pub fn assistant(&self) -> Option<&AssistantItem> {
         self.items.iter().rev().find_map(|item| match item {
             ConversationItem::Assistant(a) => Some(a),
-            _ => None,
+            // Named per ruling apex-waj.18 rule 2: a discovery sibling is not the
+            // trailing assistant and does not stop the reverse scan (the producer
+            // appends the Assistant last, so a pair before it is still skipped).
+            ConversationItem::Discovery { .. }
+            | ConversationItem::System(_)
+            | ConversationItem::User(_)
+            | ConversationItem::ToolResult(_)
+            | ConversationItem::BackendToolCall(_)
+            | ConversationItem::Reasoning(_) => None,
         })
     }
 
@@ -1574,7 +1864,13 @@ impl ConversationResponse {
     pub fn assistant_mut(&mut self) -> Option<&mut AssistantItem> {
         self.items.iter_mut().rev().find_map(|item| match item {
             ConversationItem::Assistant(a) => Some(a),
-            _ => None,
+            // Same decision as [`Self::assistant`].
+            ConversationItem::Discovery { .. }
+            | ConversationItem::System(_)
+            | ConversationItem::User(_)
+            | ConversationItem::ToolResult(_)
+            | ConversationItem::BackendToolCall(_)
+            | ConversationItem::Reasoning(_) => None,
         })
     }
 
@@ -1591,8 +1887,30 @@ impl ConversationResponse {
     pub fn reasoning_items(&self) -> impl Iterator<Item = &rs::ReasoningItem> {
         self.items.iter().filter_map(|item| match item {
             ConversationItem::Reasoning(r) => Some(&r.item),
-            _ => None,
+            // Named per ruling apex-waj.18 rule 2 — a discovery sibling is not a
+            // reasoning item and does not end the scan.
+            ConversationItem::Discovery { .. }
+            | ConversationItem::System(_)
+            | ConversationItem::User(_)
+            | ConversationItem::Assistant(_)
+            | ConversationItem::ToolResult(_)
+            | ConversationItem::BackendToolCall(_) => None,
         })
+    }
+
+    /// Native discovery items (the `tool_search_call` / `tool_search_output` pair)
+    /// produced by this turn, in emission order.
+    ///
+    /// This is a convenience VIEW, not the persistence seam (cut review WAJ21R2-06): the
+    /// shell persists a turn by pushing the WHOLE `items` vector through
+    /// `ChatStateHandle::push_model_output`, so a Discovery row reaches
+    /// `chat_history.jsonl` whether or not anyone calls this. That persistence is pinned by
+    /// `xai-chat-state`'s `actor::tests::push_model_output_persists_both_halves_of_a_discovery_pair`
+    /// — nothing here enforces it, so do not read this iterator as the reason the pair is on
+    /// disk. It exists for callers that want the pair alone (and, like its neighbour
+    /// `backend_tool_items`, currently has no production caller).
+    pub fn discovery_items(&self) -> impl Iterator<Item = &tool_search::ToolSearchItem> {
+        self.items.iter().filter_map(ConversationItem::discovery)
     }
 
     /// Backend-executed tool calls (web search, X search, code interpreter) produced by this turn, in emission order.
@@ -1605,9 +1923,33 @@ impl ConversationResponse {
 
     /// Classify why the response is empty, if it is.
     ///
-    /// Returns `Some(reason)` when the response has no visible content and no tool calls (the conditions that trigger resampling).
+    /// Returns `Some(reason)` when the response has no visible content and no tool calls (the
+    /// conditions that trigger resampling). A client-executed discovery call is meaningful
+    /// content — a lone in-flight client call admitted by the decode seam (the D19 R1
+    /// carve-out) returns `None` so it reaches the turn loop for the answer arm instead of
+    /// being resampled as empty.
     pub fn empty_reason(&self) -> Option<crate::error::EmptyReason> {
         use crate::error::EmptyReason;
+        // A client-executed discovery call is meaningful content (the model is requesting a
+        // tool search), so the response is not empty: the lone in-flight client call admitted
+        // by the decode seam (the D19 R1 carve-out) must reach the turn loop for the answer
+        // arm to fire, not be resampled as empty.
+        if self.discovery_items().any(|item| {
+            item.kind() == tool_search::ToolSearchKind::Call && item.is_client_executed()
+        }) {
+            return None;
+        }
+        // Native execution is visible backend output even without assistant text.
+        if self.backend_tool_items().any(|item| {
+            matches!(
+                item,
+                ConversationItem::BackendToolCall(BackendToolCallItem {
+                    kind: BackendToolKind::GeminiCodeExecution(_),
+                })
+            )
+        }) {
+            return None;
+        }
         let Some(a) = self.assistant() else {
             return Some(EmptyReason::NoVisibleContent);
         };
@@ -1624,7 +1966,8 @@ impl ConversationResponse {
         }
     }
 
-    /// Check if the response is effectively empty (no content, no tool calls).
+    /// Check if the response is effectively empty (no content, no tool calls — a
+    /// client-executed discovery call or native code execution counts as content).
     ///
     /// Reasoning-only responses are considered empty so the retry logic resamples.
     pub fn is_empty(&self) -> bool {
@@ -1657,36 +2000,39 @@ impl ConversationResponse {
 // ConversationItem Constructors
 // ============================================================================
 
+
+// ============================================================================
+// ConversationItem Constructors
+// ============================================================================
+
 impl ConversationItem {
-    /// Create a system message
+    /// Create the request's system prompt, tagged [`SyntheticReason::Primary`].
     pub fn system(content: impl Into<String>) -> Self {
         Self::System(SystemItem {
             content: Arc::<str>::from(content.into()),
+            synthetic_reason: SyntheticReason::Primary,
         })
     }
 
-    /// Create a user message with text content.
-    /// `synthetic_reason` is `None`; this represents real user input.
+    /// Create a user message with text content, tagged [`SyntheticReason::Human`] for real user input.
     /// For synthetic injections, use a dedicated constructor such as [`ConversationItem::user_meta`] or [`ConversationItem::system_reminder`].
     pub fn user(content: impl Into<String>) -> Self {
         Self::User(UserItem {
             content: vec![ContentPart::Text {
                 text: Arc::<str>::from(content.into()),
             }],
-            synthetic_reason: None,
+            synthetic_reason: SyntheticReason::Human,
             cwd_generation: None,
             prior_turn_interrupt: None,
             prompt_index: None,
         })
     }
 
-    /// Create a user message with multiple content parts.
-    ///
-    /// `synthetic_reason` is `None`; this represents real user input.
+    /// Create a user message with multiple content parts, tagged [`SyntheticReason::Human`] for real user input.
     pub fn user_with_parts(parts: Vec<ContentPart>) -> Self {
         Self::User(UserItem {
             content: parts,
-            synthetic_reason: None,
+            synthetic_reason: SyntheticReason::Human,
             cwd_generation: None,
             prior_turn_interrupt: None,
             prompt_index: None,
@@ -1701,7 +2047,7 @@ impl ConversationItem {
             content: vec![ContentPart::Text {
                 text: Arc::<str>::from(content.into()),
             }],
-            synthetic_reason: Some(SyntheticReason::CompactionMeta),
+            synthetic_reason: SyntheticReason::CompactionMeta,
             cwd_generation: None,
             prior_turn_interrupt: None,
             prompt_index: None,
@@ -1716,7 +2062,7 @@ impl ConversationItem {
             content: vec![ContentPart::Text {
                 text: Arc::<str>::from(content.into()),
             }],
-            synthetic_reason: Some(SyntheticReason::SystemReminder),
+            synthetic_reason: SyntheticReason::SystemReminder,
             cwd_generation: None,
             prior_turn_interrupt: None,
             prompt_index: None,
@@ -1729,7 +2075,7 @@ impl ConversationItem {
             content: vec![ContentPart::Text {
                 text: Arc::<str>::from(content.into()),
             }],
-            synthetic_reason: Some(SyntheticReason::LengthContinue),
+            synthetic_reason: SyntheticReason::LengthContinue,
             cwd_generation: None,
             prior_turn_interrupt: None,
             prompt_index: None,
@@ -1740,12 +2086,19 @@ impl ConversationItem {
     pub fn working_directory_switch_generation(&self) -> Option<u64> {
         match self {
             Self::User(user)
-                if user.synthetic_reason.as_ref()
-                    == Some(&SyntheticReason::WorkingDirectorySwitch) =>
+                if user.synthetic_reason == SyntheticReason::WorkingDirectorySwitch =>
             {
                 user.cwd_generation
             }
-            _ => None,
+            // Only the CWD-switch reminder carries a generation; every other item
+            // (a discovery pair included) has none.
+            Self::System(_)
+            | Self::User(_)
+            | Self::Assistant(_)
+            | Self::ToolResult(_)
+            | Self::BackendToolCall(_)
+            | Self::Reasoning(_)
+            | Self::Discovery { .. } => None,
         }
     }
 
@@ -1757,7 +2110,7 @@ impl ConversationItem {
             content: vec![ContentPart::Text {
                 text: Arc::<str>::from(content.into()),
             }],
-            synthetic_reason: Some(SyntheticReason::ProjectInstructions),
+            synthetic_reason: SyntheticReason::ProjectInstructions,
             cwd_generation: None,
             prior_turn_interrupt: None,
             prompt_index: None,
@@ -1770,7 +2123,7 @@ impl ConversationItem {
             content: vec![ContentPart::Text {
                 text: Arc::<str>::from(content.into()),
             }],
-            synthetic_reason: Some(SyntheticReason::WorkingDirectorySwitch),
+            synthetic_reason: SyntheticReason::WorkingDirectorySwitch,
             cwd_generation: Some(cwd_generation),
             prior_turn_interrupt: None,
             prompt_index: None,
@@ -1783,7 +2136,7 @@ impl ConversationItem {
             content: vec![ContentPart::Text {
                 text: Arc::<str>::from(content.into()),
             }],
-            synthetic_reason: Some(SyntheticReason::AgentMessage),
+            synthetic_reason: SyntheticReason::AgentMessage,
             cwd_generation: None,
             prior_turn_interrupt: None,
             prompt_index: None,
@@ -1798,7 +2151,7 @@ impl ConversationItem {
             content: vec![ContentPart::Text {
                 text: Arc::<str>::from(content.into()),
             }],
-            synthetic_reason: Some(SyntheticReason::AutoContinue),
+            synthetic_reason: SyntheticReason::AutoContinue,
             cwd_generation: None,
             prior_turn_interrupt: None,
             prompt_index: None,
@@ -1813,7 +2166,7 @@ impl ConversationItem {
             content: vec![ContentPart::Text {
                 text: Arc::<str>::from(content.into()),
             }],
-            synthetic_reason: Some(SyntheticReason::AutoRecovery),
+            synthetic_reason: SyntheticReason::AutoRecovery,
             cwd_generation: None,
             prior_turn_interrupt: None,
             prompt_index: None,
@@ -1827,7 +2180,7 @@ impl ConversationItem {
             content: vec![ContentPart::Text {
                 text: Arc::<str>::from(content.into()),
             }],
-            synthetic_reason: Some(SyntheticReason::Interjection),
+            synthetic_reason: SyntheticReason::Interjection,
             cwd_generation: None,
             prior_turn_interrupt: None,
             prompt_index: None,
@@ -1840,7 +2193,7 @@ impl ConversationItem {
             content: vec![ContentPart::Text {
                 text: Arc::<str>::from(content.into()),
             }],
-            synthetic_reason: Some(SyntheticReason::TaskCompleted),
+            synthetic_reason: SyntheticReason::TaskCompleted,
             cwd_generation: None,
             prior_turn_interrupt: None,
             prompt_index: None,
@@ -1853,7 +2206,7 @@ impl ConversationItem {
             content: vec![ContentPart::Text {
                 text: Arc::<str>::from(content.into()),
             }],
-            synthetic_reason: Some(SyntheticReason::SubagentCompleted),
+            synthetic_reason: SyntheticReason::SubagentCompleted,
             cwd_generation: None,
             prior_turn_interrupt: None,
             prompt_index: None,
@@ -1866,7 +2219,7 @@ impl ConversationItem {
             content: vec![ContentPart::Text {
                 text: Arc::<str>::from(content.into()),
             }],
-            synthetic_reason: Some(SyntheticReason::NotificationDrain),
+            synthetic_reason: SyntheticReason::NotificationDrain,
             cwd_generation: None,
             prior_turn_interrupt: None,
             prompt_index: None,
@@ -1879,7 +2232,7 @@ impl ConversationItem {
             content: vec![ContentPart::Text {
                 text: Arc::<str>::from(content.into()),
             }],
-            synthetic_reason: Some(SyntheticReason::GoalSummary),
+            synthetic_reason: SyntheticReason::GoalSummary,
             cwd_generation: None,
             prior_turn_interrupt: None,
             prompt_index: None,
@@ -1894,7 +2247,7 @@ impl ConversationItem {
             content: vec![ContentPart::Text {
                 text: Arc::<str>::from(content.into()),
             }],
-            synthetic_reason: Some(SyntheticReason::GoalClassifierNudge),
+            synthetic_reason: SyntheticReason::GoalClassifierNudge,
             cwd_generation: None,
             prior_turn_interrupt: None,
             prompt_index: None,
@@ -1907,7 +2260,7 @@ impl ConversationItem {
             content: vec![ContentPart::Text {
                 text: Arc::<str>::from(content.into()),
             }],
-            synthetic_reason: Some(SyntheticReason::SchedulerFired),
+            synthetic_reason: SyntheticReason::SchedulerFired,
             cwd_generation: None,
             prior_turn_interrupt: None,
             prompt_index: None,
@@ -1920,7 +2273,7 @@ impl ConversationItem {
             content: vec![ContentPart::Text {
                 text: Arc::<str>::from(content.into()),
             }],
-            synthetic_reason: Some(SyntheticReason::StopHookFeedback),
+            synthetic_reason: SyntheticReason::StopHookFeedback,
             cwd_generation: None,
             prior_turn_interrupt: None,
             prompt_index: None,
@@ -2027,7 +2380,53 @@ impl ConversationItem {
             },
             // Reasoning is part of the assistant's turn
             Self::Reasoning(_) => Role::Assistant,
+            // Assistant, never Tool: `Role::Tool` makes the shared engine's
+            // `CompactionItem::is_tool_result()` (xai-grok-compaction/src/item.rs)
+            // true for a discovery item, which corrupts every split-snap predicate
+            // that keys on it (`select.rs`). It is model-side state belonging to the
+            // assistant's turn, like `Reasoning`.
+            Self::Discovery { .. } => Role::Assistant,
         }
+    }
+
+    /// The native discovery payload, if this is a [`Self::Discovery`] item.
+    /// The single accessor every consumer walks through — see the variant doc for
+    /// why the payload is never re-wrapped or re-serialised.
+    pub fn discovery(&self) -> Option<&tool_search::ToolSearchItem> {
+        match self {
+            Self::Discovery { item } => Some(item),
+            // Named, not `_ =>`: a new variant must choose whether it carries
+            // discovery state rather than silently reading as "no payload".
+            Self::System(_)
+            | Self::User(_)
+            | Self::Assistant(_)
+            | Self::ToolResult(_)
+            | Self::BackendToolCall(_)
+            | Self::Reasoning(_) => None,
+        }
+    }
+
+    /// Origin of this item. `None` for Assistant, ToolResult, Reasoning, and BackendToolCall items, which have no origin metadata.
+    pub fn synthetic_reason(&self) -> Option<&SyntheticReason> {
+        match self {
+            Self::User(u) => Some(&u.synthetic_reason),
+            Self::System(s) => Some(&s.synthetic_reason),
+            Self::Assistant(_)
+            | Self::ToolResult(_)
+            | Self::Reasoning(_)
+            | Self::BackendToolCall(_)
+            | Self::Discovery { .. } => None,
+        }
+    }
+
+    /// Whether this is a `User` item typed by the user rather than synthesized by the runtime.
+    pub fn is_human_user_turn(&self) -> bool {
+        matches!(self, Self::User(u) if u.synthetic_reason.is_human())
+    }
+
+    /// Whether this is the system prompt that opens the conversation rather than a runtime-injected `System` item.
+    pub fn is_primary_system_turn(&self) -> bool {
+        matches!(self, Self::System(s) if s.synthetic_reason.is_primary())
     }
 
     /// Add an image to a user message. No-op for other message types.
@@ -2056,9 +2455,20 @@ impl ConversationItem {
             Self::ToolResult(t) => t.content.as_ref().to_owned(),
             Self::BackendToolCall(b) => b.text_summary(),
             Self::Reasoning(r) => reasoning_item_text(r),
+            // The bounded summary, never the payload: this arm is what every
+            // `_ => text_content()` consumer reads (transcript renderers, recap,
+            // prefix fingerprint, digests, the compaction byte estimate), and a
+            // `tool_search_output` can carry tens of KB of tool definitions —
+            // §6.7 ("bounded, stable model-visible items"). The bytes stay intact
+            // for replay regardless of what this returns.
+            Self::Discovery { item } => item.text_summary(),
         }
     }
 }
+
+// Shared-compaction L1 bridge: `CompactionItem` / `CompactionItemFactory`
+// Lets the shared engine in `crates/common/xai-grok-compaction` operate over grok-build's `ConversationItem` without depending on this crate
+// That preserves the `SyntheticReason` tags the replay / spawn-time idempotence guards rely on
 
 // Shared-compaction L1 bridge: `CompactionItem` / `CompactionItemFactory`
 // Lets the shared engine in `crates/common/xai-grok-compaction` operate over grok-build's `ConversationItem` without depending on this crate
@@ -2129,7 +2539,9 @@ pub fn reasoning_item_text(r: &rs::ReasoningItem) -> String {
     }
     if let Some(ref content) = r.content {
         for c in content {
-            parts.push(c.text.clone());
+            if let rs::ReasoningItemContent::ReasoningText(t) = c {
+                parts.push(t.text.clone());
+            }
         }
     }
     parts.join("\n")
@@ -2140,7 +2552,9 @@ pub fn reasoning_item_text(r: &rs::ReasoningItem) -> String {
 /// `encrypted_content` is `None` because its only source is the Responses API itself.
 pub fn synthesized_reasoning_item(text: impl Into<String>) -> rs::ReasoningItem {
     rs::ReasoningItem {
-        id: String::new(),
+        // 0.42.1 widened `id` to `Option<String>`; keep the synthesized empty id as
+        // `Some("")` so replayed bytes are unchanged (the fork serialized `id: ""`).
+        id: Some(String::new()),
         summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
             text: text.into(),
         })],
@@ -2160,21 +2574,26 @@ pub fn inject_streaming_reasoning_fallback(items: &mut Vec<ConversationItem>, te
         ConversationItem::Reasoning(r) => r.summary.iter().any(|sp| match sp {
             rs::SummaryPart::SummaryText(t) => !t.text.is_empty(),
         }),
-        _ => false,
+        // Named per ruling apex-waj.18 rule 2: only a Reasoning sibling can already
+        // carry the fallback text.
+        ConversationItem::Discovery { .. }
+        | ConversationItem::System(_)
+        | ConversationItem::User(_)
+        | ConversationItem::Assistant(_)
+        | ConversationItem::ToolResult(_)
+        | ConversationItem::BackendToolCall(_) => false,
     });
     if any_with_text {
         return;
     }
-    if let Some(idx) = items
-        .iter()
-        .position(|i| matches!(i, ConversationItem::Reasoning(_)))
+    if let Some(ConversationItem::Reasoning(r)) = items
+        .iter_mut()
+        .find(|i| matches!(i, ConversationItem::Reasoning(_)))
     {
-        if let ConversationItem::Reasoning(r) = &mut items[idx] {
-            r.summary
-                .push(rs::SummaryPart::SummaryText(rs::SummaryTextContent {
-                    text,
-                }));
-        }
+        r.summary
+            .push(rs::SummaryPart::SummaryText(rs::SummaryTextContent {
+                text,
+            }));
         return;
     }
     let pos = items
@@ -2293,7 +2712,7 @@ fn build_synthetic_reasoning(
         None => Vec::new(),
     };
     Some(rs::ReasoningItem {
-        id,
+        id: Some(id),
         summary,
         content: None,
         encrypted_content: encrypted.map(String::from),
@@ -2353,6 +2772,11 @@ impl ConversationItem {
 // ConversationRequest Builder
 // ============================================================================
 
+
+// ============================================================================
+// ConversationRequest Builder
+// ============================================================================
+
 impl ConversationRequest {
     /// Create a new empty conversation request
     pub fn new() -> Self {
@@ -2384,8 +2808,8 @@ impl ConversationRequest {
         let mut replacements = Vec::new();
         let mut input_item_index = 0usize;
         for item in &self.items {
-            if let ConversationItem::BackendToolCall(backend) = item {
-                let value = match (dialect, &backend.kind) {
+            let value = match item {
+                ConversationItem::BackendToolCall(backend) => match (dialect, &backend.kind) {
                     (
                         ResponsesReplayDialect::Codex,
                         BackendToolKind::CodexRawInput(raw),
@@ -2400,15 +2824,69 @@ impl ConversationRequest {
                     // closed until their replay contract is defined.
                     // (donor parity: open-grok@049664b5
                     // conversation.rs:1766-1781.)
+                    // This wildcard is over the (dialect, BackendToolKind) PAIR,
+                    // not over `ConversationItem`, so it cannot swallow a new
+                    // conversation variant — the outer `match item` names all seven.
                     _ => None,
-                };
-                if let Some(value) = value {
-                    replacements.push(RawInputItemReplacement {
-                        input_item_index,
-                        value,
-                    });
-                }
+                },
+                // Native tool-discovery replay (apex-waj.21; U17-adjudicated form).
+                // async-openai 0.42.1 models both `tool_search_call` and
+                // `tool_search_output` (the 0.33.1 claim in `conversation/responses.rs`'s
+                // `Discovery` arm is false since seq 1), so the flattened typed item is
+                // a bounded placeholder; verbatim `raw()` bytes are spliced only where
+                // the row and the pair share a mint domain (Codex arm below). Legacy
+                // client-answer drop telemetry is omitted only from the outgoing copy.
+                // The `created_by` allow-list remains owned by T15.
+                ConversationItem::Discovery { item: discovery } => match dialect {
+                    // U17 (coordinator ruling, ADJUDICATION round 3, 2026-10-01T19:55Z; bead apex-lkqs 2026-10-01T21:05Z): the
+                    // splice as written (`Some(discovery.raw().clone())`) is REFUSED
+                    // for this arm — it put provider-minted `tsc_`/`tso_` bytes on
+                    // the row class this arm serves (the Strict family / `model_family
+                    // ∉ {codex, xai}`), and the only banked pair (`wire2-live3/req-004.json`)
+                    // is a Codex-dialect request: its headers (`originator: codex_exec`,
+                    // `x-codex-beta-features`) prove the Codex arm, not this one.
+                    // Fail-closed until a per-row-class replay decision lands. The gate
+                    // row pinned to `gemini-3.8-flash` is CONDITIONAL on that row
+                    // declaring `supports_search_tool` (an unowned config change, N2).
+                    ResponsesReplayDialect::Other => None,
+                    // Donor parity: codex replays its own pairs on this wire
+                    // (`fixtures/codex/CX1-toolsearch-mcp-dryrun/next-turn.json`
+                    // `input[3]`/`input[4]`, `CX3-toolsearch-5.5-LIVE/next-turn.json`
+                    // `input[11]`/`input[12]`).
+                    ResponsesReplayDialect::Codex => {
+                        let mut raw = discovery.raw().clone();
+                        if discovery.kind() == tool_search::ToolSearchKind::Output
+                            && discovery.is_client_executed()
+                            && let Some(fields) = raw.as_object_mut()
+                        {
+                            fields.remove("tools_dropped");
+                        }
+                        Some(raw)
+                    }
+                    // No captured grok row models either item type; splicing an
+                    // un-modelled input type is a hard 400 (the `compaction`
+                    // precedent, `xai-grok-sampler/src/client.rs:2812-2820`), so keep
+                    // the bounded placeholder the flattener emitted. Wire evidence
+                    // per row class is what would change this arm (invariant C4).
+                    ResponsesReplayDialect::Xai => None,
+                },
+                // Every other item type is fully modelled by the typed encoder, so
+                // there is nothing to splice.
+                ConversationItem::System(_)
+                | ConversationItem::User(_)
+                | ConversationItem::Assistant(_)
+                | ConversationItem::ToolResult(_)
+                | ConversationItem::Reasoning(_) => None,
+            };
+            if let Some(value) = value {
+                replacements.push(RawInputItemReplacement {
+                    input_item_index,
+                    value,
+                });
             }
+            // Splice indices are the TYPED prefix sums: the encoder and this pass
+            // must agree item-for-item, or `patch_raw_input_replacements`
+            // (sampler client.rs:740) overwrites the wrong slot.
             input_item_index += responses::conversation_item_to_input_items(item).len();
         }
         replacements
@@ -2476,13 +2954,37 @@ impl ConversationRequest {
 
 /// Calculate how many conversation items to keep so that everything from prompt-turn `target_prompt_index` onward is dropped.
 /// **Before the first** [`UserItem::prompt_index`]: legacy rules apply. The first marker-less non-synthetic is the `<user_info>` preamble. Later non-synthetics and [`SyntheticReason::starts_prompt_turn`] synthetics are turns; **From the first marker onward**: only marked rows open turns; unmarked mid-turn phantoms (bash / permission followup) never open a cut.
+///
+/// The count it returns is pair-ATOMIC (apex-waj.21): every caller of this function
+/// does `conversation.truncate(count)` — a rewind, a cancelled turn, a replay, a
+/// fork copy — and a prompt boundary can fall BETWEEN a `tool_search_call` and the
+/// `tool_search_output` that answers it. Truncating there persists half a pair,
+/// which is the strict-backend 400 (lone call) or the provider loaded-tool-set
+/// desync (lone output) that ruling apex-waj.18 A-26 exists to prevent. The snap
+/// only moves DOWN, so the answer stays "drop this whole turn", never "keep half of
+/// it"; `tool_search::snap_index_over_discovery_pairs` owns the grouping.
 pub fn conversation_truncate_for_prompt(
+    conversation: &[ConversationItem],
+    target_prompt_index: usize,
+) -> usize {
+    let keep = conversation_truncate_unsnapped(conversation, target_prompt_index);
+    tool_search::snap_index_over_discovery_pairs(conversation, keep)
+}
+
+fn conversation_truncate_unsnapped(
     conversation: &[ConversationItem],
     target_prompt_index: usize,
 ) -> usize {
     let first_marker = conversation.iter().find_map(|item| match item {
         ConversationItem::User(u) => u.prompt_index,
-        _ => None,
+        // Only a `User` row carries a prompt marker; nothing else can open a turn,
+        // a discovery pair included (it is provider state interleaved mid-turn).
+        ConversationItem::System(_)
+        | ConversationItem::Assistant(_)
+        | ConversationItem::ToolResult(_)
+        | ConversationItem::BackendToolCall(_)
+        | ConversationItem::Reasoning(_)
+        | ConversationItem::Discovery { .. } => None,
     });
 
     let Some(first_marker_idx) = first_marker else {
@@ -2527,13 +3029,13 @@ fn conversation_truncate_legacy(
         };
 
         let effective_index = match &user.synthetic_reason {
-            None if !seen_unmarked_preamble => {
+            SyntheticReason::Human if !seen_unmarked_preamble => {
                 seen_unmarked_preamble = true;
                 None
             }
-            None => Some(next_unmarked_index),
-            Some(reason) if reason.starts_prompt_turn() => Some(next_unmarked_index),
-            Some(_) => None,
+            SyntheticReason::Human => Some(next_unmarked_index),
+            reason if reason.starts_prompt_turn() => Some(next_unmarked_index),
+            _ => None,
         };
 
         if let Some(idx) = effective_index {
@@ -2560,12 +3062,12 @@ fn count_legacy_turns_until_marker(conversation: &[ConversationItem]) -> usize {
             break;
         }
         match &user.synthetic_reason {
-            None if !seen_unmarked_preamble => {
+            SyntheticReason::Human if !seen_unmarked_preamble => {
                 seen_unmarked_preamble = true;
             }
-            None => turns += 1,
-            Some(reason) if reason.starts_prompt_turn() => turns += 1,
-            Some(_) => {}
+            SyntheticReason::Human => turns += 1,
+            reason if reason.starts_prompt_turn() => turns += 1,
+            _ => {}
         }
     }
     turns
@@ -2591,13 +3093,13 @@ fn conversation_truncate_progressive(
             None
         } else {
             match &user.synthetic_reason {
-                None if !seen_unmarked_preamble => {
+                SyntheticReason::Human if !seen_unmarked_preamble => {
                     seen_unmarked_preamble = true;
                     None
                 }
-                None => Some(next_unmarked_index),
-                Some(reason) if reason.starts_prompt_turn() => Some(next_unmarked_index),
-                Some(_) => None,
+                SyntheticReason::Human => Some(next_unmarked_index),
+                reason if reason.starts_prompt_turn() => Some(next_unmarked_index),
+                _ => None,
             }
         };
 
@@ -2658,6 +3160,11 @@ pub fn transform_conversation_cwd(
             }
             // Backend tool calls don't contain workspace paths, so there is nothing to rewrite
             ConversationItem::BackendToolCall(_) => {}
+            // Rewriting `raw` is forbidden even when a `tool_search` query or a
+            // discovered tool description names the old CWD: these are opaque
+            // provider handles (wire invariant 6), and the byte-exact replay and the
+            // cached prefix both depend on the bytes being the minted ones.
+            ConversationItem::Discovery { .. } => {}
             // Reasoning items rarely reference CWD paths, but they can; patch both summary parts and content blocks defensively
             ConversationItem::Reasoning(r) => {
                 for sp in r.summary.iter_mut() {
@@ -2671,8 +3178,10 @@ pub fn transform_conversation_cwd(
                 }
                 if let Some(ref mut content) = r.content {
                     for c in content.iter_mut() {
-                        if c.text.contains(source_cwd) {
-                            c.text = c.text.replace(source_cwd, target_cwd);
+                        if let rs::ReasoningItemContent::ReasoningText(t) = c {
+                            if t.text.contains(source_cwd) {
+                                t.text = t.text.replace(source_cwd, target_cwd);
+                            }
                         }
                     }
                 }
@@ -2703,7 +3212,7 @@ pub enum DanglingToolCallReason {
 /// The API rejects this with "No tool output found for function call …".
 ///
 /// Every synthetic pairing is flagged `is_error == true` (via
-/// [`Self::tool_result_error`]): both [`DanglingToolCallReason`] variants are
+/// [`ConversationItem::tool_result_error`]): both [`DanglingToolCallReason`] variants are
 /// the spec's cancelled/fatal class (spec L3898-3902), so a resumed or
 /// aborted session must never present an unflagged success pairing for a
 /// tool call that never produced output.
@@ -2711,13 +3220,24 @@ pub fn repair_dangling_tool_calls(
     conversation: &mut Vec<ConversationItem>,
     reason: DanglingToolCallReason,
 ) -> usize {
+    repair_dangling_tool_calls_with(conversation, |_, name| {
+        synthetic_dangling_result_text(name, reason)
+    })
+}
+
+/// `resolve(tool_call_id, tool_name)` is only asked for tool calls that still
+/// have no result; answered calls keep their existing result.
+pub fn repair_dangling_tool_calls_with(
+    conversation: &mut Vec<ConversationItem>,
+    mut resolve: impl FnMut(&str, &str) -> String,
+) -> usize {
     // Phase 1: forward scan to find every assistant with unanswered tool calls.
     // We record (insert_position, synthetic_items) for each repair site.
     let mut repairs: Vec<(usize, Vec<ConversationItem>)> = Vec::new();
     let mut i = 0;
 
     while i < conversation.len() {
-        if let ConversationItem::Assistant(a) = &conversation[i]
+        if let Some(ConversationItem::Assistant(a)) = conversation.get(i)
             && !a.tool_calls.is_empty()
         {
             // Snapshot the call metadata we need (avoids borrowing `conversation`).
@@ -2728,14 +3248,25 @@ pub fn repair_dangling_tool_calls(
                 .collect();
 
             // Collect answered IDs from the immediately following ToolResult items.
+            // Discovery is transparent: a pair interleaved here is provider state,
+            // not the end of the assistant's result run.
             let mut answered = std::collections::HashSet::new();
             let mut j = i + 1;
             while j < conversation.len() {
-                if let ConversationItem::ToolResult(tr) = &conversation[j] {
-                    answered.insert(tr.tool_call_id.clone());
-                    j += 1;
-                } else {
-                    break;
+                match conversation.get(j) {
+                    Some(ConversationItem::ToolResult(tr)) => {
+                        answered.insert(tr.tool_call_id.clone());
+                        j += 1;
+                    }
+                    Some(ConversationItem::Discovery { .. }) => j += 1,
+                    Some(
+                        ConversationItem::System(_)
+                        | ConversationItem::User(_)
+                        | ConversationItem::Assistant(_)
+                        | ConversationItem::BackendToolCall(_)
+                        | ConversationItem::Reasoning(_),
+                    )
+                    | None => break,
                 }
             }
 
@@ -2744,10 +3275,15 @@ pub fn repair_dangling_tool_calls(
                 .iter()
                 .filter(|(id, _)| !answered.contains(id.as_ref()))
                 .map(|(id, name)| {
-                    ConversationItem::tool_result_error(
-                        id.as_ref(),
-                        synthetic_dangling_result_text(name, reason),
-                    )
+                    let content = resolve(id.as_ref(), name);
+                    // merge: halt/cancel synthetic text stays is_error; real answers stay success
+                    if content.starts_with("Tool execution was cancelled by the user")
+                        || content.starts_with("Tool execution was halted by the harness")
+                    {
+                        ConversationItem::tool_result_error(id.as_ref(), content)
+                    } else {
+                        ConversationItem::tool_result(id.as_ref(), content)
+                    }
                 })
                 .collect();
 
@@ -2774,18 +3310,29 @@ pub fn repair_dangling_tool_calls(
 pub fn has_dangling_tool_calls(conversation: &[ConversationItem]) -> bool {
     let mut i = 0;
     while i < conversation.len() {
-        if let ConversationItem::Assistant(a) = &conversation[i]
+        if let Some(ConversationItem::Assistant(a)) = conversation.get(i)
             && !a.tool_calls.is_empty()
         {
             // Collect answered IDs from the immediately following ToolResults.
+            // Discovery is transparent here too — the read-only counterpart and
+            // [`repair_dangling_tool_calls`] must agree on which calls are answered.
             let mut answered = std::collections::HashSet::new();
             let mut j = i + 1;
             while j < conversation.len() {
-                if let ConversationItem::ToolResult(tr) = &conversation[j] {
-                    answered.insert(tr.tool_call_id.clone());
-                    j += 1;
-                } else {
-                    break;
+                match conversation.get(j) {
+                    Some(ConversationItem::ToolResult(tr)) => {
+                        answered.insert(tr.tool_call_id.clone());
+                        j += 1;
+                    }
+                    Some(ConversationItem::Discovery { .. }) => j += 1,
+                    Some(
+                        ConversationItem::System(_)
+                        | ConversationItem::User(_)
+                        | ConversationItem::Assistant(_)
+                        | ConversationItem::BackendToolCall(_)
+                        | ConversationItem::Reasoning(_),
+                    )
+                    | None => break,
                 }
             }
             if a.tool_calls
@@ -2802,7 +3349,7 @@ pub fn has_dangling_tool_calls(conversation: &[ConversationItem]) -> bool {
     false
 }
 
-fn synthetic_dangling_result_text(name: &str, reason: DanglingToolCallReason) -> String {
+pub fn synthetic_dangling_result_text(name: &str, reason: DanglingToolCallReason) -> String {
     // Exhaustive match (no `_ =>` guard) so adding a new variant is a compile-time error at every call site that renders these messages
     match reason {
         DanglingToolCallReason::UserCancelled => {
@@ -2823,14 +3370,17 @@ pub fn dedup_duplicate_tool_results(conversation: &mut Vec<ConversationItem>) ->
 
     while i < conversation.len() {
         // Look for assistant messages with tool calls.
-        if let ConversationItem::Assistant(a) = &conversation[i]
+        if let Some(ConversationItem::Assistant(a)) = conversation.get(i)
             && !a.tool_calls.is_empty()
         {
             // Scan the run of ToolResult items immediately after.
             let start = i + 1;
             let mut end = start;
             while end < conversation.len() {
-                if matches!(&conversation[end], ConversationItem::ToolResult(_)) {
+                if conversation
+                    .get(end)
+                    .is_some_and(|item| matches!(item, ConversationItem::ToolResult(_)))
+                {
                     end += 1;
                 } else {
                     break;
@@ -2918,6 +3468,7 @@ mod compaction_item_bridge_tests {
         );
         // An assistant tool-only turn has empty text content, so it maps to `None`
         let tool_only = ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "tc1".into(),
             name: "read_file".into(),
             arguments: "{}".into(),
@@ -2928,6 +3479,7 @@ mod compaction_item_bridge_tests {
     #[test]
     fn has_tool_requests_only_for_assistant_with_tool_calls() {
         let with_tools = ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "tc1".into(),
             name: "read_file".into(),
             arguments: "{}".into(),
@@ -2971,24 +3523,24 @@ mod compaction_item_bridge_tests {
     #[test]
     fn factory_constructors_preserve_synthetic_reason_tags() {
         let plain = <ConversationItem as CompactionItemFactory>::new_user("q".into());
-        assert_matches_user_reason(&plain, None);
+        assert_matches_user_reason(&plain, SyntheticReason::Human);
 
         let meta = <ConversationItem as CompactionItemFactory>::new_user_meta("m".into());
-        assert_matches_user_reason(&meta, Some(SyntheticReason::CompactionMeta));
+        assert_matches_user_reason(&meta, SyntheticReason::CompactionMeta);
 
         let proj =
             <ConversationItem as CompactionItemFactory>::new_project_instructions("p".into());
-        assert_matches_user_reason(&proj, Some(SyntheticReason::ProjectInstructions));
+        assert_matches_user_reason(&proj, SyntheticReason::ProjectInstructions);
 
         let reminder = <ConversationItem as CompactionItemFactory>::new_system_reminder("r".into());
-        assert_matches_user_reason(&reminder, Some(SyntheticReason::SystemReminder));
+        assert_matches_user_reason(&reminder, SyntheticReason::SystemReminder);
     }
 
-    fn assert_matches_user_reason(item: &ConversationItem, expected: Option<SyntheticReason>) {
+    fn assert_matches_user_reason(item: &ConversationItem, expected: SyntheticReason) {
         let ConversationItem::User(parts) = item else {
             panic!("factory must produce a User item, got {item:?}");
         };
-        assert_eq!(parts.synthetic_reason, expected);
+        assert_eq!(expected, parts.synthetic_reason);
     }
 }
 
@@ -3007,6 +3559,10 @@ mod responses_tests;
 #[cfg(test)]
 #[path = "conversation/messages_tests.rs"]
 mod messages_tests;
+
+#[cfg(test)]
+#[path = "conversation/gemini_tests.rs"]
+mod gemini_tests;
 
 #[cfg(test)]
 #[path = "conversation/projection_tests.rs"]
@@ -3037,7 +3593,7 @@ mod tests {
         vec![
             ConversationItem::user("question for source model"),
             ConversationItem::Reasoning(rs::ReasoningItem {
-                id: "rs_model_bound".to_string(),
+                id: Some("rs_model_bound".to_string()),
                 summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
                     text: "private continuation".to_string(),
                 })],
@@ -3208,6 +3764,7 @@ mod tests {
             ConversationItem::Assistant(AssistantItem {
                 content: std::sync::Arc::<str>::from("answer with a tool call"),
                 tool_calls: vec![ToolCall {
+                    namespace: None,
                     id: std::sync::Arc::<str>::from("fc_y"),
                     name: "run_terminal_command".to_string(),
                     arguments: std::sync::Arc::<str>::from(r#"{"command":"ls"}"#),
@@ -3299,6 +3856,7 @@ mod tests {
                 ConversationItem::Assistant(AssistantItem {
                     content: std::sync::Arc::<str>::from("answer with a tool call"),
                     tool_calls: vec![ToolCall {
+                        namespace: None,
                         id: std::sync::Arc::<str>::from("fc_y"),
                         name: "run_terminal_command".to_string(),
                         arguments: std::sync::Arc::<str>::from(r#"{"command":"ls"}"#),
@@ -3346,6 +3904,7 @@ mod tests {
             crate::ApiBackend::ChatCompletions,
             crate::ApiBackend::Responses,
             crate::ApiBackend::Messages,
+            crate::ApiBackend::GenerateContent,
         ] {
             let on_wire = match backend {
                 crate::ApiBackend::Responses => {
@@ -3365,6 +3924,13 @@ mod tests {
                     let mapped = super::messages::build_messages_request(&request());
                     serde_json::to_value(&mapped)
                         .expect("messages request serializes")
+                        .get("prompt_cache_key")
+                        .is_some()
+                }
+                crate::ApiBackend::GenerateContent => {
+                    let mapped = build_generate_content_request(&request());
+                    serde_json::to_value(&mapped)
+                        .expect("generateContent request serializes")
                         .get("prompt_cache_key")
                         .is_some()
                 }
@@ -3567,10 +4133,19 @@ mod tests {
         // Chat Completions: json_schema becomes response_format
         let chat_req: ChatCompletionRequest = req.clone().into();
         let fmt = serde_json::to_value(chat_req.response_format.unwrap()).unwrap();
-        assert_eq!(fmt["type"], "json_schema");
-        assert_eq!(fmt["json_schema"]["name"], STRUCTURED_OUTPUT_SCHEMA_NAME);
-        assert_eq!(fmt["json_schema"]["strict"], true);
-        assert_eq!(fmt["json_schema"]["schema"], schema);
+        assert_eq!(fmt.get("type"), Some(&serde_json::json!("json_schema")));
+        assert_eq!(
+            fmt.get("json_schema").and_then(|v| v.get("name")),
+            Some(&serde_json::json!(STRUCTURED_OUTPUT_SCHEMA_NAME))
+        );
+        assert_eq!(
+            fmt.get("json_schema").and_then(|v| v.get("strict")),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            fmt.get("json_schema").and_then(|v| v.get("schema")),
+            Some(&schema)
+        );
 
         // Responses API: json_schema becomes text.format
         let resp: rs::CreateResponse = (&req).into();
@@ -3579,7 +4154,7 @@ mod tests {
         };
         assert_eq!(f.name, STRUCTURED_OUTPUT_SCHEMA_NAME);
         assert_eq!(f.strict, Some(true));
-        assert_eq!(f.schema, Some(schema.clone()));
+        assert_eq!(f.schema, schema.clone());
 
         // Messages API: json_schema becomes output_config.format
         let msgs_req = build_messages_request(&req);
@@ -3597,7 +4172,9 @@ mod tests {
     #[test]
     fn test_messages_request_cache_breakpoint_placement() {
         let json = agent_request(2);
-        let messages = json["messages"].as_array().unwrap();
+        let Some(messages) = json.get("messages").and_then(|v| v.as_array()) else {
+            panic!("expected messages array: {json:#}");
+        };
 
         assert_eq!(
             json.pointer("/system/0/cache_control/type")
@@ -3605,25 +4182,41 @@ mod tests {
             Some("ephemeral"),
             "{json:#}",
         );
+        let Some(last_msg) = messages.last() else {
+            panic!("expected last message: {json:#}");
+        };
         assert_eq!(
-            marker_on_last_block(messages.last().unwrap()),
+            marker_on_last_block(last_msg),
             Some("ephemeral"),
             "tip: {json:#}"
         );
         assert_eq!(
-            messages.last().unwrap()["content"]
-                .as_array()
+            last_msg
+                .get("content")
+                .and_then(|c| c.as_array())
                 .and_then(|b| b.last())
-                .and_then(|b| b["type"].as_str()),
+                .and_then(|b| b.get("type"))
+                .and_then(|t| t.as_str()),
             Some("tool_result"),
         );
 
-        let previous_user = messages[..messages.len() - 1]
-            .iter()
-            .rposition(|m| m["role"] == "user")
-            .unwrap();
+        let Some(previous_user) = messages
+            .len()
+            .checked_sub(1)
+            .and_then(|n| messages.get(..n))
+            .and_then(|prefix| {
+                prefix
+                    .iter()
+                    .rposition(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+            })
+        else {
+            panic!("previous user: {json:#}");
+        };
+        let Some(prev) = messages.get(previous_user) else {
+            panic!("previous user index: {json:#}");
+        };
         assert_eq!(
-            marker_on_last_block(&messages[previous_user]),
+            marker_on_last_block(prev),
             Some("ephemeral"),
             "previous turn's tip: {json:#}",
         );
@@ -3676,12 +4269,74 @@ mod tests {
         assert_eq!(conversation_truncate_for_prompt(&conversation, 2), 6);
     }
 
+    /// Cut review F-4: this function is the single seam every history cut in the
+    /// product walks through — the chat-state actor's rewind, `rewind.rs`, `cancel.rs`,
+    /// `helpers/replay.rs` (three sites) and the persisted fork copy in
+    /// `storage/jsonl/copy.rs` all do `conversation.truncate(count)` with this return
+    /// value. A prompt boundary can land between a `tool_search_call` and the
+    /// `tool_search_output` that answers it, so the COUNT is pair-atomic: those six
+    /// callers cannot split a pair without each of them having to remember to.
+    #[test]
+    fn truncate_for_prompt_never_returns_a_count_inside_a_discovery_pair() {
+        let discovery = |raw: serde_json::Value| {
+            ConversationItem::Discovery {
+                item: tool_search::ToolSearchItem::from_wire(raw)
+                    .expect("fixture is a tool_search item"),
+            }
+        };
+        let call = || {
+            discovery(serde_json::json!({
+                "type": "tool_search_call",
+                "id": "tsc_cut_1",
+                "call_id": "call_cut_1",
+                "status": "completed",
+                "execution": "client",
+                "arguments": { "query": "crm", "limit": 1 }
+            }))
+        };
+        let output = || {
+            discovery(serde_json::json!({
+                "type": "tool_search_output",
+                "id": "tso_cut_1",
+                "call_id": "call_cut_1",
+                "status": "completed",
+                "execution": "client",
+                "tools": [{ "type": "function", "name": "crm_fixture_tool_00" }]
+            }))
+        };
+        // prompt 0 = [user, call, assistant], prompt 1 = [user, output, assistant]:
+        // the `User` row that opens prompt 1 sits between the two halves.
+        let conversation = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user("find the crm tools"),
+            call(),
+            ConversationItem::assistant("searching"),
+            ConversationItem::user("and now?"),
+            output(),
+            ConversationItem::assistant("found them"),
+        ];
+        let keep = conversation_truncate_for_prompt(&conversation, 0);
+        assert_eq!(
+            keep, 2,
+            "the cut moves below the call instead of keeping a lone tool_search_call"
+        );
+        let kept_discovery = conversation[..keep]
+            .iter()
+            .filter(|item| item.discovery().is_some())
+            .count();
+        assert_eq!(kept_discovery, 0, "no half survives the widened cut: {keep}");
+        // Rewinding past the whole pair keeps both halves — snapping only moves DOWN.
+        let keep_all = conversation_truncate_for_prompt(&conversation, 2);
+        assert_eq!(keep_all, conversation.len());
+    }
+
     #[test]
     fn test_truncate_for_prompt_with_tool_calls() {
         let conversation = vec![
             ConversationItem::system("System"),
             ConversationItem::user("User 1"), // prompt 0
             ConversationItem::assistant_tool_calls(vec![ToolCall {
+                namespace: None,
                 id: "call_1".into(),
                 name: "bash".to_string(),
                 arguments: "{}".into(),
@@ -3857,7 +4512,10 @@ mod tests {
         // Unnumbered user rows do not open turns once markers exist (mid-turn phantoms omit prompt_index)
         // Rewind to 12 finds no marker at or above 12
         let mut mixed = conversation.clone();
-        mixed[6] = ConversationItem::user("mid-turn phantom");
+        let Some(slot) = mixed.get_mut(6) else {
+            panic!("expected mixed[6]: {mixed:?}");
+        };
+        *slot = ConversationItem::user("mid-turn phantom");
         assert_eq!(conversation_truncate_for_prompt(&mixed, 12), mixed.len());
         assert_eq!(conversation_truncate_for_prompt(&mixed, 11), 4);
     }
@@ -3967,15 +4625,16 @@ mod tests {
 
         transform_conversation_cwd(&mut items, "/old/path", "/new/path");
 
-        if let ConversationItem::User(u) = &items[0] {
-            if let ContentPart::Text { text } = &u.content[0] {
-                assert_eq!(text.as_ref(), "Look at /new/path/image.png");
-            }
-            // Image URLs are left untouched
-            if let ContentPart::Image { url } = &u.content[1] {
-                assert_eq!(url.as_ref(), "https://example.com/img.png");
-            }
-        }
+        let Some(ConversationItem::User(u)) = items.first() else {
+            panic!("expected user: {items:?}");
+        };
+        let [ContentPart::Text { text }, ContentPart::Image { url }, ..] = u.content.as_slice()
+        else {
+            panic!("expected text+image: {:?}", u.content);
+        };
+        assert_eq!(text.as_ref(), "Look at /new/path/image.png");
+        // Image URLs are left untouched
+        assert_eq!(url.as_ref(), "https://example.com/img.png");
     }
 
     // ============================================================================
@@ -3993,11 +4652,13 @@ mod tests {
             content: format!("I'll read the file at {worktree}/src/main.rs").into(),
             tool_calls: vec![
                 ToolCall {
+                    namespace: None,
                     id: "call_1".into(),
                     name: "read_file".to_string(),
                     arguments: format!(r#"{{"target_file":"{worktree}/src/main.rs"}}"#).into(),
                 },
                 ToolCall {
+                    namespace: None,
                     id: "call_2".into(),
                     name: "search_replace".to_string(),
                     arguments: format!(
@@ -4005,6 +4666,7 @@ mod tests {
                     ).into(),
                 },
                 ToolCall {
+                    namespace: None,
                     id: "call_3".into(),
                     name: "run_terminal_cmd".to_string(),
                     arguments: format!(
@@ -4021,39 +4683,41 @@ mod tests {
 
         // Content is transformed
         assert_eq!(
-            items[0].text_content(),
-            format!("I'll read the file at {root}/src/main.rs")
+            items.first().map(|i| i.text_content()),
+            Some(format!("I'll read the file at {root}/src/main.rs"))
         );
 
         // Tool call arguments are also transformed
-        if let ConversationItem::Assistant(a) = &items[0] {
-            assert!(
-                a.tool_calls[0].arguments.contains(root),
-                "read_file arguments should contain root path"
-            );
-            assert!(
-                !a.tool_calls[0].arguments.contains(worktree),
-                "read_file arguments should not contain worktree path"
-            );
-            assert!(
-                a.tool_calls[1].arguments.contains(root),
-                "search_replace arguments should contain root path"
-            );
-            assert!(
-                !a.tool_calls[1].arguments.contains(worktree),
-                "search_replace arguments should not contain worktree path"
-            );
-            assert!(
-                a.tool_calls[2].arguments.contains(root),
-                "run_terminal_cmd arguments should contain root path"
-            );
-            assert!(
-                !a.tool_calls[2].arguments.contains(worktree),
-                "run_terminal_cmd arguments should not contain worktree path"
-            );
-        } else {
-            panic!("Expected Assistant item");
-        }
+        let Some(ConversationItem::Assistant(a)) = items.first() else {
+            panic!("Expected Assistant item: {items:?}");
+        };
+        let [tc0, tc1, tc2, ..] = a.tool_calls.as_slice() else {
+            panic!("expected three tool calls: {:?}", a.tool_calls);
+        };
+        assert!(
+            tc0.arguments.contains(root),
+            "read_file arguments should contain root path"
+        );
+        assert!(
+            !tc0.arguments.contains(worktree),
+            "read_file arguments should not contain worktree path"
+        );
+        assert!(
+            tc1.arguments.contains(root),
+            "search_replace arguments should contain root path"
+        );
+        assert!(
+            !tc1.arguments.contains(worktree),
+            "search_replace arguments should not contain worktree path"
+        );
+        assert!(
+            tc2.arguments.contains(root),
+            "run_terminal_cmd arguments should contain root path"
+        );
+        assert!(
+            !tc2.arguments.contains(worktree),
+            "run_terminal_cmd arguments should not contain worktree path"
+        );
     }
 
     #[test]
@@ -4083,6 +4747,7 @@ mod tests {
             ConversationItem::Assistant(AssistantItem {
                 content: format!("I'll fix the bug in {worktree}/src/main.rs").into(),
                 tool_calls: vec![ToolCall {
+                    namespace: None,
                     id: "call_2".into(),
                     name: "search_replace".to_string(),
                     arguments: format!(
@@ -4098,29 +4763,65 @@ mod tests {
         transform_conversation_cwd(&mut items, worktree, root);
 
         // All text content should be transformed
-        assert!(items[0].text_content().contains(root));
-        assert!(!items[0].text_content().contains(worktree));
+        assert!(
+            items
+                .first()
+                .is_some_and(|i| i.text_content().contains(root))
+        );
+        assert!(
+            items
+                .first()
+                .is_some_and(|i| !i.text_content().contains(worktree))
+        );
 
-        assert!(items[2].text_content().contains(root));
-        assert!(!items[2].text_content().contains(worktree));
+        assert!(
+            items
+                .get(2)
+                .is_some_and(|i| i.text_content().contains(root))
+        );
+        assert!(
+            items
+                .get(2)
+                .is_some_and(|i| !i.text_content().contains(worktree))
+        );
 
-        assert!(items[3].text_content().contains(root));
-        assert!(!items[3].text_content().contains(worktree));
+        assert!(
+            items
+                .get(3)
+                .is_some_and(|i| i.text_content().contains(root))
+        );
+        assert!(
+            items
+                .get(3)
+                .is_some_and(|i| !i.text_content().contains(worktree))
+        );
 
-        assert!(items[4].text_content().contains(root));
-        assert!(!items[4].text_content().contains(worktree));
+        assert!(
+            items
+                .get(4)
+                .is_some_and(|i| i.text_content().contains(root))
+        );
+        assert!(
+            items
+                .get(4)
+                .is_some_and(|i| !i.text_content().contains(worktree))
+        );
 
         // Tool call arguments are also transformed (worktree to root)
-        if let ConversationItem::Assistant(a) = &items[4] {
-            assert!(
-                a.tool_calls[0].arguments.contains(root),
-                "tool_call arguments should contain root path after sync-back"
-            );
-            assert!(
-                !a.tool_calls[0].arguments.contains(worktree),
-                "tool_call arguments should not contain worktree path after sync-back"
-            );
-        }
+        let Some(ConversationItem::Assistant(a)) = items.get(4) else {
+            panic!("expected assistant at 4: {items:?}");
+        };
+        let Some(tc) = a.tool_calls.first() else {
+            panic!("expected tool call: {:?}", a.tool_calls);
+        };
+        assert!(
+            tc.arguments.contains(root),
+            "tool_call arguments should contain root path after sync-back"
+        );
+        assert!(
+            !tc.arguments.contains(worktree),
+            "tool_call arguments should not contain worktree path after sync-back"
+        );
     }
 
     #[test]
@@ -4135,6 +4836,7 @@ mod tests {
             ConversationItem::Assistant(AssistantItem {
                 content: format!("I previously edited {root}/src/main.rs").into(),
                 tool_calls: vec![ToolCall {
+                    namespace: None,
                     id: "call_1".into(),
                     name: "read_file".to_string(),
                     arguments: format!(r#"{{"target_file":"{root}/src/main.rs"}}"#).into(),
@@ -4148,19 +4850,27 @@ mod tests {
         transform_conversation_cwd(&mut items, root, worktree);
 
         // Text content transformed to worktree
-        assert!(items[0].text_content().contains(worktree));
+        assert!(
+            items
+                .first()
+                .is_some_and(|i| i.text_content().contains(worktree))
+        );
 
         // Tool calls also transformed to worktree
-        if let ConversationItem::Assistant(a) = &items[1] {
-            assert!(
-                a.tool_calls[0].arguments.contains(worktree),
-                "tool_call arguments should contain worktree path after forward fork"
-            );
-            assert!(
-                !a.tool_calls[0].arguments.contains(root),
-                "tool_call arguments should not contain root path after forward fork"
-            );
-        }
+        let Some(ConversationItem::Assistant(a)) = items.get(1) else {
+            panic!("expected assistant at 1: {items:?}");
+        };
+        let Some(tc) = a.tool_calls.first() else {
+            panic!("expected tool call: {:?}", a.tool_calls);
+        };
+        assert!(
+            tc.arguments.contains(worktree),
+            "tool_call arguments should contain worktree path after forward fork"
+        );
+        assert!(
+            !tc.arguments.contains(root),
+            "tool_call arguments should not contain root path after forward fork"
+        );
     }
 
     #[test]
@@ -4175,8 +4885,8 @@ mod tests {
         // Both paths get transformed because str::replace does substring matching.
         // "/home/user/myproject-extra" contains "/home/user/myproject" as a prefix, so it becomes "/new/path-extra" (a known false positive)
         assert_eq!(
-            items[0].text_content(),
-            "/new/path-extra/src/main.rs and /new/path/src/lib.rs"
+            items.first().map(|i| i.text_content()).as_deref(),
+            Some("/new/path-extra/src/main.rs and /new/path/src/lib.rs")
         );
     }
 
@@ -4203,26 +4913,37 @@ mod tests {
         transform_conversation_cwd(&mut items, src, dst);
 
         // System
-        assert_eq!(items[0].text_content(), format!("Workspace: {dst}"));
+        assert_eq!(
+            items.first().map(|i| i.text_content()),
+            Some(format!("Workspace: {dst}"))
+        );
 
         // User - both text parts
-        if let ConversationItem::User(u) = &items[1] {
-            if let ContentPart::Text { text } = &u.content[0] {
-                assert_eq!(text.as_ref(), format!("Edit {dst}/a.rs").as_str());
-            }
-            if let ContentPart::Text { text } = &u.content[1] {
-                assert_eq!(text.as_ref(), format!("And {dst}/b.rs").as_str());
-            }
-        }
+        let Some(ConversationItem::User(u)) = items.get(1) else {
+            panic!("expected user at 1: {items:?}");
+        };
+        let [
+            ContentPart::Text { text: t0 },
+            ContentPart::Text { text: t1 },
+            ..,
+        ] = u.content.as_slice()
+        else {
+            panic!("expected two text parts: {:?}", u.content);
+        };
+        assert_eq!(t0.as_ref(), format!("Edit {dst}/a.rs").as_str());
+        assert_eq!(t1.as_ref(), format!("And {dst}/b.rs").as_str());
 
         // Assistant text
         assert_eq!(
-            items[2].text_content(),
-            format!("Done with {dst}/a.rs and {dst}/b.rs")
+            items.get(2).map(|i| i.text_content()),
+            Some(format!("Done with {dst}/a.rs and {dst}/b.rs"))
         );
 
         // Tool result
-        assert_eq!(items[3].text_content(), format!("File {dst}/a.rs saved"));
+        assert_eq!(
+            items.get(3).map(|i| i.text_content()),
+            Some(format!("File {dst}/a.rs saved"))
+        );
     }
 
     #[test]
@@ -4233,11 +4954,13 @@ mod tests {
 
         let mut items = vec![ConversationItem::assistant_tool_calls(vec![
             ToolCall {
+                namespace: None,
                 id: "call_1".into(),
                 name: "read_file".to_string(),
                 arguments: format!(r#"{{"target_file":"{worktree}/src/main.rs"}}"#).into(),
             },
             ToolCall {
+                namespace: None,
                 id: "call_2".into(),
                 name: "grep".to_string(),
                 arguments: format!(r#"{{"pattern":"TODO","path":"{worktree}/src"}}"#).into(),
@@ -4247,27 +4970,31 @@ mod tests {
         transform_conversation_cwd(&mut items, worktree, root);
 
         // Content is empty, so no transform there
-        assert_eq!(items[0].text_content(), "");
+        assert_eq!(items.first().map(|i| i.text_content()).as_deref(), Some(""));
 
         // Tool call arguments are transformed
-        if let ConversationItem::Assistant(a) = &items[0] {
-            assert!(
-                a.tool_calls[0].arguments.contains(root),
-                "read_file arguments should contain root path"
-            );
-            assert!(
-                !a.tool_calls[0].arguments.contains(worktree),
-                "read_file arguments should not contain worktree path"
-            );
-            assert!(
-                a.tool_calls[1].arguments.contains(root),
-                "grep arguments should contain root path"
-            );
-            assert!(
-                !a.tool_calls[1].arguments.contains(worktree),
-                "grep arguments should not contain worktree path"
-            );
-        }
+        let Some(ConversationItem::Assistant(a)) = items.first() else {
+            panic!("expected assistant: {items:?}");
+        };
+        let [tc0, tc1, ..] = a.tool_calls.as_slice() else {
+            panic!("expected two tool calls: {:?}", a.tool_calls);
+        };
+        assert!(
+            tc0.arguments.contains(root),
+            "read_file arguments should contain root path"
+        );
+        assert!(
+            !tc0.arguments.contains(worktree),
+            "read_file arguments should not contain worktree path"
+        );
+        assert!(
+            tc1.arguments.contains(root),
+            "grep arguments should contain root path"
+        );
+        assert!(
+            !tc1.arguments.contains(worktree),
+            "grep arguments should not contain worktree path"
+        );
     }
 
     // ============================================================================
@@ -4359,6 +5086,7 @@ mod tests {
         // Tool-call-only response: no text content, no fallback needed.
         let response = ConversationResponse {
             items: vec![ConversationItem::assistant_tool_calls(vec![ToolCall {
+                namespace: None,
                 id: "1".into(),
                 name: "read_file".to_string(),
                 arguments: "{}".into(),
@@ -4449,7 +5177,7 @@ mod tests {
             1
         );
         assert_eq!(conv.len(), 3);
-        assert_matches!(&conv[2], ConversationItem::ToolResult(tr) => {
+        assert_matches!(conv.get(2), Some(ConversationItem::ToolResult(tr)) => {
             assert_eq!(tr.tool_call_id, "c1");
             assert!(tr.content.contains("cancelled"));
             assert!(tr.content.contains("run_terminal_cmd"));
@@ -4496,7 +5224,7 @@ mod tests {
             1
         );
         assert_eq!(conv.len(), 3);
-        assert_matches!(&conv[2], ConversationItem::ToolResult(tr) => {
+        assert_matches!(conv.get(2), Some(ConversationItem::ToolResult(tr)) => {
             assert_eq!(tr.tool_call_id, "c1");
             assert_eq!(
                 tr.content.as_ref(),
@@ -4525,12 +5253,12 @@ mod tests {
             2
         );
         assert_eq!(conv.len(), 3);
-        assert_matches!(&conv[1], ConversationItem::ToolResult(tr) => {
+        assert_matches!(conv.get(1), Some(ConversationItem::ToolResult(tr)) => {
             assert_eq!(tr.tool_call_id, "read_call_1");
             assert!(tr.content.contains("`read_file`"));
             assert!(tr.content.contains("policy_guard"));
         });
-        assert_matches!(&conv[2], ConversationItem::ToolResult(tr) => {
+        assert_matches!(conv.get(2), Some(ConversationItem::ToolResult(tr)) => {
             assert_eq!(tr.tool_call_id, "grep_call_2");
             assert!(tr.content.contains("`grep`"));
         });
@@ -4544,10 +5272,10 @@ mod tests {
             2
         );
         assert_eq!(conv.len(), 3);
-        assert_matches!(&conv[1], ConversationItem::ToolResult(tr) => {
+        assert_matches!(conv.get(1), Some(ConversationItem::ToolResult(tr)) => {
             assert_eq!(tr.tool_call_id, "c1");
         });
-        assert_matches!(&conv[2], ConversationItem::ToolResult(tr) => {
+        assert_matches!(conv.get(2), Some(ConversationItem::ToolResult(tr)) => {
             assert_eq!(tr.tool_call_id, "c2");
         });
     }
@@ -4565,11 +5293,11 @@ mod tests {
         );
         assert_eq!(conv.len(), 3);
         // Existing result stays at index 1, synthetic inserted after it
-        assert_matches!(&conv[1], ConversationItem::ToolResult(tr) => {
+        assert_matches!(conv.get(1), Some(ConversationItem::ToolResult(tr)) => {
             assert_eq!(tr.tool_call_id, "c1");
             assert_eq!(tr.content.as_ref(), "file contents");
         });
-        assert_matches!(&conv[2], ConversationItem::ToolResult(tr) => {
+        assert_matches!(conv.get(2), Some(ConversationItem::ToolResult(tr)) => {
             assert_eq!(tr.tool_call_id, "c2");
             assert!(tr.content.contains("cancelled"));
         });
@@ -4587,10 +5315,10 @@ mod tests {
         );
         assert_eq!(conv.len(), 3);
         // Synthetic result inserted right after the assistant, before the user message
-        assert_matches!(&conv[1], ConversationItem::ToolResult(tr) => {
+        assert_matches!(conv.get(1), Some(ConversationItem::ToolResult(tr)) => {
             assert_eq!(tr.tool_call_id, "c1");
         });
-        assert_matches!(&conv[2], ConversationItem::User(_));
+        assert_matches!(conv.get(2), Some(ConversationItem::User(_)));
         // Second call: nothing to repair
         assert_eq!(
             repair_dangling_tool_calls(&mut conv, DanglingToolCallReason::UserCancelled),
@@ -4662,7 +5390,7 @@ mod tests {
             1
         );
         assert_eq!(conv.len(), 6);
-        assert_matches!(&conv[5], ConversationItem::ToolResult(tr) => {
+        assert_matches!(conv.get(5), Some(ConversationItem::ToolResult(tr)) => {
             assert_eq!(tr.tool_call_id, "c2");
         });
     }
@@ -4680,11 +5408,11 @@ mod tests {
             1
         );
         assert_eq!(conv.len(), 3);
-        assert_matches!(&conv[1], ConversationItem::ToolResult(tr) => {
+        assert_matches!(conv.get(1), Some(ConversationItem::ToolResult(tr)) => {
             assert_eq!(tr.tool_call_id, "c1");
             assert!(tr.content.contains("cancelled"));
         });
-        assert_matches!(&conv[2], ConversationItem::Assistant(a) => {
+        assert_matches!(conv.get(2), Some(ConversationItem::Assistant(a)) => {
             assert!(a.tool_calls.is_empty());
         });
     }
@@ -4705,7 +5433,7 @@ mod tests {
         );
         assert_eq!(conv.len(), 4);
         // c1 result at index 1, c2 result at index 2, synthetic c3 at index 3
-        assert_matches!(&conv[3], ConversationItem::ToolResult(tr) => {
+        assert_matches!(conv.get(3), Some(ConversationItem::ToolResult(tr)) => {
             assert_eq!(tr.tool_call_id, "c3");
             assert!(tr.content.contains("cancelled"));
         });
@@ -4727,13 +5455,13 @@ mod tests {
         assert_eq!(conv.len(), 5);
         // Original: [user, assistant, user]
         // After:    [user, assistant, tool(c1), tool(c2), user]
-        assert_matches!(&conv[2], ConversationItem::ToolResult(tr) => {
+        assert_matches!(conv.get(2), Some(ConversationItem::ToolResult(tr)) => {
             assert_eq!(tr.tool_call_id, "c1");
         });
-        assert_matches!(&conv[3], ConversationItem::ToolResult(tr) => {
+        assert_matches!(conv.get(3), Some(ConversationItem::ToolResult(tr)) => {
             assert_eq!(tr.tool_call_id, "c2");
         });
-        assert_matches!(&conv[4], ConversationItem::User(_));
+        assert_matches!(conv.get(4), Some(ConversationItem::User(_)));
     }
 
     #[test]
@@ -4764,15 +5492,15 @@ mod tests {
         // The 10 original items plus the 3 synthetic results
         assert_eq!(conv.len(), 13);
         // After repair, each unanswered tool call has a synthetic result in place.
-        assert_matches!(&conv[2], ConversationItem::ToolResult(tr) => {
+        assert_matches!(conv.get(2), Some(ConversationItem::ToolResult(tr)) => {
             assert_eq!(tr.tool_call_id, "c1");
             assert!(tr.content.contains("cancelled"));
         });
-        assert_matches!(&conv[9], ConversationItem::ToolResult(tr) => {
+        assert_matches!(conv.get(9), Some(ConversationItem::ToolResult(tr)) => {
             assert_eq!(tr.tool_call_id, "c3");
             assert!(tr.content.contains("cancelled"));
         });
-        assert_matches!(&conv[12], ConversationItem::ToolResult(tr) => {
+        assert_matches!(conv.get(12), Some(ConversationItem::ToolResult(tr)) => {
             assert_eq!(tr.tool_call_id, "c4");
             assert!(tr.content.contains("cancelled"));
         });
@@ -4811,7 +5539,7 @@ mod tests {
         ];
         assert_eq!(dedup_duplicate_tool_results(&mut conv), 1);
         assert_eq!(conv.len(), 2); // the assistant and one tool_result
-        assert_matches!(&conv[1], ConversationItem::ToolResult(tr) => {
+        assert_matches!(conv.get(1), Some(ConversationItem::ToolResult(tr)) => {
             assert_eq!(tr.tool_call_id, "c1");
             assert!(tr.content.contains("real output here"));
         });
@@ -4873,11 +5601,11 @@ mod tests {
         ];
         assert_eq!(dedup_duplicate_tool_results(&mut conv), 2);
         assert_eq!(conv.len(), 5); // Two assistants, two kept tool_results, and one user remain
-        assert_matches!(&conv[1], ConversationItem::ToolResult(tr) => {
+        assert_matches!(conv.get(1), Some(ConversationItem::ToolResult(tr)) => {
             assert_eq!(tr.tool_call_id, "c1");
             assert_eq!(tr.content.as_ref(), "new");
         });
-        assert_matches!(&conv[4], ConversationItem::ToolResult(tr) => {
+        assert_matches!(conv.get(4), Some(ConversationItem::ToolResult(tr)) => {
             assert_eq!(tr.tool_call_id, "c2");
             assert_eq!(tr.content.as_ref(), "fresh");
         });
@@ -4910,14 +5638,13 @@ mod tests {
         assert_eq!(stripped.len(), 1);
 
         // Verify image was replaced with placeholder text
-        if let ConversationItem::User(user) = &req.items[0] {
-            assert_eq!(user.content.len(), 2); // the original text and the replaced image
-            assert_matches!(&user.content[1], ContentPart::Text { text } => {
-                assert!(text.contains("image removed"));
-            });
-        } else {
-            panic!("Expected User item");
-        }
+        let Some(ConversationItem::User(user)) = req.items.first() else {
+            panic!("Expected User item: {:?}", req.items);
+        };
+        assert_eq!(user.content.len(), 2); // the original text and the replaced image
+        assert_matches!(user.content.get(1), Some(ContentPart::Text { text }) => {
+            assert!(text.contains("image removed"));
+        });
     }
 
     #[test]
@@ -4938,14 +5665,13 @@ mod tests {
 
         req.strip_images();
 
-        if let ConversationItem::User(user) = &req.items[0] {
-            assert_eq!(user.content.len(), 1);
-            assert_matches!(&user.content[0], ContentPart::Text { text } => {
-                assert_eq!(text.as_ref(), "hello world");
-            });
-        } else {
-            panic!("Expected User item");
-        }
+        let Some(ConversationItem::User(user)) = req.items.first() else {
+            panic!("Expected User item: {:?}", req.items);
+        };
+        assert_eq!(user.content.len(), 1);
+        assert_matches!(user.content.first(), Some(ContentPart::Text { text }) => {
+            assert_eq!(text.as_ref(), "hello world");
+        });
     }
 
     #[test]
@@ -4960,13 +5686,13 @@ mod tests {
         assert_eq!(stripped.len(), 0);
 
         // Verify nothing was modified
-        assert_matches!(&req.items[0], ConversationItem::System(s) => {
+        assert_matches!(req.items.first(), Some(ConversationItem::System(s)) => {
             assert_eq!(s.content.as_ref(), "system prompt");
         });
-        assert_matches!(&req.items[1], ConversationItem::Assistant(a) => {
+        assert_matches!(req.items.get(1), Some(ConversationItem::Assistant(a)) => {
             assert_eq!(a.content.as_ref(), "response");
         });
-        assert_matches!(&req.items[2], ConversationItem::ToolResult(tr) => {
+        assert_matches!(req.items.get(2), Some(ConversationItem::ToolResult(tr)) => {
             assert_eq!(tr.content.as_ref(), "result text");
         });
     }
@@ -4980,19 +5706,18 @@ mod tests {
 
         req.strip_images();
 
-        if let ConversationItem::User(user) = &req.items[0] {
-            assert_eq!(user.content.len(), 2);
-            // Text part preserved
-            assert_matches!(&user.content[0], ContentPart::Text { text } => {
-                assert_eq!(text.as_ref(), "look at these");
-            });
-            // Image part replaced
-            assert_matches!(&user.content[1], ContentPart::Text { text } => {
-                assert!(text.contains("image removed"));
-            });
-        } else {
-            panic!("Expected User item");
-        }
+        let Some(ConversationItem::User(user)) = req.items.first() else {
+            panic!("Expected User item: {:?}", req.items);
+        };
+        assert_eq!(user.content.len(), 2);
+        // Text part preserved
+        assert_matches!(user.content.first(), Some(ContentPart::Text { text }) => {
+            assert_eq!(text.as_ref(), "look at these");
+        });
+        // Image part replaced
+        assert_matches!(user.content.get(1), Some(ContentPart::Text { text }) => {
+            assert!(text.contains("image removed"));
+        });
     }
 
     #[test]
@@ -5033,16 +5758,15 @@ mod tests {
         let stripped = req.strip_images();
         assert_eq!(stripped.len(), 2);
 
-        if let ConversationItem::ToolResult(t) = &req.items[0] {
-            assert!(t.images.is_empty(), "images should be cleared after strip");
-            assert_eq!(
-                t.content.as_ref(),
-                "Read image file: photo.png",
-                "text content preserved"
-            );
-        } else {
-            panic!("Expected ToolResult");
-        }
+        let Some(ConversationItem::ToolResult(t)) = req.items.first() else {
+            panic!("Expected ToolResult: {:?}", req.items);
+        };
+        assert!(t.images.is_empty(), "images should be cleared after strip");
+        assert_eq!(
+            t.content.as_ref(),
+            "Read image file: photo.png",
+            "text content preserved"
+        );
     }
 
     /// The URL-scoped strip: listed URLs are stripped from both part kinds (User images become the placeholder, ToolResult images are removed).
@@ -5074,8 +5798,8 @@ mod tests {
         // The whole safety case for persisting via `replace_history`: an in-place strip never changes item count or ordering
         assert_eq!(items.len(), 2, "strip must never add or remove items");
 
-        let ConversationItem::User(u) = &items[0] else {
-            panic!("expected User");
+        let Some(ConversationItem::User(u)) = items.first() else {
+            panic!("expected User: {items:?}");
         };
         assert!(
             u.content.iter().any(|p| matches!(
@@ -5098,11 +5822,11 @@ mod tests {
             ["data:image/png;base64,unlisted"],
             "listed user image replaced, unlisted survives"
         );
-        let ConversationItem::ToolResult(t) = &items[1] else {
-            panic!("expected ToolResult");
+        let Some(ConversationItem::ToolResult(t)) = items.get(1) else {
+            panic!("expected ToolResult: {items:?}");
         };
         assert!(
-            matches!(&t.images[..], [ContentPart::Image { url }] if url.contains("unlisted")),
+            matches!(t.images.as_slice(), [ContentPart::Image { url }] if url.contains("unlisted")),
             "listed tool image removed, unlisted survives: {:?}",
             t.images
         );
@@ -5122,7 +5846,9 @@ mod tests {
 
         if let ConversationItem::ToolResult(t) = &back {
             assert_eq!(t.images.len(), 1);
-            assert!(matches!(&t.images[0], ContentPart::Image { url } if url.contains("iVBOR")));
+            assert!(
+                matches!(t.images.first(), Some(ContentPart::Image { url }) if url.contains("iVBOR"))
+            );
         } else {
             panic!("Expected ToolResult");
         }
@@ -5157,7 +5883,7 @@ mod tests {
         });
         let item: ConversationItem = serde_json::from_value(json).expect("deserialize");
         if let ConversationItem::User(u) = item {
-            assert_eq!(u.synthetic_reason, Some(SyntheticReason::Unknown));
+            assert_eq!(SyntheticReason::Unknown, u.synthetic_reason);
         } else {
             panic!("expected User variant");
         }
@@ -5167,8 +5893,11 @@ mod tests {
     fn working_directory_switch_round_trips_generation() {
         let item = ConversationItem::working_directory_switch("moved", 7);
         let json = serde_json::to_value(&item).expect("serialize");
-        assert_eq!(json["synthetic_reason"], "working_directory_switch");
-        assert_eq!(json["cwd_generation"], 7);
+        assert_eq!(
+            json.get("synthetic_reason").and_then(|v| v.as_str()),
+            Some("working_directory_switch")
+        );
+        assert_eq!(json.get("cwd_generation"), Some(&serde_json::json!(7)));
         let back: ConversationItem = serde_json::from_value(json).expect("deserialize");
         assert_eq!(back.working_directory_switch_generation(), Some(7));
     }
@@ -5188,41 +5917,37 @@ mod tests {
     }
 
     /// `synthetic_reason` round-trips through JSON.
-    /// Old sessions that omit the field entirely deserialize as `None` (via `#[serde(default)]`); sessions with the field preserve the value.
+    /// Old sessions that omit the field entirely deserialize as `Human` (via the serde default); sessions with the field preserve the value.
     #[test]
     fn synthetic_reason_json_roundtrip() {
         // New: has synthetic_reason.
         let item = ConversationItem::system_reminder("test");
         let json = serde_json::to_value(&item).expect("serialize");
         assert_eq!(
-            json["synthetic_reason"],
-            serde_json::json!("system_reminder"),
+            json.get("synthetic_reason"),
+            Some(&serde_json::json!("system_reminder")),
             "synthetic_reason must serialize as snake_case string"
         );
         let back: ConversationItem = serde_json::from_value(json).expect("deserialize");
         if let ConversationItem::User(u) = back {
-            assert_eq!(u.synthetic_reason, Some(SyntheticReason::SystemReminder));
+            assert_eq!(SyntheticReason::SystemReminder, u.synthetic_reason);
         } else {
             panic!("expected User variant after round-trip");
         }
 
-        // Old JSONL without the field must deserialize as None.
+        // Old JSONL without the field must deserialize as Human.
         let old_json = serde_json::json!({
             "type": "user",
             "content": [{"type": "text", "text": "hello"}]
         });
         let old: ConversationItem = serde_json::from_value(old_json).expect("deserialize old");
-        if let ConversationItem::User(u) = old {
-            assert!(
-                u.synthetic_reason.is_none(),
-                "old sessions without synthetic_reason must deserialize as None"
-            );
-        } else {
-            panic!("expected User variant for old JSON");
-        }
+        assert!(
+            old.is_human_user_turn(),
+            "old sessions without synthetic_reason must deserialize as Human"
+        );
     }
 
-    /// Real user messages must NOT serialize the `synthetic_reason` key at all (ensured by `skip_serializing_if = "Option::is_none"`).
+    /// Real user messages must NOT serialize the `synthetic_reason` key at all (ensured by `skip_serializing_if = "SyntheticReason::is_human"`).
     #[test]
     fn real_user_message_omits_synthetic_reason_key() {
         let item = ConversationItem::user("hello");
@@ -5231,6 +5956,27 @@ mod tests {
             json.get("synthetic_reason").is_none(),
             "real user messages must not include synthetic_reason in JSON"
         );
+    }
+
+    /// `Primary` is the absent state on the wire: the leading prompt writes no key and reads back from none, while a tagged System item round-trips its tag.
+    #[test]
+    fn system_item_synthetic_reason_serde() {
+        let primary = serde_json::json!({"type": "system", "content": "prompt"});
+        assert_eq!(
+            primary,
+            serde_json::to_value(ConversationItem::system("prompt")).unwrap()
+        );
+        let item: ConversationItem = serde_json::from_value(primary).unwrap();
+        assert!(item.is_primary_system_turn());
+
+        let tagged = serde_json::json!({
+            "type": "system",
+            "content": "reminder",
+            "synthetic_reason": "system_reminder"
+        });
+        let item: ConversationItem = serde_json::from_value(tagged.clone()).unwrap();
+        assert!(!item.is_primary_system_turn());
+        assert_eq!(tagged, serde_json::to_value(&item).unwrap());
     }
 
     #[test]
@@ -5245,14 +5991,14 @@ mod tests {
         assert!(matches!(
             item,
             ConversationItem::User(UserItem {
-                synthetic_reason: Some(SyntheticReason::AgentMessage),
+                synthetic_reason: SyntheticReason::AgentMessage,
                 ..
             })
         ));
     }
 
     /// Forward-compat regression guard for the `#[serde(other)]` arm.
-    /// Payloads from newer clients with an unknown `synthetic_reason` value must deserialize as `Some(SyntheticReason::Unknown)` rather than failing.
+    /// Payloads from newer clients with an unknown `synthetic_reason` value must deserialize as `SyntheticReason::Unknown` rather than failing.
     #[test]
     fn unknown_synthetic_reason_deserializes_for_forward_compat() {
         let payload = serde_json::json!({
@@ -5263,8 +6009,8 @@ mod tests {
         let item: ConversationItem =
             serde_json::from_value(payload).expect("deserialize forward-compat payload");
         if let ConversationItem::User(u) = item {
-            assert_eq!(u.synthetic_reason, Some(SyntheticReason::Unknown));
-            assert!(u.synthetic_reason.as_ref().unwrap().starts_prompt_turn());
+            assert_eq!(SyntheticReason::Unknown, u.synthetic_reason);
+            assert!(u.synthetic_reason.starts_prompt_turn());
         } else {
             panic!("expected User variant");
         }
@@ -5280,6 +6026,7 @@ mod tests {
     #[test]
     fn empty_reason_none_when_has_tool_calls() {
         let resp = make_response(ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "tc1".into(),
             name: "read_file".into(),
             arguments: "{}".into(),
@@ -5307,6 +6054,34 @@ mod tests {
         );
     }
 
+    /// A lone client-executed discovery call is meaningful content, so `empty_reason()`
+    /// returns `None` (not empty) — the D19 R1 carve-out case that keeps the answer arm
+    /// reachable: the call must reach the turn loop, not be resampled as empty.
+    #[test]
+    fn empty_reason_none_when_has_client_executed_discovery_call() {
+        let wire = serde_json::json!({
+            "id": "tsc_call_regression",
+            "arguments": { "query": "shipping ETA lookup by order ID", "limit": 5 },
+            "call_id": "call_regression",
+            "execution": "client",
+            "status": "completed",
+            "type": "tool_search_call"
+        });
+        let lone_item =
+            tool_search::ToolSearchItem::from_wire(wire.clone()).expect("client call parses");
+        let lone = make_response(ConversationItem::Discovery { item: lone_item });
+        assert!(lone.empty_reason().is_none());
+        assert!(!lone.is_empty());
+        // The same call beside an empty assistant: still not empty.
+        let paired_item = tool_search::ToolSearchItem::from_wire(wire).expect("client call parses");
+        let mut mixed = make_response(ConversationItem::assistant(""));
+        mixed
+            .items
+            .insert(0, ConversationItem::Discovery { item: paired_item });
+        assert!(mixed.empty_reason().is_none());
+        assert!(!mixed.is_empty());
+    }
+
     /// `LengthPolicy::verdict` is the single fail-vs-salvage gate shared by the actor and direct-collect paths; pin every cell.
     #[test]
     fn length_policy_verdict_gate() {
@@ -5316,6 +6091,7 @@ mod tests {
             r
         };
         let call = |arguments: &str| ToolCall {
+            namespace: None,
             id: "tc1".into(),
             name: "do_thing".into(),
             arguments: arguments.into(),
@@ -5411,6 +6187,7 @@ mod tests {
         };
         let complete_tools = ctx(ConversationItem::assistant_tool_calls(vec![
             ToolCall {
+                namespace: None,
                 id: "tc1".into(),
                 name: "do_thing".into(),
                 arguments: "{\"x\": 1}".into(),
@@ -5453,7 +6230,7 @@ mod tests {
     fn multi_tco_reasoning_items_round_trip_as_siblings() {
         let make_reasoning = |suffix: &str, summary: &str, encrypted: Option<&str>| {
             rs::OutputItem::Reasoning(rs::ReasoningItem {
-                id: format!("rs_resp123_{suffix}"),
+                id: Some(format!("rs_resp123_{suffix}")),
                 summary: if summary.is_empty() {
                     vec![]
                 } else {
@@ -5468,7 +6245,7 @@ mod tests {
         };
         let make_tco = |suffix: &str| {
             rs::OutputItem::Reasoning(rs::ReasoningItem {
-                id: format!("tco_resp123_call-{suffix}"),
+                id: Some(format!("tco_resp123_call-{suffix}")),
                 summary: vec![],
                 content: None,
                 encrypted_content: Some(format!("enc_blob_{suffix}")),
@@ -5478,11 +6255,12 @@ mod tests {
         let make_ws = |suffix: &str, query: &str| {
             rs::OutputItem::WebSearchCall(rs::WebSearchToolCall {
                 id: format!("ws_resp123_{suffix}"),
-                status: rs::WebSearchToolCallStatus::Completed,
-                action: rs::WebSearchToolCallAction::Search(rs::WebSearchActionSearch {
-                    query: query.to_string(),
+                status: rs::WebSearchCallStatus::Completed,
+                action: Some(rs::WebSearchToolCallAction::Search(rs::WebSearchActionSearch {
+                    query: Some(query.to_string()),
+                    queries: None,
                     sources: Some(vec![]),
-                }),
+                })),
             })
         };
 
@@ -5527,15 +6305,18 @@ mod tests {
             top_p: None,
             truncation: None,
             usage: None,
+            prompt_cache_options: None,
+            prompt_cache_diagnostics: None,
+            moderation: None,
         };
 
-        let items = response_to_conversation_items(response);
+        let items = response_to_conversation_items(response).expect("the projection succeeds for this response");
 
         // Five reasoning siblings: 2 real `rs_*` and 3 encrypted `tco_*`
         let reasoning_ids: Vec<&str> = items
             .iter()
             .filter_map(|i| match i {
-                ConversationItem::Reasoning(r) => Some(r.id.as_str()),
+                ConversationItem::Reasoning(r) => r.id.as_deref(),
                 _ => None,
             })
             .collect();
@@ -5567,7 +6348,7 @@ mod tests {
         let items = vec![
             ConversationItem::user("hi"),
             ConversationItem::Reasoning(rs::ReasoningItem {
-                id: "r1".to_string(),
+                id: Some("r1".to_string()),
                 summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
                     text: "thinking step 1".to_string(),
                 })],
@@ -5577,7 +6358,7 @@ mod tests {
             }
             .into()),
             ConversationItem::Reasoning(rs::ReasoningItem {
-                id: "r2".to_string(),
+                id: Some("r2".to_string()),
                 summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
                     text: "thinking step 2".to_string(),
                 })],
@@ -5590,12 +6371,14 @@ mod tests {
         ];
 
         let msgs = conversation_to_chat_messages(items);
-        assert_eq!(msgs.len(), 2, "user + assistant; reasoning items folded");
-        assert_eq!(msgs[0].role, Role::User);
-        assert_eq!(msgs[1].role, Role::Assistant);
-        assert_eq!(msgs[1].text_content(), "answer");
+        let [user, assistant] = msgs.as_slice() else {
+            panic!("expected user + assistant: {msgs:?}");
+        };
+        assert_eq!(user.role, Role::User);
+        assert_eq!(assistant.role, Role::Assistant);
+        assert_eq!(assistant.text_content(), "answer");
         assert_eq!(
-            msgs[1].reasoning_content.as_deref(),
+            assistant.reasoning_content.as_deref(),
             Some("thinking step 1\nthinking step 2"),
             "reasoning text joined and attached to the assistant"
         );
@@ -5606,7 +6389,7 @@ mod tests {
         let items = vec![
             ConversationItem::user("hi"),
             ConversationItem::Reasoning(rs::ReasoningItem {
-                id: "r1".to_string(),
+                id: Some("r1".to_string()),
                 summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
                     text: "abandoned thinking".to_string(),
                 })],
@@ -5622,7 +6405,7 @@ mod tests {
             1,
             "trailing reasoning has no assistant to attach to"
         );
-        assert_eq!(msgs[0].role, Role::User);
+        assert_eq!(msgs.first().map(|m| m.role), Some(Role::User));
     }
 
     #[test]
@@ -5635,11 +6418,12 @@ mod tests {
             ConversationItem::BackendToolCall(BackendToolCallItem {
                 kind: BackendToolKind::WebSearch(rs::WebSearchToolCall {
                     id: "ws_1".to_string(),
-                    status: rs::WebSearchToolCallStatus::Completed,
-                    action: rs::WebSearchToolCallAction::Search(rs::WebSearchActionSearch {
-                        query: "capybaras".to_string(),
+                    status: rs::WebSearchCallStatus::Completed,
+                    action: Some(rs::WebSearchToolCallAction::Search(rs::WebSearchActionSearch {
+                        query: Some("capybaras".to_string()),
+                        queries: None,
                         sources: Some(vec![]),
-                    }),
+                    })),
                 }),
             }),
             ConversationItem::assistant("answer"),
@@ -5647,24 +6431,23 @@ mod tests {
 
         let msgs = conversation_to_chat_messages(items);
 
-        assert_eq!(msgs.len(), 3, "user + synthetic BTC assistant + assistant");
-        assert_eq!(msgs[0].role, Role::User);
+        let [user, btc, assistant] = msgs.as_slice() else {
+            panic!("expected user + synthetic BTC assistant + assistant: {msgs:?}");
+        };
+        assert_eq!(user.role, Role::User);
         // BackendToolCall becomes a synthetic assistant carrying its summary; it does not itself carry the reasoning
-        assert_eq!(msgs[1].role, Role::Assistant);
+        assert_eq!(btc.role, Role::Assistant);
+        assert_eq!(btc.text_content(), "[backend web_search] search: capybaras");
         assert_eq!(
-            msgs[1].text_content(),
-            "[backend web_search] search: capybaras"
-        );
-        assert_eq!(
-            msgs[1].reasoning_content.as_deref(),
+            btc.reasoning_content.as_deref(),
             None,
             "reasoning lands on the real assistant, not the synthetic BTC message"
         );
         // The real assistant turn keeps the reasoning that preceded the backend tool call
-        assert_eq!(msgs[2].role, Role::Assistant);
-        assert_eq!(msgs[2].text_content(), "answer");
+        assert_eq!(assistant.role, Role::Assistant);
+        assert_eq!(assistant.text_content(), "answer");
         assert_eq!(
-            msgs[2].reasoning_content.as_deref(),
+            assistant.reasoning_content.as_deref(),
             Some("thinking before search"),
             "reasoning preceding a BackendToolCall folds onto the following \
              assistant rather than being dropped"
@@ -5678,11 +6461,12 @@ mod tests {
         let item = ConversationItem::BackendToolCall(BackendToolCallItem {
             kind: BackendToolKind::WebSearch(rs::WebSearchToolCall {
                 id: "ws_1".to_string(),
-                status: rs::WebSearchToolCallStatus::Completed,
-                action: rs::WebSearchToolCallAction::Search(rs::WebSearchActionSearch {
-                    query: "capybaras".to_string(),
+                status: rs::WebSearchCallStatus::Completed,
+                action: Some(rs::WebSearchToolCallAction::Search(rs::WebSearchActionSearch {
+                    query: Some("capybaras".to_string()),
+                    queries: None,
                     sources: Some(vec![]),
-                }),
+                })),
             }),
         });
 
@@ -5719,12 +6503,13 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         let siblings = upgrade_legacy_reasoning(&raw, &mut seen);
         assert_eq!(siblings.len(), 1, "exactly one sibling Reasoning emitted");
-        let ConversationItem::Reasoning(r) = &siblings[0] else {
-            panic!("expected Reasoning sibling, got {:?}", siblings[0]);
+        let Some(ConversationItem::Reasoning(r)) = siblings.first() else {
+            panic!("expected Reasoning sibling, got {siblings:?}");
         };
-        assert_eq!(r.id, "rs_00000000-0000-4000-8000-000000000001");
-        assert_eq!(r.summary.len(), 1);
-        let rs::SummaryPart::SummaryText(s) = &r.summary[0];
+        assert_eq!(r.id.as_deref(), Some("rs_00000000-0000-4000-8000-000000000001"));
+        let [rs::SummaryPart::SummaryText(s)] = r.summary.as_slice() else {
+            panic!("expected one summary text: {:?}", r.summary);
+        };
         assert_eq!(
             s.text,
             "The web search results for cats and dogs are mostly about"
@@ -5767,7 +6552,7 @@ mod tests {
         let reasoning_ids: Vec<&str> = siblings
             .iter()
             .filter_map(|s| match s {
-                ConversationItem::Reasoning(r) => Some(r.id.as_str()),
+                ConversationItem::Reasoning(r) => r.id.as_deref(),
                 _ => None,
             })
             .collect();
@@ -5936,7 +6721,10 @@ mod tests {
         // The wire JSON must emit `type` before `role` before `content`
         // With BTreeMap (no preserve_order) these would be alphabetized to content, role, type
         let input = input_items_json(&req);
-        let first_item_str = serde_json::to_string(&input[0]).unwrap();
+        let Some(first_item) = input.first() else {
+            panic!("expected input item: {input:?}");
+        };
+        let first_item_str = serde_json::to_string(first_item).unwrap();
         let type_pos = first_item_str
             .find("\"type\"")
             .expect("type field must exist");
@@ -5969,16 +6757,11 @@ mod tests {
         let summary = summarise_input(&input);
 
         assert_eq!(summary.len(), 4);
-        assert_eq!(summary[2], "reasoning:r1");
+        assert_eq!(summary.get(2).map(String::as_str), Some("reasoning:r1"));
 
         // Encrypted content absent on the wire.
-        assert!(
-            input[2].get("encrypted_content").is_none()
-                || input[2]
-                    .get("encrypted_content")
-                    .and_then(|v| v.as_str())
-                    .is_none(),
-        );
+        let enc = input.get(2).and_then(|v| v.get("encrypted_content"));
+        assert!(enc.is_none() || enc.and_then(|v| v.as_str()).is_none());
 
         // The legacy placeholder sentinel must not appear
         let body_str = serde_json::to_string(&input).unwrap();
@@ -6078,9 +6861,12 @@ mod tests {
             top_p: None,
             truncation: None,
             usage: None,
+            prompt_cache_options: None,
+            prompt_cache_diagnostics: None,
+            moderation: None,
         };
 
-        let items = response_to_conversation_items(response);
+        let items = response_to_conversation_items(response).expect("the projection succeeds for this response");
         let ConversationItem::BackendToolCall(compaction) = &items[0] else {
             panic!("compaction output must remain a raw provider item");
         };
@@ -6102,6 +6888,7 @@ mod tests {
     #[test]
     fn codex_raw_replacement_indexes_follow_flattened_assistant_items() {
         let assistant = ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: Arc::<str>::from("call_1"),
             name: "exec".to_owned(),
             arguments: Arc::<str>::from("{}"),
@@ -6480,7 +7267,7 @@ mod enc_affinity_mf6_tests {
     fn reasoning_with_ciphertext(mint_tag: Option<&str>) -> ConversationItem {
         ConversationItem::Reasoning(ReasoningItemStore {
             item: rs::ReasoningItem {
-                id: "encitem_bGl0ZWxsbTp0ZXN0".to_string(),
+                id: Some("encitem_bGl0ZWxsbTp0ZXN0".to_string()),
                 summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
                     text: "cargo-check summary".to_string(),
                 })],
@@ -6495,7 +7282,7 @@ mod enc_affinity_mf6_tests {
     fn reasoning_no_ciphertext(mint_tag: Option<&str>) -> ConversationItem {
         ConversationItem::Reasoning(ReasoningItemStore {
             item: rs::ReasoningItem {
-                id: "encitem_none".to_string(),
+                id: Some("encitem_none".to_string()),
                 summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
                     text: "summary only".to_string(),
                 })],
@@ -6588,7 +7375,7 @@ mod enc_affinity_mf6_tests {
         assert_eq!((stripped, retained, carriers), (1, 0, 0));
         if let ConversationItem::Reasoning(r) = &items[0] {
             assert!(r.item.encrypted_content.is_none());
-            assert_eq!(r.item.id, "encitem_bGl0ZWxsbTp0ZXN0", "id survives the field strip");
+            assert_eq!(r.item.id.as_deref(), Some("encitem_bGl0ZWxsbTp0ZXN0"), "id survives the field strip");
             assert_eq!(
                 r.summary.first().and_then(|p| match p {
                     rs::SummaryPart::SummaryText(t) => Some(t.text.as_str()),
@@ -6762,7 +7549,7 @@ mod enc_affinity_mf6_tests {
         let back: ConversationItem = serde_json::from_str(&json).expect("reload stamped");
         if let ConversationItem::Reasoning(r) = &back {
             assert_eq!(r.mint_tag.as_deref(), Some("East US 2"));
-            assert_eq!(r.item.id, "encitem_bGl0ZWxsbTp0ZXN0");
+            assert_eq!(r.item.id.as_deref(), Some("encitem_bGl0ZWxsbTp0ZXN0"));
             assert!(r.item.encrypted_content.is_some());
         } else {
             panic!("not a reasoning item after reload");
@@ -6780,7 +7567,7 @@ mod enc_affinity_mf6_tests {
         let back: ConversationItem = serde_json::from_str(&legacy_str).expect("legacy load");
         if let ConversationItem::Reasoning(r) = &back {
             assert_eq!(r.mint_tag, None, "legacy jsonl must deserialize to mint_tag None");
-            assert_eq!(r.item.id, "encitem_legacy");
+            assert_eq!(r.item.id.as_deref(), Some("encitem_legacy"));
         } else {
             panic!("not a reasoning item after legacy reload");
         }
@@ -6841,5 +7628,22 @@ mod enc_affinity_mf6_tests {
             usage.cache_creation_1h_input_tokens, 0,
             "responses wire has no split ⇒ 1h must be 0"
         );
+    }
+
+    #[test]
+    fn tool_exposure_defaults_immediate_and_round_trips() {
+        // Old serialized form (no `exposure` key) must deserialize as Immediate.
+        let old_json = r#"{ "name": "read_file", "description": "d", "parameters": {} }"#;
+        let spec: ToolSpec = serde_json::from_str(old_json).unwrap();
+        assert_eq!(spec.exposure, ToolExposure::Immediate);
+
+        // New form round-trips both variants.
+        let mut d = spec.clone();
+        d.exposure = ToolExposure::Deferred;
+        let v = serde_json::to_value(&d).unwrap();
+        assert_eq!(v["exposure"], "deferred");
+        let back: ToolSpec = serde_json::from_value(v).unwrap();
+        assert_eq!(back.exposure, ToolExposure::Deferred);
+        assert_eq!(serde_json::to_value(back.exposure).unwrap(), "deferred");
     }
 }

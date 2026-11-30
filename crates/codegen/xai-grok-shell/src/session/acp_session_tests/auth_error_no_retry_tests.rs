@@ -1,5 +1,6 @@
 use super::support::*;
 use super::*;
+use crate::session::SwitchContextWindow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::mpsc;
@@ -193,9 +194,15 @@ async fn no_emit_when_auth_manager_is_none() {
         .run_until(async {
             let (actor, _rx) = make_actor_with_auth_manager(None).await;
             xai_grok_login::attribution::reset_test_emit_count();
+            let mut request_binding = actor
+                .chat_state_handle
+                .capture_transport_binding()
+                .await
+                .expect("simulated originating request has a binding");
             let _ = actor
                 .handle_sampling_failure(
                     auth_error(),
+                    &mut request_binding,
                     0,
                     transient_state(0, true),
                     false,
@@ -226,9 +233,15 @@ async fn no_recovery_without_auth_manager() {
             )
             .await;
             xai_grok_login::attribution::reset_test_emit_count();
+            let mut request_binding = actor
+                .chat_state_handle
+                .capture_transport_binding()
+                .await
+                .expect("simulated originating request has a binding");
             let result = actor
                 .handle_sampling_failure(
                     auth_error(),
+                    &mut request_binding,
                     0,
                     transient_state(0, true),
                     false,
@@ -261,9 +274,15 @@ async fn sampler_401_recovery_returns_refresh_and_retry() {
                 });
             let (_dir, am) = auth_manager_with_refresher(refresher);
             let (actor, _rx) = make_actor_with_auth_manager(Some(am)).await;
+            let mut request_binding = actor
+                .chat_state_handle
+                .capture_transport_binding()
+                .await
+                .expect("simulated originating request has a binding");
             let result = actor
                 .handle_sampling_failure(
                     auth_error(),
+                    &mut request_binding,
                     0,
                     transient_state(0, true),
                     false,
@@ -300,9 +319,15 @@ async fn credential_less_401_with_deferred_refresh_parks_on_uncharged_resubmit()
                 });
             let (_dir, am) = auth_manager_with_refresher(refresher);
             let (actor, _rx) = make_actor_with_auth_manager(Some(am)).await;
+            let mut request_binding = actor
+                .chat_state_handle
+                .capture_transport_binding()
+                .await
+                .expect("simulated originating request has a binding");
             let result = actor
                 .handle_sampling_failure(
                     auth_error_with_credential(xai_grok_sampling_types::SentCredential::Missing),
+                    &mut request_binding,
                     0,
                     transient_state(0, true),
                     false,
@@ -340,9 +365,15 @@ async fn parked_credential_less_401_reparks_without_recovery_dispatch() {
                 });
             let (_dir, am) = auth_manager_with_refresher(refresher);
             let (actor, _rx) = make_actor_with_auth_manager(Some(am)).await;
+            let mut request_binding = actor
+                .chat_state_handle
+                .capture_transport_binding()
+                .await
+                .expect("simulated originating request has a binding");
             let result = actor
                 .handle_sampling_failure(
                     auth_error_with_credential(xai_grok_sampling_types::SentCredential::Missing),
+                    &mut request_binding,
                     0,
                     transient_state(0, true),
                     false,
@@ -394,8 +425,20 @@ async fn mid_salvage_credential_less_401_still_parks() {
                     }),
                     ..auth_error_with_credential(xai_grok_sampling_types::SentCredential::Missing)
                 };
+                let mut request_binding = actor
+                    .chat_state_handle
+                    .capture_transport_binding()
+                    .await
+                    .expect("simulated originating request has a binding");
                 let result = actor
-                    .handle_sampling_failure(error, 0, transient_state(0, true), true, park)
+                    .handle_sampling_failure(
+                        error,
+                        &mut request_binding,
+                        0,
+                        transient_state(0, true),
+                        true,
+                        park,
+                    )
                     .await;
                 assert!(
                     matches!(
@@ -434,9 +477,15 @@ async fn credentialed_401_with_deferred_refresh_stays_terminal() {
                     });
                 let (_dir, am) = auth_manager_with_refresher(refresher);
                 let (actor, _rx) = make_actor_with_auth_manager(Some(am)).await;
+                let mut request_binding = actor
+                    .chat_state_handle
+                    .capture_transport_binding()
+                    .await
+                    .expect("simulated originating request has a binding");
                 let result = actor
                     .handle_sampling_failure(
                         auth_error_with_credential(credential),
+                        &mut request_binding,
                         0,
                         transient_state(0, true),
                         false,
@@ -467,9 +516,15 @@ async fn credential_less_401_with_park_kill_switch_stays_terminal() {
             let (mut actor, _rx) = make_actor_parts_with_auth_manager(Some(am)).await;
             actor.uncharged_401_park_enabled = false;
             let actor = Arc::new(actor);
+            let mut request_binding = actor
+                .chat_state_handle
+                .capture_transport_binding()
+                .await
+                .expect("simulated originating request has a binding");
             let result = actor
                 .handle_sampling_failure(
                     auth_error_with_credential(xai_grok_sampling_types::SentCredential::Missing),
+                    &mut request_binding,
                     0,
                     transient_state(0, true),
                     false,
@@ -511,9 +566,15 @@ async fn credential_less_401_with_provider_authority_stays_terminal() {
                 called: Arc::new(AtomicBool::new(false)),
             }));
             let (actor, _rx) = make_actor_with_auth_manager(Some(am)).await;
+            let mut request_binding = actor
+                .chat_state_handle
+                .capture_transport_binding()
+                .await
+                .expect("simulated originating request has a binding");
             let result = actor
                 .handle_sampling_failure(
                     auth_error_with_credential(xai_grok_sampling_types::SentCredential::Missing),
+                    &mut request_binding,
                     0,
                     transient_state(0, true),
                     false,
@@ -546,9 +607,15 @@ async fn credential_less_401_with_permanent_failure_stays_terminal() {
                 xai_grok_login::error::RefreshTokenFailedReason::RefreshTokenRejected.into(),
             );
             let (actor, _rx) = make_actor_with_auth_manager(Some(am)).await;
+            let mut request_binding = actor
+                .chat_state_handle
+                .capture_transport_binding()
+                .await
+                .expect("simulated originating request has a binding");
             let result = actor
                 .handle_sampling_failure(
                     auth_error_with_credential(xai_grok_sampling_types::SentCredential::Missing),
+                    &mut request_binding,
                     0,
                     transient_state(0, true),
                     false,
@@ -585,9 +652,15 @@ async fn sampler_401_with_api_key_auth_skips_refresh_and_surfaces_error() {
             )
             .await;
 
+            let mut request_binding = actor
+                .chat_state_handle
+                .capture_transport_binding()
+                .await
+                .expect("simulated originating request has a binding");
             let result = actor
                 .handle_sampling_failure(
                     auth_error(),
+                    &mut request_binding,
                     0,
                     transient_state(0, true),
                     false,
@@ -908,9 +981,15 @@ async fn legacy_auth_hint_on_404_model_not_found() {
             });
 
             let (actor, _rx) = make_actor_with_auth_manager(Some(am)).await;
+            let mut request_binding = actor
+                .chat_state_handle
+                .capture_transport_binding()
+                .await
+                .expect("simulated originating request has a binding");
             let result = actor
                 .handle_sampling_failure(
                     model_not_found_error(),
+                    &mut request_binding,
                     0,
                     transient_state(0, true),
                     false,
@@ -988,9 +1067,15 @@ async fn legacy_auth_hint_on_401_unauthorized() {
             });
 
             let (actor, _rx) = make_actor_with_auth_manager(Some(am)).await;
+            let mut request_binding = actor
+                .chat_state_handle
+                .capture_transport_binding()
+                .await
+                .expect("simulated originating request has a binding");
             let result = actor
                 .handle_sampling_failure(
                     unauthorized_401_error(),
+                    &mut request_binding,
                     0,
                     transient_state(0, true),
                     false,
@@ -1046,9 +1131,15 @@ async fn no_legacy_hint_on_401_for_oidc_auth() {
             });
 
             let (actor, _rx) = make_actor_with_auth_manager(Some(am)).await;
+            let mut request_binding = actor
+                .chat_state_handle
+                .capture_transport_binding()
+                .await
+                .expect("simulated originating request has a binding");
             let result = actor
                 .handle_sampling_failure(
                     unauthorized_401_error(),
+                    &mut request_binding,
                     0,
                     transient_state(0, true),
                     false,
@@ -1094,9 +1185,15 @@ async fn no_legacy_hint_for_oidc_auth() {
             });
 
             let (actor, _rx) = make_actor_with_auth_manager(Some(am)).await;
+            let mut request_binding = actor
+                .chat_state_handle
+                .capture_transport_binding()
+                .await
+                .expect("simulated originating request has a binding");
             let result = actor
                 .handle_sampling_failure(
                     model_not_found_error(),
+                    &mut request_binding,
                     0,
                     transient_state(0, true),
                     false,
@@ -1171,9 +1268,15 @@ async fn sampler_401_session_method_with_stale_api_key_auth_type_still_recovers(
             )
             .await;
 
+            let mut request_binding = actor
+                .chat_state_handle
+                .capture_transport_binding()
+                .await
+                .expect("simulated originating request has a binding");
             let result = actor
                 .handle_sampling_failure(
                     auth_error(),
+                    &mut request_binding,
                     0,
                     transient_state(0, true),
                     false,
@@ -1216,9 +1319,15 @@ async fn sampler_401_oidc_method_with_stale_api_key_auth_type_still_recovers() {
             )
             .await;
 
+            let mut request_binding = actor
+                .chat_state_handle
+                .capture_transport_binding()
+                .await
+                .expect("simulated originating request has a binding");
             let result = actor
                 .handle_sampling_failure(
                     auth_error(),
+                    &mut request_binding,
                     0,
                     transient_state(0, true),
                     false,
@@ -1536,7 +1645,7 @@ async fn model_switch_preserves_existing_conversation_group() {
             let mut incoming = actor.reconstruct_full_config().await;
             incoming.conversation_group_id = None;
             actor
-                .handle_set_session_model(incoming, false, false, false, true, 85)
+                .handle_set_session_model(config_only_model_switch(incoming))
                 .await
                 .expect("model switch succeeds");
 
@@ -1594,53 +1703,14 @@ async fn set_session_model_invalidates_byok_memo_for_same_model_id() {
             let cfg = xai_grok_sampler::SamplerConfig {
                 api_key: Some("byok-key".to_string()),
                 base_url: "https://third-party.example/v1".to_string(),
-                mtls_cert_dir: None,
                 model: model.clone(),
-                max_completion_tokens: None,
-                temperature: None,
-                top_p: None,
-                api_backend: crate::sampling::ApiBackend::ChatCompletions,
-                auth_scheme: Default::default(),
-                extra_headers: Default::default(),
-                extra_response_includes: Vec::new(),
-                query_params: Default::default(),
-                env_http_headers: Default::default(),
                 context_window: 256_000,
-                client_version: None,
-                force_http1: false,
                 max_retries: Some(6),
                 rate_limit_retry_threshold: Some(4),
-                stream_tool_calls: false,
-                idle_timeout_secs: None,
-                client_identifier: None,
-                reasoning_effort: None,
-                model_family: None,
-                strict_responses_input: false,
-                normalize_content_types: false,
-                ultra_wire_effort: None,
-                deployment_id: None,
-                user_id: None,
-                conversation_group_id: None,
-                origin_client: None,
-                attribution_callback: None,
-                bearer_resolver: None,
-                supports_backend_search: false,
-                compactions_remaining: None,
-                compaction_at_tokens: None,
-                doom_loop_recovery: None,
-                header_injector: None,
-             cache_ttl: None,
-             thinking_replay: None,
-             top_k: None,
-             stop_sequences: None,
-             disable_parallel_tool_use: None,
-             tool_cache_breakpoint: None,
-             server_tools: None,
-             mcp_servers: None,
-             mcp_toolset_server: None,
-             };
+                ..Default::default()
+            };
             let _ = actor
-                .handle_set_session_model(cfg, false, false, false, true, 85)
+                .handle_set_session_model(config_only_model_switch(cfg))
                 .await;
 
             let expected_max_retries = xai_grok_sampler::resolve_max_retries(Some(6));
@@ -1713,53 +1783,12 @@ async fn switch_to_first_party_model_drops_minted_provider_token() {
             let cfg = xai_grok_sampler::SamplerConfig {
                 api_key: Some("session-jwt".to_string()),
                 base_url: "https://api.x.ai/v1".to_string(),
-                mtls_cert_dir: None,
                 model,
-                max_completion_tokens: None,
-                temperature: None,
-                top_p: None,
-                api_backend: crate::sampling::ApiBackend::ChatCompletions,
-                auth_scheme: Default::default(),
-                extra_headers: Default::default(),
-                extra_response_includes: Vec::new(),
-                query_params: Default::default(),
-                env_http_headers: Default::default(),
                 context_window: 256_000,
-                client_version: None,
-                force_http1: false,
-                max_retries: None,
-                rate_limit_retry_threshold: None,
-                stream_tool_calls: false,
-                idle_timeout_secs: None,
-                client_identifier: None,
-                reasoning_effort: None,
-                model_family: None,
-                strict_responses_input: false,
-                normalize_content_types: false,
-                ultra_wire_effort: None,
-                deployment_id: None,
-                user_id: None,
-                conversation_group_id: None,
-                origin_client: None,
-                attribution_callback: None,
-                bearer_resolver: None,
-                supports_backend_search: false,
-                compactions_remaining: None,
-                compaction_at_tokens: None,
-                doom_loop_recovery: None,
-                header_injector: None,
-             cache_ttl: None,
-             thinking_replay: None,
-             top_k: None,
-             stop_sequences: None,
-             disable_parallel_tool_use: None,
-             tool_cache_breakpoint: None,
-             server_tools: None,
-             mcp_servers: None,
-             mcp_toolset_server: None,
-             };
+                ..Default::default()
+            };
             let _ = actor
-                .handle_set_session_model(cfg, false, false, false, true, 85)
+                .handle_set_session_model(config_only_model_switch(cfg))
                 .await;
 
             let creds = actor.chat_state_handle.get_credentials().await;
@@ -1774,6 +1803,23 @@ async fn switch_to_first_party_model_drops_minted_provider_token() {
 }
 
 /// Arm 4c: a 401 on a provider-backed model re-mints once and resubmits.
+/// A model switch that changes only the sampler config; everything else stays at the test default.
+fn config_only_model_switch(
+    sampling_config: xai_grok_sampler::SamplerConfig,
+) -> crate::session::SessionModelSwitch {
+    crate::session::SessionModelSwitch {
+        sampling_config,
+        use_concise: false,
+        is_family_switch: false,
+        apply_prompt_override: false,
+        skip_prompt_rewrite: true,
+        auto_compact_threshold_percent: 85,
+        system_prompt_label: xai_grok_agent::DEFAULT_SYSTEM_PROMPT_LABEL.to_owned(),
+        context_window_selection: SwitchContextWindow::Set(None),
+        supported_context_windows: Vec::new(),
+    }
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn sampler_401_on_provider_model_remints_and_resubmits() {
     let local = tokio::task::LocalSet::new();
@@ -1793,9 +1839,15 @@ async fn sampler_401_on_provider_model_remints_and_resubmits() {
                 std::time::Duration::from_secs(60),
             );
 
+            let mut request_binding = actor
+                .chat_state_handle
+                .capture_transport_binding()
+                .await
+                .expect("simulated originating request has a binding");
             let result = actor
                 .handle_sampling_failure(
                     auth_error(),
+                    &mut request_binding,
                     0,
                     transient_state(0, true),
                     false,
@@ -1843,9 +1895,15 @@ async fn sampler_non_auth_kind_401_on_provider_model_still_recovers() {
 
             let mut error = auth_error();
             error.kind = xai_grok_sampler::SamplingErrorKind::Api;
+            let mut request_binding = actor
+                .chat_state_handle
+                .capture_transport_binding()
+                .await
+                .expect("simulated originating request has a binding");
             let result = actor
                 .handle_sampling_failure(
                     error,
+                    &mut request_binding,
                     0,
                     transient_state(0, true),
                     false,
@@ -1885,9 +1943,15 @@ async fn sampler_401_with_no_key_on_provider_model_mints_and_resubmits() {
             actor.chat_state_handle.update_credentials(creds);
             seed_provider_memo(&actor, provider).await;
 
+            let mut request_binding = actor
+                .chat_state_handle
+                .capture_transport_binding()
+                .await
+                .expect("simulated originating request has a binding");
             let result = actor
                 .handle_sampling_failure(
                     auth_error(),
+                    &mut request_binding,
                     0,
                     transient_state(0, true),
                     false,
@@ -1938,9 +2002,15 @@ async fn sampler_401_on_provider_model_never_refreshes_session() {
                 std::time::Duration::from_secs(60),
             );
 
+            let mut request_binding = actor
+                .chat_state_handle
+                .capture_transport_binding()
+                .await
+                .expect("simulated originating request has a binding");
             let result = actor
                 .handle_sampling_failure(
                     auth_error(),
+                    &mut request_binding,
                     0,
                     transient_state(0, true),
                     false,
@@ -2027,9 +2097,15 @@ async fn sampler_401_on_fresh_provider_token_surfaces_error() {
             .await;
             seed_provider_memo(&actor, provider).await;
 
+            let mut request_binding = actor
+                .chat_state_handle
+                .capture_transport_binding()
+                .await
+                .expect("simulated originating request has a binding");
             let result = actor
                 .handle_sampling_failure(
                     auth_error(),
+                    &mut request_binding,
                     0,
                     transient_state(0, true),
                     false,

@@ -69,7 +69,9 @@ async fn create_test_actor(
             env_http_headers: Default::default(),
             context_window: std::num::NonZeroU64::new(context_window)
                 .expect("test context_window must be non-zero"),
+            max_request_bytes: None,
             reasoning_effort: None,
+            reasoning_summary: None,
             ultra_wire_effort: None,
             stream_tool_calls: None,
             cache_ttl: None,
@@ -78,6 +80,7 @@ async fn create_test_actor(
             stop_sequences: None,
             disable_parallel_tool_use: None,
             tool_cache_breakpoint: None,
+            supports_search_tool: false,
             server_tools: None,
             mcp_servers: None,
             mcp_toolset_server: None,
@@ -89,8 +92,6 @@ async fn create_test_actor(
     chat_state_handle.record_token_usage(total_tokens);
     SessionActor {
         pending_native_agent_messages: Default::default(),
-        repo_status_prefetch: crate::session::repo_status_prefix::RepoStatusPrefetchState::default(
-        ),
         transient_retry_enabled: true,
         transient_retries_prompt_total: std::cell::Cell::new(0),
         transient_episode_start: std::cell::Cell::new(None),
@@ -143,6 +144,7 @@ async fn create_test_actor(
             threshold_percent: std::cell::Cell::new(threshold_percent),
             force_compact: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             context_window_override: None,
+            context_window_selection: Default::default(),
             count: std::sync::atomic::AtomicU64::new(0),
             auto_compact_suppressed: std::sync::atomic::AtomicU8::new(0),
             previous_model: std::cell::Cell::new(None),
@@ -153,11 +155,25 @@ async fn create_test_actor(
             prefix_released: std::sync::atomic::AtomicBool::new(false),
             cancel: Default::default(),
         },
+        long_reasoning_reminder: crate::session::long_reasoning_reminder::LongReasoningReminder {
+            enabled: false,
+            tokens: crate::session::long_reasoning_reminder::DEFAULT_TOKENS,
+            delay: crate::session::long_reasoning_reminder::DEFAULT_DELAY,
+        },
+        long_reasoning_turn_state: Default::default(),
         memory: crate::session::memory_state::SessionMemory {
             configured_mode: None,
+            v2_config: Default::default(),
             configured_storage: None,
+            process_disabled: false,
+            config_opt_out: false,
+            v2_legacy_carryover: false,
+            prompt_sync_pending: std::sync::atomic::AtomicBool::new(false),
             flush_config: crate::config::MemoryFlushConfig::default(),
-            is_flushing: std::sync::atomic::AtomicBool::new(false),
+            is_flushing: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            capture_worker: std::cell::RefCell::new(None),
+            dream_workers: crate::session::memory_state::V2DreamWorkers::default(),
+            last_capture_failure: std::cell::RefCell::new(None),
             last_flush_compaction: std::sync::atomic::AtomicU64::new(0),
             storage: std::cell::RefCell::new(None),
             save_on_end: true,
@@ -177,6 +193,7 @@ async fn create_test_actor(
             dream_count: std::sync::atomic::AtomicU64::new(0),
             dream_success_count: std::sync::atomic::AtomicU64::new(0),
             dream_error_count: std::sync::atomic::AtomicU64::new(0),
+            token_totals: Default::default(),
         },
         session_start: std::time::Instant::now(),
         inference_idle_timeout: Duration::from_secs(300),
@@ -244,7 +261,7 @@ async fn create_test_actor(
         pending_classifier_completions: parking_lot::Mutex::new(std::collections::VecDeque::new()),
         goal_classifier_in_flight: std::sync::atomic::AtomicBool::new(false),
         managed_mcp_handle: Default::default(),
-        initial_client_mcp_servers: vec![],
+        initial_client_mcp_servers: std::cell::RefCell::new(vec![]),
         tool_metadata_snapshot: Arc::new(std::sync::Mutex::new(Default::default())),
         mcp_announcements: Default::default(),
         mcp_reminder_mode: McpReminderMode::Delta,
@@ -271,7 +288,7 @@ async fn create_test_actor(
         turn_end_tx: Default::default(),
         client_hooks: Default::default(),
         hook_resolved_workspace_root: String::new(),
-        vcs_kind: xai_grok_workspace::session::git::VcsKind::Git,
+        vcs_root: None,
         hook_load_errors: std::cell::RefCell::new(Vec::new()),
         plugin_registry: std::cell::RefCell::new(None),
         plugin_registry_handle: None,
@@ -329,9 +346,8 @@ async fn session_model_slot_tracks_set_session_model() {
         .run_until(async {
             let (gateway_tx, _gateway_rx) = mpsc::unbounded_channel();
             let (persistence_tx, _persistence_rx) = mpsc::unbounded_channel();
-            let actor = Arc::new(
-                create_test_actor(50_000, 100_000, 85, gateway_tx, persistence_tx).await,
-            );
+            let actor =
+                Arc::new(create_test_actor(50_000, 100_000, 85, gateway_tx, persistence_tx).await);
 
             // (2) Spawn-model seed: the slot holds the session model at
             // construction time (the spawn.rs:1121 pass-through).
@@ -362,7 +378,10 @@ async fn session_model_slot_tracks_set_session_model() {
             let mut incoming = actor.reconstruct_full_config().await;
             incoming.model = "switched-model".to_string();
             actor
-                .handle_set_session_model(incoming, false, false, false, true, 85)
+                .handle_set_session_model(crate::session::SessionModelSwitch {
+                    skip_prompt_rewrite: true,
+                    ..test_model_switch(incoming)
+                })
                 .await
                 .expect("model switch succeeds");
             assert_eq!(
@@ -380,7 +399,10 @@ async fn session_model_slot_tracks_set_session_model() {
             let mut back = actor.reconstruct_full_config().await;
             back.model = session_model.clone();
             actor
-                .handle_set_session_model(back, false, false, false, true, 85)
+                .handle_set_session_model(crate::session::SessionModelSwitch {
+                    skip_prompt_rewrite: true,
+                    ..test_model_switch(back)
+                })
                 .await
                 .expect("reverse model switch succeeds");
             assert_eq!(

@@ -1,8 +1,29 @@
 use super::*;
 use xai_grok_sampling_types::{ContentPart, SyntheticReason};
 
+fn nth<T>(xs: &[T], i: usize) -> &T {
+    let Some(x) = xs.get(i) else {
+        panic!("expected item {i}, got {} items", xs.len());
+    };
+    x
+}
+
+fn first_part<T>(content: &Option<Vec<T>>) -> &T {
+    let Some(part) = content.as_ref().and_then(|c| c.first()) else {
+        panic!("expected a content part");
+    };
+    part
+}
+
 fn armed() -> FailedResponseCapture {
     FailedResponseCapture::armed()
+}
+
+/// The text of a `ReasoningItemContent` (0.42.1 wraps reasoning content in a tagged item).
+fn content_text(part: &rs::ReasoningItemContent) -> &str {
+    match part {
+        rs::ReasoningItemContent::ReasoningText(t) => &t.text,
+    }
 }
 
 /// A capture that has seen a terminal `output` list, the way the Responses stream records one.
@@ -24,6 +45,7 @@ fn message_item(id: &str, text: &str) -> rs::OutputItem {
         id: id.into(),
         role: rs::AssistantRole::Assistant,
         status: rs::OutputStatus::Completed,
+        phase: None,
     })
 }
 
@@ -34,12 +56,15 @@ fn function_call_item(call_id: &str) -> rs::OutputItem {
         id: Some(call_id.into()),
         name: "read_file".into(),
         status: Some(rs::OutputStatus::Completed),
+        namespace: None,
+        caller: None,
+        r#async: None,
     })
 }
 
 fn reasoning_item(id: &str, content: Option<&str>, summary: Option<&str>) -> rs::ReasoningItem {
     rs::ReasoningItem {
-        id: id.into(),
+        id: Some(id.into()),
         summary: summary
             .map(|text| {
                 vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
@@ -47,7 +72,9 @@ fn reasoning_item(id: &str, content: Option<&str>, summary: Option<&str>) -> rs:
                 })]
             })
             .unwrap_or_default(),
-        content: content.map(|text| vec![rs::ReasoningTextContent { text: text.into() }]),
+        content: content.map(|text| vec![rs::ReasoningItemContent::ReasoningText(rs::ReasoningTextContent {
+            text: text.into(),
+        })]),
         encrypted_content: None,
         status: None,
     }
@@ -65,15 +92,13 @@ fn done_values_replace_deltas_without_duplication() {
 
     let items = capture.take_items();
     assert_eq!(items.len(), 2);
-    let ConversationItem::Reasoning(reasoning) = &items[0] else {
+    let ConversationItem::Reasoning(reasoning) = nth(&items, 0) else {
         panic!("expected reasoning item");
     };
-    assert_eq!(reasoning.id, "reasoning-1");
-    assert_eq!(
-        reasoning.content.as_ref().unwrap()[0].text,
-        "full reasoning"
-    );
-    let ConversationItem::Assistant(assistant) = &items[1] else {
+    assert_eq!(reasoning.id.as_deref(), Some("reasoning-1"));
+    // merge: tagged ReasoningItemContent — first_part (main) plus content_text (branch)
+    assert_eq!(content_text(first_part(&reasoning.content)), "full reasoning");
+    let ConversationItem::Assistant(assistant) = nth(&items, 1) else {
         panic!("expected assistant item");
     };
     assert_eq!(assistant.content.as_ref(), "full answer");
@@ -86,10 +111,10 @@ fn summary_is_used_when_raw_reasoning_is_absent() {
     capture.record_reasoning_summary_done(0, 0, "reasoning-1".into(), "full summary".into());
 
     let items = capture.take_items();
-    let ConversationItem::Reasoning(reasoning) = &items[0] else {
+    let ConversationItem::Reasoning(reasoning) = nth(&items, 0) else {
         panic!("expected reasoning item");
     };
-    assert_eq!(reasoning.content.as_ref().unwrap()[0].text, "full summary");
+    assert_eq!(content_text(first_part(&reasoning.content)), "full summary");
 }
 
 /// A raw reasoning event that carries no text must not displace the summary: the retry would otherwise lose the thought it exists to replay.
@@ -101,10 +126,10 @@ fn an_empty_raw_reasoning_event_keeps_the_summary() {
     capture.record_reasoning_delta(0, 0, "reasoning-1".into(), "");
 
     let items = capture.take_items();
-    let ConversationItem::Reasoning(reasoning) = &items[0] else {
+    let ConversationItem::Reasoning(reasoning) = nth(&items, 0) else {
         panic!("expected the summary to survive");
     };
-    assert_eq!(reasoning.content.as_ref().unwrap()[0].text, "the summary");
+    assert_eq!(content_text(first_part(&reasoning.content)), "the summary");
 }
 
 /// Same when the summary already spent the reasoning budget: the raw event records nothing, so the summary stays the recovery context.
@@ -120,10 +145,10 @@ fn a_budget_spent_raw_event_keeps_the_summary() {
     capture.record_reasoning_delta(0, 0, "reasoning-1".into(), "raw text past the cap");
 
     let items = capture.take_items();
-    let ConversationItem::Reasoning(reasoning) = &items[0] else {
+    let ConversationItem::Reasoning(reasoning) = nth(&items, 0) else {
         panic!("expected the summary to survive");
     };
-    let text = &reasoning.content.as_ref().unwrap()[0].text;
+    let text = content_text(first_part(&reasoning.content));
     assert!(
         text.starts_with("summary "),
         "the summary is replayed: {text:.40}"
@@ -142,10 +167,10 @@ fn a_raw_delta_with_no_room_left_records_nothing() {
 
     let items = capture.take_items();
     assert_eq!(items.len(), 1);
-    let ConversationItem::Reasoning(reasoning) = &items[0] else {
+    let ConversationItem::Reasoning(reasoning) = nth(&items, 0) else {
         panic!("expected the summary to survive");
     };
-    assert_eq!(reasoning.content.as_ref().unwrap()[0].text, summary);
+    assert_eq!(content_text(first_part(&reasoning.content)), summary);
 }
 
 /// A disarmed capture (every stream that is not an armed recovery attempt) records nothing at all.
@@ -172,7 +197,7 @@ fn terminal_recovery_keeps_a_tool_free_turn() {
 
     let items = capture.take_items();
     assert_eq!(items.len(), 2);
-    let ConversationItem::Assistant(assistant) = &items[1] else {
+    let ConversationItem::Assistant(assistant) = nth(&items, 1) else {
         panic!("expected assistant item");
     };
     assert_eq!(assistant.content.as_ref(), "failed output");
@@ -251,17 +276,20 @@ fn terminal_recovery_merges_streamed_reasoning_into_the_final_item() {
 
     let items = capture.take_items();
     assert_eq!(items.len(), 3);
-    let ConversationItem::Reasoning(merged) = &items[0] else {
+    let ConversationItem::Reasoning(merged) = nth(&items, 0) else {
         panic!("expected reasoning item");
     };
-    assert_eq!(merged.content.as_ref().unwrap()[0].text, "raw reasoning");
+    assert_eq!(content_text(first_part(&merged.content)), "raw reasoning");
     assert_eq!(merged.encrypted_content.as_deref(), Some("cipher-1"));
-    let rs::SummaryPart::SummaryText(summary) = &merged.summary[0];
+    let Some(part) = merged.summary.first() else {
+        panic!("expected a summary part");
+    };
+    let rs::SummaryPart::SummaryText(summary) = part;
     assert_eq!(summary.text, "summary only");
-    let ConversationItem::Reasoning(sibling) = &items[1] else {
+    let ConversationItem::Reasoning(sibling) = nth(&items, 1) else {
         panic!("expected the unstreamed sibling to survive");
     };
-    assert_eq!(sibling.content.as_ref().unwrap()[0].text, "unstreamed");
+    assert_eq!(content_text(first_part(&sibling.content)), "unstreamed");
 }
 
 /// The opaque encrypted blob is charged to the replay budget.
@@ -278,11 +306,11 @@ fn an_oversized_encrypted_blob_is_dropped() {
     ]);
 
     let items = capture.take_items();
-    let ConversationItem::Reasoning(kept) = &items[0] else {
+    let ConversationItem::Reasoning(kept) = nth(&items, 0) else {
         panic!("expected reasoning item");
     };
     assert!(kept.encrypted_content.is_some(), "a blob that fits is kept");
-    let ConversationItem::Reasoning(trimmed) = &items[1] else {
+    let ConversationItem::Reasoning(trimmed) = nth(&items, 1) else {
         panic!("expected reasoning item");
     };
     assert!(
@@ -290,7 +318,7 @@ fn an_oversized_encrypted_blob_is_dropped() {
         "the oversized blob is dropped"
     );
     assert_eq!(
-        trimmed.content.as_ref().unwrap()[0].text,
+        content_text(first_part(&trimmed.content)),
         "another thought",
         "dropping the blob does not cost the readable thought"
     );
@@ -309,18 +337,19 @@ fn streamed_reasoning_the_wire_never_completed_replays_last() {
 
     let items = capture.take_items();
     assert_eq!(items.len(), 3, "completed items first, then the cut item");
-    let ConversationItem::Reasoning(first) = &items[0] else {
+    let ConversationItem::Reasoning(first) = nth(&items, 0) else {
         panic!("the wire order is preserved");
     };
-    assert_eq!(first.id, "reasoning-1");
-    let ConversationItem::Assistant(assistant) = &items[1] else {
+    // merge: id is Option<String>; index with nth from main
+    assert_eq!(first.id.as_deref(), Some("reasoning-1"));
+    let ConversationItem::Assistant(assistant) = nth(&items, 1) else {
         panic!("expected assistant item");
     };
     assert_eq!(assistant.content.as_ref(), "the answer");
-    let ConversationItem::Reasoning(cut) = &items[2] else {
+    let ConversationItem::Reasoning(cut) = nth(&items, 2) else {
         panic!("expected the uncompleted item from the deltas");
     };
-    assert_eq!(cut.id, "reasoning-late");
+    assert_eq!(cut.id.as_deref(), Some("reasoning-late"));
 }
 
 /// A compaction item is opaque Responses state the retry cannot carry.
@@ -370,10 +399,10 @@ fn a_terminal_turn_does_not_gain_items_from_the_deltas() {
 
     let items = capture.take_items();
     assert_eq!(items.len(), 2, "no item the wire left out: {items:?}");
-    let ConversationItem::Reasoning(reasoning) = &items[0] else {
+    let ConversationItem::Reasoning(reasoning) = nth(&items, 0) else {
         panic!("expected reasoning item");
     };
-    assert_eq!(reasoning.id, "reasoning-final");
+    assert_eq!(reasoning.id.as_deref(), Some("reasoning-final"));
 }
 
 /// A final item that carried its own content keeps it: the capture only fills gaps, it never overwrites the authoritative turn.
@@ -388,13 +417,10 @@ fn terminal_content_wins_over_streamed_text() {
     ))]);
 
     let items = capture.take_items();
-    let ConversationItem::Reasoning(reasoning) = &items[0] else {
+    let ConversationItem::Reasoning(reasoning) = nth(&items, 0) else {
         panic!("expected reasoning item");
     };
-    assert_eq!(
-        reasoning.content.as_ref().unwrap()[0].text,
-        "final reasoning"
-    );
+    assert_eq!(content_text(first_part(&reasoning.content)), "final reasoning");
 }
 
 /// A runaway thought is capped and marked, so repeated recovery attempts cannot inflate the retry prompt without bound.
@@ -408,13 +434,13 @@ fn a_runaway_thought_is_capped_without_eliding_the_answer() {
 
     let items = capture.take_items();
     assert_eq!(items.len(), 2, "the answer survives the capped thought");
-    let ConversationItem::Reasoning(reasoning) = &items[0] else {
+    let ConversationItem::Reasoning(reasoning) = nth(&items, 0) else {
         panic!("expected reasoning item");
     };
-    let text = &reasoning.content.as_ref().unwrap()[0].text;
+    let text = content_text(first_part(&reasoning.content));
     assert!(text.ends_with(TRUNCATION_MARKER), "truncation is marked");
     assert!(text.len() <= MAX_RECOVERY_REASONING_BYTES + TRUNCATION_MARKER.len());
-    let ConversationItem::Assistant(assistant) = &items[1] else {
+    let ConversationItem::Assistant(assistant) = nth(&items, 1) else {
         panic!("expected assistant item");
     };
     assert_eq!(assistant.content.as_ref(), "an answer past the thinking");
@@ -432,7 +458,7 @@ fn a_runaway_answer_is_capped_and_marked() {
     );
 
     let items = capture.take_items();
-    let ConversationItem::Assistant(assistant) = &items[0] else {
+    let ConversationItem::Assistant(assistant) = nth(&items, 0) else {
         panic!("expected assistant item");
     };
     assert!(assistant.content.ends_with(TRUNCATION_MARKER));
@@ -457,7 +483,7 @@ fn a_runaway_terminal_turn_is_capped_per_channel() {
                 reasoning
                     .content
                     .as_ref()
-                    .map_or(0, |parts| parts.iter().map(|part| part.text.len()).sum()),
+                    .map_or(0, |parts| parts.iter().map(|part| content_text(part).len()).sum()),
             ),
             _ => None,
         })
@@ -483,13 +509,10 @@ fn append_recovery_context_uses_synthetic_user_reminder() {
     );
 
     assert_eq!(request.items.len(), 2);
-    let ConversationItem::User(reminder) = &request.items[1] else {
+    let ConversationItem::User(reminder) = nth(&request.items, 1) else {
         panic!("expected user-role reminder");
     };
-    assert_eq!(
-        reminder.synthetic_reason,
-        Some(SyntheticReason::SystemReminder)
-    );
+    assert_eq!(reminder.synthetic_reason, SyntheticReason::SystemReminder);
     let [ContentPart::Text { text }] = reminder.content.as_slice() else {
         panic!("expected one text part");
     };

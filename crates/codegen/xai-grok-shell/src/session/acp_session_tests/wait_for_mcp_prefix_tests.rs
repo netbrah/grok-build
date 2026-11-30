@@ -22,7 +22,7 @@ async fn prepare(a: &SessionActor, id: &str, tool: &str) -> Result<PreparedToolC
         function: crate::sampling::types::ToolCallFunction::new(tool, "{}".to_string()),
     };
     let mut deferred = Vec::new();
-    a.prepare_tool_call(call, &mut deferred)
+    a.prepare_tool_call(call, &mut deferred, None)
         .await
         .expect("prepare")
 }
@@ -227,11 +227,11 @@ async fn progressive_body() {
     assert!(!wedged.chat_state_handle.get_conversation().await.is_empty());
 
     // A zero-turn rebuild rebuilds the prefix through the same policy, so a delivery-tools session still holds the wait.
-    let (_, rebuild_wait) =
-        timed(wedged.handle_rebuild_agent_for_definition(
-            xai_grok_agent::AgentDefinition::default_grok_build(),
-        ))
-        .await;
+    let (_, rebuild_wait) = timed(wedged.handle_rebuild_agent_for_definition(
+        xai_grok_agent::AgentDefinition::default_grok_build(),
+        xai_grok_agent::DEFAULT_SYSTEM_PROMPT_LABEL.to_owned(),
+    ))
+    .await;
     assert!(
         rebuild_wait >= DELIVERY_TOOLS_DEFAULT_PREFIX_WAIT,
         "the rebuilt prefix runs the full delivery wait, got {rebuild_wait:?}"
@@ -397,7 +397,7 @@ async fn dispatch_body() {
                 .unwrap_or(serde_json::Value::Null);
             let result = match message.get("method").and_then(|m| m.as_str()) {
                 Some("initialize") => serde_json::json!({
-                    "protocolVersion": message["params"]["protocolVersion"],
+                    "protocolVersion": message.get("params").and_then(|p| p.get("protocolVersion")).cloned().unwrap_or(serde_json::Value::Null),
                     "capabilities": { "tools": {} },
                     "serverInfo": { "name": "ready", "version": "0.0.0" },
                 }),
@@ -480,64 +480,6 @@ async fn dispatch_body() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn resolved_repo_status_prefetch_builds_first_prefix_with_zero_wait() {
-    use crate::session::repo_status_prefix::{
-        RepoStatusInputs, RepoStatusPlan, RepoStatusPrefetch, RepoStatusPrefetchState,
-        RepoStatusSnapshot,
-    };
-    use xai_grok_workspace::session::git::VcsKind;
-
-    let local = tokio::task::LocalSet::new();
-    local
-        .run_until(async {
-            let (gw_tx, _gw_rx) = tokio::sync::mpsc::unbounded_channel();
-            let (persist_tx, _persist_rx) = tokio::sync::mpsc::unbounded_channel();
-            let mut actor = create_test_actor(100, 256_000, 80, gw_tx, persist_tx).await;
-
-            let (snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(None);
-            snapshot_tx
-                .send(Some(RepoStatusSnapshot {
-                    root: None,
-                    raw_status: Some("## main\n M src/lib.rs\n".to_string()),
-                    vcs_kind: VcsKind::Git,
-                }))
-                .unwrap();
-            actor.repo_status_prefetch = RepoStatusPrefetchState::new(RepoStatusPlan::Gather {
-                inputs: RepoStatusInputs {
-                    cwd: std::path::PathBuf::from("."),
-                    vcs_kind: VcsKind::Git,
-                    root: None,
-                },
-                prefetch: std::cell::RefCell::new(Some(RepoStatusPrefetch::from_snapshot_rx(
-                    snapshot_rx,
-                ))),
-            });
-
-            let prefix = actor.build_user_message_prefix().await;
-
-            assert!(
-                prefix.contains("<git_status>") && prefix.contains(" M src/lib.rs"),
-                "prefix must render the prefetched status, got: {prefix}"
-            );
-            assert!(
-                actor
-                    .repo_status_prefetch
-                    .take_wait_ms()
-                    .is_some_and(|ms| ms < 100),
-                "resolved prefetch must not consume the wait budget"
-            );
-            assert!(
-                matches!(
-                    actor.repo_status_prefetch.plan(),
-                    RepoStatusPlan::Gather { prefetch, .. } if prefetch.borrow().is_none()
-                ),
-                "prefetch handle is consumed exactly once"
-            );
-        })
-        .await;
-}
-
-#[tokio::test(flavor = "current_thread")]
 async fn absent_inputs_omit_the_status_block() {
     let local = tokio::task::LocalSet::new();
     local
@@ -557,53 +499,8 @@ async fn absent_inputs_omit_the_status_block() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn resumed_session_gathers_status_inline_without_a_prefetch() {
-    use crate::session::repo_status_prefix::{
-        RepoStatusInputs, RepoStatusPlan, RepoStatusPrefetchState,
-    };
-    use xai_grok_workspace::session::git::VcsKind;
-
-    let local = tokio::task::LocalSet::new();
-    local
-        .run_until(async {
-            crate::test_support::ensure_hermetic_git_on_path();
-            let repo = tempfile::tempdir().unwrap();
-            let init = std::process::Command::new("git")
-                .args(["init", "--quiet"])
-                .current_dir(repo.path())
-                .status()
-                .expect("spawn git init");
-            assert!(init.success(), "git init failed");
-            std::fs::write(repo.path().join("untracked.txt"), b"x").unwrap();
-
-            let (gw_tx, _gw_rx) = tokio::sync::mpsc::unbounded_channel();
-            let (persist_tx, _persist_rx) = tokio::sync::mpsc::unbounded_channel();
-            let mut actor = create_test_actor(100, 256_000, 80, gw_tx, persist_tx).await;
-            actor.repo_status_prefetch = RepoStatusPrefetchState::new(RepoStatusPlan::Gather {
-                inputs: RepoStatusInputs {
-                    cwd: repo.path().to_path_buf(),
-                    vcs_kind: VcsKind::Git,
-                    root: Some(repo.path().to_path_buf()),
-                },
-                prefetch: std::cell::RefCell::new(None),
-            });
-
-            let prefix = actor.build_user_message_prefix().await;
-
-            assert!(
-                prefix.contains("<git_status>") && prefix.contains("untracked.txt"),
-                "inline gather (no prefetch) must render the status block, got: {prefix}"
-            );
-        })
-        .await;
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn suppressed_status_omits_the_body_but_keeps_the_repo_root() {
-    use crate::session::repo_status_prefix::{
-        RepoStatusPlan, RepoStatusPrefetchState, discover_vcs_root,
-    };
-    use xai_grok_workspace::session::git::VcsKind;
+async fn discovered_repo_root_omits_the_status_block() {
+    use crate::session::repo_status_prefix::discover_vcs_root;
 
     let local = tokio::task::LocalSet::new();
     local
@@ -620,23 +517,17 @@ async fn suppressed_status_omits_the_body_but_keeps_the_repo_root() {
             let (gw_tx, _gw_rx) = tokio::sync::mpsc::unbounded_channel();
             let (persist_tx, _persist_rx) = tokio::sync::mpsc::unbounded_channel();
             let mut actor = create_test_actor(100, 256_000, 80, gw_tx, persist_tx).await;
-            actor.repo_status_prefetch = RepoStatusPrefetchState::new(RepoStatusPlan::RootOnly {
-                root: discover_vcs_root(repo.path()),
-                vcs_kind: VcsKind::Git,
-            });
+            actor.vcs_root = discover_vcs_root(repo.path());
 
             let prefix = actor.build_user_message_prefix().await;
 
             assert!(
-                !prefix.contains("<git_status>"),
-                "suppressed status must omit the body, got: {prefix}"
+                !prefix.contains("<git_status>") && !prefix.contains("<jj_status>"),
+                "first-message prefix must not include a VCS status block, got: {prefix}"
             );
             assert!(
-                matches!(
-                    actor.repo_status_prefetch.plan(),
-                    RepoStatusPlan::RootOnly { root: Some(_), .. }
-                ),
-                "suppressed status must keep the discovered repo root"
+                actor.vcs_root.is_some(),
+                "discovered repo root must still be available to templated prefixes"
             );
         })
         .await;
@@ -833,4 +724,98 @@ async fn rebuild_pass_yields_to_a_config_change_during_its_relist() {
             );
         })
         .await;
+}
+
+#[derive(Debug)]
+struct NativeWaitTool {
+    name: &'static str,
+    namespace_reads: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl xai_grok_tools::types::tool_metadata::ToolMetadata for NativeWaitTool {
+    fn kind(&self) -> xai_grok_tools::types::tool::ToolKind {
+        xai_grok_tools::types::tool::ToolKind::Other
+    }
+    fn tool_namespace(&self) -> xai_grok_tools::types::tool::ToolNamespace {
+        self.namespace_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        xai_grok_tools::types::tool::ToolNamespace::MCP
+    }
+    fn description_template(&self) -> &str {
+        "Final-prefix MCP fixture"
+    }
+}
+
+impl xai_tool_runtime::Tool for NativeWaitTool {
+    type Args = serde_json::Value;
+    type Output = xai_grok_tools::types::output::ToolOutput;
+    fn id(&self) -> xai_tool_protocol::ToolId {
+        xai_tool_protocol::ToolId::new(self.name).unwrap()
+    }
+    fn description(
+        &self,
+        _ctx: &xai_tool_runtime::ListToolsContext,
+    ) -> xai_tool_types::ToolDescription {
+        xai_tool_types::ToolDescription::new(self.name, "Final-prefix MCP fixture")
+    }
+    async fn run(
+        &self,
+        _ctx: xai_tool_runtime::ToolCallContext,
+        _args: serde_json::Value,
+    ) -> Result<Self::Output, xai_tool_runtime::ToolError> {
+        panic!("native wait fixtures never execute tools")
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn native_candidates_wait_for_final_mcp_prefix_snapshot() {
+    tokio::task::LocalSet::new().run_until(async {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let a = pending_linear_actor(McpInitStrategy::Progressive).await;
+        *a.delivery_tools.borrow_mut() = vec!["linear__final".into()];
+        let bridge = a.agent.borrow().tool_bridge().clone();
+        let namespace_reads = Arc::new(AtomicUsize::new(0));
+        let schema = serde_json::json!({"type":"object","properties":{"value":{"type":"string"}},"required":["value"],"additionalProperties":false});
+        bridge.register_mcp_tools("linear__early".into(), NativeWaitTool { name: "linear__early", namespace_reads: namespace_reads.clone() }, Some(schema.clone())).unwrap();
+        let before_wait = namespace_reads.load(Ordering::SeqCst);
+        {
+            let cancelled = a.prepare_native_tool_candidates_timed();
+            tokio::pin!(cancelled);
+            assert!(futures::poll!(cancelled.as_mut()).is_pending());
+            assert_eq!(namespace_reads.load(Ordering::SeqCst), before_wait, "U3 candidate snapshot must not be read before final wait publication");
+        }
+        assert!(a.mcp_state.lock().await.is_initializing(), "cancelling a preparation does not cancel its initialization owner");
+        let prepare = a.prepare_native_tool_candidates_timed();
+        tokio::pin!(prepare);
+        assert!(futures::poll!(prepare.as_mut()).is_pending());
+        assert_eq!(namespace_reads.load(Ordering::SeqCst), before_wait);
+        tokio::time::advance(ms(37)).await;
+        bridge.register_mcp_tools("linear__final".into(), NativeWaitTool { name: "linear__final", namespace_reads: namespace_reads.clone() }, Some(schema.clone())).unwrap();
+        a.mcp_state.lock().await.finish_init();
+        assert!(futures::poll!(prepare.as_mut()).is_pending(), "handshakes settling must not release the final-snapshot waiter");
+        a.refresh_mcp_snapshot_and_schedule_reminder_with_disabled(&std::collections::HashMap::new()).await;
+        assert!(!a.tool_metadata_snapshot.lock().unwrap().mcp_initialized);
+        assert!(futures::poll!(prepare.as_mut()).is_pending(), "final registry publication precedes waiter release");
+        {
+            let mut state = a.mcp_state.lock().await;
+            a.init_publication().complete(&mut state);
+        }
+        let (prepared, wait_ms) = prepare.await;
+        assert!(a.tool_metadata_snapshot.lock().unwrap().mcp_initialized);
+        assert_eq!(wait_ms, 37, "the existing full-wait budget and elapsed accounting are preserved");
+        assert!(!a.full_mcp_wait_timed_out());
+        let mut row = a.chat_state_handle.capture_transport_binding().await.unwrap().config;
+        row.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+        row.supports_search_tool = true;
+        let tools = a.turn_native_tool_candidates(&prepared).select_for_row(&row);
+        let expected: Vec<_> = a.turn_base_tool_specs(&prepared.for_backend(&row.api_backend).builtin_defs).into_iter().chain(
+            ["linear__early", "linear__final"].map(|name| xai_grok_sampling_types::ToolSpec {
+                name: name.into(), description: Some("Final-prefix MCP fixture".into()), parameters: schema.clone(), exposure: xai_grok_sampling_types::ToolExposure::Deferred,
+            })
+        ).collect();
+        assert_eq!(serde_json::to_value(&tools).unwrap(), serde_json::to_value(&expected).unwrap(), "U3 post-wait candidates must include the final registered qualified schema");
+        let (again, paid_again) = a.prepare_native_tool_candidates_timed().await;
+        assert_eq!(paid_again, 0, "completed initialization does not repay the wait");
+        assert_eq!(serde_json::to_value(a.turn_native_tool_candidates(&again).select_for_row(&row)).unwrap(), serde_json::to_value(expected).unwrap());
+    }).await;
 }

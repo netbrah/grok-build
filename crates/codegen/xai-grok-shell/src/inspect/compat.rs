@@ -115,7 +115,7 @@ impl ExternalCompatReport {
 }
 
 pub(super) fn resolve_inspect_compat(
-    effective_config: Result<&toml::Value, ()>,
+    effective_config: Option<&toml::Value>,
 ) -> ExternalCompatReport {
     resolve_inspect_compat_with_env(effective_config, |cell| {
         xai_grok_config::env_bool(cell.env_var())
@@ -123,7 +123,7 @@ pub(super) fn resolve_inspect_compat(
 }
 
 pub(super) fn resolve_inspect_compat_with_env(
-    effective_config: Result<&toml::Value, ()>,
+    effective_config: Option<&toml::Value>,
     env_value: impl Fn(CompatCell) -> Option<bool>,
 ) -> ExternalCompatReport {
     let defaults = CompatConfig::default();
@@ -131,7 +131,7 @@ pub(super) fn resolve_inspect_compat_with_env(
         .into_iter()
         .filter(|cell| cell.is_runtime_supported())
         .map(|cell| {
-            let config = crate::agent::config::compat_config_cell(effective_config, cell);
+            let config = xai_grok_config::compat::compat_config_cell(effective_config, cell);
             resolve_compat_entry(cell, env_value(cell), config, defaults.value(cell))
         })
         .collect();
@@ -145,14 +145,28 @@ pub(super) fn resolve_inspect_compat_with_env(
 fn resolve_compat_entry(
     cell: CompatCell,
     env: Option<bool>,
-    config: Result<Option<bool>, crate::agent::config::CompatConfigCellError>,
+    config: Result<Option<bool>, xai_grok_config::compat::CompatConfigCellError>,
     default: bool,
 ) -> ExternalCompatEntry {
     let (config, config_error) = match config {
         Ok(value) => (value, false),
-        Err(_) => (Some(false), true),
+        Err(_) => (
+            Some(
+                if matches!(
+                    cell.surface(),
+                    xai_grok_config::compat::CompatSurface::WebFetchPermissions
+                        | xai_grok_config::compat::CompatSurface::WebSearchPermissions
+                ) {
+                    default
+                } else {
+                    false
+                },
+            ),
+            true,
+        ),
     };
-    let resolved = crate::agent::config::resolve_compat_cell_with_env(env, config, None, default);
+    let resolved =
+        xai_grok_config::compat::resolve_compat_cell_with_env(env, config, None, default);
     let source = if env.is_some() {
         CompatSource::Env
     } else if config.is_some() {
@@ -177,7 +191,7 @@ fn resolve_compat_entry(
 mod tests {
     use super::*;
 
-    fn resolve_without_env(effective_config: Result<&toml::Value, ()>) -> ExternalCompatReport {
+    fn resolve_without_env(effective_config: Option<&toml::Value>) -> ExternalCompatReport {
         resolve_inspect_compat_with_env(effective_config, |_| None)
     }
 
@@ -196,10 +210,10 @@ mod tests {
     #[test]
     fn empty_config_reports_defaults_and_remote_not_loaded() {
         let effective_config = toml::Value::Table(toml::map::Map::new());
-        let report = resolve_without_env(Ok(&effective_config));
+        let report = resolve_without_env(Some(&effective_config));
 
         assert!(!report.remote_settings_loaded);
-        assert_eq!(report.cells.len(), 13);
+        assert_eq!(report.cells.len(), 15);
         assert!(
             report
                 .cells
@@ -219,7 +233,10 @@ mod tests {
         assert_eq!(session.enabled, CompatConfig::default().codex.sessions);
         assert_eq!(session.source, CompatSource::Default);
         let json = serde_json::to_value(&report).unwrap();
-        assert_eq!(json["remoteSettingsLoaded"], false);
+        assert_eq!(
+            json.get("remoteSettingsLoaded"),
+            Some(&serde_json::Value::Bool(false))
+        );
         assert_eq!(
             serde_json::to_value(session).unwrap(),
             serde_json::json!({
@@ -235,7 +252,7 @@ mod tests {
     fn inspect_compat_uses_env_config_default_precedence() {
         let effective_config: toml::Value =
             toml::from_str("[compat.cursor]\nskills = false\nrules = false\n").unwrap();
-        let report = resolve_inspect_compat_with_env(Ok(&effective_config), |cell| {
+        let report = resolve_inspect_compat_with_env(Some(&effective_config), |cell| {
             (cell.env_var() == "GROK_CURSOR_SKILLS_ENABLED").then_some(true)
         });
 
@@ -252,7 +269,7 @@ mod tests {
 
     #[test]
     fn config_load_failure_fails_closed_unless_env_overrides() {
-        let report = resolve_inspect_compat_with_env(Err(()), |cell| {
+        let report = resolve_inspect_compat_with_env(None, |cell| {
             (cell.env_var() == "GROK_CURSOR_SKILLS_ENABLED").then_some(true)
         });
 
@@ -286,7 +303,7 @@ hooks = false
 "#,
         )
         .unwrap();
-        let report = resolve_without_env(Ok(&effective_config));
+        let report = resolve_without_env(Some(&effective_config));
 
         let skills = entry(&report, "cursor", "skills");
         assert!(!skills.enabled);
@@ -300,5 +317,37 @@ hooks = false
         let hooks = entry(&report, "claude", "hooks");
         assert!(!hooks.enabled);
         assert_eq!(hooks.source, CompatSource::Config);
+    }
+
+    #[test]
+    fn inspect_claude_web_permissions_keeps_unreadable_defaults_and_env_override() {
+        let report = resolve_without_env(None);
+        for surface in ["web_fetch_permissions", "web_search_permissions"] {
+            let cell = entry(&report, "claude", surface);
+            assert!(cell.enabled);
+            assert_eq!(cell.source, CompatSource::ConfigError);
+        }
+        let report = resolve_inspect_compat_with_env(None, |cell| {
+            (cell.env_var() == "GROK_CLAUDE_WEB_FETCH_PERMISSIONS_ENABLED").then_some(false)
+        });
+        let fetch = entry(&report, "claude", "web_fetch_permissions");
+        assert!(!fetch.enabled);
+        assert_eq!(fetch.source, CompatSource::Env);
+        assert!(entry(&report, "claude", "web_search_permissions").enabled);
+    }
+
+    #[test]
+    fn inspect_claude_web_permissions_malformed_cell_keeps_runtime_default() {
+        let effective_config: toml::Value = toml::from_str(
+            "[compat.claude]\nweb_fetch_permissions = \"invalid\"\nweb_search_permissions = false\n",
+        )
+        .unwrap();
+        let report = resolve_without_env(Some(&effective_config));
+        let fetch = entry(&report, "claude", "web_fetch_permissions");
+        assert!(fetch.enabled);
+        assert_eq!(fetch.source, CompatSource::ConfigError);
+        let search = entry(&report, "claude", "web_search_permissions");
+        assert!(!search.enabled);
+        assert_eq!(search.source, CompatSource::Config);
     }
 }

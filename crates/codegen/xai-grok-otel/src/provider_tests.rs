@@ -71,6 +71,8 @@ fn build_for(endpoint: &str, credentials: Arc<NativeCredentials>) -> SdkTracerPr
         },
         OtelProviderMode::Server,
         Arc::new(|| false),
+        // These credential-selection tests emit no spans.
+        Arc::new(|_| {}),
     )
 }
 

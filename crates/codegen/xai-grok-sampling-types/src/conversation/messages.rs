@@ -35,7 +35,7 @@
 //!    `thinking_replay`: `None`/default = ON, `"off"` = legacy) selects the
 //!    policy: all-older CAP-AWARE verbatim replay (an older assistant's
 //!    signed (text, signature) pairs + non-empty-`data` `RedactedThinking`
-//!    ride, gated all-or-nothing per message by the N3 per-item cap; a
+//!    ride, gated all-or-nothing per message by the older-thinking replay budget; a
 //!    thinking-only older message never rides) or the LEGACY one-request
 //!    strip (non-latest messages lose all thinking blocks; the latest keeps
 //!    a block only as a verbatim pair; signature-only blocks dropped;
@@ -97,7 +97,16 @@ pub(crate) fn clean_orphaned_items(items: &[ConversationItem]) -> Vec<Conversati
             ConversationItem::ToolResult(t) => {
                 result_ids.insert(&t.tool_call_id);
             }
-            _ => {}
+            // A discovery pair is NOT part of this pairing vocabulary: a
+            // `tool_search_call` is answered by a `tool_search_output`, which the
+            // /messages wire has no typed item for. Naming the arm so it can never
+            // satisfy or defeat an owner pairing by falling through. (`Assistant`
+            // and `ToolResult` are bound by their own arms above.)
+            ConversationItem::Discovery { .. }
+            | ConversationItem::System(_)
+            | ConversationItem::User(_)
+            | ConversationItem::BackendToolCall(_)
+            | ConversationItem::Reasoning(_) => {}
         }
     }
     let paired: HashSet<&str> = call_ids.intersection(&result_ids).map(|id| *id).collect();
@@ -126,7 +135,15 @@ pub(crate) fn clean_orphaned_items(items: &[ConversationItem]) -> Vec<Conversati
             ConversationItem::ToolResult(t) => paired
                 .contains(t.tool_call_id.as_str())
                 .then(|| item.clone()),
-            other => Some(other.clone()),
+            // Every remaining item type is kept verbatim. A discovery pair is kept
+            // unconditionally: its own pairing (`call_id` → `tool_search_output`) is
+            // outside this Assistant↔ToolResult vocabulary, and dropping a half of it
+            // is the A-26 desync this pass must never cause.
+            ConversationItem::Discovery { .. }
+            | ConversationItem::System(_)
+            | ConversationItem::User(_)
+            | ConversationItem::BackendToolCall(_)
+            | ConversationItem::Reasoning(_) => Some(item.clone()),
         })
         .collect()
 }
@@ -252,14 +269,9 @@ pub(crate) fn clean_orphaned_blocks_by_adjacency(messages: &mut Vec<crate::messa
     messages.retain(|m| !matches!(&m.content, MessageContent::Blocks(blocks) if blocks.is_empty()));
 }
 
-/// §3.3.2 (apex-ayl.108.1) — the N3 per-item estimator for assistant
-/// messages, bit-identical to `check_message_tokens` (request_validation.rs)
-/// for image-less items — and assistant items are image-less by construction
-/// (the builder's assistant blocks are Thinking/Text/ToolUse only): the
-/// compact-JSON byte count / BYTES_PER_TOKEN.
+/// Older-thinking replay estimate includes the entire compact JSON, including signatures.
 fn item_token_estimate(msg: &crate::messages::Message) -> u64 {
-    let item_json =
-        serde_json::to_vec(msg).expect("Message serializes (N3's own prelude)");
+    let item_json = serde_json::to_vec(msg).expect("Message serializes");
     xai_token_estimation::estimate_tokens(&String::from_utf8_lossy(&item_json))
 }
 
@@ -285,8 +297,8 @@ fn item_token_estimate(msg: &crate::messages::Message) -> u64 {
 /// signed (thinking, signature) pairs (both fields non-empty) and the
 /// non-empty-`data` `RedactedThinking` blocks (ADJ-1: the docs mandate the
 /// echo; never dropped, even over cap) — gated ALL-OR-NOTHING per message
-/// by the N3 per-item cap (`item_token_estimate` ≤
-/// `MAX_MODEL_CONTEXT_ITEM_TOKENS`, inclusive); unsigned and signature-only
+/// by the older-thinking replay budget (`item_token_estimate` ≤
+/// `MAX_OLDER_THINKING_REPLAY_TOKENS`, inclusive); unsigned and signature-only
 /// blocks are dropped at every position. The orphan-shape rule: an older
 /// message carrying NO non-thinking block (a thinking-only message) never
 /// rides. The LATEST arm is predicate-only (NOT cap-gated) and gains the
@@ -310,12 +322,11 @@ pub(crate) fn strip_thinking_blocks(
         if !matches!(msg.role, MessageRole::Assistant) {
             continue;
         }
-        // The N3 cap estimate needs &msg, so it is computed BEFORE the
+        // The replay estimate needs &msg, so it is computed BEFORE the
         // mutable content borrow below (borrow-checker). Only the all-older
         // replay arm consumes it; every other arm leaves it false (unused).
         let within_cap = if i < last_idx && replay_older {
-            item_token_estimate(msg)
-                <= crate::request_validation::MAX_MODEL_CONTEXT_ITEM_TOKENS
+            item_token_estimate(msg) <= crate::request_validation::MAX_OLDER_THINKING_REPLAY_TOKENS
         } else {
             false
         };
@@ -337,7 +348,7 @@ pub(crate) fn strip_thinking_blocks(
                 // set (signed pairs + non-empty redacted) rides only when
                 // the message has a verbatim pair AND at least one
                 // non-thinking block (redacted counts) AND the pre-decision
-                // item estimate is within the N3 cap (inclusive).
+                // item estimate is within the replay budget (inclusive).
                 let verbatim_pairs = blocks.iter().any(|b| {
                     matches!(
                         b,
@@ -479,6 +490,7 @@ pub(crate) fn repair_trailing_assistant(messages: &mut Vec<crate::messages::Mess
         role: MessageRole::User,
         content: MessageContent::Blocks(vec![ContentBlock::Text {
             text: sentinel.to_string(),
+            citations: crate::presence::WirePresence::missing(),
             cache_control: None,
         }]),
     });
@@ -505,6 +517,15 @@ fn mark_message_cache_breakpoint_with(
                     | ContentBlock::ToolUse { cache_control, .. } => cache_control,
                     ContentBlock::Thinking { .. }
                     | ContentBlock::RedactedThinking { .. }
+                    // apex-xk51: discovery blocks carry no `cache_control`
+                    // field by construction — same as Thinking/Unknown, so a
+                    // breakpoint scans past them.
+                    | ContentBlock::ServerToolUse { .. }
+                    | ContentBlock::ToolSearchToolResult { .. }
+                    // N-4: `ToolReference` is harness-SENT transcript data and
+                    // carries no `cache_control` by construction — the
+                    // breakpoint scans past it, same as Thinking/Unknown.
+                    | ContentBlock::ToolReference { .. }
                     | ContentBlock::Unknown { .. } => {
                         continue;
                     }
@@ -519,6 +540,7 @@ fn mark_message_cache_breakpoint_with(
             let text = std::mem::take(text);
             msg.content = MessageContent::Blocks(vec![ContentBlock::Text {
                 text,
+                citations: crate::presence::WirePresence::missing(),
                 cache_control: Some(marker),
             }]);
             true
@@ -545,9 +567,11 @@ fn apply_cache_breakpoints(
         last.cache_control = Some(head.clone());
     }
 
-    let tip = (0..messages.len())
-        .rev()
-        .find(|&i| mark_message_cache_breakpoint(&mut messages[i]));
+    let tip = (0..messages.len()).rev().find(|&i| {
+        messages
+            .get_mut(i)
+            .is_some_and(mark_message_cache_breakpoint)
+    });
 
     // Where the previous request ended. R1's same-role merge keeps one user
     // message per user-role run, so the previous tip is the last user
@@ -555,16 +579,20 @@ fn apply_cache_breakpoints(
     // several user messages in a row and the lookup had to skip the whole
     // trailing run).
     if let Some(tip) = tip
-        && let Some(prev) = messages[..tip]
+        && let Some(before_tip) = messages.get(..tip)
+        && let Some(prev) = before_tip
             .iter()
             .rposition(|m| matches!(m.role, MessageRole::Assistant))
             .and_then(|assistant| {
-                messages[..assistant]
-                    .iter()
-                    .rposition(|m| matches!(m.role, MessageRole::User))
+                before_tip.get(..assistant).and_then(|before_asst| {
+                    before_asst
+                        .iter()
+                        .rposition(|m| matches!(m.role, MessageRole::User))
+                })
             })
+        && let Some(msg) = messages.get_mut(prev)
     {
-        mark_message_cache_breakpoint(&mut messages[prev]);
+        mark_message_cache_breakpoint(msg);
     }
 
     // ANTHROPIC-WIRE-1 (cut 3): with no system prefix the stable head is
@@ -649,16 +677,441 @@ fn image_source_or_fallback(url: &str) -> Result<crate::messages::ImageSource, S
     Err(format!("[invalid image: {url}]"))
 }
 
+/// The Messages-wire client carrier for native discovery: the donor's CC1/CC2
+/// conversations replay the client-executed search as a `tool_use` naming their
+/// client carrier and declare that same name in `tools[]` — a name G-19 records as
+/// the donor's `ToolSearch` spelling, NOT this constant. This value is this fork's
+/// registry spelling of that role (TOOLSEARCH-NAME-1 below). This encoder's rule is
+/// canonicalise-or-nothing: it rewrites the caller's own static entry of this name,
+/// in place, and names the carrier nowhere else. A region without that entry gets
+/// no declaration, no advertisement sentence and no replayed `tool_use` naming it.
+/// Two of those three withholdings are measured, and neither dodges a 400: G-16b
+/// for the replay leg (a history `tool_use` naming an undeclared tool is ACCEPTED —
+/// 200 on our Vertex route, one model, non-streaming, request acceptance only),
+/// G-17 for the advertisement leg (its arms carried no advertisement sentence and
+/// no `DeferredToolPlaceholder` and still returned 200). No arm tests the
+/// declaration leg on its own; the closest the record comes is that G-16b's arms
+/// carried no client-carrier entry in `tools[]` at all and were accepted. So this
+/// rule is policy — see the `d2_carrier_declared` gate below.
+///
+/// TOOLSEARCH-NAME-1 (apex-hw0c): the value is the name the registry actually
+/// answers, not the donor's `ToolSearch` spelling. A call is dispatched by the
+/// registry's client-facing name — `find(|t| t.client_name == tool_name)`
+/// (`xai-grok-tools/src/registry/types.rs:1398`), which answers
+/// `Tool not found: {tool_name}` for anything else (same file, :1387) — and the
+/// search tool registers under `SEARCH_TOOL_NAME = "search_tool"`
+/// (`xai-grok-tools/src/implementations/search_tool/mod.rs:14`, ToolId at :228,
+/// registered at `xai-grok-tools/src/registry/types.rs:670`). `ToolSearch` is a
+/// Claude allowlist matcher feeding `kind_for`
+/// (`xai-grok-tools/src/types/claude_alias.rs:71`), never a registration or a
+/// dispatch name; declaring it made an admitted row call a tool nothing could
+/// answer. A production request's static region carries that same registry name
+/// — the shell maps every registry definition through `ToolSpec::from(td.clone())`
+/// (`xai-grok-shell/src/session/acp_session_impl/sampler_turn.rs:359`) — which
+/// makes that name the gate on the R-3 declaration: a static region without it
+/// declares no carrier at all (canonicalise-or-nothing, apex-hw0c fix-1).
+///
+/// A value-level mirror, not an import, and UNPINNED in this crate: this crate
+/// declares no dependency edge to `xai-grok-tools`
+/// (`xai-grok-sampling-types/Cargo.toml`), so `SEARCH_TOOL_NAME` is not nameable
+/// here and no test in this crate can compare the two values.
+/// `declared_search_carrier_name_resolves_in_the_registry_surface`
+/// (`conversation/messages_tests.rs`) pins only that the encoder names tools its
+/// caller declared, and that fixture spells the name with a second literal
+/// (`D2_CARRIER`, same file). Rename `SEARCH_TOOL_NAME` and this const plus every
+/// test in this crate stay green while dispatch breaks: dispatch keys on the
+/// registry's `client_name` (registry/types.rs:1398, cited above) and this tool's
+/// registration identity is built from `SEARCH_TOOL_NAME` (`SearchTool::id`,
+/// `xai-grok-tools/src/implementations/search_tool/mod.rs:228`). The
+/// acceptance's "resolvable by the dispatcher" leg needs a test in a crate that
+/// can name both surfaces — build the static region from
+/// `(&search_tool::SearchTool).into()` (xai-grok-agent/src/config.rs:264), encode
+/// through `build_messages_request`, and match every emitted carrier name
+/// against the built registry's `client_name`
+/// (`xai-grok-tools/src/registry/types.rs:1398`). No such test exists yet, so
+/// that leg stays open and this value is a manual mirror of `SEARCH_TOOL_NAME`.
+pub(super) const TOOL_SEARCH_CARRIER_NAME: &str = "search_tool";
+
+/// R-2 (apex-waj.36 cut 2; SPEC-W2 R-2.1, G-7): the fixed advertisement
+/// sentence, VERBATIM — the dash is U+2014 (an ASCII `-` is the T-2.1
+/// mutant) and `select:<name>[,<name>...]` is literal text, not a pattern.
+/// TOOLSEARCH-NAME-1 (apex-hw0c) splits it around the two carrier mentions so
+/// the sentence renders [`TOOL_SEARCH_CARRIER_NAME`] instead of naming a tool
+/// the request never declares; the three parts concatenate to the donor's bytes
+/// with the name interpolated at both sites.
+const DEFERRED_ADVERTISEMENT_PRE_NAME: &str = "The following deferred tools are now available via ";
+const DEFERRED_ADVERTISEMENT_BETWEEN_NAMES: &str = ". Their schemas are NOT loaded — calling them directly will fail with InputValidationError. Use ";
+const DEFERRED_ADVERTISEMENT_POST_NAME: &str =
+    " with query \"select:<name>[,<name>...]\" to load tool schemas before calling them:";
+
+/// R-2 (apex-waj.36 cut 2; SPEC-W2 R-2.1): the advertisement fragment — the
+/// fixed sentence, a single `\n`, then the deferred names one per line,
+/// ASCII-sorted, with NO trailing newline inside the fragment.
+fn d2_advertisement_fragment(deferred_names: &[String]) -> String {
+    let mut fragment = String::with_capacity(
+        DEFERRED_ADVERTISEMENT_PRE_NAME.len()
+            + DEFERRED_ADVERTISEMENT_BETWEEN_NAMES.len()
+            + DEFERRED_ADVERTISEMENT_POST_NAME.len()
+            + TOOL_SEARCH_CARRIER_NAME.len() * 2
+            + deferred_names
+                .iter()
+                .map(|name| name.len() + 1)
+                .sum::<usize>(),
+    );
+    fragment.push_str(DEFERRED_ADVERTISEMENT_PRE_NAME);
+    fragment.push_str(TOOL_SEARCH_CARRIER_NAME);
+    fragment.push_str(DEFERRED_ADVERTISEMENT_BETWEEN_NAMES);
+    fragment.push_str(TOOL_SEARCH_CARRIER_NAME);
+    fragment.push_str(DEFERRED_ADVERTISEMENT_POST_NAME);
+    for name in deferred_names {
+        fragment.push('\n');
+        fragment.push_str(name);
+    }
+    fragment
+}
+
+/// R-3 (apex-waj.36 cut 2; SPEC-W2 R-3.4, G-9/G-10): the donor's 953-char
+/// ToolSearch description, VERBATIM (the three query forms, G-10) — the only
+/// place the model is told the `select:` grammar exists. The entry byte pin
+/// (`sha256[:12] = 055d548fb923`) is N-1's CC5 gate; the constant and its
+/// structure are pinned here (T-3.1).
+const TOOL_SEARCH_D2_DESCRIPTION: &str = r#"Fetches full schema definitions for deferred tools so they can be called.
+
+Deferred tools appear by name in <system-reminder> messages. Until fetched, only the name is known — there is no parameter schema, so the tool cannot be invoked. This tool takes a query, matches it against the deferred tool list, and returns the matched tools' complete JSONSchema definitions inside a <functions> block. Once a tool's schema appears in that result, it is callable exactly like any tool defined at the top of the prompt.
+
+Result format: each matched tool appears as one <function>{"description": "...", "name": "...", "parameters": {...}}</function> line inside the <functions> block — the same encoding as the tool list at the top of this prompt.
+
+Query forms:
+- "select:Read,Edit,Grep" — fetch these exact tools by name
+- "notebook jupyter" — keyword search, up to max_results best matches
+- "+slack send" — require "slack" in the name, rank by remaining terms"#;
+
+/// R-3 (apex-waj.36 cut 2; SPEC-W2 R-3.1/R-3.3, G-8): the search carrier's
+/// `input_schema` — `query` and `max_results` BOTH in `required`,
+/// `max_results` a number with `"default": 5`, `additionalProperties:
+/// false`. Key order is the donor's (the crate's `serde_json`
+/// `preserve_order` keeps it on the wire; the entry byte pin
+/// `sha256[:12] = 055d548fb923` is N-1's CC5 gate). R-3.3: NO `limit`
+/// key — that is the Responses spelling (optional, default 8) and it
+/// must not cross into the Messages schema (T-3.2).
+///
+/// apex-hw0c: the dispatcher reads the count off `SearchToolInput::limit`, so
+/// this donor spelling is honoured by a serde alias on that field
+/// (`xai-grok-tools/src/implementations/search_tool/types.rs`,
+/// `#[serde(alias = "max_results")]`) rather than by re-spelling this schema —
+/// the alternative silently discarded the key the declaration requires.
+/// `declared_max_results_spelling_reaches_the_limit_field` pins the pairing.
+pub(super) fn tool_search_d2_input_schema() -> serde_json::Value {
+    serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+            "query": {
+                "description": "Query to find deferred tools. Use \"select:<tool_name>\" for direct selection, or keywords to search.",
+                "type": "string"
+            },
+            "max_results": {
+                "description": "Maximum number of results to return (default: 5)",
+                "default": 5,
+                "type": "number"
+            }
+        },
+        "required": ["query", "max_results"],
+        "additionalProperties": false
+    })
+}
+
+/// The tool_reference names a discovery ANSWER half carries, FLAT (A-16 —
+/// never the child short name), in select-list order, deduped by distinct
+/// name. `tool_search_output` names come from the stored definitions (a
+/// namespace group flattens to `<ns>__<name>`); `tool_search_tool_result`
+/// names come verbatim from the provider's `content.tool_references`
+/// (already FLAT). Call halves contribute nothing.
+fn d2_answer_reference_names(item: &tool_search::ToolSearchItem) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    match item.kind() {
+        tool_search::ToolSearchKind::Output => {
+            for tool in item.tools() {
+                let namespace = match tool.kind() {
+                    tool_search::DiscoveredToolKind::Namespace => tool.name(),
+                    _ => None,
+                };
+                for definition in tool.callable_definitions() {
+                    let Some(name) = definition
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|n| !n.is_empty())
+                    else {
+                        continue;
+                    };
+                    let flat = tool_name::flat_tool_name(name, namespace).into_string();
+                    if seen.insert(flat.clone()) {
+                        names.push(flat);
+                    }
+                }
+            }
+        }
+        tool_search::ToolSearchKind::ToolSearchToolResult => {
+            for reference in item
+                .raw()
+                .pointer("/content/tool_references")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let Some(name) = reference
+                    .get("tool_name")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|n| !n.is_empty())
+                else {
+                    continue;
+                };
+                if seen.insert(name.to_owned()) {
+                    names.push(name.to_owned());
+                }
+            }
+        }
+        _ => {}
+    }
+    names
+}
+
 pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::MessagesRequest {
     use crate::messages::{
-        ContentBlock, Message, MessageContent, MessageRole, MessagesRequest,
-        MessagesRequestParts, OutputConfig, SystemParam, TextBlock, ToolChoiceParam, ToolParam,
-        ToolResultContent,
+        ContentBlock, Message, MessageContent, MessageRole, MessagesRequest, MessagesRequestParts,
+        OutputConfig, SystemParam, TextBlock, ToolChoiceParam, ToolParam, ToolResultContent,
     };
     use crate::presence::RequestPresence;
 
-    // D5 stage 1: item-level orphan cleanup, before translation.
-    let items = clean_orphaned_items(&req.items);
+    let native_context = req
+        .native_history
+        .as_ref()
+        .map(crate::request_validation::NativeHistoryRequest::context)
+        .or_else(|| {
+            req.native_bound_preparation
+                .as_ref()
+                .and_then(|prepared| prepared.context())
+        });
+    let native_messages_selected = native_context.is_some_and(|context| {
+        context.requirement() == super::native_search_history::NativeHistoryRequirement::Selected
+            && context.capture().target.backend == crate::ApiBackend::Messages
+            && context.capture().target.dialect == super::projection::NativeReplayDialect::Messages
+            && req.model.as_deref() == Some(context.capture().target.model.as_str())
+            && req.search_admission == Some(context.capture().original_admission)
+    });
+    let mut native_calls = std::collections::BTreeSet::new();
+    let mut native_answers = std::collections::BTreeSet::new();
+    let mut native_invalid_join = false;
+    if native_messages_selected {
+        for retained in &req.items {
+            let ConversationItem::Discovery { item } = retained else {
+                continue;
+            };
+            match item.kind() {
+                tool_search::ToolSearchKind::ServerToolUse => {
+                    native_invalid_join |= item
+                        .id()
+                        .filter(|id| !id.is_empty())
+                        .is_none_or(|id| !native_calls.insert(id.to_owned()));
+                }
+                tool_search::ToolSearchKind::ToolSearchToolResult => {
+                    native_invalid_join |= item
+                        .call_id()
+                        .filter(|id| native_calls.contains(*id))
+                        .is_none_or(|id| !native_answers.insert(id.to_owned()));
+                }
+                tool_search::ToolSearchKind::Call | tool_search::ToolSearchKind::Output => {}
+            }
+        }
+    }
+
+    let native_live_pending =
+        native_messages_selected && native_calls.iter().any(|id| !native_answers.contains(id));
+    // A live handoff must retain every original client obligation for the encoder.
+    let items = if native_live_pending {
+        req.items.clone()
+    } else {
+        clean_orphaned_items(&req.items)
+    };
+
+    // D2 Materialise (apex-waj.36 cut 1; SPEC-W2 R-0/R-1/R-5): the /messages
+    // wire has no typed discovery item, so the loaded set is replayed as a
+    // tool_use/tool_result pair with a tool_reference list AND declared in
+    // tools[] (A-15/A-23: the Messages arm materialises, the Responses arm
+    // must not). The tier decision (`projection::discovery_tier`:
+    // Messages => Materialise) is EXECUTED here, not re-derived (R-0): this
+    // encoder carries no tier conditional.
+    //
+    // `d2_materialised`: one (FLAT name, stored definition) per distinct
+    // FLAT name the conversation has loaded — the append-only region of
+    // tools[] (R-1.3, ASCII by flat name; the donor's ASCII interleave is
+    // deliberately NOT copied, G-4). `d2_declared`: static ∪ materialised
+    // names — the backing set the transcript reference list is gated on
+    // (an undeclared reference is the proven G-16 400; H-11 fails closed on
+    // it locally, so an unbacked half degrades to text with a loud warn).
+    //
+    // // R-0.2: the `mid-conversation-tool-changes-2026-07-01` beta is a
+    // // catalog fact (catalog_overlay.json, applied at the sampler HTTP
+    // // layer) — NOT visible on ConversationRequest at this seam, so it
+    // // cannot be fail-closed-checked here. Cut 2 replaces the warn below
+    // // with the real check; until then it fires whenever materialisation
+    // // actually appends.
+    let emitted_server_tools = {
+        let mut emitted = Vec::new();
+        // Canonical dated type strings (the config layer resolved family
+        // names + soft-refused unknown slugs).
+        if let Some(ref members) = req.server_tools {
+            for t in members {
+                match crate::messages::server_tool_from_type(t) {
+                    Some(mut member) => {
+                        // mcp_toolset: the producer fills the required
+                        // mcp_server_name from the row's pairing key. The
+                        // config layer HARD-refuses pairing violations,
+                        // so the None arm is a defensive backstop, never
+                        // a panic (SDD §3.5, FIX-PASS R4/R5).
+                        if let crate::messages::ToolServer::McpToolset {
+                            ref mut mcp_server_name,
+                            ..
+                        } = member
+                        {
+                            match req.mcp_toolset_server.clone() {
+                                Some(name) => *mcp_server_name = name,
+                                None => {
+                                    tracing::warn!(
+                                        "mcp_toolset without mcp_toolset_server \
+                                         (config-layer hard-refusal backstop); \
+                                         skipping member"
+                                    );
+                                    continue;
+                                }
+                            }
+                        }
+                        emitted.push(ToolParam::Server(member));
+                    }
+                    None => tracing::warn!(
+                        type = %t,
+                        "unknown server-tool type string (config-layer \
+                         validated); skipping"
+                    ),
+                }
+            }
+        }
+        emitted
+    };
+    // History must not create a tool surface for a deliberately tool-free request.
+    let no_current_tool_surface = req.tools.is_empty()
+        && emitted_server_tools.is_empty()
+        && !req.search_admission.is_some_and(SearchAdmission::admitted);
+    let (d2_materialised, d2_declared, d2_deferred) = if no_current_tool_surface {
+        (Vec::new(), Vec::new(), Vec::new())
+    } else {
+        let discovery = tool_search::discovery_items(&items);
+        let loaded = tool_search::loaded_tool_set(discovery.iter().map(|(_, item)| *item));
+        let mut declared: Vec<String> = req.tools.iter().map(|t| t.name.clone()).collect();
+        let mut seen: std::collections::BTreeSet<String> = declared.iter().cloned().collect();
+        let static_names: std::collections::BTreeSet<String> =
+            req.tools.iter().map(|t| t.name.clone()).collect();
+        // R-2.2 (apex-waj.36 cut 2): the deferred set — every name this
+        // row KNOWS from discovery that the static tools[] region does not
+        // carry (the search surface, the placeholder, and static tools are
+        // excluded by construction — T-2.3). Computed from the row's
+        // history; R-2.3's promotion invariance follows from the replayed
+        // answer pair staying in history — a promoted name is NOT
+        // subtracted (the `deferred − promoted` recompute is the T-2.2
+        // mutant).
+        let mut deferred: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut entries: Vec<(String, &serde_json::Value)> = Vec::new();
+        for definition in loaded {
+            let Some(name) = definition.name() else {
+                continue;
+            };
+            let flat = tool_name::flat_tool_name(name, definition.namespace()).into_string();
+            // R-2.2 (cut 2): the deferred set admits the name before `flat`
+            // moves into the materialised entries (the BTreeSet dedupes by
+            // name, so first-seen wins here too).
+            if !static_names.contains(&flat) {
+                deferred.insert(flat.clone());
+            }
+            // R-1.4: dedup by DISTINCT FLAT name, not occurrence count —
+            // first-seen wins (a reloaded schema does not re-declare), and a
+            // name the static region already holds keeps its BASE entry
+            // unchanged (G-4).
+            if seen.insert(flat.clone()) {
+                declared.push(flat.clone());
+                entries.push((flat, definition.definition()));
+            }
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        (
+            entries,
+            declared,
+            deferred.into_iter().collect::<Vec<String>>(),
+        )
+    };
+
+    // R-3 (apex-waj.36 cut 2; re-ruled by apex-hw0c fix-1): the CLIENT carrier
+    // `tool_use` is backed ONLY when the caller's own static region declares the
+    // carrier. Cut 2 also accepted a bare `admitted()` here: the committed blob
+    // (HEAD:890-894, open with `git show HEAD:` + this path) gates on
+    // `static-declares || admitted()` and its R-3 declaration appends the carrier
+    // entry when the static region omits the name (`None => mapped.push(…)`,
+    // HEAD:1469-1475). With canonicalise-or-nothing that self-declaration is
+    // gone, so on a
+    // carrier-absent surface the non-`ServerToolUse` arm of the `name` match
+    // (`:1272-1273`) yields no name and BOTH halves of that client-carrier pair
+    // degrade to the text summary — the call half through its own arm
+    // (`:1296-1305`), and the answer half through `paired_id` (`:1315-1334`), which
+    // is `backed.then(…).filter(…)`: for a completed, non-empty answer `backed`
+    // holds (the promoted names are in `d2_declared`, `:911-954`) and it is the
+    // filter that finds no `tool_use` to close against; an empty or unloaded answer
+    // degrades one gate earlier, on `backed` itself. Both halves go either way, and
+    // on this path no lone
+    // half reaches the provider: a pair split across a message boundary is the loud
+    // G-20 leg of SPEC-W2 R-5.2. The `ServerToolUse` arm takes its name from the
+    // stored body (`:1261-1266`) and is not gated by this boolean.
+    //
+    // What this gate buys is a SILENT outcome, not a dodged 400: R-5.2 row 1
+    // (drop the reference result AND its `tools[]` entries) is "Silent: 200,
+    // degraded behaviour, extra round trips and extra spend", and row 2 (drop the
+    // result, keep the entries) is "Silent today" only because the damage it leaves
+    // is R-1.1's — "`tools[]` carries names no history justifies", which a future
+    // provider-side re-derivation turns into a desync (A-26). Row 2 is this path's
+    // shape, since the R-1 materialised append (`:1624-1648`) is not gated on the
+    // carrier. G-16 is NOT the authority for withholding the replay: it measured a
+    // `tool_reference` inside a `tool_result` whose name `tools[]` does not carry,
+    // which is the separate backing gate on `d2_declared` (`:1313-1314`) and the H-11
+    // lint (`outbound_lint.rs:460`).
+    //
+    // The plain-`tool_use`-NAME leg has its own measurement and it goes the other
+    // way: SPEC-W2 G-16b — R-5.2 row 4's measurement — on our Vertex route a
+    // history `tool_use` naming a tool absent from `tools[]` is ACCEPTED (200; the
+    // probed name was `lookup_weather`, an ordinary tool name, and that run's own
+    // FINDINGS.md forbids generalising past its table; the endpoint continued from
+    // that
+    // history and minted a `server_tool_use`,
+    // ~/hts-o-durable/captures/20261008T022355Z-undeclared-tooluse2/), replicated
+    // at ~/hts-o-durable/captures/20261008T024456Z-undeclared-tooluse/, where the
+    // same battery's `tool_reference` arm 400s for the SAME name on the same route
+    // — the asymmetry that keeps the two gates apart. Scope limits bind: one model,
+    // non-streaming, request acceptance only. This leg therefore rests on
+    // canonicalise-or-nothing as policy plus G-20 pair atomicity, never on an
+    // undeclared-name 400. Its first live attempt was VACUOUS: the `tools[]` filter
+    // left every tool deferred, so the all-deferred 400 of G-18 fired before the
+    // name leg was reached, and that directory's FINDINGS.md carries the corrected
+    // arm design (~/hts-o-durable/captures/20261008T022136Z-undeclared-tooluse/).
+    //
+    // One predicate gates the carrier wherever the request may name it — the
+    // caller's static region must carry its name — but it is read two ways: the
+    // replay (`:1272-1273`) and the advertisement (`:1466`) both read the
+    // `d2_carrier_declared` boolean bound here, while the R-3 canonicalisation
+    // below (`:1604-1613`) recomputes the same name test over `mapped` and, as the
+    // advertisement already does (`:1463-1465`), adds `admitted()`. `mapped` starts
+    // as a 1:1 map of `req.tools` (`:1515-1537`), but by the canonicalisation
+    // lookup an admitted row has also pushed the R-7 placeholder
+    // (`:1569-1581`) — so it is the name test, not the length, that stays
+    // equivalent to the boolean bound at `:1017`.
+    let d2_carrier_declared = req.tools.iter().any(|t| t.name == TOOL_SEARCH_CARRIER_NAME);
 
     let mut system_blocks: Vec<TextBlock> = Vec::new();
     let mut messages: Vec<Message> = Vec::new();
@@ -722,6 +1175,7 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
             .iter()
             .map(|part| match part {
                 ContentPart::Text { text } => ContentBlock::Text {
+                    citations: crate::presence::WirePresence::missing(),
                     text: text.as_ref().to_owned(),
                     cache_control: None,
                 },
@@ -734,6 +1188,7 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                     },
                     Err(text) => ContentBlock::Text {
                         text,
+                        citations: crate::presence::WirePresence::missing(),
                         cache_control: None,
                     },
                 },
@@ -791,13 +1246,15 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                 // never re-splits, so adjacent real users (and adjacent
                 // same-tag items) keep coalescing exactly as pre-cut.
                 let class = u.synthetic_reason.clone();
-                let cm_present =
-                    pending_user_cm || matches!(class, Some(SyntheticReason::CompactionMeta));
-                if cm_present && !pending_user.is_empty() && pending_user_class != class {
+                let cm_present = pending_user_cm || class == SyntheticReason::CompactionMeta;
+                if cm_present
+                    && !pending_user.is_empty()
+                    && pending_user_class.as_ref() != Some(&class)
+                {
                     flush_user(&mut pending_user, &mut messages);
                 }
                 pending_user_cm = cm_present;
-                pending_user_class = class;
+                pending_user_class = Some(class);
                 pending_user.extend(content_parts_to_anthropic_blocks(&u.content));
             }
             ConversationItem::Assistant(a) => {
@@ -808,6 +1265,7 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                 if !a.content.is_empty() {
                     pending_assistant.push(ContentBlock::Text {
                         text: a.content.as_ref().to_owned(),
+                        citations: crate::presence::WirePresence::missing(),
                         cache_control: None,
                     });
                 }
@@ -818,6 +1276,7 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                         id: sanitize_tool_call_id(&tc.id),
                         name: tc.name.clone(),
                         input,
+                        caller: None,
                         cache_control: None,
                     });
                 }
@@ -830,6 +1289,7 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                 } else {
                     let mut blocks = vec![ContentBlock::Text {
                         text: t.content.as_ref().to_owned(),
+                        citations: crate::presence::WirePresence::missing(),
                         cache_control: None,
                     }];
                     for img in &t.images {
@@ -847,6 +1307,7 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                                 Err(text) => {
                                     blocks.push(ContentBlock::Text {
                                         text,
+                                        citations: crate::presence::WirePresence::missing(),
                                         cache_control: None,
                                     });
                                 }
@@ -872,8 +1333,175 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                 pending_user_class = None;
                 pending_assistant.push(ContentBlock::Text {
                     text: b.text_summary(),
+                    citations: crate::presence::WirePresence::missing(),
                     cache_control: None,
                 });
+            }
+            // D2 Materialise (apex-waj.36 cut 1; SPEC-W2 R-5): the /messages
+            // wire has no typed discovery item, so each half replays as the
+            // discovery PAIR — the assistant tool_use naming the discovery
+            // tool (id echoed byte-for-byte, R-5.4) and, adjacent, the user
+            // tool_result whose content is the tool_reference list (FLAT
+            // names, A-16 — never the child short name) in select-list order
+            // (R-5.1). The halves are pushed through the pending buffers in
+            // item order, so the pair lands INSIDE
+            // clean_orphaned_blocks_by_adjacency (R-5.3): a pair split across
+            // a message boundary is silently stripped and 400s one turn later
+            // (G-20). The reference list is gated on `d2_declared` (static ∪
+            // materialised): a reference naming a tool this request cannot declare
+            // is the proven G-16 400, so an unbacked half degrades to the bounded
+            // text summary with a loud warn. The `paired_id` binding stacks the G-20
+            // pairing test ON TOP of that same backing test (`:1313-1314` then
+            // `:1318-1334`), so an unpairable half degrades on the same arm —
+            // the names are G-16's reason, the split is G-20's — never a stub
+            // declaration, never an invented id.
+            ConversationItem::Discovery { item } => {
+                flush_user(&mut pending_user, &mut messages);
+                pending_user_cm = false;
+                pending_user_class = None;
+                if native_messages_selected
+                    && matches!(
+                        item.kind(),
+                        tool_search::ToolSearchKind::ServerToolUse
+                            | tool_search::ToolSearchKind::ToolSearchToolResult
+                    )
+                {
+                    let raw: Result<ContentBlock, _> = serde_json::from_value(item.raw().clone());
+                    match raw {
+                        Ok(block)
+                            if !native_invalid_join
+                                && serde_json::to_value(&block).ok().as_ref()
+                                    == Some(item.raw()) =>
+                        {
+                            pending_assistant.push(block);
+                        }
+                        _ => {
+                            // The infallible builder exposes malformed raw input to the encoder's refusal gate.
+                            pending_assistant.push(ContentBlock::Unknown {
+                                kind: "invalid native Messages history".into(),
+                            });
+                        }
+                    }
+                    continue;
+                }
+                if no_current_tool_surface {
+                    pending_assistant.push(ContentBlock::Text {
+                        text: item.text_summary(),
+                        citations: crate::presence::WirePresence::missing(),
+                        cache_control: None,
+                    });
+                    continue;
+                }
+                match item.kind() {
+                    tool_search::ToolSearchKind::ServerToolUse
+                    | tool_search::ToolSearchKind::Call => {
+                        // CALL half: the tool_use naming the discovery tool.
+                        let name = match item.kind() {
+                            tool_search::ToolSearchKind::ServerToolUse => item
+                                .raw()
+                                .get("name")
+                                .and_then(serde_json::Value::as_str)
+                                .filter(|n| !n.is_empty())
+                                .map(str::to_owned),
+                            // The Responses-family call carries no tool name;
+                            // the donor's Messages-wire carrier is the row's
+                            // declared search carrier tool (G-19; CC1/CC2).
+                            // Replay it only when the caller's static region
+                            // declares it — see `d2_carrier_declared`.
+                            _ => d2_carrier_declared.then(|| TOOL_SEARCH_CARRIER_NAME.to_owned()),
+                        };
+                        let id = item.call_id().or_else(|| item.id()).map(str::to_owned);
+                        match (name, id) {
+                            (Some(name), Some(id)) => {
+                                pending_assistant.push(ContentBlock::ToolUse {
+                                    id,
+                                    name,
+                                    // The search payload verbatim (R-5.1):
+                                    // `arguments` on the Responses family,
+                                    // `input` on the Messages family —
+                                    // `arguments()` covers both.
+                                    input: item.arguments().cloned().unwrap_or_default().into(),
+                                    caller: None,
+                                    cache_control: None,
+                                })
+                            }
+                            _ => {
+                                tracing::warn!(
+                                    "D2 discovery call half degraded to the \
+                                     text summary: no recoverable name or id"
+                                );
+                                pending_assistant.push(ContentBlock::Text {
+                                    text: item.text_summary(),
+                                    citations: crate::presence::WirePresence::missing(),
+                                    cache_control: None,
+                                });
+                            }
+                        }
+                    }
+                    tool_search::ToolSearchKind::Output
+                    | tool_search::ToolSearchKind::ToolSearchToolResult => {
+                        // ANSWER half: the tool_result with the
+                        // tool_reference list.
+                        let names = d2_answer_reference_names(item);
+                        let backed =
+                            !names.is_empty() && names.iter().all(|n| d2_declared.contains(n));
+                        let paired_id = (backed)
+                            .then(|| item.call_id().map(str::to_owned))
+                            .flatten()
+                            .filter(|id| {
+                                // The call half must have emitted the
+                                // matching tool_use into the CURRENT
+                                // assistant buffer — otherwise the
+                                // tool_result is an orphan the adjacency
+                                // pass strips (G-20), so degrade instead.
+                                pending_assistant.iter().any(|b| {
+                                    matches!(
+                                        b,
+                                        ContentBlock::ToolUse {
+                                            id: emitted, ..
+                                        } if emitted == id
+                                    )
+                                })
+                            });
+                        match paired_id {
+                            Some(tool_use_id) => {
+                                // Close the assistant message carrying the
+                                // tool_use BEFORE the tool_result opens, so
+                                // the pair is adjacent whatever item follows
+                                // (G-20).
+                                flush_assistant(&mut pending_assistant, &mut messages);
+                                pending_user.push(ContentBlock::ToolResult {
+                                    tool_use_id,
+                                    content: ToolResultContent::Blocks(
+                                        names
+                                            .into_iter()
+                                            .map(|tool_name| ContentBlock::ToolReference {
+                                                tool_name,
+                                            })
+                                            .collect(),
+                                    ),
+                                    is_error: false,
+                                    cache_control: None,
+                                });
+                            }
+                            _ => {
+                                tracing::warn!(
+                                    n_refs = names.len(),
+                                    "D2 discovery answer half degraded to \
+                                     the text summary: the reference list is \
+                                     unbacked, unkeyed, or unpaired (G-16 \
+                                     400 guard — no stub declaration, no \
+                                     invented id)"
+                                );
+                                pending_assistant.push(ContentBlock::Text {
+                                    text: item.text_summary(),
+                                    citations: crate::presence::WirePresence::missing(),
+                                    cache_control: None,
+                                });
+                            }
+                        }
+                    }
+                }
             }
             // `tco_*` blobs carry only `signature`; real reasoning sets `thinking`
             ConversationItem::Reasoning(r) => {
@@ -896,8 +1524,7 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                     Some(m) => m,
                     None => forward_model[item_idx],
                 };
-                let r8_suppressed = r8_active
-                    && matches!(owner_model, Some(m) if m != model_slug);
+                let r8_suppressed = r8_active && matches!(owner_model, Some(m) if m != model_slug);
                 if !r8_suppressed && (!thinking.is_empty() || !signature.is_empty()) {
                     pending_assistant.push(ContentBlock::Thinking {
                         thinking,
@@ -913,7 +1540,9 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
 
     // MW-1 D5 stage 3: adjacency cleanup (emptied user and assistant
     // messages are removed).
-    clean_orphaned_blocks_by_adjacency(&mut messages);
+    if !native_live_pending {
+        clean_orphaned_blocks_by_adjacency(&mut messages);
+    }
 
     // MW-2 D2 (leading-assistant repair): post-merge, pre-strip,
     // pre-trailing-repair — run AFTER the adjacency cleanup so a leading
@@ -934,6 +1563,7 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                 role: MessageRole::User,
                 content: MessageContent::Blocks(vec![ContentBlock::Text {
                     text: "[Continue]".to_string(),
+                    citations: crate::presence::WirePresence::missing(),
                     cache_control: None,
                 }]),
             },
@@ -948,6 +1578,43 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
     strip_thinking_blocks(&mut messages, req.thinking_replay.as_deref() != Some("off"));
     repair_trailing_assistant(&mut messages);
 
+    // R-2 (apex-waj.36 cut 2; SPEC-W2 R-2.4, C-6): the deferred-name
+    // advertisement is a `system[]` TEXT BLOCK — not a `role:"system"`
+    // message (R-2.5: `MessageRole` has only User/Assistant; a system
+    // message landing between a tool_use and its tool_result would be
+    // silently stripped by the adjacency cleanup, G-20 — exactly the
+    // failure a message-form ad invites). Placed after the row's STABLE
+    // instruction blocks (the leading System run) and before any
+    // turn-variable block, INSIDE the cached prefix (the marker pass
+    // below marks the last system block — T-2.6). An empty deferred set
+    // emits nothing (a sentence-only ad has no information to carry).
+    // apex-hw0c fix-1: the ad also requires the carrier to be declared by the
+    // caller's static region (`d2_carrier_declared`), because the sentence names
+    // that tool twice as the way to load the deferred schemas. On a surface that
+    // never registers it the encoder declares it neither (the R-3 declaration),
+    // so the sentence would otherwise invite a call the dispatcher cannot answer
+    // — the cites are on the `TOOL_SEARCH_CARRIER_NAME` doc.
+    if req
+        .search_admission
+        .is_some_and(|admission| admission.admitted())
+        && d2_carrier_declared
+        && !d2_deferred.is_empty()
+    {
+        let stable_system_count = items
+            .iter()
+            .take_while(|item| matches!(item, ConversationItem::System(_)))
+            .count();
+        let at = stable_system_count.min(system_blocks.len());
+        system_blocks.insert(
+            at,
+            TextBlock {
+                r#type: "text".to_string(),
+                text: d2_advertisement_fragment(&d2_deferred),
+                cache_control: None,
+            },
+        );
+    }
+
     // ANTHROPIC-WIRE-1 (cut 3): only "1h" reaches the wire; "5m"/absent and
     // unknown tiers map to the wire default (no ttl field).
     let head_ttl = crate::messages::cache_control_ttl(req.cache_ttl.as_deref());
@@ -955,8 +1622,10 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
 
     let system: Option<SystemParam> = if system_blocks.is_empty() {
         None
-    } else if system_blocks.len() == 1 && system_blocks[0].cache_control.is_none() {
-        Some(SystemParam::Text(system_blocks[0].text.clone()))
+    } else if let [block] = system_blocks.as_slice()
+        && block.cache_control.is_none()
+    {
+        Some(SystemParam::Text(block.text.clone()))
     } else {
         Some(SystemParam::Blocks(system_blocks))
     };
@@ -978,15 +1647,32 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
     // order (binding emission order, cache-stability). A server-tools-only
     // row (no client tools) still projects a non-empty tools array.
     let tools: Option<Vec<ToolParam>> = {
+        let admitted = req.search_admission.is_some_and(SearchAdmission::admitted);
         let mut mapped: Vec<ToolParam> = req
             .tools
             .iter()
-            .map(|t| ToolParam::Custom(crate::messages::ToolCustom {
-                name: t.name.clone(),
-                description: t.description.clone(),
-                input_schema: t.parameters.clone(),
-                cache_control: None,
-            }))
+            .map(|t| {
+                ToolParam::Custom(crate::messages::ToolCustom {
+                    name: t.name.clone(),
+                    description: t.description.clone(),
+                    input_schema: t.parameters.clone(),
+                    cache_control: None,
+                    // MSGDEFERLOWER-1 (apex-lk0d): the Messages twin of
+                    // `conversation/responses.rs:834`. A static client tool whose
+                    // `exposure` (`conversation.rs:922`) the shell already set to
+                    // `Deferred` — `turn_base_tool_specs`,
+                    // `xai-grok-shell/src/session/acp_session_impl/sampler_turn.rs:361`
+                    // — rides an ADMITTED row with `defer_loading: true`. It keeps its
+                    // full declaration: the lowering withholds it from the provider's
+                    // eager corpus, it never drops it from `tools[]`. Every other cell
+                    // emits `None`, which serialises no key (`src/messages.rs:620`), so
+                    // an un-admitted row and an admitted row with nothing withheld stay
+                    // byte-identical to pre-cut (the scope rule). `Some(false)` is
+                    // unrepresentable here, which is R-1.6's donor divergence.
+                    defer_loading: (admitted && t.exposure == ToolExposure::Deferred)
+                        .then_some(true),
+                })
+            })
             .collect();
         // F5 per-tool breakpoint: the marker spends the free 4th marker
         // slot on the LAST CLIENT tool. Union-forced re-wrap (MSGW F1):
@@ -995,6 +1681,15 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
         // member (which carries no cc by config).
         if req.tool_cache_breakpoint == Some(ToolCacheBreakpoint::Last) && !mapped.is_empty() {
             let last = mapped.len() - 1;
+            // R-6 (apex-waj.36 cut 1): the marker is PINNED to the last
+            // STATIC client tool — this block runs BEFORE the placeholder
+            // and materialised appends below, so `last` (and the bytes of
+            // tools[0..=last]) are promotion-invariant. Marking the
+            // pre-cut `mapped[len-1]` after the appends would move the
+            // marker onto a materialised entry on every promotion (the R-6
+            // money mutant: a silent, billed per-promotion cache write of
+            // the whole tools block). Off/None = zero cache_control under
+            // tools[].
             // The scrutinee is `&mut mapped[last]`: the field binds by
             // implicit `&mut` (an explicit `ref mut` is illegal here).
             if let ToolParam::Custom(crate::messages::ToolCustom { cache_control, .. }) =
@@ -1003,43 +1698,181 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                 *cache_control = Some(crate::messages::CacheControl::ephemeral());
             }
         }
-        // Canonical dated type strings (the config layer resolved family
-        // names + soft-refused unknown slugs).
-        if let Some(ref members) = req.server_tools {
-            for t in members {
-                match crate::messages::server_tool_from_type(t) {
-                    Some(mut member) => {
-                        // mcp_toolset: the producer fills the required
-                        // mcp_server_name from the row's pairing key. The
-                        // config layer HARD-refuses pairing violations,
-                        // so the None arm is a defensive backstop, never
-                        // a panic (SDD §3.5, FIX-PASS R4/R5).
-                        if let crate::messages::ToolServer::McpToolset {
-                            ref mut mcp_server_name,
-                            ..
-                        } = member
-                        {
-                            match req.mcp_toolset_server.clone() {
-                                Some(name) => *mcp_server_name = name,
-                                None => {
-                                    tracing::warn!(
-                                        "mcp_toolset without mcp_toolset_server \
-                                         (config-layer hard-refusal backstop); \
-                                         skipping member"
-                                    );
-                                    continue;
-                                }
-                            }
-                        }
-                        mapped.push(ToolParam::Server(member));
-                    }
-                    None => tracing::warn!(
-                        type = %t,
-                        "unknown server-tool type string (config-layer \
-                         validated); skipping"
-                    ),
-                }
-            }
+        // D2 Materialise (apex-waj.36 cut 1; SPEC-W2 R-7): the
+        // DeferredToolPlaceholder takes a FIXED index — the first slot
+        // after the static region — when the row admits native discovery.
+        // Emitted verbatim (the sha256[:12]=c1b7a0ad4cfe byte pin is N-1's
+        // CC5 gate, not this cut's). It is donor parity, NOT a provider
+        // requirement (R-7.4): never dispatched, and it counts as deferred
+        // for H-12 (a `[placeholder]`-only tools[] trips it by design).
+        if admitted {
+            mapped.push(ToolParam::Custom(crate::messages::ToolCustom {
+                name: "DeferredToolPlaceholder".to_owned(),
+                description: Some(
+                    "Reserved placeholder that keeps deferred tool loading \
+                     active; never call this tool."
+                        .to_owned(),
+                ),
+                input_schema: serde_json::json!({"type": "object", "properties": {}}),
+                cache_control: None,
+                defer_loading: Some(true),
+            }));
+        }
+        // R-3 (apex-waj.36 cut 2; SPEC-W2 R-3; re-ruled by apex-hw0c fix-1): the
+        // search carrier declaration — the only tool that loads deferred schemas.
+        // An admitted row CANONICALISES the caller's own entry, in place, or
+        // declares nothing. The name lookup below is the gate: no match means the
+        // caller's surface has no carrier to canonicalise, and cut 2's fallback
+        // `None => mapped.push(..)` is gone because it declared a tool no
+        // dispatcher can answer (the `TOOL_SEARCH_CARRIER_NAME` doc above carries
+        // the dispatch cites). Presets that never register it:
+        // `grok_computer_toolset` (xai-grok-agent/src/config.rs:165),
+        // `grok_build_concise_toolset` (:279), `explore_toolset` (:349),
+        // `plan_toolset` (:362), `opencode_toolset` (:511) — none pushes
+        // `search_tool::SearchTool`, and admission cannot see that:
+        // `admitted() = supports_search_tool && has_searchable_tools`
+        // (conversation/responses.rs:1199-1201) with
+        // `has_searchable_tools = !declared_tools.is_empty()` (:1245-1247).
+        // In place also keeps the entry position-stable, so the R-6 `Last`
+        // breakpoint pin above keeps its pre-cut meaning. R-3.1: `query` +
+        // `max_results` both required, `max_results` default 5; R-3.3: NO `limit`
+        // key (that is the Responses spelling — optional, default 8).
+        // `defer_loading` is not touched here — the static map decides it at
+        // `:1535`: a live declared carrier is `None` (no such key on the donor
+        // entry — N-1's CC5 byte pin); `true` only if it is itself `Deferred`.
+        if admitted
+            && let Some(ToolParam::Custom(custom)) = mapped.iter_mut().find(|tool| {
+                matches!(
+                    tool,
+                    ToolParam::Custom(crate::messages::ToolCustom {
+                        name,
+                        ..
+                    }) if name == TOOL_SEARCH_CARRIER_NAME
+                )
+            })
+        {
+            custom.description = Some(TOOL_SEARCH_D2_DESCRIPTION.to_owned());
+            custom.input_schema = tool_search_d2_input_schema();
+        }
+        // R-1 (apex-waj.36 cut 1): the materialised region — one entry per
+        // distinct FLAT name the conversation has loaded, appended AFTER
+        // the static region (and the placeholder), ASCII by flat name
+        // (R-1.3). Full schema from the stored definition (R-1.5 — never a
+        // {name}-only stub), defer_loading: Some(true) as a class marker,
+        // never a load-state flag (R-1.6).
+        for (flat, definition) in &d2_materialised {
+            let description = definition
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            let input_schema = definition
+                .get("parameters")
+                .cloned()
+                .filter(|schema| schema.is_object())
+                .unwrap_or_else(|| {
+                    tracing::warn!(
+                        tool = flat.as_str(),
+                        "D2 materialised definition carries no object \
+                         `parameters`; declaring a minimal schema"
+                    );
+                    serde_json::json!({"type": "object"})
+                });
+            mapped.push(ToolParam::Custom(crate::messages::ToolCustom {
+                name: flat.clone(),
+                description,
+                input_schema,
+                cache_control: None,
+                defer_loading: Some(true),
+            }));
+        }
+        if !d2_materialised.is_empty() {
+            // // R-0.2: the `mid-conversation-tool-changes-2026-07-01`
+            // // beta cannot be verified at this seam (catalog fact,
+            // // sampler HTTP layer); Cut 2 replaces this warn with the
+            // // real check.
+            tracing::warn!(
+                n = d2_materialised.len(),
+                "D2 materialise: {} tool(s) declared from the loaded \
+                 discovery set; the mid-conversation-tool-changes beta is \
+                 a catalog fact not visible at the encoder seam (R-0.2)",
+                d2_materialised.len()
+            );
+        }
+        mapped.extend(emitted_server_tools);
+        // apex-nfdb (MSGVENDORDECL-1): the provider-executed search trigger, derived
+        // from admission (the fold mirrors the Responses twin,
+        // `conversation/responses.rs:814`); a non-admitted row emits nothing here.
+        // The bundled config rung reads `supports_search_tool` through at
+        // `xai-grok-shell/src/agent/config.rs:4915` while hardcoding
+        // `server_tools: None` at `:4978`, so the `req.server_tools` block above can
+        // never express this entry from a baked value.
+        //
+        // Position is load-bearing: it must stay AFTER the R-6 stamp site
+        // (`conversation/messages.rs:1544-1545`), whose scrutinee matches only a
+        // `ToolParam::Custom` (`:1556-1557`). Appended before it, this entry takes the
+        // `last` slot and the marker leaves `tools[]` altogether rather than moving
+        // onto it — measured: brief §3's reorder mutant leaves zero `cache_control`
+        // entries under `tools[]`. Killed by
+        // `nfdb_n4_vendor_entry_never_collects_the_r6_cache_marker`.
+        //
+        // Suppressed when already declared, never duplicated: ONE `SamplingConfig`
+        // writes both request fields — the tool surface
+        // (`xai-chat-state/src/actor/request_builder.rs:88`) and `server_tools`
+        // (`:106`) — and `server_tool_from_type` maps the dated slug to this same
+        // variant with this same `name` (`src/messages.rs:1216-1222`), so a row that
+        // both admits and selects `tool_search` would otherwise project the
+        // declaration twice. The guard only sees that config-produced member because
+        // this block runs after its projection (`:1664`); both facts are pinned by
+        // `nfdb_n6_admitted_row_never_declares_the_vendor_entry_twice`, measured red
+        // for an append above `:1664`.
+        //
+        // Two open questions ride on this append, both owed a lane-N ruling. (1)
+        // Auxiliary side-calls reach it too: they admit over the turn's real tool
+        // surface (`xai-grok-shell/src/session/acp_session_impl/side_call.rs:139-142`,
+        // tools from `acp_session_impl/recap.rs:176`) while never executing tools
+        // themselves (`acp_session_impl/side_call.rs:160-161`), so a /btw call now
+        // declares a search the provider can run inside it. (2) The same admission
+        // also drives R-7's placeholder (`:1569-1581`) and the R-3 carrier
+        // canonicalisation (`:1604-1617`), and the R-2 advertisement keys off it plus
+        // `d2_carrier_declared` and a non-empty deferred set (`:1463-1467`), so a
+        // registering preset can put all of them in one `tools[]` beside this entry.
+        //
+        // Every 200 arm in the pinned capture declares this entry at `tools[0]`, never
+        // last: the shipped position is unproven, so the §6 harness capture must
+        // exercise a trailing placement before the baked flag is banked as firing.
+        if admitted
+            && !mapped.iter().any(|tool| {
+                matches!(
+                    tool,
+                    ToolParam::Server(
+                        crate::messages::ToolServer::ToolSearchToolBm2520251119 { .. }
+                    )
+                )
+            })
+        {
+            mapped.push(ToolParam::Server(
+                crate::messages::ToolServer::ToolSearchToolBm2520251119 {
+                    // Both values are pinned from the 200-returning probe
+                    // `~/hts-o-durable/captures/20261008T011235Z-vertex-native-search/A1-nobeta.req.json`:
+                    // `name` is NOT the dated slug, and `type` is this variant's serde
+                    // rename (`src/messages.rs:935`). The `None`s below omit every
+                    // optional key, so the entry serialises exactly the `{type, name}`
+                    // pair every 200 arm carries. The all-deferred control
+                    // (`N1-all-deferred.req.json`, HTTP 400) sets `defer_loading: true`
+                    // on this very entry and is refused with "At least one tool must
+                    // have defer_loading=false".
+                    //
+                    // `server_tool_from_type` builds this same pair for the same slug
+                    // (`src/messages.rs:1216-1222`), so the bytes have two authors:
+                    // `nfdb_n1_...` pins this entry to the probe and `nfdb_n7_...` pins
+                    // the map's arm to the same pair; a rename must move both sites.
+                    name: "tool_search_tool_bm25".to_owned(),
+                    allowed_callers: None,
+                    cache_control: None,
+                    defer_loading: None,
+                    strict: None,
+                },
+            ));
         }
         if mapped.is_empty() {
             None
@@ -1051,16 +1884,12 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
     let dptu = req.disable_parallel_tool_use;
     let tool_choice: Option<ToolChoiceParam> = match req.tool_choice.as_ref() {
         Some(tc) => Some(match tc {
-            ConversationToolChoice::Auto => {
-                ToolChoiceParam::Auto {
-                    disable_parallel_tool_use: dptu,
-                }
-            }
-            ConversationToolChoice::Required => {
-                ToolChoiceParam::Any {
-                    disable_parallel_tool_use: dptu,
-                }
-            }
+            ConversationToolChoice::Auto => ToolChoiceParam::Auto {
+                disable_parallel_tool_use: dptu,
+            },
+            ConversationToolChoice::Required => ToolChoiceParam::Any {
+                disable_parallel_tool_use: dptu,
+            },
             ConversationToolChoice::Function(name) => ToolChoiceParam::Tool {
                 name: name.clone(),
                 disable_parallel_tool_use: dptu,
@@ -1070,7 +1899,9 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
         }),
         // Operator declared the toggle with no explicit choice: emit explicit auto (behavior-preserving
         // — auto is the default) carrying the toggle.
-        None => dptu.map(|v| ToolChoiceParam::Auto { disable_parallel_tool_use: Some(v) }),
+        None => dptu.map(|v| ToolChoiceParam::Auto {
+            disable_parallel_tool_use: Some(v),
+        }),
     };
 
     // WIRE-NEUTRAL-2 (apex-ayl.86): ultra is resolved at the REQUEST level,
@@ -1082,8 +1913,7 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
     // pre-cut `to_messages_api` path, zero-diff (M2).
     let effort = match req.reasoning_effort {
         Some(crate::ReasoningEffort::Ultra) => Some(
-            req
-                .ultra_wire_effort
+            req.ultra_wire_effort
                 .unwrap_or(crate::ReasoningEffort::Max)
                 .as_str()
                 .to_string(),
@@ -1157,10 +1987,9 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
         stop_sequences: req.stop_sequences.clone(),
         thinking,
         output_config,
-        metadata: req
-            .user_id
-            .clone()
-            .map(|uid| crate::messages::Metadata { user_id: RequestPresence::value(uid) }),
+        metadata: req.user_id.clone().map(|uid| crate::messages::Metadata {
+            user_id: RequestPresence::value(uid),
+        }),
         // MGW F1 (apex-ayl.115): the config-declared servers ride the
         // wire in BETA param form (r#type "url").
         mcp_servers: req.mcp_servers.clone().map(|decls| {
@@ -1198,6 +2027,7 @@ impl From<crate::messages::MessagesResponse> for ConversationItem {
                     id, name, input, ..
                 } => {
                     tool_calls.push(ToolCall {
+                        namespace: None,
                         id: Arc::<str>::from(id),
                         name,
                         arguments: Arc::<str>::from(

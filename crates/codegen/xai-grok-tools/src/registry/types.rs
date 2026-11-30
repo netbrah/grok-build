@@ -38,6 +38,21 @@ fn tool_packs() -> &'static Mutex<Vec<ToolPack>> {
 pub fn register_tool_pack(pack: ToolPack) {
     tool_packs().lock().push(pack);
 }
+/// Input-schema property names that, across the harnesses served here, hold the file a tool
+/// touches. A registered tool exposing one of these without a
+/// [`ToolMetadata::lock_path_param`] is flagged by
+/// [`ToolRegistryBuilder::unclassified_path_tools`].
+pub const LOCK_PATH_SHAPED_PROPERTIES: &[&str] = &[
+    "file_path",
+    "path",
+    "target_file",
+    "filePath",
+    "target_notebook",
+];
+/// Registered tools with a path-shaped property that deliberately declare no
+/// [`ToolMetadata::lock_path_param`]. Every entry needs a reason; the audit skips these ids.
+pub const LOCK_PATH_UNLOCKED_BY_DESIGN: &[&str] =
+    &["OpenCode:glob", "Pi:find", "Pi:ls", "GrokBuild:memory_get"];
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ToolConfig {
     pub id: String,
@@ -261,24 +276,6 @@ pub struct SessionContext {
     /// Hosts that expect a different tag name may override this.
     pub system_reminder_tag: &'static str,
 }
-/// Default metadata for dynamically registered tools (e.g., MCP tools)
-/// that don't implement `ToolMetadata`.
-struct DefaultToolMetadata {
-    kind: ToolKind,
-    description: String,
-}
-#[async_trait::async_trait]
-impl ToolMetadata for DefaultToolMetadata {
-    fn kind(&self) -> ToolKind {
-        self.kind
-    }
-    fn tool_namespace(&self) -> ToolNamespace {
-        ToolNamespace::MCP
-    }
-    fn description_template(&self) -> &str {
-        &self.description
-    }
-}
 /// Drain a `ToolStream<TypedToolOutput>` to the terminal result's `value`.
 /// Progress items are discarded.
 pub async fn drain_value_stream(
@@ -302,6 +299,22 @@ fn stream_no_terminal_error() -> xai_tool_runtime::ToolError {
         "stream_no_terminal",
         "dispatch stream ended without a terminal item",
     )
+}
+fn context_for_call(
+    tool_call_id: &str,
+    cwd_override: Option<std::path::PathBuf>,
+    cancellation: Option<tokio_util::sync::CancellationToken>,
+) -> xai_tool_runtime::ToolCallContext {
+    let call_id = xai_tool_protocol::ToolCallId::new(tool_call_id)
+        .unwrap_or_else(|_| xai_tool_protocol::ToolCallId::new_v7());
+    let mut ctx = xai_tool_runtime::ToolCallContext::new(call_id);
+    if let Some(cwd) = cwd_override {
+        ctx.insert(xai_tool_runtime::Cwd(cwd));
+    }
+    if let Some(cancellation) = cancellation {
+        ctx.insert(xai_tool_runtime::Cancellation(cancellation));
+    }
+    ctx
 }
 /// Converts a dispatch's `serde_json::Value` back into a `ToolOutput`.
 type OutputConverter =
@@ -374,6 +387,8 @@ struct FinalizedTool {
     output_converter:
         Arc<dyn Fn(serde_json::Value) -> Result<ToolOutput, serde_json::Error> + Send + Sync>,
     definition: ToolDefinition,
+    /// `use_tool` re-exported without the MCP file forms, for sampling backends that must not see them. `None` elsewhere.
+    inline_mcp_definition: Option<ToolDefinition>,
     /// Effective params (defaults merged with client overrides).
     /// Kept for building `ProposedTool` during reminder evaluation and for
     /// params-aware finalized definition construction.
@@ -393,6 +408,20 @@ struct FinalizedTool {
     /// registered (MCP) tools.
     contract_version: Option<String>,
 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisteredToolIdentity {
+    pub tool_id: String,
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolDefinitionVariants {
+    pub definition: ToolDefinition,
+    pub inline_mcp_definition: ToolDefinition,
+    pub namespace: ToolNamespace,
+    pub kind: ToolKind,
+}
+
 /// Toolset produced by `ToolRegistryBuilder::finalize()`. The tools vector is wrapped in `parking_lot::RwLock` to allow
 /// concurrent read access (tool dispatch) with rare write access (MCP tool registration). The read guard is held only
 /// for microsecond lookups — never across `.await`.
@@ -478,6 +507,10 @@ pub struct ToolRegistryBuilder {
     /// model. Exposed to description templates as `system_reminders_enabled` so "you are notified on completion" promises
     /// are only rendered when the client actually delivers them.
     system_reminders_enabled: bool,
+    mcp_file_input_preparation: bool,
+    /// The daemon's per-command sandbox seam, stored in `Resources` at finalize so the Bash tool's
+    /// spawn site finds it (`crate::sandbox_launch`).
+    sandbox_launch: Option<crate::sandbox_launch::SandboxLaunchHook>,
 }
 impl Default for ToolRegistryBuilder {
     fn default() -> Self {
@@ -542,7 +575,13 @@ impl ToolRegistryBuilder {
                 kind,
                 requires,
                 default_params: serde_json::to_value(P::default()).unwrap_or_default(),
-                input_schema: generate_schema_cached::<T::Args>(),
+                input_schema: if kind == ToolKind::UseTool {
+                    serde_json::json!(
+                        crate::implementations::use_tool::UseToolInput::input_schema(true)
+                    )
+                } else {
+                    generate_schema_cached::<T::Args>()
+                },
                 metadata: Box::new(tool),
                 output_converter: Box::new(|value| {
                     let typed: T::Output = serde_json::from_value(value)?;
@@ -586,6 +625,55 @@ impl ToolRegistryBuilder {
             .map(|(name, entry)| (name.clone(), entry.kind))
             .collect()
     }
+    /// Registry-wide audit of [`ToolMetadata::lock_path_param`]. Returns one message per
+    /// registered tool that violates either rule:
+    ///
+    /// 1. A declared `lock_path_param` must name a property of the tool's canonical input schema.
+    /// 2. A tool whose schema has a path-shaped property ([`LOCK_PATH_SHAPED_PROPERTIES`]) must
+    ///    declare a `lock_path_param`, unless its qualified id is in `unlocked_by_design` — tools
+    ///    whose path property is deliberately not a lock key (a directory to list, a memory-store
+    ///    path). Each allowlisted id should carry a one-line reason at the call site.
+    ///
+    /// This is the guard that keeps a new harness from landing with an unclassified edit tool,
+    /// which would otherwise silently lose per-path serialization on the server and every client.
+    pub fn unclassified_path_tools(&self, unlocked_by_design: &[&str]) -> Vec<String> {
+        let mut problems = Vec::new();
+        let mut ids: Vec<&String> = self.tools.keys().collect();
+        ids.sort();
+        for id in ids {
+            let Some(entry) = self.tools.get(id) else {
+                continue;
+            };
+            let properties = entry
+                .input_schema
+                .get("properties")
+                .and_then(serde_json::Value::as_object);
+            let has_property =
+                |name: &str| properties.is_some_and(|props| props.contains_key(name));
+            match entry.metadata.lock_path_param() {
+                Some(param) if !has_property(param) => problems.push(format!(
+                    "{id}: lock_path_param() = {param:?} is not a property of its input schema"
+                )),
+                Some(_) => {}
+                None => {
+                    if unlocked_by_design.contains(&id.as_str()) {
+                        continue;
+                    }
+                    if let Some(shaped) = LOCK_PATH_SHAPED_PROPERTIES
+                        .iter()
+                        .find(|name| has_property(name))
+                    {
+                        problems.push(format!(
+                            "{id}: input schema has path-shaped property {shaped:?} but \
+                             lock_path_param() is None; declare it on the tool's ToolMetadata \
+                             or allowlist the tool with a reason"
+                        ));
+                    }
+                }
+            }
+        }
+        problems
+    }
     /// Register a cross-cutting reminder. Cross-cutting reminders fire after every tool call. They inspect `ToolOutput` and
     /// `Resources` to decide whether to emit reminder text. Reminders that need tool/param names use `TemplateRenderer`
     /// from Resources at runtime — no per-reminder configuration needed.
@@ -605,6 +693,8 @@ impl ToolRegistryBuilder {
             reminders: Vec::new(),
             shared_local_registry: None,
             system_reminders_enabled: true,
+            mcp_file_input_preparation: false,
+            sandbox_launch: None,
         };
         b.register_with_params::<grok_build::BashTool, grok_build::bash::BashParams>();
         b.register_with_params::<grok_build::ReadFileTool, grok_build::read_file::ReadFileParams>();
@@ -620,9 +710,12 @@ impl ToolRegistryBuilder {
         b.register::<grok_build::UpdateGoalTool>();
         b.register::<grok_build::WorkflowTool>();
         b.register::<grok_build::TaskOutputTool>();
-        b.register::<grok_build::GetTerminalCommandOutputTool>();
+        b.register_with_params::<
+                grok_build::GetTerminalCommandOutputTool,
+                grok_build::task_output::terminal_command::TerminalCommandOutputParams,
+            >();
         b.register::<grok_build::WaitTasksTool>();
-        b.register::<grok_build::TaskTool>();
+        b.register_with_params::<grok_build::TaskTool, grok_build::task::TaskParams>();
         b.register::<grok_build::SendSubagentMessageTool>();
         // Native v2 multi-agent tools (MA-3): registered like every other
         // built-in; per-agent availability is controlled by the agent
@@ -708,24 +801,32 @@ impl ToolRegistryBuilder {
         self.shared_local_registry = Some(registry);
         self
     }
+    /// Inject the per-command sandbox seam; the Bash tool's spawn site reads it back from
+    /// `Resources` (`crate::sandbox_launch`). Without it every command runs unwrapped.
+    pub fn with_sandbox_launch(mut self, hook: crate::sandbox_launch::SandboxLaunchHook) -> Self {
+        self.sandbox_launch = Some(hook);
+        self
+    }
     /// Dump tools manifest as JSON for the client.
     pub fn get_tools_config_raw(&self) -> serde_json::Value {
         let out: HashMap<&str, serde_json::Value> = self
             .tools
             .iter()
-            .map(|(name, e)| {
-                (
-                    name.as_str(),
-                    serde_json::json!({
+            .map(|(name, e)| (
+                name.as_str(),
+                serde_json::json!({
                         "namespace": e.namespace,
                         "id": e.id,
                         "kind": e.kind,
                         "default_params": e.default_params,
-                        "input_schema": e.input_schema,
+                        "input_schema": if e.kind == ToolKind::UseTool {
+                            serde_json::json!(crate::implementations::use_tool::UseToolInput::input_schema(false))
+                        } else {
+                            e.input_schema.clone()
+                        },
                         "requires": e.requires,
                     }),
-                )
-            })
+            ))
             .collect();
         serde_json::to_value(&out).expect("tool_config_raw_to_not_fail")
     }
@@ -776,6 +877,30 @@ impl ToolRegistryBuilder {
                         .with_category("behavior_version"),
                 );
                 continue;
+            }
+            if entry.metadata.kind() == ToolKind::UseTool
+                && let Some(mapping) = &tool_config.params_name_overrides
+            {
+                let fields = ["tool_name", "tool_input", "tool_input_file", "file"];
+                let mut destinations = std::collections::HashSet::new();
+                let has_collision = mapping.iter().any(|(canonical, client)| {
+                    !destinations.insert(client.as_str())
+                        || (canonical != client && fields.contains(&client.as_str()))
+                }) || fields
+                    .iter()
+                    .filter(|field| !mapping.contains_key(**field))
+                    .any(|field| !destinations.insert(*field));
+                if has_collision {
+                    errors.push(
+                        RequirementError::new(
+                            tool_config.id.clone(),
+                            "ambiguous MCP wrapper parameter mapping",
+                        )
+                        .with_field_path("params_name_overrides")
+                        .with_category("parameter_mapping"),
+                    );
+                    continue;
+                }
             }
             let effective = match compute_effective_params(entry, tool_config) {
                 Ok(effective) => effective,
@@ -879,6 +1004,11 @@ impl ToolRegistryBuilder {
     pub fn set_system_reminders_enabled(&mut self, enabled: bool) {
         self.system_reminders_enabled = enabled;
     }
+    /// Opt in only when the host prepares file-backed MCP calls before tool dispatch.
+    pub fn with_mcp_file_input_preparation(mut self) -> Self {
+        self.mcp_file_input_preparation = true;
+        self
+    }
     pub fn finalize(
         self,
         config: ToolServerConfig,
@@ -905,18 +1035,27 @@ impl ToolRegistryBuilder {
         if !errors.is_empty() {
             return Err(errors);
         }
+        let mcp_file_input_supported =
+            self.mcp_file_input_preparation && ctx.fs.supports_bounded_read();
+        let preset_name = config.behavior_preset.as_deref().unwrap_or("current");
         let mut kind_to_name: HashMap<ToolKind, String> = HashMap::new();
         for tool_config in &config.tools {
-            let entry = &self.tools[&tool_config.id];
+            let Some(entry) = self.tools.get(&tool_config.id) else {
+                continue;
+            };
             let client_name = tool_config.resolve_client_name(&entry.id);
             kind_to_name.entry(entry.kind).or_insert(client_name);
         }
         let mut kind_params: HashMap<ToolKind, HashMap<String, String>> = HashMap::new();
         for tool_config in &config.tools {
-            let entry = &self.tools[&tool_config.id];
+            let Some(entry) = self.tools.get(&tool_config.id) else {
+                continue;
+            };
             let map = kind_params.entry(entry.kind).or_default();
-            if let Some(props) = entry
-                .input_schema
+            let advertised = Self::advertised_input_schema(preset_name, entry, tool_config);
+            if let Some(props) = advertised
+                .as_ref()
+                .unwrap_or(&entry.input_schema)
                 .get("properties")
                 .and_then(|p| p.as_object())
             {
@@ -933,7 +1072,8 @@ impl ToolRegistryBuilder {
             crate::implementations::grok_build::send_feedback::drafts_file_path(&session_folder.0);
         let renderer = TemplateRenderer::new(kind_to_name.clone(), kind_params.clone())
             .with_system_reminders_enabled(self.system_reminders_enabled)
-            .with_feedback_drafts_path(feedback_drafts_path);
+            .with_feedback_drafts_path(feedback_drafts_path)
+            .with_whole_read(truncation_config.whole_read);
         let mut tools = Vec::new();
         let mut resources = Resources::new();
         resources.insert(crate::types::resources::Terminal(ctx.backend));
@@ -942,6 +1082,9 @@ impl ToolRegistryBuilder {
         resources.insert(crate::types::resources::Cwd(cwd.clone()));
         resources.insert(session_folder);
         resources.insert(crate::types::resources::SessionEnv(ctx.session_env));
+        if let Some(hook) = self.sandbox_launch.take() {
+            resources.insert(hook);
+        }
         if let Some(owner_session_id) = ctx.owner_session_id.clone() {
             resources.insert(crate::types::resources::OwnerSessionId(owner_session_id));
         }
@@ -1063,7 +1206,6 @@ impl ToolRegistryBuilder {
             ResourcesPersistence::new(dir.join("resources_state.json"))
         });
         persistence.load(&mut resources);
-        let preset_name = config.behavior_preset.as_deref().unwrap_or("current");
         let local_registry = self.shared_local_registry.take().unwrap_or_default();
         for tool_config in &config.tools {
             let entry = self.tools.remove(&tool_config.id).unwrap();
@@ -1092,32 +1234,51 @@ impl ToolRegistryBuilder {
                 .iter()
                 .map(|(canonical, client)| (client.clone(), canonical.clone()))
                 .collect();
-            let effective_params = compute_effective_params(&entry, tool_config)
+            let mut effective_params = compute_effective_params(&entry, tool_config)
                 .map_err(|e| vec![requirement_error_from_param_error(&tool_config.id, e)])?;
-            let mut definition = entry.metadata.versioned_definition(
-                contract_version.as_deref(),
-                &client_name,
-                tool_config.description_override.as_deref(),
-                &renderer,
-                &param_map,
-                &entry.input_schema,
-                &effective_params,
-            );
-            if let Some(desc) = &definition.function.description {
-                definition.function.description = Some(truncation_config.interpolate_description(
-                    desc,
+            if entry.kind == ToolKind::UseTool {
+                effective_params = merge_json(
+                    &effective_params,
+                    &serde_json::json!({crate::implementations::use_tool::FILE_INPUT_SUPPORTED: mcp_file_input_supported}),
+                );
+            }
+            let build_definition = |effective_params: &serde_json::Value| {
+                let mut definition = entry.metadata.versioned_definition(
+                    contract_version.as_deref(),
+                    &client_name,
+                    tool_config.description_override.as_deref(),
+                    &renderer,
+                    &param_map,
+                    &entry.input_schema,
+                    effective_params,
+                );
+                if let Some(desc) = &definition.function.description {
+                    definition.function.description =
+                        Some(truncation_config.interpolate_description(
+                            desc,
+                            &client_name,
+                            crate::DEFAULT_TOOL_OUTPUT_BYTES,
+                            xai_tool_types::max_wait_block_ms(),
+                        ));
+                }
+                renderer.render_schema_descriptions(&mut definition.function.parameters);
+                truncation_config.apply_to_schema(
+                    &mut definition.function.parameters,
                     &client_name,
                     crate::DEFAULT_TOOL_OUTPUT_BYTES,
                     xai_tool_types::max_wait_block_ms(),
+                );
+                definition
+            };
+            let definition = build_definition(&effective_params);
+            let inline_mcp_definition = (entry.kind == ToolKind::UseTool
+                && mcp_file_input_supported)
+                .then(|| build_definition(
+                    &merge_json(
+                        &effective_params,
+                        &serde_json::json!({crate::implementations::use_tool::FILE_INPUT_SUPPORTED: false}),
+                    ),
                 ));
-            }
-            renderer.render_schema_descriptions(&mut definition.function.parameters);
-            truncation_config.apply_to_schema(
-                &mut definition.function.parameters,
-                &client_name,
-                crate::DEFAULT_TOOL_OUTPUT_BYTES,
-                xai_tool_types::max_wait_block_ms(),
-            );
             (entry.apply_params)(&effective_params, &mut resources);
             tools.push(FinalizedTool {
                 namespace: entry.namespace,
@@ -1127,6 +1288,7 @@ impl ToolRegistryBuilder {
                 metadata: Arc::from(entry.metadata),
                 output_converter: Arc::from(entry.output_converter),
                 definition,
+                inline_mcp_definition,
                 effective_params,
                 input_schema: entry.input_schema,
                 reverse_params,
@@ -1136,7 +1298,7 @@ impl ToolRegistryBuilder {
         }
         let native_tool_names: std::collections::HashSet<String> = tools
             .iter()
-            .filter(|t| !t.client_name.contains("__"))
+            .filter(|t| t.metadata.tool_namespace() != ToolNamespace::MCP)
             .map(|t| t.client_name.clone())
             .collect();
         resources.insert(crate::types::resources::EnabledNativeToolNames(
@@ -1145,7 +1307,7 @@ impl ToolRegistryBuilder {
         resources.insert(crate::types::resources::NativeToolClientNames(
             tools
                 .iter()
-                .filter(|tool| !tool.client_name.contains("__"))
+                .filter(|tool| tool.metadata.tool_namespace() != ToolNamespace::MCP)
                 .map(|tool| (tool.registry_id.clone(), tool.client_name.clone()))
                 .collect(),
         ));
@@ -1186,6 +1348,7 @@ impl ToolRegistryBuilder {
                 );
                 (Some(scheduler_cmd_rx), Some(cancel_token))
             };
+        resources.insert(crate::types::resources::TruncationCfg(truncation_config));
         let shared_resources = resources.into_shared();
         if let (Some(cmd_rx), Some(cancel_token)) = (scheduler_cmd_rx, &scheduler_cancel_token) {
             let actor = crate::implementations::grok_build::scheduler::actor::SchedulerActor {
@@ -1210,6 +1373,28 @@ impl ToolRegistryBuilder {
             renderer: renderer_arc,
             system_reminder_tag: ctx.system_reminder_tag,
             workspace_viewer_ctx,
+        })
+    }
+    /// The input schema the tool advertises under its contract version and effective params, or `None` to keep the raw one.
+    /// The finalize loop reports version and params errors.
+    fn advertised_input_schema(
+        preset_name: &str,
+        entry: &ToolEntry,
+        tool_config: &ToolConfig,
+    ) -> Option<serde_json::Value> {
+        crate::versions::resolve_version(
+            preset_name,
+            &tool_config.id,
+            tool_config.behavior_version.as_deref(),
+        )
+        .ok()
+        .zip(compute_effective_params(entry, tool_config).ok())
+        .and_then(|(contract_version, effective_params)| {
+            entry.metadata.advertised_input_schema(
+                contract_version.as_deref(),
+                &entry.input_schema,
+                &effective_params,
+            )
         })
     }
 }
@@ -1290,11 +1475,69 @@ impl FinalizedToolset {
             .map(|t| t.definition.clone())
             .collect()
     }
+    /// Clone a consistent inventory paired with each entry's actual namespace.
+    pub fn tools_namespaced(&self) -> Vec<(ToolDefinition, ToolNamespace)> {
+        self.tools
+            .read()
+            .iter()
+            .map(|tool| (tool.definition.clone(), tool.metadata.tool_namespace()))
+            .collect()
+    }
+    /// Clone definitions with their registered namespace and kind under one lock.
+    pub fn tools_with_identity(&self) -> Vec<(ToolDefinition, ToolNamespace, ToolKind)> {
+        let tools = self.tools.read();
+        #[cfg(test)]
+        tests::bridge_inventory_read_barrier();
+        tools
+            .iter()
+            .map(|tool| {
+                (
+                    tool.definition.clone(),
+                    tool.metadata.tool_namespace(),
+                    tool.metadata.kind(),
+                )
+            })
+            .collect()
+    }
+    /// Capture both backend declaration forms and their identity under one inventory lock.
+    pub fn tool_definition_variants(&self) -> Vec<ToolDefinitionVariants> {
+        let tools = self.tools.read();
+        #[cfg(test)]
+        tests::bridge_inventory_read_barrier();
+        tools
+            .iter()
+            .map(|tool| ToolDefinitionVariants {
+                definition: tool.definition.clone(),
+                inline_mcp_definition: tool
+                    .inline_mcp_definition
+                    .as_ref()
+                    .unwrap_or(&tool.definition)
+                    .clone(),
+                namespace: tool.metadata.tool_namespace(),
+                kind: tool.metadata.kind(),
+            })
+            .collect()
+    }
+
     /// Client-facing name of the (first) enabled tool of `kind`, honoring `name_override` / preset
     /// renames — `None` if no tool of that kind is enabled. Mirrors `${{ tools.by_kind.<kind> }}`
     /// template resolution; used
     pub fn tool_name_for_kind(&self, kind: ToolKind) -> Option<String> {
         self.renderer.tool_for_kind(kind).map(str::to_owned)
+    }
+    /// Qualified registration id (`GrokBuild:read_file`) and managed behavior version.
+    /// Lookup is by the finalized client-facing name. Unknown, custom, and dynamic
+    /// registrations return `None`; callers use one opaque class instead of the alias.
+    pub fn registered_identity(&self, client_name: &str) -> Option<RegisteredToolIdentity> {
+        let tools = self.tools.read();
+        let tool = tools.iter().find(|tool| tool.client_name == client_name)?;
+        if tool.namespace == ToolNamespace::MCP.to_string() {
+            return None;
+        }
+        Some(RegisteredToolIdentity {
+            tool_id: format!("{}:{}", tool.namespace, tool.id),
+            version: tool.contract_version.clone(),
+        })
     }
     /// Client-facing name for a canonical registry ID, honoring name overrides.
     pub fn tool_name_for_registry_id(&self, registry_id: &str) -> Option<String> {
@@ -1342,15 +1585,27 @@ impl FinalizedToolset {
     pub async fn get_resource_cloned<T: Clone + Send + Sync + 'static>(&self) -> Option<T> {
         self.resources.lock().await.get::<T>().cloned()
     }
-    /// Get only built-in tool definitions (exclude MCP tools). TODO: use ToolNamespace metadata
-    /// instead of the "__" string heuristic. This breaks if a built-in tool ever has "__" in its
-    /// name or an MCP server omits the delimiter.
+    /// Get built-in tool definitions, excluding entries whose metadata reports MCP.
     pub fn tool_definitions_builtins_only(&self) -> Vec<ToolDefinition> {
         self.tools
             .read()
             .iter()
-            .filter(|t| !t.client_name.contains("__"))
+            .filter(|t| t.metadata.tool_namespace() != ToolNamespace::MCP)
             .map(|t| t.definition.clone())
+            .collect()
+    }
+    /// Built-in definitions with `use_tool` advertised inline-only. The Anthropic Messages API rejects the file-form
+    /// schema's root-level union, and Messages-backed models must not see the file forms at all.
+    pub fn tool_definitions_builtins_only_inline_mcp(&self) -> Vec<ToolDefinition> {
+        self.tools
+            .read()
+            .iter()
+            .filter(|t| t.metadata.tool_namespace() != ToolNamespace::MCP)
+            .map(|t| {
+                t.inline_mcp_definition
+                    .clone()
+                    .unwrap_or_else(|| t.definition.clone())
+            })
             .collect()
     }
     /// Get the resolved contract version for a tool by its client-facing name. Returns `None` if
@@ -1371,6 +1626,22 @@ impl FinalizedToolset {
             .find(|t| t.client_name == tool_name)
             .map(|t| t.metadata.clone())
     }
+    /// The client-facing name of the argument a tool's [`ToolMetadata::lock_path_param`] refers
+    /// to, for a tool looked up by its client-facing name. The declaration names the canonical
+    /// parameter; a session may have renamed it for the model, and a client keying a per-path
+    /// lock must look at the name it actually sends. `None` for unknown tools and tools that
+    /// declare no path.
+    pub fn lock_path_client_param(&self, tool_name: &str) -> Option<String> {
+        let tools = self.tools.read();
+        let tool = tools.iter().find(|t| t.client_name == tool_name)?;
+        let canonical = tool.metadata.lock_path_param()?;
+        Some(
+            tool.reverse_params
+                .iter()
+                .find_map(|(client, canon)| (canon == canonical).then(|| client.clone()))
+                .unwrap_or_else(|| canonical.to_string()),
+        )
+    }
     /// Resolve canonical [`ToolIdentity`] (kind, namespace, presentation label) for a tool by its client-facing wire name.
     /// Drives the first-party `x.ai/*` tool `_meta` contract (tool normalization). Returns `None` for unknown tools (e.g.
     /// uninitialized MCP, backend-only tools).
@@ -1386,20 +1657,80 @@ impl FinalizedToolset {
             .unwrap_or_else(|_| xai_tool_protocol::ToolId::new("unknown").expect("valid"));
         xai_tool_runtime::ToolError::not_found(tid, format!("Tool not found: {tool_name}"))
     }
+    /// Whether a registered target is an MCP tool; absence permits a managed-catalog lookup.
+    pub fn is_mcp_target(&self, tool_name: &str) -> Option<bool> {
+        self.tools
+            .read()
+            .iter()
+            .find(|tool| tool.client_name == tool_name)
+            .map(|tool| tool.metadata.tool_namespace() == ToolNamespace::MCP)
+    }
+    /// Parse an MCP wrapper from original JSON before key remapping loses duplicates.
+    pub fn parse_mcp_wrapper_json(
+        &self,
+        tool_name: &str,
+        arguments: &str,
+    ) -> Result<crate::implementations::UseToolInput, xai_tool_runtime::ToolError> {
+        let tools = self.tools.read();
+        let tool = tools
+            .iter()
+            .find(|t| t.client_name == tool_name)
+            .ok_or_else(|| Self::tool_not_found_error(tool_name))?;
+        crate::implementations::UseToolInput::from_model_json(arguments, &tool.reverse_params)
+            .map_err(|error| xai_tool_runtime::ToolError::invalid_arguments(error.to_string()))
+    }
+    /// Convert only this finalized wrapper's canonical keys into its model-facing keys.
+    pub fn model_mcp_arguments(
+        &self,
+        tool_name: &str,
+        input: &crate::implementations::UseToolInput,
+    ) -> Result<serde_json::Value, xai_tool_runtime::ToolError> {
+        let value = serde_json::to_value(input)
+            .map_err(|e| xai_tool_runtime::ToolError::invalid_arguments(e.to_string()))?;
+        self.model_facing_arguments(tool_name, value)
+    }
+    /// Project canonical argument keys onto this tool's model-facing names.
+    ///
+    /// Same reverse map as [`Self::model_mcp_arguments`].
+    pub fn model_facing_arguments(
+        &self,
+        tool_name: &str,
+        canonical: serde_json::Value,
+    ) -> Result<serde_json::Value, xai_tool_runtime::ToolError> {
+        let tools = self.tools.read();
+        let tool = tools
+            .iter()
+            .find(|t| t.client_name == tool_name)
+            .ok_or_else(|| Self::tool_not_found_error(tool_name))?;
+        let forward: HashMap<_, _> = tool
+            .reverse_params
+            .iter()
+            .map(|(client, name)| (name.clone(), client.clone()))
+            .collect();
+        crate::util::remap::remap_json_keys_checked(canonical, &forward)
+            .map_err(xai_tool_runtime::ToolError::invalid_arguments)
+    }
     pub async fn try_parse(
         &self,
         tool_name: &str,
         tool_params: &serde_json::Value,
     ) -> Result<ToolInput, xai_tool_runtime::ToolError> {
-        let (reverse_params, parse_input) = {
+        let (reverse_params, parse_input, is_mcp_wrapper) = {
             let tools = self.tools.read();
             let tool = tools
                 .iter()
                 .find(|t| t.client_name == tool_name)
                 .ok_or_else(|| Self::tool_not_found_error(tool_name))?;
-            (tool.reverse_params.clone(), tool.parse_input.clone())
+            (
+                tool.reverse_params.clone(),
+                tool.parse_input.clone(),
+                tool.metadata.kind() == ToolKind::UseTool,
+            )
         };
-        let canonical_params = if reverse_params.is_empty() {
+        let canonical_params = if is_mcp_wrapper {
+            crate::util::remap::remap_json_keys_checked(tool_params.clone(), &reverse_params)
+                .map_err(xai_tool_runtime::ToolError::invalid_arguments)?
+        } else if reverse_params.is_empty() {
             tool_params.clone()
         } else {
             remap_json_keys(tool_params.clone(), &reverse_params)
@@ -1444,6 +1775,7 @@ impl FinalizedToolset {
         if let Some(cwd) = parent_ctx.extensions.get::<xai_tool_runtime::Cwd>() {
             ctx.extensions.insert((*cwd).clone());
         }
+        crate::types::source_summary::copy_call_facts(&parent_ctx, &mut ctx);
         let tool_id = xai_tool_protocol::ToolId::new(&registry_id)
             .unwrap_or_else(|_| xai_tool_protocol::ToolId::new("unknown").expect("valid"));
         let lr_handle = self.local_registry.find(&tool_id).ok_or_else(|| {
@@ -1479,14 +1811,22 @@ impl FinalizedToolset {
         cwd_override: Option<std::path::PathBuf>,
         cancellation: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<ToolRunResult, xai_tool_runtime::ToolError> {
-        use futures::StreamExt;
-        let mut stream = self.call_streaming_with_cancellation(
+        self.call_with_context(
             tool_name,
             tool_args,
-            tool_call_id,
-            cwd_override,
-            cancellation,
-        );
+            context_for_call(tool_call_id, cwd_override, cancellation),
+        )
+        .await
+    }
+    /// Dispatch with a caller-built context. Host resources replace anything the caller supplied.
+    pub async fn call_with_context(
+        self: &Arc<Self>,
+        tool_name: &str,
+        tool_args: serde_json::Value,
+        ctx: xai_tool_runtime::ToolCallContext,
+    ) -> Result<ToolRunResult, xai_tool_runtime::ToolError> {
+        use futures::StreamExt;
+        let mut stream = self.call_streaming_with_context(tool_name, tool_args, ctx);
         while let Some(item) = stream.next().await {
             match item {
                 xai_tool_runtime::ToolStreamItem::Progress(_) => continue,
@@ -1522,17 +1862,26 @@ impl FinalizedToolset {
         cwd_override: Option<std::path::PathBuf>,
         cancellation: Option<tokio_util::sync::CancellationToken>,
     ) -> xai_tool_runtime::ToolStream<ToolRunResult> {
+        self.call_streaming_with_context(
+            tool_name,
+            tool_args,
+            context_for_call(tool_call_id, cwd_override, cancellation),
+        )
+    }
+    pub fn call_streaming_with_context(
+        self: &Arc<Self>,
+        tool_name: &str,
+        tool_args: serde_json::Value,
+        ctx: xai_tool_runtime::ToolCallContext,
+    ) -> xai_tool_runtime::ToolStream<ToolRunResult> {
         use futures::StreamExt;
         let this = Arc::clone(self);
         let tool_name = tool_name.to_owned();
-        let tool_call_id = tool_call_id.to_owned();
         Box::pin(async_stream::stream! {
             let parts = match this.prepare_dispatch(
                 &tool_name,
                 tool_args,
-                &tool_call_id,
-                cwd_override,
-                cancellation,
+                ctx,
             ) {
                 Ok(parts) => parts,
                 Err(e) => {
@@ -1577,11 +1926,9 @@ impl FinalizedToolset {
         self: &Arc<Self>,
         tool_name: &str,
         tool_args: serde_json::Value,
-        tool_call_id: &str,
-        cwd_override: Option<std::path::PathBuf>,
-        cancellation: Option<tokio_util::sync::CancellationToken>,
+        mut ctx: xai_tool_runtime::ToolCallContext,
     ) -> Result<DispatchParts, xai_tool_runtime::ToolError> {
-        let (registry_id, output_converter, reverse_params) = {
+        let (registry_id, output_converter, reverse_params, is_mcp_wrapper) = {
             let tools = self.tools.read();
             let entry = tools
                 .iter()
@@ -1591,41 +1938,36 @@ impl FinalizedToolset {
                 entry.registry_id.clone(),
                 entry.output_converter.clone(),
                 entry.reverse_params.clone(),
+                entry.metadata.kind() == ToolKind::UseTool,
             )
         };
-        let canonical_params = if reverse_params.is_empty() {
+        let canonical_params = if is_mcp_wrapper {
+            crate::util::remap::remap_json_keys_checked(tool_args, &reverse_params)
+                .map_err(xai_tool_runtime::ToolError::invalid_arguments)?
+        } else if reverse_params.is_empty() {
             tool_args
         } else {
             remap_json_keys(tool_args, &reverse_params)
         };
-        let effective_tool_name = if tool_name == "use_tool" {
+        let effective_tool_name = if is_mcp_wrapper {
             serde_json::from_value::<crate::implementations::use_tool::UseToolInput>(
                 canonical_params.clone(),
             )
             .ok()
-            .map(|input| input.tool_name)
+            .and_then(|input| input.target_name().map(str::to_owned))
         } else {
             None
         };
         let contract_version = self.get_contract_version(tool_name);
-        let rt_call_id = xai_tool_protocol::ToolCallId::new(tool_call_id)
-            .unwrap_or_else(|_| xai_tool_protocol::ToolCallId::new_v7());
-        let mut ctx = xai_tool_runtime::ToolCallContext::new(rt_call_id);
         ctx.extensions.insert(self.resources.clone());
         ctx.extensions.insert_arc(Arc::clone(&self.renderer));
         ctx.extensions.insert(
             crate::types::resources::InvokingToolParamNames::from_reverse_params(&reverse_params),
         );
-        if let Some(cwd) = cwd_override {
-            ctx.extensions.insert(xai_tool_runtime::Cwd(cwd));
-        }
-        if let Some(cancellation) = cancellation {
+        ctx.extensions.remove::<xai_tool_runtime::BehaviorVersion>();
+        if let Some(version) = contract_version {
             ctx.extensions
-                .insert(xai_tool_runtime::Cancellation(cancellation));
-        }
-        if let Some(ref version) = contract_version {
-            ctx.extensions
-                .insert(xai_tool_runtime::BehaviorVersion(version.clone()));
+                .insert(xai_tool_runtime::BehaviorVersion(version));
         }
         ctx.extensions.insert(InnerDispatch(std::sync::Arc::new(
             InnerDispatchForToolset {
@@ -1634,6 +1976,9 @@ impl FinalizedToolset {
         )));
         if let Some(wvc) = self.workspace_viewer_ctx.as_ref() {
             ctx.extensions.insert(wvc.clone());
+        } else {
+            ctx.extensions
+                .remove::<xai_tool_runtime::WorkspaceViewerContext>();
         }
         let tool_id = xai_tool_protocol::ToolId::new(&registry_id)
             .unwrap_or_else(|_| xai_tool_protocol::ToolId::new("unknown").expect("valid"));
@@ -1739,21 +2084,22 @@ impl FinalizedToolset {
                 "Tool already registered: {name}"
             )));
         }
+        let tool = Arc::new(tool);
         let description = tool.description_template().to_string();
-        let kind = tool.kind();
-        let registry_id = xai_tool_runtime::Tool::id(&tool).as_str().to_owned();
+        let namespace = tool.tool_namespace().to_string();
+        let registry_id = xai_tool_runtime::Tool::id(tool.as_ref())
+            .as_str()
+            .to_owned();
         let input_schema = input_schema_override.unwrap_or_else(generate_schema_cached::<T::Args>);
         let definition = ToolDefinition::function(&name, Some(&description), input_schema.clone());
-        self.local_registry.register(tool);
+        self.local_registry.register_arc(Arc::clone(&tool));
         tools.push(FinalizedTool {
-            namespace: ToolNamespace::MCP.to_string(),
+            namespace,
             id: name.clone(),
             registry_id,
             client_name: name.clone(),
-            metadata: Arc::new(DefaultToolMetadata {
-                kind,
-                description: description.clone(),
-            }),
+            metadata: tool,
+            inline_mcp_definition: None,
             output_converter: Arc::new(|value| {
                 serde_json::from_value::<ToolOutput>(value.clone()).or_else(|_| match value {
                     serde_json::Value::String(s) => Ok(ToolOutput::Text(s.into())),
@@ -2116,6 +2462,106 @@ mod tests {
             system_reminder_tag: crate::reminders::DEFAULT_REMINDER_TAG,
         }
     }
+    /// Built-in half of the `lock_path_param` guard (a pack that lives in its own crate runs the
+    /// same audit next to its tools): every built-in tool with a path-shaped input either
+    /// declares the field it locks or is allowlisted with a reason.
+    #[test]
+    fn every_builtin_path_tool_declares_its_lock_path_param() {
+        let problems =
+            ToolRegistryBuilder::new().unclassified_path_tools(LOCK_PATH_UNLOCKED_BY_DESIGN);
+        assert!(
+            problems.is_empty(),
+            "unclassified path tools:\n{}",
+            problems.join("\n")
+        );
+    }
+    /// The audit catches both failure modes: a missing declaration and a declaration naming a
+    /// field the schema does not have.
+    #[test]
+    fn unclassified_path_tools_flags_missing_and_misnamed_declarations() {
+        #[derive(Debug, Default)]
+        struct Undeclared;
+        impl ToolMetadata for Undeclared {
+            fn kind(&self) -> ToolKind {
+                ToolKind::Edit
+            }
+            fn tool_namespace(&self) -> ToolNamespace {
+                ToolNamespace::MCP
+            }
+            fn description_template(&self) -> &str {
+                "edits a file"
+            }
+        }
+        #[derive(Debug, Default)]
+        struct Misnamed;
+        impl ToolMetadata for Misnamed {
+            fn kind(&self) -> ToolKind {
+                ToolKind::Edit
+            }
+            fn tool_namespace(&self) -> ToolNamespace {
+                ToolNamespace::MCP
+            }
+            fn description_template(&self) -> &str {
+                "edits a file"
+            }
+            fn lock_path_param(&self) -> Option<&'static str> {
+                Some("no_such_field")
+            }
+        }
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"file_path": {"type": "string"}}
+        });
+        let mut builder = ToolRegistryBuilder::new();
+        for (id, metadata) in [
+            (
+                "Audit:undeclared",
+                Box::new(Undeclared) as Box<dyn ToolMetadata>,
+            ),
+            ("Audit:misnamed", Box::new(Misnamed)),
+        ] {
+            builder.tools.insert(
+                id.to_string(),
+                ToolEntry {
+                    namespace: "Audit".to_string(),
+                    id: id.to_string(),
+                    kind: ToolKind::Edit,
+                    requires: Expr::True,
+                    default_params: serde_json::Value::Null,
+                    input_schema: schema.clone(),
+                    metadata,
+                    output_converter: Box::new(serde_json::from_value),
+                    validate_params: Box::new(|_| Ok(())),
+                    apply_params: Box::new(|_, _| {}),
+                    register_params: Box::new(|_| {}),
+                    parse_input: Box::new(|_| {
+                        Err(xai_tool_runtime::ToolError::invalid_arguments("audit only"))
+                    }),
+                    register_in_local: Box::new(|_| {}),
+                },
+            );
+        }
+        let problems = builder.unclassified_path_tools(LOCK_PATH_UNLOCKED_BY_DESIGN);
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.starts_with("Audit:undeclared:") && p.contains("\"file_path\"")),
+            "{problems:?}"
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.starts_with("Audit:misnamed:") && p.contains("\"no_such_field\"")),
+            "{problems:?}"
+        );
+        let allowlisted = builder.unclassified_path_tools(&["Audit:undeclared"]);
+        assert!(
+            !allowlisted
+                .iter()
+                .any(|p| p.starts_with("Audit:undeclared:"))
+        );
+        assert!(allowlisted.iter().any(|p| p.starts_with("Audit:misnamed:")));
+    }
     /// Regression test: `kind_params` must merge input params from ALL tools that share a `ToolKind`, not just the first one. Before the fix, the
     /// `kind_params` builder used `if map.is_empty()` to seed identity param-name mappings only from the **first** tool of each kind. At runtime,
     /// the template `${{ params.edit.replace_all }}` failed with "undefined value".
@@ -2416,6 +2862,7 @@ mod tests {
             timeout: None,
             description: "list files".into(),
             is_background: false,
+            block_until_ms: None,
         });
         let merged = merge_tool_meta(
             &toolset,
@@ -2424,9 +2871,17 @@ mod tests {
             Some(&bash),
         )
         .unwrap();
-        assert_eq!(merged["bash_mode"], true);
-        assert_eq!(merged[TOOL_META_KEY]["kind"], "execute");
-        assert_eq!(merged[TOOL_META_KEY]["input"]["command"], "ls");
+        assert_eq!(merged.get("bash_mode"), Some(&serde_json::json!(true)));
+        assert_eq!(
+            merged.get(TOOL_META_KEY).and_then(|v| v.get("kind")),
+            Some(&serde_json::json!("execute"))
+        );
+        assert_eq!(
+            merged
+                .get(TOOL_META_KEY)
+                .and_then(|v| v.pointer("/input/command")),
+            Some(&serde_json::json!("ls"))
+        );
         let unchanged = merge_tool_meta(
             &toolset,
             Some(serde_json::json!({"backend": true})),
@@ -2434,7 +2889,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(unchanged["backend"], true);
+        assert_eq!(unchanged.get("backend"), Some(&serde_json::json!(true)));
         assert!(unchanged.get(TOOL_META_KEY).is_none());
     }
     /// The wire (`ToolMetadata::is_read_only`) and doom-loop (`Tool::capabilities().is_read_only`)
@@ -2565,30 +3020,39 @@ mod tests {
             "old_string should be renamed to find"
         );
         assert!(!props.contains_key("old_string"));
-        let new_desc = props["new_string"]["description"]
-            .as_str()
+        let new_desc = props
+            .get("new_string")
+            .and_then(|v| v.get("description"))
+            .and_then(|v| v.as_str())
             .unwrap_or_default();
         assert!(
             new_desc.contains("find") && !new_desc.contains("old_string"),
             "new_string description should reference the renamed param: {new_desc}"
         );
-        let replace_all_desc = props["replace_all"]["description"]
-            .as_str()
+        let replace_all_desc = props
+            .get("replace_all")
+            .and_then(|v| v.get("description"))
+            .and_then(|v| v.as_str())
             .unwrap_or_default();
         assert!(
             replace_all_desc.contains("find") && !replace_all_desc.contains("old_string"),
             "replace_all description should reference the renamed param: {replace_all_desc}"
         );
     }
-    /// Bash tool descriptions branch on the client's system-reminders setting, plumbed via
-    /// `set_system_reminders_enabled` into the `TemplateRenderer`. With reminders disabled they
-    /// name the get-output tool when one is served.
+    /// Bash descriptions under `pre-block-until-ms` and `current` change with the client's system-reminders setting.
+    /// With reminders disabled they name the get-output tool when one is served.
     #[tokio::test]
     async fn bash_descriptions_track_system_reminders_setting() {
         let config_with = |ids: &[&str]| ToolServerConfig {
             tools: ids
                 .iter()
-                .map(|id| ToolConfig::from_id((*id).to_string()))
+                .map(|id| {
+                    let mut tc = ToolConfig::from_id((*id).to_string());
+                    if *id == "GrokBuild:run_terminal_cmd" {
+                        tc.behavior_version = Some("pre-block-until-ms".to_string());
+                    }
+                    tc
+                })
                 .collect(),
             behavior_preset: None,
         };
@@ -2600,8 +3064,11 @@ mod tests {
                 .expect("run_terminal_cmd definition not found")
                 .clone();
             let desc = bash.function.description.clone().unwrap_or_default();
-            let field_desc = bash.function.parameters["properties"]["is_background"]["description"]
-                .as_str()
+            let field_desc = bash
+                .function
+                .parameters
+                .pointer("/properties/is_background/description")
+                .and_then(|v| v.as_str())
                 .unwrap_or_default()
                 .to_string();
             (desc, field_desc)
@@ -2633,6 +3100,37 @@ mod tests {
             field_off.contains("get_task_output"),
             "reminders off: is_background description should name get_task_output: {field_off}"
         );
+        let current_config = ToolServerConfig {
+            tools: ids
+                .iter()
+                .map(|id| ToolConfig::from_id((*id).to_string()))
+                .collect(),
+            behavior_preset: None,
+        };
+        let tmp = TempDir::new().unwrap();
+        let toolset = ToolRegistryBuilder::new()
+            .finalize(current_config.clone(), test_session_context(&tmp))
+            .expect("finalize");
+        let (current_on, field_on) = bash_texts(&toolset);
+        let tmp = TempDir::new().unwrap();
+        let mut builder = ToolRegistryBuilder::new();
+        builder.set_system_reminders_enabled(false);
+        let toolset = builder
+            .finalize(current_config, test_session_context(&tmp))
+            .expect("finalize");
+        let (current_off, field_off) = bash_texts(&toolset);
+        assert_ne!(current_on, current_off);
+        for text in [&current_on, &current_off] {
+            assert!(
+                text.contains("block_until_ms") && !text.contains("is_background"),
+                "{text}"
+            );
+        }
+        assert!(
+            current_off.contains("Use get_task_output to monitor it or wait for it to finish"),
+            "{current_off}"
+        );
+        assert!(field_on.is_empty() && field_off.is_empty());
     }
     /// Each assertion pattern-matches on the exact `ToolOutput::SearchReplace`
     /// variant so the test fails if the renderer silently returns empty strings
@@ -2930,7 +3428,9 @@ mod tests {
         };
         let errors = builder.validate_config(&config);
         assert_eq!(errors.len(), 1);
-        let error = &errors[0];
+        let Some(error) = errors.first() else {
+            panic!("expected one validation error");
+        };
         assert_eq!(error.tool, "GrokBuild:run_terminal_cmd");
         assert_eq!(
             error.field_path.as_deref(),
@@ -2961,7 +3461,9 @@ mod tests {
         };
         let errors = builder.validate_config(&config);
         assert_eq!(errors.len(), 1);
-        let error = &errors[0];
+        let Some(error) = errors.first() else {
+            panic!("expected one validation error");
+        };
         assert_eq!(error.field_path.as_deref(), Some("params.hash_len"));
         assert_eq!(error.category.as_deref(), Some("params_constraint"));
         assert_eq!(error.expected.as_deref(), Some("1..=4"));
@@ -3047,6 +3549,45 @@ mod tests {
             "finalize error should mention duplicate client_name: {errors:?}",
         );
     }
+    #[tokio::test]
+    async fn mcp_mapping_collisions_fail_validation_and_finalization() {
+        let tmp = TempDir::new().unwrap();
+        for pairs in [
+            vec![("file", "source"), ("unused", "source")],
+            vec![("file", "source"), ("tool_input_file", "source")],
+            vec![("unused", "file")],
+            vec![("unused", "source"), ("another", "source")],
+        ] {
+            for pairs in [pairs.clone(), pairs.into_iter().rev().collect()] {
+                let builder = ToolRegistryBuilder::new();
+                let mut tool = ToolConfig::for_tool::<crate::implementations::UseTool>();
+                tool.params_name_overrides = Some(
+                    pairs
+                        .into_iter()
+                        .map(|(canonical, client)| (canonical.to_owned(), client.to_owned()))
+                        .collect(),
+                );
+                let config = ToolServerConfig {
+                    tools: vec![tool],
+                    behavior_preset: None,
+                };
+                let validated = builder.validate_config(&config);
+                assert_eq!(1, validated.len());
+                assert_eq!(
+                    "ambiguous MCP wrapper parameter mapping",
+                    validated.first().unwrap().message
+                );
+                let finalized = match builder.finalize(config, test_session_context(&tmp)) {
+                    Ok(_) => panic!("ambiguous mappings must not finalize"),
+                    Err(errors) => errors,
+                };
+                assert_eq!(
+                    serde_json::to_value(validated).unwrap(),
+                    serde_json::to_value(finalized).unwrap()
+                );
+            }
+        }
+    }
     #[derive(Debug)]
     struct FakeMcpTool {
         description: String,
@@ -3081,6 +3622,42 @@ mod tests {
         ) -> Result<String, xai_tool_runtime::ToolError> {
             Ok("ok".into())
         }
+    }
+    #[tokio::test]
+    async fn registered_identity_uses_the_qualified_id_not_the_alias() {
+        let tmp = TempDir::new().unwrap();
+        let toolset = ToolRegistryBuilder::new()
+            .finalize(
+                ToolServerConfig {
+                    tools: vec![
+                        ToolConfig::for_tool::<crate::implementations::grok_build::grep::GrepTool>(
+                        )
+                        .with_name("search_code"),
+                    ],
+                    behavior_preset: None,
+                },
+                test_session_context(&tmp),
+            )
+            .expect("grep should finalize");
+        assert_eq!(
+            toolset.registered_identity("search_code"),
+            Some(RegisteredToolIdentity {
+                tool_id: "GrokBuild:grep".into(),
+                version: Some("current".into()),
+            })
+        );
+        assert_eq!(toolset.registered_identity("grep"), None);
+        assert_eq!(toolset.registered_identity("not_a_tool"), None);
+        toolset
+            .register_tool(
+                "docs__search".into(),
+                FakeMcpTool {
+                    description: "d".into(),
+                },
+                None,
+            )
+            .expect("dynamic tool should register");
+        assert_eq!(toolset.registered_identity("docs__search"), None);
     }
     #[tokio::test]
     async fn call_sets_effective_tool_name_for_use_tool_dispatch() {
@@ -3391,7 +3968,11 @@ mod tests {
                 })
             })
             .collect();
-        contracts.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        contracts.sort_by(|a, b| {
+            a.get("name")
+                .and_then(|v| v.as_str())
+                .cmp(&b.get("name").and_then(|v| v.as_str()))
+        });
         let expected: serde_json::Value = serde_json::from_str(
                 r##"
         [
@@ -3479,6 +4060,77 @@ mod tests {
         assert_eq!(expected, serde_json::Value::Array(contracts));
     }
     #[tokio::test]
+    async fn inline_mcp_definitions_use_registered_namespace() {
+        let tmp = TempDir::new().unwrap();
+        let toolset = ToolRegistryBuilder::new()
+            .with_mcp_file_input_preparation()
+            .finalize(
+                ToolServerConfig {
+                    tools: vec![
+                        ToolConfig::for_tool::<grok_build::ReadFileTool>()
+                            .with_name("builtin__renamed"),
+                        ToolConfig::for_tool::<crate::implementations::UseTool>(),
+                    ],
+                    behavior_preset: None,
+                },
+                test_session_context(&tmp),
+            )
+            .unwrap();
+        toolset
+            .register_tool(
+                "remote_without_separator".into(),
+                FakeMcpTool {
+                    description: "Typed MCP entry".into(),
+                },
+                None,
+            )
+            .unwrap();
+        let full = toolset.tool_definitions_builtins_only();
+        let inline = toolset.tool_definitions_builtins_only_inline_mcp();
+        assert_eq!(
+            inline
+                .iter()
+                .map(|definition| definition.function.name.as_str())
+                .collect::<Vec<_>>(),
+            ["builtin__renamed", "use_tool"]
+        );
+        assert_eq!(
+            serde_json::to_value(&inline[0]).unwrap(),
+            serde_json::to_value(&full[0]).unwrap()
+        );
+        assert!(full[1].function.parameters.get("oneOf").is_some());
+        assert!(inline[1].function.parameters.get("oneOf").is_none());
+        assert_eq!(
+            inline[1].function.parameters["required"],
+            serde_json::json!(["tool_name", "tool_input"])
+        );
+        let variants = toolset.tool_definition_variants();
+        assert_eq!(
+            serde_json::to_value(
+                variants
+                    .iter()
+                    .map(|entry| (&entry.definition, entry.namespace, entry.kind))
+                    .collect::<Vec<_>>()
+            )
+            .unwrap(),
+            serde_json::to_value(toolset.tools_with_identity()).unwrap()
+        );
+        let selected: Vec<_> = variants
+            .iter()
+            .filter(|entry| entry.namespace != ToolNamespace::MCP)
+            .map(|entry| &entry.inline_mcp_definition)
+            .collect();
+        assert_eq!(
+            serde_json::to_value(&selected).unwrap(),
+            serde_json::to_value(&inline).unwrap()
+        );
+        println!(
+            "INLINE_MCP_DECLARATION {}",
+            serde_json::to_string(&inline[1]).unwrap()
+        );
+    }
+
+    #[tokio::test]
     async fn tool_definitions_builtins_only_hides_mcp_tools() {
         let tmp = TempDir::new().unwrap();
         let builder = ToolRegistryBuilder::new();
@@ -3502,14 +4154,13 @@ mod tests {
             .unwrap();
         assert_eq!(toolset.tool_definitions().len(), 3);
         let builtins = toolset.tool_definitions_builtins_only();
-        assert_eq!(builtins.len(), 2);
-        for def in &builtins {
-            assert!(
-                !def.function.name.contains("__"),
-                "MCP tool {} should be hidden",
-                def.function.name
-            );
-        }
+        assert_eq!(
+            builtins
+                .iter()
+                .map(|def| def.function.name.as_str())
+                .collect::<Vec<_>>(),
+            ["read_file", "grep"]
+        );
     }
     /// `task` tool must be rejected when neither `get_task_output` nor
     /// `kill_task` are present in the toolset.
@@ -3770,7 +4421,7 @@ mod tests {
         );
     }
     #[tokio::test]
-    async fn bash_definition_preserves_is_background_when_enabled() {
+    async fn bash_definition_advertises_block_until_ms_when_background_enabled() {
         let builder = ToolRegistryBuilder::new();
         let config = ToolServerConfig {
             tools: vec![
@@ -3826,8 +4477,12 @@ mod tests {
             .and_then(|p| p.as_object())
             .expect("bash schema must have properties");
         assert!(
-            properties.contains_key("is_background"),
-            "enabled background should preserve is_background in exported schema"
+            properties.contains_key("block_until_ms"),
+            "enabled background should advertise block_until_ms in exported schema"
+        );
+        assert!(
+            !properties.contains_key("is_background") && !properties.contains_key("timeout"),
+            "current must not advertise the retired knobs: {properties:?}"
         );
         let desc = bash_def
             .function
@@ -3835,8 +4490,8 @@ mod tests {
             .as_deref()
             .expect("description must be present");
         assert!(
-            desc.contains("background"),
-            "enabled background should preserve is_background guidance in default description"
+            desc.contains("background") && desc.contains("block_until_ms"),
+            "enabled background should keep the backgrounding sentence in the default description"
         );
     }
     /// Regression guard: background-param template references must use the real input-schema property names — `${{ params.execute.is_background }}`
@@ -3890,14 +4545,18 @@ mod tests {
                 .unwrap_or_default()
         };
         assert!(
-            desc_of("run_terminal_cmd").contains("is_background"),
-            "bash description must resolve params.execute.is_background"
+            desc_of("run_terminal_cmd").contains("`block_until_ms`"),
+            "bash description must resolve params.execute.block_until_ms"
         );
         for name in ["get_task_output", "wait_tasks"] {
             let desc = desc_of(name);
             assert!(
-                desc.contains("is_background"),
-                "`{name}` description must resolve params.execute.is_background"
+                desc.contains("block_until_ms=0 commands"),
+                "`{name}` description must resolve params.execute.block_until_ms: {desc}"
+            );
+            assert!(
+                !desc.contains("is_background"),
+                "`{name}` must not name a parameter bash no longer advertises: {desc}"
             );
             assert!(
                 desc.contains("run_in_background"),
@@ -3906,19 +4565,52 @@ mod tests {
             let timeout = defs
                 .iter()
                 .find(|d| d.function.name == name)
-                .map(|d| &d.function.parameters["properties"]["timeout_ms"])
+                .and_then(|d| d.function.parameters.pointer("/properties/timeout_ms"))
                 .unwrap_or_else(|| panic!("`{name}` should expose timeout_ms"));
             assert!(
                 timeout.get("maximum").is_some(),
                 "`{name}`.timeout_ms must carry the resolved wait ceiling: {timeout}"
             );
             assert!(
-                !timeout["description"]
-                    .as_str()
+                !timeout
+                    .get("description")
+                    .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .contains("{max_"),
                 "`{name}`.timeout_ms has an unresolved placeholder: {timeout}"
             );
+        }
+    }
+    /// With bash at `pre-block-until-ms`, the task tools still say `is_background=true`.
+    #[tokio::test]
+    async fn task_tools_name_is_background_under_pre_block_until_ms_bash() {
+        let mut bash = ToolConfig::from_id("GrokBuild:run_terminal_cmd");
+        bash.behavior_version = Some("pre-block-until-ms".to_string());
+        let config = ToolServerConfig {
+            tools: vec![
+                bash,
+                ToolConfig::from_id("GrokBuild:get_task_output"),
+                ToolConfig::from_id("GrokBuild:wait_tasks"),
+                ToolConfig::from_id("GrokBuild:kill_task"),
+            ],
+            behavior_preset: None,
+        };
+        let tmp = TempDir::new().unwrap();
+        let toolset = ToolRegistryBuilder::new()
+            .finalize(config, test_session_context(&tmp))
+            .expect("finalize should succeed");
+        let defs = toolset.tool_definitions();
+        for name in ["get_task_output", "wait_tasks"] {
+            let desc = defs
+                .iter()
+                .find(|d| d.function.name == name)
+                .and_then(|d| d.function.description.clone())
+                .unwrap_or_default();
+            assert!(
+                desc.contains("is_background=true commands"),
+                "`{name}` under the pinned bash must name is_background: {desc}"
+            );
+            assert!(!desc.contains("block_until_ms"), "{name}: {desc}");
         }
     }
     #[test]
@@ -3943,7 +4635,9 @@ mod tests {
         };
         let errors = builder.validate_config(&config);
         assert_eq!(errors.len(), 1, "expected exactly one validation error");
-        let error = &errors[0];
+        let Some(error) = errors.first() else {
+            panic!("expected one validation error");
+        };
         assert_eq!(
             error.field_path.as_deref(),
             Some("params.auto_background_on_timeout")
@@ -4049,7 +4743,9 @@ mod tests {
             1,
             "expected one bash requirement error: {errors:?}"
         );
-        let error = &errors[0];
+        let Some(error) = errors.first() else {
+            panic!("expected one bash requirement error: {errors:?}");
+        };
         assert_eq!(error.tool, "GrokBuild:run_terminal_cmd");
         assert_eq!(error.category.as_deref(), Some("requirements"));
         assert_eq!(
@@ -4088,7 +4784,9 @@ mod tests {
             1,
             "expected one task requirement error: {errors:?}"
         );
-        let error = &errors[0];
+        let Some(error) = errors.first() else {
+            panic!("expected one task requirement error: {errors:?}");
+        };
         assert_eq!(error.tool, "GrokBuild:task");
         assert!(error.message.contains("GrokBuild:get_task_output"));
         assert!(error.message.contains("GrokBuild:kill_task"));
@@ -4115,7 +4813,9 @@ mod tests {
             1,
             "expected one get_task_output requirement error: {errors:?}"
         );
-        let error = &errors[0];
+        let Some(error) = errors.first() else {
+            panic!("expected one get_task_output requirement error: {errors:?}");
+        };
         assert_eq!(error.tool, "GrokBuild:get_task_output");
         assert!(error.message.contains("background-capable bash tool"));
         assert!(error.message.contains("OpenCode:bash"));
@@ -4713,7 +5413,10 @@ mod tests {
                 .get::<crate::types::resources::AvailableSkills>()
                 .unwrap();
             assert_eq!(skills.0.len(), 1);
-            assert_eq!(skills.0[0].name, "boot-skill");
+            assert_eq!(
+                skills.0.first().map(|s| s.name.as_str()),
+                Some("boot-skill")
+            );
         }
         {
             let mut res = toolset.resources.lock().await;
@@ -4771,8 +5474,9 @@ mod tests {
         );
         assert!(schema.get("$schema").is_some(), "$schema must be retained");
         assert!(
-            schema["properties"]
-                .as_object()
+            schema
+                .get("properties")
+                .and_then(|v| v.as_object())
                 .is_some_and(|p| !p.is_empty()),
             "per-property schema must be retained: {schema}"
         );
@@ -4796,6 +5500,7 @@ mod tests {
     }
     fn toolset_with_viewer_ctx(
         viewer_ctx: Option<xai_tool_runtime::WorkspaceViewerContext>,
+        truncation: crate::types::context::TruncationConfig,
     ) -> (Arc<FinalizedToolset>, TempDir) {
         let tmp = TempDir::new().unwrap();
         let builder = ToolRegistryBuilder::new();
@@ -4813,28 +5518,23 @@ mod tests {
         };
         let ctx = test_session_context(&tmp);
         let toolset = builder
-            .finalize_with_trunc_config(
-                config,
-                ctx,
-                crate::types::context::TruncationConfig::default(),
-                viewer_ctx,
-            )
+            .finalize_with_trunc_config(config, ctx, truncation, viewer_ctx)
             .expect("finalize succeeds");
         (Arc::new(toolset), tmp)
     }
     #[tokio::test]
     async fn prepare_dispatch_stamps_workspace_viewer_ctx_when_present() {
-        let (toolset, _tmp) =
-            toolset_with_viewer_ctx(Some(xai_tool_runtime::WorkspaceViewerContext {
+        let (toolset, _tmp) = toolset_with_viewer_ctx(
+            Some(xai_tool_runtime::WorkspaceViewerContext {
                 stream_tool_progress: true,
-            }));
+            }),
+            crate::types::context::TruncationConfig::default(),
+        );
         let parts = toolset
             .prepare_dispatch(
                 "read_file",
                 serde_json::json!({"target_file": "noop"}),
-                "test-call",
-                None,
-                None,
+                context_for_call("test-call", None, None),
             )
             .expect("prepare_dispatch succeeds");
         let wvc = parts
@@ -4846,14 +5546,13 @@ mod tests {
     }
     #[tokio::test]
     async fn prepare_dispatch_omits_workspace_viewer_ctx_when_none() {
-        let (toolset, _tmp) = toolset_with_viewer_ctx(None);
+        let (toolset, _tmp) =
+            toolset_with_viewer_ctx(None, crate::types::context::TruncationConfig::default());
         let parts = toolset
             .prepare_dispatch(
                 "read_file",
                 serde_json::json!({"target_file": "noop"}),
-                "test-call",
-                None,
-                None,
+                context_for_call("test-call", None, None),
             )
             .expect("prepare_dispatch succeeds");
         assert!(
@@ -4864,6 +5563,70 @@ mod tests {
                 .is_none(),
             "no extension must be stamped when workspace_viewer_ctx is None",
         );
+    }
+    #[tokio::test]
+    async fn finalize_installs_per_tool_caps_into_resources() {
+        let caps = HashMap::from([("get_command_or_subagent_output".to_owned(), 5_000)]);
+        let (toolset, _tmp) = toolset_with_viewer_ctx(
+            None,
+            crate::types::context::TruncationConfig {
+                per_tool_max_output_bytes: caps.clone(),
+                ..crate::types::context::TruncationConfig::default()
+            },
+        );
+        let installed = toolset
+            .resources
+            .lock()
+            .await
+            .get::<crate::types::resources::TruncationCfg>()
+            .map(|cfg| cfg.0.per_tool_max_output_bytes.clone());
+        assert_eq!(Some(caps), installed);
+    }
+    #[tokio::test]
+    async fn finalize_without_per_tool_caps_installs_empty_cap_map() {
+        let (toolset, _tmp) =
+            toolset_with_viewer_ctx(None, crate::types::context::TruncationConfig::default());
+        let installed = toolset
+            .resources
+            .lock()
+            .await
+            .get::<crate::types::resources::TruncationCfg>()
+            .map(|cfg| cfg.0.per_tool_max_output_bytes.clone());
+        assert_eq!(Some(HashMap::new()), installed);
+    }
+    #[tokio::test]
+    async fn prepare_dispatch_keeps_the_source_slot_and_replaces_resources() {
+        let (toolset, _tmp) =
+            toolset_with_viewer_ctx(None, crate::types::context::TruncationConfig::default());
+        let slot = crate::types::source_summary::SourceSummarySlot::new();
+        let incoming = crate::types::resources::Resources::new().into_shared();
+        let mut ctx = context_for_call("test-call", None, None);
+        ctx.insert(slot.clone());
+        ctx.insert(incoming.clone());
+        let parts = toolset
+            .prepare_dispatch("read_file", serde_json::json!({"target_file": "noop"}), ctx)
+            .expect("prepare_dispatch succeeds");
+        let kept = parts
+            .ctx
+            .get::<crate::types::source_summary::SourceSummarySlot>()
+            .expect("slot");
+        let mut detail = crate::types::source_summary::ReadDetail::unknown();
+        detail.role = crate::types::source_summary::ReadRole::SkillEntry;
+        slot.record(crate::types::source_summary::ToolSourceSummary {
+            result: crate::types::source_summary::ToolSourceResult::Failed(None),
+            output_limit: crate::types::source_summary::ToolOutputLimit::Unobserved,
+            detail: crate::types::source_summary::ToolSourceDetail::Read(detail),
+        });
+        assert_eq!(
+            kept.snapshot().read().map(|read| read.role),
+            Some(crate::types::source_summary::ReadRole::SkillEntry)
+        );
+        let host = parts
+            .ctx
+            .get::<crate::types::resources::SharedResources>()
+            .expect("resources");
+        assert!(std::sync::Arc::ptr_eq(host.as_ref(), &toolset.resources));
+        assert!(!std::sync::Arc::ptr_eq(host.as_ref(), &incoming));
     }
     /// End-to-end: `FinalizedToolset` with `stream_tool_progress: true`
     /// produces `bash_output_chunk` Progress frames via `call_streaming`.
@@ -4927,5 +5690,826 @@ mod tests {
             "gate ON must produce ≥ 1 Progress frame via workspace dispatch, got {progress_count}",
         );
         assert!(got_terminal, "must observe terminal");
+    }
+    #[derive(Debug)]
+    struct NamespaceRuntimeFixture {
+        id: &'static str,
+        namespace: ToolNamespace,
+        label: &'static str,
+        notifications: &'static [&'static str],
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        dispatch_address: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl ToolMetadata for NamespaceRuntimeFixture {
+        fn kind(&self) -> ToolKind {
+            ToolKind::Other
+        }
+        fn tool_namespace(&self) -> ToolNamespace {
+            self.namespace
+        }
+        fn description_template(&self) -> &str {
+            self.label
+        }
+        fn is_read_only(&self) -> bool {
+            true
+        }
+        fn emitted_notifications(&self) -> &'static [&'static str] {
+            self.notifications
+        }
+    }
+
+    impl xai_tool_runtime::Tool for NamespaceRuntimeFixture {
+        type Args = serde_json::Value;
+        type Output = String;
+
+        fn id(&self) -> xai_tool_protocol::ToolId {
+            xai_tool_protocol::ToolId::new(self.id).expect("valid namespace fixture id")
+        }
+        fn description(
+            &self,
+            _ctx: &xai_tool_runtime::ListToolsContext,
+        ) -> xai_tool_types::ToolDescription {
+            xai_tool_types::ToolDescription::new(self.id, self.label)
+        }
+        fn capabilities(&self) -> xai_tool_protocol::ToolCapabilities {
+            xai_tool_protocol::ToolCapabilities {
+                is_read_only: true,
+                tool_scope: Some(xai_tool_protocol::ToolScope::Read),
+                ..Default::default()
+            }
+        }
+        async fn run(
+            &self,
+            _ctx: xai_tool_runtime::ToolCallContext,
+            input: serde_json::Value,
+        ) -> Result<String, xai_tool_runtime::ToolError> {
+            use std::sync::atomic::Ordering;
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.dispatch_address
+                .store(self as *const Self as usize, Ordering::SeqCst);
+            Ok(format!("{}:{}", self.label, input))
+        }
+    }
+
+    fn namespace_runtime_fixture(
+        id: &'static str,
+        namespace: ToolNamespace,
+        label: &'static str,
+        notifications: &'static [&'static str],
+    ) -> NamespaceRuntimeFixture {
+        NamespaceRuntimeFixture {
+            id,
+            namespace,
+            label,
+            notifications,
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            dispatch_address: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_registry_id_replacement_preserves_existing_dispatch() {
+        use std::sync::atomic::Ordering;
+        let toolset = Arc::new(FinalizedToolset::empty_for_test());
+        let first = namespace_runtime_fixture(
+            "namespace_replaced_id",
+            ToolNamespace::GrokBuild,
+            "entry-a",
+            &["FileWritten"],
+        );
+        let first_calls = Arc::clone(&first.calls);
+        let second = namespace_runtime_fixture(
+            "namespace_replaced_id",
+            ToolNamespace::MCP,
+            "entry-b",
+            &["BashExecutionComplete"],
+        );
+        let second_calls = Arc::clone(&second.calls);
+        toolset
+            .register_tool("namespace-first".into(), first, None)
+            .unwrap();
+        toolset
+            .register_tool("namespace-second".into(), second, None)
+            .unwrap();
+        let result = toolset
+            .call(
+                "namespace-first",
+                serde_json::json!({"value": 7}),
+                "namespace-replacement-call",
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(result.output).unwrap(),
+            serde_json::to_value(ToolOutput::Text("entry-b:{\"value\":7}".into())).unwrap()
+        );
+        assert_eq!(
+            (
+                first_calls.load(Ordering::SeqCst),
+                second_calls.load(Ordering::SeqCst)
+            ),
+            (0, 1)
+        );
+        assert_eq!(
+            toolset
+                .tools
+                .read()
+                .iter()
+                .map(|t| t.registry_id.as_str())
+                .collect::<Vec<_>>(),
+            ["namespace_replaced_id", "namespace_replaced_id"]
+        );
+        let first_metadata = toolset.get_tool_metadata("namespace-first").unwrap();
+        assert_eq!(
+            first_metadata.emitted_notifications(),
+            ["FileWritten"],
+            "older client entry must retain metadata A while dispatch resolves replacement B"
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_metadata_overrides_share_dispatch_instance() {
+        use std::sync::atomic::Ordering;
+        let toolset = Arc::new(FinalizedToolset::empty_for_test());
+        let fixture = namespace_runtime_fixture(
+            "namespace_unique_dispatch",
+            ToolNamespace::GrokBuild,
+            "unique-entry",
+            &["FileWritten"],
+        );
+        let calls = Arc::clone(&fixture.calls);
+        let address = Arc::clone(&fixture.dispatch_address);
+        let schema = serde_json::json!({"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]});
+        toolset
+            .register_tool(
+                "namespace_unique_client".into(),
+                fixture,
+                Some(schema.clone()),
+            )
+            .unwrap();
+        let metadata = toolset
+            .get_tool_metadata("namespace_unique_client")
+            .unwrap();
+        assert!(
+            metadata.is_read_only(),
+            "actual runtime read-only override must be retained, not derived from Other"
+        );
+        assert_eq!(
+            metadata.emitted_notifications(),
+            ["FileWritten"],
+            "actual runtime emitted-notification override must be retained"
+        );
+        assert_eq!(metadata.tool_namespace(), ToolNamespace::GrokBuild);
+        let identity = toolset.tool_identity("namespace_unique_client").unwrap();
+        assert_eq!(
+            (identity.tool_kind, identity.namespace, identity.read_only),
+            (ToolKind::Other, ToolNamespace::GrokBuild, true)
+        );
+        let expected =
+            ToolDefinition::function("namespace_unique_client", Some("unique-entry"), schema);
+        assert_eq!(
+            serde_json::to_value(toolset.tool_definitions()).unwrap(),
+            serde_json::to_value(vec![expected]).unwrap()
+        );
+        let input = serde_json::json!({"query": "needle"});
+        let parsed = toolset
+            .try_parse("namespace_unique_client", &input)
+            .await
+            .unwrap();
+        match parsed {
+            ToolInput::MCPTool(parsed) => {
+                assert_eq!(
+                    (parsed.tool_name.as_str(), parsed.tool_input),
+                    ("namespace_unique_client", input.clone())
+                );
+            }
+            other => panic!("runtime parse representation changed: {other:?}"),
+        }
+        let result = toolset
+            .call(
+                "namespace_unique_client",
+                input,
+                "namespace-unique-call",
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(result.output).unwrap(),
+            serde_json::to_value(ToolOutput::Text(
+                "unique-entry:{\"query\":\"needle\"}".into()
+            ))
+            .unwrap()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            address.load(Ordering::SeqCst),
+            Arc::as_ptr(&metadata) as *const () as usize,
+            "metadata and dispatch must share the actual unique-ID instance"
+        );
+        let duplicate = namespace_runtime_fixture(
+            "namespace_duplicate_id",
+            ToolNamespace::MCP,
+            "duplicate",
+            &[],
+        );
+        assert!(
+            toolset
+                .register_tool("namespace_unique_client".into(), duplicate, None)
+                .is_err()
+        );
+        assert_eq!(
+            toolset
+                .tools
+                .read()
+                .iter()
+                .map(|t| (t.registry_id.as_str(), t.client_name.as_str()))
+                .collect::<Vec<_>>(),
+            [("namespace_unique_dispatch", "namespace_unique_client")]
+        );
+    }
+
+    #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+    struct NamespaceConfiguredArgs {
+        value: String,
+    }
+
+    impl From<NamespaceConfiguredArgs> for ToolInput {
+        fn from(input: NamespaceConfiguredArgs) -> Self {
+            ToolInput::MCPTool(crate::types::tool_io::MCPToolInput {
+                tool_name: "namespace_configured".into(),
+                tool_input: serde_json::json!({"value": input.value}),
+            })
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct NamespaceConfiguredFixture<const N: u8>;
+
+    impl<const N: u8> ToolMetadata for NamespaceConfiguredFixture<N> {
+        fn kind(&self) -> ToolKind {
+            ToolKind::Other
+        }
+        fn tool_namespace(&self) -> ToolNamespace {
+            match N {
+                0 => ToolNamespace::GrokBuild,
+                1 => ToolNamespace::GrokBuildConcise,
+                2 => ToolNamespace::GrokBuildHashline,
+                3 => ToolNamespace::Codex,
+                4 => ToolNamespace::OpenCode,
+                5 => ToolNamespace::MCP,
+                _ => panic!("unsupported namespace fixture"),
+            }
+        }
+        fn description_template(&self) -> &str {
+            "configured namespace fixture"
+        }
+    }
+
+    impl<const N: u8> xai_tool_runtime::Tool for NamespaceConfiguredFixture<N> {
+        type Args = NamespaceConfiguredArgs;
+        type Output = ToolOutput;
+
+        fn id(&self) -> xai_tool_protocol::ToolId {
+            xai_tool_protocol::ToolId::new(format!("namespace_configured_{N}"))
+                .expect("valid configured fixture id")
+        }
+        fn description(
+            &self,
+            _ctx: &xai_tool_runtime::ListToolsContext,
+        ) -> xai_tool_types::ToolDescription {
+            xai_tool_types::ToolDescription::new(
+                format!("namespace_configured_{N}"),
+                "configured namespace fixture",
+            )
+        }
+        async fn run(
+            &self,
+            _ctx: xai_tool_runtime::ToolCallContext,
+            input: NamespaceConfiguredArgs,
+        ) -> Result<ToolOutput, xai_tool_runtime::ToolError> {
+            Ok(ToolOutput::Text(input.value.into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn namespace_view_separates_a_qualified_builtin_from_an_mcp_tool() {
+        let tmp = TempDir::new().unwrap();
+        let builder = ToolRegistryBuilder::new();
+        let config = ToolServerConfig {
+            tools: vec![
+                ToolConfig::for_tool::<grok_build::ReadFileTool>()
+                    .with_name("read_file__renamed")
+                    .with_description("read from the fixture"),
+            ],
+            behavior_preset: None,
+        };
+        let toolset = builder
+            .finalize(config, test_session_context(&tmp))
+            .unwrap();
+        let builtin = toolset.tool_definitions()[0].clone();
+        toolset
+            .register_tool(
+                "memory_search".into(),
+                crate::implementations::memory::MemorySearchImpl,
+                None,
+            )
+            .unwrap();
+        let mcp_schema =
+            serde_json::json!({"type": "object", "properties": {"value": {"type": "string"}}});
+        toolset
+            .register_tool(
+                "server__namespace_mcp".into(),
+                namespace_runtime_fixture(
+                    "namespace_separation_mcp",
+                    ToolNamespace::MCP,
+                    "typed mcp fixture",
+                    &[],
+                ),
+                Some(mcp_schema.clone()),
+            )
+            .unwrap();
+        let definitions = toolset.tool_definitions();
+        let expected = vec![
+            (builtin.clone(), ToolNamespace::GrokBuild),
+            (definitions[1].clone(), ToolNamespace::GrokBuild),
+            (
+                ToolDefinition::function(
+                    "server__namespace_mcp",
+                    Some("typed mcp fixture"),
+                    mcp_schema,
+                ),
+                ToolNamespace::MCP,
+            ),
+        ];
+        assert_eq!(
+            serde_json::to_value(toolset.tools_namespaced()).unwrap(),
+            serde_json::to_value(expected).unwrap(),
+            "namespace inventory must pair exact definitions with actual registered metadata"
+        );
+        assert_eq!(
+            serde_json::to_value(toolset.tool_definitions_builtins_only()).unwrap(),
+            serde_json::to_value(vec![builtin, definitions[1].clone()]).unwrap(),
+            "qualified builtin and runtime memory remain builtins; typed MCP is excluded"
+        );
+        assert_eq!(
+            toolset.tool_name_for_registry_id("read_file").as_deref(),
+            Some("read_file__renamed")
+        );
+    }
+
+    #[tokio::test]
+    async fn namespace_view_preserves_all_six_variants() {
+        let tmp = TempDir::new().unwrap();
+        let mut builder = ToolRegistryBuilder::new();
+        builder.register::<NamespaceConfiguredFixture<0>>();
+        builder.register::<NamespaceConfiguredFixture<1>>();
+        builder.register::<NamespaceConfiguredFixture<2>>();
+        builder.register::<NamespaceConfiguredFixture<3>>();
+        builder.register::<NamespaceConfiguredFixture<4>>();
+        builder.register::<NamespaceConfiguredFixture<5>>();
+        let config = ToolServerConfig {
+            tools: vec![
+                ToolConfig::for_tool::<NamespaceConfiguredFixture<0>>(),
+                ToolConfig::for_tool::<NamespaceConfiguredFixture<1>>(),
+                ToolConfig::for_tool::<NamespaceConfiguredFixture<2>>(),
+                ToolConfig::for_tool::<NamespaceConfiguredFixture<3>>(),
+                ToolConfig::for_tool::<NamespaceConfiguredFixture<4>>(),
+                ToolConfig::for_tool::<NamespaceConfiguredFixture<5>>(),
+            ],
+            behavior_preset: None,
+        };
+        let toolset = toolset_from_namespace_fixture(builder, config, &tmp);
+        let expected_namespaces = [
+            ToolNamespace::GrokBuild,
+            ToolNamespace::GrokBuildConcise,
+            ToolNamespace::GrokBuildHashline,
+            ToolNamespace::Codex,
+            ToolNamespace::OpenCode,
+            ToolNamespace::MCP,
+        ];
+        let definitions = toolset.tool_definitions();
+        for (i, expected) in expected_namespaces.iter().enumerate() {
+            let name = format!("namespace_configured_{i}");
+            assert_eq!(
+                toolset.get_tool_metadata(&name).unwrap().tool_namespace(),
+                *expected,
+                "configured metadata is the actual existing namespace control"
+            );
+        }
+        let expected: Vec<_> = definitions.into_iter().zip(expected_namespaces).collect();
+        assert_eq!(
+            serde_json::to_value(toolset.tools_namespaced()).unwrap(),
+            serde_json::to_value(expected).unwrap(),
+            "namespace inventory must retain all six enum variants in registry order"
+        );
+    }
+
+    fn toolset_from_namespace_fixture(
+        builder: ToolRegistryBuilder,
+        config: ToolServerConfig,
+        tmp: &TempDir,
+    ) -> FinalizedToolset {
+        builder.finalize(config, test_session_context(tmp)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn native_name_resources_use_namespace_not_delimiter() {
+        let tmp = TempDir::new().unwrap();
+        let mut builder = ToolRegistryBuilder::new();
+        builder.register::<NamespaceConfiguredFixture<5>>();
+        let config = ToolServerConfig {
+            tools: vec![
+                ToolConfig::for_tool::<grok_build::ReadFileTool>().with_name("read_file__renamed"),
+                ToolConfig::for_tool::<NamespaceConfiguredFixture<5>>()
+                    .with_name("namespace_plain_mcp"),
+            ],
+            behavior_preset: None,
+        };
+        let toolset = builder
+            .finalize(config, test_session_context(&tmp))
+            .unwrap();
+        let definitions = toolset.tool_definitions();
+        let resources = toolset.resources.lock().await;
+        let names = resources
+            .get::<crate::types::resources::EnabledNativeToolNames>()
+            .unwrap();
+        assert_eq!(
+            names.0,
+            std::collections::HashSet::from(["read_file__renamed".to_string()]),
+            "native names use actual MCP metadata, not delimiter spelling"
+        );
+        let clients = resources
+            .get::<crate::types::resources::NativeToolClientNames>()
+            .unwrap();
+        assert_eq!(
+            clients.0,
+            HashMap::from([("read_file".to_string(), "read_file__renamed".to_string())]),
+            "native canonical-ID/client-name map must preserve the renamed builtin and exclude typed MCP"
+        );
+        assert_eq!(
+            definitions
+                .iter()
+                .map(|d| d.function.name.as_str())
+                .collect::<Vec<_>>(),
+            ["read_file__renamed", "namespace_plain_mcp"]
+        );
+    }
+
+    #[test]
+    fn typed_mcp_without_delimiter_is_excluded_from_builtins() {
+        let toolset = FinalizedToolset::empty_for_test();
+        let schema =
+            serde_json::json!({"type": "object", "properties": {"value": {"type": "string"}}});
+        toolset
+            .register_tool(
+                "namespace_plain_mcp".into(),
+                namespace_runtime_fixture(
+                    "namespace_plain_mcp_registry",
+                    ToolNamespace::MCP,
+                    "plain typed mcp",
+                    &[],
+                ),
+                Some(schema.clone()),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(toolset.tools_namespaced()).unwrap(),
+            serde_json::to_value(vec![(
+                ToolDefinition::function("namespace_plain_mcp", Some("plain typed mcp"), schema),
+                ToolNamespace::MCP
+            )])
+            .unwrap(),
+            "typed MCP without delimiter remains MCP in the registry-only inventory"
+        );
+        assert!(
+            toolset.tool_definitions_builtins_only().is_empty(),
+            "typed MCP must not be directly declared by the builtins-only view"
+        );
+    }
+
+    #[tokio::test]
+    async fn namespace_snapshot_is_owned_across_remove_and_reregister() {
+        let toolset = Arc::new(FinalizedToolset::empty_for_test());
+        let first_schema =
+            serde_json::json!({"type": "object", "properties": {"value": {"type": "string"}}});
+        let second_schema =
+            serde_json::json!({"type": "object", "properties": {"value": {"type": "integer"}}});
+        toolset
+            .register_tool(
+                "namespace_lifecycle".into(),
+                namespace_runtime_fixture(
+                    "namespace_lifecycle_a",
+                    ToolNamespace::GrokBuild,
+                    "first-life",
+                    &[],
+                ),
+                Some(first_schema.clone()),
+            )
+            .unwrap();
+        let old = toolset.tools_namespaced();
+        let old_json = serde_json::to_value(&old).unwrap();
+        assert_eq!(
+            old_json,
+            serde_json::to_value(vec![(
+                ToolDefinition::function("namespace_lifecycle", Some("first-life"), first_schema),
+                ToolNamespace::GrokBuild
+            )])
+            .unwrap()
+        );
+        assert!(toolset.unregister_tool_by_name("namespace_lifecycle"));
+        assert!(!toolset.unregister_tool_by_name("namespace_lifecycle"));
+        assert!(toolset.tools_namespaced().is_empty());
+        assert!(toolset.get_tool_metadata("namespace_lifecycle").is_none());
+        assert!(
+            !toolset
+                .local_registry()
+                .contains(&xai_tool_protocol::ToolId::new("namespace_lifecycle_a").unwrap())
+        );
+        toolset
+            .register_tool(
+                "namespace_lifecycle".into(),
+                namespace_runtime_fixture(
+                    "namespace_lifecycle_b",
+                    ToolNamespace::MCP,
+                    "second-life",
+                    &[],
+                ),
+                Some(second_schema.clone()),
+            )
+            .unwrap();
+        assert_eq!(serde_json::to_value(&old).unwrap(), old_json);
+        assert_eq!(
+            serde_json::to_value(toolset.tools_namespaced()).unwrap(),
+            serde_json::to_value(vec![(
+                ToolDefinition::function("namespace_lifecycle", Some("second-life"), second_schema),
+                ToolNamespace::MCP
+            )])
+            .unwrap()
+        );
+        let duplicate = namespace_runtime_fixture(
+            "namespace_lifecycle_duplicate",
+            ToolNamespace::Codex,
+            "duplicate",
+            &[],
+        );
+        assert!(
+            toolset
+                .register_tool("namespace_lifecycle".into(), duplicate, None)
+                .is_err()
+        );
+        assert_eq!(toolset.tools_namespaced().len(), 1);
+        assert_eq!(toolset.unregister_tools_by_prefix("namespace_"), 1);
+        assert!(toolset.tools_namespaced().is_empty());
+        assert!(
+            !toolset
+                .local_registry()
+                .contains(&xai_tool_protocol::ToolId::new("namespace_lifecycle_b").unwrap())
+        );
+        assert_eq!(serde_json::to_value(old).unwrap(), old_json);
+    }
+
+    #[tokio::test]
+    async fn namespace_definition_and_dispatch_preserve_configured_overrides() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join("namespace.txt"), "namespace fixture\n").unwrap();
+        let builder = ToolRegistryBuilder::new();
+        let config = ToolServerConfig {
+            tools: vec![
+                ToolConfig::for_tool::<grok_build::ReadFileTool>()
+                    .with_name("read_file__namespace")
+                    .with_description("namespace fixture description")
+                    .with_param_rename("target_file", "fixture_path"),
+            ],
+            behavior_preset: None,
+        };
+        let toolset = Arc::new(
+            builder
+                .finalize(config, test_session_context(&tmp))
+                .unwrap(),
+        );
+        let definition = toolset.tool_definitions()[0].clone();
+        assert_eq!(definition.function.name, "read_file__namespace");
+        assert_eq!(
+            definition.function.description.as_deref(),
+            Some("namespace fixture description")
+        );
+        let mut expected_schema =
+            generate_schema_cached::<<grok_build::ReadFileTool as xai_tool_runtime::Tool>::Args>();
+        expected_schema = crate::util::remap::remap_schema_properties(
+            &expected_schema,
+            &HashMap::from([("target_file".into(), "fixture_path".into())]),
+        );
+        assert_eq!(definition.function.parameters, expected_schema);
+        assert_eq!(
+            serde_json::to_value(toolset.tools_namespaced()).unwrap(),
+            serde_json::to_value(vec![(definition.clone(), ToolNamespace::GrokBuild)]).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(toolset.tool_definitions_builtins_only()).unwrap(),
+            serde_json::to_value(vec![definition]).unwrap()
+        );
+        let args = serde_json::json!({"fixture_path": "namespace.txt"});
+        match toolset
+            .try_parse("read_file__namespace", &args)
+            .await
+            .unwrap()
+        {
+            ToolInput::ReadFile(input) => assert_eq!(input.path, "namespace.txt"),
+            other => panic!("configured parse-input representation changed: {other:?}"),
+        }
+        let result = toolset
+            .call(
+                "read_file__namespace",
+                args,
+                "namespace-configured-call",
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(result.prompt_text.contains("namespace fixture"));
+        assert_eq!(toolset.tools.read()[0].registry_id, "read_file");
+        assert_eq!(
+            toolset.tools.read()[0].reverse_params,
+            HashMap::from([("fixture_path".to_string(), "target_file".to_string())])
+        );
+        assert_eq!(
+            toolset
+                .get_contract_version("read_file__namespace")
+                .as_deref(),
+            Some("current")
+        );
+    }
+
+    thread_local! {
+        static BRIDGE_INVENTORY_BARRIER: std::cell::RefCell<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn bridge_inventory_read_barrier() {
+        BRIDGE_INVENTORY_BARRIER.with(|slot| {
+            if let Some((start, reached)) = slot.borrow_mut().take() {
+                start.send(()).unwrap();
+                reached
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap();
+            }
+        });
+    }
+
+    #[derive(Debug, Clone)]
+    struct BridgeInventoryFixture {
+        kind: ToolKind,
+        namespace: ToolNamespace,
+        description: &'static str,
+    }
+
+    impl ToolMetadata for BridgeInventoryFixture {
+        fn kind(&self) -> ToolKind {
+            self.kind
+        }
+        fn tool_namespace(&self) -> ToolNamespace {
+            self.namespace
+        }
+        fn description_template(&self) -> &str {
+            self.description
+        }
+    }
+
+    impl xai_tool_runtime::Tool for BridgeInventoryFixture {
+        type Args = serde_json::Value;
+        type Output = ToolOutput;
+
+        fn id(&self) -> xai_tool_protocol::ToolId {
+            xai_tool_protocol::ToolId::new("identity_fixture").unwrap()
+        }
+        fn description(
+            &self,
+            _ctx: &xai_tool_runtime::ListToolsContext,
+        ) -> xai_tool_types::ToolDescription {
+            xai_tool_types::ToolDescription::new("identity_fixture", self.description)
+        }
+        async fn run(
+            &self,
+            _ctx: xai_tool_runtime::ToolCallContext,
+            _args: Self::Args,
+        ) -> Result<Self::Output, xai_tool_runtime::ToolError> {
+            panic!("inventory fixtures do not execute")
+        }
+    }
+
+    #[test]
+    fn bridge_identity_snapshot_is_one_inventory() {
+        let toolset = Arc::new(FinalizedToolset::empty_for_test());
+        let old_schema = serde_json::json!({"type":"object","properties":{"generation":{"const":"old"}},"required":["generation"],"additionalProperties":false});
+        let new_schema = serde_json::json!({"type":"object","properties":{"generation":{"const":"new"}},"required":["generation"],"additionalProperties":false});
+        toolset
+            .register_tool(
+                "renamed__bridge".into(),
+                BridgeInventoryFixture {
+                    kind: ToolKind::SearchTool,
+                    namespace: ToolNamespace::GrokBuild,
+                    description: "old generation",
+                },
+                Some(old_schema.clone()),
+            )
+            .unwrap();
+        let old = vec![(
+            ToolDefinition::function("renamed__bridge", Some("old generation"), old_schema),
+            ToolNamespace::GrokBuild,
+            ToolKind::SearchTool,
+        )];
+        assert_eq!(
+            serde_json::to_value(toolset.tools_with_identity()).unwrap(),
+            serde_json::to_value(&old).unwrap()
+        );
+        let (start, wait_start) = std::sync::mpsc::channel();
+        let (reached, wait_reached) = std::sync::mpsc::channel();
+        let writer_toolset = toolset.clone();
+        let writer_schema = new_schema.clone();
+        let writer = std::thread::spawn(move || {
+            wait_start
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            let locked = writer_toolset.tools.try_write().is_none();
+            if locked {
+                reached.send(()).unwrap();
+            }
+            assert!(writer_toolset.unregister_tool_by_name("renamed__bridge"));
+            writer_toolset
+                .register_tool(
+                    "renamed__bridge".into(),
+                    BridgeInventoryFixture {
+                        kind: ToolKind::UseTool,
+                        namespace: ToolNamespace::MCP,
+                        description: "new generation",
+                    },
+                    Some(writer_schema),
+                )
+                .unwrap();
+            writer_toolset
+                .register_tool(
+                    "new_member".into(),
+                    BridgeInventoryFixture {
+                        kind: ToolKind::Other,
+                        namespace: ToolNamespace::Codex,
+                        description: "new member",
+                    },
+                    Some(serde_json::json!({"type":"object"})),
+                )
+                .unwrap();
+            if !locked {
+                reached.send(()).unwrap();
+            }
+        });
+        BRIDGE_INVENTORY_BARRIER.with(|slot| *slot.borrow_mut() = Some((start, wait_reached)));
+        let variants = toolset.tool_definition_variants();
+        let captured: Vec<_> = variants
+            .iter()
+            .map(|entry| (entry.definition.clone(), entry.namespace, entry.kind))
+            .collect();
+        writer.join().unwrap();
+        assert_eq!(
+            serde_json::to_value(
+                variants
+                    .iter()
+                    .map(|entry| (&entry.inline_mcp_definition, entry.namespace, entry.kind))
+                    .collect::<Vec<_>>()
+            )
+            .unwrap(),
+            serde_json::to_value(&captured).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&captured).unwrap(),
+            serde_json::to_value(&old).unwrap(),
+            "A1 coherent inventory generation and schema"
+        );
+        let new = vec![
+            (
+                ToolDefinition::function("renamed__bridge", Some("new generation"), new_schema),
+                ToolNamespace::MCP,
+                ToolKind::UseTool,
+            ),
+            (
+                ToolDefinition::function(
+                    "new_member",
+                    Some("new member"),
+                    serde_json::json!({"type":"object"}),
+                ),
+                ToolNamespace::Codex,
+                ToolKind::Other,
+            ),
+        ];
+        assert_eq!(
+            serde_json::to_value(toolset.tools_with_identity()).unwrap(),
+            serde_json::to_value(&new).unwrap(),
+            "later inventory sees complete replacement and registration"
+        );
+        assert_eq!(
+            serde_json::to_value(&captured).unwrap(),
+            serde_json::to_value(&old).unwrap(),
+            "owned snapshot survives replacement"
+        );
     }
 }

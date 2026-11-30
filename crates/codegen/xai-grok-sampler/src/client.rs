@@ -18,35 +18,733 @@ use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
 use indexmap::IndexMap;
 use reqwest::header::{
-    ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, USER_AGENT,
+    ACCEPT, AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue,
+    USER_AGENT,
 };
 use serde::Serialize;
 use tracing::Instrument;
 
+use xai_grok_sampling_types::conversation::native_search_history::{
+    NativeFinalCarrier, NativeHistoryBoundary, NativeHistoryCapture, NativeHistoryExecution,
+    NativeHistoryRequestContext, NativeHistoryRequirement, NativeHistoryVersions,
+    NativeHistoryWriteAuthority, NativeLineage, NativePlanRefusal, NativeReplayDialect,
+    NativeReplayDomain,
+};
 use xai_grok_sampling_types::error::{
-    parse_error_code, try_parse_stream_error, user_facing_api_error_message,
+    parse_error_code, parse_error_retry_delay, try_parse_stream_error,
+    user_facing_api_error_message,
+};
+use xai_grok_sampling_types::gemini::{FinishReason, GenerateContentResponse, UsageMetadata};
+use xai_grok_sampling_types::request_validation::{
+    EncodedMessagesRequest, NativeHistoryRequest, RequestValidationError,
+    check_native_history_request, validate_native_messages_send,
 };
 use xai_grok_sampling_types::{
     ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ConversationRequest,
     ConversationResponse, CreateResponseWrapper, DEFAULT_EXACT_REPETITION_MIN_TOKENS,
-    DOOM_LOOP_CHECK_HEADER, EXACT_REPETITION_CHECK_HEADER, MessagesRequestWrapper, ReasoningEffort,
-    ResponseModelMetadata, Result, SamplingError, SentCredential,
-    build_messages_request,
-    is_check_event, messages, rs,
+    DOOM_LOOP_CHECK_HEADER, EXACT_REPETITION_CHECK_HEADER, GenerateContentRequestWrapper,
+    MessagesRequestWrapper, ReasoningEffort, ResponseModelMetadata, Result, SamplingError,
+    SentCredential, build_generate_content_request, build_messages_request, is_check_event,
+    messages, rs,
 };
-use xai_grok_sampling_types::request_validation::EncodedMessagesRequest;
 
-use crate::config::{AuthScheme, OriginClientInfo, SamplerConfig};
+use crate::config::{AuthScheme, OriginClientInfo, RequestCompression, SamplerConfig};
 use crate::events::SamplingErrorInfo;
 use crate::provider::{
-    DAnchorState, MultiAgentModeAnchor, ResponsesWireDialect, responses_wire_dialect_for_model_family,
+    DAnchorState, MultiAgentModeAnchor, ResponsesWireDialect,
+    responses_wire_dialect_for_model_family,
 };
+use crate::request_compression::{compress_body, should_compress};
 use crate::span_timing::{ERROR, STATUS_CODE, SUCCESS, StreamSpanTiming};
-use crate::stream_classify::{chat_chunk_class, message_event_class, responses_stream_item_class};
+use crate::stream_classify::{
+    chat_chunk_class, generate_content_chunk_class, message_event_class,
+    responses_stream_item_class,
+};
 use crate::types::ResponsesStreamItem;
 use xai_grok_auth::bearer_suffix;
 
 pub use xai_grok_sampling_types::ApiBackend;
+
+const STOP_EXTENSION_DIAGNOSTIC: &[u8] = b"\"[REDACTED_STOP_EXTENSION]\"";
+const UNPROJECTABLE_STOP_DIAGNOSTIC: &str = "[UNAVAILABLE: unprojectable sensitive stop metadata]";
+
+enum MessageDiagnostic<'a> {
+    Unchanged(&'a [u8]),
+    Masked(Vec<u8>),
+    Unprojectable(&'static str),
+}
+
+impl MessageDiagnostic<'_> {
+    fn unavailable_reason(&self) -> Option<&'static str> {
+        match self {
+            Self::Unchanged(_) | Self::Masked(_) => None,
+            Self::Unprojectable(reason) => Some(reason),
+        }
+    }
+}
+
+impl std::fmt::Display for MessageDiagnostic<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut bytes = match self {
+            Self::Unchanged(bytes) => *bytes,
+            Self::Masked(bytes) => bytes.as_slice(),
+            Self::Unprojectable(_) => return formatter.write_str(UNPROJECTABLE_STOP_DIAGNOSTIC),
+        };
+        loop {
+            match std::str::from_utf8(bytes) {
+                Ok(text) => return formatter.write_str(text),
+                Err(error) => {
+                    let valid = bytes.get(..error.valid_up_to()).ok_or(std::fmt::Error)?;
+                    formatter
+                        .write_str(std::str::from_utf8(valid).map_err(|_| std::fmt::Error)?)?;
+                    formatter.write_str("\u{fffd}")?;
+                    let Some(invalid_len) = error.error_len() else {
+                        return Ok(());
+                    };
+                    let next = error
+                        .valid_up_to()
+                        .checked_add(invalid_len)
+                        .ok_or(std::fmt::Error)?;
+                    bytes = bytes.get(next..).ok_or(std::fmt::Error)?;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DiagnosticPath {
+    Root,
+    Envelope,
+    StopDetails,
+}
+
+impl DiagnosticPath {
+    fn relevant_keys(self) -> &'static [&'static str] {
+        match self {
+            Self::Root => &["message", "delta", "stop_details"],
+            Self::Envelope => &["stop_details"],
+            Self::StopDetails => &["fallback_credit_token"],
+        }
+    }
+
+    fn child(self, key: &str) -> Option<Self> {
+        match (self, key) {
+            (Self::Root, "message" | "delta") => Some(Self::Envelope),
+            (Self::Root | Self::Envelope, "stop_details") => Some(Self::StopDetails),
+            _ => None,
+        }
+    }
+}
+
+type DiagnosticScanResult<T> = std::result::Result<T, &'static str>;
+
+#[derive(PartialEq, Eq)]
+enum DiagnosticExtent {
+    Complete,
+    Truncated,
+}
+
+struct DiagnosticSpanScanner<'a> {
+    input: &'a [u8],
+    offset: usize,
+    spans: Vec<std::ops::Range<usize>>,
+}
+
+fn diagnostic_key_may_match(raw: &[u8], keys: &[&str]) -> bool {
+    let mut remaining = raw.get(1..).unwrap_or_default();
+    let mut prefix = Vec::new();
+    while let Some((&byte, rest)) = remaining.split_first() {
+        remaining = rest;
+        let decoded = match byte {
+            b'"' => return keys.iter().any(|key| key.as_bytes() == prefix),
+            b'\\' => {
+                let Some((&escape, rest)) = remaining.split_first() else {
+                    return true;
+                };
+                remaining = rest;
+                match escape {
+                    b'u' => {
+                        let Some(digits) = remaining.get(..4) else {
+                            return true;
+                        };
+                        let mut code = 0_u16;
+                        for digit in digits {
+                            let Some(value) = char::from(*digit).to_digit(16) else {
+                                return true;
+                            };
+                            code = (code << 4) | value as u16;
+                        }
+                        remaining = &remaining[4..];
+                        if code > 0x7f {
+                            return false;
+                        }
+                        code as u8
+                    }
+                    b'"' | b'\\' | b'/' => escape,
+                    b'b' => 8,
+                    b'f' => 12,
+                    b'n' => b'\n',
+                    b'r' => b'\r',
+                    b't' => b'\t',
+                    _ => return true,
+                }
+            }
+            0x80..=0xff => return true,
+            byte => byte,
+        };
+        prefix.push(decoded);
+        if !keys.iter().any(|key| key.as_bytes().starts_with(&prefix)) {
+            return false;
+        }
+    }
+    true
+}
+
+impl DiagnosticSpanScanner<'_> {
+    fn skip_space(&mut self) {
+        while self
+            .input
+            .get(self.offset)
+            .is_some_and(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+        {
+            self.offset += 1;
+        }
+    }
+
+    fn skip_string(&mut self) -> DiagnosticExtent {
+        self.offset += 1;
+        while let Some(byte) = self.input.get(self.offset) {
+            self.offset += 1;
+            match byte {
+                b'"' => return DiagnosticExtent::Complete,
+                b'\\' if self.offset < self.input.len() => self.offset += 1,
+                _ => {}
+            }
+        }
+        DiagnosticExtent::Truncated
+    }
+
+    fn skip_value(&mut self) -> DiagnosticScanResult<DiagnosticExtent> {
+        match self.input.get(self.offset) {
+            Some(b'"') => Ok(self.skip_string()),
+            Some(b'{' | b'[') => {
+                let mut closes = [0_u8; 128];
+                let mut depth = 0;
+                while let Some(byte) = self.input.get(self.offset) {
+                    match byte {
+                        b'"' => {
+                            if self.skip_string() == DiagnosticExtent::Truncated {
+                                return Ok(DiagnosticExtent::Truncated);
+                            }
+                            continue;
+                        }
+                        b'{' | b'[' => {
+                            let slot = closes.get_mut(depth).ok_or("container_depth_unresolved")?;
+                            *slot = if *byte == b'{' { b'}' } else { b']' };
+                            depth += 1;
+                        }
+                        b'}' | b']' => {
+                            let next = depth.checked_sub(1).ok_or("unbalanced_container")?;
+                            if closes[next] != *byte {
+                                return Err("unbalanced_container");
+                            }
+                            depth = next;
+                            if depth == 0 {
+                                self.offset += 1;
+                                return Ok(DiagnosticExtent::Complete);
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.offset += 1;
+                }
+                Ok(DiagnosticExtent::Truncated)
+            }
+            _ => {
+                while let Some(byte) = self.input.get(self.offset) {
+                    match byte {
+                        b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}' | b']' => break,
+                        b'"' | b'{' | b'[' => return Err("ambiguous_value_boundary"),
+                        _ => self.offset += 1,
+                    }
+                }
+                Ok(DiagnosticExtent::Complete)
+            }
+        }
+    }
+}
+
+impl DiagnosticSpanScanner<'_> {
+    // Only the three protocol envelope levels recurse; other subtrees are skipped.
+    fn scan_object(&mut self, path: DiagnosticPath) -> DiagnosticScanResult<()> {
+        self.offset += 1;
+        loop {
+            self.skip_space();
+            match self.input.get(self.offset) {
+                None => return Ok(()),
+                Some(b'}') => {
+                    self.offset += 1;
+                    return Ok(());
+                }
+                Some(b',') => {
+                    self.offset += 1;
+                    continue;
+                }
+                Some(b'"') => {}
+                _ => return Err("ambiguous_object_member"),
+            }
+            let key_start = self.offset;
+            self.skip_string();
+            let raw_key = self
+                .input
+                .get(key_start..self.offset)
+                .ok_or("invalid_key_offset")?;
+            let key = match serde_json::from_slice::<String>(raw_key) {
+                Ok(key) => key,
+                Err(_) if !diagnostic_key_may_match(raw_key, path.relevant_keys()) => String::new(),
+                Err(_) => {
+                    return Err(if std::str::from_utf8(raw_key).is_err() {
+                        "invalid_relevant_key_utf8"
+                    } else {
+                        "ambiguous_relevant_key"
+                    });
+                }
+            };
+            self.skip_space();
+            match self.input.get(self.offset) {
+                Some(b':') => self.offset += 1,
+                None => return Ok(()),
+                _ if matches!(path, DiagnosticPath::StopDetails)
+                    && key == "fallback_credit_token" =>
+                {
+                    return Err("ambiguous_selected_member_separator");
+                }
+                _ => return Err("ambiguous_member_separator"),
+            }
+            self.skip_space();
+            let start = self.offset;
+            if matches!(path, DiagnosticPath::StopDetails) && key == "fallback_credit_token" {
+                let extent = self.skip_value().map_err(|reason| match reason {
+                    "unbalanced_container" => "unbalanced_selected_value",
+                    "container_depth_unresolved" => "selected_container_depth_unresolved",
+                    "ambiguous_value_boundary" => "ambiguous_selected_value",
+                    reason => reason,
+                })?;
+                if extent == DiagnosticExtent::Truncated || start == self.offset {
+                    return Err("truncated_selected_value");
+                }
+                let end = self.offset;
+                self.skip_space();
+                let value = self.input.get(start..end).ok_or("invalid_value_offset")?;
+                if !matches!(value.first(), Some(b'"' | b'{' | b'['))
+                    && !matches!(self.input.get(self.offset), None | Some(b',' | b'}' | b']'))
+                    && serde_json::from_slice::<serde::de::IgnoredAny>(value).is_err()
+                {
+                    return Err("ambiguous_selected_value");
+                }
+                if value != b"null" {
+                    self.spans
+                        .try_reserve(1)
+                        .map_err(|_| "projection_capacity")?;
+                    self.spans.push(start..end);
+                }
+            } else if let Some(child) = path.child(&key)
+                && self.input.get(self.offset) == Some(&b'{')
+            {
+                self.scan_object(child)?;
+            } else {
+                self.skip_value()?;
+            }
+            self.skip_space();
+            match self.input.get(self.offset) {
+                Some(b',' | b'}' | b'"') | None => {}
+                _ => return Err("ambiguous_object_boundary"),
+            }
+        }
+    }
+}
+
+impl<'a> DiagnosticSpanScanner<'a> {
+    fn project(mut self) -> DiagnosticScanResult<MessageDiagnostic<'a>> {
+        self.skip_space();
+        let scanned = if self.input.get(self.offset) == Some(&b'{') {
+            self.scan_object(DiagnosticPath::Root)
+        } else {
+            self.skip_value().map(|_| ())
+        };
+        let scanned = scanned.and_then(|()| {
+            self.skip_space();
+            if self.offset == self.input.len() {
+                Ok(())
+            } else {
+                Err("ambiguous_trailing_input")
+            }
+        });
+        if let Err(reason) = scanned {
+            let ordinary_structure = matches!(
+                reason,
+                "ambiguous_object_member"
+                    | "ambiguous_member_separator"
+                    | "ambiguous_object_boundary"
+                    | "unbalanced_container"
+                    | "container_depth_unresolved"
+                    | "ambiguous_value_boundary"
+                    | "ambiguous_trailing_input"
+            );
+            if !ordinary_structure || self.remainder_may_contain_stop_token() {
+                return Err(reason);
+            }
+        }
+        if self.spans.is_empty() {
+            return Ok(MessageDiagnostic::Unchanged(self.input));
+        }
+        let mut length = self.input.len();
+        for span in &self.spans {
+            length = length
+                .checked_sub(span.len())
+                .and_then(|length| length.checked_add(STOP_EXTENSION_DIAGNOSTIC.len()))
+                .ok_or("projection_size_overflow")?;
+        }
+        let mut output = Vec::new();
+        output
+            .try_reserve_exact(length)
+            .map_err(|_| "projection_capacity")?;
+        let mut copied = 0;
+        for span in self.spans {
+            output.extend_from_slice(
+                self.input
+                    .get(copied..span.start)
+                    .ok_or("invalid_copy_offset")?,
+            );
+            output.extend_from_slice(STOP_EXTENSION_DIAGNOSTIC);
+            copied = span.end;
+        }
+        output.extend_from_slice(self.input.get(copied..).ok_or("invalid_copy_offset")?);
+        Ok(MessageDiagnostic::Masked(output))
+    }
+}
+
+fn message_diagnostic(input: &[u8]) -> MessageDiagnostic<'_> {
+    DiagnosticSpanScanner {
+        input,
+        offset: 0,
+        spans: Vec::new(),
+    }
+    .project()
+    .unwrap_or_else(MessageDiagnostic::Unprojectable)
+}
+
+impl DiagnosticSpanScanner<'_> {
+    // After an ordinary structural error, only the unindexed suffix remains uncertain.
+    fn remainder_may_contain_stop_token(&mut self) -> bool {
+        const KEY: &[u8] = b"fallback_credit_token";
+        while let Some(byte) = self.input.get(self.offset) {
+            if *byte == b'"' {
+                let start = self.offset;
+                self.skip_string();
+                let Some(raw) = self.input.get(start..self.offset) else {
+                    return true;
+                };
+                if diagnostic_key_may_match(raw, &["fallback_credit_token"]) {
+                    return true;
+                }
+            } else if byte.is_ascii_alphanumeric() || *byte == b'_' {
+                let start = self.offset;
+                while self
+                    .input
+                    .get(self.offset)
+                    .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+                {
+                    self.offset += 1;
+                }
+                let Some(atom) = self.input.get(start..self.offset) else {
+                    return true;
+                };
+                if KEY.starts_with(atom) {
+                    return true;
+                }
+            } else if *byte == b'\\' || !byte.is_ascii() {
+                return true;
+            } else {
+                self.offset += 1;
+            }
+        }
+        false
+    }
+}
+
+fn serde_diagnostic_detail(error: &serde_json::Error) -> String {
+    let rendered = error.to_string();
+    let location = format!(" at line {} column {}", error.line(), error.column());
+    rendered
+        .strip_suffix(&location)
+        .unwrap_or(&rendered)
+        .to_owned()
+}
+
+fn fixed_serde_diagnostic_detail(detail: &str) -> Option<&'static str> {
+    // These serde syntax/EOF reasons contain no payload-derived value detail.
+    const REASONS: &[&str] = &[
+        "EOF while parsing a list",
+        "EOF while parsing an object",
+        "EOF while parsing a string",
+        "EOF while parsing a value",
+        "expected `:`",
+        "expected `,` or `]`",
+        "expected `,` or `}`",
+        "expected ident",
+        "expected value",
+        "invalid escape",
+        "invalid number",
+        "number out of range",
+        "invalid unicode code point",
+        "control character (\\u0000-\\u001F) found while parsing a string",
+        "key must be a string",
+        "lone leading surrogate in hex escape",
+        "unexpected end of hex escape",
+        "trailing characters",
+        "trailing comma",
+        "recursion limit exceeded",
+    ];
+    REASONS.iter().copied().find(|reason| *reason == detail)
+}
+
+fn reflected_serde_diagnostic_detail(primary: &str, safe: &str) -> Option<String> {
+    let (_, primary_expected) = primary.rsplit_once(", expected ")?;
+    let (_, safe_expected) = safe.rsplit_once(", expected ")?;
+    if primary_expected != safe_expected || !safe.contains("[REDACTED_STOP_EXTENSION]") {
+        return None;
+    }
+    [
+        "invalid type: string ",
+        "invalid value: string ",
+        "unknown variant ",
+    ]
+    .into_iter()
+    .any(|prefix| primary.starts_with(prefix) && safe.starts_with(prefix))
+    .then(|| safe.to_owned())
+}
+
+impl MessageDiagnostic<'_> {
+    fn error_view<T: serde::de::DeserializeOwned>(&self, primary: &serde_json::Error) -> String {
+        if matches!(self, Self::Unchanged(_)) {
+            return primary.to_string();
+        }
+        let primary_detail = serde_diagnostic_detail(primary);
+        let safe_detail = match self {
+            Self::Masked(bytes) => serde_json::from_slice::<T>(bytes).err().and_then(|safe| {
+                if safe.classify() != primary.classify() {
+                    return None;
+                }
+                let detail = serde_diagnostic_detail(&safe);
+                if detail == primary_detail {
+                    Some(detail)
+                } else {
+                    reflected_serde_diagnostic_detail(&primary_detail, &detail)
+                }
+            }),
+            Self::Unchanged(_) | Self::Unprojectable(_) => None,
+        };
+        let detail = safe_detail
+            .or_else(|| fixed_serde_diagnostic_detail(&primary_detail).map(str::to_owned))
+            .unwrap_or_else(|| {
+                format!(
+                    "[UNAVAILABLE: sensitive stop-metadata error detail] ({:?})",
+                    primary.classify()
+                )
+            });
+        if primary.line() == 0 && primary.column() == 0 {
+            detail
+        } else {
+            format!(
+                "{detail} at line {} column {}",
+                primary.line(),
+                primary.column()
+            )
+        }
+    }
+}
+
+pub(crate) fn parse_messages_stream_event(
+    data: &str,
+) -> Result<crate::messages_continuation::MessagesStreamFrame> {
+    if let Some(stream_error) = try_parse_stream_error(data) {
+        return Err(stream_error);
+    }
+    let event = serde_json::from_str::<messages::MessageStreamEvent>(data).map_err(|e| {
+        if tracing::enabled!(tracing::Level::ERROR) {
+            let diagnostic = message_diagnostic(data.as_bytes());
+            let error = diagnostic.error_view::<messages::MessageStreamEvent>(&e);
+            tracing::error!(
+                error = %error,
+                raw_data = %diagnostic,
+                stop_metadata_projection = diagnostic.unavailable_reason(),
+                "Failed to deserialize MessageStreamEvent from stream"
+            );
+        }
+        SamplingError::Serialization(e)
+    })?;
+    crate::messages_continuation::MessagesStreamFrame::decoded(event, data)
+}
+
+/// Parse one Gemini `streamGenerateContent` SSE `data:` payload. A mid-stream
+/// `{"error": {...}}` envelope (the service's gRPC-status shape) surfaces as a
+/// [`SamplingError::StreamError`] rather than a deserialization failure.
+pub(crate) fn parse_generate_content_chunk(data: &str) -> Result<GenerateContentResponse> {
+    if let Some(stream_error) =
+        try_parse_stream_error(data).or_else(|| generate_content_error_body(data))
+    {
+        return Err(stream_error);
+    }
+    serde_json::from_str::<GenerateContentResponse>(data).map_err(|e| {
+        tracing::error!(
+            error = %e,
+            raw_data = %SamplingClient::body_preview(data.as_bytes()),
+            "Failed to deserialize GenerateContentResponse from stream"
+        );
+        SamplingError::Serialization(e)
+    })
+}
+
+/// Decode a 2xx Gemini body that did NOT arrive as an event stream into the
+/// chunk sequence the SSE decoder would have produced. Two proxy shapes land
+/// here: a LiteLLM guardrail block, relayed as HTTP 200 with a JSON error
+/// envelope (`{"error": {"type": "content_filter", ...}}`), and a proxy that
+/// dropped `alt=sse` and answered with the unary object or the JSON array of
+/// `GenerateContentResponse` chunks. Fed to `eventsource()` these bodies
+/// carry no `data:` line, so the stream ended as a silent truncation.
+pub(crate) fn decode_generate_content_json_body(
+    bytes: &[u8],
+) -> Vec<Result<GenerateContentResponse>> {
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => text.trim_start_matches('\u{feff}').trim(),
+        Err(e) => {
+            return vec![Err(SamplingError::EventStreamError(format!(
+                "non-UTF-8 generateContent response body: {e}"
+            )))];
+        }
+    };
+    if text.starts_with('[') {
+        return match serde_json::from_str::<Vec<serde_json::Value>>(text) {
+            Ok(chunks) if chunks.is_empty() => vec![Err(SamplingError::EventStreamError(
+                "generateContent response body was an empty JSON array".to_owned(),
+            ))],
+            Ok(chunks) => chunks
+                .into_iter()
+                .map(|chunk| {
+                    let json = serde_json::to_string(&chunk)?;
+                    parse_generate_content_chunk(&json)
+                })
+                .collect(),
+            Err(e) => {
+                tracing::error!(
+                    error = %e,
+                    raw_data = %SamplingClient::body_preview(bytes),
+                    "Failed to deserialize a generateContent JSON array"
+                );
+                vec![Err(SamplingError::Serialization(e))]
+            }
+        };
+    }
+    vec![parse_generate_content_chunk(text)]
+}
+
+/// Inspect diagnostic envelopes before permissive response deserialization
+/// can turn a proxy's `{"detail": ...}` into an empty successful chunk.
+fn generate_content_error_body(text: &str) -> Option<SamplingError> {
+    let parsed = xai_grok_sampling_types::provider_error::parse_provider_error_str(text)?;
+    if parsed.message_is_markup() {
+        return None;
+    }
+    let error_type = parsed
+        .slug()
+        .map(str::to_owned)
+        .unwrap_or_else(|| "unknown".to_owned());
+    let message = parsed.display_message();
+    tracing::warn!(error_type, message, "generateContent diagnostic envelope");
+    Some(SamplingError::StreamError {
+        error_type,
+        message,
+        code: None,
+    })
+}
+
+fn normalize_generate_content_usage(usage: &UsageMetadata) -> UsageMetadata {
+    let completion = usage
+        .candidates_token_count
+        .saturating_add(usage.thoughts_token_count);
+    let prompt = if usage.prompt_token_count > 0 {
+        usage.prompt_token_count
+    } else {
+        usage.total_token_count.saturating_sub(completion)
+    };
+    UsageMetadata {
+        prompt_token_count: prompt,
+        total_token_count: if usage.total_token_count > 0 {
+            usage.total_token_count
+        } else {
+            prompt.saturating_add(completion)
+        },
+        cached_content_token_count: usage.cached_content_token_count.min(prompt),
+        ..usage.clone()
+    }
+}
+
+fn accumulate_generate_content_usage(
+    previous: &UsageMetadata,
+    current: &UsageMetadata,
+) -> UsageMetadata {
+    // Apply missing-field fallbacks per hop, before their sums hide omissions.
+    let previous = normalize_generate_content_usage(previous);
+    let current = normalize_generate_content_usage(current);
+    UsageMetadata {
+        prompt_token_count: previous
+            .prompt_token_count
+            .saturating_add(current.prompt_token_count),
+        candidates_token_count: previous
+            .candidates_token_count
+            .saturating_add(current.candidates_token_count),
+        total_token_count: previous
+            .total_token_count
+            .saturating_add(current.total_token_count),
+        thoughts_token_count: previous
+            .thoughts_token_count
+            .saturating_add(current.thoughts_token_count),
+        cached_content_token_count: previous
+            .cached_content_token_count
+            .saturating_add(current.cached_content_token_count),
+        tool_use_prompt_token_count: previous
+            .tool_use_prompt_token_count
+            .saturating_add(current.tool_use_prompt_token_count),
+    }
+}
+
+/// Whether a response announces itself as an SSE stream. A missing header is
+/// treated as a stream (the service always sets it; only a proxy swap of the
+/// body shape is worth buffering for).
+pub(crate) fn is_event_stream_response(headers: &HeaderMap) -> bool {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_none_or(|ct| {
+            ct.trim_start()
+                .to_ascii_lowercase()
+                .starts_with("text/event-stream")
+        })
+}
+
+/// Append the Gemini SSE selector (`alt=sse`) to a request URL that may
+/// already carry configured query parameters.
+pub(crate) fn with_alt_sse(url: String) -> String {
+    if url.contains("alt=sse") {
+        url
+    } else if url.contains('?') {
+        format!("{url}&alt=sse")
+    } else {
+        format!("{url}?alt=sse")
+    }
+}
 
 /// Process-level fallback for the `x-grok-client-identifier` header.
 const DEFAULT_CLIENT_IDENTIFIER: &str = "grok-shell";
@@ -119,7 +817,7 @@ const RESPONSES_KNOWN_EVENT_TYPES: [&str; 49] = [
     "error",
 ];
 
-/// Per-request `x-grok-*` headers. Optional fields are skipped when empty/`None`.
+/// Per-request `x-grok-*` headers. Empty values and absent optional fields are omitted.
 struct GrokRequestHeaders<'a> {
     conv_id: &'a str,
     req_id: &'a str,
@@ -135,16 +833,22 @@ struct GrokRequestHeaders<'a> {
 
 impl GrokRequestHeaders<'_> {
     fn apply(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        let mut b = builder
-            .header("x-grok-conv-id", self.conv_id)
-            .header("x-grok-req-id", self.req_id)
-            .header("x-grok-model-override", self.model_id)
-            .header("x-grok-session-id", self.session_id)
-            .header("x-grok-agent-id", self.agent_id);
-        if let Some(idx) = self.turn_idx {
+        let mut b = builder;
+        for (name, value) in [
+            ("x-grok-conv-id", self.conv_id),
+            ("x-grok-req-id", self.req_id),
+            ("x-grok-model-override", self.model_id),
+            ("x-grok-session-id", self.session_id),
+            ("x-grok-agent-id", self.agent_id),
+        ] {
+            if !value.is_empty() {
+                b = b.header(name, value);
+            }
+        }
+        if let Some(idx) = self.turn_idx.filter(|s| !s.is_empty()) {
             b = b.header("x-grok-turn-idx", idx);
         }
-        if let Some(attempt) = self.transient_retry {
+        if let Some(attempt) = self.transient_retry.filter(|s| !s.is_empty()) {
             b = b.header("x-grok-transient-retry", attempt);
         }
         if let Some(id) = self.deployment_id.filter(|s| !s.is_empty()) {
@@ -223,7 +927,9 @@ fn normalize_response_event_for_dialect(
             | "response.reasoning_summary_part.added"
             | "response.reasoning_summary_part.done"
     ) {
-        event.entry("summary_index").or_insert(serde_json::Value::from(0));
+        event
+            .entry("summary_index")
+            .or_insert(serde_json::Value::from(0));
     }
 
     // LiteLLM's gemini responses-compat adapter synthesizes Gemini thinking as a
@@ -239,10 +945,7 @@ fn normalize_response_event_for_dialect(
             .get_mut("part")
             .and_then(serde_json::Value::as_object_mut)
         {
-            if part
-                .get("type")
-                .and_then(serde_json::Value::as_str)
-                == Some("reasoning_text")
+            if part.get("type").and_then(serde_json::Value::as_str) == Some("reasoning_text")
                 && !part.contains_key("text")
                 // Google repairs an omitted text field, but must not erase a
                 // malformed supplied reasoning value. Legacy dialects retain
@@ -342,6 +1045,51 @@ fn normalize_response_event_for_dialect(
         .or_insert_with(|| serde_json::Value::String(status.to_owned()));
 }
 
+/// async-openai 0.42.1 made `WebSearchToolCall.action` optional: an
+/// action-less `web_search_call` frame now decodes on the strict pass and
+/// short-circuits the salvage chain that used to backfill the sentinel
+/// (`fill_missing_web_search_action` runs only after a failed strict parse).
+/// Re-apply the same apex-ayl.77 contract on the Ok path of every decode:
+/// an action-less call ingests with the empty-search sentinel
+/// (`sentinel_web_search_action_json`, `{"type":"search","query":""}`), and
+/// replay strips it again before the wire (`strip_sentinel_web_search_actions`).
+fn backfill_actionless_web_search_action(event: &mut rs::ResponseStreamEvent) {
+    let fill = |item: &mut rs::OutputItem| {
+        let rs::OutputItem::WebSearchCall(ws) = item else {
+            return;
+        };
+        if ws.action.is_none() {
+            ws.action = Some(sentinel_web_search_action_typed());
+        }
+    };
+    match event {
+        rs::ResponseStreamEvent::ResponseOutputItemAdded(evt) => fill(&mut evt.item),
+        rs::ResponseStreamEvent::ResponseOutputItemDone(evt) => fill(&mut evt.item),
+        evt => {
+            let response = match evt {
+                rs::ResponseStreamEvent::ResponseCreated(e) => &mut e.response,
+                rs::ResponseStreamEvent::ResponseInProgress(e) => &mut e.response,
+                rs::ResponseStreamEvent::ResponseCompleted(e) => &mut e.response,
+                rs::ResponseStreamEvent::ResponseFailed(e) => &mut e.response,
+                rs::ResponseStreamEvent::ResponseIncomplete(e) => &mut e.response,
+                _ => return,
+            };
+            for item in &mut response.output {
+                fill(item);
+            }
+        }
+    }
+}
+
+/// Typed mirror of [`xai_grok_sampling_types::sentinel_web_search_action_json`]
+/// (`{"type":"search","query":""}`): built from the JSON literal itself so the
+/// two can never drift. `query` is deprecated in 0.42.1 (superseded by
+/// `queries`); the sentinel keeps the deprecated empty `query` so the byte pin
+/// and the replay-strip classifier keep working unchanged.
+fn sentinel_web_search_action_typed() -> rs::WebSearchToolCallAction {
+    serde_json::from_value(xai_grok_sampling_types::sentinel_web_search_action_json())
+        .expect("the JSON sentinel is a closed literal; it parses by construction")
+}
 fn deserialize_response_event_for_dialect(
     data: &str,
     dialect: ResponsesWireDialect,
@@ -350,6 +1098,7 @@ fn deserialize_response_event_for_dialect(
     let first_err = match serde_json::from_str::<rs::ResponseStreamEvent>(data) {
         Ok(mut event) => {
             apply_terminal_event_overrides(&mut event, data);
+            backfill_actionless_web_search_action(&mut event);
             return Ok(Some(event));
         }
         Err(error) => error,
@@ -391,6 +1140,7 @@ fn deserialize_response_event_for_dialect(
     match serde_json::from_value::<rs::ResponseStreamEvent>(value.clone()) {
         Ok(mut event) => {
             apply_terminal_event_overrides(&mut event, data);
+            backfill_actionless_web_search_action(&mut event);
             return Ok(Some(event));
         }
         Err(error) => last_err = error,
@@ -403,6 +1153,7 @@ fn deserialize_response_event_for_dialect(
     match serde_json::from_value::<rs::ResponseStreamEvent>(value.clone()) {
         Ok(mut event) => {
             apply_terminal_event_overrides(&mut event, data);
+            backfill_actionless_web_search_action(&mut event);
             return Ok(Some(event));
         }
         Err(error) => last_err = error,
@@ -413,6 +1164,7 @@ fn deserialize_response_event_for_dialect(
     match serde_json::from_value::<rs::ResponseStreamEvent>(value) {
         Ok(mut event) => {
             apply_terminal_event_overrides(&mut event, data);
+            backfill_actionless_web_search_action(&mut event);
             Ok(Some(event))
         }
         Err(_) => {
@@ -482,6 +1234,16 @@ const ECHOED_REQUEST_CONFIG_FIELDS: &[&str] = &[
 /// would paper over malformed top-level `error` frames and the Strict dialect's no-synthesis
 /// contract, which the decoder tests pin as fatal.
 fn repair_gateway_event(value: &mut serde_json::Value) {
+    // SGLang's direct Responses route emits integral floats; OpenAI types created_at as number.
+    if let Some(created_at) = value.pointer_mut("/response/created_at")
+        && !created_at.is_u64()
+        && let Some(seconds) = created_at.as_f64()
+        && seconds.is_finite()
+        && seconds.fract() == 0.0
+        && (0.0..=9_007_199_254_740_992.0).contains(&seconds)
+    {
+        *created_at = serde_json::Value::from(seconds as u64);
+    }
     // Strip tools that async_openai's rs::Tool can't deserialize (e.g., xAI-specific "x_search").
     // Instead of maintaining a hardcoded allowlist, try deserializing each tool entry; if it fails, drop it.
     if let Some(tools) = value
@@ -717,6 +1479,22 @@ fn repair_output_item(item: &mut serde_json::Value) {
             obj.entry("id").or_insert_with(|| str_value(""));
             obj.entry("summary")
                 .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+            // async-openai 0.42.1's `ReasoningItemContent` models only the
+            // `reasoning_text` tag; a gateway (LiteLLM gemini responses-compat,
+            // AT-AZ-VXG-r2 frame 11) that carries the reasoning item's content
+            // part as `output_text` dies the strict parse with
+            // `unknown variant 'output_text', expected 'reasoning_text'`.
+            // Rewrite the part tag in place; the `text` payload is untouched
+            // and the echoed `annotations` member is ignored by the SDK.
+            if let Some(content) = obj.get_mut("content").and_then(|v| v.as_array_mut()) {
+                for part in content {
+                    if let Some(part) = part.as_object_mut()
+                        && part.get("type").and_then(|v| v.as_str()) == Some("output_text")
+                    {
+                        part.insert("type".to_owned(), str_value("reasoning_text"));
+                    }
+                }
+            }
         }
         // `rs::CompactionBody` requires an id even though the wire permits
         // it to be absent; the typed-boundary sentinel must stay empty — it
@@ -766,14 +1544,121 @@ fn patch_raw_input_replacements(
     Ok(())
 }
 
+enum RawInputReplacementRebase<'a> {
+    Empty,
+    Layout {
+        input_len: usize,
+        removed_policy_indices: Vec<usize>,
+        replacements: &'a [xai_grok_sampling_types::RawInputItemReplacement],
+    },
+}
+
+impl<'a> RawInputReplacementRebase<'a> {
+    fn capture(
+        request_body: &serde_json::Value,
+        replacements: &'a [xai_grok_sampling_types::RawInputItemReplacement],
+    ) -> Result<Self> {
+        if replacements.is_empty() {
+            return Ok(Self::Empty);
+        }
+        let input = request_body
+            .get("input")
+            .and_then(serde_json::Value::as_array)
+            .ok_or(SamplingError::InvalidConfiguration(
+                "Codex raw input replacements require an input array",
+            ))?;
+        let removed_policy_indices: Vec<usize> = input
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| {
+                crate::provider::is_multi_agent_mode_item(item).then_some(index)
+            })
+            .collect();
+        for replacement in replacements {
+            if replacement.input_item_index >= input.len() {
+                return Err(SamplingError::InvalidConfiguration(
+                    "Codex raw input replacement index is out of range",
+                ));
+            }
+            if removed_policy_indices
+                .binary_search(&replacement.input_item_index)
+                .is_ok()
+            {
+                return Err(SamplingError::InvalidConfiguration(
+                    "raw input replacement targets a removed provider policy item",
+                ));
+            }
+        }
+        Ok(Self::Layout {
+            input_len: input.len(),
+            removed_policy_indices,
+            replacements,
+        })
+    }
+
+    fn restore(self, request_body: &mut serde_json::Value) -> Result<()> {
+        let Self::Layout {
+            input_len,
+            removed_policy_indices,
+            replacements,
+        } = self
+        else {
+            return Ok(());
+        };
+        let input = request_body
+            .get_mut("input")
+            .and_then(serde_json::Value::as_array_mut)
+            .ok_or(SamplingError::InvalidConfiguration(
+                "Codex raw input replacements require an input array",
+            ))?;
+        if input.len() != input_len - removed_policy_indices.len() + 1 {
+            return Err(SamplingError::InvalidConfiguration(
+                "raw input replacement input length changed unexpectedly",
+            ));
+        }
+        let policy_indices: Vec<usize> = input
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| {
+                crate::provider::is_multi_agent_mode_item(item).then_some(index)
+            })
+            .collect();
+        let [insert_at] = policy_indices.as_slice() else {
+            return Err(SamplingError::InvalidConfiguration(
+                "raw input replacement requires exactly one provider policy item",
+            ));
+        };
+        // Validate the entire mapping before restoring any opaque value.
+        let mapped_indices = replacements
+            .iter()
+            .map(|replacement| {
+                let removed_before = removed_policy_indices
+                    .partition_point(|&index| index < replacement.input_item_index);
+                let retained_index = replacement.input_item_index - removed_before;
+                let mapped_index = retained_index + usize::from(retained_index >= *insert_at);
+                if mapped_index >= input.len() || mapped_index == *insert_at {
+                    return Err(SamplingError::InvalidConfiguration(
+                        "raw input replacement mapped index is invalid",
+                    ));
+                }
+                Ok(mapped_index)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for (replacement, index) in replacements.iter().zip(mapped_indices) {
+            input[index] = replacement.value.clone();
+        }
+        Ok(())
+    }
+}
+
 /// Map the client's wire dialect to the sampling-types replay dialect
 /// (apex-ayl.76). The Strict family has no provider-native history
 /// contract — fail closed.
-fn replay_dialect_for(dialect: ResponsesWireDialect) -> xai_grok_sampling_types::ResponsesReplayDialect {
+fn replay_dialect_for(
+    dialect: ResponsesWireDialect,
+) -> xai_grok_sampling_types::ResponsesReplayDialect {
     match dialect {
-        ResponsesWireDialect::Codex => {
-            xai_grok_sampling_types::ResponsesReplayDialect::Codex
-        }
+        ResponsesWireDialect::Codex => xai_grok_sampling_types::ResponsesReplayDialect::Codex,
         ResponsesWireDialect::Xai => xai_grok_sampling_types::ResponsesReplayDialect::Xai,
         ResponsesWireDialect::Strict | ResponsesWireDialect::Google => {
             xai_grok_sampling_types::ResponsesReplayDialect::Other
@@ -781,9 +1666,8 @@ fn replay_dialect_for(dialect: ResponsesWireDialect) -> xai_grok_sampling_types:
     }
 }
 
-/// 14-field allowlist for a remote-compaction-v2 request body: everything
-/// else (temperature, max_output_tokens, ...) is stripped before the request
-/// leaves the process.
+/// Remote-compaction-v2 fields, including the trigger's required output budget.
+/// Other generation knobs are omitted.
 fn retain_codex_remote_compaction_v2_request_fields(
     request_body: &mut serde_json::Value,
 ) -> Result<()> {
@@ -809,6 +1693,7 @@ fn retain_codex_remote_compaction_v2_request_fields(
                 | "store"
                 | "stream"
                 | "client_metadata"
+                | "max_output_tokens"
         )
     });
     body.retain(|key, value| {
@@ -883,6 +1768,15 @@ fn extract_context_total(value: &serde_json::Value) -> Option<u32> {
 /// Splice the raw-JSON hosted-tool entries for `web_search` and `x_search` into a serialized Responses request body's `tools` array.
 /// `x_search` has no `rs::Tool` variant, and `web_search`'s typed filters cannot carry `excluded_domains`, so both travel as raw JSON.
 /// Neither may also be emitted as a typed `rs::Tool`; the API rejects the duplicate.
+///
+/// A `tool_search` DECLARATION among the entries is hoisted to index 0 of the final array,
+/// ahead of the typed `tools` the serialized body already carries; every other entry appends
+/// behind them.
+///
+/// Entries with no declaration — a closed route (`search_admission` `None` or
+/// `!SearchAdmission::admitted()`), which `extra_tool_entries_for_route` answers with the
+/// pre-apex-waj.35 entries — keep exactly the bytes they had, as
+/// `unadmitted_route_splices_the_same_bytes_as_today` pins.
 fn splice_extra_tool_entries(
     request_body: &mut serde_json::Value,
     entries: Vec<serde_json::Value>,
@@ -890,10 +1784,19 @@ fn splice_extra_tool_entries(
     if entries.is_empty() {
         return;
     }
-    if let Some(tools) = request_body.get_mut("tools").and_then(|v| v.as_array_mut()) {
-        tools.extend(entries);
-    } else {
-        request_body["tools"] = serde_json::Value::Array(entries);
+    let (declarations, hosted): (Vec<_>, Vec<_>) = entries.into_iter().partition(|entry| {
+        entry.get("type").and_then(serde_json::Value::as_str)
+            == Some(xai_grok_sampling_types::TOOL_SEARCH_DECLARATION_TYPE)
+    });
+    match request_body.get_mut("tools").and_then(|v| v.as_array_mut()) {
+        Some(tools) => {
+            tools.splice(0..0, declarations);
+            tools.extend(hosted);
+        }
+        None => {
+            request_body["tools"] =
+                serde_json::Value::Array(declarations.into_iter().chain(hosted).collect());
+        }
     }
 }
 
@@ -1058,7 +1961,9 @@ struct ClientDefaults {
     top_p: Option<f32>,
     api_backend: ApiBackend,
     auth_scheme: AuthScheme,
+    request_compression: RequestCompression,
     stream_tool_calls: bool,
+    reasoning_summary: Option<xai_grok_sampling_types::ReasoningSummary>,
     extra_response_includes: Vec<String>,
     doom_loop_recovery: Option<xai_grok_sampling_types::DoomLoopRecoveryPolicy>,
     /// Provider family ("xai", "codex", "glm", etc.). Gates provider-specific request patches.
@@ -1427,7 +2332,7 @@ impl SamplingClient {
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         if let Some(ref api_key) = config.api_key {
             match config.auth_scheme {
-                AuthScheme::XApiKey => {
+                AuthScheme::XApiKey | AuthScheme::XGoogApiKey => {
                     let header_value = HeaderValue::from_str(api_key).map_err(|_| {
                         tracing::debug!(
                             api_key = %api_key,
@@ -1437,7 +2342,11 @@ impl SamplingClient {
                             "Invalid api_key: cannot be converted to a valid HTTP header",
                         )
                     })?;
-                    headers.insert(HeaderName::from_static("x-api-key"), header_value);
+                    let name = config
+                        .auth_scheme
+                        .key_header_name()
+                        .expect("key-style scheme has a header name");
+                    headers.insert(HeaderName::from_static(name), header_value);
                 }
                 AuthScheme::Bearer => {
                     let bearer = format!("Bearer {}", api_key);
@@ -1551,6 +2460,7 @@ impl SamplingClient {
             model = %config.model,
             api_backend = ?config.api_backend,
             auth_scheme = ?config.auth_scheme,
+            request_compression = ?config.request_compression,
             // "unset" (not "none"): `ReasoningEffort::None` is a real wire value; logging the absent Option as "none" looked like we were sending it
             reasoning_effort = config.reasoning_effort.map_or("unset", |e| e.into()),
             has_api_key = config.api_key.is_some(),
@@ -1566,7 +2476,9 @@ impl SamplingClient {
             top_p: config.top_p,
             api_backend: config.api_backend,
             auth_scheme: config.auth_scheme,
+            request_compression: config.request_compression,
             stream_tool_calls: config.stream_tool_calls,
+            reasoning_summary: config.reasoning_summary,
             extra_response_includes: config.extra_response_includes,
             doom_loop_recovery: config.doom_loop_recovery,
             model_family: config.model_family.clone(),
@@ -1621,11 +2533,17 @@ impl SamplingClient {
             // Sole auth source: without a live bearer, send no credential rather than a stale seed key.
             headers.remove(AUTHORIZATION);
             headers.remove(HeaderName::from_static("x-api-key"));
+            headers.remove(HeaderName::from_static("x-goog-api-key"));
             if let Some(fresh) = resolver.current_bearer() {
                 match self.defaults.auth_scheme {
-                    AuthScheme::XApiKey => {
+                    AuthScheme::XApiKey | AuthScheme::XGoogApiKey => {
+                        let name = self
+                            .defaults
+                            .auth_scheme
+                            .key_header_name()
+                            .expect("key-style scheme has a header name");
                         if let Ok(v) = HeaderValue::from_str(&fresh) {
-                            headers.insert(HeaderName::from_static("x-api-key"), v);
+                            headers.insert(HeaderName::from_static(name), v);
                         }
                     }
                     AuthScheme::Bearer => {
@@ -1663,20 +2581,52 @@ impl SamplingClient {
         if let Some(injector) = &self.header_injector {
             injector.inject(&mut headers);
         }
+        let empty_grok_names: Vec<_> = headers
+            .keys()
+            .filter(|name| {
+                name.as_str().starts_with("x-grok-")
+                    && headers.get_all(*name).iter().any(HeaderValue::is_empty)
+            })
+            .cloned()
+            .collect();
+        for name in empty_grok_names {
+            let nonempty: Vec<_> = headers
+                .get_all(&name)
+                .iter()
+                .filter(|value| !value.is_empty())
+                .cloned()
+                .collect();
+            // Removing a name must not discard its nonempty siblings.
+            headers.remove(&name);
+            for value in nonempty {
+                headers.append(name.clone(), value);
+            }
+        }
         SentRequest {
             builder: self.http.post(url).headers(headers),
             sent_bearer,
         }
     }
 
-    /// Tail fragment of the credential in `headers`: `x-api-key` (Messages-API scheme) or `Authorization`.
+    /// Must run before the span gets its first child, which starts it and freezes its parent.
+    fn adopt_traceparent(&self, span: &tracing::Span, traceparent: Option<&str>) {
+        if let Some(injector) = &self.header_injector
+            && let Some(traceparent) = traceparent
+            && !span.is_disabled()
+        {
+            injector.set_span_parent(span, traceparent);
+        }
+    }
+
+    /// Tail fragment of the credential in `headers`: the key header of a key-style scheme
+    /// (`x-api-key` / `x-goog-api-key`) or `Authorization`.
     /// The fragment length is [`crate::attribution::BEARER_SUFFIX_LEN`].
     fn sent_fragment_from_headers(headers: &HeaderMap, scheme: &AuthScheme) -> Option<String> {
-        let raw = match scheme {
-            AuthScheme::XApiKey => headers
-                .get(HeaderName::from_static("x-api-key"))
+        let raw = match scheme.key_header_name() {
+            Some(name) => headers
+                .get(HeaderName::from_static(name))
                 .and_then(|v| v.to_str().ok()),
-            AuthScheme::Bearer => headers
+            None => headers
                 .get(AUTHORIZATION)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.strip_prefix("Bearer ")),
@@ -1715,6 +2665,7 @@ impl SamplingClient {
         let auth_prefix = self.current_sent_bearer_suffix();
         let auth_type = match (&self.defaults.auth_scheme, &auth_prefix) {
             (AuthScheme::XApiKey, Some(_)) => "x-api-key",
+            (AuthScheme::XGoogApiKey, Some(_)) => "x-goog-api-key",
             (AuthScheme::Bearer, Some(_)) => "bearer",
             (_, None) => "none",
         };
@@ -1916,13 +2867,10 @@ impl SamplingClient {
             builder,
             sent_bearer,
         } = self.post(self.endpoint("chat/completions"));
-        let http_request = grok_headers.apply(builder).json(&payload);
-
-        let response = http_request.send().await.map_err(|e| {
-            // Debug level; the error is returned to the caller
-            tracing::debug!("HTTP request failed: {}", e);
-            e
-        })?;
+        let built_request = self
+            .build_json_request(grok_headers.apply(builder), &payload)
+            .await?;
+        let response = self.send(built_request).await?;
 
         let status = response.status();
         request_region
@@ -1931,6 +2879,52 @@ impl SamplingClient {
         request_region.span().record("success", status.is_success());
 
         self.handle_response(response, sent_bearer.as_deref()).await
+    }
+
+    /// Serialize `payload` onto `builder` the way `RequestBuilder::json` does
+    /// (a caller-set `Content-Type` wins), zstd-compressing large bodies when
+    /// the shell marked this endpoint as accepting it.
+    async fn build_json_request<T: Serialize + ?Sized>(
+        &self,
+        builder: reqwest::RequestBuilder,
+        payload: &T,
+    ) -> Result<reqwest::Request> {
+        let json = serde_json::to_vec(payload).map_err(|e| {
+            tracing::error!("Failed to serialize request body: {}", e);
+            SamplingError::Serialization(e)
+        })?;
+        let mut request = builder.build().map_err(|e| {
+            tracing::error!("Failed to build HTTP request: {}", e);
+            SamplingError::Http(e)
+        })?;
+        if !request.headers().contains_key(CONTENT_TYPE) {
+            request
+                .headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        }
+        let body = if should_compress(self.defaults.request_compression, json.len()) {
+            match compress_body(&json).await {
+                Some(compressed) => {
+                    request
+                        .headers_mut()
+                        .insert(CONTENT_ENCODING, HeaderValue::from_static("zstd"));
+                    compressed
+                }
+                None => json,
+            }
+        } else {
+            json
+        };
+        *request.body_mut() = Some(reqwest::Body::from(body));
+        Ok(request)
+    }
+
+    async fn send(&self, request: reqwest::Request) -> Result<reqwest::Response> {
+        self.http
+            .execute(request)
+            .await
+            .inspect_err(|e| tracing::debug!("HTTP request failed: {}", e))
+            .map_err(Into::into)
     }
 
     async fn execute_stream_request(
@@ -1961,6 +2955,7 @@ impl SamplingClient {
             endpoint = %self.endpoint("chat/completions"),
             model_id = request.model.as_deref().unwrap_or(""),
         );
+        self.adopt_traceparent(region.span(), request.traceparent.as_deref());
         if region.span().is_disabled() {
             self.chat_completion_stream_inner(request, region).await
         } else {
@@ -2012,13 +3007,10 @@ impl SamplingClient {
         } = self.post(self.endpoint("chat/completions"));
         let http_request = grok_headers
             .apply(builder)
-            .header(ACCEPT, HeaderValue::from_static("text/event-stream"))
-            .json(&streaming_request);
-
-        let built_request = http_request.build().map_err(|e| {
-            tracing::error!("Failed to build HTTP request: {}", e);
-            SamplingError::Http(e)
-        })?;
+            .header(ACCEPT, HeaderValue::from_static("text/event-stream"));
+        let built_request = self
+            .build_json_request(http_request, &streaming_request)
+            .await?;
 
         tracing::debug!(
             url = %built_request.url(),
@@ -2196,6 +3188,22 @@ impl SamplingClient {
             request.inner.store = Some(false);
         }
 
+        if let Some(summary) = self.defaults.reasoning_summary {
+            let summary = summary.to_responses_api();
+            match request.inner.reasoning.as_mut() {
+                Some(reasoning) => reasoning.summary = summary,
+                None if summary.is_some() => {
+                    request.inner.reasoning = Some(rs::Reasoning {
+                        effort: None,
+                        summary,
+                        mode: None,
+                        context: None,
+                    });
+                }
+                None => {}
+            }
+        }
+
         // Include encrypted reasoning content if not specified
         let includes = request.inner.include.get_or_insert_with(Vec::new);
         if !includes.contains(&rs::IncludeEnum::ReasoningEncryptedContent) {
@@ -2256,6 +3264,8 @@ impl SamplingClient {
         // ids as ""; synthesize the shared xw_ id pre-send (strict rows strip
         // it again downstream — REPLAY-1 ordering preserved).
         xai_grok_sampling_types::patch_reasoning_empty_ids(&mut request_body, &model_id);
+        let raw_input_rebase =
+            RawInputReplacementRebase::capture(&request_body, &request.raw_input_replacements)?;
         // Provider-specific patches (Codex Max/Ultra wire mapping, v2 policy,
         // content-type normalization for non-OpenAI shims).
         crate::provider::patch_responses_request(
@@ -2270,9 +3280,8 @@ impl SamplingClient {
         // the ingress sentinel web-search action pre-egress — the wire keeps
         // the provider's original action-less shape.
         xai_grok_sampling_types::strip_sentinel_web_search_actions(&mut request_body);
-        // Restore Codex compaction carriers (opaque provider items) at their
-        // typed placeholder positions. Empty for every non-Codex request.
-        patch_raw_input_replacements(&mut request_body, &request.raw_input_replacements)?;
+        // Restore native values after provider edits to their typed placeholders.
+        raw_input_rebase.restore(&mut request_body)?;
         // Transport seam: strict targets forbid non-empty reasoning.content
         // on replay (REPLAY-1); project per the per-model gate.
         crate::provider::project_strict_responses_input(
@@ -2284,19 +3293,14 @@ impl SamplingClient {
             builder,
             sent_bearer,
         } = self.post(self.endpoint("responses"));
-        let http_request = grok_headers.apply(builder).json(&request_body);
-        let built_request = http_request.build().map_err(|e| {
-            tracing::error!("Failed to build HTTP request: {}", e);
-            SamplingError::Http(e)
-        })?;
+        let built_request = self
+            .build_json_request(grok_headers.apply(builder), &request_body)
+            .await?;
+        // merge: lint the compressed request; observe-only, does not change the send
         // A2 (FMTL-HARDEN-1, T6, D-1): observe-only pre-send hard-invariant
         // gate — after the final projection, never blocks or mutates.
         Self::outbound_lint_gate(&model_id, &request_body, built_request.headers());
-
-        let response = self.http.execute(built_request).await.map_err(|e| {
-            tracing::debug!("HTTP request failed: {}", e);
-            e
-        })?;
+        let response = self.send(built_request).await?;
 
         let status = response.status();
         request_region
@@ -2370,8 +3374,10 @@ impl SamplingClient {
             endpoint = %self.endpoint("responses"),
             model_id = request.inner.model.as_deref().unwrap_or(""),
         );
+        self.adopt_traceparent(region.span(), request.traceparent.as_deref());
         if region.span().is_disabled() {
-            self.create_response_stream_inner(request, region, d_anchor).await
+            self.create_response_stream_inner(request, region, d_anchor)
+                .await
         } else {
             let span = region.span().clone();
             self.create_response_stream_inner(request, region, d_anchor)
@@ -2426,8 +3432,10 @@ impl SamplingClient {
             SamplingError::Serialization(e)
         })?;
         // Inject xAI-specific fields not in async-openai's CreateResponse type.
-        if self.defaults.stream_tool_calls {
-            request_body["stream_tool_calls"] = serde_json::json!(true);
+        if self.defaults.stream_tool_calls
+            && let Some(obj) = request_body.as_object_mut()
+        {
+            obj.insert("stream_tool_calls".to_owned(), serde_json::json!(true));
         }
         splice_extra_tool_entries(&mut request_body, extra_tool_entries);
         append_response_includes(&mut request_body, &self.defaults.extra_response_includes);
@@ -2435,6 +3443,8 @@ impl SamplingClient {
         // apex-ayl.69 (XW-EMPTYID-1): the streaming send path — same
         // first-send empty-id repair as `create_response` above.
         xai_grok_sampling_types::patch_reasoning_empty_ids(&mut request_body, &model_id);
+        let raw_input_rebase =
+            RawInputReplacementRebase::capture(&request_body, &request.raw_input_replacements)?;
         // Provider-specific patches (Codex Max/Ultra wire mapping, v2 policy,
         // content-type normalization for non-OpenAI shims).
         crate::provider::patch_responses_request(
@@ -2449,9 +3459,8 @@ impl SamplingClient {
         // the ingress sentinel web-search action pre-egress — the wire keeps
         // the provider's original action-less shape.
         xai_grok_sampling_types::strip_sentinel_web_search_actions(&mut request_body);
-        // Restore Codex compaction carriers (opaque provider items) at their
-        // typed placeholder positions. Empty for every non-Codex request.
-        patch_raw_input_replacements(&mut request_body, &request.raw_input_replacements)?;
+        // Restore native values after provider edits to their typed placeholders.
+        raw_input_rebase.restore(&mut request_body)?;
         // Transport seam: strict targets forbid non-empty reasoning.content
         // on replay (REPLAY-1); project per the per-model gate.
         crate::provider::project_strict_responses_input(
@@ -2479,12 +3488,8 @@ impl SamplingClient {
                     DEFAULT_EXACT_REPETITION_MIN_TOKENS.to_string(),
                 );
         }
-        let http_request = http_request.json(&request_body);
-
-        let built_request = http_request.build().map_err(|e| {
-            tracing::error!("Failed to build HTTP request: {}", e);
-            SamplingError::Http(e)
-        })?;
+        let built_request = self.build_json_request(http_request, &request_body).await?;
+        // merge: lint the compressed request; observe-only, does not change the send
         // A2 (FMTL-HARDEN-1, T6, D-1): observe-only pre-send hard-invariant
         // gate — after the final projection, never blocks or mutates.
         Self::outbound_lint_gate(&model_id, &request_body, built_request.headers());
@@ -2670,12 +3675,25 @@ impl SamplingClient {
         include_compaction_trigger: bool,
         d_anchor: &mut DAnchorState,
     ) -> Result<serde_json::Value> {
-        let extra_tool_entries = xai_grok_sampling_types::extra_tool_entries(&request.hosted_tools);
+        let extra_tool_entries = xai_grok_sampling_types::extra_tool_entries_for_route(
+            &request.hosted_tools,
+            request.search_admission,
+        );
         let raw_input_replacements = request.raw_responses_input_replacements(
             xai_grok_sampling_types::ResponsesReplayDialect::Codex,
         );
 
+        let max_output_tokens = request
+            .max_output_tokens
+            .or(self.defaults.max_completion_tokens)
+            .unwrap_or(20_000);
+        if include_compaction_trigger && max_output_tokens < 20_000 {
+            return Err(SamplingError::InvalidConfiguration(
+                "Codex compaction_trigger requires max_output_tokens of at least 20000",
+            ));
+        }
         let mut inner: rs::CreateResponse = request.into();
+        inner.max_output_tokens = Some(max_output_tokens);
         inner.instructions = (!instructions.is_empty()).then(|| instructions.to_owned());
         inner.parallel_tool_calls = Some(true);
         if inner.prompt_cache_key.is_none() {
@@ -2810,13 +3828,12 @@ impl SamplingClient {
                 "affinity gate: stripped mismatched reasoning ciphertext at the send seam"
             );
         }
-        let request_body =
-            self.codex_compaction_request_body(
-                &request,
-                instructions,
-                include_compaction_trigger,
-                &mut DAnchorState::default(),
-            )?;
+        let request_body = self.codex_compaction_request_body(
+            &request,
+            instructions,
+            include_compaction_trigger,
+            &mut DAnchorState::default(),
+        )?;
         let endpoint = self.endpoint("responses");
         let mut beta_headers = HeaderMap::new();
         beta_headers.insert(
@@ -2921,6 +3938,159 @@ impl SamplingClient {
     // Anthropic Messages API
     // =========================================================================
 
+    fn native_history_for_conversation(
+        &self,
+        request: &ConversationRequest,
+    ) -> NativeHistoryRequest {
+        request
+            .native_history
+            .clone()
+            .unwrap_or_else(|| self.inactive_native_history())
+    }
+
+    fn inactive_native_history(&self) -> NativeHistoryRequest {
+        NativeHistoryRequest::new(
+            NativeHistoryRequestContext::captured(
+                NativeHistoryRequirement::Inactive,
+                NativeHistoryCapture {
+                    history: NativeHistoryBoundary {
+                        items: 0,
+                        digest: String::new(),
+                    },
+                    history_revision: 0,
+                    lineage: NativeLineage {
+                        id: String::new(),
+                        source_revision: 0,
+                        source_digest: String::new(),
+                    },
+                    native_generation: 0,
+                    high_water: 0,
+                    projection_revision: 0,
+                    strict_append_sequence: 0,
+                    binding_generation: 0,
+                    install_generation: 0,
+                    issued_request: String::new(),
+                    target: NativeReplayDomain {
+                        backend: ApiBackend::Messages,
+                        dialect: NativeReplayDialect::Messages,
+                        model: String::new(),
+                        row: String::new(),
+                        provider: String::new(),
+                        deployment: String::new(),
+                        deployment_revision: String::new(),
+                        endpoint: String::new(),
+                        principal: String::new(),
+                    },
+                    execution: NativeHistoryExecution::Server,
+                    original_admission: xai_grok_sampling_types::SearchAdmission {
+                        supports_search_tool: false,
+                        has_searchable_tools: false,
+                    },
+                    versions: NativeHistoryVersions {
+                        schema: 0,
+                        policy: 0,
+                        projection: 0,
+                        reader: 0,
+                        limits: 0,
+                    },
+                },
+                NativeHistoryWriteAuthority::SendOnly,
+            ),
+            None,
+        )
+    }
+
+    fn check_native_conversation(
+        &self,
+        request: &mut ConversationRequest,
+        native: &mut NativeHistoryRequest,
+    ) -> Result<()> {
+        if let Err(reason) = check_native_history_request(request, native.context(), native.plan())
+        {
+            request.invalidate_encoded();
+            native.invalidate_plan();
+            return Err(RequestValidationError::NativeHistory { reason }.into());
+        }
+        Ok(())
+    }
+
+    fn validate_native_messages_transport(
+        &self,
+        context: &NativeHistoryRequestContext,
+        request: &reqwest::Request,
+    ) -> Result<()> {
+        if context.requirement() == NativeHistoryRequirement::Inactive {
+            return Ok(());
+        }
+        let target = &context.capture().target;
+        let stale = || {
+            SamplingError::from(RequestValidationError::NativeHistory {
+                reason: NativePlanRefusal::StaleContext,
+            })
+        };
+        if self.api_backend() != ApiBackend::Messages
+            || target.backend != ApiBackend::Messages
+            || target.dialect != NativeReplayDialect::Messages
+            || request.url().as_str() != target.endpoint
+        {
+            return Err(stale());
+        }
+        let bytes = request
+            .body()
+            .and_then(reqwest::Body::as_bytes)
+            .ok_or_else(stale)?;
+        let body: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| stale())?;
+        if body.get("model").and_then(serde_json::Value::as_str) != Some(target.model.as_str()) {
+            return Err(stale());
+        }
+        Ok(())
+    }
+
+    fn validate_native_messages_http(
+        &self,
+        native: &mut NativeHistoryRequest,
+        built: &reqwest::Request,
+        expected: &EncodedMessagesRequest,
+    ) -> Result<()> {
+        let result = (|| {
+            if native.context().requirement() == NativeHistoryRequirement::Inactive
+                && native.plan().is_none()
+            {
+                return Ok(());
+            }
+            self.validate_native_messages_transport(native.context(), built)?;
+            let changed = || {
+                SamplingError::from(RequestValidationError::NativeHistory {
+                    reason: NativePlanRefusal::FinalCarrierChanged,
+                })
+            };
+            let bytes = built
+                .body()
+                .and_then(reqwest::Body::as_bytes)
+                .ok_or_else(changed)?;
+            let capture = |bytes: &[u8]| -> Result<NativeFinalCarrier> {
+                if bytes.len() as u64 > xai_grok_sampling_types::request_validation::MAX_ENCODED_MESSAGES_REQUEST_BYTES {
+                    return Err(changed());
+                }
+                let mut owned = Vec::new();
+                owned
+                    .try_reserve_exact(bytes.len())
+                    .map_err(|_| changed())?;
+                owned.extend_from_slice(bytes);
+                NativeFinalCarrier::capture(owned.into()).map_err(|_| changed())
+            };
+            let actual = capture(bytes)?;
+            let expected = capture(expected.as_bytes())?;
+            validate_native_messages_send(native.context(), native.plan(), &actual, Some(&expected))
+                .map(|_| ())
+                .map_err(|reason| RequestValidationError::NativeHistory { reason }.into())
+        })();
+        if result.is_err() {
+            native.invalidate_plan();
+        }
+        result
+    }
+
     fn apply_message_defaults(&self, request: &mut MessagesRequestWrapper) -> Result<()> {
         request.inner.fill_model(self.defaults.model.clone());
         request.inner.fill_max_tokens(
@@ -2946,6 +4116,15 @@ impl SamplingClient {
         &self,
         request: &ConversationRequest,
     ) -> std::result::Result<EncodedMessagesRequest, SamplingError> {
+        self.finalize_conversation_messages(request)
+            .map(|(_, encoded)| encoded)
+    }
+
+    /// Finalize one already-bound request for checked native-plan construction.
+    pub fn finalize_conversation_messages(
+        &self,
+        request: &ConversationRequest,
+    ) -> Result<(ConversationRequest, EncodedMessagesRequest)> {
         let mut request = request.clone();
         self.apply_conversation_defaults(&mut request)?;
         let mut messages_request = build_messages_request(&request);
@@ -2958,16 +4137,27 @@ impl SamplingClient {
         messages_request.fill_temperature(self.defaults.temperature);
         messages_request.fill_top_p(self.defaults.top_p);
         messages_request.set_stream(Some(true));
-        xai_grok_sampling_types::request_validation::validate_and_encode_messages_request(
-            &messages_request,
-        )
-        .map_err(SamplingError::from)
+        let encoded =
+            xai_grok_sampling_types::request_validation::validate_and_encode_messages_request(
+                &messages_request,
+            )
+            .map_err(SamplingError::from)?;
+        Ok((request, encoded))
     }
 
     /// Create a message using the Anthropic Messages API (non-streaming).
     pub async fn create_message(
         &self,
+        request: MessagesRequestWrapper,
+    ) -> Result<messages::MessagesResponse> {
+        self.create_message_with_history(request, self.inactive_native_history())
+            .await
+    }
+
+    async fn create_message_with_history(
+        &self,
         mut request: MessagesRequestWrapper,
+        mut native: NativeHistoryRequest,
     ) -> Result<messages::MessagesResponse> {
         self.apply_message_defaults(&mut request)?;
 
@@ -2993,10 +4183,11 @@ impl SamplingClient {
         // headers that `post()` applies, so no explicit header is added —
         // reqwest's `.json()` (contains_key guard, request.rs:452-455 of
         // 0.12.24) likewise skips inserting it here.
-        let encoded = xai_grok_sampling_types::request_validation::validate_and_encode_messages_request(
-            &request.inner,
-        )
-        .map_err(SamplingError::from)?;
+        let encoded =
+            xai_grok_sampling_types::request_validation::validate_and_encode_messages_request(
+                &request.inner,
+            )
+            .map_err(SamplingError::from)?;
 
         tracing::debug!("create_message: {:?}", &request.inner);
         tracing::debug!("endpoint: {:?}", self.endpoint("messages"));
@@ -3017,12 +4208,38 @@ impl SamplingClient {
             builder,
             sent_bearer,
         } = self.post(self.endpoint("messages"));
-        let http_request = grok_headers.apply(builder).body(encoded.as_bytes().to_vec());
-
-        let response = http_request.send().await.map_err(|e| {
-            tracing::debug!("HTTP request failed: {}", e);
-            e
+        let mut built_request = grok_headers.apply(builder).build().map_err(|e| {
+            tracing::error!("Failed to build HTTP request: {}", e);
+            SamplingError::Http(e)
         })?;
+        if !built_request.headers().contains_key(CONTENT_TYPE) {
+            built_request
+                .headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        }
+        let json = encoded.as_bytes().to_vec();
+        // Native plans validate the final HTTP carrier byte-for-byte.
+        let compression_allowed = native.context().requirement()
+            == NativeHistoryRequirement::Inactive
+            && native.plan().is_none();
+        let body = if compression_allowed
+            && should_compress(self.defaults.request_compression, json.len())
+        {
+            match compress_body(&json).await {
+                Some(compressed) => {
+                    built_request
+                        .headers_mut()
+                        .insert(CONTENT_ENCODING, HeaderValue::from_static("zstd"));
+                    compressed
+                }
+                None => json,
+            }
+        } else {
+            json
+        };
+        *built_request.body_mut() = Some(reqwest::Body::from(body));
+        self.validate_native_messages_http(&mut native, &built_request, &encoded)?;
+        let response = self.send(built_request).await?;
 
         let status = response.status();
         request_region
@@ -3068,12 +4285,16 @@ impl SamplingClient {
 
         let response_obj =
             serde_json::from_slice::<messages::MessagesResponse>(&bytes).map_err(|e| {
-                let raw_body = String::from_utf8_lossy(&bytes);
-                tracing::error!(
-                    error = %e,
-                    raw_body = %raw_body,
-                    "Failed to deserialize MessagesResponse"
-                );
+                if tracing::enabled!(tracing::Level::ERROR) {
+                    let diagnostic = message_diagnostic(&bytes);
+                    let error = diagnostic.error_view::<messages::MessagesResponse>(&e);
+                    tracing::error!(
+                        error = %error,
+                        raw_body = %diagnostic,
+                        stop_metadata_projection = diagnostic.unavailable_reason(),
+                        "Failed to deserialize MessagesResponse"
+                    );
+                }
                 SamplingError::Serialization(e)
             })?;
         Ok(response_obj)
@@ -3088,8 +4309,10 @@ impl SamplingClient {
         &self,
         request: MessagesRequestWrapper,
         carrier: Option<EncodedMessagesRequest>,
+        dispatch: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        native: NativeHistoryRequest,
     ) -> Result<(
-        BoxStream<'static, Result<messages::MessageStreamEvent>>,
+        BoxStream<'static, Result<crate::messages_continuation::MessagesStreamFrame>>,
         Option<ResponseModelMetadata>,
     )> {
         let region = crate::span_timing::stream_span!(
@@ -3097,11 +4320,14 @@ impl SamplingClient {
             endpoint = %self.endpoint("messages"),
             model_id = request.inner.model(),
         );
+        // merge: origin/main parents the messages stream span on request.traceparent
+        self.adopt_traceparent(region.span(), request.traceparent.as_deref());
         if region.span().is_disabled() {
-            self.create_message_stream_inner(request, carrier, region).await
+            self.create_message_stream_inner(request, carrier, dispatch, native, region)
+                .await
         } else {
             let span = region.span().clone();
-            self.create_message_stream_inner(request, carrier, region)
+            self.create_message_stream_inner(request, carrier, dispatch, native, region)
                 .instrument(span)
                 .await
         }
@@ -3114,16 +4340,24 @@ impl SamplingClient {
         BoxStream<'static, Result<messages::MessageStreamEvent>>,
         Option<ResponseModelMetadata>,
     )> {
-        self.create_message_stream_with_carrier(request, None).await
+        let (frames, metadata) = self
+            .create_message_stream_with_carrier(request, None, None, self.inactive_native_history())
+            .await?;
+        Ok((
+            frames.map(|result| result.map(|frame| frame.event)).boxed(),
+            metadata,
+        ))
     }
 
     async fn create_message_stream_inner(
         &self,
         mut request: MessagesRequestWrapper,
         carrier: Option<EncodedMessagesRequest>,
+        dispatch: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        mut native: NativeHistoryRequest,
         region: crate::span_timing::Region,
     ) -> Result<(
-        BoxStream<'static, Result<messages::MessageStreamEvent>>,
+        BoxStream<'static, Result<crate::messages_continuation::MessagesStreamFrame>>,
         Option<ResponseModelMetadata>,
     )> {
         let mut span_timing = StreamSpanTiming::start(region);
@@ -3142,6 +4376,7 @@ impl SamplingClient {
         // headers that `post()` applies, so no explicit header is added —
         // reqwest's `.json()` (contains_key guard, request.rs:452-455 of
         // 0.12.24) likewise skips inserting it here.
+        let banked = carrier.is_some();
         let encoded = match carrier {
             Some(carrier) => carrier,
             None => {
@@ -3153,6 +4388,21 @@ impl SamplingClient {
                 .map_err(SamplingError::from)?
             }
         };
+        let candidate = if banked
+            && native.context().requirement() == NativeHistoryRequirement::Selected
+        {
+            self.apply_message_defaults(&mut request)?;
+            request.inner.set_stream(Some(true));
+            Some(
+                xai_grok_sampling_types::request_validation::validate_and_encode_messages_request(
+                    &request.inner,
+                )
+                .map_err(SamplingError::from)?,
+            )
+        } else {
+            None
+        };
+        let expected = candidate.as_ref().unwrap_or(&encoded);
 
         let x_grok_conv_id = request.x_grok_conv_id.as_deref().unwrap_or_default();
         let x_grok_req_id = request.x_grok_req_id.as_deref().unwrap_or_default();
@@ -3182,13 +4432,38 @@ impl SamplingClient {
         } = self.post(self.endpoint("messages"));
         let http_request = grok_headers
             .apply(builder)
-            .header(ACCEPT, HeaderValue::from_static("text/event-stream"))
-            .body(encoded.as_bytes().to_vec());
-
-        let built_request = http_request.build().map_err(|e| {
+            .header(ACCEPT, HeaderValue::from_static("text/event-stream"));
+        // merge: validated encoded bytes stay the wire JSON; zstd matches build_json_request
+        let mut built_request = http_request.build().map_err(|e| {
             tracing::error!("Failed to build HTTP request: {}", e);
             SamplingError::Http(e)
         })?;
+        if !built_request.headers().contains_key(CONTENT_TYPE) {
+            built_request
+                .headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        }
+        let json = encoded.as_bytes().to_vec();
+        // Native plans validate the final HTTP carrier byte-for-byte.
+        let compression_allowed = native.context().requirement()
+            == NativeHistoryRequirement::Inactive
+            && native.plan().is_none();
+        let body = if compression_allowed
+            && should_compress(self.defaults.request_compression, json.len())
+        {
+            match compress_body(&json).await {
+                Some(compressed) => {
+                    built_request
+                        .headers_mut()
+                        .insert(CONTENT_ENCODING, HeaderValue::from_static("zstd"));
+                    compressed
+                }
+                None => json,
+            }
+        } else {
+            json
+        };
+        *built_request.body_mut() = Some(reqwest::Body::from(body));
 
         tracing::debug!(
             url = %built_request.url(),
@@ -3196,6 +4471,10 @@ impl SamplingClient {
             "Sending messages API stream request"
         );
         Self::log_request_headers(&built_request, "messages");
+        self.validate_native_messages_http(&mut native, &built_request, expected)?;
+        if let Some(dispatch) = dispatch {
+            dispatch.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         let response = self
             .execute_stream_request(built_request, &mut span_timing)
             .await?;
@@ -3261,6 +4540,9 @@ impl SamplingClient {
         });
 
         let event_stream = byte_stream.eventsource();
+        let message_event_class = |frame: &crate::messages_continuation::MessagesStreamFrame| {
+            message_event_class(&frame.event)
+        };
 
         // Map SSE events into MessageStreamEvent.
         // Uses `scan` so transport errors terminate the stream after the first error (same pattern as `chat_completion_stream`)
@@ -3276,29 +4558,21 @@ impl SamplingClient {
                             return std::future::ready(None);
                         }
 
-                        tracing::info!(
+                        if tracing::enabled!(
                             target: crate::sampling_log::TARGET,
-                            event = "sse_chunk",
-                            backend = "messages",
-                            data = %data,
-                        );
-
-                        if let Some(stream_error) = try_parse_stream_error(data) {
-                            Some(Err(stream_error))
-                        } else {
-                            Some(
-                                serde_json::from_str::<messages::MessageStreamEvent>(data).map_err(
-                                    |e| {
-                                        tracing::error!(
-                                            error = %e,
-                                            raw_data = %data,
-                                            "Failed to deserialize MessageStreamEvent from stream"
-                                        );
-                                        SamplingError::Serialization(e)
-                                    },
-                                ),
-                            )
+                            tracing::Level::INFO
+                        ) {
+                            let diagnostic = message_diagnostic(data.as_bytes());
+                            tracing::info!(
+                                target: crate::sampling_log::TARGET,
+                                event = "sse_chunk",
+                                backend = "messages",
+                                data = %diagnostic,
+                                stop_metadata_projection = diagnostic.unavailable_reason(),
+                            );
                         }
+
+                        Some(parse_messages_stream_event(data))
                     }
                     Err(e) => {
                         *had_transport_error = true;
@@ -3342,7 +4616,12 @@ impl SamplingClient {
         // for claude-opus-5 is exactly 4,096 and is consumed 100% by
         // default-on reasoning (text_tokens 0). No budget after the model
         // default: the alias-aware R5 table row, else the 64K floor.
-        if request.max_output_tokens.is_none() {
+        //
+        // Gemini is exempt: an omitted `maxOutputTokens` means the model's
+        // own ceiling, and the service rejects a value above it, so the
+        // Responses-shaped floor would turn into a 400 on smaller models.
+        if request.max_output_tokens.is_none() && self.api_backend() != ApiBackend::GenerateContent
+        {
             let model = request.model.as_deref().unwrap_or_default();
             request.max_output_tokens =
                 Some(xai_grok_sampling_types::responses_budget_fallback(model));
@@ -3433,17 +4712,19 @@ impl SamplingClient {
         }
 
         // The hosted tools travel as raw JSON, spliced in after serialization by `splice_extra_tool_entries`, whose doc explains why each one does
-        let extra_tools = xai_grok_sampling_types::extra_tool_entries(&request.hosted_tools);
+        let extra_tools = xai_grok_sampling_types::extra_tool_entries_for_route(
+            &request.hosted_tools,
+            request.search_admission,
+        );
 
         // Codex compaction carriers splice their opaque provider items back in
         // back in per wire dialect (apex-ayl.76): Codex restores the opaque
         // compaction items, xAI restores the native `x_search_call`, every
         // other route keeps the typed placeholder (fail-closed
         // cross-provider behavior).
-        let raw_input_replacements =
-            request.raw_responses_input_replacements(replay_dialect_for(
-                responses_wire_dialect_for_model_family(self.defaults.model_family.as_deref()),
-            ));
+        let raw_input_replacements = request.raw_responses_input_replacements(replay_dialect_for(
+            responses_wire_dialect_for_model_family(self.defaults.model_family.as_deref()),
+        ));
 
         let responses_request: rs::CreateResponse = (&request).into();
 
@@ -3462,6 +4743,7 @@ impl SamplingClient {
         wrapper.x_grok_agent_id = x_grok_agent_id;
         wrapper.extra_tool_entries = extra_tools;
         wrapper.raw_input_replacements = raw_input_replacements;
+        wrapper.traceparent = request.traceparent.take();
 
         if let Some(trace) = trace {
             wrapper.trace = Some(trace);
@@ -3480,7 +4762,9 @@ impl SamplingClient {
         } else {
             DAnchorState::Legacy
         };
-        let result = self.create_response_stream(wrapper, &mut d_anchor_state).await;
+        let result = self
+            .create_response_stream(wrapper, &mut d_anchor_state)
+            .await;
         if let DAnchorState::Anchor(anchor) = d_anchor_state {
             *d_anchor = anchor;
         }
@@ -3527,17 +4811,19 @@ impl SamplingClient {
         }
 
         // The hosted tools travel as raw JSON, spliced in by `create_response` via `splice_extra_tool_entries`, whose doc explains why
-        let extra_tools = xai_grok_sampling_types::extra_tool_entries(&request.hosted_tools);
+        let extra_tools = xai_grok_sampling_types::extra_tool_entries_for_route(
+            &request.hosted_tools,
+            request.search_admission,
+        );
 
         // Codex compaction carriers splice their opaque provider items back in
         // back in per wire dialect (apex-ayl.76): Codex restores the opaque
         // compaction items, xAI restores the native `x_search_call`, every
         // other route keeps the typed placeholder (fail-closed
         // cross-provider behavior).
-        let raw_input_replacements =
-            request.raw_responses_input_replacements(replay_dialect_for(
-                responses_wire_dialect_for_model_family(self.defaults.model_family.as_deref()),
-            ));
+        let raw_input_replacements = request.raw_responses_input_replacements(replay_dialect_for(
+            responses_wire_dialect_for_model_family(self.defaults.model_family.as_deref()),
+        ));
 
         let responses_request: rs::CreateResponse = (&request).into();
 
@@ -3578,12 +4864,44 @@ impl SamplingClient {
     /// Send a conversation request using the Anthropic Messages API (streaming).
     pub async fn conversation_stream_messages(
         &self,
-        mut request: ConversationRequest,
+        request: ConversationRequest,
     ) -> Result<(
         BoxStream<'static, Result<messages::MessageStreamEvent>>,
         Option<ResponseModelMetadata>,
     )> {
+        let (frames, metadata) = self
+            .conversation_stream_messages_frames(request, None)
+            .await?;
+        Ok((
+            frames.map(|result| result.map(|frame| frame.event)).boxed(),
+            metadata,
+        ))
+    }
+
+    pub(crate) async fn conversation_stream_messages_frames(
+        &self,
+        request: ConversationRequest,
+        dispatch: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<(
+        BoxStream<'static, Result<crate::messages_continuation::MessagesStreamFrame>>,
+        Option<ResponseModelMetadata>,
+    )> {
+        let native = self.native_history_for_conversation(&request);
+        self.conversation_stream_messages_frames_with_history(request, dispatch, native)
+            .await
+    }
+
+    async fn conversation_stream_messages_frames_with_history(
+        &self,
+        mut request: ConversationRequest,
+        dispatch: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        mut native: NativeHistoryRequest,
+    ) -> Result<(
+        BoxStream<'static, Result<crate::messages_continuation::MessagesStreamFrame>>,
+        Option<ResponseModelMetadata>,
+    )> {
         self.apply_conversation_defaults(&mut request)?;
+        self.check_native_conversation(&mut request, &mut native)?;
 
         // REQVALID-1 47b (D-5): a carrier cached by the retry loop (the
         // encode owner, SP-2) rides the request in — the wrapper rebuild
@@ -3607,12 +4925,19 @@ impl SamplingClient {
         wrapper.x_grok_turn_idx = x_grok_turn_idx;
         wrapper.x_grok_transient_retry = x_grok_transient_retry;
         wrapper.x_grok_agent_id = x_grok_agent_id;
+        wrapper.traceparent = request.traceparent.take();
 
         if let Some(trace) = trace {
             wrapper.trace = Some(trace);
         }
 
-        self.create_message_stream_with_carrier(wrapper, carrier).await
+        let result = self
+            .create_message_stream_with_carrier(wrapper, carrier, dispatch, native)
+            .await;
+        if result.is_err() {
+            request.invalidate_encoded();
+        }
+        result
     }
 
     /// Send a conversation request using the Anthropic Messages API (non-streaming).
@@ -3620,7 +4945,9 @@ impl SamplingClient {
         &self,
         mut request: ConversationRequest,
     ) -> Result<messages::MessagesResponse> {
+        let mut native = self.native_history_for_conversation(&request);
         self.apply_conversation_defaults(&mut request)?;
+        self.check_native_conversation(&mut request, &mut native)?;
 
         let trace = request.trace.take();
         let x_grok_conv_id = request.x_grok_conv_id.clone();
@@ -3644,7 +4971,388 @@ impl SamplingClient {
             wrapper.trace = Some(trace);
         }
 
-        self.create_message(wrapper).await
+        let result = self.create_message_with_history(wrapper, native).await;
+        if result.is_err() {
+            request.invalidate_encoded();
+        }
+        result
+    }
+
+    // =========================================================================
+    // Google Gemini generateContent API
+    // =========================================================================
+
+    pub(crate) fn generate_content_model(&self, model: Option<&str>) -> String {
+        model
+            .filter(|model| !model.is_empty())
+            .unwrap_or(&self.defaults.model)
+            .to_owned()
+    }
+
+    /// `{base}/models/{model}:streamGenerateContent?alt=sse` — the Gemini API
+    /// shape when `base_url` ends at the API version (e.g.
+    /// `https://generativelanguage.googleapis.com/v1beta`), and the Vertex AI
+    /// shape when it ends at `.../publishers/google`. A model containing `/`
+    /// is already a resource path (`projects/P/locations/L/publishers/google/
+    /// models/M`, `publishers/google/models/M`, `endpoints/E`, …) and is
+    /// appended verbatim. `alt=sse` selects the SSE framing; without it the
+    /// service streams a JSON array.
+    fn generate_content_stream_url(&self, model: &str) -> String {
+        let model = model.trim_matches('/');
+        let resource = if model.contains('/') {
+            model.to_owned()
+        } else {
+            format!("models/{model}")
+        };
+        with_alt_sse(self.endpoint(&format!("{resource}:streamGenerateContent")))
+    }
+
+    /// Send a conversation request using the Google Gemini `streamGenerateContent` API.
+    pub async fn conversation_stream_generate_content(
+        &self,
+        mut request: ConversationRequest,
+    ) -> Result<(
+        BoxStream<'static, Result<GenerateContentResponse>>,
+        Option<ResponseModelMetadata>,
+    )> {
+        self.apply_conversation_defaults(&mut request)?;
+
+        let trace = request.trace.take();
+        let mut wrapper =
+            GenerateContentRequestWrapper::new(build_generate_content_request(&request));
+        wrapper.x_grok_conv_id = request.x_grok_conv_id.clone();
+        wrapper.x_grok_req_id = request.x_grok_req_id.clone();
+        wrapper.x_grok_session_id = request.x_grok_session_id.clone();
+        wrapper.x_grok_turn_idx = request.x_grok_turn_idx.clone();
+        wrapper.x_grok_transient_retry = request.x_grok_transient_retry.clone();
+        wrapper.x_grok_agent_id = request.x_grok_agent_id.clone();
+        wrapper.x_grok_deployment_id = request.x_grok_deployment_id.clone();
+        wrapper.x_grok_user_id = request.x_grok_user_id.clone();
+        wrapper.trace = trace;
+
+        self.create_generate_content_stream(wrapper).await
+    }
+
+    /// Create a complete logical generation, following native `CONTINUATION`
+    /// tokens. Validate the terminal here, including for raw-stream consumers
+    /// such as compaction that do not use the Layer-2 decoder.
+    pub async fn create_generate_content_stream(
+        &self,
+        mut request: GenerateContentRequestWrapper,
+    ) -> Result<(
+        BoxStream<'static, Result<GenerateContentResponse>>,
+        Option<ResponseModelMetadata>,
+    )> {
+        request.trace.take();
+        let (first_stream, metadata) = self.create_generate_content_stream_hop(&request).await?;
+        let client = self.clone();
+        let events = async_stream::try_stream! {
+            let mut stream = first_stream;
+            let mut completed_usage = UsageMetadata::default();
+            let mut seen_tokens = std::collections::HashSet::new();
+            if let Some(token) = request.inner.continuation_token.as_ref() {
+                seen_tokens.insert(token.clone());
+            }
+            loop {
+                let mut finish = None;
+                let mut finish_message = None;
+                let mut terminal_token = None;
+                let mut blocked = false;
+                let mut hop_usage = UsageMetadata::default();
+                while let Some(chunk) = stream.next().await {
+                    let mut chunk = chunk?;
+                    blocked |= chunk.prompt_feedback.as_ref().is_some_and(|feedback| {
+                        feedback.block_reason.as_ref().is_some_and(|reason| !reason.is_empty())
+                    });
+                    if let Some(candidate) = chunk.candidates.first_mut() {
+                        match candidate.finish_reason.as_ref() {
+                            Some(FinishReason::FinishReasonUnspecified) => {
+                                candidate.finish_reason = None;
+                                candidate.finish_message = None;
+                            }
+                            Some(FinishReason::Continuation) => {
+                                finish = Some(FinishReason::Continuation);
+                                terminal_token = candidate.continuation_token.clone()
+                                    .filter(|token| !token.is_empty());
+                                candidate.finish_reason = None;
+                                candidate.finish_message = None;
+                            }
+                            Some(reason) => {
+                                finish = Some(reason.clone());
+                                finish_message = candidate.finish_message.clone();
+                            }
+                            None => {}
+                        }
+                    }
+                    if let Some(usage) = chunk.usage_metadata.as_mut() {
+                        // Within a hop usage is cumulative, not a per-chunk delta.
+                        hop_usage = usage.clone();
+                        *usage = accumulate_generate_content_usage(&completed_usage, usage);
+                    }
+                    yield chunk;
+                }
+                if blocked {
+                    break;
+                }
+                let finish = finish.ok_or_else(|| SamplingError::StreamError {
+                    error_type: "stream_truncated".into(),
+                    message: "generateContent stream ended without a finishReason".into(),
+                    code: None,
+                })?;
+                if finish.is_malformed_output() {
+                    let reason = finish.wire_str();
+                    Err::<(), _>(SamplingError::StreamError {
+                        error_type: "malformed_model_output".into(),
+                        message: finish_message
+                            .map(|message| format!("{reason}: {message}"))
+                            .unwrap_or_else(|| format!("model output was rejected by the service ({reason})")),
+                        code: None,
+                    })?;
+                }
+                if finish != FinishReason::Continuation {
+                    break;
+                }
+                let token = terminal_token.ok_or_else(|| SamplingError::StreamError {
+                    error_type: "stream_truncated".into(),
+                    message: "generateContent CONTINUATION did not include a continuationToken".into(),
+                    code: None,
+                })?;
+                if !seen_tokens.insert(token.clone()) {
+                    Err::<(), _>(SamplingError::StreamError {
+                        error_type: "stream_truncated".into(),
+                        message: "generateContent repeated a continuationToken without advancing".into(),
+                        code: None,
+                    })?;
+                }
+                completed_usage = accumulate_generate_content_usage(&completed_usage, &hop_usage);
+                request.inner.continuation_token = Some(token);
+                // Resume only from a terminal checkpoint. Reconnecting to an
+                // earlier mid-stream checkpoint could duplicate visible output.
+                stream = client.create_generate_content_stream_hop(&request).await?.0;
+            }
+        }.boxed();
+        Ok((events, metadata))
+    }
+
+    async fn create_generate_content_stream_hop(
+        &self,
+        request: &GenerateContentRequestWrapper,
+    ) -> Result<(
+        BoxStream<'static, Result<GenerateContentResponse>>,
+        Option<ResponseModelMetadata>,
+    )> {
+        let model = self.generate_content_model(Some(&request.inner.model));
+        let url = self.generate_content_stream_url(&model);
+        let region = crate::span_timing::stream_span!(
+            "http.create_generate_content_stream",
+            endpoint = %url,
+            model_id = %model,
+        );
+        if region.span().is_disabled() {
+            self.create_generate_content_stream_inner(request, model, url, region)
+                .await
+        } else {
+            let span = region.span().clone();
+            self.create_generate_content_stream_inner(request, model, url, region)
+                .instrument(span)
+                .await
+        }
+    }
+
+    async fn create_generate_content_stream_inner(
+        &self,
+        request: &GenerateContentRequestWrapper,
+        model_id: String,
+        url: String,
+        region: crate::span_timing::Region,
+    ) -> Result<(
+        BoxStream<'static, Result<GenerateContentResponse>>,
+        Option<ResponseModelMetadata>,
+    )> {
+        let mut span_timing = StreamSpanTiming::start(region);
+
+        // The model rides the URL path; `GenerateContentRequest::model` is
+        // `serde(skip)` so the body never carries it.
+        let body = serde_json::to_vec(&request.inner)?;
+
+        tracing::debug!(
+            base_url = %self.base_url,
+            model_id = model_id.as_str(),
+            "Sending Gemini generateContent stream request"
+        );
+
+        let grok_headers = GrokRequestHeaders {
+            conv_id: request.x_grok_conv_id.as_deref().unwrap_or_default(),
+            req_id: request.x_grok_req_id.as_deref().unwrap_or_default(),
+            model_id: &model_id,
+            session_id: request.x_grok_session_id.as_deref().unwrap_or_default(),
+            turn_idx: request.x_grok_turn_idx.as_deref(),
+            transient_retry: request.x_grok_transient_retry.as_deref(),
+            agent_id: request.x_grok_agent_id.as_deref().unwrap_or_default(),
+            deployment_id: request.x_grok_deployment_id.as_deref(),
+            user_id: request.x_grok_user_id.as_deref(),
+        };
+        self.prepare_bearer().await;
+        let SentRequest {
+            builder,
+            sent_bearer,
+        } = self.post(url.as_str());
+        let http_request = grok_headers
+            .apply(builder)
+            .header(ACCEPT, HeaderValue::from_static("text/event-stream"))
+            .body(body);
+
+        let built_request = http_request.build().map_err(|e| {
+            tracing::error!("Failed to build HTTP request: {}", e);
+            SamplingError::Http(e)
+        })?;
+
+        tracing::debug!(
+            url = %built_request.url(),
+            method = %built_request.method(),
+            "Sending generateContent stream request"
+        );
+        Self::log_request_headers(&built_request, "generate_content");
+        let response = self
+            .execute_stream_request(built_request, &mut span_timing)
+            .await?;
+
+        let status = response.status();
+        span_timing
+            .span()
+            .record(STATUS_CODE, status.as_u16() as i64);
+        span_timing.span().record(SUCCESS, status.is_success());
+        if !status.is_success() {
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                span_timing.span().record(ERROR, "unauthorized (401)");
+                self.record_401_attribution(
+                    crate::attribution::SamplingConsumer::GenerateContentStream,
+                    sent_bearer.as_deref(),
+                );
+                let body = response.bytes().await.unwrap_or_default();
+                let server_message = user_facing_api_error_message(status, body.as_ref());
+                return Err(auth_rejected(
+                    format!("Unauthorized (401) from {url}: {server_message}"),
+                    sent_bearer.as_deref(),
+                ));
+            }
+            let model_metadata = extract_model_metadata(response.headers());
+            let should_retry = extract_should_retry(response.headers());
+            let header_retry_after = extract_retry_after(response.headers());
+            let bytes = response.bytes().await?;
+            // The Gemini 429 advises its delay inside the envelope
+            // (`google.rpc.RetryInfo`), not always in `Retry-After`.
+            let retry_after_secs =
+                header_retry_after.or_else(|| parse_error_retry_delay(bytes.as_ref()));
+            let message = user_facing_api_error_message(status, bytes.as_ref());
+            span_timing.span().record(ERROR, message.as_str());
+            tracing::error!(
+                status = %status,
+                error_message = %message,
+                body_preview = %Self::body_preview(bytes.as_ref()),
+                model_id = %model_id,
+                "generateContent API error"
+            );
+            return Err(SamplingError::Api {
+                status,
+                message,
+                model_metadata,
+                retry_after_secs,
+                should_retry,
+                error_code: parse_error_code(bytes.as_ref()),
+            });
+        }
+
+        let model_metadata = extract_model_metadata(response.headers());
+
+        if !is_event_stream_response(response.headers()) {
+            // A 2xx whose body is JSON rather than SSE (proxy guardrail block
+            // relayed as 200, or `alt=sse` dropped on the way): buffer it and
+            // feed the decoder the chunks it would have streamed.
+            let content_type = response
+                .headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            let events = async_stream::try_stream! {
+                // Keep body IO inside the stream's idle and cancellation boundaries.
+                let bytes = response.bytes().await?;
+                tracing::warn!(
+                    content_type = %content_type,
+                    body_preview = %Self::body_preview(bytes.as_ref()),
+                    model_id = %model_id,
+                    "generateContent 2xx response is not an event stream; decoding the buffered body"
+                );
+                for event in decode_generate_content_json_body(bytes.as_ref()) {
+                    yield event?;
+                }
+            }.boxed();
+            return Ok((
+                span_timing.hold_until_first_content(events, generate_content_chunk_class),
+                model_metadata,
+            ));
+        }
+
+        // Strip UTF-8 BOM if present
+        const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
+        let mut is_first = true;
+        let byte_stream = response.bytes_stream().map(move |result| {
+            result.map(|bytes| {
+                if is_first {
+                    is_first = false;
+                    if bytes.starts_with(UTF8_BOM) {
+                        return bytes.slice(UTF8_BOM.len()..);
+                    }
+                }
+                bytes
+            })
+        });
+
+        // Each `data:` line is one complete `GenerateContentResponse` chunk;
+        // the wire has no event names and no `[DONE]` sentinel. Transport
+        // errors terminate the stream after the first error (the
+        // `chat_completion_stream` pattern); blank frames are skipped.
+        let events = byte_stream
+            .eventsource()
+            .scan(false, |had_transport_error, event_res| {
+                if *had_transport_error {
+                    return std::future::ready(None);
+                }
+                let item = match event_res {
+                    Ok(event) => {
+                        let data = event.data.trim();
+                        if data.is_empty() {
+                            None
+                        } else {
+                            if tracing::enabled!(
+                                target: crate::sampling_log::TARGET,
+                                tracing::Level::INFO
+                            ) {
+                                tracing::info!(
+                                    target: crate::sampling_log::TARGET,
+                                    event = "sse_chunk",
+                                    backend = "generate_content",
+                                    data = %Self::body_preview(data.as_bytes()),
+                                );
+                            }
+                            Some(parse_generate_content_chunk(data))
+                        }
+                    }
+                    Err(e) => {
+                        *had_transport_error = true;
+                        Some(Err(SamplingError::EventStreamError(e.to_string())))
+                    }
+                };
+                std::future::ready(Some(item))
+            })
+            .filter_map(std::future::ready)
+            .boxed();
+
+        Ok((
+            span_timing.hold_until_first_content(events, generate_content_chunk_class),
+            model_metadata,
+        ))
     }
 
     /// Backend-aware streaming call that collects the full response.
@@ -3664,6 +5372,26 @@ impl SamplingClient {
         request: ConversationRequest,
         idle_timeout: std::time::Duration,
     ) -> Result<ConversationResponse> {
+        let native = self.native_history_for_conversation(&request);
+        self.conversation_collect_with_idle_timeout_and_history(request, idle_timeout, native)
+            .await
+    }
+
+    async fn conversation_collect_with_idle_timeout_and_history(
+        &self,
+        mut request: ConversationRequest,
+        idle_timeout: std::time::Duration,
+        native: NativeHistoryRequest,
+    ) -> Result<ConversationResponse> {
+        if native.context().requirement() == NativeHistoryRequirement::Selected
+            && self.api_backend() != ApiBackend::Messages
+        {
+            request.invalidate_encoded();
+            return Err(RequestValidationError::NativeHistory {
+                reason: NativePlanRefusal::StaleContext,
+            }
+            .into());
+        }
         let request_id = crate::types::RequestId::random();
         let length_policy = request.length_policy;
         let result = match self.api_backend() {
@@ -3677,15 +5405,31 @@ impl SamplingClient {
                 // STABLE-REMINDER-1 (apex-ayl.110): collect is a side-call API —
                 // per-call anchor (never persisted across collect calls); conv-id
                 // gating inside the entry decides Anchor vs Legacy.
-                let (raw, meta, doom_loop) =
-                    self.conversation_stream_responses(request, &mut None).await?;
+                let (raw, meta, doom_loop) = self
+                    .conversation_stream_responses(request, &mut None)
+                    .await?;
                 let events =
                     crate::stream::stream_responses(raw, meta, request_id, idle_timeout, doom_loop);
                 crate::stream::collect_response(events).await
             }
             ApiBackend::Messages => {
-                let (raw, meta) = self.conversation_stream_messages(request).await?;
+                let (frames, meta) = self
+                    .conversation_stream_messages_frames_with_history(request, None, native)
+                    .await?;
+                let raw = frames.map(|result| result.map(|frame| frame.event)).boxed();
                 let events = crate::stream::stream_messages(raw, meta, request_id, idle_timeout);
+                crate::stream::collect_response(events).await
+            }
+            ApiBackend::GenerateContent => {
+                let model = self.generate_content_model(request.model.as_deref());
+                let (raw, meta) = self.conversation_stream_generate_content(request).await?;
+                let events = crate::stream::stream_generate_content(
+                    raw,
+                    meta,
+                    model,
+                    request_id,
+                    idle_timeout,
+                );
                 crate::stream::collect_response(events).await
             }
         };
@@ -3746,6 +5490,2300 @@ fn stream_collect_error(info: SamplingErrorInfo) -> SamplingError {
 
 #[cfg(test)]
 mod tests {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    use xai_grok_sampling_types::conversation::projection::{
+        Boundary, DiscoveryOrigin, NativeHistoryAction, NativeQualification, NativeReplayDialect,
+        NativeReplayDomain, NativeReplayShape, TargetRoute,
+    };
+    use xai_grok_sampling_types::request_validation::NativeHistoryRequest;
+
+    fn native_content_digest(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    fn k1_prepare(
+        client: &SamplingClient,
+        mut request: ConversationRequest,
+        endpoint: &str,
+        streaming: bool,
+    ) -> ConversationRequest {
+        use serde_json::{Value, json};
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        use xai_grok_sampling_types::ConversationItem as Item;
+        use xai_grok_sampling_types::conversation::tool_search::ToolSearchItem;
+
+        let mut blobs = BTreeMap::<String, Arc<[u8]>>::new();
+        let mut put = |kind: &str, value: Value| {
+            let bytes = serde_json::to_vec(&value).unwrap();
+            let reference = NativeBlobRef {
+                kind: kind.into(),
+                byte_len: bytes.len() as u64,
+                digest: native_content_digest(&bytes),
+            };
+            blobs.insert(reference.digest.clone(), bytes.into());
+            reference
+        };
+        let source_coordinate = |block| NativeSourceCoordinate {
+            lineage: "k1-lineage".into(),
+            producing_binding: "k1-issued-A".into(),
+            turn: 1,
+            item: 0,
+            response: 0,
+            block,
+            submember: None,
+            occurrence: block,
+        };
+        let raw = [
+            json!({"type":"server_tool_use","id":"srvtoolu_k1","name":"tool_search_tool_regex","input":{"query":"private fixture query"}}),
+            json!({"type":"tool_search_tool_result","tool_use_id":"srvtoolu_k1","content":{"type":"tool_search_tool_search_result","tool_references":[]}}),
+        ];
+        let offset = request.items.len();
+        let mut original = request.items.clone();
+        original.extend(raw.iter().map(|value| Item::Discovery {
+            item: ToolSearchItem::from_wire(value.clone()).unwrap(),
+        }));
+        original.push(Item::user("Continue after search."));
+        let input_history_bytes: Arc<[u8]> = serde_json::to_vec(&original).unwrap().into();
+        let history = NativeHistoryBoundary {
+            items: original.len() as u64,
+            digest: native_content_digest(&input_history_bytes),
+        };
+        let origin = put(
+            "producing_binding",
+            json!({"request":"k1-issued-A","generation":17,"origin":{"status":"Unknown"}}),
+        );
+        let source = NativeSource {
+            schema_version: 2,
+            lineage: "k1-lineage".into(),
+            source_revision: 3,
+            producing_bindings: vec![NativeProducingBinding {
+                request: "k1-issued-A".into(),
+                generation: Some(17),
+                origin: json!({"status":"Unknown"}),
+                origin_ref: origin.clone(),
+            }],
+            responses: vec![NativeResponseBoundary {
+                occurrence: 0,
+                request: "k1-issued-A".into(),
+                lease: 1,
+                attempt: 1,
+                continuation: 0,
+                provider_response_id: Some(json!("msg_k1")),
+                source_stop_reason: Some("end_turn".into()),
+                block_start: 0,
+                block_end: 2,
+                stream_complete: true,
+                status: NativeResponseStatus::Accepted,
+            }],
+            ordered_blocks: raw
+                .iter()
+                .enumerate()
+                .map(|(index, value)| NativeRawBlock {
+                    coordinates: source_coordinate(index as u64),
+                    wire_index: index as u32,
+                    arrival_ordinal: index as u64,
+                    block: put("raw_block", value.clone()),
+                    partial: None,
+                    state: NativeBlockState::ClosedFaithful,
+                    eligible_ref: None,
+                    eligible_unavailable: None,
+                })
+                .collect(),
+            eligible_snapshots: vec![],
+            older_sources: vec![],
+        };
+        let source_ref = put(
+            "source",
+            serde_json::to_value(NativeSourceV2::from_parts(source.clone(), vec![])).unwrap(),
+        );
+        let active_ref = put(
+            "active",
+            serde_json::to_value(NativeActive::default()).unwrap(),
+        );
+        let mut ledger = NativeLedger {
+            source_digest: source_ref.digest.clone(),
+            active_digest: active_ref.digest.clone(),
+            groups: vec![NativeGroupRecord {
+                key: "k1-completed".into(),
+                family: "Messages".into(),
+                execution: "server".into(),
+                origin_ref: origin.clone(),
+                validated_join: Some("srvtoolu_k1".into()),
+                keyless_server_fifo: false,
+                members: (0..2).map(source_coordinate).collect(),
+                duplicate_observations: vec![],
+                state: "Completed".into(),
+            }],
+            accounting: (0..2)
+                .map(|index| NativeViewLink {
+                    source: source_coordinate(index),
+                    source_digest: source_ref.digest.clone(),
+                    view_item: Some(offset as u64 + index),
+                    view_digest: Some(native_content_digest(
+                        &serde_json::to_vec(&original[offset + index as usize]).unwrap(),
+                    )),
+                    role: "Discovery".into(),
+                    source_subrange: None,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        ledger
+            .lifecycle
+            .groups
+            .insert("k1-completed".into(), "Completed".into());
+        let ledger_ref = put(
+            "ledger",
+            serde_json::to_value(NativeLedgerV2::from_parts(ledger.clone(), vec![])).unwrap(),
+        );
+        let record = NativeSearchHistoryV1 {
+            schema_version: 2,
+            policy_revision: 1,
+            reader_floor: 2,
+            limits_revision: 1,
+            lineage: NativeLineage {
+                id: "k1-lineage".into(),
+                source_revision: 3,
+                source_digest: source_ref.digest.clone(),
+            },
+            generation: 5,
+            high_water: 7,
+            source: source_ref,
+            active: active_ref,
+            ledger: ledger_ref,
+            history_boundary: history.clone(),
+            exchange_snapshot: None,
+            previous_checkpoint: None,
+            capacity: BTreeMap::new(),
+        };
+        let (normalized, _) = client.finalize_conversation_messages(&request).unwrap();
+        request = normalized;
+        let model = request.model.clone().unwrap();
+        let admission =
+            request
+                .search_admission
+                .unwrap_or(xai_grok_sampling_types::SearchAdmission {
+                    supports_search_tool: false,
+                    has_searchable_tools: false,
+                });
+        request.search_admission = Some(admission);
+        let domain = NativeReplayDomain {
+            backend: ApiBackend::Messages,
+            dialect: NativeReplayDialect::Messages,
+            model: model.clone(),
+            row: model.clone(),
+            provider: "offline".into(),
+            deployment: "offline".into(),
+            deployment_revision: "1".into(),
+            endpoint: endpoint.into(),
+            principal: "fixture".into(),
+        };
+        let route = TargetRoute::new(ApiBackend::Messages, Boundary::Vertex, admission);
+        let selected: Vec<_> = (0..2).map(source_coordinate).collect();
+        let identity = NativeIdentityExtension::Revision2 {
+            eligible_member_links: vec![],
+            eligible_member_accounting: vec![],
+        };
+        let authorship = (0..2)
+            .map(|index| (index, NativeIdAuthorship::Provider))
+            .collect();
+        let core = prepare_native_history_core(
+            &NativePureHistory {
+                record: &record,
+                source: &source,
+                ledger: &ledger,
+                identity: &identity,
+                blobs: &blobs,
+                authorship: &authorship,
+            },
+            &NativeProjectionInputs {
+                target_model_id: &model,
+                target: &route,
+                tools: &request.tools,
+                current: None,
+                selected: &selected,
+                origin_domains: &Default::default(),
+                pending: &Default::default(),
+                prior_f: None,
+            },
+            |_| {
+                (
+                    DiscoveryOrigin {
+                        boundary: Boundary::Vertex,
+                        owner_model_id: None,
+                    },
+                    NativeQualification {
+                        source: None,
+                        target: Some(domain.clone()),
+                        request: Some(domain.clone()),
+                        original_admission: admission,
+                        shape: NativeReplayShape {
+                            family: NativeReplayFamily::MessagesServer,
+                            keyless_server: false,
+                            output_id_present: false,
+                            completed: true,
+                            result_error: false,
+                            referenced_members: 0,
+                        },
+                        receipt: None,
+                        intact_membership: true,
+                        current_backing: false,
+                        faithful_identity: true,
+                    },
+                )
+            },
+        )
+        .unwrap();
+        assert_eq!(core.decision.groups.len(), 1);
+        assert_eq!(core.decision.groups[0].action, NativeHistoryAction::F);
+        assert_eq!(core.accounting.qualification, core.decision.qualification);
+        assert_eq!(core.accounting.raw_members.len(), 2);
+        assert!(core.accounting.references.is_empty());
+        assert_eq!(core.decision.members.len(), 2);
+        assert_eq!(core.accounting.groups.demoted, 1);
+        assert_eq!(core.accounting.members.demoted, 2);
+        assert_eq!(
+            core.decision.members[0].neutral.as_ref().unwrap().kind,
+            NativeNeutralKind::Call
+        );
+        assert_eq!(
+            core.decision.members[1].neutral.as_ref().unwrap().kind,
+            NativeNeutralKind::Result
+        );
+        assert!(core.decision.members.iter().all(|member| {
+            member
+                .neutral
+                .as_ref()
+                .is_some_and(|text| text.text.len() <= 128)
+        }));
+        assert!(
+            core.decision
+                .members
+                .iter()
+                .map(|member| member.neutral.as_ref().unwrap().text.len())
+                .sum::<usize>()
+                <= 256
+        );
+        let mut replacements = BTreeMap::new();
+        for member in &core.decision.members {
+            let link = ledger
+                .accounting
+                .iter()
+                .find(|link| link.source == member.source)
+                .unwrap();
+            assert!(member.raw.is_none());
+            let output = member
+                .neutral
+                .as_ref()
+                .map(|neutral| Item::assistant(neutral.text.clone()));
+            assert!(
+                replacements
+                    .insert(link.view_item.unwrap() as usize, output)
+                    .is_none()
+            );
+        }
+        request.items = original
+            .into_iter()
+            .enumerate()
+            .flat_map(|(index, item)| replacements.remove(&index).unwrap_or(Some(item)))
+            .collect();
+        assert!(replacements.is_empty());
+        let (normalized, streaming_carrier) =
+            client.finalize_conversation_messages(&request).unwrap();
+        request = normalized;
+        let encoded = if streaming {
+            streaming_carrier
+        } else {
+            xai_grok_sampling_types::request_validation::validate_and_encode_messages_request(
+                &xai_grok_sampling_types::build_messages_request(&request),
+            )
+            .unwrap()
+        };
+        let carrier = NativeFinalCarrier::capture(encoded.as_bytes().to_vec().into()).unwrap();
+        let declarations: Vec<Value> = carrier
+            .declarations()
+            .map(|bytes| serde_json::from_slice(bytes).unwrap())
+            .unwrap_or_default();
+        let identities = declarations
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, declaration)| {
+                let schema_value = declaration.get("input_schema")?;
+                let schema_bytes: Arc<[u8]> = serde_json::to_vec(schema_value).unwrap().into();
+                let schema = NativeBlobRef {
+                    kind: "eligible_schema".into(),
+                    byte_len: schema_bytes.len() as u64,
+                    digest: native_content_digest(&schema_bytes),
+                };
+                let snapshot = NativeEligibleSnapshot {
+                    version: 1,
+                    namespace_kind: NativeNamespaceKind::GrokBuild,
+                    qualified_namespace: "grok_build".into(),
+                    child_name: declaration["name"].as_str().unwrap().into(),
+                    schema: schema.clone(),
+                    binding: origin.clone(),
+                };
+                let provenance_bytes: Arc<[u8]> = serde_json::to_vec(&snapshot).unwrap().into();
+                Some(NativeDeclarationIdentity {
+                    declaration_index: index as u64,
+                    child_index: None,
+                    namespace_kind: snapshot.namespace_kind,
+                    qualified_namespace: snapshot.qualified_namespace,
+                    child_name: snapshot.child_name,
+                    declaration,
+                    schema,
+                    schema_bytes,
+                    provenance: NativeBlobRef {
+                        kind: "eligible_snapshot".into(),
+                        byte_len: provenance_bytes.len() as u64,
+                        digest: native_content_digest(&provenance_bytes),
+                    },
+                    provenance_bytes,
+                    binding_bytes: Some(blobs[&origin.digest].clone()),
+                })
+            })
+            .collect();
+        let context = NativeHistoryRequestContext::captured(
+            NativeHistoryRequirement::Selected,
+            NativeHistoryCapture {
+                history,
+                history_revision: 11,
+                lineage: record.lineage.clone(),
+                native_generation: 5,
+                high_water: 7,
+                projection_revision: 0,
+                strict_append_sequence: 13,
+                binding_generation: 17,
+                install_generation: 19,
+                issued_request: "k1-issued-A".into(),
+                target: domain,
+                execution: NativeHistoryExecution::Server,
+                original_admission: admission,
+                versions: NativeHistoryVersions {
+                    schema: 2,
+                    policy: 1,
+                    projection: 1,
+                    reader: 2,
+                    limits: 1,
+                },
+            },
+            NativeHistoryWriteAuthority::SendOnly,
+        );
+        let plan = NativeHistoryPlan::checked(
+            context.clone(),
+            NativeHistoryPlanInput {
+                ledger_bytes: blobs[&record.ledger.digest].clone(),
+                record,
+                input_history_bytes,
+                lowering_request: &request,
+                post_history_bytes: serde_json::to_vec(&request.items).unwrap().into(),
+                carrier,
+                identities,
+                qualification: core.accounting.qualification.clone(),
+                core,
+            },
+        )
+        .unwrap();
+        assert_eq!(plan.readiness(), &NativePlanReadiness::Tentative);
+        assert_eq!(
+            validate_native_history_plan(&context, Some(&plan), plan.carrier()),
+            Err(NativePlanRefusal::NotReady)
+        );
+        let plan = plan.send_only().unwrap();
+        assert_eq!(
+            validate_native_history_plan(&context, Some(&plan), plan.carrier()),
+            Ok(NativeHistoryReady::SendOnly)
+        );
+        let body: Value = serde_json::from_slice(encoded.as_bytes()).unwrap();
+        assert_eq!(body["max_tokens"], request.max_output_tokens.unwrap());
+        assert_eq!(body.get("stream"), streaming.then_some(&Value::Bool(true)));
+        request.encoded = streaming.then_some(encoded);
+        request.native_history = Some(NativeHistoryRequest::new(context, Some(plan)));
+        request
+    }
+    #[derive(Clone, Copy, Debug)]
+    enum K1Route {
+        Banked,
+        Direct,
+        Collect,
+        NonStreaming,
+        Actor,
+        CaptureActor,
+    }
+
+    struct K1Http {
+        config: SamplerConfig,
+        bodies: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl K1Http {
+        async fn start() -> Self {
+            let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let observed = bodies.clone();
+            let app = Router::new().fallback(post(move |uri: axum::http::Uri, body: Bytes| {
+                let observed = observed.clone();
+                async move {
+                    let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    observed.lock().unwrap().push(body.to_vec());
+                    let path = match uri.path() {
+                        "/v1/chat/completions" => V3n5Path::ChatStream,
+                        "/v1/responses" => V3n5Path::ResponsesStream,
+                        _ if value.get("stream") == Some(&serde_json::Value::Bool(true)) => {
+                            V3n5Path::MessagesStream
+                        }
+                        _ => V3n5Path::Messages,
+                    };
+                    let (content_type, response) = v3n5_success_reply(path);
+                    axum::response::Response::builder()
+                        .header("content-type", content_type)
+                        .body(axum::body::Body::from(response))
+                        .unwrap()
+                }
+            }));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            Self {
+                config: SamplerConfig {
+                    base_url: format!("http://{address}/v1"),
+                    api_backend: ApiBackend::Messages,
+                    model: "k1-model".into(),
+                    max_completion_tokens: Some(4096),
+                    max_retries: Some(0),
+                    ..minimal_config()
+                },
+                bodies,
+                server,
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct K1Lifecycle {
+        completed: usize,
+        failed: usize,
+        retries: usize,
+        attempts: usize,
+        ends: usize,
+        dispatches: u64,
+    }
+
+    async fn k1_send(
+        route: K1Route,
+        client: &SamplingClient,
+        config: SamplerConfig,
+        request: ConversationRequest,
+    ) -> (Result<()>, K1Lifecycle) {
+        use crate::{RequestId, RetryPolicy, SamplerActor, SamplingEvent};
+        let mut lifecycle = K1Lifecycle::default();
+        let result = match route {
+            K1Route::Actor | K1Route::CaptureActor => {
+                let (events, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+                let handle = SamplerActor::spawn(
+                    config.clone(),
+                    RetryPolicy {
+                        max_retries: 0,
+                        ..Default::default()
+                    },
+                    events,
+                );
+                let id = RequestId::random();
+                let lease = NativeCaptureLease::issue(
+                    "k1-capture".into(),
+                    id.as_str().into(),
+                    1,
+                    1,
+                    NATIVE_CONTROL_BYTES,
+                );
+                let result = if matches!(route, K1Route::CaptureActor) {
+                    handle
+                        .submit_and_collect_with_native_capture(
+                            id.clone(),
+                            request,
+                            config,
+                            lease.clone(),
+                        )
+                        .await
+                } else {
+                    handle
+                        .submit_and_collect_with_config(id.clone(), request, config)
+                        .await
+                };
+                assert!(
+                    result.terminal_event_queued,
+                    "K1 actor completion queues its terminal event"
+                );
+                assert!(
+                    !handle.is_active(id).await,
+                    "K1 request task completes normally"
+                );
+                drop(handle);
+                while let Some(event) = receiver.recv().await {
+                    match event {
+                        SamplingEvent::Completed { .. } => lifecycle.completed += 1,
+                        SamplingEvent::Failed { error, .. } => {
+                            lifecycle.failed += 1;
+                            assert!(!error.is_retryable, "K1 terminal refusal is nonretryable");
+                        }
+                        SamplingEvent::Retrying { .. } => lifecycle.retries += 1,
+                        SamplingEvent::NativeAttemptEvidence {
+                            evidence,
+                            lease: observed,
+                            ..
+                        } => {
+                            assert!(observed.same_lease(&lease));
+                            match evidence {
+                                NativeEvidenceEvent::Attempt(attempt) => {
+                                    lifecycle.attempts += 1;
+                                    lifecycle.dispatches += attempt.http_dispatches;
+                                    if result.result.is_err() {
+                                        assert!(!attempt.response_started);
+                                        assert!(!attempt.stream_complete);
+                                        assert_eq!(attempt.http_dispatches, 0);
+                                        assert!(matches!(
+                                            attempt.status,
+                                            NativeResponseStatus::PartialTerminal(
+                                                NativeUnavailable::Failed
+                                            )
+                                        ));
+                                    }
+                                }
+                                NativeEvidenceEvent::End => {
+                                    lifecycle.ends += 1;
+                                    observed.finish();
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                assert_eq!(
+                    lifecycle.completed + lifecycle.failed,
+                    1,
+                    "one terminal event"
+                );
+                assert_eq!(lifecycle.retries, 0);
+                if matches!(route, K1Route::CaptureActor) {
+                    assert_eq!(lifecycle.ends, 1);
+                    if result.result.is_err() {
+                        assert_eq!(lifecycle.attempts, 1);
+                    }
+                    assert!(lease.is_finished());
+                } else {
+                    assert_eq!((lifecycle.attempts, lifecycle.ends), (0, 0));
+                }
+                result.result.map(|_| ())
+            }
+            K1Route::Banked | K1Route::Direct => {
+                match client.conversation_stream_messages(request).await {
+                    Ok((mut stream, _)) => {
+                        let mut result = Ok(());
+                        while let Some(event) = stream.next().await {
+                            if let Err(error) = event {
+                                result = Err(error);
+                                break;
+                            }
+                        }
+                        result
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            K1Route::Collect => client.conversation_collect(request).await.map(|_| ()),
+            K1Route::NonStreaming => client.conversation_messages(request).await.map(|_| ()),
+        };
+        (result, lifecycle)
+    }
+
+    fn k1_recontext(
+        request: &mut ConversationRequest,
+        change: impl FnOnce(&mut NativeHistoryCapture),
+    ) {
+        let native = request.native_history.as_ref().unwrap();
+        let mut capture = native.context().capture().clone();
+        change(&mut capture);
+        request.native_history = Some(NativeHistoryRequest::new(
+            NativeHistoryRequestContext::captured(
+                NativeHistoryRequirement::Selected,
+                capture,
+                native.context().authority().clone(),
+            ),
+            native.plan().cloned(),
+        ));
+    }
+    async fn k1_case(
+        http: &K1Http,
+        route: K1Route,
+        label: &str,
+        config: SamplerConfig,
+        request: ConversationRequest,
+        expected: Option<Vec<u8>>,
+    ) {
+        let before = http.bodies.lock().unwrap().len();
+        let client = SamplingClient::new(config.clone()).unwrap();
+        let (result, lifecycle) = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            k1_send(route, &client, config, request),
+        )
+        .await
+        .expect("K1 request and owned events terminate");
+        let bodies = http.bodies.lock().unwrap();
+        if let Some(expected) = expected {
+            assert!(result.is_ok(), "K1 positive {route:?}/{label}: {result:?}");
+            assert_eq!(
+                bodies.len(),
+                before + 1,
+                "K1 positive sends once {route:?}/{label}"
+            );
+            assert_eq!(
+                bodies[before], expected,
+                "K1 actual HTTP bytes {route:?}/{label}"
+            );
+            if matches!(route, K1Route::CaptureActor) {
+                assert_eq!(lifecycle.dispatches, 1);
+            }
+        } else {
+            assert_eq!(bodies.len(), before, "K1 forbidden HTTP {route:?}/{label}");
+            assert!(matches!(&result, Err(SamplingError::RequestValidation(
+                xai_grok_sampling_types::request_validation::RequestValidationError::NativeHistory { .. }
+            ))), "K1 typed refusal {route:?}/{label}: {result:?}");
+            let error = result.unwrap_err();
+            assert!(!error.is_retryable());
+            assert!(matches!(
+                crate::classify_error(&error, 0, 3, crate::RATE_LIMIT_RETRY_THRESHOLD),
+                crate::RetryDecision::Fatal(_)
+            ));
+            if label.starts_with("effective-Responses")
+                || label.starts_with("effective-ChatCompletions")
+            {
+                assert!(matches!(
+                    error,
+                    SamplingError::RequestValidation(RequestValidationError::NativeHistory {
+                        reason: NativePlanRefusal::StaleContext,
+                    })
+                ));
+            }
+            assert_eq!(lifecycle.dispatches, 0);
+        }
+        println!(
+            "K1_CASE {route:?} {label} completed_http_delta={} terminal={} attempts={} ends={} dispatches={}",
+            bodies.len() - before,
+            lifecycle.completed + lifecycle.failed,
+            lifecycle.attempts,
+            lifecycle.ends,
+            lifecycle.dispatches
+        );
+    }
+
+    const I7YX_ALLOWED_ENV_NAMES: [&str; 22] = [
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "LANG",
+        "LC_ALL",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "DEVELOPER_DIR",
+        "SDKROOT",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FALLBACK_LIBRARY_PATH",
+        "__CF_USER_TEXT_ENCODING",
+        "CARGO_TARGET_DIR",
+        "TMPDIR",
+        "CARGO_BUILD_JOBS",
+        "CARGO_INCREMENTAL",
+        "RUST_MIN_STACK",
+        "GROK_SHELL_BUNDLE_RG_PATH",
+        "GROK_TOOLS_BUNDLE_RG_PATH",
+        "CARGO_NET_OFFLINE",
+    ];
+
+    fn i7yx_present_parent_names() -> Vec<String> {
+        let mut names = Vec::new();
+        for name in I7YX_ALLOWED_ENV_NAMES {
+            if std::env::var_os(name).is_some() {
+                names.push(name.to_owned());
+            }
+        }
+        names.sort_unstable();
+        names
+    }
+
+    fn i7yx_expected_child_names(route: I7yxChildRoute, parent_names: &[String]) -> Vec<String> {
+        let mut names = parent_names.to_vec();
+        names.extend([
+            "GROK_HOME".to_owned(),
+            "GROK_TEST_I7YX_ENV_NAMES_CHILD".to_owned(),
+        ]);
+        match route {
+            I7yxChildRoute::SamplerProbe => names.push("K2LG_SOURCE_PROBE".to_owned()),
+            I7yxChildRoute::SamplerRun => {}
+            I7yxChildRoute::K0
+            | I7yxChildRoute::K1
+            | I7yxChildRoute::PendingV
+            | I7yxChildRoute::NativeN => panic!("I7YX sampler expected route rejected"),
+        }
+        names.sort_unstable();
+        names
+    }
+
+    fn i7yx_assert_child_hygiene(route: I7yxChildRoute, stdout: &[u8], parent_names: &[String]) {
+        let record = i7yx_read_child_names(stdout, route)
+            .unwrap_or_else(|error| panic!("{}", i7yx_record_diagnostic(error, stdout)));
+        println!(
+            "\nI7YX_PARENT_NAMES {}",
+            serde_json::json!({"route": route, "names": parent_names})
+        );
+        let payload = serde_json::to_string(&record).expect("I7YX validated names encoding");
+        println!("I7YX_CHILD_NAMES {payload}");
+        let expected = i7yx_expected_child_names(route, parent_names);
+        assert_eq!(
+            record.names, expected,
+            "I7YX names equality route={route:?}"
+        );
+        assert!(record.detached, "I7YX detached predicate route={route:?}");
+        println!(
+            "I7YX_CHILD_CHECK {}",
+            serde_json::json!({"route": route, "names_pass": true, "detached_pass": true})
+        );
+    }
+
+    fn i7yx_sampler_child_command(
+        route: I7yxChildRoute,
+        binary: &std::path::Path,
+        home: &std::path::Path,
+    ) -> (std::process::Command, Vec<String>) {
+        let mut command = std::process::Command::new(binary);
+        command.env_clear();
+        let parent_names = i7yx_present_parent_names();
+        for name in I7YX_ALLOWED_ENV_NAMES {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        let marker = match route {
+            I7yxChildRoute::SamplerProbe => "SAMPLER_PROBE",
+            I7yxChildRoute::SamplerRun => "SAMPLER_RUN",
+            I7yxChildRoute::K0
+            | I7yxChildRoute::K1
+            | I7yxChildRoute::PendingV
+            | I7yxChildRoute::NativeN => panic!("I7YX sampler constructor route rejected"),
+        };
+        command
+            .env("GROK_HOME", home)
+            .env("GROK_TEST_I7YX_ENV_NAMES_CHILD", marker);
+        if route == I7yxChildRoute::SamplerProbe {
+            command.env("K2LG_SOURCE_PROBE", "1");
+        }
+        (command, parent_names)
+    }
+
+    const I7YX_CHILD_NAMES_PREFIX: &[u8] = b"I7YX_CHILD_NAMES ";
+    const I7YX_MAX_NAMES: usize = 256;
+    const I7YX_MAX_NAME_BYTES: usize = 128;
+    const I7YX_MAX_RECORD_BYTES: usize = 200_000;
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+    enum I7yxChildRoute {
+        K0,
+        K1,
+        PendingV,
+        NativeN,
+        SamplerProbe,
+        SamplerRun,
+    }
+
+    #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+    #[serde(deny_unknown_fields)]
+    struct I7yxChildNames {
+        route: I7yxChildRoute,
+        names: Vec<String>,
+        pid: u32,
+        pgid: u32,
+        detached: bool,
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum I7yxRecordError {
+        Bounds,
+        Malformed,
+        NamesOrder,
+        ProcessFacts,
+        Missing,
+        Duplicate,
+        Io(std::io::ErrorKind),
+    }
+
+    fn i7yx_validate_child_names(
+        record: &I7yxChildNames,
+    ) -> std::result::Result<(), I7yxRecordError> {
+        if record.names.len() > I7YX_MAX_NAMES
+            || record
+                .names
+                .iter()
+                .any(|name| name.is_empty() || name.len() > I7YX_MAX_NAME_BYTES)
+        {
+            return Err(I7yxRecordError::Bounds);
+        }
+        if record.names.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(I7yxRecordError::NamesOrder);
+        }
+        if record.pid == 0 || record.detached != (record.pid == record.pgid) {
+            return Err(I7yxRecordError::ProcessFacts);
+        }
+        Ok(())
+    }
+
+    fn i7yx_decode_child_names(
+        payload: &[u8],
+    ) -> std::result::Result<I7yxChildNames, I7yxRecordError> {
+        if payload.len() > I7YX_MAX_RECORD_BYTES {
+            return Err(I7yxRecordError::Bounds);
+        }
+        let record: I7yxChildNames =
+            serde_json::from_slice(payload).map_err(|_| I7yxRecordError::Malformed)?;
+        i7yx_validate_child_names(&record)?;
+        Ok(record)
+    }
+
+    fn i7yx_read_child_names(
+        stdout: &[u8],
+        route: I7yxChildRoute,
+    ) -> std::result::Result<I7yxChildNames, I7yxRecordError> {
+        let mut matching = None;
+        for line in stdout.split(|byte| *byte == b'\n') {
+            if let Some(payload) = line.strip_prefix(I7YX_CHILD_NAMES_PREFIX) {
+                let record = i7yx_decode_child_names(payload)?;
+                if record.route == route {
+                    if matching.is_some() {
+                        return Err(I7yxRecordError::Duplicate);
+                    }
+                    matching = Some(record);
+                }
+            }
+        }
+        matching.ok_or(I7yxRecordError::Missing)
+    }
+
+    fn i7yx_record_diagnostic(error: I7yxRecordError, bytes: &[u8]) -> String {
+        let count = bytes.len();
+        let digest = native_content_digest(bytes);
+        format!("I7YX record rejected: kind={error:?}; bytes={count}; sha256={digest}")
+    }
+
+    fn i7yx_output_diagnostic(route: I7yxChildRoute, output: &std::process::Output) -> String {
+        let child_exit = output.status.code();
+        #[cfg(unix)]
+        let child_signal = {
+            use std::os::unix::process::ExitStatusExt as _;
+            output.status.signal()
+        };
+        #[cfg(not(unix))]
+        let child_signal: Option<i32> = None;
+        let stdout_bytes = output.stdout.len();
+        let stderr_bytes = output.stderr.len();
+        let stdout_sha256 = native_content_digest(&output.stdout);
+        let stderr_sha256 = native_content_digest(&output.stderr);
+        format!(
+            "I7YX route={route:?}; child_exit={child_exit:?}; child_signal={child_signal:?}; stdout_bytes={stdout_bytes}; stdout_sha256={stdout_sha256}; stderr_bytes={stderr_bytes}; stderr_sha256={stderr_sha256}"
+        )
+    }
+
+    struct I7yxUniqueProofValue(serde_json::Value);
+
+    impl<'de> serde::Deserialize<'de> for I7yxUniqueProofValue {
+        fn deserialize<D: serde::Deserializer<'de>>(
+            deserializer: D,
+        ) -> std::result::Result<Self, D::Error> {
+            struct ProofVisitor;
+            impl<'de> serde::de::Visitor<'de> for ProofVisitor {
+                type Value = I7yxUniqueProofValue;
+                fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("proof JSON with unique object keys")
+                }
+                fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                    Ok(I7yxUniqueProofValue(serde_json::Value::Null))
+                }
+                fn visit_bool<E: serde::de::Error>(
+                    self,
+                    value: bool,
+                ) -> std::result::Result<Self::Value, E> {
+                    Ok(I7yxUniqueProofValue(serde_json::Value::Bool(value)))
+                }
+                fn visit_i64<E: serde::de::Error>(
+                    self,
+                    value: i64,
+                ) -> std::result::Result<Self::Value, E> {
+                    Ok(I7yxUniqueProofValue(serde_json::Value::Number(
+                        value.into(),
+                    )))
+                }
+                fn visit_u64<E: serde::de::Error>(
+                    self,
+                    value: u64,
+                ) -> std::result::Result<Self::Value, E> {
+                    Ok(I7yxUniqueProofValue(serde_json::Value::Number(
+                        value.into(),
+                    )))
+                }
+                fn visit_f64<E: serde::de::Error>(
+                    self,
+                    _: f64,
+                ) -> std::result::Result<Self::Value, E> {
+                    Err(E::custom("floating proof scalar rejected"))
+                }
+                fn visit_str<E: serde::de::Error>(
+                    self,
+                    value: &str,
+                ) -> std::result::Result<Self::Value, E> {
+                    Ok(I7yxUniqueProofValue(serde_json::Value::String(
+                        value.to_owned(),
+                    )))
+                }
+                fn visit_string<E: serde::de::Error>(
+                    self,
+                    value: String,
+                ) -> std::result::Result<Self::Value, E> {
+                    Ok(I7yxUniqueProofValue(serde_json::Value::String(value)))
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut sequence: A,
+                ) -> std::result::Result<Self::Value, A::Error> {
+                    let mut values = Vec::new();
+                    while let Some(I7yxUniqueProofValue(value)) = sequence.next_element()? {
+                        values.push(value);
+                    }
+                    Ok(I7yxUniqueProofValue(serde_json::Value::Array(values)))
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut object: A,
+                ) -> std::result::Result<Self::Value, A::Error> {
+                    let mut values = serde_json::Map::new();
+                    while let Some((key, I7yxUniqueProofValue(value))) =
+                        object.next_entry::<String, I7yxUniqueProofValue>()?
+                    {
+                        if values.insert(key, value).is_some() {
+                            return Err(serde::de::Error::custom("duplicate proof key rejected"));
+                        }
+                    }
+                    Ok(I7yxUniqueProofValue(serde_json::Value::Object(values)))
+                }
+            }
+            deserializer.deserialize_any(ProofVisitor)
+        }
+    }
+
+    fn i7yx_proof_digest(value: &serde_json::Value) -> bool {
+        value.as_str().is_some_and(|digest| {
+            digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+    }
+
+    fn i7yx_proof_scalar(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::String(_) => {
+                true
+            }
+            serde_json::Value::Number(number) => number.as_u64().is_some(),
+            serde_json::Value::Array(values) => values.iter().all(i7yx_proof_scalar),
+            serde_json::Value::Object(_) => false,
+        }
+    }
+
+    fn i7yx_proof_object(value: &serde_json::Value, allowed: &[&str], required: &[&str]) -> bool {
+        value.as_object().is_some_and(|object| {
+            object.keys().all(|key| allowed.contains(&key.as_str()))
+                && required.iter().all(|key| object.contains_key(*key))
+        })
+    }
+
+    fn i7yx_proof_field_type(key: &str, value: &serde_json::Value) -> bool {
+        match key {
+            "route"
+            | "case"
+            | "producer"
+            | "credit"
+            | "window"
+            | "status"
+            | "time_bound"
+            | "reason"
+            | "row"
+            | "api_backend"
+            | "arm"
+            | "closure"
+            | "W_TE"
+            | "observer"
+            | "site"
+            | "order"
+            | "first_met"
+            | "enqueue"
+            | "later_failure"
+            | "resident_after"
+            | "repair"
+            | "path"
+            | "selected_shell_test" => value.as_str().is_some(),
+            "input_in_history"
+            | "input_in_custody"
+            | "input_resident"
+            | "input_transmitted"
+            | "source_unchanged"
+            | "controlled_test_stop"
+            | "post_closure_credit"
+            | "K2LG_kill"
+            | "L16_credit"
+            | "input_queued"
+            | "turn_completion_credit"
+            | "NativeAgentsEnabled"
+            | "send_message_tool"
+            | "plain_append_equivalent"
+            | "repair_before"
+            | "prune_after"
+            | "session_turn_active"
+            | "exchange_live_at_release"
+            | "delivery_reported"
+            | "constructed_defensive"
+            | "identical_bytes"
+            | "matched_control_equal_after_first_ordinary_push"
+            | "bound_client_preparation"
+            | "captured_headers_equal"
+            | "credential_values_printed"
+            | "bridge_source_matched"
+            | "child_success" => value.as_bool().is_some(),
+            "executions" | "ops_after_closure" | "ops" | "native_ops" | "control_ops" => value
+                .as_array()
+                .is_some_and(|values| values.iter().all(|value| value.as_str().is_some())),
+            _ => value.as_u64().is_some(),
+        }
+    }
+
+    fn i7yx_validate_proof_value(kind: &str, value: &serde_json::Value) -> bool {
+        let (allowed, required): (&[&str], &[&str]) = match kind {
+            "K2LG_BUILD" => (
+                &["sampler", "validation", "fixture"],
+                &["sampler", "validation", "fixture"],
+            ),
+            "K2LG_N_BUILD" => (
+                &["session_setup", "interjection", "fixture"],
+                &["session_setup", "interjection", "fixture"],
+            ),
+            "K2LG_ARM" | "K2LG_N_ARM" => (&["label", "passed", "assertion"], &["label", "passed"]),
+            "K2LG_V" => (
+                &[
+                    "route",
+                    "case",
+                    "producer",
+                    "builds",
+                    "continuation_http",
+                    "executions",
+                    "body_digest",
+                    "credit",
+                    "http_delta",
+                    "expected_digest",
+                    "client_executions",
+                    "window",
+                    "status",
+                    "time_bound",
+                    "input_in_history",
+                    "input_in_custody",
+                    "input_resident",
+                    "input_transmitted",
+                    "source_unchanged",
+                    "controlled_test_stop",
+                    "post_closure_credit",
+                    "K2LG_kill",
+                    "L16_credit",
+                    "input_queued",
+                    "turn_completion_credit",
+                    "reason",
+                ],
+                &["route"],
+            ),
+            "K2LG_V_SOURCE" => (
+                &[
+                    "case",
+                    "source_unchanged",
+                    "HTTP_B",
+                    "native_usage",
+                    "defensive_http_delta",
+                ],
+                &[
+                    "case",
+                    "source_unchanged",
+                    "HTTP_B",
+                    "native_usage",
+                    "defensive_http_delta",
+                ],
+            ),
+            "K2LG_V_TRANSPORT" => (
+                &[
+                    "route",
+                    "case",
+                    "bound_client_preparation",
+                    "captured_headers_equal",
+                    "credential_values_printed",
+                ],
+                &[
+                    "route",
+                    "case",
+                    "bound_client_preparation",
+                    "captured_headers_equal",
+                    "credential_values_printed",
+                ],
+            ),
+            "K2LG_P" => (
+                &[
+                    "producer",
+                    "source_stamp",
+                    "selected_shell_test",
+                    "bridge_source_matched",
+                    "child_success",
+                ],
+                &[
+                    "producer",
+                    "source_stamp",
+                    "selected_shell_test",
+                    "bridge_source_matched",
+                    "child_success",
+                ],
+            ),
+            "K2LG_N" => (
+                &[
+                    "producer",
+                    "native_agents_enabled_for",
+                    "NativeAgentsEnabled",
+                    "send_message_tool",
+                    "row",
+                    "api_backend",
+                    "call",
+                    "status",
+                    "resident",
+                    "arm",
+                    "closure",
+                    "continuation_http",
+                    "post_release_rounds",
+                    "native_occurrences",
+                    "per_session",
+                    "W_TE",
+                    "release_op_index",
+                    "closure_appends",
+                    "ops_after_closure",
+                    "plain_append_equivalent",
+                    "native_persists",
+                    "repair_before",
+                    "prune_after",
+                    "submit_revisions",
+                    "observer",
+                    "captured_items",
+                    "turn_appends",
+                    "site",
+                    "session_turn_active",
+                    "exchange_live_at_release",
+                    "released",
+                    "order",
+                    "persist_appends",
+                    "first_met",
+                    "enqueue",
+                    "resident_after_failures",
+                    "delivery_reported",
+                    "accepted_prefix",
+                    "later_failure",
+                    "resident_after",
+                    "constructed_defensive",
+                    "http_attempts_for_round",
+                    "identical_bytes",
+                    "native_appends",
+                    "matched_control_equal_after_first_ordinary_push",
+                    "ops",
+                    "repair",
+                    "native_ops",
+                    "control_ops",
+                    "seeded_turns",
+                    "cleared_before",
+                    "cleared_after_native",
+                    "cleared_after_next_prompt",
+                    "path",
+                ],
+                &["producer"],
+            ),
+            _ => return false,
+        };
+        if !i7yx_proof_object(value, allowed, required) {
+            return false;
+        }
+        let Some(object) = value.as_object() else {
+            return false;
+        };
+        if kind == "K2LG_V" && !object.contains_key("case") {
+            let gap_fields = [
+                "route",
+                "window",
+                "status",
+                "reason",
+                "K2LG_kill",
+                "L16_credit",
+            ];
+            if !i7yx_proof_object(value, &gap_fields, &gap_fields) {
+                return false;
+            }
+        }
+        if matches!(kind, "K2LG_BUILD" | "K2LG_N_BUILD") {
+            return object.values().all(i7yx_proof_digest);
+        }
+        if matches!(kind, "K2LG_ARM" | "K2LG_N_ARM") {
+            return object["label"].as_str().is_some()
+                && match object["passed"].as_bool() {
+                    Some(true) => !object.contains_key("assertion"),
+                    Some(false) => object
+                        .get("assertion")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|assertion| assertion.contains("K2LG boundary")),
+                    None => false,
+                };
+        }
+        object.iter().all(|(key, field)| match key.as_str() {
+            "source_stamp" => {
+                i7yx_proof_object(
+                    field,
+                    &["sampler", "validation", "fixture"],
+                    &["sampler", "validation", "fixture"],
+                ) && field
+                    .as_object()
+                    .is_some_and(|stamp| stamp.values().all(i7yx_proof_digest))
+            }
+            "body_digest" => field.is_null() || i7yx_proof_digest(field),
+            "expected_digest" => i7yx_proof_digest(field),
+            "native_usage" => field.as_array().is_some_and(|usage| {
+                usage.iter().all(|entry| {
+                    i7yx_proof_object(
+                        entry,
+                        &[
+                            "request",
+                            "response_occurrence",
+                            "http_dispatches",
+                            "outcome",
+                        ],
+                        &[
+                            "request",
+                            "response_occurrence",
+                            "http_dispatches",
+                            "outcome",
+                        ],
+                    ) && entry["request"].as_str().is_some()
+                        && i7yx_proof_scalar(&entry["response_occurrence"])
+                        && entry["http_dispatches"].as_u64().is_some()
+                        && entry["outcome"].as_str().is_some()
+                })
+            }),
+            "native_agents_enabled_for" => {
+                i7yx_proof_object(
+                    field,
+                    &[
+                        "subagents_enabled",
+                        "subagent_depth",
+                        "multi_agent_v2_feature",
+                        "model_row",
+                    ],
+                    &[
+                        "subagents_enabled",
+                        "subagent_depth",
+                        "multi_agent_v2_feature",
+                        "model_row",
+                    ],
+                ) && field.as_object().is_some_and(|flags| {
+                    flags.iter().all(|(name, flag)| {
+                        if name == "subagent_depth" {
+                            flag.as_u64().is_some()
+                        } else {
+                            flag.as_bool().is_some()
+                        }
+                    })
+                })
+            }
+            "per_session" => {
+                i7yx_proof_object(
+                    field,
+                    &[
+                        "agent_wide_flag_after_sender_turn",
+                        "receiver_prefix_resident",
+                    ],
+                    &[
+                        "agent_wide_flag_after_sender_turn",
+                        "receiver_prefix_resident",
+                    ],
+                ) && field
+                    .as_object()
+                    .is_some_and(|flags| flags.values().all(|flag| flag.as_bool().is_some()))
+            }
+            "submit_revisions" => field.as_array().is_some_and(|revisions| {
+                revisions.iter().all(|revision| {
+                    i7yx_proof_object(
+                        revision,
+                        &["history_revision", "persistence_ops"],
+                        &["history_revision", "persistence_ops"],
+                    ) && revision.as_object().is_some_and(|fields| {
+                        fields.values().all(|number| number.as_u64().is_some())
+                    })
+                })
+            }),
+            _ => i7yx_proof_field_type(key, field),
+        })
+    }
+
+    fn i7yx_forward_proof_records<W: std::io::Write>(
+        stdout: &[u8],
+        writer: &mut W,
+    ) -> std::result::Result<(), I7yxRecordError> {
+        for line in stdout.split_inclusive(|byte| *byte == b'\n') {
+            if !line.starts_with(b"K2LG_") {
+                continue;
+            }
+            if line.len() > 1_048_576 {
+                return Err(I7yxRecordError::Bounds);
+            }
+            let split = line
+                .iter()
+                .position(|byte| *byte == b' ')
+                .ok_or(I7yxRecordError::Malformed)?;
+            let kind =
+                std::str::from_utf8(&line[..split]).map_err(|_| I7yxRecordError::Malformed)?;
+            let I7yxUniqueProofValue(value) = serde_json::from_slice(&line[split + 1..])
+                .map_err(|_| I7yxRecordError::Malformed)?;
+            if !i7yx_validate_proof_value(kind, &value) {
+                return Err(I7yxRecordError::Malformed);
+            }
+            writer
+                .write_all(line)
+                .map_err(|error| I7yxRecordError::Io(error.kind()))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn i7yx_names_parser_contract() {
+        let record = I7yxChildNames {
+            route: I7yxChildRoute::K0,
+            names: vec!["HOME".into(), "PATH".into()],
+            pid: 17,
+            pgid: 17,
+            detached: true,
+        };
+        let payload = serde_json::to_vec(&record).unwrap();
+        let framed = [I7YX_CHILD_NAMES_PREFIX, payload.as_slice(), b"\n"].concat();
+        assert_eq!(
+            i7yx_read_child_names(&framed, I7yxChildRoute::K0),
+            Ok(record.clone())
+        );
+        let bounded = I7yxChildNames {
+            names: (0..256).map(|index| format!("N{index:03}")).collect(),
+            ..record.clone()
+        };
+        assert_eq!(
+            i7yx_decode_child_names(&serde_json::to_vec(&bounded).unwrap()),
+            Ok(bounded)
+        );
+        let longest = I7yxChildNames {
+            names: vec!["N".repeat(128)],
+            ..record.clone()
+        };
+        assert_eq!(
+            i7yx_decode_child_names(&serde_json::to_vec(&longest).unwrap()),
+            Ok(longest)
+        );
+        let mut invalid = vec![b"{".to_vec()];
+        for names in [
+            vec!["PATH".into(), "HOME".into()],
+            vec!["HOME".into(), "HOME".into()],
+            vec!["N".repeat(129)],
+            (0..257).map(|index| format!("N{index:03}")).collect(),
+        ] {
+            invalid.push(
+                serde_json::to_vec(&I7yxChildNames {
+                    names,
+                    ..record.clone()
+                })
+                .unwrap(),
+            );
+        }
+        let mut unknown_route = serde_json::to_value(&record).unwrap();
+        unknown_route["route"] = serde_json::json!("UNKNOWN_ROUTE");
+        invalid.push(serde_json::to_vec(&unknown_route).unwrap());
+        let mut value_field = serde_json::to_value(&record).unwrap();
+        value_field["value"] = serde_json::json!("i7yx-canned-token-v1");
+        invalid.push(serde_json::to_vec(&value_field).unwrap());
+        for input in invalid {
+            let error = i7yx_decode_child_names(&input).expect_err("I7YX invalid record accepted");
+            let diagnostic = i7yx_record_diagnostic(error, &input);
+            assert!(
+                !diagnostic.contains("i7yx-canned-token-v1"),
+                "I7YX parser diagnostic exposed payload"
+            );
+            assert!(
+                diagnostic.contains(&native_content_digest(&input)),
+                "I7YX parser diagnostic missing digest"
+            );
+        }
+        let duplicate = [framed.as_slice(), framed.as_slice()].concat();
+        assert_eq!(
+            i7yx_read_child_names(&duplicate, I7yxChildRoute::K0),
+            Err(I7yxRecordError::Duplicate)
+        );
+        assert_eq!(
+            i7yx_read_child_names(&framed, I7yxChildRoute::K1),
+            Err(I7yxRecordError::Missing)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn i7yx_output_diagnostic_contract() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let output = std::process::Output {
+            status: std::process::ExitStatus::from_raw(101 << 8),
+            stdout: b"i7yx-canned-fault-payload-v1".to_vec(),
+            stderr: b"i7yx-canned-token-v1".to_vec(),
+        };
+        let diagnostic = i7yx_output_diagnostic(I7yxChildRoute::K0, &output);
+        assert!(
+            !diagnostic.contains("i7yx-canned-fault-payload-v1"),
+            "I7YX status diagnostic exposed stdout"
+        );
+        assert!(
+            !diagnostic.contains("i7yx-canned-token-v1"),
+            "I7YX status diagnostic exposed stderr"
+        );
+        assert!(
+            diagnostic.contains("child_exit=Some(101)"),
+            "I7YX status diagnostic missing child exit"
+        );
+        assert!(
+            diagnostic.contains(&native_content_digest(&output.stdout)),
+            "I7YX status diagnostic missing stdout digest"
+        );
+        assert!(
+            diagnostic.contains(&native_content_digest(&output.stderr)),
+            "I7YX status diagnostic missing stderr digest"
+        );
+    }
+
+    #[test]
+    fn i7yx_proof_forwarding_preserves_original_bytes() {
+        let digest = native_content_digest(b"I7YX unit proof");
+        let stamp = format!(
+            "K2LG_BUILD {{ \"sampler\": \"{digest}\", \"validation\": \"{digest}\", \"fixture\": \"{digest}\" }}\r\n"
+        );
+        let arm = b"K2LG_ARM {\"label\":\"unit\",\"passed\":true}\n";
+        let final_arm = b"K2LG_ARM {\"label\":\"last\",\"passed\":true}";
+        let input = [
+            b"running 1 test\n".as_slice(),
+            stamp.as_bytes(),
+            arm,
+            stamp.as_bytes(),
+            final_arm,
+        ]
+        .concat();
+        let expected = [stamp.as_bytes(), arm, stamp.as_bytes(), final_arm].concat();
+        let mut forwarded = Vec::new();
+        i7yx_forward_proof_records(&input, &mut forwarded).unwrap();
+        assert_eq!(forwarded.len(), expected.len());
+        assert_eq!(
+            native_content_digest(&forwarded),
+            native_content_digest(&expected)
+        );
+    }
+
+    #[test]
+    fn i7yx_proof_forwarding_rejects_unsafe_records() {
+        for input in [
+            b"K2LG_UNKNOWN {\"value\":\"i7yx-canned-token-v1\"}\n".as_slice(),
+            b"K2LG_BUILD {broken}\n".as_slice(),
+            b"K2LG_ARM {\"label\":\"unit\",\"passed\":true,\"value\":\"i7yx-canned-token-v1\"}\n"
+                .as_slice(),
+            b"K2LG_BUILD {\"sampler\":\"bad\",\"validation\":\"bad\",\"fixture\":\"bad\"}\n"
+                .as_slice(),
+        ] {
+            let mut forwarded = Vec::new();
+            let error = i7yx_forward_proof_records(input, &mut forwarded)
+                .expect_err("I7YX invalid proof accepted");
+            let diagnostic = i7yx_record_diagnostic(error, input);
+            assert!(forwarded.is_empty(), "I7YX invalid proof was forwarded");
+            assert!(
+                !diagnostic.contains("i7yx-canned-token-v1"),
+                "I7YX proof diagnostic exposed payload"
+            );
+            assert!(
+                diagnostic.contains(&native_content_digest(input)),
+                "I7YX proof diagnostic missing digest"
+            );
+        }
+    }
+
+    async fn k2lg_pending_shell_bridge() {
+        const NAME: &str = "session::acp_session::native_messages_replay_tests::messages_replay_plan_checked_on_all_sends";
+        let digest = native_content_digest;
+        let expected = serde_json::json!({
+            "sampler": digest(include_bytes!("client.rs")),
+            "validation": digest(include_bytes!("../../xai-grok-sampling-types/src/request_validation.rs")),
+            "fixture": digest(include_bytes!("../../xai-grok-shell/src/session/acp_session_tests/native_messages_replay_tests.rs")),
+        });
+        let directory = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let mut candidates: Vec<_> = std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.is_file()
+                    && path
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("xai_grok_shell-")
+                    && matches!(
+                        path.extension().and_then(|extension| extension.to_str()),
+                        None | Some("exe")
+                    )
+            })
+            .collect();
+        candidates.sort();
+        let mut matching = None;
+        for binary in candidates {
+            let path = binary.clone();
+            let home = tempfile::TempDir::new().unwrap();
+            let (mut command, parent_names) =
+                i7yx_sampler_child_command(I7yxChildRoute::SamplerProbe, &path, home.path());
+            command
+                .args(["--exact", NAME, "--nocapture"])
+                .stdin(std::process::Stdio::null());
+            xai_tty_utils::detach_std_command(&mut command);
+            let output = tokio::task::spawn_blocking(move || {
+                let _home = home;
+                command.output()
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            if !output.status.success() {
+                continue;
+            }
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            if stdout
+                .lines()
+                .filter_map(|line| line.strip_prefix("K2LG_BUILD "))
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .any(|stamp| stamp == expected)
+            {
+                i7yx_assert_child_hygiene(
+                    I7yxChildRoute::SamplerProbe,
+                    &output.stdout,
+                    &parent_names,
+                );
+                matching = Some(binary);
+                break;
+            }
+        }
+        let binary = matching.expect("K2LG pending fixture requires the shell lib selector built on these exact sampler, validator, and fixture bytes");
+        let (output, parent_names) = {
+            let home = tempfile::TempDir::new().unwrap();
+            let (mut command, parent_names) =
+                i7yx_sampler_child_command(I7yxChildRoute::SamplerRun, &binary, home.path());
+            command
+                .args(["--exact", NAME, "--nocapture"])
+                .stdin(std::process::Stdio::null());
+            xai_tty_utils::detach_std_command(&mut command);
+            let output = tokio::task::spawn_blocking(move || {
+                let _home = home;
+                command.output()
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            (output, parent_names)
+        };
+        i7yx_assert_child_hygiene(I7yxChildRoute::SamplerRun, &output.stdout, &parent_names);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut forwarded = Vec::new();
+        i7yx_forward_proof_records(&output.stdout, &mut forwarded)
+            .unwrap_or_else(|error| panic!("{}", i7yx_record_diagnostic(error, &output.stdout)));
+        let text = std::str::from_utf8(&forwarded)
+            .unwrap_or_else(|_| panic!("I7YX validated proof encoding rejected"));
+        print!("{text}");
+        println!(
+            "K2LG_P {}",
+            serde_json::json!({"producer":"real K2 shell handoff", "source_stamp":expected, "selected_shell_test":NAME, "bridge_source_matched":true, "child_success":output.status.success()})
+        );
+        assert!(
+            output.status.success(),
+            "K2LG boundary real pending producer failed in the source-matched shell fixture: {}",
+            i7yx_output_diagnostic(I7yxChildRoute::SamplerRun, &output)
+        );
+        assert!(
+            stdout.contains("running 1 test")
+                && stdout.lines().any(|line| line.starts_with("K2LG_V ")),
+            "K2LG boundary exact pending selection: {}",
+            i7yx_output_diagnostic(I7yxChildRoute::SamplerRun, &output)
+        );
+    }
+    #[tokio::test]
+    async fn messages_k2lg_pending_checked_on_all_sends() {
+        k2lg_pending_shell_bridge().await;
+    }
+
+    #[tokio::test]
+    async fn messages_replay_plan_checked_on_all_sends() {
+        use xai_grok_sampling_types::{ConversationItem as Item, ToolSpec};
+        let http = K1Http::start().await;
+        let client = SamplingClient::new(http.config.clone()).unwrap();
+        let endpoint = format!("{}/messages", http.config.base_url);
+        let mut missing = k1_prepare(
+            &client,
+            ConversationRequest::from_items(vec![Item::user("Missing proof control")]),
+            &endpoint,
+            true,
+        );
+        missing.native_history.as_mut().unwrap().invalidate_plan();
+        k1_case(
+            &http,
+            K1Route::Banked,
+            "deliberate-missing-plan-control",
+            http.config.clone(),
+            missing,
+            None,
+        )
+        .await;
+        for route in [
+            K1Route::Banked,
+            K1Route::Direct,
+            K1Route::Collect,
+            K1Route::NonStreaming,
+            K1Route::Actor,
+            K1Route::CaptureActor,
+        ] {
+            let streaming = !matches!(route, K1Route::NonStreaming);
+            let ordinary = ConversationRequest::from_items(vec![Item::user("Find the account.")]).with_tools(vec![ToolSpec {
+                name: "lookup".into(), description: Some("Offline lookup".into()),
+                parameters: serde_json::json!({"type":"object","properties":{"query":{"type":"string"}}}),
+                exposure: Default::default(),
+            }]);
+            let mut prepared = k1_prepare(&client, ordinary, &endpoint, streaming);
+            if matches!(route, K1Route::Direct | K1Route::Collect) {
+                prepared.encoded = None;
+            }
+            let expected = prepared
+                .native_history
+                .as_ref()
+                .unwrap()
+                .plan()
+                .unwrap()
+                .carrier()
+                .bytes()
+                .to_vec();
+            k1_case(
+                &http,
+                route,
+                "valid-completed-F",
+                http.config.clone(),
+                prepared.clone(),
+                Some(expected),
+            )
+            .await;
+            for label in [
+                "stale-final-body",
+                "missing-plan",
+                "public-invalidation",
+                "history",
+                "tools",
+                "schema",
+                "model",
+                "admission",
+                "required-generation",
+                "streaming-plan-for-nonstream",
+            ] {
+                let mut request = prepared.clone();
+                match label {
+                    "stale-final-body" => request.max_output_tokens = Some(4097),
+                    "missing-plan" => request.native_history.as_mut().unwrap().invalidate_plan(),
+                    "public-invalidation" => {
+                        request.invalidate_encoded();
+                        let native = request.native_history.as_ref().unwrap();
+                        assert!(request.encoded.is_none());
+                        assert!(native.plan().is_none());
+                        assert_eq!(
+                            native.context(),
+                            prepared.native_history.as_ref().unwrap().context()
+                        );
+                    }
+                    "history" => request.items.push(Item::user("Changed outgoing history")),
+                    "tools" => request.tools.push(ToolSpec {
+                        name: "new_tool".into(),
+                        description: None,
+                        parameters: serde_json::json!({"type":"object","properties":{}}),
+                        exposure: Default::default(),
+                    }),
+                    "schema" => {
+                        request.tools[0].parameters = serde_json::json!({"type":"object","properties":{"changed":{"type":"number"}}})
+                    }
+                    "streaming-plan-for-nonstream" => {
+                        if !matches!(route, K1Route::NonStreaming) {
+                            continue;
+                        }
+                        request = k1_prepare(
+                            &client,
+                            ConversationRequest::from_items(vec![Item::user("Nonstream mode")]),
+                            &endpoint,
+                            true,
+                        );
+                    }
+                    "model" => request.model = Some("changed-model".into()),
+                    "admission" => request.search_admission = None,
+                    "required-generation" => {
+                        let native = request.native_history.as_ref().unwrap();
+                        let plan = native
+                            .plan()
+                            .unwrap()
+                            .clone()
+                            .require_generation(5, 7, None);
+                        request.native_history = Some(NativeHistoryRequest::new(
+                            native.context().clone(),
+                            Some(plan),
+                        ));
+                    }
+                    _ => unreachable!(),
+                }
+                k1_case(&http, route, label, http.config.clone(), request, None).await;
+            }
+            for label in [
+                "history-revision",
+                "history-boundary",
+                "lineage",
+                "source-revision",
+                "source-digest",
+                "native-generation",
+                "high-water",
+                "projection-revision",
+                "append-sequence",
+                "binding-generation",
+                "install-generation",
+                "issued-request",
+                "schema",
+                "policy",
+                "projection",
+                "reader",
+                "limits",
+                "target-model",
+                "target-row",
+                "target-provider",
+                "target-deployment",
+                "target-revision",
+                "target-principal",
+                "target-endpoint",
+                "target-backend",
+                "target-dialect",
+                "execution",
+                "authority",
+            ] {
+                let mut request = prepared.clone();
+                k1_recontext(&mut request, |capture| match label {
+                    "history-revision" => capture.history_revision += 1,
+                    "history-boundary" => capture.history.items += 1,
+                    "lineage" => capture.lineage.id.push_str("-changed"),
+                    "source-revision" => capture.lineage.source_revision += 1,
+                    "source-digest" => capture.lineage.source_digest = "0".repeat(64),
+                    "native-generation" => capture.native_generation += 1,
+                    "high-water" => capture.high_water += 1,
+                    "projection-revision" => capture.projection_revision += 1,
+                    "append-sequence" => capture.strict_append_sequence += 1,
+                    "binding-generation" => capture.binding_generation += 1,
+                    "install-generation" => capture.install_generation += 1,
+                    "issued-request" => capture.issued_request.push_str("-changed"),
+                    "schema" => capture.versions.schema += 1,
+                    "policy" => capture.versions.policy += 1,
+                    "projection" => capture.versions.projection += 1,
+                    "reader" => capture.versions.reader += 1,
+                    "limits" => capture.versions.limits += 1,
+                    "target-model" => capture.target.model.push_str("-changed"),
+                    "target-row" => capture.target.row.push_str("-changed"),
+                    "target-provider" => capture.target.provider.push_str("-changed"),
+                    "target-deployment" => capture.target.deployment.push_str("-changed"),
+                    "target-revision" => capture.target.deployment_revision.push_str("-changed"),
+                    "target-principal" => capture.target.principal.push_str("-changed"),
+                    "target-endpoint" => capture.target.endpoint.push_str("/changed"),
+                    "target-backend" => capture.target.backend = ApiBackend::Responses,
+                    "target-dialect" => {
+                        capture.target.dialect = NativeReplayDialect::Responses(
+                            xai_grok_sampling_types::ResponsesReplayDialect::Codex,
+                        )
+                    }
+                    "execution" => capture.execution = NativeHistoryExecution::Client,
+                    "authority" => {}
+                    _ => unreachable!(),
+                });
+                if label == "authority" {
+                    let native = request.native_history.as_ref().unwrap();
+                    request.native_history = Some(NativeHistoryRequest::new(
+                        NativeHistoryRequestContext::captured(
+                            NativeHistoryRequirement::Selected,
+                            native.context().capture().clone(),
+                            NativeHistoryWriteAuthority::SwitchStore {
+                                lineage: "k1-lineage".into(),
+                                binding_generation: 17,
+                            },
+                        ),
+                        native.plan().cloned(),
+                    ));
+                }
+                k1_case(&http, route, label, http.config.clone(), request, None).await;
+            }
+            if matches!(
+                route,
+                K1Route::Banked | K1Route::Actor | K1Route::CaptureActor
+            ) {
+                let mut wrong = prepared.clone();
+                wrong.max_output_tokens = Some(4098);
+                let wrong_body = client.encode_conversation_messages(&wrong).unwrap();
+                let mut request = prepared.clone();
+                request.encoded = Some(wrong_body);
+                k1_case(
+                    &http,
+                    route,
+                    "wrong-banked-body-intact-wrapper",
+                    http.config.clone(),
+                    request,
+                    None,
+                )
+                .await;
+            }
+            let mut changed_endpoint = http.config.clone();
+            changed_endpoint.base_url.push_str("/changed");
+            k1_case(
+                &http,
+                route,
+                "effective-endpoint",
+                changed_endpoint,
+                prepared.clone(),
+                None,
+            )
+            .await;
+            if matches!(
+                route,
+                K1Route::Actor | K1Route::CaptureActor | K1Route::Collect
+            ) {
+                for backend in [ApiBackend::Responses, ApiBackend::ChatCompletions] {
+                    for proof_present in [true, false] {
+                        let mut request = prepared.clone();
+                        if !proof_present {
+                            request.native_history.as_mut().unwrap().invalidate_plan();
+                        }
+                        let mut config = http.config.clone();
+                        config.api_backend = backend.clone();
+                        k1_case(
+                            &http,
+                            route,
+                            &format!("effective-{backend:?}-plan-{proof_present}"),
+                            config,
+                            request,
+                            None,
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+        for route in [K1Route::Actor, K1Route::CaptureActor, K1Route::Collect] {
+            for backend in [ApiBackend::Responses, ApiBackend::ChatCompletions] {
+                for attachment in [false, true] {
+                    let mut ordinary = ConversationRequest::from_items(vec![Item::user(
+                        "Ordinary non-Messages control",
+                    )]);
+                    if attachment {
+                        ordinary.native_history = Some(client.inactive_native_history());
+                    }
+                    let mut config = http.config.clone();
+                    config.api_backend = backend.clone();
+                    let ordinary_client = SamplingClient::new(config.clone()).unwrap();
+                    let before = http.bodies.lock().unwrap().len();
+                    let (result, lifecycle) = tokio::time::timeout(
+                        std::time::Duration::from_secs(30),
+                        k1_send(route, &ordinary_client, config, ordinary),
+                    )
+                    .await
+                    .expect("ordinary actor/collect completes");
+                    assert!(
+                        result.is_ok(),
+                        "ordinary {route:?}/{backend:?}/attachment={attachment}: {result:?}"
+                    );
+                    assert_eq!(http.bodies.lock().unwrap().len(), before + 1);
+                    assert_eq!(lifecycle.retries, 0);
+                    println!(
+                        "K1_ORDINARY_CASE {route:?} {backend:?} attachment={attachment} http_delta=1"
+                    );
+                }
+            }
+        }
+        http.server.abort();
+        assert!(http.server.await.unwrap_err().is_cancelled());
+    }
+
+    use xai_grok_sampling_types as k0_types;
+
+    fn k0_no_plan_requests() -> Vec<(&'static str, k0_types::ConversationRequest)> {
+        use k0_types::{ConversationItem as Item, ConversationRequest, ToolSpec};
+        use serde_json::json;
+
+        let discovery = |raw| Item::Discovery {
+            item: k0_types::conversation::tool_search::ToolSearchItem::from_wire(raw)
+                .expect("valid discovery fixture"),
+        };
+        let server_call = || {
+            discovery(json!({
+                "type": "server_tool_use", "id": "srvtoolu_k0", "name": "tool_search_tool_regex",
+                "input": {"query": "lookup account"}
+            }))
+        };
+        let server_result = |references| {
+            discovery(json!({
+                "type": "tool_search_tool_result", "tool_use_id": "srvtoolu_k0",
+                "content": {"type": "tool_search_tool_search_result", "tool_references": references}
+            }))
+        };
+        let references = || {
+            json!([
+                {"type": "tool_reference", "tool_name": "lookup"},
+                {"type": "tool_reference", "tool_name": "read_account"}
+            ])
+        };
+        let responses_call = || {
+            discovery(json!({
+                "type": "tool_search_call", "id": "tsc_k0", "call_id": "call_k0",
+                "status": "completed", "execution": "client",
+                "arguments": {"query": "select:lookup,read_account", "limit": 2}
+            }))
+        };
+        let responses_output = || {
+            discovery(json!({
+                "type": "tool_search_output", "id": "tso_k0", "call_id": "call_k0",
+                "status": "completed", "execution": "client", "tools": [
+                    {"type": "function", "name": "lookup", "description": "Lookup an account",
+                     "parameters": {"type": "object", "properties": {"query": {"type": "string"}}}},
+                    {"type": "function", "name": "read_account", "description": "Read an account",
+                     "parameters": {"type": "object", "properties": {"id": {"type": "string"}}}}
+                ]
+            }))
+        };
+        let mut ordinary_call = Item::assistant("checking the account");
+        if let Item::Assistant(assistant) = &mut ordinary_call {
+            assistant.tool_calls.push(k0_types::ToolCall {
+                namespace: None,
+                id: "client_k0".into(),
+                name: "lookup".into(),
+                arguments: "{\"query\":\"account\"}".into(),
+            });
+        }
+        let shapes = vec![
+            (
+                "native-completed",
+                vec![server_call(), server_result(references())],
+            ),
+            ("native-pending", vec![server_call()]),
+            ("native-unpaired-result", vec![server_result(references())]),
+            (
+                "native-empty",
+                vec![server_call(), server_result(json!([]))],
+            ),
+            (
+                "native-error",
+                vec![
+                    server_call(),
+                    discovery(json!({
+                        "type": "tool_search_tool_result", "tool_use_id": "srvtoolu_k0",
+                        "content": {"type": "tool_search_tool_result_error", "error_code": "too_many_requests"}
+                    })),
+                ],
+            ),
+            (
+                "native-unbacked",
+                vec![
+                    server_call(),
+                    server_result(json!([
+                        {"type": "tool_reference", "tool_name": "departed_account"}
+                    ])),
+                ],
+            ),
+            (
+                "native-split",
+                vec![
+                    server_call(),
+                    ordinary_call.clone(),
+                    Item::tool_result("client_k0", "account found"),
+                    server_result(references()),
+                ],
+            ),
+            (
+                "native-pending-handoff",
+                vec![
+                    server_call(),
+                    ordinary_call.clone(),
+                    Item::tool_result("client_k0", "account found"),
+                ],
+            ),
+            (
+                "responses-only-completed",
+                vec![responses_call(), responses_output()],
+            ),
+            ("responses-only-pending", vec![responses_call()]),
+            ("responses-only-unpaired-output", vec![responses_output()]),
+            (
+                "responses-only-empty",
+                vec![
+                    responses_call(),
+                    discovery(json!({
+                        "type": "tool_search_output", "call_id": "call_k0", "status": "completed",
+                        "execution": "client", "tools": []
+                    })),
+                ],
+            ),
+            (
+                "responses-only-error",
+                vec![
+                    responses_call(),
+                    discovery(json!({
+                        "type": "tool_search_output", "call_id": "call_k0", "status": "error",
+                        "execution": "client", "tools": [], "error": "search unavailable"
+                    })),
+                ],
+            ),
+            (
+                "responses-only-split",
+                vec![
+                    responses_call(),
+                    ordinary_call.clone(),
+                    Item::tool_result("client_k0", "account found"),
+                    responses_output(),
+                ],
+            ),
+            (
+                "mixed-families",
+                vec![
+                    server_call(),
+                    server_result(references()),
+                    Item::assistant("search again"),
+                    responses_call(),
+                    responses_output(),
+                ],
+            ),
+            (
+                "no-discovery",
+                vec![
+                    ordinary_call,
+                    Item::tool_result("client_k0", "account found"),
+                ],
+            ),
+        ];
+        shapes.into_iter().map(|(name, middle)| {
+            let mut items = vec![Item::system("Use the account tools."), Item::user("Find my account.")];
+            items.extend(middle);
+            items.push(Item::user("Continue with the account."));
+            let tools = ["search_tool", "tool_search_tool_regex", "lookup", "read_account"]
+                .into_iter().map(|name| ToolSpec {
+                    name: name.into(), description: Some(format!("{name} description")),
+                    parameters: json!({"type": "object", "properties": {"query": {"type": "string"}}}),
+                    exposure: k0_types::ToolExposure::default(),
+                }).collect();
+            let mut request = ConversationRequest::from_items(items).with_tools(tools);
+            request.cache_ttl = Some("1h".into());
+            request.tool_cache_breakpoint = Some(k0_types::ToolCacheBreakpoint::Last);
+            (name, request)
+        }).collect()
+    }
+
+    async fn k0_pin_carrier_observations() -> Vec<(&'static str, [String; 3])> {
+        let (body_tx, mut body_rx) = tokio::sync::mpsc::channel::<Bytes>(1);
+        let app = Router::new().route(
+            "/v1/messages",
+            post(move |body: Bytes| {
+                let body_tx = body_tx.clone();
+                async move {
+                    body_tx
+                        .send(body)
+                        .await
+                        .expect("capture receiver remains open");
+                    axum::response::Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(axum::body::Body::from(
+                            "data: {\"type\":\"message_stop\"}\n\n",
+                        ))
+                        .unwrap()
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = SamplingClient::new(SamplerConfig {
+            base_url: format!("http://{addr}/v1"),
+            api_backend: ApiBackend::Messages,
+            model: "k0-messages".into(),
+            max_completion_tokens: Some(4096),
+            temperature: Some(0.25),
+            top_p: Some(0.75),
+            max_retries: Some(0),
+            ..minimal_config()
+        })
+        .unwrap();
+        let mut observed = Vec::new();
+        for (name, request) in k0_no_plan_requests() {
+            let encoded = client
+                .encode_conversation_messages(&request)
+                .unwrap_or_else(|error| {
+                    panic!("no-plan existing history must encode for {name}: {error}")
+                });
+            let mut banked_request = request.clone();
+            banked_request.encoded = Some(encoded.clone());
+            let mut submitted = Vec::new();
+            for send_request in [banked_request, request] {
+                let (mut stream, _) = client
+                    .conversation_stream_messages(send_request)
+                    .await
+                    .unwrap_or_else(|error| {
+                        panic!("no-plan existing history must send for {name}: {error}")
+                    });
+                while let Some(event) = stream.next().await {
+                    event.expect("scripted Messages stream decodes");
+                }
+                let bytes =
+                    tokio::time::timeout(std::time::Duration::from_secs(10), body_rx.recv())
+                        .await
+                        .expect("submission reaches controlled transport")
+                        .expect("body captured");
+                assert_eq!(
+                    bytes.as_ref(),
+                    encoded.as_bytes(),
+                    "carrier/direct parity for {name}"
+                );
+                submitted.push(String::from_utf8(bytes.to_vec()).unwrap());
+            }
+            observed.push((
+                name,
+                [
+                    String::from_utf8(encoded.as_bytes().to_vec()).unwrap(),
+                    submitted.remove(0),
+                    submitted.remove(0),
+                ],
+            ));
+        }
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+        observed
+    }
+
+    #[tokio::test]
+    async fn messages_no_plan_preserves_pin_carrier() {
+        let observed = k0_pin_carrier_observations().await;
+        // Frozen from bb3a3f50 production before any counterfactual.
+        let expected = [
+            (
+                "native-completed",
+                r###"{"model":"k0-messages","messages":[{"role":"user","content":[{"type":"text","text":"Find my account.","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"tool_use","id":"srvtoolu_k0","name":"tool_search_tool_regex","input":{"query":"lookup account"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"srvtoolu_k0","content":[{"type":"tool_reference","tool_name":"lookup"},{"type":"tool_reference","tool_name":"read_account"}]},{"type":"text","text":"Continue with the account.","cache_control":{"type":"ephemeral"}}]}],"max_tokens":4096,"system":[{"type":"text","text":"Use the account tools.","cache_control":{"type":"ephemeral","ttl":"1h"}}],"tools":[{"name":"search_tool","description":"search_tool description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"tool_search_tool_regex","description":"tool_search_tool_regex description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"lookup","description":"lookup description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"read_account","description":"read_account description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}},"cache_control":{"type":"ephemeral"}}],"temperature":0.25,"top_p":0.75,"stream":true}"###,
+            ),
+            (
+                "native-pending",
+                r###"{"model":"k0-messages","messages":[{"role":"user","content":[{"type":"text","text":"Find my account."}]},{"role":"user","content":[{"type":"text","text":"Continue with the account.","cache_control":{"type":"ephemeral"}}]}],"max_tokens":4096,"system":[{"type":"text","text":"Use the account tools.","cache_control":{"type":"ephemeral","ttl":"1h"}}],"tools":[{"name":"search_tool","description":"search_tool description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"tool_search_tool_regex","description":"tool_search_tool_regex description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"lookup","description":"lookup description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"read_account","description":"read_account description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}},"cache_control":{"type":"ephemeral"}}],"temperature":0.25,"top_p":0.75,"stream":true}"###,
+            ),
+            (
+                "native-unpaired-result",
+                r###"{"model":"k0-messages","messages":[{"role":"user","content":[{"type":"text","text":"Find my account.","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"text","text":"[tool_search results] 2 tools"}]},{"role":"user","content":[{"type":"text","text":"Continue with the account.","cache_control":{"type":"ephemeral"}}]}],"max_tokens":4096,"system":[{"type":"text","text":"Use the account tools.","cache_control":{"type":"ephemeral","ttl":"1h"}}],"tools":[{"name":"search_tool","description":"search_tool description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"tool_search_tool_regex","description":"tool_search_tool_regex description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"lookup","description":"lookup description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"read_account","description":"read_account description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}},"cache_control":{"type":"ephemeral"}}],"temperature":0.25,"top_p":0.75,"stream":true}"###,
+            ),
+            (
+                "native-empty",
+                r###"{"model":"k0-messages","messages":[{"role":"user","content":[{"type":"text","text":"Find my account.","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"text","text":"[tool_search results] 0 tools"}]},{"role":"user","content":[{"type":"text","text":"Continue with the account.","cache_control":{"type":"ephemeral"}}]}],"max_tokens":4096,"system":[{"type":"text","text":"Use the account tools.","cache_control":{"type":"ephemeral","ttl":"1h"}}],"tools":[{"name":"search_tool","description":"search_tool description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"tool_search_tool_regex","description":"tool_search_tool_regex description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"lookup","description":"lookup description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"read_account","description":"read_account description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}},"cache_control":{"type":"ephemeral"}}],"temperature":0.25,"top_p":0.75,"stream":true}"###,
+            ),
+            (
+                "native-error",
+                r###"{"model":"k0-messages","messages":[{"role":"user","content":[{"type":"text","text":"Find my account.","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"text","text":"[tool_search results] 0 tools"}]},{"role":"user","content":[{"type":"text","text":"Continue with the account.","cache_control":{"type":"ephemeral"}}]}],"max_tokens":4096,"system":[{"type":"text","text":"Use the account tools.","cache_control":{"type":"ephemeral","ttl":"1h"}}],"tools":[{"name":"search_tool","description":"search_tool description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"tool_search_tool_regex","description":"tool_search_tool_regex description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"lookup","description":"lookup description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"read_account","description":"read_account description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}},"cache_control":{"type":"ephemeral"}}],"temperature":0.25,"top_p":0.75,"stream":true}"###,
+            ),
+            (
+                "native-unbacked",
+                r###"{"model":"k0-messages","messages":[{"role":"user","content":[{"type":"text","text":"Find my account.","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"text","text":"[tool_search results] 1 tool"}]},{"role":"user","content":[{"type":"text","text":"Continue with the account.","cache_control":{"type":"ephemeral"}}]}],"max_tokens":4096,"system":[{"type":"text","text":"Use the account tools.","cache_control":{"type":"ephemeral","ttl":"1h"}}],"tools":[{"name":"search_tool","description":"search_tool description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"tool_search_tool_regex","description":"tool_search_tool_regex description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"lookup","description":"lookup description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"read_account","description":"read_account description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}},"cache_control":{"type":"ephemeral"}}],"temperature":0.25,"top_p":0.75,"stream":true}"###,
+            ),
+            (
+                "native-split",
+                r###"{"model":"k0-messages","messages":[{"role":"user","content":[{"type":"text","text":"Find my account."}]},{"role":"assistant","content":[{"type":"text","text":"checking the account"},{"type":"tool_use","id":"client_k0","name":"lookup","input":{"query":"account"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"client_k0","content":"account found","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"text","text":"[tool_search results] 2 tools"}]},{"role":"user","content":[{"type":"text","text":"Continue with the account.","cache_control":{"type":"ephemeral"}}]}],"max_tokens":4096,"system":[{"type":"text","text":"Use the account tools.","cache_control":{"type":"ephemeral","ttl":"1h"}}],"tools":[{"name":"search_tool","description":"search_tool description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"tool_search_tool_regex","description":"tool_search_tool_regex description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"lookup","description":"lookup description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"read_account","description":"read_account description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}},"cache_control":{"type":"ephemeral"}}],"temperature":0.25,"top_p":0.75,"stream":true}"###,
+            ),
+            (
+                "native-pending-handoff",
+                r###"{"model":"k0-messages","messages":[{"role":"user","content":[{"type":"text","text":"Find my account.","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"text","text":"checking the account"},{"type":"tool_use","id":"client_k0","name":"lookup","input":{"query":"account"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"client_k0","content":"account found"},{"type":"text","text":"Continue with the account.","cache_control":{"type":"ephemeral"}}]}],"max_tokens":4096,"system":[{"type":"text","text":"Use the account tools.","cache_control":{"type":"ephemeral","ttl":"1h"}}],"tools":[{"name":"search_tool","description":"search_tool description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"tool_search_tool_regex","description":"tool_search_tool_regex description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"lookup","description":"lookup description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"read_account","description":"read_account description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}},"cache_control":{"type":"ephemeral"}}],"temperature":0.25,"top_p":0.75,"stream":true}"###,
+            ),
+            (
+                "responses-only-completed",
+                r###"{"model":"k0-messages","messages":[{"role":"user","content":[{"type":"text","text":"Find my account.","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"tool_use","id":"call_k0","name":"search_tool","input":{"query":"select:lookup,read_account","limit":2}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_k0","content":[{"type":"tool_reference","tool_name":"lookup"},{"type":"tool_reference","tool_name":"read_account"}]},{"type":"text","text":"Continue with the account.","cache_control":{"type":"ephemeral"}}]}],"max_tokens":4096,"system":[{"type":"text","text":"Use the account tools.","cache_control":{"type":"ephemeral","ttl":"1h"}}],"tools":[{"name":"search_tool","description":"search_tool description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"tool_search_tool_regex","description":"tool_search_tool_regex description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"lookup","description":"lookup description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"read_account","description":"read_account description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}},"cache_control":{"type":"ephemeral"}}],"temperature":0.25,"top_p":0.75,"stream":true}"###,
+            ),
+            (
+                "responses-only-pending",
+                r###"{"model":"k0-messages","messages":[{"role":"user","content":[{"type":"text","text":"Find my account."}]},{"role":"user","content":[{"type":"text","text":"Continue with the account.","cache_control":{"type":"ephemeral"}}]}],"max_tokens":4096,"system":[{"type":"text","text":"Use the account tools.","cache_control":{"type":"ephemeral","ttl":"1h"}}],"tools":[{"name":"search_tool","description":"search_tool description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"tool_search_tool_regex","description":"tool_search_tool_regex description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"lookup","description":"lookup description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"read_account","description":"read_account description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}},"cache_control":{"type":"ephemeral"}}],"temperature":0.25,"top_p":0.75,"stream":true}"###,
+            ),
+            (
+                "responses-only-unpaired-output",
+                r###"{"model":"k0-messages","messages":[{"role":"user","content":[{"type":"text","text":"Find my account.","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"text","text":"[tool_search results] 2 tools"}]},{"role":"user","content":[{"type":"text","text":"Continue with the account.","cache_control":{"type":"ephemeral"}}]}],"max_tokens":4096,"system":[{"type":"text","text":"Use the account tools.","cache_control":{"type":"ephemeral","ttl":"1h"}}],"tools":[{"name":"search_tool","description":"search_tool description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"tool_search_tool_regex","description":"tool_search_tool_regex description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"lookup","description":"lookup description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"read_account","description":"read_account description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}},"cache_control":{"type":"ephemeral"}}],"temperature":0.25,"top_p":0.75,"stream":true}"###,
+            ),
+            (
+                "responses-only-empty",
+                r###"{"model":"k0-messages","messages":[{"role":"user","content":[{"type":"text","text":"Find my account.","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"text","text":"[tool_search results] 0 tools"}]},{"role":"user","content":[{"type":"text","text":"Continue with the account.","cache_control":{"type":"ephemeral"}}]}],"max_tokens":4096,"system":[{"type":"text","text":"Use the account tools.","cache_control":{"type":"ephemeral","ttl":"1h"}}],"tools":[{"name":"search_tool","description":"search_tool description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"tool_search_tool_regex","description":"tool_search_tool_regex description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"lookup","description":"lookup description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"read_account","description":"read_account description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}},"cache_control":{"type":"ephemeral"}}],"temperature":0.25,"top_p":0.75,"stream":true}"###,
+            ),
+            (
+                "responses-only-error",
+                r###"{"model":"k0-messages","messages":[{"role":"user","content":[{"type":"text","text":"Find my account.","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"text","text":"[tool_search results] 0 tools"}]},{"role":"user","content":[{"type":"text","text":"Continue with the account.","cache_control":{"type":"ephemeral"}}]}],"max_tokens":4096,"system":[{"type":"text","text":"Use the account tools.","cache_control":{"type":"ephemeral","ttl":"1h"}}],"tools":[{"name":"search_tool","description":"search_tool description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"tool_search_tool_regex","description":"tool_search_tool_regex description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"lookup","description":"lookup description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"read_account","description":"read_account description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}},"cache_control":{"type":"ephemeral"}}],"temperature":0.25,"top_p":0.75,"stream":true}"###,
+            ),
+            (
+                "responses-only-split",
+                r###"{"model":"k0-messages","messages":[{"role":"user","content":[{"type":"text","text":"Find my account."}]},{"role":"assistant","content":[{"type":"text","text":"checking the account"},{"type":"tool_use","id":"client_k0","name":"lookup","input":{"query":"account"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"client_k0","content":"account found","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"text","text":"[tool_search results] 2 tools"}]},{"role":"user","content":[{"type":"text","text":"Continue with the account.","cache_control":{"type":"ephemeral"}}]}],"max_tokens":4096,"system":[{"type":"text","text":"Use the account tools.","cache_control":{"type":"ephemeral","ttl":"1h"}}],"tools":[{"name":"search_tool","description":"search_tool description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"tool_search_tool_regex","description":"tool_search_tool_regex description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"lookup","description":"lookup description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"read_account","description":"read_account description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}},"cache_control":{"type":"ephemeral"}}],"temperature":0.25,"top_p":0.75,"stream":true}"###,
+            ),
+            (
+                "mixed-families",
+                r###"{"model":"k0-messages","messages":[{"role":"user","content":[{"type":"text","text":"Find my account."}]},{"role":"assistant","content":[{"type":"tool_use","id":"srvtoolu_k0","name":"tool_search_tool_regex","input":{"query":"lookup account"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"srvtoolu_k0","content":[{"type":"tool_reference","tool_name":"lookup"},{"type":"tool_reference","tool_name":"read_account"}],"cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"text","text":"search again"},{"type":"tool_use","id":"call_k0","name":"search_tool","input":{"query":"select:lookup,read_account","limit":2}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_k0","content":[{"type":"tool_reference","tool_name":"lookup"},{"type":"tool_reference","tool_name":"read_account"}]},{"type":"text","text":"Continue with the account.","cache_control":{"type":"ephemeral"}}]}],"max_tokens":4096,"system":[{"type":"text","text":"Use the account tools.","cache_control":{"type":"ephemeral","ttl":"1h"}}],"tools":[{"name":"search_tool","description":"search_tool description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"tool_search_tool_regex","description":"tool_search_tool_regex description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"lookup","description":"lookup description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"read_account","description":"read_account description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}},"cache_control":{"type":"ephemeral"}}],"temperature":0.25,"top_p":0.75,"stream":true}"###,
+            ),
+            (
+                "no-discovery",
+                r###"{"model":"k0-messages","messages":[{"role":"user","content":[{"type":"text","text":"Find my account.","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"text","text":"checking the account"},{"type":"tool_use","id":"client_k0","name":"lookup","input":{"query":"account"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"client_k0","content":"account found"},{"type":"text","text":"Continue with the account.","cache_control":{"type":"ephemeral"}}]}],"max_tokens":4096,"system":[{"type":"text","text":"Use the account tools.","cache_control":{"type":"ephemeral","ttl":"1h"}}],"tools":[{"name":"search_tool","description":"search_tool description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"tool_search_tool_regex","description":"tool_search_tool_regex description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"lookup","description":"lookup description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"read_account","description":"read_account description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}},"cache_control":{"type":"ephemeral"}}],"temperature":0.25,"top_p":0.75,"stream":true}"###,
+            ),
+        ];
+        assert_eq!(observed.len(), expected.len());
+        for ((name, routes), (expected_name, expected_body)) in observed.iter().zip(expected) {
+            assert_eq!(*name, expected_name);
+            for body in routes {
+                assert_eq!(body, expected_body, "K0 P parent encoded parity: {name}");
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(body).unwrap(),
+                    serde_json::from_str::<serde_json::Value>(expected_body).unwrap()
+                );
+            }
+        }
+    }
+
+    fn nth<T>(xs: &[T], i: usize) -> &T {
+        let Some(x) = xs.get(i) else {
+            panic!("expected item {i}, got {} items", xs.len());
+        };
+        x
+    }
+    #[cfg(test)]
+    mod raw_input_replay_tests {
+        include!("client_raw_input_replay_tests.rs");
+    }
+
+    #[cfg(test)]
+    mod generate_content_tests {
+        include!("client_generate_content_tests.rs");
+    }
+
     use serial_test::serial;
 
     use super::*;
@@ -3755,6 +7793,1366 @@ mod tests {
     use tokio::sync::oneshot;
     use xai_grok_sampling_types::ApiErrorCode;
     use xai_grok_sampling_types::types::ChatRequestMessage;
+
+    #[tokio::test]
+    #[serial]
+    async fn default_x_grok_headers_omit_empty_values_on_both_wires() {
+        let _ua = xai_grok_test_support::EnvGuard::set("APEX_UA", "false");
+        let observations = v3n5_capture_cases(Some(V3n5Group::Defaults)).await;
+        assert_eq!(observations.len(), 24);
+        v3n5_assert_candidate_headers(&observations);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn injected_x_grok_headers_filter_empty_values_without_dropping_siblings() {
+        let _ua = xai_grok_test_support::EnvGuard::set("APEX_UA", "false");
+        let observations = v3n5_capture_cases(Some(V3n5Group::Injected)).await;
+        assert_eq!(observations.len(), 3);
+        for observed in &observations {
+            let values: Vec<_> = observed.received[0]
+                .headers
+                .get_all("x-grok-sibling")
+                .iter()
+                .map(|value| value.to_str().expect("synthetic ASCII header"))
+                .collect();
+            assert_eq!(
+                values,
+                vec!["first", "second"],
+                "V3N5_F1_TWO_SURVIVORS: {}",
+                observed.name
+            );
+        }
+        v3n5_assert_candidate_headers(&observations);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn default_identity_and_auth_headers_preserve_nonempty_values() {
+        let _ua = xai_grok_test_support::EnvGuard::set("APEX_UA", "false");
+        let observations = v3n5_capture_cases(Some(V3n5Group::Identity)).await;
+        assert_eq!(observations.len(), 9);
+        for observed in &observations {
+            if observed.name.ends_with("/identifier-empty") {
+                assert!(
+                    !observed.received[0]
+                        .headers
+                        .contains_key("x-grok-client-identifier"),
+                    "V3N5_OMISSION_IDENTIFIER: {}",
+                    observed.name
+                );
+            }
+        }
+        v3n5_assert_candidate_headers(&observations);
+    }
+
+    fn v3n5_assert_candidate_headers(observations: &[V3n5Observed]) {
+        use std::io::Write;
+        v3n5_assert_parent_preservation(observations);
+        let mut failures = Vec::new();
+        for observed in observations {
+            let mut mismatches = Vec::new();
+            if observed.expected_completion == V3n5Completion::Success {
+                let received = &observed.received[0];
+                let (_, index) = v3n5_parent_indexes(&observed.name);
+                let expected = v3n5_nonempty_grok_values(v3n5_parent_headers(index));
+                let actual = v3n5_fixed_headers(&received.headers);
+                // HeaderMap canonicalizes names; only zero-byte x-grok values are forbidden.
+                for (name, value) in &received.headers {
+                    if name.as_str().starts_with("x-grok-") && value.is_empty() {
+                        mismatches.push(serde_json::json!({"header":name.as_str(),"reason":"zero-length x-grok value"}));
+                    }
+                }
+                let names: std::collections::BTreeSet<_> =
+                    expected.keys().chain(actual.keys()).collect();
+                for name in names {
+                    let wanted = expected.get(name).cloned().unwrap_or_default();
+                    let values: Vec<_> = received
+                        .headers
+                        .get_all(name.as_str())
+                        .iter()
+                        .map(|value| {
+                            String::from_utf8(value.as_bytes().to_vec())
+                                .expect("synthetic ASCII header")
+                        })
+                        .collect();
+                    let present = received.headers.contains_key(name.as_str());
+                    if values != wanted || (wanted.is_empty() && present) {
+                        mismatches.push(serde_json::json!({"header":name,"expected":wanted,"received":values,"present":present}));
+                    }
+                }
+            }
+            writeln!(
+                std::io::stdout().lock(),
+                "V3N5_ORACLE {}",
+                serde_json::json!({
+                    "case":observed.name,"violations":mismatches,"passed":mismatches.is_empty()
+                })
+            )
+            .expect("write receiver verdict");
+            if !mismatches.is_empty() {
+                failures.push((observed.name.clone(), mismatches));
+            }
+        }
+        assert!(failures.is_empty(), "V3N5_OMISSION: {failures:?}");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn request_headers_omit_absent_ids_on_all_send_paths() {
+        let _ua = xai_grok_test_support::EnvGuard::set("APEX_UA", "false");
+        let observations = v3n5_capture_cases(Some(V3n5Group::Absent)).await;
+        assert_eq!(observations.len(), 10);
+        v3n5_assert_candidate_headers(&observations);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn request_headers_omit_explicit_empty_values_on_all_send_paths() {
+        let _ua = xai_grok_test_support::EnvGuard::set("APEX_UA", "false");
+        let observations = v3n5_capture_cases(Some(V3n5Group::ExplicitEmpty)).await;
+        assert_eq!(observations.len(), 9);
+        v3n5_assert_candidate_headers(&observations);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn empty_model_override_is_omitted_without_rewriting_the_body() {
+        let _ua = xai_grok_test_support::EnvGuard::set("APEX_UA", "false");
+        let observations = v3n5_capture_cases(Some(V3n5Group::EmptyModel)).await;
+        assert_eq!(observations.len(), 12);
+        v3n5_assert_candidate_headers(&observations);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn request_headers_preserve_nonempty_values_and_wire_bodies() {
+        let _ua = xai_grok_test_support::EnvGuard::set("APEX_UA", "false");
+        let observations = v3n5_capture_cases(Some(V3n5Group::Preserve)).await;
+        assert_eq!(observations.len(), 63);
+        v3n5_assert_candidate_headers(&observations);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn auxiliary_collect_omits_absent_ids_on_responses_and_messages() {
+        let _ua = xai_grok_test_support::EnvGuard::set("APEX_UA", "false");
+        let observations = v3n5_capture_cases(Some(V3n5Group::Auxiliary)).await;
+        assert_eq!(observations.len(), 3);
+        v3n5_assert_candidate_headers(&observations);
+    }
+
+    // Frozen from passive egress on 2fcd97294a23, before either production hunk changed.
+    const V3N5_PARENT_BODIES: &[&str] = &[
+        r####"{"model":"gpt-5.6-sol","messages":[{"role":"system","content":"v3n5 fixed system"},{"role":"user","content":"v3n5 fixed user history"}],"max_tokens":128,"tools":[{"type":"function","function":{"name":"v3n5_lookup","description":"Fixed local test tool","parameters":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"],"additionalProperties":false}}}]}"####,
+        r####"{"model":"","messages":[{"role":"system","content":"v3n5 fixed system"},{"role":"user","content":"v3n5 fixed user history"}],"max_tokens":128,"tools":[{"type":"function","function":{"name":"v3n5_lookup","description":"Fixed local test tool","parameters":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"],"additionalProperties":false}}}]}"####,
+        r####"{"model":"gpt-5.6-sol","messages":[{"role":"system","content":"v3n5 fixed system"},{"role":"user","content":"v3n5 fixed user history"}],"max_tokens":128,"tools":[{"type":"function","function":{"name":"v3n5_lookup","description":"Fixed local test tool","parameters":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"],"additionalProperties":false}}}],"stream":true,"stream_options":{"include_usage":true}}"####,
+        r####"{"model":"","messages":[{"role":"system","content":"v3n5 fixed system"},{"role":"user","content":"v3n5 fixed user history"}],"max_tokens":128,"tools":[{"type":"function","function":{"name":"v3n5_lookup","description":"Fixed local test tool","parameters":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"],"additionalProperties":false}}}],"stream":true,"stream_options":{"include_usage":true}}"####,
+        r####"{"include":["reasoning.encrypted_content","no_inline_citations"],"input":[{"type":"message","role":"system","content":"v3n5 fixed system"},{"type":"message","role":"developer","content":[{"type":"input_text","text":"<multi_agent_mode>Multi-agent mode: explicit_request_only — subagents may be spawned only when the user explicitly requests.</multi_agent_mode>"}]},{"type":"message","role":"user","content":"v3n5 fixed user history"}],"max_output_tokens":128,"model":"gpt-5.6-sol","reasoning":{"summary":"concise"},"store":false,"tools":[{"type":"function","name":"v3n5_lookup","parameters":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"],"additionalProperties":false},"description":"Fixed local test tool"}]}"####,
+        r####"{"include":["reasoning.encrypted_content","no_inline_citations"],"input":[{"type":"message","role":"system","content":"v3n5 fixed system"},{"type":"message","role":"developer","content":[{"type":"input_text","text":"<multi_agent_mode>Multi-agent mode: explicit_request_only — subagents may be spawned only when the user explicitly requests.</multi_agent_mode>"}]},{"type":"message","role":"user","content":"v3n5 fixed user history"}],"max_output_tokens":128,"model":"gpt-5.6-sol","prompt_cache_key":"","reasoning":{"summary":"concise"},"store":false,"tools":[{"type":"function","name":"v3n5_lookup","parameters":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"],"additionalProperties":false},"description":"Fixed local test tool"}]}"####,
+        r####"{"include":["reasoning.encrypted_content","no_inline_citations"],"input":[{"type":"message","role":"system","content":"v3n5 fixed system"},{"type":"message","role":"developer","content":[{"type":"input_text","text":"<multi_agent_mode>Multi-agent mode: explicit_request_only — subagents may be spawned only when the user explicitly requests.</multi_agent_mode>"}]},{"type":"message","role":"user","content":"v3n5 fixed user history"}],"max_output_tokens":128,"model":"gpt-5.6-sol","prompt_cache_key":"v3n5-conv","reasoning":{"summary":"concise"},"store":false,"tools":[{"type":"function","name":"v3n5_lookup","parameters":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"],"additionalProperties":false},"description":"Fixed local test tool"}]}"####,
+        r####"{"include":["reasoning.encrypted_content","no_inline_citations"],"input":[{"type":"message","role":"system","content":"v3n5 fixed system"},{"type":"message","role":"developer","content":[{"type":"input_text","text":"<multi_agent_mode>Multi-agent mode: explicit_request_only — subagents may be spawned only when the user explicitly requests.</multi_agent_mode>"}]},{"type":"message","role":"user","content":"v3n5 fixed user history"}],"max_output_tokens":128,"model":"","reasoning":{"summary":"concise"},"store":false,"tools":[{"type":"function","name":"v3n5_lookup","parameters":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"],"additionalProperties":false},"description":"Fixed local test tool"}]}"####,
+        r####"{"include":["reasoning.encrypted_content","no_inline_citations"],"input":[{"type":"message","role":"system","content":"v3n5 fixed system"},{"type":"message","role":"developer","content":[{"type":"input_text","text":"<multi_agent_mode>Multi-agent mode: explicit_request_only — subagents may be spawned only when the user explicitly requests.</multi_agent_mode>"}]},{"type":"message","role":"user","content":"v3n5 fixed user history"}],"max_output_tokens":128,"model":"gpt-5.6-sol","reasoning":{"summary":"concise"},"store":false,"stream":true,"tools":[{"type":"function","name":"v3n5_lookup","parameters":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"],"additionalProperties":false},"description":"Fixed local test tool"}]}"####,
+        r####"{"include":["reasoning.encrypted_content","no_inline_citations"],"input":[{"type":"message","role":"system","content":"v3n5 fixed system"},{"type":"message","role":"developer","content":[{"type":"input_text","text":"<multi_agent_mode>Multi-agent mode: explicit_request_only — subagents may be spawned only when the user explicitly requests.</multi_agent_mode>"}]},{"type":"message","role":"user","content":"v3n5 fixed user history"}],"max_output_tokens":128,"model":"gpt-5.6-sol","prompt_cache_key":"","reasoning":{"summary":"concise"},"store":false,"stream":true,"tools":[{"type":"function","name":"v3n5_lookup","parameters":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"],"additionalProperties":false},"description":"Fixed local test tool"}]}"####,
+        r####"{"include":["reasoning.encrypted_content","no_inline_citations"],"input":[{"type":"message","role":"system","content":"v3n5 fixed system"},{"type":"message","role":"developer","content":[{"type":"input_text","text":"<multi_agent_mode>Multi-agent mode: explicit_request_only — subagents may be spawned only when the user explicitly requests.</multi_agent_mode>"}]},{"type":"message","role":"user","content":"v3n5 fixed user history"}],"max_output_tokens":128,"model":"gpt-5.6-sol","prompt_cache_key":"v3n5-conv","reasoning":{"summary":"concise"},"store":false,"stream":true,"tools":[{"type":"function","name":"v3n5_lookup","parameters":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"],"additionalProperties":false},"description":"Fixed local test tool"}]}"####,
+        r####"{"include":["reasoning.encrypted_content","no_inline_citations"],"input":[{"type":"message","role":"system","content":"v3n5 fixed system"},{"type":"message","role":"developer","content":[{"type":"input_text","text":"<multi_agent_mode>Multi-agent mode: explicit_request_only — subagents may be spawned only when the user explicitly requests.</multi_agent_mode>"}]},{"type":"message","role":"user","content":"v3n5 fixed user history"}],"max_output_tokens":128,"model":"","reasoning":{"summary":"concise"},"store":false,"stream":true,"tools":[{"type":"function","name":"v3n5_lookup","parameters":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"],"additionalProperties":false},"description":"Fixed local test tool"}]}"####,
+        r####"{"include":["reasoning.encrypted_content"],"input":[{"type":"message","role":"developer","content":[{"type":"input_text","text":"<multi_agent_mode>explicit_request_only</multi_agent_mode>"}]},{"type":"message","role":"user","content":"v3n5 fixed user history"},{"type":"compaction_trigger"}],"instructions":"v3n5 fixed compaction instructions","max_output_tokens":20000,"model":"gpt-5.6-sol","parallel_tool_calls":true,"prompt_cache_key":"v3n5-cache-affinity","reasoning":{"summary":"concise"},"store":false,"stream":true,"tools":[{"type":"function","name":"v3n5_lookup","parameters":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"],"additionalProperties":false},"description":"Fixed local test tool"}],"tool_choice":"auto"}"####,
+        r####"{"model":"claude-opus-5","messages":[{"role":"user","content":[{"type":"text","text":"v3n5 fixed user history","cache_control":{"type":"ephemeral"}}]}],"max_tokens":128,"system":[{"type":"text","text":"v3n5 fixed system","cache_control":{"type":"ephemeral","ttl":"1h"}}],"tools":[{"name":"v3n5_lookup","description":"Fixed local test tool","input_schema":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"],"additionalProperties":false}}],"metadata":{"user_id":"v3n5-metadata-user"}}"####,
+        r####"{"model":"claude-opus-5","messages":[{"role":"user","content":[{"type":"text","text":"v3n5 fixed user history","cache_control":{"type":"ephemeral"}}]}],"max_tokens":128,"system":[{"type":"text","text":"v3n5 fixed system","cache_control":{"type":"ephemeral","ttl":"1h"}}],"tools":[{"name":"v3n5_lookup","description":"Fixed local test tool","input_schema":{"type":"object","properties":{"key":{"type":"string"}},"required":["key"],"additionalProperties":false}}],"stream":true,"metadata":{"user_id":"v3n5-metadata-user"}}"####,
+    ];
+
+    const V3N5_PARENT_HEADERS: &[&str] = &[
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["373"],"content-type":["application/json"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":[""],"x-grok-session-id":[""]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["373"],"content-type":["application/json"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":[""],"x-grok-session-id":[""],"x-grok-transient-retry":[""],"x-grok-turn-idx":[""]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["373"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["373"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["373"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":[""],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["373"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":[""],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["373"],"content-type":["application/json"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["373"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-configured-conv",""],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["373"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-configured-conv","v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["362"],"content-type":["application/json"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-model-override":[""],"x-grok-req-id":[""],"x-grok-session-id":[""]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["427"],"content-type":["application/json"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":[""],"x-grok-session-id":[""]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["427"],"content-type":["application/json"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":[""],"x-grok-session-id":[""],"x-grok-transient-retry":[""],"x-grok-turn-idx":[""]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["427"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["427"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["427"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":[""],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["427"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":[""],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["427"],"content-type":["application/json"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["427"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-configured-conv",""],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["427"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-configured-conv","v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["416"],"content-type":["application/json"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-model-override":[""],"x-grok-req-id":[""],"x-grok-session-id":[""]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["737"],"content-type":["application/json"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":[""],"x-grok-session-id":[""]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["759"],"content-type":["application/json"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":[""],"x-grok-session-id":[""],"x-grok-transient-retry":[""],"x-grok-turn-idx":[""]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["768"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["759"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["768"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":[""],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["768"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":[""],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["768"],"content-type":["application/json"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["737"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-configured-conv",""],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["768"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-configured-conv","v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["726"],"content-type":["application/json"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-model-override":[""],"x-grok-req-id":[""],"x-grok-session-id":[""]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["751"],"content-type":["application/json"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":[""],"x-grok-session-id":[""]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["773"],"content-type":["application/json"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":[""],"x-grok-session-id":[""],"x-grok-transient-retry":[""],"x-grok-turn-idx":[""]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["782"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["773"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["782"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":[""],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["782"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":[""],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["782"],"content-type":["application/json"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["751"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-configured-conv",""],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["782"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-configured-conv","v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["740"],"content-type":["application/json"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-model-override":[""],"x-grok-req-id":[""],"x-grok-session-id":[""]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["750"],"content-type":["application/json"],"x-codex-beta-features":["remote_compaction_v2"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":[""],"x-grok-session-id":[""]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["750"],"content-type":["application/json"],"x-codex-beta-features":["remote_compaction_v2"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":[""],"x-grok-session-id":[""],"x-grok-transient-retry":[""],"x-grok-turn-idx":[""]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["750"],"content-type":["application/json"],"x-codex-beta-features":["remote_compaction_v2"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["750"],"content-type":["application/json"],"x-codex-beta-features":["remote_compaction_v2"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["750"],"content-type":["application/json"],"x-codex-beta-features":["remote_compaction_v2"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":[""],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["750"],"content-type":["application/json"],"x-codex-beta-features":["remote_compaction_v2"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":[""],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["750"],"content-type":["application/json"],"x-codex-beta-features":["remote_compaction_v2"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["750"],"content-type":["application/json"],"x-codex-beta-features":["remote_compaction_v2"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-configured-conv",""],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["750"],"content-type":["application/json"],"x-codex-beta-features":["remote_compaction_v2"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-configured-conv","v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["506"],"content-type":["application/json"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":[""],"x-grok-session-id":[""]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["506"],"content-type":["application/json"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":[""],"x-grok-session-id":[""],"x-grok-transient-retry":[""],"x-grok-turn-idx":[""]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["506"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["506"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["506"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":[""],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["506"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":[""],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["506"],"content-type":["application/json"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["506"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-configured-conv",""],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["506"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-configured-conv","v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"content-length":["506"],"content-type":["application/json"],"x-api-key":["v3n5-synthetic-credential"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":[""],"x-grok-session-id":[""]}"####,
+        r####"{"accept":["*/*"],"content-length":["506"],"content-type":["application/json"],"x-api-key":["v3n5-synthetic-credential"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":[""],"x-grok-session-id":[""],"x-grok-transient-retry":[""],"x-grok-turn-idx":[""]}"####,
+        r####"{"accept":["*/*"],"content-length":["506"],"content-type":["application/json"],"x-api-key":["v3n5-synthetic-credential"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"content-length":["506"],"content-type":["application/json"],"x-api-key":["v3n5-synthetic-credential"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"content-length":["506"],"content-type":["application/json"],"x-api-key":["v3n5-synthetic-credential"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":[""],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"content-length":["506"],"content-type":["application/json"],"x-api-key":["v3n5-synthetic-credential"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":[""],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"content-length":["506"],"content-type":["application/json"],"x-api-key":["v3n5-synthetic-credential"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"content-length":["506"],"content-type":["application/json"],"x-api-key":["v3n5-synthetic-credential"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-configured-conv",""],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"content-length":["506"],"content-type":["application/json"],"x-api-key":["v3n5-synthetic-credential"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-configured-conv","v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["520"],"content-type":["application/json"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":[""],"x-grok-session-id":[""]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["520"],"content-type":["application/json"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":[""],"x-grok-session-id":[""],"x-grok-transient-retry":[""],"x-grok-turn-idx":[""]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["520"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["520"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["520"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":[""],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["520"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":[""],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["520"],"content-type":["application/json"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["520"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-configured-conv",""],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["520"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-configured-conv","v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"content-length":["520"],"content-type":["application/json"],"x-api-key":["v3n5-synthetic-credential"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":[""],"x-grok-session-id":[""]}"####,
+        r####"{"accept":["text/event-stream"],"content-length":["520"],"content-type":["application/json"],"x-api-key":["v3n5-synthetic-credential"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":[""],"x-grok-session-id":[""],"x-grok-transient-retry":[""],"x-grok-turn-idx":[""]}"####,
+        r####"{"accept":["text/event-stream"],"content-length":["520"],"content-type":["application/json"],"x-api-key":["v3n5-synthetic-credential"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"content-length":["520"],"content-type":["application/json"],"x-api-key":["v3n5-synthetic-credential"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"content-length":["520"],"content-type":["application/json"],"x-api-key":["v3n5-synthetic-credential"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":[""],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"content-length":["520"],"content-type":["application/json"],"x-api-key":["v3n5-synthetic-credential"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":[""],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"content-length":["520"],"content-type":["application/json"],"x-api-key":["v3n5-synthetic-credential"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"content-length":["520"],"content-type":["application/json"],"x-api-key":["v3n5-synthetic-credential"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-configured-conv",""],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"content-length":["520"],"content-type":["application/json"],"x-api-key":["v3n5-synthetic-credential"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-configured-conv","v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["text/event-stream"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["750"],"content-type":["application/json"],"x-codex-beta-features":["remote_compaction_v2"],"x-grok-agent-id":[""],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":[""],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":[""],"x-grok-session-id":["v3n5-session"]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["768"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-client-version":[""],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["768"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":[""],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["768"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-group-id":[""],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["768"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["","v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["768"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["","v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["768"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-mixed-empty":[""],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["","v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["768"],"content-type":["application/json"],"traceparent":["00-11111111111111111111111111111111-2222222222222222-01"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-empty-only":[""],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-sibling":["first","","second"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"],"x-v3n5-control":["injected-control"],"x-v3n5-empty-control":[""]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["768"],"content-type":["application/json"],"traceparent":["00-11111111111111111111111111111111-2222222222222222-01"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["v3n5-identifier"],"x-grok-client-version":["v3n5-version"],"x-grok-conv-group-id":["v3n5-group"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-configured-deployment","v3n5-request-deployment"],"x-grok-extra":["v3n5-extra"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-configured-user","v3n5-request-user"],"x-v3n5-control":["configured-control","injected-control"],"x-v3n5-empty-control":[""]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["768"],"content-type":["application/json"],"traceparent":["00-11111111111111111111111111111111-2222222222222222-01"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-client-version":["v3n5-version"],"x-grok-conv-group-id":["v3n5-group"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-configured-deployment","v3n5-request-deployment"],"x-grok-extra":["v3n5-extra"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-configured-user","v3n5-request-user"],"x-v3n5-control":["configured-control","injected-control"],"x-v3n5-empty-control":[""]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["768"],"content-type":["application/json"],"traceparent":["00-11111111111111111111111111111111-2222222222222222-01"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":[""],"x-grok-client-version":["v3n5-version"],"x-grok-conv-group-id":["v3n5-group"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-configured-deployment","v3n5-request-deployment"],"x-grok-extra":["v3n5-extra"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-configured-user","v3n5-request-user"],"x-v3n5-control":["configured-control","injected-control"],"x-v3n5-empty-control":[""]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["506"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-client-version":[""],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["506"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":[""],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["506"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-group-id":[""],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["506"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["","v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["506"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["","v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["506"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-mixed-empty":[""],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["","v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["506"],"content-type":["application/json"],"traceparent":["00-11111111111111111111111111111111-2222222222222222-01"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-empty-only":[""],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-sibling":["first","","second"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"],"x-v3n5-control":["injected-control"],"x-v3n5-empty-control":[""]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["506"],"content-type":["application/json"],"traceparent":["00-11111111111111111111111111111111-2222222222222222-01"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["v3n5-identifier"],"x-grok-client-version":["v3n5-version"],"x-grok-conv-group-id":["v3n5-group"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-configured-deployment","v3n5-request-deployment"],"x-grok-extra":["v3n5-extra"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-configured-user","v3n5-request-user"],"x-v3n5-control":["configured-control","injected-control"],"x-v3n5-empty-control":[""]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["506"],"content-type":["application/json"],"traceparent":["00-11111111111111111111111111111111-2222222222222222-01"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-client-version":["v3n5-version"],"x-grok-conv-group-id":["v3n5-group"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-configured-deployment","v3n5-request-deployment"],"x-grok-extra":["v3n5-extra"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-configured-user","v3n5-request-user"],"x-v3n5-control":["configured-control","injected-control"],"x-v3n5-empty-control":[""]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["506"],"content-type":["application/json"],"traceparent":["00-11111111111111111111111111111111-2222222222222222-01"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":[""],"x-grok-client-version":["v3n5-version"],"x-grok-conv-group-id":["v3n5-group"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-configured-deployment","v3n5-request-deployment"],"x-grok-extra":["v3n5-extra"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-configured-user","v3n5-request-user"],"x-v3n5-control":["configured-control","injected-control"],"x-v3n5-empty-control":[""]}"####,
+        r####"{"accept":["*/*"],"content-length":["506"],"content-type":["application/json"],"x-api-key":["v3n5-synthetic-credential"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-client-version":[""],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"content-length":["506"],"content-type":["application/json"],"x-api-key":["v3n5-synthetic-credential"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":[""],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"content-length":["506"],"content-type":["application/json"],"x-api-key":["v3n5-synthetic-credential"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-group-id":[""],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"content-length":["506"],"content-type":["application/json"],"x-api-key":["v3n5-synthetic-credential"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["","v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"content-length":["506"],"content-type":["application/json"],"x-api-key":["v3n5-synthetic-credential"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["","v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"content-length":["506"],"content-type":["application/json"],"x-api-key":["v3n5-synthetic-credential"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-mixed-empty":[""],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["","v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"content-length":["506"],"content-type":["application/json"],"traceparent":["00-11111111111111111111111111111111-2222222222222222-01"],"x-api-key":["v3n5-synthetic-credential"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-empty-only":[""],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-sibling":["first","","second"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"],"x-v3n5-control":["injected-control"],"x-v3n5-empty-control":[""]}"####,
+        r####"{"accept":["*/*"],"content-length":["506"],"content-type":["application/json"],"traceparent":["00-11111111111111111111111111111111-2222222222222222-01"],"x-api-key":["v3n5-synthetic-credential"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["v3n5-identifier"],"x-grok-client-version":["v3n5-version"],"x-grok-conv-group-id":["v3n5-group"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-configured-deployment","v3n5-request-deployment"],"x-grok-extra":["v3n5-extra"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-configured-user","v3n5-request-user"],"x-v3n5-control":["configured-control","injected-control"],"x-v3n5-empty-control":[""]}"####,
+        r####"{"accept":["*/*"],"content-length":["506"],"content-type":["application/json"],"traceparent":["00-11111111111111111111111111111111-2222222222222222-01"],"x-api-key":["v3n5-synthetic-credential"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-client-version":["v3n5-version"],"x-grok-conv-group-id":["v3n5-group"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-configured-deployment","v3n5-request-deployment"],"x-grok-extra":["v3n5-extra"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-configured-user","v3n5-request-user"],"x-v3n5-control":["configured-control","injected-control"],"x-v3n5-empty-control":[""]}"####,
+        r####"{"accept":["*/*"],"content-length":["506"],"content-type":["application/json"],"traceparent":["00-11111111111111111111111111111111-2222222222222222-01"],"x-api-key":["v3n5-synthetic-credential"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":[""],"x-grok-client-version":["v3n5-version"],"x-grok-conv-group-id":["v3n5-group"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-configured-deployment","v3n5-request-deployment"],"x-grok-extra":["v3n5-extra"],"x-grok-model-override":["claude-opus-5"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-configured-user","v3n5-request-user"],"x-v3n5-control":["configured-control","injected-control"],"x-v3n5-empty-control":[""]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["373"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-client-version":[""],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["373"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":[""],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["373"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-group-id":[""],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["373"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["","v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["373"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["","v3n5-request-user"]}"####,
+        r####"{"accept":["*/*"],"authorization":["Bearer v3n5-synthetic-credential"],"content-length":["373"],"content-type":["application/json"],"x-grok-agent-id":["v3n5-agent"],"x-grok-client-identifier":["grok-shell"],"x-grok-conv-id":["v3n5-conv"],"x-grok-deployment-id":["v3n5-request-deployment"],"x-grok-mixed-empty":[""],"x-grok-model-override":["gpt-5.6-sol"],"x-grok-req-id":["","v3n5-request"],"x-grok-session-id":["v3n5-session"],"x-grok-transient-retry":["3"],"x-grok-turn-idx":["0"],"x-grok-user-id":["v3n5-request-user"]}"####,
+    ];
+
+    const V3N5_PARENT_CASES: &[(&str, usize, usize)] = &[
+        ("Absent/Chat/Bearer/none", 0, 0),
+        ("ExplicitEmpty/Chat/Bearer/all-empty", 0, 1),
+        ("Preserve/Chat/Bearer/populated", 0, 2),
+        ("Preserve/Chat/Bearer/x-grok-conv-id", 0, 3),
+        ("Preserve/Chat/Bearer/x-grok-req-id", 0, 4),
+        ("Preserve/Chat/Bearer/x-grok-session-id", 0, 5),
+        ("Preserve/Chat/Bearer/x-grok-agent-id", 0, 6),
+        ("Preserve/Chat/Bearer/configured-only", 0, 7),
+        ("Preserve/Chat/Bearer/configured-and-request", 0, 8),
+        ("EmptyModel/Chat/Bearer/empty-request-model", 1, 9),
+        ("Absent/ChatStream/Bearer/none", 2, 10),
+        ("ExplicitEmpty/ChatStream/Bearer/all-empty", 2, 11),
+        ("Preserve/ChatStream/Bearer/populated", 2, 12),
+        ("Preserve/ChatStream/Bearer/x-grok-conv-id", 2, 13),
+        ("Preserve/ChatStream/Bearer/x-grok-req-id", 2, 14),
+        ("Preserve/ChatStream/Bearer/x-grok-session-id", 2, 15),
+        ("Preserve/ChatStream/Bearer/x-grok-agent-id", 2, 16),
+        ("Preserve/ChatStream/Bearer/configured-only", 2, 17),
+        ("Preserve/ChatStream/Bearer/configured-and-request", 2, 18),
+        ("EmptyModel/ChatStream/Bearer/empty-request-model", 3, 19),
+        ("Absent/Responses/Bearer/none", 4, 20),
+        ("ExplicitEmpty/Responses/Bearer/all-empty", 5, 21),
+        ("Preserve/Responses/Bearer/populated", 6, 22),
+        ("Preserve/Responses/Bearer/x-grok-conv-id", 5, 23),
+        ("Preserve/Responses/Bearer/x-grok-req-id", 6, 24),
+        ("Preserve/Responses/Bearer/x-grok-session-id", 6, 25),
+        ("Preserve/Responses/Bearer/x-grok-agent-id", 6, 26),
+        ("Preserve/Responses/Bearer/configured-only", 4, 27),
+        ("Preserve/Responses/Bearer/configured-and-request", 6, 28),
+        ("EmptyModel/Responses/Bearer/empty-request-model", 7, 29),
+        ("Absent/ResponsesStream/Bearer/none", 8, 30),
+        ("ExplicitEmpty/ResponsesStream/Bearer/all-empty", 9, 31),
+        ("Preserve/ResponsesStream/Bearer/populated", 10, 32),
+        ("Preserve/ResponsesStream/Bearer/x-grok-conv-id", 9, 33),
+        ("Preserve/ResponsesStream/Bearer/x-grok-req-id", 10, 34),
+        ("Preserve/ResponsesStream/Bearer/x-grok-session-id", 10, 35),
+        ("Preserve/ResponsesStream/Bearer/x-grok-agent-id", 10, 36),
+        ("Preserve/ResponsesStream/Bearer/configured-only", 8, 37),
+        (
+            "Preserve/ResponsesStream/Bearer/configured-and-request",
+            10,
+            38,
+        ),
+        (
+            "EmptyModel/ResponsesStream/Bearer/empty-request-model",
+            11,
+            39,
+        ),
+        ("Absent/RemoteV2/Bearer/none", 12, 40),
+        ("ExplicitEmpty/RemoteV2/Bearer/all-empty", 12, 41),
+        ("Preserve/RemoteV2/Bearer/populated", 12, 42),
+        ("Preserve/RemoteV2/Bearer/x-grok-conv-id", 12, 43),
+        ("Preserve/RemoteV2/Bearer/x-grok-req-id", 12, 44),
+        ("Preserve/RemoteV2/Bearer/x-grok-session-id", 12, 45),
+        ("Preserve/RemoteV2/Bearer/x-grok-agent-id", 12, 46),
+        ("Preserve/RemoteV2/Bearer/configured-only", 12, 47),
+        ("Preserve/RemoteV2/Bearer/configured-and-request", 12, 48),
+        ("Absent/Messages/Bearer/none", 13, 49),
+        ("ExplicitEmpty/Messages/Bearer/all-empty", 13, 50),
+        ("Preserve/Messages/Bearer/populated", 13, 51),
+        ("Preserve/Messages/Bearer/x-grok-conv-id", 13, 52),
+        ("Preserve/Messages/Bearer/x-grok-req-id", 13, 53),
+        ("Preserve/Messages/Bearer/x-grok-session-id", 13, 54),
+        ("Preserve/Messages/Bearer/x-grok-agent-id", 13, 55),
+        ("Preserve/Messages/Bearer/configured-only", 13, 56),
+        ("Preserve/Messages/Bearer/configured-and-request", 13, 57),
+        ("EmptyModel/Messages/Bearer/empty-request-model", 13, 49),
+        ("Absent/Messages/XApiKey/none", 13, 58),
+        ("ExplicitEmpty/Messages/XApiKey/all-empty", 13, 59),
+        ("Preserve/Messages/XApiKey/populated", 13, 60),
+        ("Preserve/Messages/XApiKey/x-grok-conv-id", 13, 61),
+        ("Preserve/Messages/XApiKey/x-grok-req-id", 13, 62),
+        ("Preserve/Messages/XApiKey/x-grok-session-id", 13, 63),
+        ("Preserve/Messages/XApiKey/x-grok-agent-id", 13, 64),
+        ("Preserve/Messages/XApiKey/configured-only", 13, 65),
+        ("Preserve/Messages/XApiKey/configured-and-request", 13, 66),
+        ("EmptyModel/Messages/XApiKey/empty-request-model", 13, 58),
+        ("Absent/MessagesStream/Bearer/none", 14, 67),
+        ("ExplicitEmpty/MessagesStream/Bearer/all-empty", 14, 68),
+        ("Preserve/MessagesStream/Bearer/populated", 14, 69),
+        ("Preserve/MessagesStream/Bearer/x-grok-conv-id", 14, 70),
+        ("Preserve/MessagesStream/Bearer/x-grok-req-id", 14, 71),
+        ("Preserve/MessagesStream/Bearer/x-grok-session-id", 14, 72),
+        ("Preserve/MessagesStream/Bearer/x-grok-agent-id", 14, 73),
+        ("Preserve/MessagesStream/Bearer/configured-only", 14, 74),
+        (
+            "Preserve/MessagesStream/Bearer/configured-and-request",
+            14,
+            75,
+        ),
+        (
+            "EmptyModel/MessagesStream/Bearer/empty-request-model",
+            14,
+            67,
+        ),
+        ("Absent/MessagesStream/XApiKey/none", 14, 76),
+        ("ExplicitEmpty/MessagesStream/XApiKey/all-empty", 14, 77),
+        ("Preserve/MessagesStream/XApiKey/populated", 14, 78),
+        ("Preserve/MessagesStream/XApiKey/x-grok-conv-id", 14, 79),
+        ("Preserve/MessagesStream/XApiKey/x-grok-req-id", 14, 80),
+        ("Preserve/MessagesStream/XApiKey/x-grok-session-id", 14, 81),
+        ("Preserve/MessagesStream/XApiKey/x-grok-agent-id", 14, 82),
+        ("Preserve/MessagesStream/XApiKey/configured-only", 14, 83),
+        (
+            "Preserve/MessagesStream/XApiKey/configured-and-request",
+            14,
+            84,
+        ),
+        (
+            "EmptyModel/MessagesStream/XApiKey/empty-request-model",
+            14,
+            76,
+        ),
+        ("Absent/RemoteV2/Bearer/session-only", 12, 85),
+        (
+            "Auxiliary/CollectResponses/Bearer/from-items-id-free",
+            8,
+            30,
+        ),
+        (
+            "Auxiliary/CollectMessages/Bearer/from-items-id-free",
+            14,
+            67,
+        ),
+        (
+            "Auxiliary/CollectMessages/XApiKey/from-items-id-free",
+            14,
+            76,
+        ),
+        ("Defaults/Responses/Bearer/version", 6, 86),
+        ("Defaults/Responses/Bearer/identifier", 6, 87),
+        ("Defaults/Responses/Bearer/group", 6, 88),
+        ("Defaults/Responses/Bearer/deployment", 6, 89),
+        ("Defaults/Responses/Bearer/user", 6, 90),
+        ("Defaults/Responses/Bearer/extra", 6, 91),
+        ("Injected/Responses/Bearer/two-survivors-and-empty", 6, 92),
+        ("Identity/Responses/Bearer/populated", 6, 93),
+        ("Identity/Responses/Bearer/identifier-none", 6, 94),
+        ("Identity/Responses/Bearer/identifier-empty", 6, 95),
+        ("Defaults/Messages/Bearer/version", 13, 96),
+        ("Defaults/Messages/Bearer/identifier", 13, 97),
+        ("Defaults/Messages/Bearer/group", 13, 98),
+        ("Defaults/Messages/Bearer/deployment", 13, 99),
+        ("Defaults/Messages/Bearer/user", 13, 100),
+        ("Defaults/Messages/Bearer/extra", 13, 101),
+        ("Injected/Messages/Bearer/two-survivors-and-empty", 13, 102),
+        ("Identity/Messages/Bearer/populated", 13, 103),
+        ("Identity/Messages/Bearer/identifier-none", 13, 104),
+        ("Identity/Messages/Bearer/identifier-empty", 13, 105),
+        ("Defaults/Messages/XApiKey/version", 13, 106),
+        ("Defaults/Messages/XApiKey/identifier", 13, 107),
+        ("Defaults/Messages/XApiKey/group", 13, 108),
+        ("Defaults/Messages/XApiKey/deployment", 13, 109),
+        ("Defaults/Messages/XApiKey/user", 13, 110),
+        ("Defaults/Messages/XApiKey/extra", 13, 111),
+        ("Injected/Messages/XApiKey/two-survivors-and-empty", 13, 112),
+        ("Identity/Messages/XApiKey/populated", 13, 113),
+        ("Identity/Messages/XApiKey/identifier-none", 13, 114),
+        ("Identity/Messages/XApiKey/identifier-empty", 13, 115),
+        ("Defaults/Chat/Bearer/version", 0, 116),
+        ("Defaults/Chat/Bearer/identifier", 0, 117),
+        ("Defaults/Chat/Bearer/group", 0, 118),
+        ("Defaults/Chat/Bearer/deployment", 0, 119),
+        ("Defaults/Chat/Bearer/user", 0, 120),
+        ("Defaults/Chat/Bearer/extra", 0, 121),
+    ];
+
+    fn v3n5_fixed_headers(headers: &HeaderMap) -> std::collections::BTreeMap<String, Vec<String>> {
+        let mut values = v3n5_header_values(headers);
+        // Exact controls retain x-grok-*, authorization/x-api-key, content-type, accept,
+        // beta headers and all other default/injected names, including empty non-x-grok values.
+        // Host and User-Agent are checked exactly at receipt against the listener/configuration.
+        values.remove("host");
+        values.remove("user-agent");
+        // Reqwest compression features change this header; compare it within each test below.
+        values.remove("accept-encoding");
+        values
+    }
+
+    fn v3n5_parent_indexes(name: &str) -> (usize, usize) {
+        V3N5_PARENT_CASES
+            .iter()
+            .find_map(|&(case, body, headers)| (case == name).then_some((body, headers)))
+            .expect("fixed input has frozen parent controls")
+    }
+
+    fn v3n5_parent_headers(index: usize) -> std::collections::BTreeMap<String, Vec<String>> {
+        serde_json::from_str(V3N5_PARENT_HEADERS[index]).expect("frozen parent multimap")
+    }
+
+    fn v3n5_nonempty_grok_values(
+        mut headers: std::collections::BTreeMap<String, Vec<String>>,
+    ) -> std::collections::BTreeMap<String, Vec<String>> {
+        headers.retain(|name, values| {
+            if name.starts_with("x-grok-") {
+                values.retain(|value| !value.is_empty());
+            }
+            !values.is_empty()
+        });
+        headers
+    }
+
+    fn v3n5_assert_parent_preservation(observations: &[V3n5Observed]) {
+        let mut accept_encoding = None;
+        for observed in observations {
+            if observed.expected_completion == V3n5Completion::InvalidModel {
+                continue;
+            }
+            let received = &observed.received[0];
+            let values: Vec<_> = received
+                .headers
+                .get_all("accept-encoding")
+                .iter()
+                .map(HeaderValue::as_bytes)
+                .collect();
+            if let Some(expected) = &accept_encoding {
+                assert_eq!(
+                    &values, expected,
+                    "V3N5_TRANSPORT_PRESERVATION: {}",
+                    observed.name
+                );
+            } else {
+                accept_encoding = Some(values);
+            }
+            let (body_index, header_index) = v3n5_parent_indexes(&observed.name);
+            assert_eq!(
+                received.body.as_ref(),
+                V3N5_PARENT_BODIES[body_index].as_bytes(),
+                "V3N5_BODY_PRESERVATION: {}",
+                observed.name
+            );
+            // Parent empty x-grok values are observations, not a candidate preservation contract.
+            assert_eq!(
+                v3n5_nonempty_grok_values(v3n5_fixed_headers(&received.headers)),
+                v3n5_nonempty_grok_values(v3n5_parent_headers(header_index)),
+                "V3N5_NONEMPTY_PRESERVATION: {}",
+                observed.name
+            );
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum V3n5Path {
+        Chat,
+        ChatStream,
+        Responses,
+        ResponsesStream,
+        RemoteV2,
+        Messages,
+        MessagesStream,
+        CollectResponses,
+        CollectMessages,
+    }
+
+    impl V3n5Path {
+        fn backend(self) -> ApiBackend {
+            match self {
+                Self::Chat | Self::ChatStream => ApiBackend::ChatCompletions,
+                Self::Responses
+                | Self::ResponsesStream
+                | Self::RemoteV2
+                | Self::CollectResponses => ApiBackend::Responses,
+                Self::Messages | Self::MessagesStream | Self::CollectMessages => {
+                    ApiBackend::Messages
+                }
+            }
+        }
+
+        fn path(self) -> &'static str {
+            match self.backend() {
+                ApiBackend::ChatCompletions => "/v1/chat/completions",
+                ApiBackend::Responses => "/v1/responses",
+                ApiBackend::Messages => "/v1/messages",
+                ApiBackend::GenerateContent => unreachable!("no V3n5Path maps to GenerateContent"),
+            }
+        }
+
+        fn streaming(self) -> bool {
+            !matches!(self, Self::Chat | Self::Responses | Self::Messages)
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum V3n5Group {
+        Absent,
+        ExplicitEmpty,
+        EmptyModel,
+        Preserve,
+        Auxiliary,
+        Defaults,
+        Injected,
+        Identity,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum V3n5Completion {
+        Success,
+        InvalidModel,
+    }
+
+    struct V3n5Case {
+        name: String,
+        group: V3n5Group,
+        path: V3n5Path,
+        config: SamplerConfig,
+        request: ConversationRequest,
+        completion: V3n5Completion,
+    }
+
+    const V3N5_HEADER_NAMES: [&str; 8] = [
+        "x-grok-conv-id",
+        "x-grok-req-id",
+        "x-grok-session-id",
+        "x-grok-agent-id",
+        "x-grok-turn-idx",
+        "x-grok-transient-retry",
+        "x-grok-deployment-id",
+        "x-grok-user-id",
+    ];
+    const V3N5_IDS: [&str; 8] = [
+        "v3n5-conv",
+        "v3n5-request",
+        "v3n5-session",
+        "v3n5-agent",
+        "0",
+        "3",
+        "v3n5-request-deployment",
+        "v3n5-request-user",
+    ];
+
+    fn v3n5_set_ids(request: &mut ConversationRequest, values: [Option<&str>; 8]) {
+        let [conv, req, session, agent, turn, retry, deployment, user] =
+            values.map(|v| v.map(str::to_owned));
+        request.x_grok_conv_id = conv;
+        request.x_grok_req_id = req;
+        request.x_grok_session_id = session;
+        request.x_grok_agent_id = agent;
+        request.x_grok_turn_idx = turn;
+        request.x_grok_transient_retry = retry;
+        request.x_grok_deployment_id = deployment;
+        request.x_grok_user_id = user;
+    }
+
+    fn v3n5_case(group: V3n5Group, label: &str, path: V3n5Path, auth: AuthScheme) -> V3n5Case {
+        let model = if path.backend() == ApiBackend::Messages {
+            "claude-opus-5"
+        } else {
+            "gpt-5.6-sol"
+        };
+        let mut request = ConversationRequest::from_items(vec![
+            xai_grok_sampling_types::ConversationItem::system("v3n5 fixed system"),
+            xai_grok_sampling_types::ConversationItem::user("v3n5 fixed user history"),
+        ]);
+        request.model = Some(model.to_owned());
+        request.max_output_tokens = Some(if path == V3n5Path::RemoteV2 {
+            20_000
+        } else {
+            128
+        });
+        request.user_id = Some("v3n5-metadata-user".to_owned());
+        request.cache_ttl = Some("1h".to_owned());
+        request.tools = vec![xai_grok_sampling_types::ToolSpec {
+            name: "v3n5_lookup".to_owned(),
+            description: Some("Fixed local test tool".to_owned()),
+            parameters: serde_json::json!({"type":"object","properties":{"key":{"type":"string"}},"required":["key"],"additionalProperties":false}),
+            exposure: xai_grok_sampling_types::ToolExposure::default(),
+        }];
+        if path == V3n5Path::RemoteV2 {
+            request.prompt_cache_key = Some("v3n5-cache-affinity".to_owned());
+        }
+        V3n5Case {
+            name: format!("{group:?}/{path:?}/{auth:?}/{label}"),
+            group,
+            path,
+            request,
+            completion: V3n5Completion::Success,
+            config: SamplerConfig {
+                model: model.to_owned(),
+                api_backend: path.backend(),
+                auth_scheme: auth,
+                api_key: Some("v3n5-synthetic-credential".to_owned()),
+                origin_client: Some(OriginClientInfo {
+                    product: "v3n5-test".to_owned(),
+                    version: Some("1".to_owned()),
+                }),
+                model_family: (path == V3n5Path::RemoteV2).then(|| "codex".to_owned()),
+                extra_response_includes: vec!["no_inline_citations".to_owned()],
+                ..minimal_config()
+            },
+        }
+    }
+
+    #[derive(Debug)]
+    struct V3n5Injector {
+        empty_siblings: bool,
+    }
+
+    impl crate::config::HeaderInjector for V3n5Injector {
+        fn inject(&self, headers: &mut HeaderMap) {
+            if self.empty_siblings {
+                headers.append("x-grok-sibling", HeaderValue::from_static(""));
+                headers.append("x-grok-sibling", HeaderValue::from_static("second"));
+                headers.append("x-grok-empty-only", HeaderValue::from_static(""));
+            }
+            headers.append(
+                "traceparent",
+                HeaderValue::from_static("00-11111111111111111111111111111111-2222222222222222-01"),
+            );
+            headers.append(
+                "x-v3n5-control",
+                HeaderValue::from_static("injected-control"),
+            );
+            headers.append("x-v3n5-empty-control", HeaderValue::from_static(""));
+        }
+    }
+
+    fn v3n5_cases() -> Vec<V3n5Case> {
+        use V3n5Group::*;
+        use V3n5Path::*;
+        let mut cases = Vec::new();
+        let senders = [
+            Chat,
+            ChatStream,
+            Responses,
+            ResponsesStream,
+            RemoteV2,
+            Messages,
+            MessagesStream,
+        ];
+        for path in senders {
+            let schemes: &[AuthScheme] = if path.backend() == ApiBackend::Messages {
+                &[AuthScheme::Bearer, AuthScheme::XApiKey]
+            } else {
+                &[AuthScheme::Bearer]
+            };
+            for &auth in schemes {
+                cases.push(v3n5_case(Absent, "none", path, auth));
+                let mut empty = v3n5_case(ExplicitEmpty, "all-empty", path, auth);
+                v3n5_set_ids(&mut empty.request, [Some(""); 8]);
+                cases.push(empty);
+                let mut populated = v3n5_case(Preserve, "populated", path, auth);
+                v3n5_set_ids(&mut populated.request, V3N5_IDS.map(Some));
+                cases.push(populated);
+                for field in 0..4 {
+                    let mut mixed = v3n5_case(Preserve, V3N5_HEADER_NAMES[field], path, auth);
+                    let mut values = V3N5_IDS.map(Some);
+                    values[field] = Some("");
+                    v3n5_set_ids(&mut mixed.request, values);
+                    cases.push(mixed);
+                }
+                for label in ["configured-only", "configured-and-request"] {
+                    let mut defaults = v3n5_case(Preserve, label, path, auth);
+                    v3n5_set_ids(&mut defaults.request, V3N5_IDS.map(Some));
+                    if label == "configured-only" {
+                        defaults.request.x_grok_conv_id = None;
+                    }
+                    defaults.config.extra_headers.insert(
+                        "X-Grok-Conv-Id".to_owned(),
+                        "v3n5-configured-conv".to_owned(),
+                    );
+                    cases.push(defaults);
+                }
+                if path != RemoteV2 {
+                    let mut empty_model = v3n5_case(EmptyModel, "empty-request-model", path, auth);
+                    empty_model.request.model = Some(String::new());
+                    // The APEX Responses gate rejects explicit empty models before HTTP.
+                    if path.backend() == ApiBackend::Responses {
+                        empty_model.completion = V3n5Completion::InvalidModel;
+                    }
+                    cases.push(empty_model);
+                    if path.backend() == ApiBackend::Messages {
+                        let mut invalid =
+                            v3n5_case(EmptyModel, "invalid-default-model", path, auth);
+                        invalid.request.model = Some(String::new());
+                        invalid.config.model.clear();
+                        invalid.completion = V3n5Completion::InvalidModel;
+                        cases.push(invalid);
+                    }
+                }
+            }
+        }
+        let mut remote = v3n5_case(Absent, "session-only", RemoteV2, AuthScheme::Bearer);
+        remote.request.x_grok_session_id = Some(V3N5_IDS[2].to_owned());
+        cases.push(remote);
+        for (path, auth) in [
+            (CollectResponses, AuthScheme::Bearer),
+            (CollectMessages, AuthScheme::Bearer),
+            (CollectMessages, AuthScheme::XApiKey),
+        ] {
+            cases.push(v3n5_case(Auxiliary, "from-items-id-free", path, auth));
+        }
+        for (path, auth) in [
+            (Responses, AuthScheme::Bearer),
+            (Messages, AuthScheme::Bearer),
+            (Messages, AuthScheme::XApiKey),
+            (Chat, AuthScheme::Bearer),
+        ] {
+            for field in [
+                "version",
+                "identifier",
+                "group",
+                "deployment",
+                "user",
+                "extra",
+            ] {
+                let mut case = v3n5_case(Defaults, field, path, auth);
+                v3n5_set_ids(&mut case.request, V3N5_IDS.map(Some));
+                match field {
+                    "version" => case.config.client_version = Some(String::new()),
+                    "identifier" => case.config.client_identifier = Some(String::new()),
+                    "group" => case.config.conversation_group_id = Some(String::new().into()),
+                    "deployment" => case.config.deployment_id = Some(String::new()),
+                    "user" => case.config.user_id = Some(String::new()),
+                    "extra" => {
+                        case.config
+                            .extra_headers
+                            .insert("X-GrOk-Mixed-Empty".to_owned(), String::new());
+                        case.config
+                            .extra_headers
+                            .insert("X-gRoK-Req-ID".to_owned(), String::new());
+                    }
+                    _ => unreachable!(),
+                }
+                cases.push(case);
+            }
+            if path == Chat {
+                continue;
+            }
+            let mut injected = v3n5_case(Injected, "two-survivors-and-empty", path, auth);
+            v3n5_set_ids(&mut injected.request, V3N5_IDS.map(Some));
+            injected
+                .config
+                .extra_headers
+                .insert("X-GrOk-Sibling".to_owned(), "first".to_owned());
+            injected.config.header_injector = Some(Arc::new(V3n5Injector {
+                empty_siblings: true,
+            }));
+            cases.push(injected);
+            for label in ["populated", "identifier-none", "identifier-empty"] {
+                let mut case = v3n5_case(Identity, label, path, auth);
+                v3n5_set_ids(&mut case.request, V3N5_IDS.map(Some));
+                case.config.client_version = Some("v3n5-version".to_owned());
+                case.config.client_identifier = match label {
+                    "identifier-none" => None,
+                    "identifier-empty" => Some(String::new()),
+                    _ => Some("v3n5-identifier".to_owned()),
+                };
+                case.config.conversation_group_id = Some("v3n5-group".to_owned().into());
+                case.config.deployment_id = Some("v3n5-configured-deployment".to_owned());
+                case.config.user_id = Some("v3n5-configured-user".to_owned());
+                case.config
+                    .extra_headers
+                    .insert("X-GrOk-Extra".to_owned(), "v3n5-extra".to_owned());
+                case.config
+                    .extra_headers
+                    .insert("x-v3n5-control".to_owned(), "configured-control".to_owned());
+                case.config.header_injector = Some(Arc::new(V3n5Injector {
+                    empty_siblings: false,
+                }));
+                cases.push(case);
+            }
+        }
+        cases
+    }
+
+    fn v3n5_success_reply(path: V3n5Path) -> (&'static str, String) {
+        let message = serde_json::json!({
+            "id":"msg-v3n5","type":"message","role":"assistant","model":"claude-opus-5",
+            "content":[{"type":"text","text":"v3n5-ok"}],"stop_reason":"end_turn",
+            "stop_sequence":null,"usage":{"input_tokens":5,"output_tokens":3}
+        });
+        let output = serde_json::json!({
+            "type":"message","id":"msg-v3n5","status":"completed","role":"assistant",
+            "content":[{"type":"output_text","text":"v3n5-ok","annotations":[],"logprobs":[]}]
+        });
+        let response = serde_json::json!({
+            "id":"resp-v3n5","object":"response","created_at":0,"model":"gpt-5.6-sol",
+            "status":"completed","output":[output.clone()],
+            "usage":{"input_tokens":5,"input_tokens_details":{"cached_tokens":0},"output_tokens":3,
+                     "output_tokens_details":{"reasoning_tokens":0},"total_tokens":8}
+        });
+        if !path.streaming() {
+            let body = match path.backend() {
+                ApiBackend::ChatCompletions => serde_json::json!({
+                    "id":"chat-v3n5","object":"chat.completion","created":0,"model":"gpt-5.6-sol",
+                    "choices":[{"index":0,"message":{"role":"assistant","content":"v3n5-ok"},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}
+                }),
+                ApiBackend::Responses => response,
+                ApiBackend::Messages => message,
+                ApiBackend::GenerateContent => unreachable!("no V3n5Path maps to GenerateContent"),
+            };
+            return ("application/json", body.to_string());
+        }
+        let events = if path == V3n5Path::RemoteV2 {
+            vec![
+                serde_json::json!({"type":"response.output_item.done","sequence_number":0,"output_index":0,
+                    "item":{"type":"compaction","encrypted_content":"v3n5-opaque"}}),
+                serde_json::json!({"type":"response.completed","sequence_number":1,
+                    "response":{"id":"resp-v3n5","usage":{"input_tokens":5,"output_tokens":3}}}),
+            ]
+        } else {
+            match path.backend() {
+                ApiBackend::ChatCompletions => vec![serde_json::json!({
+                    "id":"chat-v3n5","object":"chat.completion.chunk","created":0,"model":"gpt-5.6-sol",
+                    "choices":[{"index":0,"delta":{"role":"assistant","content":"v3n5-ok"},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}
+                })],
+                ApiBackend::Responses => {
+                    let mut started = response.clone();
+                    started["status"] = serde_json::json!("in_progress");
+                    started["output"] = serde_json::json!([]);
+                    vec![
+                        serde_json::json!({"type":"response.created","sequence_number":0,"response":started}),
+                        serde_json::json!({"type":"response.output_item.added","sequence_number":1,"output_index":0,
+                            "item":{"type":"message","id":"msg-v3n5","status":"in_progress","role":"assistant","content":[]}}),
+                        serde_json::json!({"type":"response.content_part.added","sequence_number":2,"item_id":"msg-v3n5","output_index":0,"content_index":0,
+                            "part":{"type":"output_text","text":"","annotations":[],"logprobs":[]}}),
+                        serde_json::json!({"type":"response.output_text.delta","sequence_number":3,"item_id":"msg-v3n5","output_index":0,"content_index":0,"delta":"v3n5-ok","logprobs":[]}),
+                        serde_json::json!({"type":"response.output_text.done","sequence_number":4,"item_id":"msg-v3n5","output_index":0,"content_index":0,"text":"v3n5-ok","logprobs":[]}),
+                        serde_json::json!({"type":"response.content_part.done","sequence_number":5,"item_id":"msg-v3n5","output_index":0,"content_index":0,"part":output["content"][0].clone()}),
+                        serde_json::json!({"type":"response.output_item.done","sequence_number":6,"output_index":0,"item":output}),
+                        serde_json::json!({"type":"response.completed","sequence_number":7,"response":response}),
+                    ]
+                }
+                ApiBackend::Messages => {
+                    let mut started = message;
+                    started["content"] = serde_json::json!([]);
+                    started["stop_reason"] = serde_json::Value::Null;
+                    vec![
+                        serde_json::json!({"type":"message_start","message":started}),
+                        serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                        serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"v3n5-ok"}}),
+                        serde_json::json!({"type":"content_block_stop","index":0}),
+                        serde_json::json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":3}}),
+                        serde_json::json!({"type":"message_stop"}),
+                    ]
+                }
+                ApiBackend::GenerateContent => unreachable!("no V3n5Path maps to GenerateContent"),
+            }
+        };
+        let mut body = String::new();
+        for event in events {
+            body.push_str(&format!("data: {event}\n\n"));
+        }
+        if path.backend() == ApiBackend::ChatCompletions {
+            body.push_str("data: [DONE]\n\n");
+        }
+        ("text/event-stream", body)
+    }
+
+    fn v3n5_responses_wrapper(request: &ConversationRequest) -> CreateResponseWrapper {
+        CreateResponseWrapper {
+            inner: request.into(),
+            x_grok_conv_id: request.x_grok_conv_id.clone(),
+            x_grok_req_id: request.x_grok_req_id.clone(),
+            x_grok_session_id: request.x_grok_session_id.clone(),
+            x_grok_agent_id: request.x_grok_agent_id.clone(),
+            x_grok_turn_idx: request.x_grok_turn_idx.clone(),
+            x_grok_transient_retry: request.x_grok_transient_retry.clone(),
+            x_grok_deployment_id: request.x_grok_deployment_id.clone(),
+            x_grok_user_id: request.x_grok_user_id.clone(),
+            ..Default::default()
+        }
+    }
+
+    fn v3n5_messages_wrapper(request: &ConversationRequest) -> MessagesRequestWrapper {
+        MessagesRequestWrapper {
+            inner: build_messages_request(request),
+            x_grok_conv_id: request.x_grok_conv_id.clone(),
+            x_grok_req_id: request.x_grok_req_id.clone(),
+            x_grok_session_id: request.x_grok_session_id.clone(),
+            x_grok_agent_id: request.x_grok_agent_id.clone(),
+            x_grok_turn_idx: request.x_grok_turn_idx.clone(),
+            x_grok_transient_retry: request.x_grok_transient_retry.clone(),
+            x_grok_deployment_id: request.x_grok_deployment_id.clone(),
+            x_grok_user_id: request.x_grok_user_id.clone(),
+            ..Default::default()
+        }
+    }
+
+    async fn v3n5_send(
+        client: &SamplingClient,
+        case: &V3n5Case,
+    ) -> std::result::Result<serde_json::Value, String> {
+        use V3n5Path::*;
+        let mut text = String::new();
+        let mut terminal = false;
+        match case.path {
+            Chat => {
+                let response = client
+                    .chat_completion(case.request.clone().into())
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let value = serde_json::to_value(response).map_err(|e| e.to_string())?;
+                return Ok(
+                    serde_json::json!({"text":value["choices"][0]["message"]["content"], "terminal":value["choices"][0]["finish_reason"] == "stop"}),
+                );
+            }
+            ChatStream => {
+                let (mut stream, _) = client
+                    .chat_completion_stream(case.request.clone().into())
+                    .await
+                    .map_err(|e| e.to_string())?;
+                while let Some(chunk) = stream.next().await {
+                    for choice in chunk.map_err(|e| e.to_string())?.choices {
+                        if let Some(part) = choice.delta.content {
+                            text.push_str(&part);
+                        }
+                        terminal |= choice.finish_reason
+                            == Some(xai_grok_sampling_types::FinishReason::Stop);
+                    }
+                }
+            }
+            Responses => {
+                let response = client
+                    .create_response(
+                        v3n5_responses_wrapper(&case.request),
+                        &mut DAnchorState::default(),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let value = serde_json::to_value(response).map_err(|e| e.to_string())?;
+                return Ok(
+                    serde_json::json!({"text":value["output"][0]["content"][0]["text"], "terminal":value["status"] == "completed"}),
+                );
+            }
+            ResponsesStream => {
+                let (mut stream, _, _) = client
+                    .create_response_stream(
+                        v3n5_responses_wrapper(&case.request),
+                        &mut DAnchorState::default(),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                while let Some(event) = stream.next().await {
+                    match event.map_err(|e| e.to_string())? {
+                        ResponsesStreamItem::Event(
+                            rs::ResponseStreamEvent::ResponseOutputTextDelta(delta),
+                        ) => text.push_str(&delta.delta),
+                        ResponsesStreamItem::Event(rs::ResponseStreamEvent::ResponseCompleted(
+                            done,
+                        )) => {
+                            terminal = serde_json::to_value(done.response)
+                                .map_err(|e| e.to_string())?["status"]
+                                == "completed";
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            RemoteV2 => {
+                let response = client
+                    .compact_codex_conversation_v2(
+                        case.request.clone(),
+                        "v3n5 fixed compaction instructions",
+                        true,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let request = ConversationRequest::from_items(vec![response.compaction_item]);
+                let replay = request.raw_responses_input_replacements(
+                    xai_grok_sampling_types::ResponsesReplayDialect::Codex,
+                );
+                return Ok(
+                    serde_json::json!({"response_id":response.response_id,"compaction":replay.first().map(|item| &item.value),"total_tokens":response.usage.map(|usage| usage.total_tokens)}),
+                );
+            }
+            Messages => {
+                let response = client
+                    .create_message(v3n5_messages_wrapper(&case.request))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let value = serde_json::to_value(response).map_err(|e| e.to_string())?;
+                return Ok(
+                    serde_json::json!({"text":value["content"][0]["text"], "terminal":value["stop_reason"] == "end_turn"}),
+                );
+            }
+            MessagesStream => {
+                let (mut stream, _) = client
+                    .create_message_stream(v3n5_messages_wrapper(&case.request))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let mut end_turn = false;
+                while let Some(event) = stream.next().await {
+                    match event.map_err(|e| e.to_string())? {
+                        messages::MessageStreamEvent::ContentBlockDelta {
+                            delta: messages::StreamDelta::TextDelta { text: part },
+                            ..
+                        } => text.push_str(&part),
+                        messages::MessageStreamEvent::MessageDelta { delta, .. } => {
+                            end_turn = serde_json::to_value(delta).map_err(|e| e.to_string())?["stop_reason"]
+                                == "end_turn";
+                        }
+                        messages::MessageStreamEvent::MessageStop => terminal = true,
+                        _ => {}
+                    }
+                }
+                terminal &= end_turn;
+            }
+            CollectResponses | CollectMessages => {
+                let response = client
+                    .conversation_collect(case.request.clone())
+                    .await
+                    .map_err(|e| e.to_string())?;
+                text = response.assistant_text();
+                terminal = response.stop_reason == Some(xai_grok_sampling_types::StopReason::Stop);
+            }
+        }
+        Ok(serde_json::json!({"text":text,"terminal":terminal}))
+    }
+
+    #[derive(Debug)]
+    struct V3n5Received {
+        method: String,
+        path: String,
+        headers: HeaderMap,
+        body: Bytes,
+    }
+
+    #[derive(Debug)]
+    struct V3n5Observed {
+        name: String,
+        group: V3n5Group,
+        path: V3n5Path,
+        expected_completion: V3n5Completion,
+        expected_host: String,
+        expected_ua: String,
+        completion: std::result::Result<serde_json::Value, String>,
+        received: Vec<V3n5Received>,
+        request_count: usize,
+        dropped_captures: usize,
+        server_joined: bool,
+    }
+
+    fn v3n5_header_values(headers: &HeaderMap) -> std::collections::BTreeMap<String, Vec<String>> {
+        headers
+            .keys()
+            .map(|name| {
+                let values = headers
+                    .get_all(name)
+                    .iter()
+                    .map(|value| {
+                        String::from_utf8(value.as_bytes().to_vec())
+                            .expect("synthetic ASCII headers")
+                    })
+                    .collect();
+                (name.as_str().to_owned(), values)
+            })
+            .collect()
+    }
+
+    async fn v3n5_exchange(case: &V3n5Case) -> std::result::Result<V3n5Observed, String> {
+        use futures_util::FutureExt;
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Duration;
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| e.to_string())?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let mut config = case.config.clone();
+        config.base_url = format!("http://{addr}/v1");
+        let expected_ua = user_agent_string_for(
+            config
+                .origin_client
+                .as_ref()
+                .ok_or("missing fixed test origin")?,
+        );
+        let client = SamplingClient::new(config).map_err(|e| e.to_string())?;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let count = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let handler_count = count.clone();
+        let handler_dropped = dropped.clone();
+        let (content_type, reply) = v3n5_success_reply(case.path);
+        let app = Router::new().route(
+            case.path.path(),
+            post(
+                move |method: axum::http::Method,
+                      uri: axum::http::Uri,
+                      headers: HeaderMap,
+                      body: Bytes| {
+                    let tx = tx.clone();
+                    let count = handler_count.clone();
+                    let dropped = handler_dropped.clone();
+                    let reply = reply.clone();
+                    async move {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        let received = V3n5Received {
+                            method: method.to_string(),
+                            path: uri.to_string(),
+                            headers,
+                            body,
+                        };
+                        if tx.try_send(received).is_err() {
+                            dropped.fetch_add(1, Ordering::SeqCst);
+                        }
+                        ([("content-type", content_type)], reply)
+                    }
+                },
+            ),
+        );
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let mut server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = stop_rx.await;
+                })
+                .await
+        });
+        let completion = match tokio::time::timeout(
+            Duration::from_secs(15),
+            std::panic::AssertUnwindSafe(v3n5_send(&client, case)).catch_unwind(),
+        )
+        .await
+        {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err("client panicked".to_owned()),
+            Err(_) => Err("client completion deadline".to_owned()),
+        };
+        let _ = stop_tx.send(());
+        let server_joined = match tokio::time::timeout(Duration::from_secs(5), &mut server).await {
+            Ok(Ok(Ok(()))) => true,
+            Ok(_) => false,
+            Err(_) => {
+                server.abort();
+                let _ = server.await;
+                false
+            }
+        };
+        let mut received = Vec::new();
+        while let Ok(request) = rx.try_recv() {
+            received.push(request);
+        }
+        Ok(V3n5Observed {
+            name: case.name.clone(),
+            group: case.group,
+            path: case.path,
+            expected_completion: case.completion,
+            expected_host: addr.to_string(),
+            expected_ua,
+            completion,
+            received,
+            request_count: count.load(Ordering::SeqCst),
+            dropped_captures: dropped.load(Ordering::SeqCst),
+            server_joined,
+        })
+    }
+
+    async fn v3n5_capture_cases(group: Option<V3n5Group>) -> Vec<V3n5Observed> {
+        use std::io::Write;
+        let mut observations = Vec::new();
+        let mut setup_errors = Vec::new();
+        for case in v3n5_cases()
+            .into_iter()
+            .filter(|case| group.is_none_or(|group| case.group == group))
+        {
+            match v3n5_exchange(&case).await {
+                Ok(observed) => {
+                    let requests: Vec<_> = observed.received.iter().map(|request| serde_json::json!({
+                        "method":request.method,"path":request.path,"headers":v3n5_header_values(&request.headers),
+                        "raw_body":String::from_utf8(request.body.to_vec()).expect("synthetic JSON body")
+                    })).collect();
+                    // Direct stdout keeps passive evidence visible under libtest's default capture.
+                    writeln!(std::io::stdout().lock(), "V3N5_CAPTURE {}", serde_json::json!({
+                        "case":observed.name,"group":format!("{:?}",observed.group),"sender":format!("{:?}",observed.path),
+                        "expected_completion":format!("{:?}",observed.expected_completion),"completion":observed.completion,
+                        "request_count":observed.request_count,"dropped_captures":observed.dropped_captures,
+                        "server_joined":observed.server_joined,"requests":requests
+                    })).expect("write synthetic capture evidence");
+                    observations.push(observed);
+                }
+                Err(error) => setup_errors.push(format!("{}: {error}", case.name)),
+            }
+        }
+        assert!(
+            setup_errors.is_empty(),
+            "V3N5_SETUP_FAILURE: {setup_errors:?}"
+        );
+        for observed in &observations {
+            assert!(
+                observed.server_joined && observed.dropped_captures == 0,
+                "V3N5_SETUP_FAILURE: {observed:?}"
+            );
+            match observed.expected_completion {
+                V3n5Completion::InvalidModel => {
+                    assert_eq!(
+                        observed.request_count, 0,
+                        "invalid model must not submit: {}",
+                        observed.name
+                    );
+                    let error = observed
+                        .completion
+                        .as_ref()
+                        .expect_err("invalid model must be rejected");
+                    assert_eq!(
+                        error,
+                        "request validation failed: messages request is missing required field 'model' (non-retryable, local)",
+                        "wrong validation failure"
+                    );
+                }
+                V3n5Completion::Success => {
+                    assert_eq!(
+                        observed.request_count, 1,
+                        "V3N5_SETUP_FAILURE: {}",
+                        observed.name
+                    );
+                    assert_eq!(
+                        observed.received.len(),
+                        1,
+                        "V3N5_SETUP_FAILURE: {}",
+                        observed.name
+                    );
+                    let result = observed
+                        .completion
+                        .as_ref()
+                        .expect("successful client completion before any header assertion");
+                    if observed.path == V3n5Path::RemoteV2 {
+                        assert_eq!(result["response_id"], "resp-v3n5");
+                        assert_eq!(result["compaction"]["encrypted_content"], "v3n5-opaque");
+                        assert_eq!(result["total_tokens"], 8);
+                    } else {
+                        assert_eq!(
+                            result,
+                            &serde_json::json!({"text":"v3n5-ok","terminal":true}),
+                            "V3N5_SETUP_FAILURE: {}",
+                            observed.name
+                        );
+                    }
+                    let received = &observed.received[0];
+                    assert_eq!(
+                        (&*received.method, &*received.path),
+                        ("POST", observed.path.path())
+                    );
+                    assert_eq!(
+                        received
+                            .headers
+                            .get_all("host")
+                            .iter()
+                            .map(HeaderValue::as_bytes)
+                            .collect::<Vec<_>>(),
+                        vec![observed.expected_host.as_bytes()]
+                    );
+                    assert_eq!(
+                        received
+                            .headers
+                            .get_all(USER_AGENT)
+                            .iter()
+                            .map(HeaderValue::as_bytes)
+                            .collect::<Vec<_>>(),
+                        vec![observed.expected_ua.as_bytes()]
+                    );
+                }
+            }
+        }
+        observations
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn v3n5_parent_transport_controls() {
+        let _ua = xai_grok_test_support::EnvGuard::set("APEX_UA", "false");
+        let observations = v3n5_capture_cases(None).await;
+        assert_eq!(observations.len(), 133);
+        v3n5_assert_parent_preservation(&observations);
+    }
 
     /// Provenance: hyper-grok-build@45e984f3 — packages/ai/xai-grok-sampler/src/pi_messages.rs :: decode_done_unknown_and_crlf_multidata_payload (re-expressed; row 8 on the Anthropic SSE framing: the eventsource adapter the messages decode loop uses below delivers CRLF-terminated and multi-`data:` events intact, and `[DONE]` arrives as a data payload — the loop's clean-end condition is `data == "[DONE]"` in this file; unknown event TYPES are the serde-level R1 half, sampling-types)
     #[tokio::test]
@@ -3801,8 +9199,8 @@ mod tests {
         let mut body = serde_json::json!({ "tools": [{ "type": "function" }] });
         splice_extra_tool_entries(&mut body, vec![serde_json::json!({ "type": "web_search" })]);
         assert_eq!(
-            body["tools"],
-            serde_json::json!([{ "type": "function" }, { "type": "web_search" }])
+            body.get("tools"),
+            Some(&serde_json::json!([{ "type": "function" }, { "type": "web_search" }]))
         );
     }
 
@@ -3810,14 +9208,365 @@ mod tests {
     fn splice_extra_tool_entries_creates_tools_array_when_absent() {
         let mut body = serde_json::json!({});
         splice_extra_tool_entries(&mut body, vec![serde_json::json!({ "type": "web_search" })]);
-        assert_eq!(body["tools"], serde_json::json!([{ "type": "web_search" }]));
+        assert_eq!(
+            body.get("tools"),
+            Some(&serde_json::json!([{ "type": "web_search" }]))
+        );
     }
 
     #[test]
     fn splice_extra_tool_entries_noop_when_empty() {
         let mut body = serde_json::json!({ "tools": [{ "type": "function" }] });
         splice_extra_tool_entries(&mut body, vec![]);
-        assert_eq!(body["tools"], serde_json::json!([{ "type": "function" }]));
+        assert_eq!(
+            body.get("tools"),
+            Some(&serde_json::json!([{ "type": "function" }]))
+        );
+    }
+
+    #[test]
+    fn admitted_route_declaration_leads_the_typed_tools_array() {
+        let hosted = [
+            xai_grok_sampling_types::HostedTool::WebSearch { options: None },
+            xai_grok_sampling_types::HostedTool::XSearch { options: None },
+        ];
+        let admitted_route = xai_grok_sampling_types::SearchAdmission {
+            supports_search_tool: true,
+            has_searchable_tools: true,
+        };
+        let entries =
+            xai_grok_sampling_types::extra_tool_entries_for_route(&hosted, Some(admitted_route));
+        let tool_types = |body: &serde_json::Value| {
+            body["tools"]
+                .as_array()
+                .map(|tools| {
+                    tools
+                        .iter()
+                        .map(|t| t["type"].as_str().unwrap_or_default().to_owned())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+
+        // The serialized body carries no typed `tools`: the splice creates the array, and the
+        // declaration leads the top-level array outright.
+        let mut untyped = serde_json::json!({ "model": "gpt-5.6-sol" });
+        splice_extra_tool_entries(&mut untyped, entries.clone());
+        assert_eq!(
+            tool_types(&untyped),
+            ["tool_search", "web_search", "x_search"],
+            "with no typed tools the declaration is tools[0]"
+        );
+
+        // The serialized body carries typed function tools: the declaration is hoisted ahead of
+        // every one of them, and the hosted entries still append behind it in the request's order.
+        let mut typed = serde_json::json!({ "tools": [{ "type": "function" }] });
+        splice_extra_tool_entries(&mut typed, entries);
+        assert_eq!(
+            tool_types(&typed),
+            ["tool_search", "function", "web_search", "x_search"],
+            "the declaration is tools[0] even where the typed body already declared a tool"
+        );
+    }
+
+    /// The blast-radius twin, at the body level: every un-admitted route must splice exactly what
+    /// [`xai_grok_sampling_types::extra_tool_entries`] splices today, byte for byte, and a route
+    /// with nothing to splice must leave the body's key set untouched (no empty `tools` array).
+    #[test]
+    fn unadmitted_route_splices_the_same_bytes_as_today() {
+        let hosted = [
+            xai_grok_sampling_types::HostedTool::WebSearch { options: None },
+            xai_grok_sampling_types::HostedTool::XSearch { options: None },
+        ];
+        let typed_body = || serde_json::json!({ "tools": [{ "type": "function" }] });
+        let today = xai_grok_sampling_types::extra_tool_entries(&hosted);
+        for decline in [
+            None,
+            Some(xai_grok_sampling_types::SearchAdmission {
+                supports_search_tool: false,
+                has_searchable_tools: false,
+            }),
+            Some(xai_grok_sampling_types::SearchAdmission {
+                supports_search_tool: true,
+                has_searchable_tools: false,
+            }),
+            Some(xai_grok_sampling_types::SearchAdmission {
+                supports_search_tool: false,
+                has_searchable_tools: true,
+            }),
+        ] {
+            let mut routed = typed_body();
+            splice_extra_tool_entries(
+                &mut routed,
+                xai_grok_sampling_types::extra_tool_entries_for_route(&hosted, decline),
+            );
+            let mut current = typed_body();
+            splice_extra_tool_entries(&mut current, today.clone());
+            assert_eq!(
+                serde_json::to_string(&routed).expect("body serializes"),
+                serde_json::to_string(&current).expect("body serializes"),
+                "an un-admitted route must not move one byte of the body: {decline:?}"
+            );
+        }
+
+        let mut no_additions = serde_json::json!({ "model": "gpt-5.6-sol" });
+        splice_extra_tool_entries(
+            &mut no_additions,
+            xai_grok_sampling_types::extra_tool_entries_for_route(&[], None),
+        );
+        assert!(
+            no_additions.get("tools").is_none(),
+            "nothing to splice must not create a tools array"
+        );
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // apex-waj.35 requirement 4 — the admission rides the REQUEST.
+    //
+    // The two tests above pin the producer and the splice. They cannot see what
+    // these tests were written for: a request whose `search_admission` says
+    // "admitted" still went out with no declaration, because all three
+    // Responses-wire body sites in this file called the admission-less
+    // `extra_tool_entries`. So every assertion below starts from a
+    // `ConversationRequest` and ends at the serialized body, one per site:
+    // `codex_compaction_request_body`, `conversation_responses` and
+    // `conversation_stream_responses` (the last two through a real axum
+    // listener, so the assertion is on the bytes that leave the crate).
+    // ─────────────────────────────────────────────────────────────────────────
+
+    /// A request that declares a function tool, carries a hosted tool, and rides
+    /// an admitted route — the shape a live `supports_search_tool` row produces.
+    fn route_request(
+        admission: Option<xai_grok_sampling_types::SearchAdmission>,
+    ) -> ConversationRequest {
+        ConversationRequest {
+            items: vec![xai_grok_sampling_types::ConversationItem::user("hi")],
+            tools: vec![xai_grok_sampling_types::ToolSpec {
+                name: "read_file".to_owned(),
+                description: Some("Read a file".to_owned()),
+                parameters: serde_json::json!({"type": "object"}),
+                exposure: xai_grok_sampling_types::ToolExposure::default(),
+            }],
+            hosted_tools: vec![xai_grok_sampling_types::HostedTool::WebSearch { options: None }],
+            search_admission: admission,
+            model: Some("gpt-5.6-sol".to_owned()),
+            ..Default::default()
+        }
+    }
+
+    const ADMITTED: xai_grok_sampling_types::SearchAdmission =
+        xai_grok_sampling_types::SearchAdmission {
+            supports_search_tool: true,
+            has_searchable_tools: true,
+        };
+
+    /// The declaration types in the final top-level `tools` array, in wire order.
+    fn wire_tool_types(body: &serde_json::Value) -> Vec<String> {
+        body["tools"]
+            .as_array()
+            .map(|tools| {
+                tools
+                    .iter()
+                    .map(|t| t["type"].as_str().unwrap_or_default().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Site 1 of 3: `codex_compaction_request_body`.
+    #[test]
+    fn admitted_route_sends_the_declaration_on_the_codex_compaction_body() {
+        let client = codex_compaction_body_test_client();
+        let body = client
+            .codex_compaction_request_body(
+                &route_request(Some(ADMITTED)),
+                "",
+                /* include_compaction_trigger */ true,
+                &mut DAnchorState::default(),
+            )
+            .expect("compaction body builds");
+        assert_eq!(
+            wire_tool_types(&body),
+            ["tool_search", "function", "web_search"],
+            "the admitted route must lead the top-level tools array with the declaration"
+        );
+        assert_eq!(
+            body["tools"][0]["execution"],
+            serde_json::json!("client"),
+            "ruling D5: the execution value that reaches the wire is `client`"
+        );
+    }
+
+    /// A `SamplingClient` on a local listener that answers one responses request
+    /// and hands back the body it received.
+    async fn spawn_capture_client(
+        streaming: bool,
+    ) -> (
+        SamplingClient,
+        oneshot::Receiver<Bytes>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (body_tx, body_rx) = oneshot::channel();
+        let body_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(body_tx)));
+        let app = Router::new().route(
+            "/v1/responses",
+            post(move |body: Bytes| {
+                let body_tx = body_tx.clone();
+                async move {
+                    let _ = body_tx.lock().unwrap().take().unwrap().send(body);
+                    if streaming {
+                        axum::response::Response::builder()
+                            .header("content-type", "text/event-stream")
+                            .body(axum::body::Body::from("data: [DONE]\n\n"))
+                            .unwrap()
+                    } else {
+                        axum::response::Response::builder()
+                            .header("content-type", "application/json")
+                            .body(axum::body::Body::from(r#"{"id":"resp","object":"response","created_at":0,"model":"test-model","status":"completed","output":[],"usage":{"input_tokens":0,"input_tokens_details":{"cached_tokens":0},"output_tokens":0,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":0}}"#))
+                            .unwrap()
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = SamplingClient::new(SamplerConfig {
+            base_url: format!("http://{addr}/v1"),
+            api_backend: ApiBackend::Responses,
+            ..minimal_config()
+        })
+        .unwrap();
+        (client, body_rx, server)
+    }
+
+    fn captured_body(raw: &[u8]) -> serde_json::Value {
+        serde_json::from_slice(raw).expect("the captured request is JSON")
+    }
+
+    /// Sites 2 and 3 of 3: `conversation_responses` and `conversation_stream_responses`,
+    /// asserted on the bytes that actually leave the crate.
+    #[tokio::test]
+    async fn admitted_route_sends_the_declaration_on_both_responses_send_paths() {
+        for streaming in [false, true] {
+            let (client, body_rx, server) = spawn_capture_client(streaming).await;
+            let mut anchor = None;
+            if streaming {
+                let (mut stream, ..) = client
+                    .conversation_stream_responses(route_request(Some(ADMITTED)), &mut anchor)
+                    .await
+                    .expect("streaming send starts");
+                while stream.next().await.is_some() {}
+            } else {
+                client
+                    .conversation_responses(route_request(Some(ADMITTED)), &mut anchor)
+                    .await
+                    .expect("unary send completes");
+            }
+            let body = captured_body(&body_rx.await.unwrap());
+            server.abort();
+            assert_eq!(
+                wire_tool_types(&body),
+                ["tool_search", "function", "web_search"],
+                "the admitted route must lead tools[] on the {side} wire",
+                side = if streaming { "streaming" } else { "unary" }
+            );
+        }
+    }
+
+    /// The blast-radius guarantee at the request level, one row per site: an
+    /// un-admitted request must keep today's `tools` bytes and carry no declaration.
+    /// Site 1 compares the whole body; sites 2 and 3 compare `tools` alone.
+    #[tokio::test]
+    async fn unadmitted_route_sends_the_same_bytes_as_the_admission_less_call() {
+        for decline in [
+            None,
+            Some(xai_grok_sampling_types::SearchAdmission {
+                supports_search_tool: false,
+                has_searchable_tools: true,
+            }),
+            Some(xai_grok_sampling_types::SearchAdmission {
+                supports_search_tool: true,
+                has_searchable_tools: false,
+            }),
+        ] {
+            // Site 1: the Codex compaction body.
+            let client = codex_compaction_body_test_client();
+            let routed = client
+                .codex_compaction_request_body(
+                    &route_request(decline),
+                    "",
+                    /* include_compaction_trigger */ true,
+                    &mut DAnchorState::default(),
+                )
+                .expect("compaction body builds");
+            let mut today = route_request(decline);
+            today.search_admission = None;
+            let today = client
+                .codex_compaction_request_body(
+                    &today,
+                    "",
+                    /* include_compaction_trigger */ true,
+                    &mut DAnchorState::default(),
+                )
+                .expect("compaction body builds");
+            assert_eq!(
+                serde_json::to_string(&routed).expect("serializes"),
+                serde_json::to_string(&today).expect("serializes"),
+                "an un-admitted compaction body must not move one byte: {decline:?}"
+            );
+
+            // Sites 2 and 3: the two send paths, against the same body with the
+            // field forced to None (what the admission-less call emits today).
+            for streaming in [false, true] {
+                let (client, body_rx, server) = spawn_capture_client(streaming).await;
+                let mut anchor = None;
+                if streaming {
+                    let (mut stream, ..) = client
+                        .conversation_stream_responses(route_request(decline), &mut anchor)
+                        .await
+                        .expect("streaming send starts");
+                    while stream.next().await.is_some() {}
+                } else {
+                    client
+                        .conversation_responses(route_request(decline), &mut anchor)
+                        .await
+                        .expect("unary send completes");
+                }
+                let routed = captured_body(&body_rx.await.unwrap());
+                server.abort();
+
+                let (client, body_rx, server) = spawn_capture_client(streaming).await;
+                let mut anchor = None;
+                if streaming {
+                    let (mut stream, ..) = client
+                        .conversation_stream_responses(route_request(None), &mut anchor)
+                        .await
+                        .expect("streaming send starts");
+                    while stream.next().await.is_some() {}
+                } else {
+                    client
+                        .conversation_responses(route_request(None), &mut anchor)
+                        .await
+                        .expect("unary send completes");
+                }
+                let today = captured_body(&body_rx.await.unwrap());
+                server.abort();
+
+                assert_eq!(
+                    routed.get("tools"),
+                    today.get("tools"),
+                    "an un-admitted {side} wire must splice exactly today's entries: {decline:?}",
+                    side = if streaming { "streaming" } else { "unary" }
+                );
+                assert!(
+                    !wire_tool_types(&routed).contains(&"tool_search".to_owned()),
+                    "no declaration may reach an un-admitted route: {decline:?}"
+                );
+            }
+        }
     }
 
     /// An EMPTY resolved model must never leave the responses wire
@@ -3898,50 +9647,9 @@ mod tests {
         SamplerConfig {
             api_key: Some("test-key".to_string()),
             base_url: "https://example.test".to_string(),
-            mtls_cert_dir: None,
             model: "test-model".to_string(),
-            max_completion_tokens: None,
-            temperature: None,
-            top_p: None,
-            api_backend: ApiBackend::ChatCompletions,
-            auth_scheme: AuthScheme::Bearer,
-            extra_headers: IndexMap::new(),
-            extra_response_includes: Vec::new(),
-            query_params: IndexMap::new(),
-            env_http_headers: IndexMap::new(),
             context_window: 8192,
-            force_http1: false,
-            max_retries: None,
-            rate_limit_retry_threshold: None,
-            stream_tool_calls: false,
-            idle_timeout_secs: None,
-            reasoning_effort: None,
-            origin_client: None,
-            client_identifier: None,
-            deployment_id: None,
-            user_id: None,
-            conversation_group_id: None,
-            client_version: None,
-            attribution_callback: None,
-            bearer_resolver: None,
-            supports_backend_search: false,
-            compactions_remaining: None,
-            compaction_at_tokens: None,
-            cache_ttl: None,
-            thinking_replay: None,
-            top_k: None,
-            stop_sequences: None,
-            disable_parallel_tool_use: None,
-            tool_cache_breakpoint: None,
-            server_tools: None,
-            mcp_servers: None,
-            mcp_toolset_server: None,
-            doom_loop_recovery: None,
-            header_injector: None,
-            model_family: None,
-            strict_responses_input: false,
-            normalize_content_types: false,
-            ultra_wire_effort: None,
+            ..Default::default()
         }
     }
 
@@ -3972,6 +9680,7 @@ mod tests {
             x_grok_deployment_id: None,
             x_grok_user_id: None,
             trace: None,
+            traceparent: None,
         };
 
         let wrapper = StreamingChatRequest {
@@ -3997,6 +9706,10 @@ mod tests {
             "x_grok_* are header fields and must never serialize into the body: {:?}",
             obj.keys().collect::<Vec<_>>()
         );
+        assert!(
+            obj.get("traceparent").is_none(),
+            "traceparent rides the span, never the body"
+        );
 
         assert!(
             obj.get("inner").is_none(),
@@ -4013,6 +9726,8 @@ mod tests {
         assert!(obj.get("max_tokens").is_none());
         assert!(obj.get("tools").is_none());
     }
+
+    const EMPTY_RESPONSE_JSON: &str = r#"{"id":"resp","object":"response","created_at":0,"model":"test-model","status":"completed","output":[],"usage":{"input_tokens":0,"input_tokens_details":{"cached_tokens":0},"output_tokens":0,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":0}}"#;
 
     async fn capture_response_body(streaming: bool) -> serde_json::Value {
         let (body_tx, body_rx) = oneshot::channel();
@@ -4031,7 +9746,7 @@ mod tests {
                     } else {
                         axum::response::Response::builder()
                             .header("content-type", "application/json")
-                            .body(axum::body::Body::from(r#"{"id":"resp","object":"response","created_at":0,"model":"test-model","status":"completed","output":[],"usage":{"input_tokens":0,"input_tokens_details":{"cached_tokens":0},"output_tokens":0,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":0}}"#))
+                            .body(axum::body::Body::from(EMPTY_RESPONSE_JSON))
                             .unwrap()
                     }
                 }
@@ -4065,7 +9780,10 @@ mod tests {
         } else {
             request.tools = None;
             client
-                .create_response(CreateResponseWrapper::new(request), &mut DAnchorState::default())
+                .create_response(
+                    CreateResponseWrapper::new(request),
+                    &mut DAnchorState::default(),
+                )
                 .await
                 .expect("unary request should succeed");
         }
@@ -4090,19 +9808,22 @@ mod tests {
                     rs::InputMessage {
                         content: vec![rs::InputContent::InputText(rs::InputTextContent {
                             text: "hi".to_string(),
+                            prompt_cache_breakpoint: None,
                         })],
                         role: rs::InputRole::User,
                         status: None,
                     },
                 ))),
                 rs::InputItem::Item(rs::Item::Reasoning(rs::ReasoningItem {
-                    id: "rs_0123456789abcdef0123456789abcdef".to_string(),
+                    id: Some("rs_0123456789abcdef0123456789abcdef".to_string()),
                     summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
                         text: "s".to_string(),
                     })],
-                    content: Some(vec![rs::ReasoningTextContent {
-                        text: "chain of thought".to_string(),
-                    }]),
+                    content: Some(vec![rs::ReasoningItemContent::ReasoningText(
+                        rs::ReasoningTextContent {
+                            text: "chain of thought".to_string(),
+                        },
+                    )]),
                     encrypted_content: None,
                     status: None,
                 })),
@@ -4304,23 +10025,238 @@ mod tests {
     async fn response_call_sites_emit_final_includes_and_stream_fields() {
         let unary = capture_response_body(false).await;
         assert_eq!(
-            serde_json::json!(["reasoning.encrypted_content", "no_inline_citations"]),
-            unary["include"],
+            Some(&serde_json::json!([
+                "reasoning.encrypted_content",
+                "no_inline_citations"
+            ])),
+            unary.get("include"),
         );
 
         let stream = capture_response_body(true).await;
         assert_eq!(
-            serde_json::json!(["reasoning.encrypted_content", "no_inline_citations"]),
-            stream["include"],
+            Some(&serde_json::json!([
+                "reasoning.encrypted_content",
+                "no_inline_citations"
+            ])),
+            stream.get("include"),
         );
-        assert_eq!(Some(true), stream["stream"].as_bool());
+        assert_eq!(Some(true), stream.get("stream").and_then(|v| v.as_bool()));
         assert!(
-            stream["tools"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|tool| tool["type"] == "x_search")
+            stream
+                .get("tools")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .any(|tool| tool.get("type") == Some(&serde_json::json!("x_search")))
         );
+    }
+
+    const EMPTY_CHAT_COMPLETION_JSON: &str =
+        r#"{"id":"chat","object":"chat.completion","created":0,"model":"test-model","choices":[]}"#;
+    const EMPTY_MESSAGE_JSON: &str = r#"{"id":"msg","type":"message","role":"assistant","content":[],"model":"test-model","stop_reason":"end_turn","usage":{"input_tokens":0,"output_tokens":0}}"#;
+
+    /// One conversation request through `backend` (unary or SSE) against a mock
+    /// that hands back the request's headers and raw body.
+    async fn capture_request(
+        backend: ApiBackend,
+        streaming: bool,
+        request_compression: RequestCompression,
+        input: &str,
+    ) -> (axum::http::HeaderMap, Bytes) {
+        use xai_grok_sampling_types::{ContentPart, ConversationItem, UserItem};
+
+        let (content_type, reply) = match (streaming, &backend) {
+            (_, ApiBackend::GenerateContent) => (
+                "text/event-stream",
+                "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+            ),
+            (true, _) => ("text/event-stream", "data: [DONE]\n\n"),
+            (false, ApiBackend::Responses) => ("application/json", EMPTY_RESPONSE_JSON),
+            (false, ApiBackend::ChatCompletions) => {
+                ("application/json", EMPTY_CHAT_COMPLETION_JSON)
+            }
+            (false, ApiBackend::Messages) => ("application/json", EMPTY_MESSAGE_JSON),
+        };
+        let (tx, rx) = oneshot::channel();
+        let tx = Arc::new(std::sync::Mutex::new(Some(tx)));
+        let handler = post(move |headers: axum::http::HeaderMap, body: Bytes| {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.lock().unwrap().take().unwrap().send((headers, body));
+                axum::response::Response::builder()
+                    .header("content-type", content_type)
+                    .body(axum::body::Body::from(reply))
+                    .unwrap()
+            }
+        });
+        let app = Router::new()
+            .route("/v1/chat/completions", handler.clone())
+            .route("/v1/responses", handler.clone())
+            .route("/v1/messages", handler.clone())
+            .route("/v1/models/test-model:streamGenerateContent", handler);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = SamplingClient::new(SamplerConfig {
+            base_url: format!("http://{addr}/v1"),
+            api_backend: backend.clone(),
+            request_compression,
+            ..minimal_config()
+        })
+        .unwrap();
+        let request = ConversationRequest {
+            items: vec![ConversationItem::User(UserItem {
+                content: vec![ContentPart::Text {
+                    text: Arc::from(input),
+                }],
+                ..Default::default()
+            })],
+            ..Default::default()
+        };
+        let sent = match (streaming, &backend) {
+            (false, ApiBackend::ChatCompletions) => client.conversation(request).await.map(drop),
+            (true, ApiBackend::ChatCompletions) => {
+                client.conversation_stream(request).await.map(drop)
+            }
+            (false, ApiBackend::Responses) => client
+                .conversation_responses(request, &mut None)
+                .await
+                .map(drop),
+            (true, ApiBackend::Responses) => client
+                .conversation_stream_responses(request, &mut None)
+                .await
+                .map(drop),
+            (false, ApiBackend::Messages) => client.conversation_messages(request).await.map(drop),
+            (true, ApiBackend::Messages) => {
+                client.conversation_stream_messages(request).await.map(drop)
+            }
+            (_, ApiBackend::GenerateContent) => {
+                let (mut stream, _) = client
+                    .conversation_stream_generate_content(request)
+                    .await
+                    .unwrap();
+                while let Some(chunk) = stream.next().await {
+                    chunk.unwrap();
+                }
+                Ok(())
+            }
+        };
+        sent.unwrap_or_else(|e| panic!("{backend:?} streaming={streaming}: {e}"));
+        let captured = rx.await.unwrap();
+        server.abort();
+        captured
+    }
+
+    fn large_input() -> String {
+        "x".repeat(2 * crate::request_compression::MIN_COMPRESS_BYTES)
+    }
+
+    fn header<'a>(headers: &'a axum::http::HeaderMap, name: HeaderName) -> Option<&'a str> {
+        headers.get(name).and_then(|v| v.to_str().ok())
+    }
+
+    #[tokio::test]
+    async fn every_chat_route_compresses_large_bodies_when_configured() {
+        let input = large_input();
+        for backend in [
+            ApiBackend::ChatCompletions,
+            ApiBackend::Responses,
+            ApiBackend::Messages,
+        ] {
+            for streaming in [false, true] {
+                let route = format!("{backend:?} streaming={streaming}");
+                let (headers, body) =
+                    capture_request(backend.clone(), streaming, RequestCompression::Zstd, &input)
+                        .await;
+                assert_eq!(Some("zstd"), header(&headers, CONTENT_ENCODING), "{route}");
+                assert_eq!(
+                    Some("application/json"),
+                    header(&headers, CONTENT_TYPE),
+                    "{route}: the encoding wraps a JSON body"
+                );
+                // cli-chat-proxy rejects a zstd body it cannot attribute from headers.
+                assert!(
+                    header(&headers, HeaderName::from_static("x-grok-model-override"))
+                        .is_some_and(|model| !model.is_empty()),
+                    "{route}: a compressed body must carry the model override"
+                );
+                assert!(
+                    body.len() < input.len() / 10,
+                    "{route}: zstd body should shrink the padding"
+                );
+                let decoded = String::from_utf8(zstd::decode_all(body.as_ref()).unwrap()).unwrap();
+                serde_json::from_str::<serde_json::Value>(&decoded).expect("decoded body is JSON");
+                assert!(decoded.contains(&input), "{route}: payload lost");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_gemini_keeps_json_plain_when_proxy_compression_is_configured() {
+        let input = large_input();
+        let (headers, body) = capture_request(
+            ApiBackend::GenerateContent,
+            true,
+            RequestCompression::Zstd,
+            &input,
+        )
+        .await;
+        assert_eq!(None, header(&headers, CONTENT_ENCODING));
+        assert_eq!(Some("application/json"), header(&headers, CONTENT_TYPE));
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["contents"][0]["parts"][0]["text"], input);
+    }
+
+    /// Bodies past the offload threshold compress on the blocking pool; the
+    /// wire result must be indistinguishable from the inline path.
+    #[tokio::test]
+    async fn offloaded_large_body_compresses_like_the_inline_path() {
+        let input = "y".repeat(3 * 1024 * 1024);
+        let (headers, body) = capture_request(
+            ApiBackend::Responses,
+            false,
+            RequestCompression::Zstd,
+            &input,
+        )
+        .await;
+        assert_eq!(Some("zstd"), header(&headers, CONTENT_ENCODING));
+        let decoded = String::from_utf8(zstd::decode_all(body.as_ref()).unwrap()).unwrap();
+        assert!(decoded.contains(&input), "payload lost on the offload path");
+    }
+
+    #[tokio::test]
+    async fn small_body_is_sent_plain_even_when_configured() {
+        let (headers, body) = capture_request(
+            ApiBackend::Responses,
+            false,
+            RequestCompression::Zstd,
+            "small-plain-body",
+        )
+        .await;
+        assert_eq!(None, header(&headers, CONTENT_ENCODING));
+        assert_eq!(Some("application/json"), header(&headers, CONTENT_TYPE));
+        assert!(
+            std::str::from_utf8(&body)
+                .unwrap()
+                .contains("small-plain-body")
+        );
+    }
+
+    #[tokio::test]
+    async fn large_body_stays_plain_when_not_configured() {
+        let input = large_input();
+        let (headers, body) = capture_request(
+            ApiBackend::Responses,
+            true,
+            RequestCompression::None,
+            &input,
+        )
+        .await;
+        assert_eq!(None, header(&headers, CONTENT_ENCODING));
+        assert_eq!(Some("application/json"), header(&headers, CONTENT_TYPE));
+        assert!(std::str::from_utf8(&body).unwrap().contains(&input));
     }
 
     #[test]
@@ -4338,12 +10274,12 @@ mod tests {
             ],
         );
         assert_eq!(
-            serde_json::json!([
+            Some(&serde_json::json!([
                 "reasoning.encrypted_content",
                 "web_search_call.action.sources",
                 "no_inline_citations",
-            ]),
-            body["include"],
+            ])),
+            body.get("include"),
         );
 
         let mut unchanged = serde_json::json!({ "include": typed });
@@ -4356,7 +10292,10 @@ mod tests {
             serde_json::json!({ "include": null }),
         ] {
             append_response_includes(&mut body, &["no_inline_citations".to_owned()]);
-            assert_eq!(serde_json::json!(["no_inline_citations"]), body["include"]);
+            assert_eq!(
+                Some(&serde_json::json!(["no_inline_citations"])),
+                body.get("include")
+            );
         }
     }
 
@@ -4690,6 +10629,65 @@ mod tests {
             req.headers().contains_key("traceparent"),
             "HeaderInjector should inject traceparent into post() requests"
         );
+    }
+
+    /// Nothing listens on port 1: each send fails right after the hook runs.
+    #[tokio::test]
+    async fn stream_span_adopts_request_traceparent_on_every_backend() {
+        #[derive(Debug)]
+        struct RecordingInjector(tokio::sync::mpsc::UnboundedSender<String>);
+        impl crate::config::HeaderInjector for RecordingInjector {
+            fn inject(&self, _headers: &mut HeaderMap) {}
+            fn set_span_parent(&self, _span: &tracing::Span, traceparent: &str) {
+                self.0
+                    .send(traceparent.to_owned())
+                    .expect("test receiver alive");
+            }
+        }
+
+        let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
+        let injector = Arc::new(RecordingInjector(seen_tx));
+        let traceparent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+        let client = {
+            let mut config = minimal_config();
+            config.base_url = "http://127.0.0.1:1".to_string();
+            config.header_injector = Some(injector);
+            SamplingClient::new(config).expect("build")
+        };
+        let request = || ConversationRequest {
+            items: vec![xai_grok_sampling_types::ConversationItem::user("hi")],
+            traceparent: Some(traceparent.to_owned()),
+            ..Default::default()
+        };
+
+        // Second registered dispatcher: other tests' threads cannot cache callsite interest as
+        // `never` for this one.
+        let _interest_pin = tracing::Dispatch::new(tracing_subscriber::Registry::default());
+        let disabled =
+            tracing::subscriber::set_default(tracing::subscriber::NoSubscriber::default());
+        let refused = client.conversation_stream(request()).await;
+        assert!(refused.is_err(), "chat completions: port 1 refuses");
+        assert!(
+            seen_rx.try_recv().is_err(),
+            "a disabled span must not reach the hook"
+        );
+        drop(disabled);
+
+        let _subscriber = tracing::subscriber::set_default(tracing_subscriber::Registry::default());
+        let refused = client.conversation_stream(request()).await;
+        assert!(refused.is_err(), "chat completions: port 1 refuses");
+        let refused = client
+            .conversation_stream_responses(request(), &mut None)
+            .await;
+        assert!(refused.is_err(), "responses: port 1 refuses");
+        let refused = client.conversation_stream_messages(request()).await;
+        assert!(refused.is_err(), "messages: port 1 refuses");
+
+        let mut seen = Vec::new();
+        while let Ok(tp) = seen_rx.try_recv() {
+            seen.push(tp);
+        }
+        assert_eq!(vec![traceparent; 3], seen);
     }
 
     #[test]
@@ -5043,6 +11041,778 @@ mod tests {
         );
     }
 
+    fn mss_u5_http_frames() -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+        use serde_json::json;
+        let first = json!({"type":"char_location","cited_text":"known","document_index":0,
+            "document_title":null,"start_char_index":0,"end_char_index":5,"file_id":"file_mss5"});
+        let next = json!({"type":"web_search_result_location","cited_text":"web","encrypted_index":"opaque_mss5",
+            "title":null,"url":"https://example.invalid/mss5"});
+        let text = json!({"type":"text","text":"known + α","citations":[first,next]});
+        let call = json!({"type":"server_tool_use","id":"srvtoolu_mss5_http","name":"tool_search_tool_bm25",
+            "input":{"query":"read"},"caller":{"type":"direct","opaque":{"order":[2,1]}}});
+        let result = json!({"type":"tool_search_tool_result","tool_use_id":"srvtoolu_mss5_http",
+            "content":{"type":"tool_search_tool_search_result","tool_references":[]}});
+        let wire = vec![
+            json!({"type":"ping"}),
+            json!({"type":"message_start","message":{"id":"mss-u5-http","type":"message",
+                "role":"assistant","model":"mss-fixture","content":[],"stop_reason":null,
+                "usage":{"input_tokens":3,"output_tokens":0,"server_tool_use":{"web_search_requests":0,"web_fetch_requests":2},
+                    "output_tokens_details":{"thinking_tokens":1}}}}),
+            json!({"type":"content_block_start","index":3,"content_block":{"type":"text","text":"known","citations":[first]}}),
+            json!({"type":"ping"}),
+            json!({"type":"content_block_delta","index":3,"delta":{"type":"text_delta","text":" + α"}}),
+            json!({"type":"content_block_delta","index":3,"delta":{"type":"citations_delta","citation":next}}),
+            json!({"type":"content_block_stop","index":3}),
+            json!({"type":"ping"}),
+            json!({"type":"content_block_start","index":7,"content_block":call}),
+            json!({"type":"content_block_stop","index":7}),
+            json!({"type":"content_block_start","index":9,"content_block":result}),
+            json!({"type":"content_block_stop","index":9}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":"done"},
+                "usage":{"output_tokens":7,"server_tool_use":{"web_search_requests":1}}}),
+            json!({"type":"ping"}),
+            json!({"type":"message_stop"}),
+        ];
+        (wire, vec![text, call, result])
+    }
+
+    #[tokio::test]
+    async fn mss_u5_http_known_citations_and_ping_complete() {
+        use crate::events::SamplingEvent;
+        use serde_json::json;
+        let (wire, expected) = mss_u5_http_frames();
+        let (attempt, output) = mss_http_capture(wire.clone()).await;
+        let attempt = attempt.expect("MSS_U5_HTTP_KNOWN_CAPTURE");
+        assert!(attempt.content == expected, "MSS_U5_HTTP_ORDERED_CAPTURE");
+        let responses: Vec<_> = output
+            .iter()
+            .filter_map(|event| match event {
+                SamplingEvent::Completed { response, .. } => Some(response),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(responses.len(), 1, "MSS_U5_HTTP_KNOWN_COMPLETED");
+        assert!(
+            !output.iter().any(|event| matches!(
+                event,
+                SamplingEvent::Failed { .. } | SamplingEvent::ToolCallDelta { .. }
+            )),
+            "MSS_U5_HTTP_SERVER_ONLY_OUTCOME"
+        );
+        assert_eq!(responses[0].assistant_text(), "known + α");
+        let usage = responses[0].usage.as_ref().unwrap();
+        assert_eq!(
+            (
+                usage.prompt_tokens,
+                usage.completion_tokens,
+                usage.reasoning_tokens,
+                usage.total_tokens
+            ),
+            (3, 7, 1, 10),
+            "MSS_U5_HTTP_USAGE_ONCE"
+        );
+        assert_eq!(responses[0].stop_sequence.as_deref(), Some("done"));
+        let original = json!({"model":"mss-fixture","messages":[{"role":"user","content":"read"}],
+            "max_tokens":4096,"stream":true,"tools":[
+                {"type":"tool_search_tool_bm25_20251119","name":"tool_search_tool_bm25"},
+                {"name":"read","input_schema":{"type":"object"},"defer_loading":true}]});
+        let request = serde_json::from_value(original.clone()).unwrap();
+        let encoded =
+            xai_grok_sampling_types::request_validation::validate_and_encode_messages_request(
+                &request,
+            )
+            .unwrap();
+        let body = crate::messages_continuation::ContinuationBody::new(encoded)
+            .append(&attempt.content)
+            .unwrap();
+        let actual: serde_json::Value = serde_json::from_slice(body.encoded().as_bytes()).unwrap();
+        let mut expected_body = original.clone();
+        expected_body["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role":"assistant","content":expected}));
+        assert!(
+            actual == expected_body,
+            "MSS_U5_HTTP_CONCRETE_APPEND_EQUALITY"
+        );
+        let (evidence, _, _) = mss_u4_http_observation(wire.clone()).await;
+        let metadata = &evidence["messages_metadata"]["Observed"];
+        assert_eq!(
+            metadata["observations"].as_array().unwrap().len(),
+            2,
+            "MSS_U5_PING_ADDS_NO_METADATA_OBSERVATION"
+        );
+        assert_eq!(metadata["coverage"], "Complete");
+        assert_eq!(
+            metadata["finalized"]["usage"]["Value"]["server_tool_use"],
+            json!({"web_search_requests":1,"web_fetch_requests":2}),
+            "MSS_U5_HTTP_CUMULATIVE_FIELDS"
+        );
+        assert_eq!(metadata["finalized"]["usage"]["Value"]["output_tokens"], 7);
+        assert_eq!(
+            metadata["finalized"]["stop_sequence"],
+            json!({"Value":"done"})
+        );
+        for (case, position, unknown) in [
+            ("top", 2, json!({"type":"future_event","value":"liveness"})),
+            (
+                "block",
+                2,
+                json!({"type":"content_block_start","index":2,"content_block":{"type":"future_block"}}),
+            ),
+            (
+                "delta",
+                4,
+                json!({"type":"content_block_delta","index":3,"delta":{"type":"future_delta"}}),
+            ),
+            (
+                "singular",
+                4,
+                json!({"type":"content_block_delta","index":3,"delta":{"type":"citation_delta"}}),
+            ),
+            (
+                "malformed-known",
+                4,
+                json!({"type":"content_block_delta","index":3,
+                "delta":{"type":"citations_delta","citation":{"type":"char_location"}}}),
+            ),
+        ] {
+            let mut malformed = wire.clone();
+            malformed.insert(position, unknown);
+            let (capture, events) = mss_http_capture(malformed).await;
+            assert!(
+                capture.is_err(),
+                "MSS_U5_HTTP_UNKNOWN_NO_FAITHFUL_SUFFIX case={case}"
+            );
+            let failures: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    SamplingEvent::Failed { error, .. } => Some(error),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(failures.len(), 1, "MSS_U5_HTTP_UNKNOWN_FAILED case={case}");
+            assert_eq!(
+                failures[0].kind,
+                crate::events::SamplingErrorKind::Serialization,
+                "MSS_U5_HTTP_UNKNOWN_SERIALIZATION case={case}"
+            );
+            assert!(!failures[0].is_retryable);
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, SamplingEvent::Completed { .. }))
+            );
+        }
+        use tracing::instrument::WithSubscriber;
+        use tracing_subscriber::prelude::*;
+        #[derive(Clone)]
+        struct PingTiming(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+        struct OutcomeVisitor<'a>(&'a mut Vec<String>);
+        impl tracing::field::Visit for OutcomeVisitor<'_> {
+            fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                if field.name() == "ttft_outcome" {
+                    self.0.push(value.to_owned());
+                }
+            }
+        }
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for PingTiming {
+            fn on_record(
+                &self,
+                _: &tracing::span::Id,
+                values: &tracing::span::Record<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                values.record(&mut OutcomeVisitor(&mut self.0.lock().unwrap()));
+            }
+        }
+        let outcomes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(PingTiming(outcomes.clone()));
+        let (capture, events) =
+            mss_http_capture(vec![json!({"type":"ping"}), json!({"type":"ping"})])
+                .with_subscriber(subscriber)
+                .await;
+        assert!(capture.is_err(), "MSS_U5_HTTP_PING_ONLY_NO_FAITHFUL_SUFFIX");
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, SamplingEvent::Completed { .. }))
+        );
+        assert_eq!(
+            *outcomes.lock().unwrap(),
+            vec!["end_of_stream".to_owned()],
+            "MSS_U5_HTTP_PING_TTFT_NO_CONTENT_PROGRESS"
+        );
+    }
+
+    #[tokio::test]
+    async fn mss_u2_http_citations_reach_capture() {
+        use crate::events::SamplingEvent;
+        use serde_json::json;
+        let citations = [
+            json!({"type":"char_location","cited_text":"char α","document_index":0,"document_title":null,
+                "start_char_index":0,"end_char_index":4,"file_id":"file_http_α","extra":{"keep":true}}),
+            json!({"type":"page_location","cited_text":"page","document_index":1,"document_title":"PDF",
+                "start_page_number":1,"end_page_number":2,"file_id":null}),
+            json!({"type":"content_block_location","cited_text":"blocks","document_index":2,"document_title":null,
+                "start_block_index":1,"end_block_index":3,"file_id":"file_http_blocks"}),
+            json!({"type":"web_search_result_location","cited_text":"web","encrypted_index":"opaque_http_α\\\"",
+                "title":null,"url":"https://example.invalid/web"}),
+            json!({"type":"search_result_location","cited_text":"search","search_result_index":3,
+                "source":"https://example.invalid/source","title":null,"start_block_index":0,"end_block_index":1}),
+        ];
+        for presence in [
+            None,
+            Some(json!(null)),
+            Some(json!([])),
+            Some(json!([citations[0]])),
+        ] {
+            let mut first = json!({"type":"text","text":"first α"});
+            if let Some(presence) = presence {
+                first["citations"] = presence;
+            }
+            let second = json!({"type":"text","text":"second","citations":null});
+            let server = json!({"type":"server_tool_use","id":"srvtoolu_u2_http","name":"tool_search_tool_bm25",
+                "input":{"query":"read"},"caller":{"type":"direct","opaque":"kept"}});
+            let result = json!({"type":"tool_search_tool_result","tool_use_id":"srvtoolu_u2_http",
+                "content":{"type":"tool_search_tool_search_result","tool_references":[]}});
+            let mut wire = vec![
+                json!({"type":"message_start","message":{"id":"msg_u2_http","type":"message",
+                "role":"assistant","model":"mss-fixture","content":[],"stop_reason":null,
+                "usage":{"input_tokens":3,"output_tokens":0}}}),
+                json!({"type":"content_block_start","index":3,"content_block":first}),
+                json!({"type":"content_block_start","index":11,"content_block":second}),
+            ];
+            for (ordinal, index) in [(0, 3), (3, 11), (1, 3), (2, 11), (4, 3)] {
+                wire.push(json!({"type":"content_block_delta","index":index,
+                    "delta":{"type":"citations_delta","citation":citations[ordinal]}}));
+            }
+            wire.extend([json!({"type":"content_block_stop","index":11}),
+                json!({"type":"content_block_stop","index":3}),
+                json!({"type":"content_block_start","index":20,"content_block":server}),
+                json!({"type":"content_block_stop","index":20}),
+                json!({"type":"content_block_start","index":21,"content_block":result}),
+                json!({"type":"content_block_stop","index":21}),
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}),
+                json!({"type":"message_stop"})]);
+            let mut expected_first = first
+                .get("citations")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            expected_first.extend([
+                citations[0].clone(),
+                citations[1].clone(),
+                citations[4].clone(),
+            ]);
+            first["citations"] = json!(expected_first);
+            let expected_second =
+                json!({"type":"text","text":"second","citations":[citations[3],citations[2]]});
+            let expected = vec![first, expected_second, server, result];
+            let (attempt, output) = mss_http_capture(wire).await;
+            let attempt = attempt.expect("MSS_U2_HTTP_CITATIONS_CAPTURE");
+            assert_eq!(attempt.content, expected, "MSS_U2_HTTP_CITATIONS_EXACT");
+            let typed: Vec<xai_grok_sampling_types::messages::ContentBlock> =
+                serde_json::from_value(json!(attempt.content)).unwrap();
+            assert_eq!(serde_json::to_value(typed).unwrap(), json!(expected));
+            assert!(
+                !output
+                    .iter()
+                    .any(|event| matches!(event, SamplingEvent::ToolCallDelta { .. }))
+            );
+        }
+    }
+
+    async fn mss_u3_http_evidence(
+        wire: Vec<serde_json::Value>,
+    ) -> (serde_json::Value, Vec<crate::events::SamplingEvent>) {
+        use futures_util::{StreamExt, stream};
+        use std::time::Duration;
+        use xai_grok_sampling_types::conversation::native_search_history::*;
+        let data = wire
+            .iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect::<String>();
+        let chunks: Vec<Bytes> = data
+            .as_bytes()
+            .chunks(5)
+            .map(Bytes::copy_from_slice)
+            .collect();
+        let app = Router::new().route(
+            "/v1/messages",
+            post(move || {
+                let chunks = chunks.clone();
+                async move {
+                    axum::response::Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(axum::body::Body::from_stream(stream::iter(
+                            chunks.into_iter().map(Ok::<_, std::convert::Infallible>),
+                        )))
+                        .unwrap()
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = SamplingClient::new(SamplerConfig {
+            base_url: format!("http://{address}/v1"),
+            api_backend: ApiBackend::Messages,
+            model: "mss-fixture".to_owned(),
+            max_retries: Some(0),
+            max_completion_tokens: Some(4096),
+            ..minimal_config()
+        })
+        .unwrap();
+        let request = MessagesRequestWrapper::new(
+            serde_json::from_value(serde_json::json!({
+            "model":"mss-fixture","messages":[{"role":"user","content":"read"}],
+            "max_tokens":4096,"stream":true}))
+            .unwrap(),
+        );
+        let (frames, _) = client
+            .create_message_stream_with_carrier(
+                request,
+                None,
+                None,
+                client.inactive_native_history(),
+            )
+            .await
+            .unwrap();
+        let lease = NativeCaptureLease::issue(
+            "mss-u3-http-lineage".into(),
+            "mss-u3-http".into(),
+            1,
+            1,
+            NATIVE_SOURCE_BYTES,
+        );
+        let mut capture = crate::messages_continuation::AttemptCapture::passive(lease);
+        let output = tokio::time::timeout(
+            Duration::from_secs(30),
+            crate::stream::messages::stream_messages_tracked(
+                frames,
+                None,
+                crate::types::RequestId::from("mss-u3-http"),
+                Duration::from_secs(10),
+                Some(&mut capture),
+            )
+            .collect::<Vec<_>>(),
+        )
+        .await
+        .unwrap();
+        server.abort();
+        let _ = server.await;
+        let status = if output
+            .iter()
+            .any(|event| matches!(event, crate::events::SamplingEvent::Completed { .. }))
+        {
+            NativeResponseStatus::Accepted
+        } else {
+            NativeResponseStatus::PartialTerminal(NativeUnavailable::Failed)
+        };
+        let evidence = capture
+            .seal_native(1, status, true, 1, None)
+            .expect("MSS_U3_HTTP_REAL_SEAL");
+        (serde_json::to_value(evidence).unwrap(), output)
+    }
+
+    #[tokio::test]
+    async fn mss_u3_http_usage_reaches_capture() {
+        use crate::events::SamplingEvent;
+        use serde_json::json;
+        let server = json!({"type":"server_tool_use","id":"srvtoolu_u3_http","name":"tool_search_tool_bm25","input":{}});
+        let result = json!({"type":"tool_search_tool_result","tool_use_id":"srvtoolu_u3_http",
+            "content":{"type":"tool_search_tool_search_result","tool_references":[]}});
+        let wire = vec![
+            json!({"type":"message_start","message":{"id":"msg_u3_http","type":"message",
+            "role":"assistant","model":"mss-fixture","content":[],"stop_reason":null,
+            "usage":{"input_tokens":3,"output_tokens":0,"server_tool_use":{"web_search_requests":1,"web_fetch_requests":2}}}}),
+            json!({"type":"content_block_start","index":2,"content_block":server}),
+            json!({"type":"content_block_stop","index":2}),
+            json!({"type":"content_block_start","index":9,"content_block":result}),
+            json!({"type":"content_block_stop","index":9}),
+            json!({"type":"message_delta","delta":{},"usage":{"output_tokens":2,"server_tool_use":{"web_search_requests":3}}}),
+            json!({"type":"message_delta","delta":{},"usage":{"output_tokens":4,"server_tool_use":{"web_fetch_requests":4}}}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}),
+            json!({"type":"message_stop"}),
+        ];
+        let (evidence, output) = mss_u3_http_evidence(wire.clone()).await;
+        let metadata = &evidence["messages_metadata"]["Observed"];
+        assert!(metadata.is_object(), "MSS_U3_HTTP_FINAL_HANDOFF");
+        assert_eq!(
+            metadata["finalized"]["usage"],
+            json!({"Value":{"input_tokens":3,"output_tokens":7,
+            "server_tool_use":{"web_search_requests":3,"web_fetch_requests":4}}})
+        );
+        assert_eq!(metadata["observations"].as_array().unwrap().len(), 4);
+        assert_eq!(metadata["coverage"], "Complete");
+        assert_eq!(
+            output
+                .iter()
+                .filter(|event| matches!(event, SamplingEvent::Completed { .. }))
+                .count(),
+            1
+        );
+        let mut partial = wire[..wire.len() - 2].to_vec();
+        partial.push(json!({"type":"message_delta","delta":{},
+            "usage":{"server_tool_use":{"web_search_requests":999}}}));
+        let (evidence, output) = mss_u3_http_evidence(partial).await;
+        let metadata = &evidence["messages_metadata"]["Observed"];
+        assert_eq!(metadata["observations"].as_array().unwrap().len(), 3);
+        assert_eq!(metadata["finalized"]["usage"]["Value"]["output_tokens"], 4);
+        assert_eq!(metadata["finalized"]["terminal_observation"], json!(null));
+        assert_eq!(metadata["coverage"], json!({"Partial":{"reason":"Failed"}}));
+        assert_eq!(evidence["status"], json!({"PartialTerminal":"Failed"}));
+        assert!(
+            !output
+                .iter()
+                .any(|event| matches!(event, SamplingEvent::Completed { .. }))
+        );
+    }
+
+    async fn mss_u4_http_observation(
+        wire: Vec<serde_json::Value>,
+    ) -> (
+        serde_json::Value,
+        Vec<crate::events::SamplingEvent>,
+        Vec<serde_json::Value>,
+    ) {
+        use futures_util::{StreamExt, stream};
+        use std::time::Duration;
+        use xai_grok_sampling_types::conversation::native_search_history::*;
+        let data = wire
+            .iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect::<String>();
+        let chunks: Vec<Bytes> = data
+            .as_bytes()
+            .chunks(3)
+            .map(Bytes::copy_from_slice)
+            .collect();
+        let app = Router::new().route(
+            "/v1/messages",
+            post(move || {
+                let chunks = chunks.clone();
+                async move {
+                    axum::response::Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(axum::body::Body::from_stream(stream::iter(
+                            chunks.into_iter().map(Ok::<_, std::convert::Infallible>),
+                        )))
+                        .unwrap()
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = SamplingClient::new(SamplerConfig {
+            base_url: format!("http://{address}/v1"),
+            api_backend: ApiBackend::Messages,
+            model: "mss-fixture".into(),
+            max_retries: Some(0),
+            max_completion_tokens: Some(4096),
+            ..minimal_config()
+        })
+        .unwrap();
+        let request = MessagesRequestWrapper::new(
+            serde_json::from_value(serde_json::json!({
+            "model":"mss-fixture","messages":[{"role":"user","content":"read"}],
+            "max_tokens":4096,"stream":true}))
+            .unwrap(),
+        );
+        let (frames, _) = client
+            .create_message_stream_with_carrier(
+                request,
+                None,
+                None,
+                client.inactive_native_history(),
+            )
+            .await
+            .unwrap();
+        let typed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = typed.clone();
+        let frames = frames
+            .inspect(move |frame| {
+                if let Ok(frame) = frame {
+                    observed
+                        .lock()
+                        .unwrap()
+                        .push(serde_json::to_value(&frame.event).unwrap());
+                }
+            })
+            .boxed();
+        let mut capture =
+            crate::messages_continuation::AttemptCapture::passive(NativeCaptureLease::issue(
+                "mss-u4-http-lineage".into(),
+                "mss-u4-http".into(),
+                1,
+                1,
+                NATIVE_SOURCE_BYTES,
+            ));
+        let output = tokio::time::timeout(
+            Duration::from_secs(30),
+            crate::stream::messages::stream_messages_tracked(
+                frames,
+                None,
+                crate::types::RequestId::from("mss-u4-http"),
+                Duration::from_secs(10),
+                Some(&mut capture),
+            )
+            .collect::<Vec<_>>(),
+        )
+        .await
+        .unwrap();
+        server.abort();
+        let _ = server.await;
+        let status = if output
+            .iter()
+            .any(|event| matches!(event, crate::events::SamplingEvent::Completed { .. }))
+        {
+            NativeResponseStatus::Accepted
+        } else {
+            NativeResponseStatus::PartialTerminal(NativeUnavailable::Failed)
+        };
+        let evidence = capture.seal_native(1, status, true, 1, None).unwrap();
+        let typed = typed.lock().unwrap().clone();
+        (serde_json::to_value(evidence).unwrap(), output, typed)
+    }
+
+    #[tokio::test]
+    async fn mss_u4_http_terminal_metadata_reaches_capture() {
+        use crate::events::SamplingEvent;
+        use serde_json::json;
+        let details = json!({"type":null,"category":"terminal","explanation":"ordinary-terminal",
+            "resumable":false,"fallback_has_prefill_claim":true,"opaque":{"empty":[],"null":null}});
+        let wire = vec![
+            json!({"type":"message_start","message":{"id":"mss-u4-http","type":"message",
+            "role":"assistant","model":"mss-fixture","content":[],"stop_reason":null,
+            "stop_details":{"explanation":"start-only"},"usage":{"input_tokens":3,"output_tokens":0}}}),
+            json!({"type":"content_block_start","index":2,"content_block":{"type":"server_tool_use",
+                "id":"srvtoolu_u4_http","name":"tool_search_tool_bm25","input":{}}}),
+            json!({"type":"content_block_stop","index":2}),
+            json!({"type":"content_block_start","index":9,"content_block":{"type":"tool_search_tool_result",
+                "tool_use_id":"srvtoolu_u4_http","content":{"type":"tool_search_tool_search_result","tool_references":[]}}}),
+            json!({"type":"content_block_stop","index":9}),
+            json!({"type":"message_delta","delta":{"stop_details":{"explanation":"nonterminal-only"},
+                "stop_sequence":"nonterminal-only"},"usage":{"output_tokens":2}}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null,
+                "stop_details":details},"usage":{"output_tokens":7}}),
+            json!({"type":"message_stop"}),
+        ];
+        let (evidence, output, typed) = mss_u4_http_observation(wire.clone()).await;
+        assert_eq!(
+            typed[6]["delta"], wire[6]["delta"],
+            "MSS_U4_FRAGMENTED_HTTP_TYPED_TERMINAL"
+        );
+        let metadata = &evidence["messages_metadata"]["Observed"];
+        assert_eq!(
+            metadata["finalized"]["stop_details"],
+            json!({"Value":details}),
+            "MSS_U4_HTTP_FINAL_STOP_HANDOFF"
+        );
+        assert_eq!(
+            metadata["finalized"]["stop_reason"],
+            json!({"Value":"end_turn"})
+        );
+        assert_eq!(metadata["finalized"]["stop_sequence"], "Null");
+        assert_eq!(metadata["observations"].as_array().unwrap().len(), 3);
+        assert_eq!(metadata["coverage"], "Complete");
+        let responses: Vec<_> = output
+            .iter()
+            .filter_map(|event| match event {
+                SamplingEvent::Completed { response, .. } => Some(response),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(responses.len(), 1);
+        assert_eq!(
+            responses[0].stop_sequence, None,
+            "MSS_U4_HTTP_TERMINAL_SEQUENCE_REPLACES"
+        );
+        assert_eq!(
+            responses[0].stop_message.as_deref(),
+            Some("ordinary-terminal")
+        );
+        assert!(
+            !output
+                .iter()
+                .any(|event| matches!(event, SamplingEvent::Failed { .. }))
+        );
+        assert!(
+            !output
+                .iter()
+                .any(|event| matches!(event, SamplingEvent::ToolCallDelta { .. }))
+        );
+    }
+
+    async fn mss_http_capture(
+        wire: Vec<serde_json::Value>,
+    ) -> (
+        std::result::Result<
+            crate::messages_continuation::CompletedAttempt,
+            crate::messages_continuation::CaptureError,
+        >,
+        Vec<crate::events::SamplingEvent>,
+    ) {
+        use futures_util::{StreamExt, stream};
+        use std::time::Duration;
+        let bytes = wire
+            .iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect::<String>();
+        let chunks: Vec<Bytes> = bytes
+            .as_bytes()
+            .chunks(7)
+            .map(Bytes::copy_from_slice)
+            .collect();
+        let app = Router::new().route(
+            "/v1/messages",
+            post(move || {
+                let chunks = chunks.clone();
+                async move {
+                    axum::response::Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(axum::body::Body::from_stream(stream::iter(
+                            chunks.into_iter().map(Ok::<_, std::convert::Infallible>),
+                        )))
+                        .unwrap()
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = SamplingClient::new(SamplerConfig {
+            base_url: format!("http://{address}/v1"),
+            api_backend: ApiBackend::Messages,
+            model: "mss-fixture".to_owned(),
+            max_completion_tokens: Some(4096),
+            max_retries: Some(0),
+            ..minimal_config()
+        })
+        .unwrap();
+        let request = MessagesRequestWrapper::new(
+            serde_json::from_value(serde_json::json!({
+            "model":"mss-fixture","messages":[{"role":"user","content":"read"}],
+            "max_tokens":4096,"stream":true}))
+            .unwrap(),
+        );
+        let (frames, _) = client
+            .create_message_stream_with_carrier(
+                request,
+                None,
+                None,
+                client.inactive_native_history(),
+            )
+            .await
+            .unwrap();
+        let mut capture = crate::messages_continuation::AttemptCapture::default();
+        let output = tokio::time::timeout(
+            Duration::from_secs(30),
+            crate::stream::messages::stream_messages_tracked(
+                frames,
+                None,
+                crate::types::RequestId::from("mss-http"),
+                Duration::from_secs(10),
+                Some(&mut capture),
+            )
+            .collect::<Vec<_>>(),
+        )
+        .await
+        .unwrap();
+        server.abort();
+        let _ = server.await;
+        (
+            capture.completed.ok_or(
+                capture
+                    .failure
+                    .unwrap_or(crate::messages_continuation::CaptureError::IncompleteStream),
+            ),
+            output,
+        )
+    }
+
+    #[tokio::test]
+    async fn mss_u1_http_caller_reaches_capture() {
+        use crate::events::SamplingEvent;
+        use serde_json::json;
+        for with_client in [false, true] {
+            let server = json!({"type":"server_tool_use","id":"srvtoolu_mss_http",
+                "name":"tool_search_tool_bm25","input":{"query":"read α"},
+                "caller":{"type":"direct","opaque":[null,"exact"]}});
+            let result = json!({"type":"tool_search_tool_result","tool_use_id":"srvtoolu_mss_http",
+                "content":{"type":"tool_search_tool_search_result","tool_references":[]}});
+            let mut expected = vec![server.clone(), result.clone()];
+            let mut start_server = server;
+            start_server["input"] = json!({});
+            let mut wire = vec![
+                json!({"type":"message_start","message":{
+                    "id":"msg_mss_http","type":"message","role":"assistant","model":"mss-fixture",
+                    "content":[],"stop_reason":null,"usage":{"input_tokens":3,"output_tokens":0}}}),
+                json!({"type":"content_block_start","index":2,"content_block":start_server}),
+                json!({"type":"content_block_delta","index":2,"delta":{
+                    "type":"input_json_delta","partial_json":"{\"query\":\"read "}}),
+                json!({"type":"content_block_delta","index":2,"delta":{
+                    "type":"input_json_delta","partial_json":"α\"}"}}),
+                json!({"type":"content_block_stop","index":2}),
+                json!({"type":"content_block_start","index":8,"content_block":result}),
+                json!({"type":"content_block_stop","index":8}),
+            ];
+            if with_client {
+                let client = json!({"type":"tool_use","id":"client_mss_http","name":"read",
+                    "input":{"path":"a"},"caller":{"type":"direct","opaque":"client"}});
+                expected.push(client.clone());
+                wire.extend([
+                    json!({"type":"content_block_start","index":9,"content_block":client}),
+                    json!({"type":"content_block_stop","index":9}),
+                ]);
+            }
+            wire.extend([
+                json!({"type":"message_delta","delta":{
+                    "stop_reason":if with_client { "tool_use" } else { "end_turn" }},
+                    "usage":{"output_tokens":7}}),
+                json!({"type":"message_stop"}),
+            ]);
+            let (attempt, output) = mss_http_capture(wire).await;
+            let attempt = attempt.expect("MSS_U1_FRAGMENTED_HTTP_CALLER_CAPTURE");
+            assert_eq!(attempt.content, expected, "MSS_U1_HTTP_EXACT_CALLER");
+            let displayed: Vec<_> = output
+                .iter()
+                .filter_map(|event| match event {
+                    SamplingEvent::MessagesToolSearchDisplay { item, .. } => {
+                        Some(item.raw().clone())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(displayed, expected[..2], "MSS_U1_HTTP_DISCOVERY_CALLER");
+            let ids: Vec<_> = output
+                .iter()
+                .filter_map(|event| match event {
+                    SamplingEvent::ToolCallDelta { id: Some(id), .. } => Some(id.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                ids,
+                if with_client {
+                    vec!["client_mss_http"]
+                } else {
+                    vec![]
+                }
+            );
+            assert_eq!(
+                output
+                    .iter()
+                    .filter(|event| matches!(event, SamplingEvent::Completed { .. }))
+                    .count(),
+                1
+            );
+        }
+    }
+
     #[test]
     fn live_bearer_resolver_uses_x_api_key_for_messages_plus_anthropic_api_key() {
         let cfg = SamplerConfig {
@@ -5085,12 +11855,12 @@ mod tests {
         let calls = cb.invocations.lock().unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(
-            calls[0].0,
+            nth(&calls, 0).0,
             crate::attribution::SamplingConsumer::ChatCompletionsStream
         );
-        assert_eq!(calls[0].1.as_deref(), Some("0-extra-tail"));
+        assert_eq!(nth(&calls, 0).1.as_deref(), Some("0-extra-tail"));
         assert_eq!(
-            calls[0].1.as_deref().map(str::len),
+            nth(&calls, 0).1.as_deref().map(str::len),
             Some(crate::attribution::BEARER_SUFFIX_LEN),
         );
     }
@@ -5417,8 +12187,7 @@ mod tests {
             "content_index": 0,
             "part": { "type": "reasoning_text" }
         }"#;
-        let event =
-            deserialize_response_event(sse).expect("parse without reasoning or text");
+        let event = deserialize_response_event(sse).expect("parse without reasoning or text");
         let rs::ResponseStreamEvent::ResponseContentPartDone(e) = event else {
             panic!("expected ResponseContentPartDone");
         };
@@ -5800,6 +12569,88 @@ mod tests {
         ));
     }
 
+    /// A request as the builder emits it: `reasoning.summary` already set to the built-in default.
+    fn built_response_request() -> CreateResponseWrapper {
+        CreateResponseWrapper::new(rs::CreateResponse {
+            reasoning: Some(rs::Reasoning {
+                effort: Some(rs::ReasoningEffort::High),
+                summary: Some(rs::ReasoningSummary::Concise),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    }
+
+    fn client_with_summary(
+        summary: Option<xai_grok_sampling_types::ReasoningSummary>,
+    ) -> SamplingClient {
+        SamplingClient::new(SamplerConfig {
+            reasoning_summary: summary,
+            ..minimal_config()
+        })
+        .expect("client should construct")
+    }
+
+    #[test]
+    fn reasoning_summary_unset_keeps_the_built_request() {
+        let client = client_with_summary(None);
+        let mut request = built_response_request();
+        client.apply_response_defaults(&mut request).unwrap();
+        let reasoning = request.inner.reasoning.expect("reasoning block kept");
+        assert_eq!(reasoning.effort, Some(rs::ReasoningEffort::High));
+        assert_eq!(reasoning.summary, Some(rs::ReasoningSummary::Concise));
+    }
+
+    #[test]
+    fn reasoning_summary_none_omits_the_field_but_keeps_effort() {
+        let client = client_with_summary(Some(xai_grok_sampling_types::ReasoningSummary::None));
+        let mut request = built_response_request();
+        client.apply_response_defaults(&mut request).unwrap();
+        let body = serde_json::to_value(&request.inner).unwrap();
+        assert_eq!(
+            body.get("reasoning"),
+            Some(&serde_json::json!({ "effort": "high" }))
+        );
+        let reasoning = request
+            .inner
+            .reasoning
+            .expect("reasoning block kept for effort");
+        assert_eq!(reasoning.effort, Some(rs::ReasoningEffort::High));
+        assert_eq!(reasoning.summary, None);
+    }
+
+    #[test]
+    fn reasoning_summary_override_replaces_the_built_value() {
+        let client = client_with_summary(Some(xai_grok_sampling_types::ReasoningSummary::Detailed));
+        let mut request = built_response_request();
+        client.apply_response_defaults(&mut request).unwrap();
+        assert_eq!(
+            request.inner.reasoning.unwrap().summary,
+            Some(rs::ReasoningSummary::Detailed)
+        );
+    }
+
+    #[test]
+    fn reasoning_summary_adds_a_reasoning_block_only_when_there_is_something_to_send() {
+        let with_summary =
+            client_with_summary(Some(xai_grok_sampling_types::ReasoningSummary::Auto));
+        let mut request = CreateResponseWrapper::new(rs::CreateResponse::default());
+        with_summary.apply_response_defaults(&mut request).unwrap();
+        assert_eq!(
+            request.inner.reasoning,
+            Some(rs::Reasoning {
+                effort: None,
+                summary: Some(rs::ReasoningSummary::Auto),
+                ..Default::default()
+            })
+        );
+
+        let without = client_with_summary(Some(xai_grok_sampling_types::ReasoningSummary::None));
+        let mut request = CreateResponseWrapper::new(rs::CreateResponse::default());
+        without.apply_response_defaults(&mut request).unwrap();
+        assert_eq!(request.inner.reasoning, None);
+    }
+
     #[test]
     fn responses_decoder_maps_named_and_data_only_keepalive_to_heartbeat() {
         let named = decode_responses_sse_frame(
@@ -6141,6 +12992,123 @@ mod tests {
         }
     }
 
+    fn strict_lifecycle_created_at_frame(
+        event_type: &str,
+        created_at: serde_json::Value,
+    ) -> String {
+        serde_json::json!({
+            "type": event_type,
+            "sequence_number": 1,
+            "response": {
+                "id": "resp_created_at_test",
+                "object": "response",
+                "created_at": created_at,
+                "model": "qwen3.8-flash-next",
+                "status": if event_type == "response.completed" {
+                    "completed"
+                } else {
+                    "in_progress"
+                },
+                "output": []
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn strict_lifecycle_integral_float_created_at_decodes() {
+        let mut failures = Vec::new();
+        for event_type in [
+            "response.created",
+            "response.in_progress",
+            "response.completed",
+        ] {
+            let integer =
+                strict_lifecycle_created_at_frame(event_type, serde_json::json!(1792951146_u64));
+            serde_json::from_str::<rs::ResponseStreamEvent>(&integer)
+                .expect("integer twin decodes on the strict fast path");
+            let data =
+                strict_lifecycle_created_at_frame(event_type, serde_json::json!(1792951146.0));
+            match deserialize_response_event_for_dialect(
+                &data,
+                ResponsesWireDialect::Strict,
+                "qwen3.8-flash-next",
+            ) {
+                Ok(Some(event)) => {
+                    let (actual_type, created_at) = match event {
+                        rs::ResponseStreamEvent::ResponseCreated(event) => {
+                            ("response.created", event.response.created_at)
+                        }
+                        rs::ResponseStreamEvent::ResponseInProgress(event) => {
+                            ("response.in_progress", event.response.created_at)
+                        }
+                        rs::ResponseStreamEvent::ResponseCompleted(event) => {
+                            ("response.completed", event.response.created_at)
+                        }
+                        event => panic!("unexpected lifecycle event: {event:?}"),
+                    };
+                    assert_eq!((actual_type, created_at), (event_type, 1792951146));
+                }
+                result => failures.push(format!("{event_type}: {result:?}")),
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "integral-float lifecycle frames must decode: {failures:?}"
+        );
+    }
+
+    #[test]
+    fn strict_lifecycle_integer_created_at_unchanged() {
+        for event_type in [
+            "response.created",
+            "response.in_progress",
+            "response.completed",
+        ] {
+            let data =
+                strict_lifecycle_created_at_frame(event_type, serde_json::json!(1792951146_u64));
+            let baseline = serde_json::from_str::<rs::ResponseStreamEvent>(&data)
+                .expect("integer lifecycle frame decodes on the strict fast path");
+            let decoded = deserialize_response_event_for_dialect(
+                &data,
+                ResponsesWireDialect::Strict,
+                "qwen3.8-flash-next",
+            )
+            .expect("integer lifecycle frame decodes")
+            .expect("integer lifecycle frame is not skipped");
+            assert_eq!(
+                serde_json::to_value(decoded).unwrap(),
+                serde_json::to_value(baseline).unwrap(),
+                "{event_type} must preserve the whole typed event"
+            );
+        }
+    }
+
+    #[test]
+    fn strict_lifecycle_invalid_created_at_stays_rejected() {
+        let integer = strict_lifecycle_created_at_frame(
+            "response.created",
+            serde_json::json!(1792951146_u64),
+        );
+        serde_json::from_str::<rs::ResponseStreamEvent>(&integer)
+            .expect("integer twin decodes on the strict fast path");
+        for created_at in [1792951146.5, -1.0] {
+            let data = strict_lifecycle_created_at_frame(
+                "response.created",
+                serde_json::json!(created_at),
+            );
+            let decoded = deserialize_response_event_for_dialect(
+                &data,
+                ResponsesWireDialect::Strict,
+                "qwen3.8-flash-next",
+            );
+            assert!(
+                matches!(&decoded, Err(SamplingError::Serialization(_))),
+                "created_at {created_at:?} must remain rejected: {decoded:?}"
+            );
+        }
+    }
+
     #[test]
     fn strict_decoder_does_not_synthesize_a_missing_sequence_number() {
         let decoded = decode_responses_sse_frame(
@@ -6179,7 +13147,7 @@ mod tests {
     // Codex remote compaction v2
     // -----------------------------------------------------------------------
 
-    /// Provenance: open-grok@240c99c9 xai-grok-sampler/src/client.rs:4518 :: codex_remote_compaction_v2_body_keeps_stream_contract_fields (verbatim)
+    /// Provenance: open-grok@240c99c9 xai-grok-sampler/src/client.rs:4518 :: codex_remote_compaction_v2_body_keeps_stream_contract_fields (adapted: retain the required output budget)
     #[test]
     fn codex_remote_compaction_v2_body_keeps_stream_contract_fields() {
         let mut body = serde_json::json!({
@@ -6210,7 +13178,7 @@ mod tests {
             serde_json::json!(["reasoning.encrypted_content"])
         );
         assert!(body.get("temperature").is_none());
-        assert!(body.get("max_output_tokens").is_none());
+        assert_eq!(body["max_output_tokens"], 1234);
     }
 
     /// Provenance: open-grok@240c99c9 xai-grok-sampler/src/client.rs:4551 :: idless_compaction_output_uses_typed_sentinel_only (adapted: the worktree repair pass is `repair_output_item`)
@@ -6462,6 +13430,41 @@ mod tests {
         );
     }
 
+    #[test]
+    fn f10_codex_compaction_trigger_retains_supported_output_cap() {
+        let client = codex_compaction_body_test_client();
+        for cap in [None, Some(20_000), Some(24_000)] {
+            let mut request = ConversationRequest::from_items(vec![
+                xai_grok_sampling_types::ConversationItem::user("compact me"),
+            ]);
+            request.max_output_tokens = cap;
+            let body = client
+                .codex_compaction_request_body(&request, "", true, &mut DAnchorState::default())
+                .unwrap();
+            assert_eq!(body["max_output_tokens"], cap.unwrap_or(20_000));
+        }
+    }
+
+    #[test]
+    fn f10_codex_compaction_trigger_refuses_lower_output_cap() {
+        let client = codex_compaction_body_test_client();
+        let mut request =
+            ConversationRequest::from_items(vec![xai_grok_sampling_types::ConversationItem::user(
+                "compact me",
+            )]);
+        request.max_output_tokens = Some(19_999);
+        let result =
+            client.codex_compaction_request_body(&request, "", true, &mut DAnchorState::default());
+        assert!(
+            result.is_err(),
+            "a task cap below 20k must not be widened or sent with a trigger"
+        );
+        let fallback = client
+            .codex_compaction_request_body(&request, "", false, &mut DAnchorState::default())
+            .unwrap();
+        assert_eq!(fallback["max_output_tokens"], 19_999);
+    }
+
     /// Codex-dialect client fixture for the compaction body builder unit test (no I/O: `new` only resolves the HTTP client and default headers).
     fn codex_compaction_body_test_client() -> SamplingClient {
         SamplingClient::new(SamplerConfig {
@@ -6499,19 +13502,29 @@ mod tests {
     const INGRESS77_IDLESS_CUSTOM_TOOL_CALL_ADDED: &str =
         include_str!("../testdata/ingress77/idless_custom_tool_call_added.json");
 
-    /// W2-3 RED pin: an action-less web_search_call frame fatals the strict
-    /// parse with `missing field `action``. Passes at RED; must keep passing
-    /// at GREEN (raw strict parse is never repaired).
+    /// W2-3 (retagged at the 0.42.1 re-pin; B5): async-openai 0.42.1 made
+    /// `WebSearchToolCall.action` an `Option`, so the RAW strict parse of an
+    /// action-less `web_search_call` frame now succeeds with `action: None` —
+    /// the pre-re-pin fatal (`missing field `action``) is gone. This pins the
+    /// raw-parse contract only; the sentinel backfill is the dialect decode's
+    /// Ok-path job (`backfill_actionless_web_search_action`), pinned by the
+    /// sentinel-ingest test below.
     #[test]
-    fn ingress77_actionless_web_search_strict_parse_fatals_missing_action() {
-        let err = serde_json::from_str::<rs::ResponseStreamEvent>(
-            INGRESS77_ACTIONLESS_WEB_SEARCH_DONE,
-        )
-        .unwrap_err();
-        let msg = err.to_string();
+    fn ingress77_actionless_web_search_strict_parse_succeeds_with_action_none() {
+        let event: rs::ResponseStreamEvent =
+            serde_json::from_str(INGRESS77_ACTIONLESS_WEB_SEARCH_DONE)
+                .expect("0.42.1: `action` is `Option`; the raw strict parse no longer fatals");
+        let rs::ResponseStreamEvent::ResponseOutputItemDone(done) = event else {
+            panic!("expected ResponseOutputItemDone");
+        };
+        let rs::OutputItem::WebSearchCall(call) = done.item else {
+            panic!("expected a WebSearchCall output item");
+        };
+        assert_eq!(call.id, "ws_123");
         assert!(
-            msg.contains("missing field `action`"),
-            "RED expectation drifted: {msg}"
+            call.action.is_none(),
+            "the raw strict parse carries no backfill (the dialect layer owns it): {:?}",
+            call.action
         );
     }
 
@@ -6535,11 +13548,14 @@ mod tests {
             panic!("expected WebSearchCall output item");
         };
         assert_eq!(call.id, "ws_123");
-        assert_eq!(call.status, rs::WebSearchToolCallStatus::Completed);
-        let rs::WebSearchToolCallAction::Search(search) = call.action else {
+        assert_eq!(call.status, rs::WebSearchCallStatus::Completed);
+        let Some(rs::WebSearchToolCallAction::Search(search)) = call.action else {
             panic!("expected the sentinel search action");
         };
-        assert!(search.query.is_empty(), "the filled action must be the empty-search sentinel");
+        assert!(
+            search.query.as_deref().map_or(true, str::is_empty),
+            "the filled action must be the empty-search sentinel"
+        );
     }
 
     /// W2-4 RED pin: a native xAI x_search_call frame is an unknown variant of
@@ -6591,9 +13607,10 @@ mod tests {
     /// GREEN.
     #[test]
     fn ingress77_idless_custom_tool_call_strict_parse_fatals_missing_id() {
-        let err =
-            serde_json::from_str::<rs::ResponseStreamEvent>(INGRESS77_IDLESS_CUSTOM_TOOL_CALL_ADDED)
-                .unwrap_err();
+        let err = serde_json::from_str::<rs::ResponseStreamEvent>(
+            INGRESS77_IDLESS_CUSTOM_TOOL_CALL_ADDED,
+        )
+        .unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("missing field `id`"),
@@ -6631,8 +13648,8 @@ mod tests {
     /// fails; GREEN post-cut: it parses with the sentinel action.
     #[test]
     fn ingress77_repair_actionless_web_search_item() {
-        let frame: serde_json::Value = serde_json::from_str(INGRESS77_ACTIONLESS_WEB_SEARCH_DONE)
-            .unwrap();
+        let frame: serde_json::Value =
+            serde_json::from_str(INGRESS77_ACTIONLESS_WEB_SEARCH_DONE).unwrap();
         let mut item = frame["item"].clone();
         repair_output_item(&mut item);
         let typed: rs::OutputItem = serde_json::from_value(item)
@@ -6640,10 +13657,10 @@ mod tests {
         let rs::OutputItem::WebSearchCall(call) = typed else {
             panic!("expected WebSearchCall");
         };
-        let rs::WebSearchToolCallAction::Search(search) = call.action else {
+        let Some(rs::WebSearchToolCallAction::Search(search)) = call.action else {
             panic!("expected the sentinel search action");
         };
-        assert!(search.query.is_empty());
+        assert!(search.query.as_deref().map_or(true, str::is_empty));
         assert!(search.sources.is_none_or(|sources| sources.is_empty()));
     }
 
@@ -6652,7 +13669,8 @@ mod tests {
     /// `type` is rewritten; the four carrier fields are donor-pinned).
     #[test]
     fn ingress77_repair_native_x_search_item() {
-        let frame: serde_json::Value = serde_json::from_str(INGRESS77_NATIVE_X_SEARCH_ADDED).unwrap();
+        let frame: serde_json::Value =
+            serde_json::from_str(INGRESS77_NATIVE_X_SEARCH_ADDED).unwrap();
         let mut item = frame["item"].clone();
         repair_output_item(&mut item);
         assert_eq!(
@@ -6678,8 +13696,8 @@ mod tests {
             serde_json::from_str(INGRESS77_IDLESS_CUSTOM_TOOL_CALL_ADDED).unwrap();
         let mut item = frame["item"].clone();
         repair_output_item(&mut item);
-        let typed: rs::OutputItem =
-            serde_json::from_value(item).expect("RED today: missing field `id`; GREEN: filled parse");
+        let typed: rs::OutputItem = serde_json::from_value(item)
+            .expect("RED today: missing field `id`; GREEN: filled parse");
         let rs::OutputItem::CustomToolCall(call) = typed else {
             panic!("expected CustomToolCall");
         };
@@ -6697,7 +13715,10 @@ mod tests {
             ..SamplerConfig::default()
         })
         .expect("sampling client");
-        assert_eq!(client.defaults.ultra_wire_effort, Some(ReasoningEffort::Xhigh));
+        assert_eq!(
+            client.defaults.ultra_wire_effort,
+            Some(ReasoningEffort::Xhigh)
+        );
     }
 
     /// apex-ayl.69 (XW-EMPTYID-1) ordering pin (sdd-69 §3 case 4,
@@ -6728,5 +13749,1456 @@ mod tests {
             body["input"][0].get("id").is_none(),
             "strict rows keep REPLAY-1: the projector strips the reasoning id afterwards"
         );
+    }
+
+    /// apex-6c6: a `tool_search_call` frame must not kill the turn.
+    ///
+    /// Every `data:` frame of the two real ratchet-live captures (wire2-live3) goes through the
+    /// exact per-frame decode the production stream loop invokes (`decode_responses_sse_frame_for_model`,
+    /// the `scan` arm at the Responses stream builder) with the capture's own dialect and model
+    /// (`Codex` / `gpt-5.5`, per `req-00*.json`). The turn SURVIVES iff no frame returns `Err`:
+    /// the stream loop turns a decode `Err` into `SamplingEvent::Failed` and ends the turn.
+    /// Before the async-openai 0.42.1 bump the `tool_search_call` items die here with
+    /// `unknown variant` and the turn is killed.
+    ///
+    /// The structural guard walks the PARSED frames (never substrings, FOOTGUNS C1) and asserts
+    /// the captures still carry the discovery shapes this test claims to cover, so a stale or
+    /// truncated capture fails the test instead of passing vacuously.
+    ///
+    /// Banked verbatim (X1): the in-tree fixtures are byte-identical copies of the
+    /// plans-repo captures in ratchet-capture/captures/2026-09-25-ratchet-live/wire2-live3/ —
+    ///   tool_search_call_frames_resp-003.sse  sha256 1a12a2bb34d80d2742834e7b4e49be246834025aebf63d357277532819b7eb5c
+    ///   tool_search_call_frames_resp-004.sse  sha256 9be52e43326361b38a5a35d51e4bbee1d6185daf997fac1595b947c3c42acc03
+    #[test]
+    fn tool_search_call_frames_do_not_kill_the_turn() {
+        const CAPTURES: &[&str] = &[
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/tool_search_call_frames_resp-003.sse"
+            ),
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/tool_search_call_frames_resp-004.sse"
+            ),
+        ];
+        let mut saw_discovery_item = false;
+        let mut saw_tool_search_tool = false;
+        let mut saw_namespace_tool = false;
+        for path in CAPTURES {
+            let sse = std::fs::read_to_string(path)
+                .unwrap_or_else(|e| panic!("apex-6c6 capture missing at {path}: {e}"));
+            let mut frame_no = 0usize;
+            let mut fatal: Vec<(usize, String)> = Vec::new();
+            for line in sse.lines() {
+                let Some(data) = line.strip_prefix("data:") else {
+                    continue;
+                };
+                let data = data.trim();
+                if data == "[DONE]" {
+                    continue;
+                }
+                frame_no += 1;
+                // Structural guard over the parsed frame.
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(data) {
+                    let output_has_discovery = value
+                        .pointer("/response/output")
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|out| {
+                            out.iter().any(|i| {
+                                i.get("type").and_then(serde_json::Value::as_str)
+                                    == Some("tool_search_call")
+                            })
+                        });
+                    if value
+                        .pointer("/item/type")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("tool_search_call")
+                        || output_has_discovery
+                    {
+                        saw_discovery_item = true;
+                    }
+                    if let Some(tools) = value
+                        .pointer("/response/tools")
+                        .and_then(serde_json::Value::as_array)
+                    {
+                        let kinds: Vec<&str> = tools
+                            .iter()
+                            .filter_map(|t| t.get("type").and_then(serde_json::Value::as_str))
+                            .collect();
+                        if kinds.iter().any(|&k| k == "tool_search") {
+                            saw_tool_search_tool = true;
+                        }
+                        if kinds.iter().any(|&k| k == "namespace") {
+                            saw_namespace_tool = true;
+                        }
+                    }
+                }
+                let decoded = decode_responses_sse_frame_for_model(
+                    "",
+                    data,
+                    ResponsesWireDialect::Codex,
+                    "gpt-5.5",
+                );
+                if let Err(error) = decoded {
+                    fatal.push((frame_no, error.to_string()));
+                }
+            }
+            assert!(frame_no > 0, "no data frames parsed from {path}");
+            assert!(
+                fatal.is_empty(),
+                "turn dies in {path}: {frame_no} frames decoded, fatal: {fatal:?}"
+            );
+        }
+        assert!(
+            saw_discovery_item,
+            "captures no longer carry a tool_search_call item; re-pin the capture"
+        );
+        assert!(
+            saw_tool_search_tool,
+            "captures no longer carry an echoed tool_search tool; re-pin the capture"
+        );
+        assert!(
+            saw_namespace_tool,
+            "captures no longer carry an echoed namespace tool; re-pin the capture"
+        );
+    }
+
+    const MDS_SECRET: &str = "MSS_STOP_EXTENSION_SENTINEL";
+    const MDS_ORDINARY: &str = "MSS_ORDINARY_DIAG_SENTINEL";
+
+    struct MdsSuccessCase {
+        name: &'static str,
+        frames: Vec<(String, String)>,
+    }
+
+    fn mds_start(details: &str) -> String {
+        format!(
+            r#"{{"type":"message_start","message":{{"id":"mds-message","type":"message","role":"assistant","model":"mds-model","content":[],"usage":{{"input_tokens":17,"output_tokens":0}}{details}}}}}"#
+        )
+    }
+
+    fn mds_terminal(details: &str, extra: &str) -> String {
+        format!(
+            r#"{{"type":"message_delta","delta":{{"stop_reason":"refusal","stop_sequence":"ordinary-end"{details}}},"usage":{{"input_tokens":19,"output_tokens":23,"cache_read_input_tokens":11,"cache_creation_input_tokens":13}}{extra}}}"#
+        )
+    }
+
+    fn mds_success_cases() -> Vec<MdsSuccessCase> {
+        const DETAILS: &str = r#","stop_details":{"type":"refusal","category":"ordinary-category","explanation":"MSS_ORDINARY_DIAG_SENTINEL","fallback_has_prefill_claim":true,"resumable":false}"#;
+        const TOKEN: &str = r#","stop_details":{"type":"refusal","category":"ordinary-category","explanation":"MSS_ORDINARY_DIAG_SENTINEL","fallback_credit_token":"MSS_STOP_EXTENSION_SENTINEL","resumable":false}"#;
+        const MASKED: &str = r#","stop_details":{"type":"refusal","category":"ordinary-category","explanation":"MSS_ORDINARY_DIAG_SENTINEL","fallback_credit_token":"[REDACTED_STOP_EXTENSION]","resumable":false}"#;
+        const ESCAPED: &str = r#", "stop\u005fdetails" : {"fallback_credit_\u0074oken" : "MSS_STOP_EXTENSION_SEN\u0054INEL", "explanation":"MSS_ORDINARY_DIAG_SENTINEL"}"#;
+        const ESCAPED_MASKED: &str = r#", "stop\u005fdetails" : {"fallback_credit_\u0074oken" : "[REDACTED_STOP_EXTENSION]", "explanation":"MSS_ORDINARY_DIAG_SENTINEL"}"#;
+        const DUPLICATES: &str = r#","stop_details":{"fallback_credit_token":"MSS_STOP_EXTENSION_SENTINEL","n":1e+02,"n":-0,"fallback_credit_token":{"nested":["MSS_STOP_EXTENSION_SENTINEL",false]},"explanation":"MSS_ORDINARY_DIAG_SENTINEL"}"#;
+        const DUPLICATES_MASKED: &str = r#","stop_details":{"fallback_credit_token":"[REDACTED_STOP_EXTENSION]","n":1e+02,"n":-0,"fallback_credit_token":"[REDACTED_STOP_EXTENSION]","explanation":"MSS_ORDINARY_DIAG_SENTINEL"}"#;
+        const UNRELATED: &str = r#","tool_input":{"stop_details":{"fallback_credit_token":"MSS_ORDINARY_DIAG_SENTINEL"}},"text":"fallback_credit_token stop_details","number":1.2300e+02,"number":-0,"escaped":"\u0061\/b""#;
+        let variants = [
+            ("ordinary", "", "", DETAILS, DETAILS, UNRELATED, UNRELATED),
+            (
+                "null-details",
+                ",\"stop_details\":null",
+                ",\"stop_details\":null",
+                ",\"stop_details\":null",
+                ",\"stop_details\":null",
+                "",
+                "",
+            ),
+            (
+                "null-token",
+                "",
+                "",
+                r#","stop_details":{"fallback_credit_token":null}"#,
+                r#","stop_details":{"fallback_credit_token":null}"#,
+                "",
+                "",
+            ),
+            ("start-token", TOKEN, MASKED, DETAILS, DETAILS, "", ""),
+            (
+                "terminal-token",
+                "",
+                "",
+                TOKEN,
+                MASKED,
+                UNRELATED,
+                UNRELATED,
+            ),
+            (
+                "escaped-selected",
+                ESCAPED,
+                ESCAPED_MASKED,
+                ESCAPED,
+                ESCAPED_MASKED,
+                "",
+                "",
+            ),
+            (
+                "duplicate-selected",
+                "",
+                "",
+                DUPLICATES,
+                DUPLICATES_MASKED,
+                "",
+                "",
+            ),
+            (
+                "top-level-selected",
+                "",
+                "",
+                DETAILS,
+                DETAILS,
+                TOKEN,
+                MASKED,
+            ),
+            (
+                "empty-token",
+                "",
+                "",
+                r#","stop_details":{"fallback_credit_token":""}"#,
+                r#","stop_details":{"fallback_credit_token":"[REDACTED_STOP_EXTENSION]"}"#,
+                "",
+                "",
+            ),
+            (
+                "boolean-token",
+                "",
+                "",
+                r#","stop_details":{"fallback_credit_token":false}"#,
+                r#","stop_details":{"fallback_credit_token":"[REDACTED_STOP_EXTENSION]"}"#,
+                "",
+                "",
+            ),
+            (
+                "numeric-token",
+                "",
+                "",
+                r#","stop_details":{"fallback_credit_token":-0.00e+2}"#,
+                r#","stop_details":{"fallback_credit_token":"[REDACTED_STOP_EXTENSION]"}"#,
+                "",
+                "",
+            ),
+        ];
+        variants
+            .into_iter()
+            .map(|(name, start, start_view, terminal, terminal_view, extra, extra_view)| {
+                let mut frames = vec![(mds_start(start), mds_start(start_view))];
+                for raw in [
+                    r#"{"type":"content_block_start","index":7,"content_block":{"type":"text","text":""}}"#,
+                    r#"{ "type":"content_block_delta", "index":7, "delta":{"type":"text_delta","text":"MSS_ORDINARY_DIAG_SENTINEL"}, "ordinary":1e+02, "ordinary":-0 }"#,
+                    r#"{"type":"content_block_stop","index":7}"#,
+                ] {
+                    frames.push((raw.to_owned(), raw.to_owned()));
+                }
+                frames.push((mds_terminal(terminal, extra), mds_terminal(terminal_view, extra_view)));
+                frames.push((r#"{"type":"message_stop"}"#.to_owned(), r#"{"type":"message_stop"}"#.to_owned()));
+                MdsSuccessCase { name, frames }
+            })
+            .collect()
+    }
+
+    #[derive(Clone, Default)]
+    struct MdsLog(std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>);
+
+    struct MdsRecordWriter {
+        log: MdsLog,
+        bytes: Vec<u8>,
+    }
+
+    impl std::io::Write for MdsRecordWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Drop for MdsRecordWriter {
+        fn drop(&mut self) {
+            self.log
+                .0
+                .lock()
+                .unwrap()
+                .push(std::mem::take(&mut self.bytes));
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for MdsLog {
+        type Writer = MdsRecordWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            MdsRecordWriter {
+                log: self.clone(),
+                bytes: Vec::new(),
+            }
+        }
+    }
+
+    struct MdsOutput {
+        text: String,
+        records: Vec<String>,
+    }
+
+    impl MdsLog {
+        fn output(&self, observations: &[MdsObservation]) -> MdsOutput {
+            let records: Vec<_> = self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|bytes| {
+                    let text = String::from_utf8(bytes.clone()).unwrap();
+                    mds_normalize_endpoints(text, observations)
+                })
+                .collect();
+            let text = records.concat();
+            MdsOutput { text, records }
+        }
+    }
+
+    struct MdsServer {
+        base_url: String,
+        shutdown: tokio::sync::oneshot::Sender<()>,
+        task: tokio::task::JoinHandle<()>,
+        requests: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    }
+
+    impl MdsServer {
+        async fn finish(mut self) -> Vec<serde_json::Value> {
+            let _ = self.shutdown.send(());
+            match tokio::time::timeout(std::time::Duration::from_secs(10), &mut self.task).await {
+                Ok(result) => result.expect("MDS_HTTP_SERVER_COMPLETED"),
+                Err(_) => {
+                    self.task.abort();
+                    let _ = self.task.await;
+                    panic!("MDS_HTTP_SHUTDOWN_DEADLINE");
+                }
+            }
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    async fn mds_server(body: Vec<u8>, content_type: &'static str) -> MdsServer {
+        let marker = body
+            .windows(18)
+            .position(|w| w == &MDS_SECRET.as_bytes()[..18]);
+        let cut = marker
+            .map_or(body.len() / 2, |offset| offset + 9)
+            .max(3)
+            .min(body.len());
+        let chunks = [body[..cut].to_vec(), body[cut..].to_vec()];
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured = requests.clone();
+        let app = axum::Router::new().route(
+            "/v1/messages",
+            axum::routing::post(move |request: axum::body::Bytes| {
+                let chunks = chunks.clone();
+                let captured = captured.clone();
+                async move {
+                    captured
+                        .lock()
+                        .unwrap()
+                        .push(serde_json::from_slice(&request).unwrap());
+                    let stream =
+                        futures_util::stream::iter(chunks.into_iter().map(Ok::<_, std::io::Error>));
+                    axum::response::Response::builder()
+                        .status(200)
+                        .header("content-type", content_type)
+                        .body(axum::body::Body::from_stream(stream))
+                        .unwrap()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (shutdown, stopped) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = stopped.await;
+                })
+                .await
+                .unwrap();
+        });
+        MdsServer {
+            base_url,
+            shutdown,
+            task,
+            requests,
+        }
+    }
+
+    fn mds_sse(frames: &[(String, String)]) -> Vec<u8> {
+        let mut wire = String::from("\u{feff}");
+        for (raw, _) in frames {
+            for line in raw.split('\n') {
+                wire.push_str("data: ");
+                wire.push_str(line);
+                wire.push_str("\r\n");
+            }
+            wire.push_str("\r\n");
+        }
+        wire.push_str("data: [DONE]\r\n\r\n");
+        wire.into_bytes()
+    }
+
+    fn mds_config(base_url: &str) -> SamplerConfig {
+        SamplerConfig {
+            api_key: Some("mds-synthetic-test-key".to_owned()),
+            base_url: base_url.to_owned(),
+            model: "mds-model".to_owned(),
+            api_backend: ApiBackend::Messages,
+            auth_scheme: AuthScheme::Bearer,
+            max_completion_tokens: Some(128),
+            max_retries: Some(0),
+            ..SamplerConfig::default()
+        }
+    }
+
+    struct MdsObservation {
+        name: &'static str,
+        base_url: String,
+        outcome: serde_json::Value,
+    }
+
+    // Infer the public request type without a sampler-types dependency in telemetry.
+    fn mds_default_request<T: Default, R>(_: impl FnOnce(T) -> R) -> T {
+        T::default()
+    }
+
+    fn mds_success_observations(dispatch: &tracing::Dispatch) -> Vec<MdsObservation> {
+        tracing::dispatcher::with_default(dispatch, || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let mut observations = Vec::new();
+                for case in mds_success_cases() {
+                    let span = tracing::info_span!(target: "sampling_log", "mds_diagnostic", case = case.name);
+                    let observed = async {
+                        let server = mds_server(mds_sse(&case.frames), "text/event-stream").await;
+                        let base_url = server.base_url.clone();
+                        let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                            let client = SamplingClient::new(mds_config(&base_url)).map_err(|e| e.to_string())?;
+                            let mut request = mds_default_request(|r| client.conversation_messages(r));
+                            request.items.push(serde_json::from_value(serde_json::json!({
+                                "type": "user", "content": [{"type": "text", "text": "diagnostic request"}]
+                            })).map_err(|e| e.to_string())?);
+                            let response = client.conversation_collect_with_idle_timeout(
+                                request, std::time::Duration::from_secs(5),
+                            ).await.map_err(|e| e.to_string())?;
+                            Ok::<_, String>(serde_json::json!({
+                                "text": response.assistant().map(|a| a.content.as_ref()),
+                                "stop_reason": response.stop_reason,
+                                "usage": response.usage,
+                                "raw_stop_reason": response.raw_stop_reason,
+                                "stop_sequence": response.stop_sequence,
+                                "message_id": response.message_id,
+                                "stop_message": response.stop_message,
+                            }))
+                        }).await;
+                        let requests = server.finish().await;
+                        assert_eq!(requests.len(), 1, "MDS_HTTP_REQUEST_COUNT: {} result={result:?}", case.name);
+                        assert_eq!(requests[0]["model"], "mds-model");
+                        assert_eq!(requests[0]["stream"], true);
+                        let outcome = result.expect("MDS_HTTP_DEADLINE").expect("MDS_STRICT_PARSER_SUCCESS");
+                        let terminal: serde_json::Value = serde_json::from_str(&case.frames[4].0).unwrap();
+                        assert_eq!(outcome, serde_json::json!({
+                            "text": MDS_ORDINARY,
+                            "stop_reason": "content_filter",
+                            "usage": {
+                                "prompt_tokens": 43, "completion_tokens": 23, "total_tokens": 66,
+                                "reasoning_tokens": 0, "cached_prompt_tokens": 11,
+                                "cache_creation_prompt_tokens": 13, "cache_creation_5m_input_tokens": 0,
+                                "cache_creation_1h_input_tokens": 0,
+                            },
+                            "raw_stop_reason": "refusal", "stop_sequence": "ordinary-end",
+                            "message_id": "mds-message",
+                            "stop_message": terminal.pointer("/delta/stop_details/explanation"),
+                        }), "MDS_SUCCESS_OUTCOME: {}", case.name);
+                        MdsObservation { name: case.name, base_url, outcome }
+                    }.instrument(span).await;
+                    observations.push(observed);
+                }
+                observations
+            })
+        })
+    }
+
+    fn mds_normalize_endpoints(mut output: String, observations: &[MdsObservation]) -> String {
+        for observation in observations {
+            output = output.replace(&observation.base_url, "http://127.0.0.1:PORT/v1");
+        }
+        output
+    }
+
+    fn mds_ordinary_success() -> (MdsOutput, Vec<MdsObservation>) {
+        let buffer = MdsLog::default();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(buffer.clone())
+            .finish();
+        let observations = mds_success_observations(&tracing::Dispatch::new(subscriber));
+        (buffer.output(&observations), observations)
+    }
+    fn mds_expected_ordinary_success() -> Vec<String> {
+        let mut records = Vec::new();
+        for case in mds_success_cases() {
+            let prefix = format!(
+                " INFO mds_diagnostic{{case=\"{}\"}}: sampling_log: ",
+                case.name
+            );
+            records.push(format!("{prefix}event=\"client_new\" base_url=http://127.0.0.1:PORT/v1 model=mds-model api_backend=Messages auth_scheme=Bearer request_compression=None reasoning_effort=\"unset\" has_api_key=true has_bearer_resolver=false has_authorization_header=true has_x_api_key_header=false\n"));
+            for (_, view) in case.frames {
+                records.push(format!(
+                    "{prefix}event=\"sse_chunk\" backend=\"messages\" data={view}\n"
+                ));
+            }
+        }
+        records
+    }
+
+    fn mds_assert_ordinary_success(output: &MdsOutput, observations: &[MdsObservation]) {
+        let records: Vec<_> = output
+            .records
+            .iter()
+            .filter(|record| {
+                record.contains("event=\"client_new\"") || record.contains("event=\"sse_chunk\"")
+            })
+            .cloned()
+            .collect();
+        println!(
+            "MDS_SUCCESS_OBSERVATION {}",
+            serde_json::json!({
+                "mode": "ordinary", "records": records, "output": output.text,
+                "cases": observations.iter().map(|o| serde_json::json!({
+                    "name": o.name, "outcome": o.outcome, "status": 200,
+                })).collect::<Vec<_>>(),
+            })
+        );
+        let expected = mds_expected_ordinary_success();
+        assert_eq!(
+            records.len(),
+            expected.len(),
+            "MDS_ORDINARY_LIVE_RECORD_COUNT"
+        );
+        assert_eq!(
+            &records[..21],
+            &expected[..21],
+            "MDS_ORDINARY_SSE_PRESERVATION"
+        );
+        println!("MDS_ORDINARY_PRESERVATION_PASSED cases=3 records=21");
+        assert!(
+            !output.text.contains("MSS_STOP_EXTENSION_"),
+            "MDS_SSE_MARKER_ABSENCE ordinary output"
+        );
+        assert_eq!(records, expected, "MDS_SELECTIVE_SSE_PRESERVATION");
+        println!(
+            "MDS_SUCCESS_ASSERTIONS_PASSED mode=ordinary cases={}",
+            observations.len()
+        );
+    }
+
+    #[test]
+    fn mss_u4_stop_extension_not_in_success_sse_logs() {
+        let (output, observations) = mds_ordinary_success();
+        mds_assert_ordinary_success(&output, &observations);
+    }
+
+    const MDS_UNAVAILABLE: &str = "[UNAVAILABLE: unprojectable sensitive stop metadata]";
+
+    struct MdsStreamErrorCase {
+        name: &'static str,
+        raw: String,
+        view: String,
+        required_error: &'static str,
+        projection_reason: Option<&'static str>,
+    }
+
+    fn mds_error_delta(details: &str, usage: &str) -> String {
+        format!(
+            r#"{{"type":"message_delta","delta":{{"stop_reason":"refusal","stop_sequence":"ordinary-end"{details}}},"usage":{usage},"ordinary":1e+02,"ordinary":-0}}"#
+        )
+    }
+
+    fn mds_stream_error_cases() -> Vec<MdsStreamErrorCase> {
+        const ORDINARY: &str = r#","stop_details":{"type":"refusal","category":"ordinary-category","explanation":"MSS_ORDINARY_DIAG_SENTINEL","resumable":false}"#;
+        const SECRET: &str = r#","stop_details":{"type":"refusal","category":"ordinary-category","explanation":"MSS_ORDINARY_DIAG_SENTINEL","fallback_credit_token":"MSS_STOP_EXTENSION_SENTINEL","resumable":false}"#;
+        const MASKED: &str = r#","stop_details":{"type":"refusal","category":"ordinary-category","explanation":"MSS_ORDINARY_DIAG_SENTINEL","fallback_credit_token":"[REDACTED_STOP_EXTENSION]","resumable":false}"#;
+        const ESCAPED: &str = r#", "stop\u005fdetails" : {"explanation":"MSS_ORDINARY_DIAG_SENTINEL", "fallback_credit_\u0074oken":"MSS_STOP_EXTENSION_SEN\u0054INEL"}"#;
+        const ESCAPED_VIEW: &str = r#", "stop\u005fdetails" : {"explanation":"MSS_ORDINARY_DIAG_SENTINEL", "fallback_credit_\u0074oken":"[REDACTED_STOP_EXTENSION]"}"#;
+        const WRONG: &str = r#"{"output_tokens":"MSS_ORDINARY_DIAG_SENTINEL"}"#;
+        const MISSING: &str = "missing field `output_tokens`";
+        const WRONG_REASON: &str =
+            "invalid type: string \"MSS_ORDINARY_DIAG_SENTINEL\", expected u32";
+        let ordinary_cases = [
+            ("stream-ordinary-missing", ORDINARY, ORDINARY, "{}", MISSING),
+            (
+                "stream-ordinary-wrong-type",
+                ORDINARY,
+                ORDINARY,
+                WRONG,
+                WRONG_REASON,
+            ),
+            ("stream-mixed-missing", SECRET, MASKED, "{}", MISSING),
+            (
+                "stream-mixed-wrong-type",
+                SECRET,
+                MASKED,
+                WRONG,
+                WRONG_REASON,
+            ),
+            (
+                "stream-escaped-selected",
+                ESCAPED,
+                ESCAPED_VIEW,
+                "{}",
+                MISSING,
+            ),
+            (
+                "stream-null-selected",
+                r#","stop_details":{"fallback_credit_token":null}"#,
+                r#","stop_details":{"fallback_credit_token":null}"#,
+                "{}",
+                MISSING,
+            ),
+            (
+                "stream-structured-selected",
+                r#","stop_details":{"fallback_credit_token":{"nested":["MSS_STOP_EXTENSION_SENTINEL",false]},"explanation":"MSS_ORDINARY_DIAG_SENTINEL"}"#,
+                r#","stop_details":{"fallback_credit_token":"[REDACTED_STOP_EXTENSION]","explanation":"MSS_ORDINARY_DIAG_SENTINEL"}"#,
+                "{}",
+                MISSING,
+            ),
+            (
+                "stream-selected-number-error",
+                r#","stop_details":{"fallback_credit_token":1e99999,"explanation":"MSS_ORDINARY_DIAG_SENTINEL"}"#,
+                r#","stop_details":{"fallback_credit_token":"[REDACTED_STOP_EXTENSION]","explanation":"MSS_ORDINARY_DIAG_SENTINEL"}"#,
+                r#"{"output_tokens":2}"#,
+                "number out of range",
+            ),
+        ];
+        let mut cases: Vec<_> = ordinary_cases
+            .into_iter()
+            .map(
+                |(name, raw, view, usage, required_error)| MdsStreamErrorCase {
+                    name,
+                    raw: mds_error_delta(raw, usage),
+                    view: mds_error_delta(view, usage),
+                    required_error,
+                    projection_reason: None,
+                },
+            )
+            .collect();
+        for (name, raw, view, required_error, projection_reason) in [
+            (
+                "stream-ordinary-truncated",
+                r#"{"type":"message_delta","ordinary":"MSS_ORDINARY_DIAG_SENTINEL"#,
+                r#"{"type":"message_delta","ordinary":"MSS_ORDINARY_DIAG_SENTINEL"#,
+                "EOF while parsing a string",
+                None,
+            ),
+            (
+                "stream-sensitive-truncated",
+                r#"{"type":"message_delta","delta":{"stop_details":{"fallback_credit_token":"MSS_STOP_EXTENSION_SENTINEL"#,
+                MDS_UNAVAILABLE,
+                "EOF while parsing a string",
+                Some("truncated_selected_value"),
+            ),
+            (
+                "stream-ordinary-invalid-key",
+                r#"{"type":"message_delta","delta":{"stop_details":{"ordinary_\uZZZZ":"MSS_ORDINARY_DIAG_SENTINEL"}},"usage":{}}"#,
+                r#"{"type":"message_delta","delta":{"stop_details":{"ordinary_\uZZZZ":"MSS_ORDINARY_DIAG_SENTINEL"}},"usage":{}}"#,
+                "invalid escape",
+                None,
+            ),
+            (
+                "stream-sensitive-invalid-key",
+                r#"{"type":"message_delta","delta":{"stop_details":{"fallback_credit_\uZZZZ":"MSS_STOP_EXTENSION_SENTINEL"}},"usage":{}}"#,
+                MDS_UNAVAILABLE,
+                "invalid escape",
+                Some("ambiguous_relevant_key"),
+            ),
+        ] {
+            cases.push(MdsStreamErrorCase {
+                name,
+                raw: raw.to_owned(),
+                view: view.to_owned(),
+                required_error,
+                projection_reason,
+            });
+        }
+        cases.push(MdsStreamErrorCase {
+            name: "stream-mixed-trailing-malformed",
+            raw: format!(r#"{{"type":"message_delta","delta":{{"stop_reason":"refusal"{SECRET}}},"usage":{{}},"ordinary":"#),
+            view: format!(r#"{{"type":"message_delta","delta":{{"stop_reason":"refusal"{MASKED}}},"usage":{{}},"ordinary":"#),
+            required_error: "EOF while parsing a value",
+            projection_reason: None,
+        });
+        cases.push(MdsStreamErrorCase {
+            name: "stream-multiline-mixed",
+            raw: format!("{{\n\"type\":\"message_delta\",\n\"delta\":{{\"stop_reason\":\"refusal\"{SECRET}}},\n\"usage\":{{}}\n}}"),
+            view: format!("{{\n\"type\":\"message_delta\",\n\"delta\":{{\"stop_reason\":\"refusal\"{MASKED}}},\n\"usage\":{{}}\n}}"),
+            required_error: MISSING,
+            projection_reason: None,
+        });
+        cases.extend(mds_stream_structural_error_cases());
+        cases.extend(mds_stream_split_scalar_cases());
+        cases
+    }
+
+    fn mds_stream_error_observations(dispatch: &tracing::Dispatch) -> Vec<MdsObservation> {
+        tracing::dispatcher::with_default(dispatch, || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let mut observations = Vec::new();
+                for case in mds_stream_error_cases() {
+                    let span = tracing::info_span!(target: "sampling_log", "mds_diagnostic", case = case.name);
+                    let observed = async {
+                        let start = mds_start("");
+                        let frames = vec![(start.clone(), start), (case.raw.clone(), case.view.clone())];
+                        let server = mds_server(mds_sse(&frames), "text/event-stream").await;
+                        let base_url = server.base_url.clone();
+                        let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                            let client = SamplingClient::new(mds_config(&base_url)).map_err(|e| e.to_string())?;
+                            let mut request = mds_default_request(|r| client.conversation_messages(r));
+                            request.items.push(serde_json::from_value(serde_json::json!({
+                                "type": "user", "content": [{"type": "text", "text": "diagnostic request"}]
+                            })).map_err(|e| e.to_string())?);
+                            let (mut events, _) = client.conversation_stream_messages(request)
+                                .await.map_err(|e| e.to_string())?;
+                            let first = std::future::poll_fn(|cx| events.as_mut().poll_next(cx)).await
+                                .ok_or("MDS_STREAM_START_ABSENT")?.map_err(|e| e.to_string())?;
+                            let first = serde_json::to_value(first).map_err(|e| e.to_string())?;
+                            let error = match std::future::poll_fn(|cx| events.as_mut().poll_next(cx)).await {
+                                Some(Err(error)) => error,
+                                other => return Err(format!("MDS_EXPECTED_STREAM_SERIALIZATION: {other:?}")),
+                            };
+                            let info = crate::SamplingErrorInfo::from(&error);
+                            if info.kind != crate::SamplingErrorKind::Serialization {
+                                return Err(format!("MDS_WRONG_STREAM_ERROR: {:?}", info.kind));
+                            }
+                            Ok::<_, String>(serde_json::json!({
+                                "kind": "serialization", "error": info.message,
+                                "retryable": info.is_retryable, "first_event": first,
+                            }))
+                        }).await;
+                        let requests = server.finish().await;
+                        assert_eq!(requests.len(), 1, "MDS_STREAM_HTTP_REQUEST_COUNT: {} result={result:?}", case.name);
+                        assert_eq!(requests[0]["stream"], true);
+                        assert_eq!(requests[0]["model"], "mds-model");
+                        let outcome = result.expect("MDS_STREAM_HTTP_DEADLINE").expect("MDS_STREAM_PRIMARY_SERIALIZATION");
+                        assert_eq!(outcome["first_event"]["type"], "message_start");
+                        assert_eq!(outcome["first_event"]["message"]["id"], "mds-message");
+                        assert_eq!(outcome["retryable"], false);
+                        assert!(outcome["error"].as_str().unwrap().contains(case.required_error), "MDS_STREAM_PRIMARY_REASON: {} {outcome}", case.name);
+                        MdsObservation { name: case.name, base_url, outcome }
+                    }.instrument(span).await;
+                    observations.push(observed);
+                }
+                observations
+            })
+        })
+    }
+
+    fn mds_ordinary_stream_errors() -> (MdsOutput, Vec<MdsObservation>) {
+        let buffer = MdsLog::default();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(buffer.clone())
+            .finish();
+        let observations = mds_stream_error_observations(&tracing::Dispatch::new(subscriber));
+        (buffer.output(&observations), observations)
+    }
+
+    fn mds_stream_error_fields<'a>(record: &'a str, name: &str) -> (&'a str, &'a str) {
+        let prefix = format!(
+            "ERROR mds_diagnostic{{case=\"{name}\"}}: xai_grok_sampler::client: Failed to deserialize MessageStreamEvent from stream error="
+        );
+        let fields = record
+            .trim_start()
+            .strip_prefix(&prefix)
+            .expect("MDS_STREAM_EVENT_IDENTITY");
+        let fields = fields
+            .strip_suffix('\n')
+            .expect("MDS_STREAM_RECORD_BOUNDARY");
+        fields
+            .split_once(" raw_data=")
+            .expect("MDS_STREAM_RAW_PRESERVATION")
+    }
+
+    fn mds_assert_stream_errors(output: &MdsOutput, observations: &[MdsObservation]) {
+        let cases = mds_stream_error_cases();
+        let errors: Vec<_> = output
+            .records
+            .iter()
+            .filter(|record| {
+                record.contains("Failed to deserialize MessageStreamEvent from stream")
+            })
+            .collect();
+        let sse: Vec<_> = output
+            .records
+            .iter()
+            .filter(|record| record.contains("event=\"sse_chunk\""))
+            .collect();
+        let clients: Vec<_> = output
+            .records
+            .iter()
+            .filter(|record| record.contains("event=\"client_new\""))
+            .collect();
+        println!(
+            "MDS_STREAM_ERROR_OBSERVATION {}",
+            serde_json::json!({
+                "mode": "ordinary_stream_error", "records": errors, "sse_records": sse,
+                "client_records": clients, "output": output.text,
+                "cases": cases.iter().zip(observations).map(|(case, observed)| serde_json::json!({
+                    "name": case.name, "raw": case.raw, "view": case.view,
+                    "projection_reason": case.projection_reason, "outcome": observed.outcome,
+                    "status": 200,
+                })).collect::<Vec<_>>(),
+            })
+        );
+        assert_eq!(observations.len(), cases.len(), "MDS_STREAM_CASE_COUNT");
+        assert_eq!(clients.len(), cases.len(), "MDS_STREAM_CLIENT_NEW_LIVENESS");
+        assert_eq!(errors.len(), cases.len(), "MDS_STREAM_ERROR_CARDINALITY");
+        assert_eq!(sse.len(), cases.len() * 2, "MDS_STREAM_PREDECODE_LIVENESS");
+        for index in 0..2 {
+            let (error, raw) = mds_stream_error_fields(errors[index], cases[index].name);
+            let primary = observations[index].outcome["error"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("serialization error: ")
+                .unwrap();
+            assert_eq!(
+                error, primary,
+                "MDS_STREAM_ERROR_PRESERVATION: {}",
+                cases[index].name
+            );
+            assert_eq!(
+                raw, cases[index].raw,
+                "MDS_STREAM_RAW_PRESERVATION: {}",
+                cases[index].name
+            );
+        }
+        println!("MDS_STREAM_ORDINARY_PRESERVATION_PASSED cases=2");
+        assert!(
+            !sse[5].contains("MSS_STOP_EXTENSION_"),
+            "MDS_STREAM_D1_PREDECODE_PROTECTED"
+        );
+        assert!(
+            !output.text.contains("MSS_STOP_EXTENSION_"),
+            "MDS_STREAM_MARKER_ABSENCE raw_data/error output"
+        );
+        for (index, (case, observed)) in cases.iter().zip(observations).enumerate() {
+            let (error, raw) = mds_stream_error_fields(errors[index], case.name);
+            let primary = observed.outcome["error"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("serialization error: ")
+                .unwrap();
+            let status = case
+                .projection_reason
+                .map(|reason| format!(" stop_metadata_projection=\"{reason}\""))
+                .unwrap_or_default();
+            assert_eq!(
+                error, primary,
+                "MDS_STREAM_DETAILED_ERROR_PRESERVATION: {}",
+                case.name
+            );
+            assert_eq!(
+                raw,
+                format!("{}{status}", case.view),
+                "MDS_STREAM_SELECTIVE_RAW_PRESERVATION: {}",
+                case.name
+            );
+            let prefix = format!(
+                " INFO mds_diagnostic{{case=\"{}\"}}: sampling_log: ",
+                case.name
+            );
+            assert_eq!(
+                *sse[index * 2],
+                format!(
+                    "{prefix}event=\"sse_chunk\" backend=\"messages\" data={}\n",
+                    mds_start("")
+                ),
+                "MDS_STREAM_START_DATA_PRESERVATION"
+            );
+            assert_eq!(
+                *sse[index * 2 + 1],
+                format!(
+                    "{prefix}event=\"sse_chunk\" backend=\"messages\" data={}{status}\n",
+                    case.view
+                ),
+                "MDS_STREAM_PREDECODE_DATA_PRESERVATION: {}",
+                case.name
+            );
+            assert_eq!(
+                *clients[index],
+                format!(
+                    "{prefix}event=\"client_new\" base_url=http://127.0.0.1:PORT/v1 model=mds-model api_backend=Messages auth_scheme=Bearer request_compression=None reasoning_effort=\"unset\" has_api_key=true has_bearer_resolver=false has_authorization_header=true has_x_api_key_header=false\n"
+                ),
+                "MDS_STREAM_CLIENT_NEW_PRESERVATION"
+            );
+        }
+        println!("MDS_STREAM_ERROR_ASSERTIONS_PASSED cases={}", cases.len());
+    }
+
+    #[test]
+    fn mss_diag_stream_parse_error_is_safe() {
+        let (output, observations) = mds_ordinary_stream_errors();
+        mds_assert_stream_errors(&output, &observations);
+    }
+
+    fn mds_stream_structural_error_cases() -> Vec<MdsStreamErrorCase> {
+        let mut cases = Vec::new();
+        let pairs = [
+            (
+                "stream-ordinary-unbalanced",
+                r#","stop_details":{"ordinary":["MSS_ORDINARY_DIAG_SENTINEL"}"#,
+                r#","stop_details":{"ordinary":["MSS_ORDINARY_DIAG_SENTINEL"}"#,
+                "expected `,` or `]`",
+                None,
+            ),
+            (
+                "stream-selected-unbalanced",
+                r#","stop_details":{"fallback_credit_token":["MSS_STOP_EXTENSION_SENTINEL"}"#,
+                MDS_UNAVAILABLE,
+                "expected `,` or `]`",
+                Some("unbalanced_selected_value"),
+            ),
+            (
+                "stream-ordinary-value-boundary",
+                r#","stop_details":{"ordinary":oops"MSS_ORDINARY_DIAG_SENTINEL"}"#,
+                r#","stop_details":{"ordinary":oops"MSS_ORDINARY_DIAG_SENTINEL"}"#,
+                "expected value",
+                None,
+            ),
+            (
+                "stream-selected-value-boundary",
+                r#","stop_details":{"fallback_credit_token":oops"MSS_STOP_EXTENSION_SENTINEL"}"#,
+                MDS_UNAVAILABLE,
+                "expected value",
+                Some("ambiguous_selected_value"),
+            ),
+            (
+                "stream-ordinary-missing-colon",
+                r#","stop_details":{"ordinary" "MSS_ORDINARY_DIAG_SENTINEL"}"#,
+                r#","stop_details":{"ordinary" "MSS_ORDINARY_DIAG_SENTINEL"}"#,
+                "expected `:`",
+                None,
+            ),
+            (
+                "stream-selected-missing-colon",
+                r#","stop_details":{"fallback_credit_token" "MSS_STOP_EXTENSION_SENTINEL"}"#,
+                MDS_UNAVAILABLE,
+                "expected `:`",
+                Some("ambiguous_selected_member_separator"),
+            ),
+            (
+                "stream-ordinary-unquoted-key",
+                r#","stop_details":{ordinary:"MSS_ORDINARY_DIAG_SENTINEL"}"#,
+                r#","stop_details":{ordinary:"MSS_ORDINARY_DIAG_SENTINEL"}"#,
+                "key must be a string",
+                None,
+            ),
+            (
+                "stream-selected-unquoted-key",
+                r#","stop_details":{fallback_credit_token:"MSS_STOP_EXTENSION_SENTINEL"}"#,
+                MDS_UNAVAILABLE,
+                "key must be a string",
+                Some("ambiguous_object_member"),
+            ),
+            (
+                "stream-selected-safe-tail",
+                r#","stop_details":{"fallback_credit_token":"MSS_STOP_EXTENSION_SENTINEL" nonsense}"#,
+                r#","stop_details":{"fallback_credit_token":"[REDACTED_STOP_EXTENSION]" nonsense}"#,
+                "expected `,` or `}`",
+                None,
+            ),
+            (
+                "stream-selected-ambiguous-tail",
+                r#","stop_details":{"fallback_credit_token":"MSS_STOP_EXTENSION_SENTINEL" fallback_credit_token:"MSS_STOP_EXTENSION_SENTINEL"}"#,
+                MDS_UNAVAILABLE,
+                "expected `,` or `}`",
+                Some("ambiguous_object_boundary"),
+            ),
+        ];
+        for (name, raw, view, required_error, projection_reason) in pairs {
+            cases.push(MdsStreamErrorCase {
+                name,
+                raw: mds_error_delta(raw, "{}"),
+                view: if projection_reason.is_some() {
+                    view.to_owned()
+                } else {
+                    mds_error_delta(view, "{}")
+                },
+                required_error,
+                projection_reason,
+            });
+        }
+        for (name, key, marker, reason) in [
+            ("stream-ordinary-depth", "ordinary", MDS_ORDINARY, None),
+            (
+                "stream-selected-depth",
+                "fallback_credit_token",
+                MDS_SECRET,
+                Some("selected_container_depth_unresolved"),
+            ),
+        ] {
+            let details = format!(
+                ",\"stop_details\":{{\"{key}\":{}\"{marker}\"{}}}",
+                "[".repeat(129),
+                "]".repeat(129)
+            );
+            let raw = mds_error_delta(&details, "{}");
+            cases.push(MdsStreamErrorCase {
+                name,
+                view: if reason.is_some() {
+                    MDS_UNAVAILABLE.to_owned()
+                } else {
+                    raw.clone()
+                },
+                raw,
+                required_error: "recursion limit exceeded",
+                projection_reason: reason,
+            });
+        }
+        for (name, details, view, tail, reason) in [
+            ("stream-ordinary-trailing-data", "", "", " ordinary", None),
+            (
+                "stream-selected-trailing-data",
+                r#","stop_details":{"fallback_credit_token":"MSS_STOP_EXTENSION_SENTINEL"}"#,
+                r#","stop_details":{"fallback_credit_token":"[REDACTED_STOP_EXTENSION]"}"#,
+                " ordinary",
+                None,
+            ),
+            (
+                "stream-ordinary-trailing-object",
+                "",
+                "",
+                r#" {"ordinary":"MSS_ORDINARY_DIAG_SENTINEL"}"#,
+                None,
+            ),
+            (
+                "stream-selected-trailing-object",
+                "",
+                "",
+                r#" {"stop_details":{"fallback_credit_token":"MSS_STOP_EXTENSION_SENTINEL"}}"#,
+                Some("ambiguous_trailing_input"),
+            ),
+        ] {
+            let raw = format!(
+                "{}{tail}",
+                mds_error_delta(details, r#"{"output_tokens":2}"#)
+            );
+            let view = if reason.is_some() {
+                MDS_UNAVAILABLE.to_owned()
+            } else {
+                format!("{}{tail}", mds_error_delta(view, r#"{"output_tokens":2}"#))
+            };
+            cases.push(MdsStreamErrorCase {
+                name,
+                raw,
+                view,
+                required_error: "trailing characters",
+                projection_reason: reason,
+            });
+        }
+        cases
+    }
+
+    struct MdsBodyErrorCase {
+        name: &'static str,
+        raw: Vec<u8>,
+        view: String,
+        required_error: &'static str,
+        projection_reason: Option<&'static str>,
+    }
+
+    fn mds_error_body(details: &str, usage: &str) -> String {
+        format!(
+            r#"{{"id":"mds-body","type":"message","role":"assistant","content":[{{"type":"text","text":"MSS_ORDINARY_DIAG_SENTINEL"}}],"model":"mds-model","stop_reason":"refusal","stop_sequence":"ordinary-end"{details}{usage},"ordinary":1.2300e+02,"ordinary":-0}}"#
+        )
+    }
+
+    fn mds_body_error_cases() -> Vec<MdsBodyErrorCase> {
+        const ORDINARY: &str = r#","stop_details":{"type":"refusal","category":"ordinary-category","explanation":"MSS_ORDINARY_DIAG_SENTINEL","resumable":false}"#;
+        const SECRET: &str = r#","stop_details":{"type":"refusal","category":"ordinary-category","explanation":"MSS_ORDINARY_DIAG_SENTINEL","fallback_credit_token":"MSS_STOP_EXTENSION_SENTINEL","resumable":false}"#;
+        const MASKED: &str = r#","stop_details":{"type":"refusal","category":"ordinary-category","explanation":"MSS_ORDINARY_DIAG_SENTINEL","fallback_credit_token":"[REDACTED_STOP_EXTENSION]","resumable":false}"#;
+        const WRONG: &str =
+            r#","usage":{"input_tokens":"MSS_ORDINARY_DIAG_SENTINEL","output_tokens":2}"#;
+        const MISSING: &str = "missing field `usage`";
+        let pairs = [
+            ("body-ordinary-missing", ORDINARY, ORDINARY, "", MISSING),
+            (
+                "body-ordinary-wrong-type",
+                ORDINARY,
+                ORDINARY,
+                WRONG,
+                "invalid type: string \"MSS_ORDINARY_DIAG_SENTINEL\", expected u32",
+            ),
+            ("body-mixed-missing", SECRET, MASKED, "", MISSING),
+            (
+                "body-mixed-wrong-type",
+                SECRET,
+                MASKED,
+                WRONG,
+                "invalid type: string \"MSS_ORDINARY_DIAG_SENTINEL\", expected u32",
+            ),
+            (
+                "body-token-equals-field",
+                r#","stop_details":{"fallback_credit_token":"usage","explanation":"MSS_ORDINARY_DIAG_SENTINEL"}"#,
+                r#","stop_details":{"fallback_credit_token":"[REDACTED_STOP_EXTENSION]","explanation":"MSS_ORDINARY_DIAG_SENTINEL"}"#,
+                "",
+                MISSING,
+            ),
+            (
+                "body-escaped-duplicates",
+                r#", "stop\u005fdetails" : {"fallback_credit_\u0074oken":"MSS_STOP_EXTENSION_SEN\u0054INEL","ordinary":1e+02,"ordinary":-0,"fallback_credit_token":{"nested":["MSS_STOP_EXTENSION_SENTINEL"]},"explanation":"MSS_ORDINARY_DIAG_SENTINEL"}"#,
+                r#", "stop\u005fdetails" : {"fallback_credit_\u0074oken":"[REDACTED_STOP_EXTENSION]","ordinary":1e+02,"ordinary":-0,"fallback_credit_token":"[REDACTED_STOP_EXTENSION]","explanation":"MSS_ORDINARY_DIAG_SENTINEL"}"#,
+                "",
+                MISSING,
+            ),
+            (
+                "body-null-selected",
+                r#","stop_details":{"fallback_credit_token":null}"#,
+                r#","stop_details":{"fallback_credit_token":null}"#,
+                "",
+                MISSING,
+            ),
+        ];
+        let mut cases: Vec<_> = pairs
+            .into_iter()
+            .map(
+                |(name, raw, view, usage, required_error)| MdsBodyErrorCase {
+                    name,
+                    raw: mds_error_body(raw, usage).into_bytes(),
+                    view: mds_error_body(view, usage),
+                    required_error,
+                    projection_reason: None,
+                },
+            )
+            .collect();
+        for (name, raw, view, reason) in [
+            (
+                "body-ordinary-truncated",
+                r#"{"type":"message","ordinary":"MSS_ORDINARY_DIAG_SENTINEL"#,
+                r#"{"type":"message","ordinary":"MSS_ORDINARY_DIAG_SENTINEL"#,
+                None,
+            ),
+            (
+                "body-selected-truncated",
+                r#"{"type":"message","stop_details":{"fallback_credit_token":"MSS_STOP_EXTENSION_SENTINEL"#,
+                MDS_UNAVAILABLE,
+                Some("truncated_selected_value"),
+            ),
+        ] {
+            cases.push(MdsBodyErrorCase {
+                name,
+                raw: raw.as_bytes().to_vec(),
+                view: view.to_owned(),
+                required_error: "EOF while parsing a string",
+                projection_reason: reason,
+            });
+        }
+        for (name, details, reason) in [
+            (
+                "body-ordinary-invalid-utf8",
+                r#","stop_details":{"ordinary_UTF8_KEY":"MSS_ORDINARY_DIAG_SENTINEL"}"#,
+                None,
+            ),
+            (
+                "body-selected-invalid-utf8",
+                r#","stop_details":{"fallback_credit_toUTF8_KEYken":"MSS_STOP_EXTENSION_SENTINEL"}"#,
+                Some("invalid_relevant_key_utf8"),
+            ),
+        ] {
+            let bytes = mds_error_body(details, "").into_bytes();
+            let index = bytes
+                .windows(8)
+                .position(|bytes| bytes == b"UTF8_KEY")
+                .unwrap();
+            let mut raw = bytes[..index].to_vec();
+            raw.push(0xff);
+            raw.extend_from_slice(&bytes[index + 8..]);
+            let view = if reason.is_some() {
+                MDS_UNAVAILABLE.to_owned()
+            } else {
+                String::from_utf8_lossy(&raw).into_owned()
+            };
+            cases.push(MdsBodyErrorCase {
+                name,
+                raw,
+                view,
+                required_error: "invalid unicode code point",
+                projection_reason: reason,
+            });
+        }
+        for (name, raw, view) in [
+            ("body-ordinary-trailing-data", ORDINARY, ORDINARY),
+            ("body-selected-trailing-data", SECRET, MASKED),
+        ] {
+            const USAGE: &str = r#","usage":{"input_tokens":3,"output_tokens":2}"#;
+            cases.push(MdsBodyErrorCase {
+                name,
+                raw: format!("{} ordinary", mds_error_body(raw, USAGE)).into_bytes(),
+                view: format!("{} ordinary", mds_error_body(view, USAGE)),
+                required_error: "trailing characters",
+                projection_reason: None,
+            });
+        }
+        cases.extend(mds_body_split_scalar_cases());
+        cases
+    }
+
+    fn mds_body_error_observations(dispatch: &tracing::Dispatch) -> Vec<MdsObservation> {
+        tracing::dispatcher::with_default(dispatch, || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let mut observations = Vec::new();
+                for case in mds_body_error_cases() {
+                    let span = tracing::info_span!(target: "sampling_log", "mds_diagnostic", case = case.name);
+                    let observed = async {
+                        let server = mds_server(case.raw.clone(), "application/json").await;
+                        let base_url = server.base_url.clone();
+                        let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                            let client = SamplingClient::new(mds_config(&base_url)).map_err(|e| e.to_string())?;
+                            let mut request = mds_default_request(|r| client.conversation_messages(r));
+                            request.items.push(serde_json::from_value(serde_json::json!({
+                                "type": "user", "content": [{"type": "text", "text": "diagnostic request"}]
+                            })).map_err(|e| e.to_string())?);
+                            let error = match client.conversation_messages(request).await {
+                                Err(error) => error,
+                                Ok(_) => return Err("MDS_EXPECTED_BODY_SERIALIZATION".to_owned()),
+                            };
+                            let info = crate::SamplingErrorInfo::from(&error);
+                            if info.kind != crate::SamplingErrorKind::Serialization {
+                                return Err(format!("MDS_WRONG_BODY_ERROR: {:?}", info.kind));
+                            }
+                            Ok::<_, String>(serde_json::json!({
+                                "kind": "serialization", "error": info.message,
+                                "retryable": info.is_retryable,
+                            }))
+                        }).await;
+                        let requests = server.finish().await;
+                        assert_eq!(requests.len(), 1, "MDS_BODY_HTTP_REQUEST_COUNT: {} result={result:?}", case.name);
+                        assert_eq!(requests[0]["model"], "mds-model");
+                        assert!(matches!(requests[0].get("stream"), None | Some(serde_json::Value::Null | serde_json::Value::Bool(false))), "MDS_BODY_NONSTREAM_REQUEST");
+                        let outcome = result.expect("MDS_BODY_HTTP_DEADLINE").expect("MDS_BODY_PRIMARY_SERIALIZATION");
+                        assert_eq!(outcome["retryable"], false);
+                        assert!(outcome["error"].as_str().unwrap().contains(case.required_error), "MDS_BODY_PRIMARY_REASON: {} {outcome}", case.name);
+                        MdsObservation { name: case.name, base_url, outcome }
+                    }.instrument(span).await;
+                    observations.push(observed);
+                }
+                observations
+            })
+        })
+    }
+
+    fn mds_ordinary_body_errors() -> (MdsOutput, Vec<MdsObservation>) {
+        let buffer = MdsLog::default();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(buffer.clone())
+            .finish();
+        let observations = mds_body_error_observations(&tracing::Dispatch::new(subscriber));
+        (buffer.output(&observations), observations)
+    }
+
+    fn mds_body_error_fields<'a>(record: &'a str, name: &str) -> (&'a str, &'a str) {
+        let prefix = format!(
+            "ERROR mds_diagnostic{{case=\"{name}\"}}: xai_grok_sampler::client: Failed to deserialize MessagesResponse error="
+        );
+        let fields = record
+            .trim_start()
+            .strip_prefix(&prefix)
+            .expect("MDS_BODY_EVENT_IDENTITY");
+        let fields = fields.strip_suffix('\n').expect("MDS_BODY_RECORD_BOUNDARY");
+        fields
+            .split_once(" raw_body=")
+            .expect("MDS_BODY_RAW_PRESERVATION")
+    }
+
+    fn mds_assert_body_errors(output: &MdsOutput, observations: &[MdsObservation]) {
+        let cases = mds_body_error_cases();
+        let errors: Vec<_> = output
+            .records
+            .iter()
+            .filter(|record| record.contains("Failed to deserialize MessagesResponse"))
+            .collect();
+        let clients: Vec<_> = output
+            .records
+            .iter()
+            .filter(|record| record.contains("event=\"client_new\""))
+            .collect();
+        println!(
+            "MDS_BODY_ERROR_OBSERVATION {}",
+            serde_json::json!({
+                "mode": "ordinary_body_error", "records": errors, "client_records": clients,
+                "output": output.text,
+                "cases": cases.iter().zip(observations).map(|(case, observed)| serde_json::json!({
+                    "name": case.name, "raw_bytes": case.raw,
+                    "raw_lossy": String::from_utf8_lossy(&case.raw), "view": case.view,
+                    "projection_reason": case.projection_reason, "outcome": observed.outcome,
+                    "status": 200,
+                })).collect::<Vec<_>>(),
+            })
+        );
+        assert_eq!(observations.len(), cases.len(), "MDS_BODY_CASE_COUNT");
+        assert_eq!(clients.len(), cases.len(), "MDS_BODY_CLIENT_NEW_LIVENESS");
+        assert_eq!(errors.len(), cases.len(), "MDS_BODY_ERROR_CARDINALITY");
+        assert!(
+            !output.text.contains("event=\"sse_chunk\""),
+            "MDS_BODY_IS_NONSTREAM"
+        );
+        for index in 0..2 {
+            let (error, raw) = mds_body_error_fields(errors[index], cases[index].name);
+            let primary = observations[index].outcome["error"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("serialization error: ")
+                .unwrap();
+            assert_eq!(
+                error, primary,
+                "MDS_BODY_ERROR_PRESERVATION: {}",
+                cases[index].name
+            );
+            assert_eq!(
+                raw,
+                String::from_utf8_lossy(&cases[index].raw),
+                "MDS_BODY_RAW_PRESERVATION: {}",
+                cases[index].name
+            );
+        }
+        println!("MDS_BODY_ORDINARY_PRESERVATION_PASSED cases=2");
+        assert!(
+            !output.text.contains("MSS_STOP_EXTENSION_"),
+            "MDS_BODY_MARKER_ABSENCE raw_body/error output"
+        );
+        for (index, (case, observed)) in cases.iter().zip(observations).enumerate() {
+            let (error, raw) = mds_body_error_fields(errors[index], case.name);
+            let primary = observed.outcome["error"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("serialization error: ")
+                .unwrap();
+            let status = case
+                .projection_reason
+                .map(|reason| format!(" stop_metadata_projection=\"{reason}\""))
+                .unwrap_or_default();
+            assert_eq!(
+                error, primary,
+                "MDS_BODY_DETAILED_ERROR_PRESERVATION: {}",
+                case.name
+            );
+            assert_eq!(
+                raw,
+                format!("{}{status}", case.view),
+                "MDS_BODY_SELECTIVE_RAW_PRESERVATION: {}",
+                case.name
+            );
+            let prefix = format!(
+                " INFO mds_diagnostic{{case=\"{}\"}}: sampling_log: ",
+                case.name
+            );
+            assert_eq!(
+                *clients[index],
+                format!(
+                    "{prefix}event=\"client_new\" base_url=http://127.0.0.1:PORT/v1 model=mds-model api_backend=Messages auth_scheme=Bearer request_compression=None reasoning_effort=\"unset\" has_api_key=true has_bearer_resolver=false has_authorization_header=true has_x_api_key_header=false\n"
+                ),
+                "MDS_BODY_CLIENT_NEW_PRESERVATION"
+            );
+        }
+        println!("MDS_BODY_ERROR_ASSERTIONS_PASSED cases={}", cases.len());
+    }
+
+    #[test]
+    fn mss_diag_nonstream_parse_error_is_safe() {
+        let (output, observations) = mds_ordinary_body_errors();
+        mds_assert_body_errors(&output, &observations);
+    }
+
+    #[test]
+    fn mss_u4_stop_extension_not_in_parse_error_logs() {
+        let (stream, stream_observations) = mds_ordinary_stream_errors();
+        let (body, body_observations) = mds_ordinary_body_errors();
+        mds_assert_stream_errors(&stream, &stream_observations);
+        mds_assert_body_errors(&body, &body_observations);
+    }
+
+    fn mds_stream_split_scalar_cases() -> Vec<MdsStreamErrorCase> {
+        [
+            (
+                "stream-ordinary-split-scalar",
+                r#","stop_details":{"ordinary":MSS_ORDINARY_DIAG_ SENTINEL}"#,
+                None,
+            ),
+            (
+                "stream-selected-split-scalar",
+                r#","stop_details":{"fallback_credit_token":MSS_STOP_EXTENSION_ SENTINEL}"#,
+                Some("ambiguous_selected_value"),
+            ),
+        ]
+        .into_iter()
+        .map(|(name, details, reason)| {
+            let raw = mds_error_delta(details, "{}");
+            MdsStreamErrorCase {
+                name,
+                view: if reason.is_some() {
+                    MDS_UNAVAILABLE.to_owned()
+                } else {
+                    raw.clone()
+                },
+                raw,
+                required_error: "expected value",
+                projection_reason: reason,
+            }
+        })
+        .collect()
+    }
+
+    fn mds_body_split_scalar_cases() -> Vec<MdsBodyErrorCase> {
+        [
+            (
+                "body-ordinary-split-scalar",
+                r#","stop_details":{"ordinary":MSS_ORDINARY_DIAG_ SENTINEL}"#,
+                None,
+            ),
+            (
+                "body-selected-split-scalar",
+                r#","stop_details":{"fallback_credit_token":MSS_STOP_EXTENSION_ SENTINEL}"#,
+                Some("ambiguous_selected_value"),
+            ),
+        ]
+        .into_iter()
+        .map(|(name, details, reason)| {
+            let raw = mds_error_body(details, "");
+            MdsBodyErrorCase {
+                name,
+                view: if reason.is_some() {
+                    MDS_UNAVAILABLE.to_owned()
+                } else {
+                    raw.clone()
+                },
+                raw: raw.into_bytes(),
+                required_error: "expected value",
+                projection_reason: reason,
+            }
+        })
+        .collect()
     }
 }

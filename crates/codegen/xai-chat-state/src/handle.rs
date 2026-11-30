@@ -1,11 +1,11 @@
 //! Handle to communicate with ChatStateActor.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use tokio::sync::{mpsc, oneshot};
 use xai_grok_sampling_types::{
     ConversationItem, ConversationRequest, DanglingToolCallReason, SamplingConfig, TokenUsage,
-    ToolSpec, TraceContext,
+    ToolSpec, TraceContext, conversation::projection::TargetRoute,
 };
 
 use crate::commands::{ChatStateCommand, RepairHistoryBlocked, StrictAppendAck, StrictAppendError};
@@ -16,9 +16,17 @@ use crate::types::{
 
 /// Handle to communicate with ChatStateActor.
 /// This is cheap to clone and can be shared across tasks.
-#[derive(Clone)]
 pub struct ChatStateHandle {
     cmd_tx: mpsc::UnboundedSender<ChatStateCommand>,
+    native_registration_key: Option<
+        xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRegistrationKey,
+    >,
+    #[cfg(test)]
+    pub(crate) pair_install_probe:
+        std::sync::Arc<std::sync::Mutex<Option<oneshot::Sender<crate::RequestTransportBinding>>>>,
+    #[cfg(test)]
+    pub(crate) bound_build_probe:
+        std::sync::Arc<std::sync::Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>>,
 }
 
 /// The chat-state actor can no longer accept commands.
@@ -33,17 +41,151 @@ impl std::fmt::Display for ChatStateMailboxClosed {
 
 impl std::error::Error for ChatStateMailboxClosed {}
 
+impl Clone for ChatStateHandle {
+    fn clone(&self) -> Self {
+        Self {
+            cmd_tx: self.cmd_tx.clone(),
+            native_registration_key: None,
+            #[cfg(test)]
+            pair_install_probe: self.pair_install_probe.clone(),
+            #[cfg(test)]
+            bound_build_probe: self.bound_build_probe.clone(),
+        }
+    }
+}
+
 impl ChatStateHandle {
+    pub(crate) fn with_native_registration_key(
+        mut self,
+        key: xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRegistrationKey,
+    ) -> Self {
+        self.native_registration_key = Some(key);
+        self
+    }
+    pub async fn project_native_switch_history(
+        &self,
+        candidates: crate::NativeToolCandidates,
+        target_model: String,
+        target_pin: Option<String>,
+        route: TargetRoute,
+    ) -> Result<
+        Option<crate::persistence::native::NativeProjectionCompletion>,
+        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+    > {
+        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+        let (reply, response) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatStateCommand::ProjectNativeSwitchHistory {
+                candidates,
+                target_model,
+                target_pin,
+                route,
+                reply,
+            })
+            .map_err(|_| NativeUnavailable::Incomplete)?;
+        response.await.map_err(|_| NativeUnavailable::Incomplete)?
+    }
+
+    pub async fn read_native_loaded_authority(
+        &self,
+    ) -> Option<xai_grok_sampling_types::conversation::native_search_history::NativeLoadedAuthority>
+    {
+        let (reply, response) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatStateCommand::ReadNativeLoadedAuthority { reply })
+            .ok()?;
+        response.await.ok()
+    }
+
+    pub async fn reconcile_native_history_projection(
+        &self,
+    ) -> Result<(), xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>
+    {
+        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+        let (reply, response) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatStateCommand::ReconcileNativeHistoryProjection { reply })
+            .map_err(|_| NativeUnavailable::Incomplete)?;
+        response.await.map_err(|_| NativeUnavailable::Incomplete)?
+    }
+
+    pub async fn register_native_history_owner(
+        &self,
+        lineage: String,
+        request: String,
+        target: xai_grok_sampling_types::conversation::native_search_history::NativeReplayDomain,
+        owner_class: xai_grok_sampling_types::conversation::native_search_history::NativeProjectionOwner,
+        run_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<
+        crate::NativeHistoryOwnerGuard,
+        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+    > {
+        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+        let key = self
+            .native_registration_key
+            .clone()
+            .ok_or(NativeUnavailable::Incomplete)?;
+        let (reply, response) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatStateCommand::RegisterNativeHistoryOwner {
+                key,
+                lineage,
+                request,
+                target,
+                owner_class,
+                run_active,
+                reply,
+            })
+            .map_err(|_| NativeUnavailable::Incomplete)?;
+        response.await.map_err(|_| NativeUnavailable::Incomplete)?
+    }
+
+    pub async fn commit_native_history_projection(
+        &self,
+        preparation: xai_grok_sampling_types::conversation::native_search_history::NativeBoundPreparation,
+        request: xai_grok_sampling_types::ConversationRequest,
+        route: xai_grok_sampling_types::conversation::projection::TargetRoute,
+    ) -> Result<
+        crate::persistence::native::NativeProjectionCompletion,
+        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+    > {
+        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+        let (reply, response) = oneshot::channel();
+        self.cmd_tx
+            .send(ChatStateCommand::CommitNativeHistoryProjection {
+                preparation,
+                request: Box::new(request),
+                route,
+                reply,
+            })
+            .map_err(|_| NativeUnavailable::Incomplete)?;
+        response.await.map_err(|_| NativeUnavailable::Incomplete)?
+    }
+
     /// Create a new handle with the given command sender.
     pub(crate) fn new(cmd_tx: mpsc::UnboundedSender<ChatStateCommand>) -> Self {
-        Self { cmd_tx }
+        Self {
+            cmd_tx,
+            native_registration_key: None,
+            #[cfg(test)]
+            pair_install_probe: Default::default(),
+            #[cfg(test)]
+            bound_build_probe: Default::default(),
+        }
     }
 
     /// Create a no-op handle that discards all commands.
     /// Useful for tests and situations where chat state tracking is not needed.
     pub fn noop() -> Self {
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
-        Self { cmd_tx }
+        Self {
+            cmd_tx,
+            native_registration_key: None,
+            #[cfg(test)]
+            pair_install_probe: Default::default(),
+            #[cfg(test)]
+            bound_build_probe: Default::default(),
+        }
     }
 
     // ═══ Fire-and-forget mutations ═══
@@ -225,11 +367,86 @@ impl ChatStateHandle {
         let _ = self.cmd_tx.send(ChatStateCommand::IncrementPromptIndex);
     }
 
-    /// Update the sampling config (e.g., model switch).
+    /// Update the sampling config (e.g., model switch). Fire-and-forget.
+    ///
+    /// The row's `supports_search_tool` flag rides the config
+    /// (`SamplingConfig::supports_search_tool`), so a caller that changes `config.model` here
+    /// must re-derive that flag from the new row in the same config — there is no separate
+    /// publication to send afterwards (bead apex-waj.35).
     pub fn update_sampling_config(&self, config: SamplingConfig) {
         let _ = self.cmd_tx.send(ChatStateCommand::UpdateSamplingConfig {
             config: Box::new(config),
         });
+    }
+
+    pub async fn capture_transport_binding(&self) -> Option<crate::RequestTransportBinding> {
+        self.query("CaptureTransportBinding", |reply| {
+            ChatStateCommand::CaptureTransportBinding { reply }
+        })
+        .await
+    }
+    pub async fn install_transport_binding(
+        &self,
+        binding: crate::RequestTransportBinding,
+    ) -> Option<()> {
+        let installed = self
+            .query("InstallTransportBinding", |reply| {
+                ChatStateCommand::InstallTransportBinding {
+                    binding: Box::new(binding),
+                    reply,
+                }
+            })
+            .await;
+        #[cfg(test)]
+        {
+            let probe = self.pair_install_probe.lock().unwrap().take();
+            if let Some(probe) = probe {
+                let _ = probe.send(self.capture_transport_binding().await?);
+            }
+        }
+        installed
+    }
+
+    pub async fn replace_expected_transport_binding(
+        &self,
+        expected: crate::RequestTransportBinding,
+        binding: crate::RequestTransportBinding,
+    ) -> Option<bool> {
+        self.query("ReplaceExpectedTransportBinding", |reply| {
+            ChatStateCommand::ReplaceExpectedTransportBinding {
+                expected: Box::new(expected),
+                binding: Box::new(binding),
+                reply,
+            }
+        })
+        .await
+    }
+
+    pub async fn patch_api_key(
+        &self,
+        expected: crate::RequestTransportBinding,
+        api_key: Option<String>,
+    ) -> Option<bool> {
+        self.query("PatchApiKey", |reply| ChatStateCommand::PatchApiKey {
+            expected: Box::new(expected),
+            api_key,
+            reply,
+        })
+        .await
+    }
+    pub async fn patch_sampling_fields(
+        &self,
+        expected: crate::RequestTransportBinding,
+        fields: crate::SamplingFieldPatch,
+    ) -> Option<bool> {
+        self.query("PatchSamplingFields", |reply| {
+            ChatStateCommand::PatchSamplingFields {
+                expected: Box::new(expected),
+                fields,
+                reply,
+            }
+        })
+        .await
     }
 
     /// Track that the agent edited a file path.
@@ -306,12 +523,15 @@ impl ChatStateHandle {
         &self,
         target_model: &str,
         target_pin: Option<&str>,
+        route: &TargetRoute,
     ) -> crate::StripOutcome {
         let target_model = target_model.to_owned();
+        let route = route.clone();
         self.query("ProjectSwitchHistory", |reply| {
             ChatStateCommand::ProjectSwitchHistory {
                 target_model,
                 target_pin: target_pin.map(str::to_owned),
+                route,
                 reply,
             }
         })
@@ -401,11 +621,16 @@ impl ChatStateHandle {
         let _ = self.cmd_tx.send(ChatStateCommand::FlushHarnessTraceTurn);
     }
 
-    /// Repair dangling tool calls after a harness-initiated halt.
-    pub fn repair_dangling_after_harness_halt(&self, class: &'static str) {
+    /// Repair dangling tool calls after a harness-initiated halt. `answers` are
+    /// written only for ids still dangling; the rest are dropped.
+    pub fn repair_dangling_after_harness_halt(
+        &self,
+        class: &'static str,
+        answers: HashMap<String, String>,
+    ) {
         let _ = self
             .cmd_tx
-            .send(ChatStateCommand::RepairDanglingAfterHarnessHalt { class });
+            .send(ChatStateCommand::RepairDanglingAfterHarnessHalt { class, answers });
     }
 
     /// Drop a trailing continue reminder whose continuation will never
@@ -463,6 +688,47 @@ impl ChatStateHandle {
             }
         })
         .await
+    }
+
+    /// Build a request with the config and credentials that produced it.
+    ///
+    /// Refuses before the command is ever queued when the candidates carry no
+    /// explicitly captured history entry: a missing capture is not `Inactive`,
+    /// and the actor must not run its side-effecting builder for it.
+    pub async fn build_request_with_binding(
+        &self,
+        tool_candidates: crate::NativeToolCandidates,
+        memory_reminder: Option<String>,
+        persist_memory_reminder: bool,
+        trace: Option<Box<dyn TraceContext>>,
+        conv_id: String,
+        req_id: String,
+    ) -> Option<(ConversationRequest, crate::RequestTransportBinding)> {
+        if tool_candidates.history_entry().is_err() {
+            return None;
+        }
+        let built = self
+            .query("BuildConversationRequestWithBinding", |reply| {
+                ChatStateCommand::BuildConversationRequestWithBinding {
+                    tool_candidates,
+                    memory_reminder,
+                    persist_memory_reminder,
+                    trace,
+                    conv_id,
+                    req_id,
+                    reply,
+                }
+            })
+            .await?;
+        #[cfg(test)]
+        {
+            let probe = self.bound_build_probe.lock().unwrap().take();
+            if let Some((reached, resume)) = probe {
+                let _ = reached.send(());
+                let _ = resume.await;
+            }
+        }
+        Some(built)
     }
 
     /// Get a clone of the full conversation.
@@ -566,6 +832,39 @@ impl ChatStateHandle {
         .await
     }
 
+    /// Apply the same tool-result prune a turn request uses (`total_tokens` over half the window).
+    /// Returns `items` unchanged when the mailbox is closed. If the actor dies after
+    /// accepting the command, returns empty.
+    pub async fn apply_turn_request_pruning(
+        &self,
+        items: Vec<ConversationItem>,
+    ) -> Vec<ConversationItem> {
+        let (tx, rx) = oneshot::channel();
+        if let Err(error) = self
+            .cmd_tx
+            .send(ChatStateCommand::ApplyTurnRequestPruning { items, reply: tx })
+        {
+            tracing::error!(
+                cmd_name = "ApplyTurnRequestPruning",
+                "ChatStateActor dead: send failed"
+            );
+            return match error.0 {
+                ChatStateCommand::ApplyTurnRequestPruning { items, .. } => items,
+                _ => unreachable!("sent ApplyTurnRequestPruning"),
+            };
+        }
+        match rx.await {
+            Ok(pruned) => pruned,
+            Err(_) => {
+                tracing::error!(
+                    cmd_name = "ApplyTurnRequestPruning",
+                    "ChatStateActor dead: reply dropped"
+                );
+                Vec::new()
+            }
+        }
+    }
+
     /// Get the set of agent-edited file paths.
     pub async fn get_agent_edited_paths(&self) -> BTreeSet<String> {
         self.query("GetAgentEditedPaths", |reply| {
@@ -587,6 +886,87 @@ impl ChatStateHandle {
     pub async fn snapshot(&self) -> Option<ChatStateSnapshot> {
         self.query("Snapshot", |reply| ChatStateCommand::Snapshot { reply })
             .await
+    }
+    pub async fn begin_native_capture(
+        &self,
+        lineage: String,
+        request: String,
+        turn: u64,
+    ) -> Result<
+        xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
+        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+    > {
+        self.query("BeginNativeCapture", |reply| ChatStateCommand::BeginNativeCapture { lineage, request, turn, reply })
+            .await.unwrap_or(Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence))
+            .and_then(|mut reply| reply.lease.take().ok_or(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Indeterminate))
+    }
+    pub async fn begin_native_capture_with_identity(
+        &self,
+        lineage: String,
+        request: String,
+        turn: u64,
+        inputs: Option<
+            std::sync::Arc<
+                xai_grok_sampling_types::conversation::native_search_history::NativeEligibleInputs,
+            >,
+        >,
+    ) -> Result<
+        xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
+        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+    > {
+        self.query("BeginNativeCaptureWithIdentity", |reply| ChatStateCommand::BeginNativeCaptureWithIdentity { lineage, request, turn, inputs, publication: crate::persistence::native::NativePrimaryPublication::Legacy, reply })
+            .await.unwrap_or(Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence))
+            .and_then(|mut reply| reply.lease.take().ok_or(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Indeterminate))
+    }
+    pub async fn begin_native_primary_capture(
+        &self,
+        lineage: String,
+        request: String,
+        turn: u64,
+        inputs: Option<
+            std::sync::Arc<
+                xai_grok_sampling_types::conversation::native_search_history::NativeEligibleInputs,
+            >,
+        >,
+    ) -> Result<
+        xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
+        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+    > {
+        self.query("BeginNativePrimaryCapture", |reply| ChatStateCommand::BeginNativeCaptureWithIdentity { lineage, request, turn, inputs, publication: crate::persistence::native::NativePrimaryPublication::Deferred, reply })
+            .await.unwrap_or(Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence))
+            .and_then(|mut reply| reply.lease.take().ok_or(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Indeterminate))
+    }
+    pub async fn append_native_evidence(
+        &self,
+        request: String,
+        lease: xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
+        event: xai_grok_sampling_types::conversation::native_search_history::NativeEvidenceEvent,
+    ) -> Result<
+        crate::persistence::native::NativeAppendAck,
+        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+    > {
+        self.query("AppendNativeEvidence", |reply| ChatStateCommand::AppendNativeEvidence { request, lease, event, reply })
+            .await.unwrap_or(Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence))
+    }
+    pub async fn resolve_native_primary(
+        &self,
+        lease: xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
+        decision: crate::persistence::native::NativePrimaryDecision,
+    ) -> Result<
+        crate::persistence::native::NativeAppendAck,
+        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+    > {
+        self.query("ResolveNativePrimary", |reply| ChatStateCommand::ResolveNativePrimary { lease, decision, reply })
+            .await.unwrap_or(Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence))
+    }
+    pub async fn read_native_history(
+        &self,
+    ) -> Result<
+        crate::persistence::native::NativeRead,
+        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+    > {
+        self.query("ReadNativeHistory", |reply| ChatStateCommand::ReadNativeHistory { reply })
+            .await.unwrap_or(Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence))
     }
 
     /// Truncate conversation to a target prompt index (for rewind).

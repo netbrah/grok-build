@@ -1,11 +1,11 @@
 //! Commands sent to the ChatStateActor.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use tokio::sync::oneshot;
 use xai_grok_sampling_types::{
     ConversationItem, ConversationRequest, DanglingToolCallReason, SamplingConfig, TokenUsage,
-    ToolSpec, TraceContext,
+    ToolSpec, TraceContext, conversation::projection::TargetRoute,
 };
 
 use crate::types::{
@@ -54,6 +54,51 @@ pub enum StrictAppendError {
 
 /// Commands sent to the ChatStateActor via mpsc channel.
 pub enum ChatStateCommand {
+    ProjectNativeSwitchHistory {
+        candidates: crate::NativeToolCandidates, target_model: String, target_pin: Option<String>, route: TargetRoute,
+        reply: oneshot::Sender<Result<Option<crate::persistence::native::NativeProjectionCompletion>, xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>>,
+    },
+
+    ReadNativeLoadedAuthority { reply: oneshot::Sender<xai_grok_sampling_types::conversation::native_search_history::NativeLoadedAuthority> },
+    ReconcileNativeHistoryProjection { reply: oneshot::Sender<Result<(), xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>> },
+    RegisterNativeHistoryOwner {
+        key: xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRegistrationKey,
+        lineage: String,
+        request: String,
+        target: xai_grok_sampling_types::conversation::native_search_history::NativeReplayDomain,
+        owner_class: xai_grok_sampling_types::conversation::native_search_history::NativeProjectionOwner,
+        run_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        reply: oneshot::Sender<Result<crate::NativeHistoryOwnerGuard, xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>>,
+    },
+    CommitNativeHistoryProjection {
+        preparation: xai_grok_sampling_types::conversation::native_search_history::NativeBoundPreparation,
+        request: Box<ConversationRequest>,
+        route: xai_grok_sampling_types::conversation::projection::TargetRoute,
+        reply: oneshot::Sender<Result<crate::persistence::native::NativeProjectionCompletion, xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>>,
+    },
+
+    PatchApiKey {
+        expected: Box<crate::RequestTransportBinding>,
+        api_key: Option<String>,
+        reply: oneshot::Sender<bool>,
+    },
+    PatchSamplingFields {
+        expected: Box<crate::RequestTransportBinding>,
+        fields: crate::SamplingFieldPatch,
+        reply: oneshot::Sender<bool>,
+    },
+    ReplaceExpectedTransportBinding {
+        expected: Box<crate::RequestTransportBinding>,
+        binding: Box<crate::RequestTransportBinding>,
+        reply: oneshot::Sender<bool>,
+    },
+    InstallTransportBinding {
+        binding: Box<crate::RequestTransportBinding>,
+        reply: oneshot::Sender<()>,
+    },
+    CaptureTransportBinding {
+        reply: oneshot::Sender<crate::RequestTransportBinding>,
+    },
     // ═══ Mutations (fire-and-forget) ═══
     /// Push a user message into the conversation.
     PushUserMessage { item: ConversationItem },
@@ -134,6 +179,14 @@ pub enum ChatStateCommand {
     IncrementPromptIndex,
 
     /// Update the sampling config (e.g., model switch).
+    ///
+    /// This is the message that moves a live session's row: the config carries the new row's
+    /// `supports_search_tool` flag with it (`SamplingConfig::supports_search_tool`), so the
+    /// hosted-`tool_search` admission refreshes atomically with the row it describes — switch,
+    /// effort re-route and model override all arrive here, and boot/resume get the same flag
+    /// from `ChatState::new` (`actor/state.rs:221`) holding the config the actor is spawned
+    /// with. There is no second publication to send (bead apex-waj.35, ruling
+    /// `map/RULINGS-o1o5.md` §"O3, run 5").
     UpdateSamplingConfig { config: Box<SamplingConfig> },
 
     /// Track that the agent edited a file path.
@@ -187,9 +240,18 @@ pub enum ChatStateCommand {
     /// `x-litellm-tags` pin (`None` = untagged) — feeds the switch-time gate
     /// on the AZ->AZ row (the ciphertext is retained in the store only when
     /// the mint tag is compatible with the target pin).
+    ///
+    /// `route` (apex-waj.35): the target row's route tuple — its API backend, its
+    /// boundary regime, and its search admission. The actor projects off
+    /// `route.boundary()` and does NOT re-derive a boundary from `target_model`: the
+    /// slug cannot answer this (SPEC-W2 §3.1 — `model_boundary_class` and
+    /// `infer_api_backend` disagree about the same Anthropic slug), and the whole point of
+    /// the tuple is that backend and boundary reach the projector from one row. The caller
+    /// builds it at the shell's switch site via `TargetRoute::new`.
     ProjectSwitchHistory {
         target_model: String,
         target_pin: Option<String>,
+        route: TargetRoute,
         reply: tokio::sync::oneshot::Sender<crate::StripOutcome>,
     },
 
@@ -228,8 +290,12 @@ pub enum ChatStateCommand {
     /// after each verifier panel). No-op when nothing was recorded.
     FlushHarnessTraceTurn,
 
-    /// Repair dangling tool calls after a harness-initiated halt.
-    RepairDanglingAfterHarnessHalt { class: &'static str },
+    /// Repair dangling tool calls after a harness-initiated halt. `answers` are
+    /// written only for ids still dangling; the rest are dropped.
+    RepairDanglingAfterHarnessHalt {
+        class: &'static str,
+        answers: HashMap<String, String>,
+    },
 
     /// Drop a trailing continue reminder whose continuation will never
     /// sample (the turn is completing truncated after a failed
@@ -246,6 +312,17 @@ pub enum ChatStateCommand {
         conv_id: String,
         req_id: String,
         reply: oneshot::Sender<ConversationRequest>,
+    },
+
+    /// Build a request and capture its transport from one actor state.
+    BuildConversationRequestWithBinding {
+        tool_candidates: crate::NativeToolCandidates,
+        memory_reminder: Option<String>,
+        persist_memory_reminder: bool,
+        trace: Option<Box<dyn TraceContext>>,
+        conv_id: String,
+        req_id: String,
+        reply: oneshot::Sender<(ConversationRequest, crate::RequestTransportBinding)>,
     },
 
     /// Get a clone of the full conversation.
@@ -290,6 +367,12 @@ pub enum ChatStateCommand {
         reply: oneshot::Sender<SamplingConfig>,
     },
 
+    /// Soft-trim / hard-clear old tool results the same way a turn request does.
+    ApplyTurnRequestPruning {
+        items: Vec<ConversationItem>,
+        reply: oneshot::Sender<Vec<ConversationItem>>,
+    },
+
     /// Get the set of agent-edited file paths.
     GetAgentEditedPaths {
         reply: oneshot::Sender<BTreeSet<String>>,
@@ -303,6 +386,63 @@ pub enum ChatStateCommand {
     /// Snapshot state for forking or rewind.
     Snapshot {
         reply: oneshot::Sender<ChatStateSnapshot>,
+    },
+    BeginNativeCaptureWithIdentity {
+        lineage: String,
+        request: String,
+        turn: u64,
+        inputs: Option<
+            std::sync::Arc<
+                xai_grok_sampling_types::conversation::native_search_history::NativeEligibleInputs,
+            >,
+        >,
+        publication: crate::persistence::native::NativePrimaryPublication,
+        reply: oneshot::Sender<
+            Result<
+                crate::persistence::native::NativeCaptureReply,
+                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+            >,
+        >,
+    },
+    BeginNativeCapture {
+        lineage: String,
+        request: String,
+        turn: u64,
+        reply: oneshot::Sender<
+            Result<
+                crate::persistence::native::NativeCaptureReply,
+                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+            >,
+        >,
+    },
+    AppendNativeEvidence {
+        request: String,
+        lease: xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
+        event: xai_grok_sampling_types::conversation::native_search_history::NativeEvidenceEvent,
+        reply: oneshot::Sender<
+            Result<
+                crate::persistence::native::NativeAppendAck,
+                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+            >,
+        >,
+    },
+    ResolveNativePrimary {
+        lease: xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
+        decision: crate::persistence::native::NativePrimaryDecision,
+        reply: oneshot::Sender<
+            Result<
+                crate::persistence::native::NativeAppendAck,
+                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+            >,
+        >,
+    },
+    ReadNativeHistory {
+        reply: oneshot::Sender<
+            Result<
+                crate::persistence::native::NativeRead,
+                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+            >,
+        >,
     },
 
     /// Truncate conversation to a target prompt index (for rewind).
@@ -453,32 +593,8 @@ mod tests {
         let _ = ChatStateCommand::IncrementPromptIndex;
         let _ = ChatStateCommand::UpdateSamplingConfig {
             config: Box::new(SamplingConfig {
-                base_url: String::new(),
-                mtls_cert_dir: None,
-                model: String::new(),
-                max_completion_tokens: None,
-                temperature: None,
-                top_p: None,
-                max_retries: None,
-                rate_limit_retry_threshold: None,
-                api_backend: Default::default(),
-                extra_headers: Default::default(),
-                conversation_group_id: None,
-                query_params: Default::default(),
-                env_http_headers: Default::default(),
                 context_window: std::num::NonZeroU64::new(128_000).unwrap(),
-                reasoning_effort: None,
-                ultra_wire_effort: None,
-                stream_tool_calls: None,
-                cache_ttl: None,
-                thinking_replay: None,
-                top_k: None,
-                stop_sequences: None,
-                disable_parallel_tool_use: None,
-                tool_cache_breakpoint: None,
-                server_tools: None,
-                mcp_servers: None,
-                mcp_toolset_server: None,
+                ..Default::default()
             }),
         };
         let _ = ChatStateCommand::RecordAgentEditedPath {
@@ -518,6 +634,12 @@ mod tests {
 
         let (tx, _rx) = oneshot::channel();
         let _ = ChatStateCommand::GetSamplingConfig { reply: tx };
+
+        let (tx, _rx) = oneshot::channel();
+        let _ = ChatStateCommand::ApplyTurnRequestPruning {
+            items: vec![],
+            reply: tx,
+        };
 
         let (tx, _rx) = oneshot::channel();
         let _ = ChatStateCommand::GetAgentEditedPaths { reply: tx };

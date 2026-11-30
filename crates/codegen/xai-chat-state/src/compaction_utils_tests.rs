@@ -1,6 +1,10 @@
 use super::*;
 use xai_grok_sampling_types::SyntheticReason;
 use xai_grok_sampling_types::{BackendToolCallItem, BackendToolKind, rs};
+fn at<T>(xs: &[T], i: usize) -> &T {
+    xs.get(i)
+        .unwrap_or_else(|| panic!("expected index {i}, len {}", xs.len()))
+}
 #[test]
 fn summarization_prep_drops_backend_tool_calls() {
     let items = vec![
@@ -8,11 +12,14 @@ fn summarization_prep_drops_backend_tool_calls() {
         ConversationItem::BackendToolCall(BackendToolCallItem {
             kind: BackendToolKind::WebSearch(rs::WebSearchToolCall {
                 id: "ws_res-uuid_call-uuid-1".to_string(),
-                status: rs::WebSearchToolCallStatus::Completed,
-                action: rs::WebSearchToolCallAction::Search(rs::WebSearchActionSearch {
-                    query: "weather".to_string(),
-                    sources: None,
-                }),
+                status: rs::WebSearchCallStatus::Completed,
+                action: Some(rs::WebSearchToolCallAction::Search(
+                    rs::WebSearchActionSearch {
+                        query: Some("weather".to_string()),
+                        queries: None,
+                        sources: None,
+                    },
+                )),
             }),
         }),
         ConversationItem::assistant("done"),
@@ -36,12 +43,15 @@ fn compaction_attempt_serde_roundtrip_and_skips_none() {
         error: None,
     };
     let json = serde_json::to_value(&attempt).unwrap();
-    assert_eq!(json["attempt"], 2);
-    assert_eq!(json["outcome"], "degenerate");
-    assert_eq!(json["summary_chars"], 47);
+    assert_eq!(json.get("attempt").and_then(|v| v.as_u64()), Some(2));
     assert_eq!(
-        json["summary"],
-        "Now I will summarize: I'll do X, then Y, then Z."
+        json.get("outcome").and_then(|v| v.as_str()),
+        Some("degenerate")
+    );
+    assert_eq!(json.get("summary_chars").and_then(|v| v.as_u64()), Some(47));
+    assert_eq!(
+        json.get("summary").and_then(|v| v.as_str()),
+        Some("Now I will summarize: I'll do X, then Y, then Z.")
     );
     assert!(json.get("error").is_none());
     let parsed: CompactionAttempt = serde_json::from_value(json).unwrap();
@@ -395,7 +405,7 @@ fn extract_messages_since_last_user_finds_assistant_and_tool() {
     ];
     let msgs = extract_messages_since_last_user(&conv);
     assert_eq!(msgs.len(), 3);
-    if let ConversationItem::ToolResult(ref tr) = msgs[1] {
+    if let ConversationItem::ToolResult(tr) = at(&msgs, 1) {
         assert_eq!(tr.content.as_ref(), "Tool call omitted...");
     } else {
         panic!("expected ToolResult");
@@ -532,6 +542,7 @@ fn extract_messages_since_last_real_user_ignores_synthetic_boundary() {
     let conv = vec![
         ConversationItem::user("<user_query>\ndo stuff\n</user_query>"),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call_AAA".into(),
             name: "search_replace".to_string(),
             arguments: "{}".into(),
@@ -539,6 +550,7 @@ fn extract_messages_since_last_real_user_ignores_synthetic_boundary() {
         ConversationItem::tool_result("call_AAA", "ok"),
         ConversationItem::system_reminder("⚠️ SYSTEM REMINDER"),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call_BBB".into(),
             name: "search_replace".to_string(),
             arguments: "{}".into(),
@@ -592,7 +604,7 @@ fn agent_message_projection_uses_generic_label_and_preserves_image_only_payload(
     let raw = ConversationItem::User(image_only);
     let prepared = ModelRequestHistory::from_raw(vec![raw]);
     let projected = prepared.into_items();
-    let ConversationItem::User(user) = &projected[0] else {
+    let ConversationItem::User(user) = at(&projected, 0) else {
         panic!("projected agent message must stay a user item");
     };
     assert!(matches!(
@@ -609,7 +621,7 @@ fn agent_message_anchors(items: &[ConversationItem]) -> Vec<&ConversationItem> {
             matches!(
                 item,
                 ConversationItem::User(user)
-                    if user.synthetic_reason == Some(SyntheticReason::AgentMessage)
+                    if user.synthetic_reason == SyntheticReason::AgentMessage
             )
         })
         .collect()
@@ -627,7 +639,7 @@ async fn agent_message_anchor_survives_two_compactions_with_raw_content_unchange
         ConversationItem::assistant("working tail"),
         ConversationItem::tool_result("tc1", "tool output"),
     ];
-    let raw_agent_message_bytes = serde_json::to_vec(&conversation[3]).unwrap();
+    let raw_agent_message_bytes = serde_json::to_vec(at(&conversation, 3)).unwrap();
     async fn compact_once(conversation: &[ConversationItem]) -> Vec<ConversationItem> {
         let state_context =
             CompactionStateContext::build(conversation, CompactionInputs::default())
@@ -648,43 +660,46 @@ async fn agent_message_anchor_survives_two_compactions_with_raw_content_unchange
     }
     let compacted_once = compact_once(&conversation).await;
     assert!(matches!(
-        &compacted_once[2],
+        at(&compacted_once, 2),
         ConversationItem::User(user)
-            if user.synthetic_reason.is_none()
-                && compacted_once[2].text_content()
+            if user.synthetic_reason.is_human()
+                && at(&compacted_once, 2).text_content()
                     == "<user_query>\nhuman task\n</user_query>"
     ));
     assert!(matches!(
-        &compacted_once[3],
+        at(&compacted_once, 3),
         ConversationItem::User(user)
-            if user.synthetic_reason == Some(SyntheticReason::AgentMessage)
-                && compacted_once[3].text_content() == raw_agent_message
+            if user.synthetic_reason == SyntheticReason::AgentMessage
+                && at(&compacted_once, 3).text_content() == raw_agent_message
     ));
     let compacted_once_anchors = agent_message_anchors(&compacted_once);
     assert_eq!(compacted_once_anchors.len(), 1);
     assert_eq!(
-        serde_json::to_vec(compacted_once_anchors[0]).unwrap(),
+        serde_json::to_vec(at(&compacted_once_anchors, 0)).unwrap(),
         raw_agent_message_bytes
     );
     let compacted_twice = compact_once(&compacted_once).await;
     assert!(matches!(
-        &compacted_twice[2],
+        at(&compacted_twice, 2),
         ConversationItem::User(user)
-            if user.synthetic_reason.is_none()
-                && compacted_twice[2].text_content()
+            if user.synthetic_reason.is_human()
+                && at(&compacted_twice, 2).text_content()
                     == "<user_query>\nhuman task\n</user_query>"
     ));
     assert!(matches!(
-        &compacted_twice[3],
+        at(&compacted_twice, 3),
         ConversationItem::User(user)
-            if user.synthetic_reason == Some(SyntheticReason::AgentMessage)
-                && compacted_twice[3].text_content() == raw_agent_message
+            if user.synthetic_reason == SyntheticReason::AgentMessage
+                && at(&compacted_twice, 3).text_content() == raw_agent_message
     ));
     let compacted_twice_anchors = agent_message_anchors(&compacted_twice);
     assert_eq!(compacted_twice_anchors.len(), 1);
-    assert_eq!(compacted_twice_anchors[0].text_content(), raw_agent_message);
     assert_eq!(
-        serde_json::to_vec(compacted_twice_anchors[0]).unwrap(),
+        at(&compacted_twice_anchors, 0).text_content(),
+        raw_agent_message
+    );
+    assert_eq!(
+        serde_json::to_vec(at(&compacted_twice_anchors, 0)).unwrap(),
         raw_agent_message_bytes
     );
     assert!(!compacted_twice.iter().any(|item| {
@@ -699,7 +714,7 @@ async fn agent_message_anchor_survives_two_compactions_with_raw_content_unchange
             ConversationItem::User(user)
                 if matches!(
                     user.synthetic_reason,
-                    Some(SyntheticReason::NotificationDrain | SyntheticReason::TaskCompleted)
+                    SyntheticReason::NotificationDrain | SyntheticReason::TaskCompleted
                 )
         )
     }));
@@ -735,7 +750,7 @@ async fn agent_message_before_latest_human_survives_compaction_exactly_once() {
         ConversationItem::user("<user_query>latest human query</user_query>"),
         ConversationItem::assistant("working tail"),
     ];
-    let raw_agent_message_bytes = serde_json::to_vec(&conversation[1]).unwrap();
+    let raw_agent_message_bytes = serde_json::to_vec(at(&conversation, 1)).unwrap();
     let state_context = CompactionStateContext::build(&conversation, CompactionInputs::default())
         .await
         .for_compaction();
@@ -756,23 +771,23 @@ async fn agent_message_before_latest_human_survives_compaction_exactly_once() {
         summary_count: 1,
     });
     assert!(matches!(
-        &compacted[2],
+        at(&compacted, 2),
         ConversationItem::User(user)
-            if user.synthetic_reason == Some(SyntheticReason::AgentMessage)
-                && compacted[2].text_content() == raw_agent_message
+            if user.synthetic_reason == SyntheticReason::AgentMessage
+                && at(&compacted, 2).text_content() == raw_agent_message
     ));
     assert!(matches!(
-        &compacted[3],
+        at(&compacted, 3),
         ConversationItem::User(user)
-            if user.synthetic_reason.is_none()
-                && compacted[3].text_content()
+            if user.synthetic_reason.is_human()
+                && at(&compacted, 3).text_content()
                     == "<user_query>\nlatest human query\n</user_query>"
     ));
     let compacted_anchors = agent_message_anchors(&compacted);
     assert_eq!(compacted_anchors.len(), 1);
-    assert_eq!(compacted_anchors[0].text_content(), raw_agent_message);
+    assert_eq!(at(&compacted_anchors, 0).text_content(), raw_agent_message);
     assert_eq!(
-        serde_json::to_vec(compacted_anchors[0]).unwrap(),
+        serde_json::to_vec(at(&compacted_anchors, 0)).unwrap(),
         raw_agent_message_bytes
     );
     assert!(!compacted.iter().any(|item| {
@@ -781,7 +796,7 @@ async fn agent_message_before_latest_human_survives_compaction_exactly_once() {
             ConversationItem::User(user)
                 if matches!(
                     user.synthetic_reason,
-                    Some(SyntheticReason::NotificationDrain | SyntheticReason::TaskCompleted)
+                    SyntheticReason::NotificationDrain | SyntheticReason::TaskCompleted
                 )
         )
     }));
@@ -814,6 +829,7 @@ async fn compaction_state_context_build_uses_real_user_and_real_tail() {
             "<user_info>OS: macos</user_info>\n\n<user_query>\nfix the bug\n</user_query>",
         ),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call_X".into(),
             name: "edit".to_string(),
             arguments: "{}".into(),
@@ -821,6 +837,7 @@ async fn compaction_state_context_build_uses_real_user_and_real_tail() {
         ConversationItem::tool_result("call_X", "done"),
         ConversationItem::system_reminder("⚠️ SYSTEM REMINDER"),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call_Y".into(),
             name: "edit".to_string(),
             arguments: "{}".into(),
@@ -886,7 +903,52 @@ async fn test_compaction_state_context_build() {
     assert_eq!(ctx.recent_messages.len(), 2);
     assert_eq!(ctx.agent_edited_paths, vec!["src/main.rs".to_string()]);
     assert_eq!(ctx.running_tasks.len(), 1);
-    assert_eq!(ctx.running_tasks[0].command, "cargo test");
+    assert_eq!(at(&ctx.running_tasks, 0).command, "cargo test");
+}
+#[tokio::test]
+async fn build_prefers_goal_objective_over_stale_pre_goal_query() {
+    let conversation = vec![
+        ConversationItem::user(
+            "<user_query>\nplease review the PR for config-json-go\n</user_query>",
+        ),
+        ConversationItem::assistant("I'll start the code review."),
+        ConversationItem::system_reminder(
+            "A goal has been set: ssh to device-001 and test the genbw meter. Start now.",
+        ),
+    ];
+    let ctx = CompactionStateContext::build(
+        &conversation,
+        CompactionInputs {
+            goal_objective: Some(
+                "ssh to device-001 and test that genbw meter does NOT produce aggregate data"
+                    .into(),
+            ),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        ctx.last_user_query.as_deref(),
+        Some("ssh to device-001 and test that genbw meter does NOT produce aggregate data"),
+        "active goal must seed last_user_query, not the stale pre-goal human prompt"
+    );
+    let compacted = ctx.for_compaction();
+    assert_eq!(compacted.last_user_query, ctx.last_user_query);
+}
+#[tokio::test]
+async fn build_ignores_empty_goal_objective() {
+    let conversation = vec![ConversationItem::user(
+        "<user_query>\nplease review the PR\n</user_query>",
+    )];
+    let ctx = CompactionStateContext::build(
+        &conversation,
+        CompactionInputs {
+            goal_objective: Some("   ".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(ctx.last_user_query.as_deref(), Some("please review the PR"));
 }
 #[tokio::test]
 async fn build_stores_running_subagents() {
@@ -909,10 +971,10 @@ async fn build_stores_running_subagents() {
     )
     .await;
     assert_eq!(ctx.running_subagents.len(), 1);
-    assert_eq!(ctx.running_subagents[0].subagent_id, "sub-x");
-    assert_eq!(ctx.running_subagents[0].subagent_type, "Explore");
-    assert_eq!(ctx.running_subagents[0].description, "searching");
-    assert_eq!(ctx.running_subagents[0].elapsed_ms, 10_000);
+    assert_eq!(at(&ctx.running_subagents, 0).subagent_id, "sub-x");
+    assert_eq!(at(&ctx.running_subagents, 0).subagent_type, "Explore");
+    assert_eq!(at(&ctx.running_subagents, 0).description, "searching");
+    assert_eq!(at(&ctx.running_subagents, 0).elapsed_ms, 10_000);
 }
 #[tokio::test]
 async fn build_stores_and_for_compaction_preserves_todos() {
@@ -941,8 +1003,8 @@ async fn build_stores_and_for_compaction_preserves_todos() {
     )
     .await;
     assert_eq!(ctx.todos.len(), 2);
-    assert_eq!(ctx.todos[0].id, "1");
-    assert_eq!(ctx.todos[0].status, TodoSummaryStatus::InProgress);
+    assert_eq!(at(&ctx.todos, 0).id, "1");
+    assert_eq!(at(&ctx.todos, 0).status, TodoSummaryStatus::InProgress);
     let compacted = ctx.for_compaction();
     assert!(compacted.recent_messages.is_empty());
     assert_eq!(
@@ -950,7 +1012,7 @@ async fn build_stores_and_for_compaction_preserves_todos() {
         2,
         "todos must survive for_compaction() like other live state"
     );
-    assert_eq!(compacted.todos[1].content, "do the other thing");
+    assert_eq!(at(&compacted.todos, 1).content, "do the other thing");
 }
 #[tokio::test]
 async fn build_stores_and_for_compaction_preserves_loops_and_workflows() {
@@ -984,12 +1046,12 @@ async fn build_stores_and_for_compaction_preserves_loops_and_workflows() {
         },
     )
     .await;
-    assert_eq!(ctx.scheduled_loops[0].task_id, "loop-1");
-    assert_eq!(ctx.workflows[0].run_id, "wf-1");
+    assert_eq!(at(&ctx.scheduled_loops, 0).task_id, "loop-1");
+    assert_eq!(at(&ctx.workflows, 0).run_id, "wf-1");
     let compacted = ctx.for_compaction();
     assert!(compacted.recent_messages.is_empty());
     assert_eq!(compacted.scheduled_loops.len(), 1);
-    assert_eq!(compacted.workflows[0].name, "review-changes");
+    assert_eq!(at(&compacted.workflows, 0).name, "review-changes");
     assert_eq!(compacted.workflow_tool_name.as_deref(), Some("workflow"));
 }
 /// The compaction view drops the working transcript while preserving the last real user query.
@@ -1004,12 +1066,14 @@ async fn for_compaction_drops_recent_messages_preserves_query() {
             "<user_info>OS: macos</user_info>\n\n<user_query>\nimplement feature X\n</user_query>",
         ),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "tc1".into(),
             name: "read_file".to_string(),
             arguments: "{}".into(),
         }]),
         ConversationItem::tool_result("tc1", "a".repeat(5000).as_str()),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "tc2".into(),
             name: "search_replace".to_string(),
             arguments: "{}".into(),
@@ -1057,7 +1121,7 @@ async fn for_compaction_drops_recent_messages_preserves_query() {
     );
     assert_eq!(compacted.agent_edited_paths, vec!["src/x.rs".to_string()]);
     assert_eq!(compacted.running_tasks.len(), 1);
-    assert_eq!(compacted.running_tasks[0].command, "cargo test");
+    assert_eq!(at(&compacted.running_tasks, 0).command, "cargo test");
     assert_eq!(full.recent_messages.len(), 5);
 }
 #[test]
@@ -1499,6 +1563,7 @@ fn sanitize_strips_orphaned_tool_result() {
         ConversationItem::tool_result("call_ORPHAN", "result"),
         // Valid pair
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call_VALID".into(),
             name: "read_file".to_string(),
             arguments: "{}".into(),
@@ -1521,6 +1586,7 @@ fn sanitize_keeps_assistant_with_unanswered_tool_calls() {
         ConversationItem::system("sys"),
         ConversationItem::user("prompt"),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call_UNANSWERED".into(),
             name: "run_cmd".to_string(),
             arguments: "{}".into(),
@@ -1537,6 +1603,7 @@ fn sanitize_strips_result_before_call() {
         ConversationItem::system("sys"),
         ConversationItem::tool_result("call_X", "premature result"),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call_X".into(),
             name: "read_file".to_string(),
             arguments: "{}".into(),
@@ -1556,6 +1623,7 @@ fn validate_detects_result_before_call() {
     let items = vec![
         ConversationItem::tool_result("call_X", "premature"),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call_X".into(),
             name: "edit".to_string(),
             arguments: "{}".into(),
@@ -1570,6 +1638,7 @@ fn validate_passes_valid_history() {
     let items = vec![
         ConversationItem::system("sys"),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call_A".into(),
             name: "edit".to_string(),
             arguments: "{}".into(),
@@ -1585,6 +1654,7 @@ fn sanitize_noop_on_valid_conversation() {
         ConversationItem::system("sys"),
         ConversationItem::user("prompt"),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call_A".into(),
             name: "edit".to_string(),
             arguments: "{}".into(),
@@ -1598,6 +1668,7 @@ fn sanitize_noop_on_valid_conversation() {
 }
 fn call(id: &str) -> xai_grok_sampling_types::ToolCall {
     xai_grok_sampling_types::ToolCall {
+        namespace: None,
         id: id.into(),
         name: "read_file".to_string(),
         arguments: "{}".into(),
@@ -1636,9 +1707,9 @@ fn repair_history_strips_displaced_result_and_backfills_call() {
     let report = repair_history(&mut items);
     assert_eq!(report.stripped_tool_result_ids, vec!["call_D"]);
     assert_eq!(report.synthetic_results_inserted, 1);
-    match (&items[1], &items[2]) {
+    match (at(&items, 1), at(&items, 2)) {
         (ConversationItem::Assistant(a), ConversationItem::ToolResult(tr)) => {
-            assert_eq!(a.tool_calls[0].id.as_ref(), "call_D");
+            assert_eq!(at(&a.tool_calls, 0).id.as_ref(), "call_D");
             assert_eq!(tr.tool_call_id, "call_D");
             assert!(
                 tr.content
@@ -1672,7 +1743,7 @@ fn repair_history_strips_result_split_by_assistant_item() {
         })
         .collect();
     assert_eq!(results.len(), 1);
-    assert!(results[0].content.contains("halted by the harness"));
+    assert!(at(&results, 0).content.contains("halted by the harness"));
 }
 /// A result whose owner lives before an *earlier, separate* result run
 /// must be stripped: the intervening run flushed the assistant message.
@@ -1700,7 +1771,7 @@ fn repair_history_dedups_duplicate_results() {
     let report = repair_history(&mut items);
     assert_eq!(report.duplicates_removed, 1);
     assert!(report.stripped_tool_result_ids.is_empty());
-    match &items[1] {
+    match at(&items, 1) {
         ConversationItem::ToolResult(tr) => {
             assert_eq!(tr.content.as_ref(), "real result")
         }
@@ -1780,16 +1851,19 @@ async fn build_compacted_history_full_scenario() {
         summary_count: 1,
     });
     assert_eq!(compacted.len(), 8);
-    assert_eq!(compacted[0].text_content(), "You are a helpful assistant.");
-    let prefix = compacted[1].text_content();
+    assert_eq!(
+        at(&compacted, 0).text_content(),
+        "You are a helpful assistant."
+    );
+    let prefix = at(&compacted, 1).text_content();
     assert_eq!(prefix, "<user_info>OS: macos</user_info>");
     assert!(!prefix.contains("<user_query>"));
-    let query = compacted[2].text_content();
+    let query = at(&compacted, 2).text_content();
     assert_eq!(query, "<user_query>\nfix the login bug\n</user_query>");
-    assert_eq!(compacted[3].text_content(), "Let me look.");
-    assert_eq!(compacted[4].text_content(), "Tool call omitted...");
-    assert_eq!(compacted[5].text_content(), "Found the bug, fixing.");
-    let summary = compacted[6].text_content();
+    assert_eq!(at(&compacted, 3).text_content(), "Let me look.");
+    assert_eq!(at(&compacted, 4).text_content(), "Tool call omitted...");
+    assert_eq!(at(&compacted, 5).text_content(), "Found the bug, fixing.");
+    let summary = at(&compacted, 6).text_content();
     assert!(
         !summary.contains("<user_query>"),
         "summary should NOT be wrapped in <user_query> tags"
@@ -1803,27 +1877,27 @@ async fn build_compacted_history_full_scenario() {
         !summary.contains("<system-reminder>"),
         "system-reminder should NOT be in the summary message"
     );
-    let reminder = compacted[7].text_content();
+    let reminder = at(&compacted, 7).text_content();
     assert!(reminder.contains("<system-reminder>"));
     assert!(reminder.contains("Files Edited This Session"));
-    if let ConversationItem::User(u) = &compacted[1] {
+    if let ConversationItem::User(u) = at(&compacted, 1) {
         assert_eq!(
             u.synthetic_reason,
-            Some(SyntheticReason::CompactionMeta),
+            SyntheticReason::CompactionMeta,
             "user_message_prefix should be tagged CompactionMeta"
         );
     }
-    if let ConversationItem::User(u) = &compacted[6] {
+    if let ConversationItem::User(u) = at(&compacted, 6) {
         assert_eq!(
             u.synthetic_reason,
-            Some(SyntheticReason::CompactionMeta),
+            SyntheticReason::CompactionMeta,
             "compaction summary should be tagged CompactionMeta"
         );
     }
-    if let ConversationItem::User(u) = &compacted[7] {
+    if let ConversationItem::User(u) = at(&compacted, 7) {
         assert_eq!(
             u.synthetic_reason,
-            Some(SyntheticReason::SystemReminder),
+            SyntheticReason::SystemReminder,
             "system-reminder should be tagged SystemReminder"
         );
     }
@@ -1849,7 +1923,7 @@ async fn build_compacted_history_minimal_no_reminder() {
         summary_count: 1,
     });
     assert_eq!(compacted.len(), 5);
-    let summary = compacted[4].text_content();
+    let summary = at(&compacted, 4).text_content();
     assert!(
         summary.starts_with("This session is being continued"),
         "summary should start with preamble (no <user_query> wrapping)"
@@ -1885,7 +1959,7 @@ async fn build_compacted_history_no_user_query() {
         summary_count: 1,
     });
     assert_eq!(compacted.len(), 4);
-    assert_eq!(compacted[2].text_content(), "proactive greeting");
+    assert_eq!(at(&compacted, 2).text_content(), "proactive greeting");
 }
 #[tokio::test]
 async fn build_compacted_history_transcript_hint() {
@@ -1940,11 +2014,13 @@ async fn build_compacted_history_multi_turn_with_parallel_tool_calls() {
             content: "I'll read both files for you.".into(),
             tool_calls: vec![
                 ToolCall {
+                    namespace: None,
                     id: "call_1".into(),
                     name: "read_file".to_string(),
                     arguments: r#"{"target_file":"src/main.rs"}"#.into(),
                 },
                 ToolCall {
+                    namespace: None,
                     id: "call_2".into(),
                     name: "read_file".to_string(),
                     arguments: r#"{"target_file":"src/lib.rs"}"#.into(),
@@ -1973,12 +2049,14 @@ async fn build_compacted_history_multi_turn_with_parallel_tool_calls() {
             content: "I'll fix the typo and run tests.".into(),
             tool_calls: vec![
                 ToolCall {
+                    namespace: None,
                     id: "call_3".into(),
                     name: "edit_file".to_string(),
                     arguments: r#"{"target_file":"src/main.rs","new_string":"Hello, world!"}"#
                         .into(),
                 },
                 ToolCall {
+                    namespace: None,
                     id: "call_4".into(),
                     name: "run_terminal_cmd".to_string(),
                     arguments: r#"{"command":"cargo test"}"#.into(),
@@ -2035,9 +2113,9 @@ async fn build_compacted_history_multi_turn_with_parallel_tool_calls() {
     });
     assert_eq!(compacted.len(), 9, "compacted history should have 9 items");
     assert!(
-        matches!(&compacted[0], ConversationItem::System(s) if s.content.as_ref() == "You are a helpful coding assistant.")
+        matches!(at(&compacted, 0), ConversationItem::System(s) if s.content.as_ref() == "You are a helpful coding assistant.")
     );
-    let prefix = compacted[1].text_content();
+    let prefix = at(&compacted, 1).text_content();
     assert!(
         prefix.contains("<user_info>"),
         "item[1] should be the user_info prefix"
@@ -2046,21 +2124,21 @@ async fn build_compacted_history_multi_turn_with_parallel_tool_calls() {
         !prefix.contains("<user_query>"),
         "item[1] prefix should NOT have <user_query> tags"
     );
-    let last_query = compacted[2].text_content();
+    let last_query = at(&compacted, 2).text_content();
     assert_eq!(
         last_query, "<user_query>\nNow fix the typo in main.rs and run the tests\n</user_query>",
         "item[2] should be the last user query wrapped in <user_query> tags"
     );
-    match &compacted[3] {
+    match at(&compacted, 3) {
         ConversationItem::Assistant(a) => {
             assert_eq!(a.content.as_ref(), "I'll fix the typo and run tests.");
             assert_eq!(a.tool_calls.len(), 2, "should preserve both tool calls");
-            assert_eq!(a.tool_calls[0].name, "edit_file");
-            assert_eq!(a.tool_calls[1].name, "run_terminal_cmd");
+            assert_eq!(at(&a.tool_calls, 0).name, "edit_file");
+            assert_eq!(at(&a.tool_calls, 1).name, "run_terminal_cmd");
         }
         other => panic!("item[3] should be Assistant, got {:?}", other),
     }
-    match &compacted[4] {
+    match at(&compacted, 4) {
         ConversationItem::ToolResult(tr) => {
             assert_eq!(tr.tool_call_id, "call_3");
             assert_eq!(
@@ -2071,7 +2149,7 @@ async fn build_compacted_history_multi_turn_with_parallel_tool_calls() {
         }
         other => panic!("item[4] should be ToolResult, got {:?}", other),
     }
-    match &compacted[5] {
+    match at(&compacted, 5) {
         ConversationItem::ToolResult(tr) => {
             assert_eq!(tr.tool_call_id, "call_4");
             assert_eq!(tr.content.as_ref(), "Tool call omitted...");
@@ -2079,10 +2157,10 @@ async fn build_compacted_history_multi_turn_with_parallel_tool_calls() {
         other => panic!("item[5] should be ToolResult, got {:?}", other),
     }
     assert_eq!(
-        compacted[6].text_content(),
+        at(&compacted, 6).text_content(),
         "Fixed the typo and all tests pass!"
     );
-    let summary = compacted[7].text_content();
+    let summary = at(&compacted, 7).text_content();
     assert!(
         !summary.contains("<user_query>"),
         "summary should NOT be wrapped in <user_query> tags"
@@ -2107,7 +2185,7 @@ The user asked to read main.rs and lib.rs. main.rs prints hello world, lib.rs ha
         summary, expected_summary,
         "summary item should match expected format with preamble"
     );
-    let reminder = compacted[8].text_content();
+    let reminder = at(&compacted, 8).text_content();
     assert!(
         reminder.contains("<system-reminder>"),
         "reminder message should contain <system-reminder>"
@@ -2138,6 +2216,7 @@ fn generation_zero_compaction_keeps_legacy_project_instructions() {
         scheduled_loops: vec![],
         workflows: vec![],
         workflow_tool_name: None,
+        images: Default::default(),
     };
     let compacted = build_compacted_history(CompactedHistoryInput {
         system_message: ConversationItem::system("sys"),
@@ -2150,7 +2229,7 @@ fn generation_zero_compaction_keeps_legacy_project_instructions() {
         transcript_hint: None,
         summary_count: 1,
     });
-    assert_eq!(compacted[2].text_content(), "startup rules");
+    assert_eq!(at(&compacted, 2).text_content(), "startup rules");
 }
 #[test]
 fn relocated_compaction_uses_destination_project_instructions() {
@@ -2168,6 +2247,7 @@ fn relocated_compaction_uses_destination_project_instructions() {
         scheduled_loops: vec![],
         workflows: vec![],
         workflow_tool_name: None,
+        images: Default::default(),
     };
     let compacted = build_compacted_history(CompactedHistoryInput {
         system_message: ConversationItem::system("sys"),
@@ -2180,7 +2260,7 @@ fn relocated_compaction_uses_destination_project_instructions() {
         transcript_hint: None,
         summary_count: 1,
     });
-    assert_eq!(compacted[2].text_content(), "destination rules");
+    assert_eq!(at(&compacted, 2).text_content(), "destination rules");
 }
 #[test]
 fn relocated_compaction_does_not_restore_source_instructions_when_destination_has_none() {
@@ -2198,6 +2278,7 @@ fn relocated_compaction_does_not_restore_source_instructions_when_destination_ha
         scheduled_loops: vec![],
         workflows: vec![],
         workflow_tool_name: None,
+        images: Default::default(),
     };
     let compacted = build_compacted_history(CompactedHistoryInput {
         system_message: ConversationItem::system("sys"),
@@ -2211,7 +2292,7 @@ fn relocated_compaction_does_not_restore_source_instructions_when_destination_ha
         summary_count: 1,
     });
     assert!(!compacted.iter().any(|item| {
-        matches!(item, ConversationItem::User(user) if user.synthetic_reason == Some(SyntheticReason::ProjectInstructions))
+        matches!(item, ConversationItem::User(user) if user.synthetic_reason == SyntheticReason::ProjectInstructions)
     }));
 }
 /// The AGENTS.md slot must use the structural project-instructions tag.
@@ -2231,6 +2312,7 @@ fn build_compacted_history_tags_agents_md_with_project_instructions() {
         scheduled_loops: vec![],
         workflows: vec![],
         workflow_tool_name: None,
+        images: Default::default(),
     };
     let reminder = "some AGENTS.md body".to_string();
     let compacted = build_compacted_history(CompactedHistoryInput {
@@ -2244,18 +2326,18 @@ fn build_compacted_history_tags_agents_md_with_project_instructions() {
         transcript_hint: None,
         summary_count: 1,
     });
-    let ConversationItem::User(u) = &compacted[2] else {
+    let ConversationItem::User(u) = at(&compacted, 2) else {
         panic!("compacted[2] should be the AGENTS.md User slot");
     };
     assert_eq!(
         u.synthetic_reason,
-        Some(SyntheticReason::ProjectInstructions),
+        SyntheticReason::ProjectInstructions,
         "AGENTS.md slot must be tagged ProjectInstructions so the \
          spawn-time idempotence guard skips re-insertion on resume \
          from the compacted jsonl"
     );
     assert_eq!(
-        compacted[2].text_content(),
+        at(&compacted, 2).text_content(),
         reminder,
         "AGENTS.md slot must carry the reminder text verbatim"
     );
@@ -2278,6 +2360,7 @@ fn build_compacted_history_omits_agents_md_when_none() {
         scheduled_loops: vec![],
         workflows: vec![],
         workflow_tool_name: None,
+        images: Default::default(),
     };
     let compacted = build_compacted_history(CompactedHistoryInput {
         system_message: ConversationItem::system("sys"),
@@ -2294,13 +2377,380 @@ fn build_compacted_history_omits_agents_md_when_none() {
         matches!(
             item,
             ConversationItem::User(u)
-                if u.synthetic_reason == Some(SyntheticReason::ProjectInstructions)
+                if u.synthetic_reason == SyntheticReason::ProjectInstructions
         )
     });
     assert!(
         !has_project_instructions,
         "no ProjectInstructions-tagged item should appear when \
          agents_md_reminder is None"
+    );
+}
+const IMAGE_FILES_BLOCK: &str = "<image_files>\n1. /sessions/s1/assets/image-1.png\n</image_files>";
+/// A prompt as the shell stores it: `<image_files>` block, wrapped query, then the image parts.
+fn image_prompt(query: &str, urls: &[&str]) -> ConversationItem {
+    let mut parts = vec![ContentPart::Text {
+        text: format!("{IMAGE_FILES_BLOCK}\n\n<user_query>\n{query}\n</user_query>").into(),
+    }];
+    parts.extend(
+        urls.iter()
+            .map(|url| ContentPart::Image { url: (*url).into() }),
+    );
+    ConversationItem::user_with_parts(parts)
+}
+fn image_urls(parts: &[ContentPart]) -> Vec<&str> {
+    parts
+        .iter()
+        .filter_map(|part| match part {
+            ContentPart::Image { url } => Some(url.as_ref()),
+            ContentPart::Text { .. } => None,
+        })
+        .collect()
+}
+fn image_history_input(state_context: &CompactionStateContext) -> CompactedHistoryInput<'_> {
+    CompactedHistoryInput {
+        system_message: ConversationItem::system("sys"),
+        user_message_prefix: "<user_info>OS: linux</user_info>".to_string(),
+        agents_md_reminder: None,
+        state_context,
+        compaction_summary: "summary".to_string(),
+        system_reminder: None,
+        summary_before_recent: false,
+        transcript_hint: None,
+        summary_count: 1,
+    }
+}
+#[tokio::test]
+async fn compacted_last_query_item_has_files_block_then_query_then_images() {
+    let conversation = vec![
+        ConversationItem::system("sys"),
+        image_prompt(
+            "what is this?",
+            &[
+                "data:image/png;base64,first",
+                "data:image/png;base64,second",
+            ],
+        ),
+        ConversationItem::assistant("A screenshot."),
+    ];
+    let state_context =
+        CompactionStateContext::build(&conversation, CompactionInputs::default()).await;
+    let compacted = build_compacted_history(image_history_input(&state_context));
+    assert_eq!(compacted.len(), 5);
+    let expected = ConversationItem::user_with_parts(vec![
+        ContentPart::Text {
+            text: format!("{IMAGE_FILES_BLOCK}\n\n<user_query>\nwhat is this?\n</user_query>")
+                .into(),
+        },
+        ContentPart::Image {
+            url: "data:image/png;base64,first".into(),
+        },
+        ContentPart::Image {
+            url: "data:image/png;base64,second".into(),
+        },
+    ]);
+    assert_eq!(
+        serde_json::to_value(&expected).unwrap(),
+        serde_json::to_value(at(&compacted, 2)).unwrap()
+    );
+}
+#[tokio::test]
+async fn compacted_last_query_prepends_block_when_prose_mentions_tag() {
+    let conversation = vec![
+        ConversationItem::system("sys"),
+        image_prompt(
+            "why is <image_files> empty?",
+            &["data:image/png;base64,first"],
+        ),
+    ];
+    let state_context =
+        CompactionStateContext::build(&conversation, CompactionInputs::default()).await;
+    let compacted = build_compacted_history(image_history_input(&state_context));
+    assert_eq!(
+        at(&compacted, 2).text_content(),
+        format!("{IMAGE_FILES_BLOCK}\n\n<user_query>\nwhy is <image_files> empty?\n</user_query>")
+    );
+}
+#[tokio::test]
+async fn compacted_last_query_does_not_duplicate_files_block_without_wrapper() {
+    let conversation = vec![
+        ConversationItem::system("sys"),
+        ConversationItem::user_with_parts(vec![
+            ContentPart::Text {
+                text: format!("{IMAGE_FILES_BLOCK}\n\nplain question").into(),
+            },
+            ContentPart::Image {
+                url: "data:image/png;base64,first".into(),
+            },
+        ]),
+    ];
+    let state_context =
+        CompactionStateContext::build(&conversation, CompactionInputs::default()).await;
+    assert_eq!(
+        state_context.images.last_turn_image_files.as_deref(),
+        Some(IMAGE_FILES_BLOCK)
+    );
+    let compacted = build_compacted_history(image_history_input(&state_context));
+    assert_eq!(
+        at(&compacted, 2).text_content(),
+        wrap_user_query(format!("{IMAGE_FILES_BLOCK}\n\nplain question"))
+    );
+}
+/// Without images or an `<image_files>` block the compacted history is byte-identical to the
+/// plain `ConversationItem::user(wrap_user_query(q))` shape.
+#[tokio::test]
+async fn compacted_last_query_without_images_is_unchanged() {
+    let conversation = vec![
+        ConversationItem::system("sys"),
+        ConversationItem::user("<user_query>\nhello\n</user_query>"),
+        ConversationItem::assistant("Hi!"),
+    ];
+    let state_context =
+        CompactionStateContext::build(&conversation, CompactionInputs::default()).await;
+    let compacted = build_compacted_history(image_history_input(&state_context));
+    let expected = vec![
+        ConversationItem::system("sys"),
+        ConversationItem::user_meta("<user_info>OS: linux</user_info>"),
+        ConversationItem::user(wrap_user_query("hello")),
+        ConversationItem::assistant("Hi!"),
+        ConversationItem::user_meta(format_compact_summary_content("summary")),
+    ];
+    assert_eq!(
+        serde_json::to_value(&expected).unwrap(),
+        serde_json::to_value(&compacted).unwrap()
+    );
+}
+#[tokio::test]
+async fn synthetic_image_carrier_is_not_picked_as_last_turn() {
+    let mut carrier = ConversationItem::user_meta("Called the read_file tool");
+    carrier.add_image("data:image/png;base64,synthetic");
+    let mut interjection = ConversationItem::interjection("also look at this");
+    interjection.add_image("data:image/png;base64,interjected");
+    let conversation = vec![
+        ConversationItem::system("sys"),
+        image_prompt("what is this?", &["data:image/png;base64,human"]),
+        ConversationItem::assistant("looking"),
+        carrier,
+        interjection,
+    ];
+    let ctx = CompactionStateContext::build(&conversation, CompactionInputs::default()).await;
+    assert_eq!(ctx.last_user_query.as_deref(), Some("what is this?"));
+    assert_eq!(
+        image_urls(&ctx.images.last_turn_image_parts),
+        vec!["data:image/png;base64,human"]
+    );
+}
+/// The carried item is again the last real user turn on the next compaction: it anchors
+/// `recent_messages` and its images and block are carried unchanged.
+#[tokio::test]
+async fn second_compaction_carries_images_again() {
+    let conversation = vec![
+        ConversationItem::system("sys"),
+        ConversationItem::user("<user_query>\nold task\n</user_query>"),
+        ConversationItem::assistant("done"),
+        image_prompt("what is this?", &["data:image/png;base64,carried"]),
+    ];
+    let first_context = CompactionStateContext::build(&conversation, CompactionInputs::default())
+        .await
+        .for_compaction();
+    let first = build_compacted_history(image_history_input(&first_context));
+    let mut resumed = first.clone();
+    resumed.push(ConversationItem::auto_continue(AUTO_CONTINUE_PROMPT));
+    resumed.push(ConversationItem::assistant("It is a screenshot."));
+    let second_context = CompactionStateContext::build(&resumed, CompactionInputs::default()).await;
+    assert_eq!(
+        second_context.images.last_turn_image_files.as_deref(),
+        Some(IMAGE_FILES_BLOCK)
+    );
+    assert_eq!(
+        image_urls(&second_context.images.last_turn_image_parts),
+        vec!["data:image/png;base64,carried"]
+    );
+    assert_eq!(
+        second_context
+            .recent_messages
+            .iter()
+            .map(ConversationItem::text_content)
+            .collect::<Vec<_>>(),
+        vec!["It is a screenshot."],
+        "the carried image item must anchor recent_messages"
+    );
+    let second = build_compacted_history(image_history_input(&second_context.for_compaction()));
+    assert_eq!(
+        serde_json::to_value(at(&first, 2)).unwrap(),
+        serde_json::to_value(at(&second, 2)).unwrap()
+    );
+}
+#[tokio::test]
+async fn goal_objective_query_carries_no_images() {
+    let conversation = vec![
+        ConversationItem::system("sys"),
+        image_prompt("what is this?", &["data:image/png;base64,human"]),
+        ConversationItem::assistant("looking"),
+    ];
+    let state_context = CompactionStateContext::build(
+        &conversation,
+        CompactionInputs {
+            goal_objective: Some("ship the release".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let compacted = build_compacted_history(image_history_input(&state_context));
+    assert_eq!(
+        serde_json::to_value(ConversationItem::user(wrap_user_query("ship the release"))).unwrap(),
+        serde_json::to_value(at(&compacted, 2)).unwrap()
+    );
+}
+const ATTACHED_PATHS_NOTE_LEAD: &str = "Images the user attached earlier in this session (before the summary above) are saved at the absolute paths below. They live under the session directory, not the workspace. If one matters for the current task, open it with read_file; do not ask the user to re-send it.";
+fn attached_paths_note(paths: &[&str]) -> ConversationItem {
+    let mut note = format!("<image_files>\n{ATTACHED_PATHS_NOTE_LEAD}\n");
+    for (i, path) in paths.iter().enumerate() {
+        note.push_str(&format!("{}. {path}\n", i + 1));
+    }
+    note.push_str("</image_files>");
+    ConversationItem::user_meta(note)
+}
+fn compaction_meta_texts(items: &[ConversationItem]) -> Vec<String> {
+    items
+        .iter()
+        .filter(|item| {
+            matches!(
+                item,
+                ConversationItem::User(user)
+                    if user.synthetic_reason == SyntheticReason::CompactionMeta
+            )
+        })
+        .map(ConversationItem::text_content)
+        .collect()
+}
+#[tokio::test]
+async fn compacted_history_emits_paths_note_after_summary() {
+    let conversation = vec![
+        ConversationItem::system("sys"),
+        image_prompt("what is this?", &["data:image/png;base64,first"]),
+        ConversationItem::assistant("A screenshot."),
+        ConversationItem::user("<user_query>\nnow refactor\n</user_query>"),
+        ConversationItem::assistant("refactoring"),
+    ];
+    let state_context =
+        CompactionStateContext::build(&conversation, CompactionInputs::default()).await;
+    let compacted = build_compacted_history(CompactedHistoryInput {
+        system_reminder: Some("<system-reminder>state</system-reminder>".to_string()),
+        ..image_history_input(&state_context)
+    });
+    let expected = vec![
+        ConversationItem::system("sys"),
+        ConversationItem::user_meta("<user_info>OS: linux</user_info>"),
+        ConversationItem::user(wrap_user_query("now refactor")),
+        ConversationItem::assistant("refactoring"),
+        ConversationItem::user_meta(format_compact_summary_content("summary")),
+        attached_paths_note(&["/sessions/s1/assets/image-1.png"]),
+        ConversationItem::system_reminder("<system-reminder>state</system-reminder>"),
+    ];
+    assert_eq!(
+        serde_json::to_value(&expected).unwrap(),
+        serde_json::to_value(&compacted).unwrap()
+    );
+}
+/// The last turn's own paths ride with the re-added query, so with no earlier attachment there is no note.
+#[tokio::test]
+async fn compacted_history_omits_paths_note_when_empty() {
+    let conversation = vec![
+        ConversationItem::system("sys"),
+        image_prompt("what is this?", &["data:image/png;base64,first"]),
+        ConversationItem::assistant("A screenshot."),
+    ];
+    let state_context =
+        CompactionStateContext::build(&conversation, CompactionInputs::default()).await;
+    let compacted = build_compacted_history(image_history_input(&state_context));
+    let expected = vec![
+        ConversationItem::system("sys"),
+        ConversationItem::user_meta("<user_info>OS: linux</user_info>"),
+        ConversationItem::user_with_parts(vec![
+            ContentPart::Text {
+                text: format!("{IMAGE_FILES_BLOCK}\n\n<user_query>\nwhat is this?\n</user_query>")
+                    .into(),
+            },
+            ContentPart::Image {
+                url: "data:image/png;base64,first".into(),
+            },
+        ]),
+        ConversationItem::assistant("A screenshot."),
+        ConversationItem::user_meta(format_compact_summary_content("summary")),
+    ];
+    assert_eq!(
+        serde_json::to_value(&expected).unwrap(),
+        serde_json::to_value(&compacted).unwrap()
+    );
+}
+/// The note is an `<image_files>` block, so the next compaction harvests it again; a newer prompt's
+/// paths join it, after the older ones, once that prompt is no longer the last turn, even when the
+/// summary echoes that prompt's block.
+#[tokio::test]
+async fn paths_note_chains_across_compactions() {
+    let second_block = "<image_files>\n1. /sessions/s1/assets/image-2.png\n</image_files>";
+    let conversation = vec![
+        ConversationItem::system("sys"),
+        image_prompt("what is this?", &["data:image/png;base64,first"]),
+        ConversationItem::assistant("A screenshot."),
+        ConversationItem::user("<user_query>\nnow refactor\n</user_query>"),
+        ConversationItem::assistant("refactoring"),
+    ];
+    let first_context = CompactionStateContext::build(&conversation, CompactionInputs::default())
+        .await
+        .for_compaction();
+    let first = build_compacted_history(image_history_input(&first_context));
+    assert_eq!(
+        compaction_meta_texts(&first),
+        vec![
+            "<user_info>OS: linux</user_info>".to_owned(),
+            format_compact_summary_content("summary"),
+            attached_paths_note(&["/sessions/s1/assets/image-1.png"]).text_content(),
+        ]
+    );
+    let mut resumed = first.clone();
+    resumed.push(ConversationItem::user_with_parts(vec![
+        ContentPart::Text {
+            text: format!("{second_block}\n\n<user_query>\nand this?\n</user_query>").into(),
+        },
+        ContentPart::Image {
+            url: "data:image/png;base64,second".into(),
+        },
+    ]));
+    resumed.push(ConversationItem::assistant("Another screenshot."));
+    let second_context = CompactionStateContext::build(&resumed, CompactionInputs::default())
+        .await
+        .for_compaction();
+    assert_eq!(
+        second_context.images.attached_paths,
+        vec!["/sessions/s1/assets/image-1.png"]
+    );
+    let second = build_compacted_history(CompactedHistoryInput {
+        compaction_summary: format!("The user attached {second_block}"),
+        ..image_history_input(&second_context)
+    });
+    assert!(at(&second, 2).text_content().starts_with(second_block));
+    let mut resumed = second.clone();
+    resumed.push(ConversationItem::user(
+        "<user_query>\nship it\n</user_query>",
+    ));
+    resumed.push(ConversationItem::assistant("shipping"));
+    let third_context = CompactionStateContext::build(&resumed, CompactionInputs::default())
+        .await
+        .for_compaction();
+    let third = build_compacted_history(image_history_input(&third_context));
+    assert_eq!(
+        compaction_meta_texts(&third),
+        vec![
+            "<user_info>OS: linux</user_info>".to_owned(),
+            format_compact_summary_content("summary"),
+            attached_paths_note(&[
+                "/sessions/s1/assets/image-1.png",
+                "/sessions/s1/assets/image-2.png",
+            ])
+            .text_content(),
+        ]
     );
 }
 #[test]
@@ -2325,13 +2775,16 @@ fn conversation_item_preserves_reasoning_siblings() {
     use xai_grok_sampling_types::{AssistantItem, rs};
     let result = strip_tool_messages_for_conversation_item(vec![
         ConversationItem::system("system"),
-        ConversationItem::Reasoning(rs::ReasoningItem {
-            id: "r_123".to_string(),
-            summary: vec![],
-            content: None,
-            encrypted_content: Some("encrypted_sig".to_string()),
-            status: None,
-        }.into()),
+        ConversationItem::Reasoning(
+            rs::ReasoningItem {
+                id: Some("r_123".to_string()),
+                summary: vec![],
+                content: None,
+                encrypted_content: Some("encrypted_sig".to_string()),
+                status: None,
+            }
+            .into(),
+        ),
         ConversationItem::Assistant(AssistantItem {
             content: "response".into(),
             tool_calls: vec![],
@@ -2341,21 +2794,24 @@ fn conversation_item_preserves_reasoning_siblings() {
         }),
     ]);
     assert_eq!(result.len(), 3);
-    assert!(matches!(result[1], ConversationItem::Reasoning(_)));
+    assert!(matches!(at(&result, 1), ConversationItem::Reasoning(_)));
 }
 #[test]
 fn strip_reasoning_blocks_drops_reasoning_siblings() {
     use xai_grok_sampling_types::{AssistantItem, rs};
     let result = strip_reasoning_blocks(vec![
-        ConversationItem::Reasoning(rs::ReasoningItem {
-            id: "r_123".to_string(),
-            summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
-                text: "thinking".to_string(),
-            })],
-            content: None,
-            encrypted_content: Some("encrypted_sig".to_string()),
-            status: None,
-        }.into()),
+        ConversationItem::Reasoning(
+            rs::ReasoningItem {
+                id: Some("r_123".to_string()),
+                summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
+                    text: "thinking".to_string(),
+                })],
+                content: None,
+                encrypted_content: Some("encrypted_sig".to_string()),
+                status: None,
+            }
+            .into(),
+        ),
         ConversationItem::Assistant(AssistantItem {
             content: "response".into(),
             tool_calls: vec![],
@@ -2365,7 +2821,7 @@ fn strip_reasoning_blocks_drops_reasoning_siblings() {
         }),
     ]);
     assert_eq!(result.len(), 1, "reasoning sibling must be dropped");
-    assert!(matches!(result[0], ConversationItem::Assistant(_)));
+    assert!(matches!(at(&result, 0), ConversationItem::Assistant(_)));
 }
 #[test]
 fn strip_reasoning_blocks_passes_other_items_through() {
@@ -2375,9 +2831,9 @@ fn strip_reasoning_blocks_passes_other_items_through() {
         ConversationItem::tool_result("call_1", "result"),
     ]);
     assert_eq!(result.len(), 3);
-    assert!(matches!(result[0], ConversationItem::System(_)));
-    assert!(matches!(result[1], ConversationItem::User(_)));
-    assert!(matches!(result[2], ConversationItem::ToolResult(_)));
+    assert!(matches!(at(&result, 0), ConversationItem::System(_)));
+    assert!(matches!(at(&result, 1), ConversationItem::User(_)));
+    assert!(matches!(at(&result, 2), ConversationItem::ToolResult(_)));
 }
 /// Reproduces the production 400: signed `reasoning` plus `tool_calls` fails after text mutation.
 /// After `prepare_conversation_for_summarization` no `reasoning` may remain for the provider to validate.
@@ -2385,15 +2841,18 @@ fn strip_reasoning_blocks_passes_other_items_through() {
 fn prepare_for_summarization_drops_reasoning_sibling_on_mutated_assistant() {
     use xai_grok_sampling_types::{AssistantItem, ToolCall, rs};
     let mk_reasoning = || {
-        ConversationItem::Reasoning(rs::ReasoningItem {
-            id: "r_123".to_string(),
-            summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
-                text: "plan".to_string(),
-            })],
-            content: None,
-            encrypted_content: Some("encrypted_sig".to_string()),
-            status: None,
-        }.into())
+        ConversationItem::Reasoning(
+            rs::ReasoningItem {
+                id: Some("r_123".to_string()),
+                summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
+                    text: "plan".to_string(),
+                })],
+                content: None,
+                encrypted_content: Some("encrypted_sig".to_string()),
+                status: None,
+            }
+            .into(),
+        )
     };
     let result = prepare_conversation_for_summarization(vec![
         ConversationItem::system("system"),
@@ -2402,6 +2861,7 @@ fn prepare_for_summarization_drops_reasoning_sibling_on_mutated_assistant() {
         ConversationItem::Assistant(AssistantItem {
             content: "I'll search.".into(),
             tool_calls: vec![ToolCall {
+                namespace: None,
                 id: "tc1".into(),
                 name: "grep".into(),
                 arguments: "{}".into(),
@@ -2423,7 +2883,7 @@ fn prepare_for_summarization_drops_reasoning_sibling_on_mutated_assistant() {
             .any(|m| matches!(m, ConversationItem::Reasoning(_))),
         "reasoning sibling must be dropped"
     );
-    let ConversationItem::Assistant(a) = &result[2] else {
+    let ConversationItem::Assistant(a) = at(&result, 2) else {
         panic!("expected assistant at index 2");
     };
     assert!(a.tool_calls.is_empty(), "tool_calls must be cleared");
@@ -2437,15 +2897,18 @@ fn prepare_for_summarization_drops_reasoning_sibling_on_mutated_assistant() {
 fn prepare_for_summarization_drops_standalone_reasoning_sibling() {
     use xai_grok_sampling_types::{AssistantItem, rs};
     let result = prepare_conversation_for_summarization(vec![
-        ConversationItem::Reasoning(rs::ReasoningItem {
-            id: "r_123".to_string(),
-            summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
-                text: "thinking".to_string(),
-            })],
-            content: None,
-            encrypted_content: None,
-            status: None,
-        }.into()),
+        ConversationItem::Reasoning(
+            rs::ReasoningItem {
+                id: Some("r_123".to_string()),
+                summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
+                    text: "thinking".to_string(),
+                })],
+                content: None,
+                encrypted_content: None,
+                status: None,
+            }
+            .into(),
+        ),
         ConversationItem::Assistant(AssistantItem {
             content: "plain text response".into(),
             tool_calls: vec![],
@@ -2455,7 +2918,7 @@ fn prepare_for_summarization_drops_standalone_reasoning_sibling() {
         }),
     ]);
     assert_eq!(result.len(), 1);
-    let ConversationItem::Assistant(a) = &result[0] else {
+    let ConversationItem::Assistant(a) = at(&result, 0) else {
         panic!("expected assistant");
     };
     assert_eq!(a.content.as_ref(), "plain text response");
@@ -2465,15 +2928,18 @@ fn prepare_for_summarization_drops_standalone_reasoning_sibling() {
 fn prepare_for_summarization_handles_multi_assistant_mixed_conversation() {
     use xai_grok_sampling_types::{AssistantItem, ToolCall, rs};
     let mk_reasoning = || {
-        ConversationItem::Reasoning(rs::ReasoningItem {
-            id: "r".to_string(),
-            summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
-                text: "thinking".to_string(),
-            })],
-            content: None,
-            encrypted_content: Some("sig".to_string()),
-            status: None,
-        }.into())
+        ConversationItem::Reasoning(
+            rs::ReasoningItem {
+                id: Some("r".to_string()),
+                summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
+                    text: "thinking".to_string(),
+                })],
+                content: None,
+                encrypted_content: Some("sig".to_string()),
+                status: None,
+            }
+            .into(),
+        )
     };
     let result = prepare_conversation_for_summarization(vec![
         ConversationItem::user("first turn"),
@@ -2481,6 +2947,7 @@ fn prepare_for_summarization_handles_multi_assistant_mixed_conversation() {
         ConversationItem::Assistant(AssistantItem {
             content: "calling grep".into(),
             tool_calls: vec![ToolCall {
+                namespace: None,
                 id: "tc1".into(),
                 name: "grep".into(),
                 arguments: "{}".into(),
@@ -2532,19 +2999,19 @@ fn prepare_for_summarization_handles_multi_assistant_mixed_conversation() {
         assert!(a.tool_calls.is_empty(), "tool_calls must be cleared");
     }
     assert!(
-        assistants[0].content.contains("[Called tools: grep]"),
+        at(&assistants, 0).content.contains("[Called tools: grep]"),
         "tool-calling assistant must get annotation; got {:?}",
-        assistants[0].content
+        at(&assistants, 0).content
     );
     assert!(
-        !assistants[1].content.contains("[Called tools:"),
+        !at(&assistants, 1).content.contains("[Called tools:"),
         "no-tool-call assistant must not get annotation; got {:?}",
-        assistants[1].content
+        at(&assistants, 1).content
     );
     assert!(
-        !assistants[2].content.contains("[Called tools:"),
+        !at(&assistants, 2).content.contains("[Called tools:"),
         "plain assistant must not get annotation; got {:?}",
-        assistants[2].content
+        at(&assistants, 2).content
     );
 }
 /// Calling `prepare_conversation_for_summarization` twice must match calling it once.
@@ -2555,18 +3022,22 @@ fn prepare_for_summarization_is_idempotent() {
     let input = vec![
         ConversationItem::system("system prompt"),
         ConversationItem::user("hello"),
-        ConversationItem::Reasoning(rs::ReasoningItem {
-            id: "r1".to_string(),
-            summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
-                text: "thought".to_string(),
-            })],
-            content: None,
-            encrypted_content: Some("sig".to_string()),
-            status: None,
-        }.into()),
+        ConversationItem::Reasoning(
+            rs::ReasoningItem {
+                id: Some("r1".to_string()),
+                summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
+                    text: "thought".to_string(),
+                })],
+                content: None,
+                encrypted_content: Some("sig".to_string()),
+                status: None,
+            }
+            .into(),
+        ),
         ConversationItem::Assistant(AssistantItem {
             content: "hi".into(),
             tool_calls: vec![ToolCall {
+                namespace: None,
                 id: "tc1".into(),
                 name: "ls".into(),
                 arguments: "{}".into(),
@@ -2593,10 +3064,10 @@ fn test_strip_images_replaces_with_placeholder() {
         ConversationItem::assistant("I see an image"),
     ];
     let result = strip_images(input);
-    match &result[1] {
+    match at(&result, 1) {
         ConversationItem::User(u) => {
             assert_eq!(u.content.len(), 2);
-            match &u.content[1] {
+            match at(&u.content, 1) {
                 ContentPart::Text { text } => assert_eq!(text.as_ref(), "[image]"),
                 ContentPart::Image { .. } => panic!("image should have been stripped"),
             }
@@ -2611,7 +3082,7 @@ fn test_strip_images_leaves_text_only_messages_unchanged() {
         ConversationItem::assistant("reply"),
     ];
     let result = strip_images(input);
-    assert_eq!(result[0].text_content(), "just text");
+    assert_eq!(at(&result, 0).text_content(), "just text");
 }
 #[test]
 fn test_prepare_for_summarization_strips_images() {
@@ -2623,7 +3094,7 @@ fn test_prepare_for_summarization_strips_images() {
         ConversationItem::assistant("ok"),
     ];
     let result = prepare_conversation_for_summarization(input);
-    match &result[1] {
+    match at(&result, 1) {
         ConversationItem::User(u) => {
             for part in &u.content {
                 assert!(
@@ -2647,6 +3118,7 @@ fn prepare_conversation_for_segment_keeps_tool_io_unlike_summary() {
         ConversationItem::system("sys"),
         user,
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "c1".into(),
             name: "read_file".to_string(),
             arguments: r#"{"target_file":"a.rs"}"#.into(),
@@ -2688,6 +3160,7 @@ fn verbatim_keeps_tool_calls_args_and_results() {
         ConversationItem::system("sys"),
         ConversationItem::user("read a.rs"),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "c1".into(),
             name: "read_file".to_string(),
             arguments: r#"{"target_file":"a.rs"}"#.into(),
@@ -2695,12 +3168,12 @@ fn verbatim_keeps_tool_calls_args_and_results() {
         ConversationItem::tool_result("c1", "fn main() {}"),
     ];
     let result = prepare_conversation_for_verbatim_summarization(conv, false);
-    match &result[2] {
+    match at(&result, 2) {
         ConversationItem::Assistant(a) => {
             assert_eq!(a.tool_calls.len(), 1, "tool call must survive verbatim");
-            assert_eq!(a.tool_calls[0].name, "read_file");
+            assert_eq!(at(&a.tool_calls, 0).name, "read_file");
             assert!(
-                a.tool_calls[0].arguments.contains("a.rs"),
+                at(&a.tool_calls, 0).arguments.contains("a.rs"),
                 "arguments (the path) must be preserved, not dropped"
             );
             assert!(
@@ -2710,7 +3183,7 @@ fn verbatim_keeps_tool_calls_args_and_results() {
         }
         _ => panic!("expected Assistant with tool_calls"),
     }
-    match &result[3] {
+    match at(&result, 3) {
         ConversationItem::ToolResult(t) => assert_eq!(t.content.as_ref(), "fn main() {}"),
         _ => panic!("expected ToolResult to survive"),
     }
@@ -2722,14 +3195,18 @@ fn verbatim_reasoning_kept_unless_messages_backend() {
     let mk = || {
         vec![
             ConversationItem::system("sys"),
-            ConversationItem::Reasoning(rs::ReasoningItem {
-                id: "r1".to_string(),
-                summary: vec![],
-                content: None,
-                encrypted_content: Some("sig".to_string()),
-                status: None,
-            }.into()),
+            ConversationItem::Reasoning(
+                rs::ReasoningItem {
+                    id: Some("r1".to_string()),
+                    summary: vec![],
+                    content: None,
+                    encrypted_content: Some("sig".to_string()),
+                    status: None,
+                }
+                .into(),
+            ),
             ConversationItem::assistant_tool_calls(vec![ToolCall {
+                namespace: None,
                 id: "c1".into(),
                 name: "grep".to_string(),
                 arguments: "{}".into(),
@@ -2765,6 +3242,7 @@ fn verbatim_truncates_trailing_incomplete_tool_call() {
         ConversationItem::system("sys"),
         ConversationItem::user("go"),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "c1".into(),
             name: "read_file".to_string(),
             arguments: r#"{"target_file":"a.rs"}"#.into(),
@@ -2772,6 +3250,7 @@ fn verbatim_truncates_trailing_incomplete_tool_call() {
         ConversationItem::tool_result("c1", "fn main() {}"),
         // Trailing, no matching ToolResult — results never arrived.
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "c2".into(),
             name: "grep".to_string(),
             arguments: "{}".into(),
@@ -2795,6 +3274,7 @@ fn verbatim_keeps_trailing_complete_tool_run() {
     let conv = vec![
         ConversationItem::system("sys"),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "c1".into(),
             name: "read_file".to_string(),
             arguments: "{}".into(),
@@ -2848,6 +3328,7 @@ fn fit_drops_leading_orphan_tool_result() {
     let conv = vec![
         ConversationItem::system("sys"),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "c1".into(),
             name: "read_file".to_string(),
             arguments: big.into(),
@@ -2873,6 +3354,7 @@ fn fit_truncates_oversized_tail_result_in_place() {
         ConversationItem::user("old"),
         ConversationItem::assistant("old answer"),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "c1".into(),
             name: "read_file".to_string(),
             arguments: "{}".into(),
@@ -3094,10 +3576,7 @@ fn remote_compaction_v2_preserves_append_only_user_interjections() {
     let ConversationItem::User(interjection) = &interjections[0] else {
         panic!("interjection must stay a user item");
     };
-    assert_eq!(
-        interjection.synthetic_reason,
-        Some(SyntheticReason::Interjection)
-    );
+    assert_eq!(interjection.synthetic_reason, SyntheticReason::Interjection);
 
     let mut edited = current;
     edited[1] = ConversationItem::user("edited task");
@@ -3128,13 +3607,16 @@ fn remote_compaction_v2_rejects_legacy_plain_synthetic_user_prompts() {
 fn fit_counts_encrypted_reasoning_against_budget() {
     use xai_grok_sampling_types::rs;
     let big_enc = "Z".repeat(40_000);
-    let reasoning = ConversationItem::Reasoning(rs::ReasoningItem {
-        id: "r1".to_string(),
-        summary: vec![],
-        content: None,
-        encrypted_content: Some(big_enc),
-        status: None,
-    }.into());
+    let reasoning = ConversationItem::Reasoning(
+        rs::ReasoningItem {
+            id: Some("r1".to_string()),
+            summary: vec![],
+            content: None,
+            encrypted_content: Some(big_enc),
+            status: None,
+        }
+        .into(),
+    );
     let conv = vec![
         ConversationItem::system("sys"),
         reasoning, // old turn, huge by encrypted bytes, 0 by visible text
@@ -3155,19 +3637,12 @@ fn fit_counts_encrypted_reasoning_against_budget() {
 
 /// apex-ayl.89 (RED 2): the producer's pinned 5-item shape (checkpoint
 /// 01a0b095: System 5,888 / CM 3,981 / REAL 104 / CM 18,940 / SR 23,376).
-///
-/// PRE-CUT: the projection is ONE coalesced user message whose compact
-/// JSON estimates over the then-current `MAX_MODEL_CONTEXT_ITEM_TOKENS`
-/// (the .89 brick) — the failing assertion below is the SHAPE predicate
-/// (4 vs 1 user messages); the N3 assertion carries the red edge.
-///
-/// POST-CUT: the shape projects as 4 separate user messages and the full
-/// gate is Ok (every piece sub-cap).
+/// The projection keeps four separate user messages and passes request count/body limits.
 #[tokio::test]
 async fn compactn3_pinned_producer_shape_red_edge() {
     use xai_grok_sampling_types::messages::MessageRole;
     use xai_grok_sampling_types::{
-        build_messages_request, request_validation, ConversationRequest,
+        ConversationRequest, build_messages_request, request_validation,
     };
 
     // The REAL query: 104 chars AFTER the producer's wrap_user_query.
@@ -3220,17 +3695,518 @@ async fn compactn3_pinned_producer_shape_red_edge() {
         .filter(|m| m.role == MessageRole::User)
         .count();
     assert_eq!(
-        user_count,
-        4,
+        user_count, 4,
         "pre-cut: R1 coalesces the pinned 4-user run into ONE message (the .89 brick shape); C3c must project 4 (apex-ayl.89)"
     );
 
-    // Red edge at the then-current constant: pre-cut the coalesced item
-    // is over the per-item cap (ItemTokenLimitExceeded — the brick);
-    // post-cut every piece is sub-cap and the full gate is Ok.
     let gate = request_validation::validate_and_encode_messages_request(&projected);
     assert!(
         gate.is_ok(),
-        "post-cut: every pinned piece is sub-cap, so the full gate must be Ok; pre-cut this is the ItemTokenLimitExceeded brick"
+        "the pinned producer shape must encode within the request count/body limits"
+    );
+}
+
+// ---------- apex-waj.21: a discovery pair through every compaction path ----------
+//
+// The invariants these pin, in one line each (RULING-apex-waj-18, A-26):
+// the pair is the only record of the tool set the provider loaded, so no
+// compaction path may strip it, stub it, or split it.
+//
+// CS-M-Dn ids are THIS crate's; the sampling-types battery keeps ST-M-Dn ids for
+// different claims, and the two maps are deliberately namespaced apart (cut review
+// W21R1-14). The number in brackets is the harness mutant that breaks the arm —
+// /tmp/waj21-evidence/mutate.py, witness mutants/NN-red.log (cut review W21R1-05
+// demanded a mutant for each of these three; 33/34/35 are those).
+//
+// CS-M-D8  [10] tail windows keep the pair verbatim
+//          [32] ...and the pairing is certified against the FULL history, not the
+//                window (cut review F-1: the false-lone strip)
+// CS-M-D9  [06] a lone half is dropped, never stubbed; closedness = one Call + one Output
+// CS-M-D10 [33] validate_compacted_history never reports a discovery item
+// CS-M-D11 [11] sanitize keeps both halves
+// CS-M-D12 [12] strip_displaced_tool_results is transparent to the pair
+// CS-M-D13 [13] the pre-send shape guard pops an unpaired tail
+//          [34] ...and KEEPS an answered pair (the A-26 half of the shape guard)
+// CS-M-D14 [14] the budget cut never begins inside a pair
+// CS-M-D15 [15] the summariser view substitutes bounded text
+// CS-M-D16 [35] last-resort tail recovery loses a pair whole or not at all
+
+use xai_grok_sampling_types::conversation::tool_search::ToolSearchItem;
+
+/// The keyless-`call_id` question is answered elsewhere; here the pair is the common
+/// client-executed shape: completed call, completed namespaced output, one join key.
+const DISC_KEY: &str = "call_AOphypzlL1KKckJugyBS2PYn";
+
+fn disc_call_value() -> serde_json::Value {
+    serde_json::json!({
+        "type": "tool_search_call",
+        "id": "tsc_02005a6c7856d15c016ab6aa70e9208194bc939a9b4707c556",
+        "call_id": DISC_KEY,
+        "status": "completed",
+        "execution": "client",
+        "arguments": { "query": "crm order management", "limit": 8 }
+    })
+}
+
+fn disc_output_value() -> serde_json::Value {
+    serde_json::json!({
+        "type": "tool_search_output",
+        "id": "tso_01a0d978-6771-7420-8b21-567a1f96b61c",
+        "call_id": DISC_KEY,
+        "status": "completed",
+        "execution": "client",
+        "tools": [{
+            "type": "namespace",
+            "name": "mcp__ratchet_fixture",
+            "tools": [
+                { "type": "function", "name": "crm_fixture_tool_00" },
+                { "type": "function", "name": "crm_fixture_tool_06" }
+            ]
+        }]
+    })
+}
+
+fn disc(raw: serde_json::Value) -> ConversationItem {
+    ConversationItem::Discovery {
+        item: ToolSearchItem::from_wire(raw).expect("fixture is a tool_search item"),
+    }
+}
+
+/// The provider-minted (hosted) quadrant: `call_id: null` on BOTH halves, from
+/// `captures/2026-09-25-wire-grounding/wire_resp_20260925T062640Z_R1_SOL_HOSTED.json`
+/// `output[1]`/`output[2]`, reduced to the keys this crate's windows read. This is the
+/// quadrant with no join key, i.e. the one a window-local pairing rule cannot see.
+fn sol_hosted_call() -> serde_json::Value {
+    serde_json::json!({
+        "type": "tool_search_call",
+        "id": "tsc_0ce980d5c6afd41f016ab61423e6ec81908939d7d041618fb1",
+        "call_id": null,
+        "execution": "server",
+        "status": "completed",
+        "arguments": { "paths": ["lookup_shipping_eta"] }
+    })
+}
+
+fn sol_hosted_output() -> serde_json::Value {
+    serde_json::json!({
+        "type": "tool_search_output",
+        "id": "tso_0ce980d5c6afd41f016ab61424031481908982e2c788dcc429",
+        "call_id": null,
+        "execution": "server",
+        "status": "completed",
+        "tools": [{ "name": "lookup_shipping_eta", "type": "function" }]
+    })
+}
+
+fn disc_pair() -> Vec<ConversationItem> {
+    vec![disc(disc_call_value()), disc(disc_output_value())]
+}
+
+fn discovery_of(items: &[ConversationItem]) -> Vec<ConversationItem> {
+    items
+        .iter()
+        .filter(|item| item.discovery().is_some())
+        .cloned()
+        .collect()
+}
+
+/// M-D8: `recent_messages` is the only verbatim content a compacted history keeps,
+/// so the pair must ride it whole and unstubbed (XT-10: survive, not placeholder).
+#[test]
+fn compaction_tail_window_keeps_the_discovery_pair_verbatim() {
+    let mut history = vec![ConversationItem::user("find the crm tools")];
+    history.extend(disc_pair());
+    history.push(ConversationItem::assistant("found them"));
+
+    for window in [
+        extract_messages_since_last_user(&history),
+        extract_messages_since_last_real_user(&history),
+        extract_messages_since_last_compaction_anchor(&history),
+    ] {
+        let kept = discovery_of(&window);
+        assert_eq!(
+            kept.len(),
+            2,
+            "the tail window must keep both halves, got {window:?}"
+        );
+        assert_eq!(
+            kept.iter()
+                .map(|i| i.discovery().unwrap().raw())
+                .collect::<Vec<_>>(),
+            vec![&disc_call_value(), &disc_output_value()],
+            "verbatim bytes — a rewritten or stubbed half is the A-26 strip"
+        );
+    }
+}
+
+/// M-D9 / cut review F-1: the cut must MOVE rather than strip. The provider mints its
+/// hosted pair with `call_id: null`, and a synthetic row can land between the halves,
+/// so a window that only looks inside itself reads that pair as two lone halves and
+/// deletes both — the A-26 strip, out of the only verbatim content a compacted history
+/// keeps. Pairing is therefore certified against the FULL conversation and the window
+/// start is widened over the pair.
+#[test]
+fn compaction_tail_window_keeps_a_keyless_non_adjacent_pair_whole() {
+    let history = vec![
+        ConversationItem::user("find the eta tool"),
+        disc(sol_hosted_call()),
+        ConversationItem::user("injected between the halves"),
+        disc(sol_hosted_output()),
+        ConversationItem::assistant("done"),
+    ];
+    for window in [
+        extract_messages_since_last_user(&history),
+        extract_messages_since_last_real_user(&history),
+        extract_messages_since_last_compaction_anchor(&history),
+    ] {
+        let kept = discovery_of(&window);
+        assert_eq!(
+            kept.iter()
+                .map(|item| item.discovery().unwrap().raw())
+                .collect::<Vec<_>>(),
+            vec![&sol_hosted_call(), &sol_hosted_output()],
+            "both halves of the keyless pair survive verbatim, call first: {window:?}"
+        );
+    }
+}
+
+/// The same shape with the pair's only join being its `call_id`: the window gains the
+/// call from before its own boundary instead of dropping the answer.
+#[test]
+fn compaction_tail_window_widens_the_cut_rather_than_strip_the_output_half() {
+    let history = vec![
+        disc(disc_call_value()),
+        ConversationItem::user("and now the answer"),
+        disc(disc_output_value()),
+        ConversationItem::assistant("done"),
+    ];
+    let window = extract_messages_since_last_real_user(&history);
+    assert_eq!(
+        discovery_of(&window)
+            .iter()
+            .map(|item| item.discovery().unwrap().raw())
+            .collect::<Vec<_>>(),
+        vec![&disc_call_value(), &disc_output_value()],
+        "the cut moves below the call; keeping the output alone is the provider desync \
+         and dropping it is the A-26 strip: {window:?}"
+    );
+}
+
+/// M-D9: a half the FULL history certifies as partnerless IS dropped — stubbing is
+/// refused for the same reason the pair is never stubbed, and half a pair is the
+/// provider-desync shape.
+#[test]
+fn compaction_tail_window_drops_a_lone_discovery_half_rather_than_stub_it() {
+    let mut orphan = disc_output_value();
+    orphan["call_id"] = serde_json::json!("call_never_minted_in_this_history");
+    let history = vec![
+        disc(disc_call_value()),
+        ConversationItem::user("and now the answer"),
+        disc(disc_output_value()),
+        disc(orphan.clone()),
+        ConversationItem::assistant("done"),
+    ];
+    let window = extract_messages_since_last_real_user(&history);
+    assert_eq!(
+        discovery_of(&window)
+            .iter()
+            .map(|item| item.discovery().unwrap().raw())
+            .collect::<Vec<_>>(),
+        vec![&disc_call_value(), &disc_output_value()],
+        "the answered pair is kept whole across the window boundary and the orphan \
+         output — the one row whose key the FULL history certifies as having no call \
+         — is dropped whole: {window:?}"
+    );
+    assert!(
+        !window
+            .iter()
+            .any(|item| item.text_content().contains("Tool call omitted")),
+        "a discovery half is never placeholder-replaced"
+    );
+}
+
+/// R2 (apex-waj.57): the pair the answer arm builds — a client-executed call
+/// plus the harness-authored answer that echoes its `call_id` — is an ordinary
+/// closed keyed group, so the tail windows keep BOTH halves verbatim exactly as
+/// they keep a provider-minted pair. The in-flight window (call without its
+/// answer yet) is a transient of one turn-loop iteration: the arm lands the
+/// answer in the same iteration, before the next loop-head compaction point
+/// can observe the transcript, so a compaction that ever sees this history
+/// sees the closed pair, not a hole.
+#[test]
+fn compaction_tail_window_keeps_the_answered_client_pair_verbatim() {
+    let call_raw = serde_json::json!({
+        "type": "tool_search_call",
+        "id": "tsc_waj57_r2",
+        "call_id": "call_WAJ57_R2",
+        "execution": "client",
+        "status": "completed",
+        "arguments": { "query": "shipping ETA lookup by order ID", "limit": 5 }
+    });
+    let call = xai_grok_sampling_types::conversation::tool_search::ToolSearchItem::from_wire(
+        call_raw.clone(),
+    )
+    .expect("the client call validates");
+    let answer = xai_grok_sampling_types::conversation::tool_search::ToolSearchItem::client_answer(
+        "call_WAJ57_R2",
+        vec![serde_json::json!({
+            "type": "function",
+            "name": "lookup_shipping_eta",
+            "parameters": { "type": "object", "properties": {
+                "order_id": { "type": "string" } }, "required": ["order_id"] }
+        })],
+    );
+    let answer_raw = answer.raw().clone();
+    let history = vec![
+        ConversationItem::user("find the eta tool"),
+        ConversationItem::Discovery { item: call },
+        ConversationItem::Discovery { item: answer },
+        ConversationItem::assistant("found them"),
+    ];
+    for window in [
+        extract_messages_since_last_user(&history),
+        extract_messages_since_last_real_user(&history),
+        extract_messages_since_last_compaction_anchor(&history),
+    ] {
+        let kept = discovery_of(&window);
+        assert_eq!(
+            kept.len(),
+            2,
+            "both halves of the answered client pair ride the tail window: {window:?}"
+        );
+        assert_eq!(
+            kept.iter()
+                .map(|item| item.discovery().unwrap().raw().clone())
+                .collect::<Vec<_>>(),
+            vec![call_raw.clone(), answer_raw.clone()],
+            "verbatim bytes, call first — a rewritten or stubbed half is the A-26 strip"
+        );
+    }
+}
+
+/// R2 (apex-waj.57), the documented residual: if the turn ENDS with a client
+/// call the answer arm never answered (per-turn budget exhausted, or a keyless
+/// call the arm cannot pair on), the call is certifiably lone against the FULL
+/// history and the tail window drops it — the same orphan policy a partnerless
+/// half already gets: the drop path is kind-blind (`discovery_for_window`,
+/// `compaction_utils.rs:530`), and its pinned proof runs through the output
+/// half (`compaction_tail_window_drops_a_lone_discovery_half_rather_than_stub_it`).
+/// The client still holds the call: the stream decoder emitted
+/// `ToolSearchCallReceived` at decode time, and it may still answer — the
+/// budget only bounds harness answers, and a client answer would close the
+/// group before any window runs.
+#[test]
+fn compaction_tail_window_drops_an_unanswered_in_flight_call_as_certifiably_lone() {
+    let call = xai_grok_sampling_types::conversation::tool_search::ToolSearchItem::from_wire(
+        serde_json::json!({
+            "type": "tool_search_call",
+            "id": "tsc_waj57_r2_residue",
+            "call_id": "call_WAJ57_RESIDUE",
+            "execution": "client",
+            "status": "completed",
+            "arguments": { "query": "shipping ETA lookup by order ID", "limit": 5 }
+        }),
+    )
+    .expect("the client call validates");
+    let history = vec![
+        ConversationItem::user("find the eta tool"),
+        ConversationItem::Discovery { item: call },
+        ConversationItem::assistant("found them"),
+    ];
+    for window in [
+        extract_messages_since_last_user(&history),
+        extract_messages_since_last_real_user(&history),
+        extract_messages_since_last_compaction_anchor(&history),
+    ] {
+        assert!(
+            discovery_of(&window).is_empty(),
+            "the unanswered in-flight call is certifiably lone against the full \
+             history and drops with the orphan policy: {window:?}"
+        );
+    }
+}
+
+/// M-D10: `validate_compacted_history` must stay silent about discovery items. Its
+/// verdict is load-bearing — a non-empty one makes the shell throw away
+/// `recent_messages` entirely, i.e. destroy the very content A-26 protects.
+#[test]
+fn validate_compacted_history_never_reports_a_discovery_pair() {
+    let mut history = vec![ConversationItem::user("q")];
+    history.extend(disc_pair());
+    history.push(ConversationItem::assistant("a"));
+    assert!(
+        validate_compacted_history(&history).is_empty(),
+        "a discovery pair must not fail validation: the caller reacts by discarding \
+         the retained tail, which would be the A-26 strip by side effect"
+    );
+    // ... and the same pair, split from its own call, is still not this validator's
+    // vocabulary — the pairing check it owns is Assistant↔ToolResult only.
+    let lone = vec![disc(disc_output_value())];
+    assert!(validate_compacted_history(&lone).is_empty());
+}
+
+/// M-D11: sanitising never co-drops the pair. A `tool_search_output` has no assistant
+/// owner to be orphaned from, so keeping both halves unconditionally is the decision.
+#[test]
+fn sanitize_compacted_history_keeps_both_halves_of_a_discovery_pair() {
+    let mut history = vec![ConversationItem::user("q")];
+    history.extend(disc_pair());
+    let result = sanitize_compacted_history(history);
+    assert!(result.stripped_tool_call_ids.is_empty());
+    assert_eq!(discovery_of(&result.items).len(), 2);
+}
+
+/// M-D12: the repair pass that strips "displaced" tool results must run straight
+/// through a discovery pair. Clearing the run there would strip every legitimately
+/// paired result after a provider-minted call — a real history rewrite reported as
+/// `stripped_tool_result_ids`.
+#[test]
+fn strip_displaced_tool_results_runs_through_a_discovery_pair() {
+    let mut history = vec![
+        ConversationItem::user("q"),
+        ConversationItem::assistant_tool_calls(vec![xai_grok_sampling_types::ToolCall {
+            namespace: None,
+            id: "call_1".into(),
+            name: "search".to_string(),
+            arguments: "{}".into(),
+        }]),
+        disc(disc_call_value()),
+        disc(disc_output_value()),
+        ConversationItem::tool_result("call_1", "hits"),
+    ];
+    let stripped = strip_displaced_tool_results(&mut history);
+    assert!(
+        stripped.is_empty(),
+        "the tool result is legitimately paired and must survive: {stripped:?}"
+    );
+    assert_eq!(discovery_of(&history).len(), 2);
+}
+
+/// M-D13a: an unanswered `tool_search_call` at the very tail is the strict-backend 400
+/// shape, so the pre-send guard pops it — and pops its partner with it, never leaving
+/// a half behind.
+#[test]
+fn pre_send_guard_pops_an_unanswered_trailing_discovery_call() {
+    let history = vec![
+        ConversationItem::user("q"),
+        disc(disc_output_value()),
+        disc(disc_call_value()),
+    ];
+    let guarded = truncate_trailing_incomplete_tool_call(history);
+    assert!(
+        discovery_of(&guarded).is_empty(),
+        "the call goes, and the output whose owner just left goes with it: {guarded:?}"
+    );
+}
+
+/// M-D13b: an answered pair at the tail is the provider's own record of the loaded
+/// set. It is KEPT — this is the A-26 arm of the same function.
+#[test]
+fn pre_send_guard_keeps_an_answered_trailing_discovery_pair() {
+    let history = vec![
+        ConversationItem::user("q"),
+        disc(disc_call_value()),
+        disc(disc_output_value()),
+    ];
+    let guarded = truncate_trailing_incomplete_tool_call(history);
+    assert_eq!(
+        discovery_of(&guarded).len(),
+        2,
+        "a completed pair is never stripped by the shape guard"
+    );
+}
+
+/// M-D14: the retained budget window may not begin between the two halves.
+#[test]
+fn fit_conversation_to_budget_never_splits_a_discovery_pair() {
+    let mut history = vec![ConversationItem::user("q")];
+    for i in 0..6 {
+        history.push(ConversationItem::assistant(format!("filler {i}")));
+    }
+    history.extend(disc_pair());
+    // A budget that fits the output alone: the cut lands inside the pair unless the
+    // snap moves it down over the call.
+    let output_cost = xai_grok_sampling_types::conversation::tool_search::discovery_items(&[disc(
+        disc_output_value(),
+    )])
+    .len();
+    assert_eq!(output_cost, 1, "fixture sanity");
+    let tight = estimate_item_tokens(&disc(disc_output_value())) + 1;
+    let kept = fit_conversation_to_tokens(&history, tight);
+    let discoveries = discovery_of(&kept);
+    assert!(
+        discoveries.len() != 1,
+        "the window kept exactly one half of the pair: {kept:?}"
+    );
+    // Snapping is not "drop the pair to stay in budget" — A-26 wants the loaded set
+    // kept, so the retained window holds BOTH halves, call first, even though that
+    // overshoots the budget by the call's own cost.
+    assert_eq!(
+        discoveries
+            .iter()
+            .map(|item| item.discovery().expect("discovery arm").kind().item_type())
+            .collect::<Vec<_>>(),
+        vec!["tool_search_call", "tool_search_output"],
+        "the budget cut must move below the call and keep the pair, not fall back to \
+         the last-resort recovery that drops it whole: {kept:?}"
+    );
+}
+
+/// Helper so the test above does not depend on the pub wrapper's signature drift.
+fn fit_conversation_to_tokens(body: &[ConversationItem], budget: u64) -> Vec<ConversationItem> {
+    fit_conversation_to_budget(body.to_vec(), budget)
+}
+
+/// M-D15: the summariser view substitutes bounded text for the payload — the loaded
+/// set must still be visible to the summariser, but its `tools[]` bytes never ride
+/// into a summarisation prompt (§6.7 bounded model-visible fragments).
+#[test]
+fn summariser_view_substitutes_bounded_text_for_the_discovery_payload() {
+    let mut history = vec![ConversationItem::user("find the crm tools")];
+    history.extend(disc_pair());
+    let view = strip_tool_messages_for_conversation_item(history);
+    let substituted: Vec<String> = view
+        .iter()
+        .filter(|item| !matches!(item, ConversationItem::Discovery { .. }))
+        .map(|item| item.text_content())
+        .collect();
+    assert!(
+        substituted
+            .iter()
+            .any(|text| text.contains("crm order management")),
+        "the summariser still sees that a search ran and with which query: {substituted:?}"
+    );
+    assert!(
+        !view
+            .iter()
+            .any(|item| item.text_content().contains("crm_fixture_tool_00")),
+        "the loaded definitions must not be pasted into the summariser prompt"
+    );
+    assert!(
+        view.iter().all(|item| item.discovery().is_none()),
+        "no raw discovery payload leaves the substituter"
+    );
+}
+
+/// M-D16: when the budget cannot retain anything, the last-resort tail unit may only
+/// lose a pair whole — never hand back a bare `tool_search_output`.
+#[test]
+fn last_resort_tail_recovery_never_returns_a_bare_discovery_half() {
+    let mut history = vec![ConversationItem::user("q")];
+    history.push(ConversationItem::assistant_tool_calls(vec![
+        xai_grok_sampling_types::ToolCall {
+            namespace: None,
+            id: "call_1".into(),
+            name: "search".to_string(),
+            arguments: "{}".into(),
+        },
+    ]));
+    history.push(ConversationItem::tool_result("call_1", "hits"));
+    history.extend(disc_pair());
+    let kept = fit_conversation_to_tokens(&history, 1);
+    let discoveries = discovery_of(&kept);
+    assert!(
+        discoveries.len() != 1,
+        "recovery returned half a pair: {kept:?}"
     );
 }

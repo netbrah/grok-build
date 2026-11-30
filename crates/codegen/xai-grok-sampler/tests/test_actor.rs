@@ -14,7 +14,6 @@ use axum::response::IntoResponse;
 use axum::response::sse::{Event, Sse};
 use axum::routing::post;
 use futures_util::stream::{self, StreamExt};
-use indexmap::IndexMap;
 use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
@@ -25,7 +24,7 @@ use xai_grok_sampler::{
 };
 use xai_grok_sampling_types::{
     ConversationItem, ConversationRequest, DoomLoopRecoveryPolicy, INVALID_IMAGE_ERROR_CODE,
-    UserItem,
+    SyntheticReason, UserItem,
 };
 use xai_grok_test_support::{SseEvent, sse};
 
@@ -72,51 +71,13 @@ fn test_config(base_url: String, model: &str) -> SamplerConfig {
     SamplerConfig {
         api_key: Some("test-key".into()),
         base_url,
-        mtls_cert_dir: None,
         model: model.into(),
         max_completion_tokens: Some(1024),
-        temperature: None,
-        top_p: None,
-        api_backend: ApiBackend::ChatCompletions,
-        auth_scheme: Default::default(),
-        extra_headers: IndexMap::new(),
-        extra_response_includes: Vec::new(),
-        query_params: IndexMap::new(),
-        env_http_headers: IndexMap::new(),
         context_window: 128_000,
-        force_http1: false,
         // Keep retries minimal so tests don't take forever.
         max_retries: Some(2),
-        rate_limit_retry_threshold: None,
-        stream_tool_calls: false,
         idle_timeout_secs: Some(30),
-        reasoning_effort: None,
-        origin_client: None,
-        client_identifier: None,
-        deployment_id: None,
-        user_id: None,
-        conversation_group_id: None,
-        client_version: None,
-        attribution_callback: None,
-        bearer_resolver: None,
-        supports_backend_search: false,
-        compactions_remaining: None,
-        compaction_at_tokens: None,
-        doom_loop_recovery: None,
-        header_injector: None,
-        model_family: None,
-        strict_responses_input: false,
-        normalize_content_types: false,
-        ultra_wire_effort: None,
-        cache_ttl: None,
-        thinking_replay: None,
-        top_k: None,
-        stop_sequences: None,
-        disable_parallel_tool_use: None,
-        tool_cache_breakpoint: None,
-        server_tools: None,
-        mcp_servers: None,
-        mcp_toolset_server: None,
+        ..Default::default()
     }
 }
 
@@ -126,7 +87,7 @@ fn user_request(text: &str) -> ConversationRequest {
             content: vec![xai_grok_sampling_types::ContentPart::Text {
                 text: std::sync::Arc::<str>::from(text),
             }],
-            synthetic_reason: None,
+            synthetic_reason: SyntheticReason::Human,
             ..Default::default()
         })],
         ..Default::default()
@@ -407,9 +368,52 @@ async fn cancel_in_flight_request_terminates_task() {
     if let SamplingEvent::Failed { error, .. } = failed {
         assert!(error.message.contains("cancelled"));
     }
+    assert_eq!(handle.active_count().await, 0);
+    server.shutdown();
+}
 
-    // Wait briefly for the task to clean up.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_submit_and_collect_fails_the_request_without_calling_cancel() {
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            let stream = stream::iter(vec![Ok::<_, std::convert::Infallible>(text_chunk_event(
+                "starting", false,
+            ))])
+            .chain(stream::pending());
+            Sse::new(stream)
+        }),
+    );
+    let server = MockServer::spawn(app).await;
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let cfg = test_config(server.base_url(), "test-model");
+    let handle = SamplerActor::spawn(cfg, RetryPolicy::default(), event_tx);
+    let rid = RequestId::from("req-drop");
+    let collect = {
+        let handle = handle.clone();
+        let rid = rid.clone();
+        tokio::spawn(async move {
+            let _ = handle.submit_and_collect(rid, user_request("hi")).await;
+        })
+    };
+    let _ = await_event_matching(
+        &mut event_rx,
+        |e| matches!(e, SamplingEvent::FirstToken { .. }),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("first token");
+    collect.abort();
+    let failed = await_event_matching(
+        &mut event_rx,
+        |e| matches!(e, SamplingEvent::Failed { .. }),
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("Failed event after the collect future is dropped");
+    if let SamplingEvent::Failed { error, .. } = failed {
+        assert!(error.message.contains("cancelled"));
+    }
     assert_eq!(handle.active_count().await, 0);
     server.shutdown();
 }
@@ -2022,6 +2026,7 @@ async fn await_event_matching(
 fn xai_function_exec_history_request() -> ConversationRequest {
     ConversationRequest::from_items(vec![
         ConversationItem::assistant_tool_calls(vec![xai_grok_sampling_types::ToolCall {
+            namespace: None,
             id: "call-xai-exec".into(),
             name: "exec".into(),
             arguments: r#"{"source":"return 42"}"#.into(),
@@ -2094,6 +2099,7 @@ async fn codex_remote_compaction_v2_uses_responses_stream_contract() {
     let mut config = responses_config(server.base_url(), None);
     config.model_family = Some("codex".into());
     config.model = "gpt-5.6-sol".into();
+    config.max_completion_tokens = Some(24_000);
     config.reasoning_effort = Some(xai_grok_sampling_types::ReasoningEffort::High);
     config
         .extra_headers
@@ -2244,6 +2250,7 @@ async fn codex_remote_compaction_v2_carries_live_auth_and_splices_next_turn() {
     let mut config = responses_config(server.base_url(), None);
     config.model_family = Some("codex".into());
     config.model = "gpt-5.6-sol".into();
+    config.max_completion_tokens = Some(24_000);
     config
         .extra_headers
         .insert("x-openai-originator".into(), "grok-shell".into());
@@ -2329,6 +2336,7 @@ async fn codex_remote_compaction_v2_classifies_failures_without_sampler_retry() 
         let mut config = responses_config(server.base_url(), None);
         config.model_family = Some("codex".into());
         config.model = "gpt-5.6-sol".into();
+        config.max_completion_tokens = Some(24_000);
         let client = xai_grok_sampler::SamplingClient::new(config).expect("codex client");
         let request = ConversationRequest::from_items(vec![ConversationItem::user("compact me")])
             .with_model("gpt-5.6-sol");

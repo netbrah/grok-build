@@ -30,6 +30,182 @@
             Some("hi"),
             "hold prompt text for re-auth auto-resubmit if compact fails with auth"
         );
+        match last_session_event(&scrollback) {
+            Some(SessionEvent::CompactionStarted { percentage, reason }) => {
+                assert_eq!(percentage, 85);
+                assert_eq!(reason, "threshold", "threshold compact keeps its reason");
+            }
+            other => panic!("expected CompactionStarted, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn family_switch_compact_banner_and_idle_loader() {
+        use crate::app::agent::AgentCommand;
+        use xai_grok_shell::extensions::notification::MODEL_FAMILY_SWITCH_COMPACT_BANNER;
+
+        let mut agent = make_agent(Some("s1"));
+        agent.running_wake_turn = Some(crate::app::agent_view::RunningWakeTurn {
+            prompt_id: "task-completed-wake".into(),
+            cancel_sent: false,
+        });
+        let update = XaiSessionUpdate::AutoCompactStarted {
+            tokens_used: 12_000,
+            context_window: 200_000,
+            percentage: 6,
+            reason: MODEL_FAMILY_SWITCH_COMPACT_BANNER.into(),
+        };
+        assert!(apply_child_view_session_event(&mut agent, &update, false));
+        match last_session_event(&agent.scrollback) {
+            Some(SessionEvent::CompactionStarted { percentage, reason }) => {
+                assert_eq!(percentage, 6);
+                assert_eq!(reason, MODEL_FAMILY_SWITCH_COMPACT_BANNER);
+            }
+            other => panic!("expected family-switch CompactionStarted, got {other:?}"),
+        }
+        assert!(
+            agent.session.state.is_compact_running(),
+            "idle family-switch compact must own the turn-status command so the loader shows"
+        );
+        assert!(
+            matches!(
+                agent.session.state,
+                crate::app::agent::AgentState::CommandRunning {
+                    command: AgentCommand::SwitchModelCompact,
+                    ..
+                }
+            ),
+            "got {:?}",
+            agent.session.state
+        );
+        assert!(
+            agent.turn_started_at.is_some(),
+            "turn timer needs turn_started_at, same as /compact"
+        );
+        assert!(
+            agent.running_wake_turn.is_none(),
+            "family-switch compact must drop a leftover wake marker like /compact"
+        );
+
+        let completed = XaiSessionUpdate::AutoCompactCompleted {
+            tokens_before: Some(12_000),
+            tokens_after: 4_000,
+            elapsed_ms: Some(1_500),
+            summary_preview: None,
+        };
+        assert!(apply_child_view_session_event(&mut agent, &completed, false));
+        assert!(
+            agent.session.state.is_idle(),
+            "family-switch compact must return to idle when it finishes"
+        );
+        assert!(agent.turn_started_at.is_none());
+        match last_session_event(&agent.scrollback) {
+            Some(SessionEvent::CompactionCompleted {
+                tokens_before,
+                tokens_after,
+                elapsed_ms,
+            }) => {
+                assert_eq!(tokens_before, Some(12_000));
+                assert_eq!(tokens_after, 4_000);
+                assert_eq!(elapsed_ms, Some(1_500));
+            }
+            other => panic!("idle family-switch compact must flush the outcome immediately, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn family_switch_compact_failed_returns_to_idle() {
+        use crate::app::agent::AgentCommand;
+        use xai_grok_shell::extensions::notification::MODEL_FAMILY_SWITCH_COMPACT_BANNER;
+
+        let mut agent = make_agent(Some("s1"));
+        let started = XaiSessionUpdate::AutoCompactStarted {
+            tokens_used: 12_000,
+            context_window: 200_000,
+            percentage: 6,
+            reason: MODEL_FAMILY_SWITCH_COMPACT_BANNER.into(),
+        };
+        assert!(apply_child_view_session_event(&mut agent, &started, false));
+        assert!(matches!(
+            agent.session.state,
+            crate::app::agent::AgentState::CommandRunning {
+                command: AgentCommand::SwitchModelCompact,
+                ..
+            }
+        ));
+
+        let failed = XaiSessionUpdate::AutoCompactFailed {
+            error: "compaction failed".into(),
+        };
+        assert!(apply_child_view_session_event(&mut agent, &failed, false));
+        assert!(
+            agent.session.state.is_idle(),
+            "family-switch compact must return to idle on failure"
+        );
+        assert!(agent.turn_started_at.is_none());
+    }
+
+    #[test]
+    fn family_switch_compact_replay_does_not_start_command() {
+        use xai_grok_shell::extensions::notification::MODEL_FAMILY_SWITCH_COMPACT_BANNER;
+
+        let mut agent = make_agent(Some("s1"));
+        agent.session.loading_replay = true;
+        let update = XaiSessionUpdate::AutoCompactStarted {
+            tokens_used: 12_000,
+            context_window: 200_000,
+            percentage: 6,
+            reason: MODEL_FAMILY_SWITCH_COMPACT_BANNER.into(),
+        };
+        assert!(apply_child_view_session_event(&mut agent, &update, false));
+        match last_session_event(&agent.scrollback) {
+            Some(SessionEvent::CompactionStarted { reason, .. }) => {
+                assert_eq!(reason, MODEL_FAMILY_SWITCH_COMPACT_BANNER);
+            }
+            other => panic!("replay must still paint the banner, got {other:?}"),
+        }
+        assert!(
+            agent.session.state.is_idle(),
+            "replayed family-switch compact must not own CommandRunning, got {:?}",
+            agent.session.state
+        );
+        assert!(agent.turn_started_at.is_none());
+
+        let completed = XaiSessionUpdate::AutoCompactCompleted {
+            tokens_before: Some(12_000),
+            tokens_after: 4_000,
+            elapsed_ms: Some(1_500),
+            summary_preview: None,
+        };
+        assert!(apply_child_view_session_event(&mut agent, &completed, false));
+        assert!(
+            agent.session.state.is_idle(),
+            "replay completed must leave the pane idle"
+        );
+        match last_session_event(&agent.scrollback) {
+            Some(SessionEvent::CompactionCompleted { tokens_after, .. }) => {
+                assert_eq!(tokens_after, 4_000);
+            }
+            other => panic!("replay must flush the compact outcome immediately, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn threshold_compact_while_idle_does_not_start_switch_model_command() {
+        let mut agent = make_agent(Some("s1"));
+        let update = XaiSessionUpdate::AutoCompactStarted {
+            tokens_used: 90_000,
+            context_window: 131_072,
+            percentage: 85,
+            reason: "threshold".into(),
+        };
+        assert!(apply_child_view_session_event(&mut agent, &update, false));
+        assert!(
+            agent.session.state.is_idle(),
+            "threshold compact must not steal the /model compact command, got {:?}",
+            agent.session.state
+        );
+        assert!(agent.turn_started_at.is_none());
     }
 
     /// Compact failure keeps the hold; the reauth gate in the PromptResponse handler decides whether to stash it.
@@ -80,8 +256,18 @@
         let entry = scrollback.entries_mut().last().expect("entry pushed");
         match &entry.block {
             RenderBlock::System(b) => {
-                assert!(b.text.contains(&notes[0]));
-                assert!(b.text.contains(&notes[1]));
+                assert!(b.text.contains(
+                    notes
+                        .first()
+                        .unwrap_or_else(|| panic!("missing note"))
+                        .as_str()
+                ));
+                assert!(b.text.contains(
+                    notes
+                        .get(1)
+                        .unwrap_or_else(|| panic!("missing note"))
+                        .as_str()
+                ));
                 assert!(
                     b.text.contains('\n'),
                     "expected \\n separator between dropped notes, got: {:?}",
@@ -407,6 +593,77 @@
             "credit_limit_blocked must be set for pool 402 balance exhausted"
         );
         assert!(session.in_flight_prompt.is_some());
+    }
+
+    #[test]
+    fn incomplete_turn_401_notification_has_dedicated_display() {
+        assert_incomplete_turn_notification("Unauthorized (401): credential rejected");
+    }
+
+    #[test]
+    fn incomplete_turn_402_notification_has_dedicated_display() {
+        assert_incomplete_turn_notification("API error (status 402 Payment Required): balance exhausted");
+    }
+
+    fn assert_incomplete_turn_notification(cause: &str) {
+        use xai_grok_shell::sampling::error::SamplingError;
+
+        let long_cause = format!("{cause}; {}", "bounded diagnostic ".repeat(30));
+        let terminal = SamplingError::incomplete_turn(&long_cause);
+        let SamplingError::IncompleteTurn { cause } = &terminal else {
+            panic!("incomplete constructor must retain its typed cause");
+        };
+        let bounded_cause = cause.to_string();
+        assert!(bounded_cause.chars().count() < long_cause.chars().count());
+        let expected_detail = crate::app::effects::sanitize_user_error(&bounded_cause);
+
+        for is_api_key_auth in [false, true] {
+            let mut session = make_session(Some("s1"));
+            let mut scrollback = ScrollbackState::new();
+            session.in_flight_prompt = Some(InFlightPrompt {
+                text: "do not resubmit this incomplete turn".into(),
+                images: Vec::new(),
+                scrollback_entry: EntryId::new(6),
+                combined_scrollback_entries: Vec::new(),
+                chip_elements: Vec::new(),
+            });
+            let update = XaiSessionUpdate::RetryState(RetryState::Failed {
+                error_type: "incomplete_turn".into(),
+                message: terminal.to_string(),
+            });
+            assert!(apply_session_event(
+                &update,
+                &mut session,
+                &mut scrollback,
+                is_api_key_auth,
+            ));
+
+            let event = last_session_event(&scrollback);
+            let display = match &event {
+                Some(SessionEvent::RequestFailed { status, headline, detail }) => {
+                    Some((*status, headline.as_str(), detail.as_str()))
+                }
+                _ => None,
+            };
+            assert_eq!(
+                display,
+                Some((None, "Server-tool turn is incomplete", expected_detail.as_str())),
+                "typed incomplete notification must bypass credit-limit and re-auth handling: event={event:?}, credit_limit_blocked={}",
+                session.credit_limit_blocked,
+            );
+            assert_eq!(scrollback.len(), 1, "no extra re-auth or terminal event");
+            assert_eq!(
+                (
+                    session.credit_limit_blocked,
+                    session.free_usage_blocked,
+                    session.in_flight_prompt.is_some(),
+                    session.blocked_prompt.is_some(),
+                    session.pending_prompts.len(),
+                ),
+                (false, false, false, false, 0),
+                "incomplete turn must not retain a credit-limit or re-auth resubmit path",
+            );
+        }
     }
 
     #[test]
@@ -849,6 +1106,81 @@
 
     // ── handle_child_session_notification ──────────────────────────────
 
+    /// A hook's note for a child (a PreCompact hook's message, for one) lands in the child's view
+    #[test]
+    fn child_hook_note_shows_in_child_view() {
+        use crate::scrollback::block::RenderBlock;
+        use crate::scrollback::blocks::SessionEvent;
+        use xai_grok_shell::extensions::notification::HookAnnotationKind;
+
+        for (kind, expected) in [
+            (HookAnnotationKind::Note, "note"),
+            (HookAnnotationKind::ToolOutcome, "outcome"),
+        ] {
+            let mut agent = make_agent(Some("root-sess"));
+            let child_sid = "child-sess-1";
+            agent
+                .insert_test_child(child_sid.into(), Box::new(make_agent(Some(child_sid))));
+            let root_len = agent.scrollback.len();
+
+            let update = XaiSessionUpdate::HookAnnotation {
+                message: "Saved 3 working notes to memory".into(),
+                kind,
+            };
+            assert!(handle_child_session_notification(update, child_sid, &mut agent, false, None));
+
+            assert_eq!(agent.scrollback.len(), root_len, "the root transcript is untouched");
+            let child_view = agent.subagent_views.get_mut(child_sid).unwrap();
+            let entry = child_view.scrollback.entries_mut().last().expect("note pushed");
+            match (&entry.block, expected) {
+                (RenderBlock::SessionEvent(b), "note") => {
+                    assert!(matches!(&b.event, SessionEvent::HookAnnotation { message } if message == "Saved 3 working notes to memory"));
+                }
+                (RenderBlock::SessionEvent(b), _) => {
+                    assert!(matches!(&b.event, SessionEvent::HookOutcome { message } if message == "Saved 3 working notes to memory"));
+                }
+                (other, _) => panic!("expected a session event block, got {other:?}"),
+            }
+        }
+    }
+
+    /// The from-disk child replay renders through `apply_child_view_session_event`, so a rebuilt
+    /// child transcript keeps the note the live one showed
+    #[test]
+    fn child_hook_note_kept_on_replay() {
+        use crate::scrollback::block::RenderBlock;
+        use crate::scrollback::blocks::SessionEvent;
+        use xai_grok_shell::extensions::notification::HookAnnotationKind;
+
+        let mut child_view = make_agent(Some("child-sess-1"));
+        child_view.session.loading_replay = true;
+        let update = XaiSessionUpdate::HookAnnotation {
+            message: "Saved 3 working notes to memory".into(),
+            kind: HookAnnotationKind::Note,
+        };
+
+        assert!(apply_child_view_session_event(&mut child_view, &update, false));
+
+        let entry = child_view.scrollback.entries_mut().last().expect("note pushed");
+        match &entry.block {
+            RenderBlock::SessionEvent(b) => {
+                assert!(matches!(&b.event, SessionEvent::HookAnnotation { message } if message == "Saved 3 working notes to memory"));
+            }
+            other => panic!("expected a session event block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn child_hook_note_without_child_view_is_ignored() {
+        let mut agent = make_agent(Some("root-sess"));
+        let update = XaiSessionUpdate::HookAnnotation {
+            message: "Saved 3 working notes to memory".into(),
+            kind: xai_grok_shell::extensions::notification::HookAnnotationKind::Note,
+        };
+        assert!(!handle_child_session_notification(update, "child-gone", &mut agent, false, None));
+        assert_eq!(agent.scrollback.len(), 0);
+    }
+
     #[test]
     fn child_compact_completed_updates_subagent_info() {
         let mut agent = make_agent(Some("root-sess"));
@@ -858,8 +1190,7 @@
             .insert(child_sid.into(), make_subagent_info(child_sid));
         let child_view = make_agent(Some(child_sid));
         agent
-            .subagent_views
-            .insert(child_sid.into(), Box::new(child_view));
+            .insert_test_child(child_sid.into(), Box::new(child_view));
 
         let update = XaiSessionUpdate::AutoCompactCompleted {
             tokens_before: Some(90000),
@@ -867,7 +1198,7 @@
             elapsed_ms: Some(300),
             summary_preview: None,
         };
-        let changed = handle_child_session_notification(update, child_sid, &mut agent, false);
+        let changed = handle_child_session_notification(update, child_sid, &mut agent, false, None);
         assert!(changed);
 
         let info = agent.subagent_sessions.get(child_sid).unwrap();
@@ -896,8 +1227,7 @@
             90_000, 131_072,
         ));
         agent
-            .subagent_views
-            .insert(child_sid.into(), Box::new(child_view));
+            .insert_test_child(child_sid.into(), Box::new(child_view));
 
         let update = XaiSessionUpdate::AutoCompactStarted {
             tokens_used: 95_000,
@@ -905,7 +1235,7 @@
             percentage: 72,
             reason: "threshold".into(),
         };
-        let _ = handle_child_session_notification(update, child_sid, &mut agent, false);
+        let _ = handle_child_session_notification(update, child_sid, &mut agent, false, None);
 
         let child_view = agent.subagent_views.get(child_sid).unwrap();
         assert_eq!(
@@ -924,7 +1254,7 @@
             percentage: 85,
             reason: "threshold".into(),
         };
-        let changed = handle_child_session_notification(update, "unknown-child", &mut agent, false);
+        let changed = handle_child_session_notification(update, "unknown-child", &mut agent, false, None);
         assert!(!changed);
     }
 
@@ -943,7 +1273,7 @@
             elapsed_ms: Some(300),
             summary_preview: None,
         };
-        let changed = handle_child_session_notification(update, child_sid, &mut agent, false);
+        let changed = handle_child_session_notification(update, child_sid, &mut agent, false, None);
         // No child_view means nothing visible changed, so it must not trigger a redraw
         assert!(!changed);
         // SubagentInfo is still updated for data correctness even though nothing redraws
@@ -956,7 +1286,7 @@
     fn child_unknown_event_returns_false() {
         let mut agent = make_agent(Some("root-sess"));
         let update = XaiSessionUpdate::MemoryFlushStarted;
-        let changed = handle_child_session_notification(update, "child-1", &mut agent, false);
+        let changed = handle_child_session_notification(update, "child-1", &mut agent, false, None);
         assert!(!changed);
     }
 
@@ -1248,7 +1578,7 @@
             &mut app,
         );
         assert!(changed);
-        let agent = &app.agents[&AgentId(0)];
+        let agent = &app.agents.get(&AgentId(0)).unwrap_or_else(|| panic!("missing map entry"));
         assert_eq!(
             agent.display_name.as_deref(),
             Some("a &amp; b"),
@@ -1271,7 +1601,7 @@
             &mut app,
         ));
         assert_eq!(
-            app.agents[&AgentId(0)]
+            app.agents.get(&AgentId(0)).unwrap_or_else(|| panic!("missing map entry"))
                 .generated_session_title
                 .as_deref(),
             Some("Keep Me"),
@@ -1287,7 +1617,7 @@
             &mut app,
         );
         assert!(changed);
-        let agent = &app.agents[&AgentId(0)];
+        let agent = &app.agents.get(&AgentId(0)).unwrap_or_else(|| panic!("missing map entry"));
         assert!(
             agent.display_name.is_none(),
             "auto titles must not promote to display_name"
@@ -1308,7 +1638,7 @@
             &mut app,
         );
         assert!(changed);
-        let agent = &app.agents[&AgentId(0)];
+        let agent = &app.agents.get(&AgentId(0)).unwrap_or_else(|| panic!("missing map entry"));
         assert_eq!(agent.display_name.as_deref(), Some("Pinned"));
         assert_eq!(agent.generated_session_title.as_deref(), Some("a & b"));
     }
@@ -1329,7 +1659,7 @@
         let raw = serde_json::value::to_raw_value(&n).unwrap();
         let notif = acp::ExtNotification::new("x.ai/session_notification", std::sync::Arc::from(raw));
         assert!(handle_session_notification(&notif, &mut app));
-        let agent = &app.agents[&AgentId(0)];
+        let agent = &app.agents.get(&AgentId(0)).unwrap_or_else(|| panic!("missing map entry"));
         assert!(
             agent.display_name.is_none(),
             "explicit unpin meta must clear display_name"
@@ -1356,7 +1686,7 @@
         let raw = serde_json::value::to_raw_value(&n).unwrap();
         let notif = acp::ExtNotification::new("x.ai/session_notification", std::sync::Arc::from(raw));
         assert!(handle_session_notification(&notif, &mut app));
-        let agent = &app.agents[&AgentId(0)];
+        let agent = &app.agents.get(&AgentId(0)).unwrap_or_else(|| panic!("missing map entry"));
         assert!(
             agent.display_name.is_none(),
             "explicit unpin meta must still clear display_name"
@@ -1385,7 +1715,7 @@
             "{PREFIX}{}",
             "é".repeat(MAX_TITLE_SCALARS - PREFIX.chars().count())
         );
-        let agent = &app.agents[&AgentId(0)];
+        let agent = &app.agents.get(&AgentId(0)).unwrap_or_else(|| panic!("missing map entry"));
         assert!(
             agent.display_name.is_none(),
             "auto titles must not promote to display_name"
@@ -1410,7 +1740,7 @@
             "{PREFIX}{}",
             "é".repeat(MAX_TITLE_SCALARS - PREFIX.chars().count())
         );
-        let agent = &app.agents[&AgentId(0)];
+        let agent = &app.agents.get(&AgentId(0)).unwrap_or_else(|| panic!("missing map entry"));
         assert_eq!(agent.display_name.as_deref(), Some(expected.as_str()));
         assert_eq!(
             agent.generated_session_title.as_deref(),
@@ -1469,7 +1799,7 @@
             &mut app,
         ));
         {
-            let modal = app.agents[&AgentId(0)].extensions_modal.as_ref().unwrap();
+            let modal = app.agents.get(&AgentId(0)).unwrap_or_else(|| panic!("missing map entry")).extensions_modal.as_ref().unwrap();
             assert!(matches!(modal.hooks_data, TabDataState::Loaded(_)));
             assert!(
                 modal.hooks_collapsed_groups.is_empty(),
@@ -1484,7 +1814,7 @@
             &mut app,
         ));
         {
-            let modal = app.agents[&AgentId(0)].extensions_modal.as_ref().unwrap();
+            let modal = app.agents.get(&AgentId(0)).unwrap_or_else(|| panic!("missing map entry")).extensions_modal.as_ref().unwrap();
             assert!(modal.hooks_collapsed_groups.contains("/src1"));
             assert!(modal.hooks_collapsed_groups.contains("/src2"));
         }
@@ -1502,7 +1832,7 @@
             &hooks_changed_ext("sess-1", hooks),
             &mut app,
         ));
-        let modal = app.agents[&AgentId(0)].extensions_modal.as_ref().unwrap();
+        let modal = app.agents.get(&AgentId(0)).unwrap_or_else(|| panic!("missing map entry")).extensions_modal.as_ref().unwrap();
         assert!(!modal.hooks_collapsed_groups.contains("/src1"));
         assert!(modal.hooks_collapsed_groups.contains("/src2"));
     }

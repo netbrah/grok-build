@@ -144,19 +144,26 @@ fn test_messages_request_previous_tip_skips_a_trailing_user_run() {
         &ConversationRequest::from_items(items).with_model("messages-compatible-model"),
     ))
     .unwrap();
-    let messages = json["messages"].as_array().unwrap();
+    let Some(messages) = json.get("messages").and_then(|v| v.as_array()) else {
+        panic!("expected messages array: {json:#}");
+    };
 
-    let marked: Vec<usize> = (0..messages.len())
-        .filter(|&i| marker_on_last_block(&messages[i]).is_some())
+    let marked: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| marker_on_last_block(m).is_some())
+        .map(|(i, _)| i)
         .collect();
     let last_assistant = messages
         .iter()
-        .rposition(|m| m["role"] == "assistant")
+        .rposition(|m| m.get("role").and_then(|r| r.as_str()) == Some("assistant"))
         .unwrap();
-    assert_eq!(marked.len(), 2, "tip and previous tip only: {json:#}");
-    assert_eq!(marked[1], messages.len() - 1, "tip: {json:#}");
+    let [prev_tip, tip] = marked.as_slice() else {
+        panic!("tip and previous tip only: {json:#}");
+    };
+    assert_eq!(*tip, messages.len() - 1, "tip: {json:#}");
     assert!(
-        marked[0] < last_assistant,
+        *prev_tip < last_assistant,
         "the previous tip must sit before the last assistant turn, not inside \
              the trailing user run; got {marked:?} in {json:#}",
     );
@@ -181,15 +188,35 @@ fn test_messages_request_cache_breakpoint_marks_an_image_tip() {
     .with_model("messages-compatible-model");
 
     let json = serde_json::to_value(build_messages_request(&req)).unwrap();
-    let blocks = json["messages"][0]["content"].as_array().unwrap();
+    let Some(first_msg) = json
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .and_then(|m| m.first())
+    else {
+        panic!("expected first message: {json:#}");
+    };
+    let Some(blocks) = first_msg.get("content").and_then(|c| c.as_array()) else {
+        panic!("expected content array: {json:#}");
+    };
 
-    assert_eq!(blocks.last().unwrap()["type"].as_str(), Some("image"));
     assert_eq!(
-        marker_on_last_block(&json["messages"][0]),
+        blocks
+            .last()
+            .and_then(|b| b.get("type"))
+            .and_then(|t| t.as_str()),
+        Some("image")
+    );
+    assert_eq!(
+        marker_on_last_block(first_msg),
         Some("ephemeral"),
         "{json:#}",
     );
-    assert!(blocks[0].get("cache_control").is_none(), "{json:#}");
+    assert!(
+        blocks
+            .first()
+            .is_some_and(|b| b.get("cache_control").is_none()),
+        "{json:#}"
+    );
 }
 
 #[test]
@@ -207,11 +234,20 @@ fn test_messages_request_cache_breakpoint_skips_thinking() {
     .with_model("messages-compatible-model");
 
     let json = serde_json::to_value(build_messages_request(&req)).unwrap();
-    let blocks = json["messages"][1]["content"].as_array().unwrap();
+    let Some(asst) = json
+        .get("messages")
+        .and_then(|v| v.as_array())
+        .and_then(|m| m.get(1))
+    else {
+        panic!("expected assistant message: {json:#}");
+    };
+    let Some(blocks) = asst.get("content").and_then(|c| c.as_array()) else {
+        panic!("expected content array: {json:#}");
+    };
 
     let thinking = blocks
         .iter()
-        .find(|b| b["type"] == "thinking")
+        .find(|b| b.get("type").and_then(|t| t.as_str()) == Some("thinking"))
         .expect("reasoning should emit a thinking block");
     assert!(thinking.get("cache_control").is_none(), "{json:#}");
     // The trailing-assistant repair appends a synthetic user sentinel after
@@ -522,6 +558,7 @@ fn test_tool_result_with_images_to_anthropic() {
         ConversationItem::Assistant(AssistantItem {
             content: String::new().into(),
             tool_calls: vec![ToolCall {
+                namespace: None,
                 id: "call_1".into(),
                 name: "read_file".to_string(),
                 arguments: "{}".into(),
@@ -571,12 +608,14 @@ fn test_tool_result_with_images_to_anthropic() {
     let crate::messages::ToolResultContent::Blocks(inner) = tool_result_block else {
         panic!("Expected ToolResultContent::Blocks, got Text");
     };
-    assert_eq!(inner.len(), 2);
+    let [t0, t1] = inner.as_slice() else {
+        panic!("expected two inner blocks: {inner:?}");
+    };
     assert!(
-        matches!(&inner[0], crate::messages::ContentBlock::Text { text, .. } if text == "Read image file: photo.png")
+        matches!(t0, crate::messages::ContentBlock::Text { text, .. } if text == "Read image file: photo.png")
     );
     assert!(
-        matches!(&inner[1], crate::messages::ContentBlock::Image { source: crate::messages::ImageSource::Base64 { media_type, data }, .. } if media_type == "image/png" && data == "iVBOR")
+        matches!(t1, crate::messages::ContentBlock::Image { source: crate::messages::ImageSource::Base64 { media_type, data }, .. } if media_type == "image/png" && data == "iVBOR")
     );
 }
 
@@ -597,10 +636,10 @@ fn upgrade_legacy_reasoning_singular_anthropic_no_id() {
     let mut seen = std::collections::HashSet::new();
     let siblings = upgrade_legacy_reasoning(&raw, &mut seen);
     assert_eq!(siblings.len(), 1);
-    let ConversationItem::Reasoning(r) = &siblings[0] else {
-        panic!("expected Reasoning sibling");
+    let Some(ConversationItem::Reasoning(r)) = siblings.first() else {
+        panic!("expected Reasoning sibling: {siblings:?}");
     };
-    assert_eq!(r.id, "");
+    assert_eq!(r.id.as_deref(), Some(""));
     assert_eq!(r.encrypted_content.as_deref(), Some("signature-bytes-here"));
 }
 
@@ -620,6 +659,7 @@ fn fixture_f() -> ConversationRequest {
             ConversationItem::Assistant(AssistantItem {
                 content: "assistant reply one".into(),
                 tool_calls: vec![ToolCall {
+                    namespace: None,
                     id: "call_f1".into(),
                     name: "read_file".into(),
                     arguments: r#"{"path":"x"}"#.into(),
@@ -802,6 +842,7 @@ fn m_assistant(blocks: Vec<crate::messages::ContentBlock>) -> crate::messages::M
 fn m_text(text: &str) -> crate::messages::ContentBlock {
     crate::messages::ContentBlock::Text {
         text: text.to_string(),
+        citations: crate::presence::WirePresence::missing(),
         cache_control: None,
     }
 }
@@ -811,6 +852,7 @@ fn m_tool_use(id: &str) -> crate::messages::ContentBlock {
         id: id.to_string(),
         name: "shell".to_string(),
         input: serde_json::json!({}),
+        caller: None,
         cache_control: None,
     }
 }
@@ -826,6 +868,7 @@ fn m_tool_result(id: &str) -> crate::messages::ContentBlock {
 
 fn mk_call(id: &str) -> ToolCall {
     ToolCall {
+        namespace: None,
         id: id.into(),
         name: "shell".to_string(),
         arguments: r#"{"cmd":"ls"}"#.into(),
@@ -1348,7 +1391,7 @@ fn test_single_assistant_message_thinking_preserved() {
 fn test_opus47_empty_thinking_with_signature_dropped() {
     let req = ConversationRequest::from_items(vec![
         ConversationItem::Reasoning(crate::rs::ReasoningItem {
-            id: String::new(),
+            id: Some(String::new()),
             summary: Vec::new(),
             content: None,
             encrypted_content: Some("Er4CCmUIDhACGAIqQMQHBF5Vrealsig==".to_string()),
@@ -1524,6 +1567,7 @@ fn replay_msg(
 fn rtext(s: &str) -> crate::messages::ContentBlock {
     crate::messages::ContentBlock::Text {
         text: s.to_string(),
+        citations: crate::presence::WirePresence::missing(),
         cache_control: None,
     }
 }
@@ -2624,6 +2668,7 @@ fn request_rejects_non_data_images_and_non_object_tool_arguments() {
         ConversationItem::Assistant(AssistantItem {
             content: String::new().into(),
             tool_calls: vec![ToolCall {
+                namespace: None,
                 id: "rg_1".into(),
                 name: "t".into(),
                 arguments: "[]".into(),
@@ -2669,6 +2714,7 @@ fn tool_arguments_parseable_non_object_coerced_to_empty_object() {
             ConversationItem::Assistant(AssistantItem {
                 content: String::new().into(),
                 tool_calls: vec![ToolCall {
+                    namespace: None,
                     id: "rn_1".into(),
                     name: "t".into(),
                     arguments: arguments.into(),
@@ -2834,6 +2880,7 @@ fn r8_fixture(model_id: Option<&str>, request_model: Option<&str>) -> Conversati
         ConversationItem::Assistant(AssistantItem {
             content: "portable answer".into(),
             tool_calls: vec![ToolCall {
+                namespace: None,
                 id: "rt_1".into(),
                 name: "read_file".into(),
                 arguments: r#"{"path":"x"}"#.into(),
@@ -2954,6 +3001,7 @@ fn fixture_g() -> ConversationRequest {
             ConversationItem::Assistant(AssistantItem {
                 content: "let me check".into(),
                 tool_calls: vec![ToolCall {
+                    namespace: None,
                     id: "call_g1".into(),
                     name: "read_file".into(),
                     arguments: "[]".into(), // parseable NON-object: R2's {} coercion is in the bytes
@@ -3076,6 +3124,7 @@ fn hosted_tools_dropped_from_messages_body() {
         name: "read_file".into(),
         description: Some("read a file".into()),
         parameters: serde_json::json!({ "type": "object" }),
+        exposure: ToolExposure::default(),
     };
 
     // Hosted-only request: the `tools` field is absent from the body entirely.
@@ -3691,16 +3740,19 @@ fn mgw_f5_u_red_4_last_tool_carries_the_breakpoint() {
             name: "t0".to_owned(),
             description: None,
             parameters: serde_json::json!({"type": "object"}),
+            exposure: ToolExposure::default(),
         },
         ToolSpec {
             name: "t1".to_owned(),
             description: None,
             parameters: serde_json::json!({"type": "object"}),
+            exposure: ToolExposure::default(),
         },
         ToolSpec {
             name: "t2".to_owned(),
             description: None,
             parameters: serde_json::json!({"type": "object"}),
+            exposure: ToolExposure::default(),
         },
     ];
     let items = vec![
@@ -3961,11 +4013,13 @@ fn mgw_f1_u_parity_1_default_row_byte_identical() {
             name: "t0".to_owned(),
             description: None,
             parameters: serde_json::json!({"type": "object"}),
+            exposure: ToolExposure::default(),
         },
         ToolSpec {
             name: "t1".to_owned(),
             description: Some("d1".to_owned()),
             parameters: serde_json::json!({"type": "object", "properties": {}}),
+            exposure: ToolExposure::default(),
         },
     ];
     let req = ConversationRequest::from_items(vec![ConversationItem::user("hi")])
@@ -3996,16 +4050,19 @@ fn mgw_f1_u_parity_2_client_then_server_order() {
             name: "c1".to_owned(),
             description: None,
             parameters: serde_json::json!({"type": "object"}),
+            exposure: ToolExposure::default(),
         },
         ToolSpec {
             name: "c2".to_owned(),
             description: None,
             parameters: serde_json::json!({"type": "object"}),
+            exposure: ToolExposure::default(),
         },
         ToolSpec {
             name: "c3".to_owned(),
             description: None,
             parameters: serde_json::json!({"type": "object"}),
+            exposure: ToolExposure::default(),
         },
     ];
     let mut req = ConversationRequest::from_items(vec![ConversationItem::user("hi")])
@@ -4057,16 +4114,19 @@ fn mgw_f1_u_parity_3_marker_budget_with_server_members() {
             name: "t0".to_owned(),
             description: None,
             parameters: serde_json::json!({"type": "object"}),
+            exposure: ToolExposure::default(),
         },
         ToolSpec {
             name: "t1".to_owned(),
             description: None,
             parameters: serde_json::json!({"type": "object"}),
+            exposure: ToolExposure::default(),
         },
         ToolSpec {
             name: "t2".to_owned(),
             description: None,
             parameters: serde_json::json!({"type": "object"}),
+            exposure: ToolExposure::default(),
         },
     ];
     let items = vec![
@@ -4105,4 +4165,3858 @@ fn mgw_f1_u_parity_3_marker_budget_with_server_members() {
     DraftMessagesRequest::new(msgs)
         .validate()
         .expect("gate must pass: tool + server-member markers invisible to the gate");
+}
+
+// ============================================================================
+// apex-waj.36 cut 1 — D2 Materialise core (SPEC-W2 R-0/R-1/R-5/R-6/R-7).
+// Synthetic tests only (hand-built items, inline schemas): the byte-exact
+// CC5 gate (13/17/20, the sha256 pins) is N-1's separate bead — no CC5
+// filesystem path is hardcoded here.
+// ============================================================================
+
+use crate::conversation::tool_search::ToolSearchItem;
+
+/// The row's declared client-carrier for native discovery (G-19): a hand-spelled
+/// mirror of `SEARCH_TOOL_NAME`
+/// (`xai-grok-tools/src/implementations/search_tool/mod.rs:14`), which is what a
+/// registering preset's static region ends up declaring. This crate has no
+/// dependency edge to `xai-grok-tools`, so NOTHING checks the two agree — move
+/// the registry constant and this file still passes, on a broken name.
+/// A BASE tool in the D2 test rows. It was `"ToolSearch"`, a name nothing
+/// dispatches (apex-hw0c): declaring it in the fixture is what let the encoder's
+/// unreachable in-place arm read as covered.
+const D2_CARRIER: &str = "search_tool";
+
+fn d2_tool(name: &str) -> ToolSpec {
+    ToolSpec {
+        name: name.to_owned(),
+        description: Some(format!("the {name} tool")),
+        parameters: serde_json::json!({"type": "object", "properties": {}}),
+        exposure: ToolExposure::default(),
+    }
+}
+
+/// A client-executed discovery pair (Responses family): a `tool_search_call`
+/// joined to a completed `tool_search_output` by `call_id`, the answer
+/// carrying the full definitions (the only quadrant that stores schemas).
+fn d2_client_pair(call_id: &str, tools: Vec<serde_json::Value>) -> (ToolSearchItem, ToolSearchItem) {
+    let call = tool_search::ToolSearchItem::from_wire(serde_json::json!({
+        "id": format!("tsc_{call_id}"),
+        "type": "tool_search_call",
+        "call_id": call_id,
+        "execution": "client",
+        "status": "completed",
+        "arguments": { "query": "shipping ETA by order ID", "limit": 5 }
+    }))
+    .expect("the client call decodes");
+    let answer = tool_search::ToolSearchItem::client_answer(call_id, tools);
+    (call, answer)
+}
+
+fn d2_def(name: &str, params: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "type": "function",
+        "name": name,
+        "description": format!("look things up with {name}"),
+        "parameters": params
+    })
+}
+
+/// The top-level `tools[]` names of an encoded request, in wire order.
+fn d2_tool_names(msgs: &crate::messages::MessagesRequest) -> Vec<String> {
+    serde_json::to_value(msgs)
+        .unwrap()
+        .pointer("/tools")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| t.get("name").and_then(serde_json::Value::as_str))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn materialise_tools_equals_base_union_references() {
+    // T-1.1: under D2, tools[] = BASE ∪ PROMOTED — one entry per distinct
+    // FLAT name promoted by the discovery answers (A-15/A-23).
+    let (call, answer) = d2_client_pair(
+        "call_m1",
+        vec![
+            d2_def("lookup_shipping_eta", serde_json::json!({"type": "object"})),
+            serde_json::json!({
+                "type": "namespace",
+                "name": "mcp__codegraph",
+                "tools": [
+                    d2_def("codegraph_status", serde_json::json!({"type": "object"})),
+                    d2_def("codegraph_explore", serde_json::json!({"type": "object"}))
+                ]
+            }),
+        ],
+    );
+    let items = vec![
+        ConversationItem::user("hi"),
+        ConversationItem::assistant("on it"),
+        ConversationItem::Discovery { item: call },
+        ConversationItem::Discovery { item: answer },
+        ConversationItem::user("next"),
+    ];
+    let req = ConversationRequest::from_items(items)
+        .with_model("test-model")
+        .with_tools(vec![d2_tool(D2_CARRIER), d2_tool("base_alpha"), d2_tool("base_beta")]);
+    let msgs = build_messages_request(&req);
+    let mut names = d2_tool_names(&msgs);
+    names.sort();
+    let mut expected = vec![
+        D2_CARRIER,
+        "base_alpha",
+        "base_beta",
+        "lookup_shipping_eta",
+        "mcp__codegraph__codegraph_explore",
+        "mcp__codegraph__codegraph_status",
+    ];
+    expected.sort();
+    assert_eq!(names, expected, "tools[] must be BASE ∪ PROMOTED: {names:?}");
+}
+
+#[test]
+fn materialise_dedups_by_distinct_name() {
+    // T-1.2: two discovery answers promoting one name (two tool_reference
+    // blocks across the conversation) → exactly ONE declared entry.
+    let (c1, a1) = d2_client_pair("call_d1", vec![d2_def("dup_tool", serde_json::json!({"type": "object", "properties": {"a": {"type": "string"}}}))]);
+    let (c2, a2) = d2_client_pair("call_d2", vec![d2_def("dup_tool", serde_json::json!({"type": "object", "properties": {"b": {"type": "string"}}}))]);
+    let items = vec![
+        ConversationItem::user("hi"),
+        ConversationItem::Discovery { item: c1 },
+        ConversationItem::Discovery { item: a1 },
+        ConversationItem::Discovery { item: c2 },
+        ConversationItem::Discovery { item: a2 },
+        ConversationItem::user("next"),
+    ];
+    let req = ConversationRequest::from_items(items)
+        .with_model("test-model")
+        .with_tools(vec![d2_tool(D2_CARRIER), d2_tool("base_a")]);
+    let msgs = build_messages_request(&req);
+    let names = d2_tool_names(&msgs);
+    let dup_count = names.iter().filter(|n| n.as_str() == "dup_tool").count();
+    assert_eq!(
+        dup_count, 1,
+        "the distinct FLAT name is declared exactly once (first-seen wins): {names:?}"
+    );
+    assert_eq!(names.len(), 3, "BASE(2) + 1 promoted: {names:?}");
+}
+
+#[test]
+fn promotion_is_append_only() {
+    // T-1.4: static tools keep their indices byte-for-byte; the materialised
+    // entries sit AFTER the static region (append-only, R-1.3 — the donor's
+    // ASCII interleave is deliberately not copied, G-4).
+    let (call, answer) = d2_client_pair(
+        "call_p1",
+        vec![
+            d2_def("zz_promo", serde_json::json!({"type": "object"})),
+            d2_def("aa_promo", serde_json::json!({"type": "object"})),
+        ],
+    );
+    let items = vec![
+        ConversationItem::user("hi"),
+        ConversationItem::Discovery { item: call },
+        ConversationItem::Discovery { item: answer },
+        ConversationItem::user("next"),
+    ];
+    let req = ConversationRequest::from_items(items)
+        .with_model("test-model")
+        .with_tools(vec![d2_tool("t0"), d2_tool("t1"), d2_tool("t2")]);
+    let msgs = build_messages_request(&req);
+    let names = d2_tool_names(&msgs);
+    assert_eq!(
+        &names[0..3],
+        &["t0", "t1", "t2"],
+        "the static region is unchanged and in place: {names:?}"
+    );
+    assert_eq!(
+        &names[3..],
+        &["aa_promo", "zz_promo"],
+        "materialised entries are appended after the static region, ASCII by flat name: {names:?}"
+    );
+}
+
+#[test]
+fn materialised_entry_carries_full_schema() {
+    // T-1.5: every materialised entry carries the FULL schema (non-empty,
+    // exactly the stored definition) — never a {name}-only stub (R-1.5).
+    let full = serde_json::json!({
+        "type": "object",
+        "properties": { "order_id": { "type": "string" } },
+        "required": ["order_id"]
+    });
+    let (call, answer) = d2_client_pair("call_s1", vec![d2_def("lookup_shipping_eta", full.clone())]);
+    let items = vec![
+        ConversationItem::user("hi"),
+        ConversationItem::Discovery { item: call },
+        ConversationItem::Discovery { item: answer },
+        ConversationItem::user("next"),
+    ];
+    let req = ConversationRequest::from_items(items)
+        .with_model("test-model")
+        .with_tools(vec![d2_tool(D2_CARRIER)]);
+    let msgs = build_messages_request(&req);
+    let json = serde_json::to_value(&msgs).unwrap();
+    let entry = json
+        .pointer("/tools")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|t| t.iter().find(|e| e.get("name").and_then(serde_json::Value::as_str) == Some("lookup_shipping_eta")))
+        .expect("the promoted tool is declared: {json:#}");
+    assert_eq!(
+        entry.get("input_schema"),
+        Some(&full),
+        "the materialised entry must carry the full stored schema, not a stub: {entry:#}"
+    );
+}
+
+#[test]
+fn materialised_entry_is_defer_loading_true() {
+    // T-1.6: materialised entries mark defer_loading: true (a class marker,
+    // never a load-state flag); a NON-deferred static entry emits NO such key
+    // (N-4; apex-lk0d: a `Deferred` exposure on an admitted row does —
+    // `conversation/messages.rs:1535`, pinned by `lk0d_a`). Every tool here is
+    // `d2_tool`-built and that fixture leaves `exposure` at its default
+    // (`:4147`), so this surface withholds nothing.
+    let (call, answer) = d2_client_pair("call_dl1", vec![d2_def("promo", serde_json::json!({"type": "object"}))]);
+    let items = vec![
+        ConversationItem::user("hi"),
+        ConversationItem::Discovery { item: call },
+        ConversationItem::Discovery { item: answer },
+        ConversationItem::user("next"),
+    ];
+    let req = ConversationRequest::from_items(items)
+        .with_model("test-model")
+        .with_tools(vec![d2_tool(D2_CARRIER), d2_tool("static_tool")]);
+    let msgs = build_messages_request(&req);
+    let json = serde_json::to_value(&msgs).unwrap();
+    let tools = json.pointer("/tools").and_then(serde_json::Value::as_array).expect("tools[]");
+    for (i, entry) in tools.iter().enumerate() {
+        match entry.get("name").and_then(serde_json::Value::as_str) {
+            Some("promo") => assert_eq!(
+                entry.get("defer_loading"),
+                Some(&serde_json::json!(true)),
+                "materialised tools[{i}] must carry defer_loading:true: {entry:#}"
+            ),
+            Some(_) => assert_eq!(
+                entry.get("defer_loading"),
+                None,
+                "a non-deferred static tools[{i}] must emit no defer_loading key \
+                 (a `Deferred` exposure on an admitted row does — see `lk0d_a`): {entry:#}"
+            ),
+            None => panic!("tools[{i}] has no name: {entry:#}"),
+        }
+    }
+}
+
+#[test]
+fn pair_survives_adjacency_pass() {
+    // T-5.3: the discovery PAIR — assistant tool_use (id echoed) + the
+    // adjacent user tool_result whose content is a tool_reference list in
+    // select-list order — lands INSIDE clean_orphaned_blocks_by_adjacency
+    // and both halves survive it (R-5.1; G-20: a pair split across a message
+    // boundary is silently stripped and 400s one turn later).
+    let (call, answer) = d2_client_pair(
+        "call_x53",
+        vec![
+            d2_def("lookup_shipping_eta", serde_json::json!({"type": "object"})),
+            d2_def("track_parcel", serde_json::json!({"type": "object"})),
+        ],
+    );
+    let items = vec![
+        ConversationItem::user("q"),
+        ConversationItem::assistant("searching"),
+        ConversationItem::Discovery { item: call },
+        ConversationItem::Discovery { item: answer },
+    ];
+    let req = ConversationRequest::from_items(items)
+        .with_model("test-model")
+        .with_tools(vec![d2_tool(D2_CARRIER)]);
+    let msgs = build_messages_request(&req);
+    let json = serde_json::to_value(&msgs).unwrap();
+    let messages = json
+        .pointer("/messages")
+        .and_then(serde_json::Value::as_array)
+        .expect("messages[]");
+    // Locate the tool_use half: an assistant message carrying it.
+    let (use_idx, use_block) = messages
+        .iter()
+        .enumerate()
+        .find_map(|(i, m)| {
+            if m.get("role").and_then(serde_json::Value::as_str) != Some("assistant") {
+                return None;
+            }
+            let blocks = m.get("content").and_then(serde_json::Value::as_array)?;
+            let b = blocks
+                .iter()
+                .find(|b| b.get("type").and_then(serde_json::Value::as_str) == Some("tool_use"))?;
+            Some((i, b))
+        })
+        .expect("the call half must reach the wire as a tool_use block: {json:#}");
+    assert_eq!(
+        use_block.get("name").and_then(serde_json::Value::as_str),
+        Some(D2_CARRIER),
+        "the tool_use names the declared discovery carrier: {use_block:#}"
+    );
+    // The tool_result half: the NEXT message, a user role, tool_use_id
+    // echoed, content a tool_reference list in select-list order.
+    let result_message = messages
+        .get(use_idx + 1)
+        .filter(|m| m.get("role").and_then(serde_json::Value::as_str) == Some("user"))
+        .expect("the answer half must be the adjacent user message: {json:#}");
+    let blocks = result_message
+        .get("content")
+        .and_then(serde_json::Value::as_array)
+        .expect("block content");
+    let result_block = blocks
+        .iter()
+        .find(|b| b.get("type").and_then(serde_json::Value::as_str) == Some("tool_result"))
+        .expect("the tool_result survives the adjacency pass: {result_message:#}");
+    let refs = result_block
+        .get("content")
+        .and_then(serde_json::Value::as_array)
+        .expect("tool_result content is a block array");
+    let names: Vec<&str> = refs
+        .iter()
+        .filter(|b| b.get("type").and_then(serde_json::Value::as_str) == Some("tool_reference"))
+        .filter_map(|b| b.get("tool_name").and_then(serde_json::Value::as_str))
+        .collect();
+    assert_eq!(
+        names,
+        vec!["lookup_shipping_eta", "track_parcel"],
+        "the reference list is FLAT, in select-list order (A-16): {result_block:#}"
+    );
+}
+
+#[test]
+fn tool_use_id_echoed_exactly() {
+    // T-5.4: the answer half's tool_use_id equals the call half's id,
+    // byte-for-byte (`call_*` on the Responses family, `srvtoolu_*` on the
+    // Messages family) — the adjacency pass matches on exactly this.
+    let (call, answer) = d2_client_pair(
+        "call_echo_9x",
+        vec![d2_def("lookup_shipping_eta", serde_json::json!({"type": "object"}))],
+    );
+    let items = vec![
+        ConversationItem::user("q"),
+        ConversationItem::Discovery { item: call },
+        ConversationItem::Discovery { item: answer },
+    ];
+    let req = ConversationRequest::from_items(items)
+        .with_model("test-model")
+        .with_tools(vec![d2_tool(D2_CARRIER)]);
+    let msgs = build_messages_request(&req);
+    let json = serde_json::to_value(&msgs).unwrap();
+    let messages = json.pointer("/messages").and_then(serde_json::Value::as_array).unwrap();
+    let use_id = messages
+        .iter()
+        .find_map(|m| {
+            if m.get("role").and_then(serde_json::Value::as_str) != Some("assistant") {
+                return None;
+            }
+            m.get("content")
+                .and_then(serde_json::Value::as_array)?
+                .iter()
+                .find(|b| b.get("type").and_then(serde_json::Value::as_str) == Some("tool_use"))?
+                .get("id")
+                .cloned()
+        })
+        .expect("the tool_use id: {json:#}");
+    let result_id = messages
+        .iter()
+        .find_map(|m| {
+            if m.get("role").and_then(serde_json::Value::as_str) != Some("user") {
+                return None;
+            }
+            m.get("content")
+                .and_then(serde_json::Value::as_array)?
+                .iter()
+                .find(|b| b.get("type").and_then(serde_json::Value::as_str) == Some("tool_result"))?
+                .get("tool_use_id")
+                .cloned()
+        })
+        .expect("the tool_result tool_use_id: {json:#}");
+    assert_eq!(
+        use_id, result_id,
+        "the id echo must be byte-for-byte: use={use_id:?} result={result_id:?}"
+    );
+    assert_eq!(use_id, serde_json::json!("call_echo_9x"), "the echoed id is the pair's join key: {use_id:?}");
+}
+
+#[test]
+fn no_cache_control_under_tools() {
+    // T-6.1: the knob Off (and None) ⇒ ZERO cache_control under tools[] —
+    // the materialised entries included (R-6: budget ≤ 4 total, ≤ 3 when
+    // off; the tool marker spends the free 4th slot only when Last).
+    for bp in [Some(ToolCacheBreakpoint::Off), None] {
+        let (call, answer) =
+            d2_client_pair("call_cc1", vec![d2_def("promo", serde_json::json!({"type": "object"}))]);
+        let items = vec![
+            ConversationItem::user("hi"),
+            ConversationItem::Discovery { item: call },
+            ConversationItem::Discovery { item: answer },
+            ConversationItem::user("next"),
+        ];
+        let mut req = ConversationRequest::from_items(items)
+            .with_model("test-model")
+            .with_tools(vec![d2_tool(D2_CARRIER), d2_tool("static_tool")]);
+        req.tool_cache_breakpoint = bp;
+        let msgs = build_messages_request(&req);
+        let json = serde_json::to_value(&msgs).unwrap();
+        let tools = json.pointer("/tools").and_then(serde_json::Value::as_array).expect("tools[]");
+        assert!(!tools.is_empty(), "tools[] projected: {json:#}");
+        for (i, entry) in tools.iter().enumerate() {
+            assert_eq!(
+                entry.get("cache_control"),
+                None,
+                "bp={bp:?}: tools[{i}] must carry no cache_control: {entry:#}"
+            );
+        }
+    }
+}
+
+#[test]
+fn tools_breakpoint_index_is_promotion_invariant() {
+    // T-6.2: with Last + Materialise, the marked index and the bytes of
+    // tools[0..=marked] are IDENTICAL before and after a promotion (R-6.2
+    // pin preferred over refuse). The money mutant — marking mapped[len-1]
+    // AFTER the materialised append — moves the marker onto a materialised
+    // entry on every promotion (a silent, billed cache write of the whole
+    // tools block) and fails this test.
+    let static_tools = vec![d2_tool("t0"), d2_tool("t1"), d2_tool("t2")];
+
+    let before: serde_json::Value = {
+        let mut req = ConversationRequest::from_items(vec![ConversationItem::user("hi")])
+            .with_model("test-model")
+            .with_tools(static_tools.clone());
+        req.tool_cache_breakpoint = Some(ToolCacheBreakpoint::Last);
+        serde_json::to_value(&build_messages_request(&req)).unwrap()
+    };
+    let (call, answer) = d2_client_pair(
+        "call_bp1",
+        vec![
+            d2_def("promo_a", serde_json::json!({"type": "object"})),
+            d2_def("promo_b", serde_json::json!({"type": "object"})),
+        ],
+    );
+    let items = vec![
+        ConversationItem::user("hi"),
+        ConversationItem::Discovery { item: call },
+        ConversationItem::Discovery { item: answer },
+        ConversationItem::user("next"),
+    ];
+    let mut req = ConversationRequest::from_items(items)
+        .with_model("test-model")
+        .with_tools(static_tools);
+    req.tool_cache_breakpoint = Some(ToolCacheBreakpoint::Last);
+    let after = serde_json::to_value(&build_messages_request(&req)).unwrap();
+
+    let tools_of = |v: &serde_json::Value| -> Vec<serde_json::Value> {
+        v.pointer("/tools")
+            .and_then(serde_json::Value::as_array)
+            .expect("tools[]")
+            .clone()
+    };
+    let (before_tools, after_tools) = (tools_of(&before), tools_of(&after));
+    let marked_of = |tools: &[serde_json::Value]| {
+        tools
+            .iter()
+            .position(|t| t.get("cache_control").is_some())
+            .expect("exactly one marked tool: {tools:#?}")
+    };
+    let (marked_before, marked_after) = (marked_of(&before_tools), marked_of(&after_tools));
+    assert_eq!(
+        marked_before, marked_after,
+        "the marked index must not move on a promotion: before={marked_before} after={marked_after} \
+         (before: {before_tools:#?} after: {after_tools:#?})"
+    );
+    assert_eq!(
+        marked_before, 2,
+        "the marker stays on the LAST STATIC client tool: {after_tools:#?}"
+    );
+    assert_eq!(
+        &before_tools[0..=marked_before],
+        &after_tools[0..=marked_after],
+        "the cached prefix tools[0..=marked] must be byte-identical across a promotion"
+    );
+    assert_eq!(
+        after_tools.len(),
+        before_tools.len() + 2,
+        "the promotion appends exactly the promoted entries: {after_tools:#?}"
+    );
+}
+
+#[test]
+fn placeholder_index_stable() {
+    // T-7.2: the DeferredToolPlaceholder sits at a FIXED index — the first
+    // slot after the static region — identical before and after a promotion
+    // (R-7.2; the mutant is the donor's floating len-2 rule, which moves it).
+    // Emitted verbatim: donor parity, NOT a provider requirement (R-7.4).
+    let static_tools = vec![d2_tool("t0"), d2_tool("t1"), d2_tool("t2")];
+    let expected_placeholder = serde_json::json!({
+        "name": "DeferredToolPlaceholder",
+        "description": "Reserved placeholder that keeps deferred tool loading active; never call this tool.",
+        "input_schema": { "type": "object", "properties": {} },
+        "defer_loading": true
+    });
+
+    let armed = |items: Vec<ConversationItem>, tools: Vec<ToolSpec>| {
+        let mut req = ConversationRequest::from_items(items)
+            .with_model("test-model")
+            .with_tools(tools);
+        req.search_admission = Some(SearchAdmission::for_row(true, &req.tools));
+        req
+    };
+
+    let before_tools: Vec<serde_json::Value> = {
+        let req = armed(vec![ConversationItem::user("hi")], static_tools.clone());
+        let json = serde_json::to_value(&build_messages_request(&req)).unwrap();
+        json.pointer("/tools").and_then(serde_json::Value::as_array).unwrap().clone()
+    };
+    let (call, answer) = d2_client_pair("call_ph1", vec![d2_def("promo", serde_json::json!({"type": "object"}))]);
+    let items = vec![
+        ConversationItem::user("hi"),
+        ConversationItem::Discovery { item: call },
+        ConversationItem::Discovery { item: answer },
+        ConversationItem::user("next"),
+    ];
+    let req = armed(items, static_tools);
+    let json = serde_json::to_value(&build_messages_request(&req)).unwrap();
+    let after_tools: Vec<serde_json::Value> =
+        json.pointer("/tools").and_then(serde_json::Value::as_array).unwrap().clone();
+
+    // Unarmed control: no placeholder at all.
+    let unarmed = ConversationRequest::from_items(vec![ConversationItem::user("hi")])
+        .with_model("test-model")
+        .with_tools(vec![d2_tool("t0")]);
+    let unarmed_json = serde_json::to_value(&build_messages_request(&unarmed)).unwrap();
+    let unarmed_tools = unarmed_json
+        .pointer("/tools")
+        .and_then(serde_json::Value::as_array)
+        .unwrap();
+    assert!(
+        unarmed_tools
+            .iter()
+            .all(|t| t.get("name").and_then(serde_json::Value::as_str) != Some("DeferredToolPlaceholder")),
+        "no placeholder on an unadmitted row: {unarmed_json:#}"
+    );
+
+    let index_of = |tools: &[serde_json::Value]| {
+        tools
+            .iter()
+            .position(|t| t.get("name").and_then(serde_json::Value::as_str) == Some("DeferredToolPlaceholder"))
+            .expect("the admitted row carries the placeholder: {tools:#?}")
+    };
+    let (before_idx, after_idx) = (index_of(&before_tools), index_of(&after_tools));
+    assert_eq!(
+        before_idx, after_idx,
+        "the placeholder index must be promotion-invariant (the donor len-2 rule moves it): \
+         before={before_idx} after={after_idx}"
+    );
+    assert_eq!(before_idx, 3, "the fixed index is the first slot after the static region: {before_tools:#?}");
+    assert_eq!(
+        before_tools[before_idx], expected_placeholder,
+        "the placeholder is emitted verbatim: {:#}",
+        before_tools[before_idx]
+    );
+    assert_eq!(
+        after_tools[after_idx], expected_placeholder,
+        "the placeholder is emitted verbatim after a promotion: {:#}",
+        after_tools[after_idx]
+    );
+    assert_eq!(
+        after_tools.len(),
+        before_tools.len() + 1,
+        "the promotion appends exactly one materialised entry after the placeholder: {after_tools:#?}"
+    );
+}
+
+// ============================================================================
+// apex-waj.36 cut 2 — D2 advertisement (R-2) + ToolSearch max_results
+// declaration (R-3) + select-list-order replay (R-4). Synthetic tests only:
+// the byte-exact CC5 gate (the 2,728 / 53462a528780 advertisement and the
+// 953 / 055d548fb923 entry pins) is N-1's separate bead — no CC5 filesystem
+// path is hardcoded here. The select: query PARSING (R-4.1..R-4.5) is the
+// hosted ToolSearch (provider-side); the encoder only replays.
+// ============================================================================
+
+/// T-2.1's independent oracle: the fixed advertisement sentence, byte-
+/// identical to the donor (the U+2014 em-dash spelled explicitly — an
+/// ASCII `-` in the encoder OR here is the T-2.1 mutant) and the literal
+/// `select:` grammar text. The carrier slot carries the registry name the
+/// row declares (D2_CARRIER); apex-hw0c killed the encoder's hardcoded
+/// `ToolSearch` there, and `advertisement_names_a_declared_tool` checks the
+/// sentence against the encoded tools[] rather than against this oracle.
+const D2_AD_SENTENCE: &str = "The following deferred tools are now available via search_tool. Their schemas are NOT loaded \u{2014} calling them directly will fail with InputValidationError. Use search_tool with query \"select:<name>[,<name>...]\" to load tool schemas before calling them:";
+
+/// An admitted D2 row: `supports_search_tool` on, surface non-empty.
+fn d2_armed_req(items: Vec<ConversationItem>, tools: Vec<ToolSpec>) -> ConversationRequest {
+    let mut req = ConversationRequest::from_items(items)
+        .with_model("test-model")
+        .with_tools(tools);
+    req.search_admission = Some(SearchAdmission::for_row(true, &req.tools));
+    req
+}
+
+/// The encoded `system` texts of a request — the block array when the
+/// encoder emits Blocks (marked or multi-block), the single string when it
+/// collapses to Text.
+fn d2_system_texts(msgs: &crate::messages::MessagesRequest) -> Vec<String> {
+    let json = serde_json::to_value(msgs).unwrap();
+    match json.get("system") {
+        None => Vec::new(),
+        Some(serde_json::Value::String(s)) => vec![s.clone()],
+        Some(serde_json::Value::Array(blocks)) => blocks
+            .iter()
+            .filter_map(|b| {
+                b.get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect(),
+        Some(other) => panic!("unexpected system shape: {other:#}"),
+    }
+}
+
+/// The advertisement fragment of an encoded request (the system text
+/// opening with the fixed sentence), or None.
+fn d2_advertisement(msgs: &crate::messages::MessagesRequest) -> Option<String> {
+    d2_system_texts(msgs)
+        .into_iter()
+        .find(|t| t.starts_with("The following deferred tools"))
+}
+
+/// The `tool_name`s of the replayed discovery `tool_result`'s
+/// `tool_reference` blocks, in wire order (the select-list order, R-4.6).
+fn d2_replayed_reference_names(msgs: &crate::messages::MessagesRequest) -> Vec<String> {
+    let json = serde_json::to_value(msgs).unwrap();
+    let messages = json
+        .pointer("/messages")
+        .and_then(serde_json::Value::as_array)
+        .expect("messages[]");
+    let result_block = messages
+        .iter()
+        .filter_map(|m| m.get("content").and_then(serde_json::Value::as_array))
+        .flatten()
+        .find(|b| b.get("type").and_then(serde_json::Value::as_str) == Some("tool_result"))
+        .expect("the replayed tool_result: {json:#}");
+    result_block
+        .get("content")
+        .and_then(serde_json::Value::as_array)
+        .expect("tool_result content is a block array")
+        .iter()
+        .filter(|b| b.get("type").and_then(serde_json::Value::as_str) == Some("tool_reference"))
+        .filter_map(|b| b.get("tool_name").and_then(serde_json::Value::as_str).map(str::to_owned))
+        .collect()
+}
+
+/// A client-executed discovery pair with an explicit `select:` query and
+/// the `max_results` spelling (R-3.1: `max_results` is the Messages
+/// spelling — the call half carries what the model sent, verbatim, R-5.1).
+/// The answer stores exactly the tools the provider resolved (misses are
+/// already dropped there — R-4.7).
+fn d2_client_pair_select(
+    call_id: &str,
+    query: &str,
+    tools: Vec<serde_json::Value>,
+) -> (ToolSearchItem, ToolSearchItem) {
+    let call = tool_search::ToolSearchItem::from_wire(serde_json::json!({
+        "id": format!("tsc_{call_id}"),
+        "type": "tool_search_call",
+        "call_id": call_id,
+        "execution": "client",
+        "status": "completed",
+        "arguments": { "query": query, "max_results": 5 }
+    }))
+    .expect("the client call decodes");
+    let answer = tool_search::ToolSearchItem::client_answer(call_id, tools);
+    (call, answer)
+}
+
+#[test]
+fn advertisement_fragment_structure() {
+    // T-2.1: the fragment is the fixed sentence VERBATIM (the U+2014
+    // em-dash present — an ASCII `-` is the mutant), one `\n`, the
+    // deferred names one per line ASCII-sorted, and NO trailing newline
+    // inside the fragment. (The CC5 byte pin — 2,728 chars /
+    // sha256[:12] = 53462a528780 — is N-1's; the STRUCTURE is pinned here.)
+    let (call, answer) = d2_client_pair(
+        "call_ad1",
+        vec![
+            d2_def("zeta_tool", serde_json::json!({"type": "object"})),
+            d2_def("alpha_tool", serde_json::json!({"type": "object"})),
+            d2_def("beta_tool", serde_json::json!({"type": "object"})),
+        ],
+    );
+    let items = vec![
+        ConversationItem::user("hi"),
+        ConversationItem::Discovery { item: call },
+        ConversationItem::Discovery { item: answer },
+        ConversationItem::user("next"),
+    ];
+    // apex-hw0c fix-1: the ad only rides a request whose own static region
+    // declares the carrier, so the fixture declares it as production does.
+    let msgs = build_messages_request(&d2_armed_req(
+        items,
+        vec![d2_tool("base_tool"), d2_tool(D2_CARRIER)],
+    ));
+    let fragment = d2_advertisement(&msgs)
+        .unwrap_or_else(|| panic!("the admitted row advertises its deferred set: {msgs:?}"));
+    let expected = format!("{D2_AD_SENTENCE}\nalpha_tool\nbeta_tool\nzeta_tool");
+    assert_eq!(
+        fragment, expected,
+        "the fragment is the sentence + one \\n + the names one per line ASCII-sorted"
+    );
+    assert!(
+        fragment.contains('\u{2014}'),
+        "the U+2014 em-dash must survive verbatim: {fragment:?}"
+    );
+    assert!(
+        !fragment.ends_with('\n'),
+        "no trailing newline inside the fragment: {fragment:?}"
+    );
+}
+
+#[test]
+fn advertisement_invariant_under_promotion() {
+    // T-2.2 (THE headline mutant): the advertisement is computed ONCE from
+    // the row's deferred set — a promoted name does NOT leave it. The
+    // mutant recomputes the list as `deferred − promoted` (the obvious
+    // wrong implementation); here every deferred name IS promoted — in
+    // this model discovery loads materialise, and the replayed answer pair
+    // stays in history — so the mutant emits an EMPTY name list and the
+    // fragment collapses to the bare sentence. The crate carries no sha2
+    // (Cargo.toml is outside this cut's PATHSPEC), so byte-equality is
+    // asserted — it implies the sha256 identity the spec names.
+    let (call, answer) = d2_client_pair(
+        "call_ad2",
+        vec![
+            d2_def("zeta_tool", serde_json::json!({"type": "object"})),
+            d2_def("alpha_tool", serde_json::json!({"type": "object"})),
+        ],
+    );
+    let items = vec![
+        ConversationItem::user("hi"),
+        ConversationItem::Discovery { item: call.clone() },
+        ConversationItem::Discovery { item: answer.clone() },
+        ConversationItem::user("next"),
+    ];
+    // The turn the promotion lands on. The carrier rides the fixture's own
+    // static region (apex-hw0c fix-1: no carrier declared ⇒ no ad to compare).
+    let at_promotion = build_messages_request(&d2_armed_req(
+        items.clone(),
+        vec![d2_tool("base_tool"), d2_tool(D2_CARRIER)],
+    ));
+    // A later turn: the promoted names are long since in tools[] — the
+    // advertisement must be byte-identical (the names did not leave it).
+    let items_later = vec![
+        items,
+        vec![
+            ConversationItem::assistant("done"),
+            ConversationItem::user("and another"),
+        ],
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let later = build_messages_request(&d2_armed_req(
+        items_later,
+        vec![d2_tool("base_tool"), d2_tool(D2_CARRIER)],
+    ));
+    let expected = format!("{D2_AD_SENTENCE}\nalpha_tool\nzeta_tool");
+    let at_fragment = d2_advertisement(&at_promotion)
+        .expect("the row advertises at the promotion turn");
+    let later_fragment = d2_advertisement(&later)
+        .expect("the row still advertises on a later turn");
+    assert_eq!(
+        at_fragment, expected,
+        "every loaded (promoted) name stays in the advertisement"
+    );
+    assert_eq!(
+        at_fragment, later_fragment,
+        "the advertisement is promotion-invariant: sha256-identical (byte-identical) \
+         before and after the names sit in tools[]"
+    );
+    // The names ARE promoted — in tools[] — which is what the invariant is about.
+    let later_names = d2_tool_names(&later);
+    assert!(
+        later_names.contains(&"alpha_tool".to_owned())
+            && later_names.contains(&"zeta_tool".to_owned()),
+        "the advertised names are the materialised ones: {later_names:?}"
+    );
+}
+
+#[test]
+fn advertisement_disjoint_from_static_tools() {
+    // T-2.3: advertisement_names ∩ static_tool_names == {} — the search
+    // surface (D2_CARRIER), the placeholder, and any statically-loaded
+    // tool are excluded. Mutant: include the search surface in the
+    // deferred list.
+    let (call, answer) = d2_client_pair(
+        "call_ad3",
+        vec![
+            d2_def("shared_tool", serde_json::json!({"type": "object"})),
+            d2_def("only_loaded", serde_json::json!({"type": "object"})),
+        ],
+    );
+    let items = vec![
+        ConversationItem::user("hi"),
+        ConversationItem::Discovery { item: call },
+        ConversationItem::Discovery { item: answer },
+        ConversationItem::user("next"),
+    ];
+    // The search surface is in the static region exactly as a registering
+    // preset delivers it (apex-hw0c fix-1: without a declared carrier there is
+    // no advertisement to take apart).
+    let static_tools = vec![
+        d2_tool(D2_CARRIER),
+        d2_tool("shared_tool"),
+        d2_tool("static_only"),
+    ];
+    let msgs = build_messages_request(&d2_armed_req(items, static_tools.clone()));
+    let fragment = d2_advertisement(&msgs)
+        .expect("the admitted row advertises its deferred set");
+    let names: Vec<&str> = fragment
+        .split('\n')
+        .skip(1)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let static_names: Vec<&str> = static_tools.iter().map(|t| t.name.as_str()).collect();
+    for name in &names {
+        assert!(
+            !static_names.contains(name),
+            "static tool {name:?} must not be advertised"
+        );
+        assert!(
+            !name.eq_ignore_ascii_case(D2_CARRIER) && *name != "DeferredToolPlaceholder",
+            "the search surface / placeholder must not be advertised: {name:?}"
+        );
+    }
+    assert_eq!(
+        names,
+        vec!["only_loaded"],
+        "the shared name keeps its STATIC entry (excluded from the ad); \
+         the loaded-only name is advertised: {fragment:?}"
+    );
+}
+
+#[test]
+fn no_system_role_message_emitted() {
+    // T-2.4 (R-2.4/R-2.5): the advertisement rides a `system[]` text
+    // block, NOT a `role:"system"` message — `MessageRole` has only
+    // User/Assistant. Mutant: add a System variant and emit the ad as a
+    // message (which would also land between a tool_use and its
+    // tool_result and be silently stripped by the adjacency cleanup,
+    // G-20 — exactly the failure a message-form ad invites).
+    let (call, answer) = d2_client_pair(
+        "call_ad4",
+        vec![d2_def("promo", serde_json::json!({"type": "object"}))],
+    );
+    let items = vec![
+        ConversationItem::user("hi"),
+        ConversationItem::Discovery { item: call },
+        ConversationItem::Discovery { item: answer },
+        ConversationItem::user("next"),
+    ];
+    let msgs = build_messages_request(&d2_armed_req(
+        items,
+        vec![d2_tool("base_tool"), d2_tool(D2_CARRIER)],
+    ));
+    // The negative must not be vacuous: the ad did arrive (via system[]).
+    assert!(
+        d2_advertisement(&msgs).is_some(),
+        "the advertisement is present as a system[] block: {msgs:?}"
+    );
+    let json = serde_json::to_value(&msgs).unwrap();
+    let messages = json
+        .pointer("/messages")
+        .and_then(serde_json::Value::as_array)
+        .expect("messages[]");
+    for (i, m) in messages.iter().enumerate() {
+        assert!(
+            matches!(
+                m.get("role").and_then(serde_json::Value::as_str),
+                Some("user") | Some("assistant")
+            ),
+            "messages[{i}] has a non User/Assistant role — the ad must not \
+             be a role:\"system\" message: {m:#}"
+        );
+    }
+}
+
+#[test]
+fn advertisement_inside_cached_prefix() {
+    // T-2.6: the advertisement block's index is < (or ==) the index of
+    // the marked last system block — the ad sits INSIDE the cached
+    // prefix. Mutant: move it after the marked block (a per-turn cache
+    // bust of the whole system param).
+    let (call, answer) = d2_client_pair(
+        "call_ad6",
+        vec![d2_def("promo", serde_json::json!({"type": "object"}))],
+    );
+    let items = vec![
+        ConversationItem::system("stable instructions"),
+        ConversationItem::user("hi"),
+        ConversationItem::Discovery { item: call },
+        ConversationItem::Discovery { item: answer },
+        ConversationItem::user("next"),
+        ConversationItem::system("turn-variable context"),
+    ];
+    let msgs = build_messages_request(&d2_armed_req(
+        items,
+        vec![d2_tool("base_tool"), d2_tool(D2_CARRIER)],
+    ));
+    let json = serde_json::to_value(&msgs).unwrap();
+    let system = json
+        .get("system")
+        .and_then(serde_json::Value::as_array)
+        .expect("the multi-block system param is an array: {json:#}");
+    let ad_idx = system
+        .iter()
+        .position(|b| {
+            b.get("text")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|t| t.starts_with("The following deferred tools"))
+        })
+        .expect("the advertisement block is present: {system:#?}");
+    let marked_idx = system
+        .iter()
+        .position(|b| b.get("cache_control").is_some())
+        .expect("the last system block carries the marker: {system:#?}");
+    assert!(
+        ad_idx <= marked_idx,
+        "the advertisement must sit at or before the marked (last) system \
+         block — inside the cached prefix: ad={ad_idx} marked={marked_idx} {system:#?}"
+    );
+}
+
+#[test]
+fn toolsearch_schema_matches_donor() {
+    // T-3.1: sorted(required) == ["max_results", "query"], max_results
+    // default 5 and type number, additionalProperties false. Mutant: drop
+    // max_results from required (the intel's shape, C-3). The 953-char
+    // donor description (the three query forms, G-10) is pinned here at
+    // the structural level; the byte pin (953 / 055d548fb923) is N-1's.
+    // apex-hw0c fix-1: the declaration is the caller's own entry canonicalised in
+    // place, so the fixture declares the carrier as a registering preset does.
+    let msgs = build_messages_request(&d2_armed_req(
+        vec![ConversationItem::user("hi")],
+        vec![d2_tool(D2_CARRIER), d2_tool("static_tool")],
+    ));
+    let json = serde_json::to_value(&msgs).unwrap();
+    let entry = json
+        .pointer("/tools")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|t| {
+            t.iter()
+                .find(|e| e.get("name").and_then(serde_json::Value::as_str) == Some(D2_CARRIER))
+        })
+        .unwrap_or_else(|| panic!("the admitted row declares the search carrier: {json:#}"));
+    let schema = entry.get("input_schema").expect("the declaration carries input_schema");
+    let required = schema
+        .get("required")
+        .and_then(serde_json::Value::as_array)
+        .expect("required[]")
+        .iter()
+        .map(|v| v.as_str().unwrap_or_default().to_owned())
+        .collect::<Vec<_>>();
+    let mut sorted_required = required.clone();
+    sorted_required.sort();
+    assert_eq!(
+        sorted_required,
+        vec!["max_results", "query"],
+        "BOTH query and max_results are required (the intel's shape is \
+         required==[query] — C-3): {required:?}"
+    );
+    let max_results = &schema["properties"]["max_results"];
+    assert_eq!(
+        max_results.get("default"),
+        Some(&serde_json::json!(5)),
+        "max_results defaults to 5: {max_results:#}"
+    );
+    assert_eq!(
+        max_results.get("type"),
+        Some(&serde_json::json!("number")),
+        "max_results is a number: {max_results:#}"
+    );
+    assert_eq!(
+        schema.get("additionalProperties"),
+        Some(&serde_json::json!(false)),
+        "additionalProperties is false: {schema:#}"
+    );
+    assert_eq!(
+        schema["properties"]["query"]["type"],
+        serde_json::json!("string"),
+        "query is a string"
+    );
+    // Key order is the donor's (G-8; the crate's preserve_order keeps it
+    // on the wire).
+    let keys = |v: &serde_json::Value| -> Vec<String> {
+        v.as_object().expect("object").keys().cloned().collect()
+    };
+    assert_eq!(
+        keys(schema),
+        vec!["$schema", "type", "properties", "required", "additionalProperties"]
+    );
+    assert_eq!(keys(&schema["properties"]), vec!["query", "max_results"]);
+    assert_eq!(keys(&schema["properties"]["query"]), vec!["description", "type"]);
+    assert_eq!(
+        keys(&schema["properties"]["max_results"]),
+        vec!["description", "default", "type"]
+    );
+    // The 953-char donor description (G-9): the only place the model is
+    // told the `select:` grammar exists (G-10's three query forms).
+    let description = entry
+        .get("description")
+        .and_then(serde_json::Value::as_str)
+        .expect("the declaration carries the donor description");
+    assert_eq!(
+        description.chars().count(),
+        953,
+        "the donor description is 953 chars (the byte pin 055d548fb923 is N-1's)"
+    );
+    assert!(
+        description.contains("select:Read,Edit,Grep")
+            && description.contains("notebook jupyter")
+            && description.contains("+slack send"),
+        "the three query forms (G-10) are present: {description:?}"
+    );
+    // A live declared tool: no defer_loading key (the donor entry has
+    // none — the materialised class marker is not copied onto it). This row
+    // DOES admit (`d2_armed_req`:4714), so the key is absent because the
+    // carrier is not `Deferred`, not because it is static:
+    // `conversation/messages.rs:1535` is what marks a withheld static entry on
+    // an admitted row, and this carrier is not withheld.
+    assert_eq!(
+        entry.get("defer_loading"),
+        None,
+        "the search carrier is a live declared tool, not a materialised entry: {entry:#}"
+    );
+}
+
+#[test]
+fn toolsearch_schema_has_no_limit_key() {
+    // T-3.2 (R-3.3): the Messages carrier schema MUST NOT emit a
+    // `limit` key — that is the Responses spelling (optional, default 8).
+    // Mutant: emit the Responses `limit` spelling. And `max_results` is
+    // REQUIRED (the Responses `limit` is optional).
+    let msgs = build_messages_request(&d2_armed_req(
+        vec![ConversationItem::user("hi")],
+        vec![d2_tool(D2_CARRIER), d2_tool("static_tool")],
+    ));
+    let json = serde_json::to_value(&msgs).unwrap();
+    let schema = json
+        .pointer("/tools")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|t| {
+            t.iter()
+                .find(|e| e.get("name").and_then(serde_json::Value::as_str) == Some(D2_CARRIER))
+        })
+        .unwrap_or_else(|| panic!("the admitted row declares the search carrier: {json:#}"))
+        .get("input_schema")
+        .expect("input_schema");
+    assert!(
+        schema["properties"].get("limit").is_none(),
+        "no `limit` key in the Messages schema (the Responses spelling \
+         must not cross — R-3.3): {schema:#}"
+    );
+    let required = schema
+        .get("required")
+        .and_then(serde_json::Value::as_array)
+        .expect("required[]")
+        .iter()
+        .any(|v| v == &serde_json::json!("max_results"));
+    assert!(
+        required,
+        "max_results is REQUIRED (the Responses limit is optional): {schema:#}"
+    );
+}
+
+#[test]
+fn select_result_in_list_order_not_ascii() {
+    // T-4.5 (R-4.6): the replayed tool_result's tool_reference blocks are
+    // in SELECT-LIST order — NOT ASCII (the ASCII sort is the tools[]
+    // order, G-4; applying it to the reference list is the T-4.5 mutant).
+    // Verifies Cut 1's transcript.
+    let (call, answer) = d2_client_pair_select(
+        "call_so1",
+        "select:zeta_tool,alpha_tool",
+        vec![
+            d2_def("zeta_tool", serde_json::json!({"type": "object"})),
+            d2_def("alpha_tool", serde_json::json!({"type": "object"})),
+        ],
+    );
+    let items = vec![
+        ConversationItem::user("q"),
+        ConversationItem::Discovery { item: call },
+        ConversationItem::Discovery { item: answer },
+        ConversationItem::user("next"),
+    ];
+    // The carrier must be declared by the caller for the discovery pair to
+    // replay as a tool_use/tool_result at all (apex-hw0c fix-1).
+    let msgs = build_messages_request(&d2_armed_req(
+        items,
+        vec![d2_tool(D2_CARRIER), d2_tool("static_tool")],
+    ));
+    let refs = d2_replayed_reference_names(&msgs);
+    assert_eq!(
+        refs,
+        vec!["zeta_tool", "alpha_tool"],
+        "the reference list replays the SELECT-LIST order, not the ASCII \
+         sort: {refs:?}"
+    );
+    // The two orders genuinely diverge: tools[] IS ASCII-sorted (R-1.3) —
+    // the materialised tail keeps that sort while the references do not.
+    let tool_names = d2_tool_names(&msgs);
+    let materialised: Vec<&str> = tool_names
+        .iter()
+        .map(String::as_str)
+        .filter(|n| *n == "zeta_tool" || *n == "alpha_tool")
+        .collect();
+    assert_eq!(
+        materialised,
+        vec!["alpha_tool", "zeta_tool"],
+        "tools[] keeps the ASCII order (the reference list's sort is the \
+         tools[] order — G-4 — and is wrong there): {tool_names:?}"
+    );
+    // The call half carries the select: query verbatim (R-5.1).
+    let json = serde_json::to_value(&msgs).unwrap();
+    let call_input = json
+        .pointer("/messages")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|messages| {
+            messages
+                .iter()
+                .filter_map(|m| m.get("content").and_then(serde_json::Value::as_array))
+                .flatten()
+                .find(|b| b.get("type").and_then(serde_json::Value::as_str) == Some("tool_use"))
+        })
+        .expect("the replayed tool_use: {json:#}")
+        .get("input")
+        .cloned()
+        .expect("the tool_use input");
+    assert_eq!(
+        call_input.get("query"),
+        Some(&serde_json::json!("select:zeta_tool,alpha_tool")),
+        "the select: query is replayed verbatim: {call_input:#}"
+    );
+}
+
+#[test]
+fn select_partial_drops_misses() {
+    // T-4.6 (R-4.7): partial results are in-band — the provider's answer
+    // stores only the resolvable names, and the encoder replays exactly
+    // that: unresolvable names are DROPPED from the tool_reference list,
+    // never turned into a synthetic reference (a tool_reference to an
+    // undeclared name is the proven G-16 400 — H-11 would fire). Mutant:
+    // emit a tool_reference for the miss.
+    let (call, answer) = d2_client_pair_select(
+        "call_so2",
+        "select:real_tool,bogus_tool",
+        // The provider resolved only real_tool; bogus_tool is absent from
+        // the answer (R-4.7 — the miss never reaches the encoder as a
+        // reference, it is simply not in the stored list).
+        vec![d2_def("real_tool", serde_json::json!({"type": "object"}))],
+    );
+    let items = vec![
+        ConversationItem::user("q"),
+        ConversationItem::Discovery { item: call },
+        ConversationItem::Discovery { item: answer },
+        ConversationItem::user("next"),
+    ];
+    // Same carrier precondition as the select-order test above: no declared
+    // carrier ⇒ no replayed pair to inspect (apex-hw0c fix-1).
+    let msgs = build_messages_request(&d2_armed_req(
+        items,
+        vec![d2_tool(D2_CARRIER), d2_tool("static_tool")],
+    ));
+    let refs = d2_replayed_reference_names(&msgs);
+    assert_eq!(
+        refs,
+        vec!["real_tool"],
+        "only the resolvable name is replayed — the miss is not turned \
+         into a synthetic tool_reference: {refs:?}"
+    );
+    // And the replayed reference resolves in tools[]: H-11 does not fire.
+    let json = serde_json::to_value(&msgs).unwrap();
+    let violations = crate::conversation::outbound_lint::lint_outbound_request(
+        crate::conversation::projection::Boundary::Vertex,
+        &json,
+    );
+    assert!(
+        violations.iter().all(|v| v.rule != "H-11"),
+        "every replayed tool_reference resolves in tools[] — H-11 is clean: \
+         {violations:?}"
+    );
+}
+
+// ============================================================================
+// apex-hw0c (TOOLSEARCH-NAME-1) — the carrier NAME the encoder declares must
+// RESOLVE. Cut 2 pinned the declaration's bytes and never asked whether any
+// dispatcher could answer it, so the admitted claude row shipped an uncalled
+// tool (live: "Failed to parse arguments for tool `ToolSearch`: Tool not found:
+// ToolSearch", 7x per turn — capture 2026-10-07T194238Z).
+//
+// The dispatch derivation (the registry's `client_name` lookup, the not-found
+// path, the shell mapping that builds a production static region) is stated once
+// on `TOOL_SEARCH_CARRIER_NAME` in messages.rs and is not re-cited here. What a
+// test in THIS crate can pin is the encoder's own half: it may name only tools
+// the caller's static region declared. A fixture that means to exercise the
+// carrier spells the registry name by hand (`d2_tool(D2_CARRIER)`) — a literal
+// mirror, not the registry, which this crate has no dependency edge to (see the
+// const's doc). A fixture WITHOUT it is the carrier-absent case below: the
+// encoder must then name the carrier nowhere in the request.
+// ============================================================================
+use std::collections::BTreeSet;
+
+/// The `name` of every `tool_use` block an encoded request emits, in wire
+/// order — i.e. the calls a dispatcher will be asked to resolve.
+fn d2_replayed_tool_use_names(msgs: &crate::messages::MessagesRequest) -> Vec<String> {
+    serde_json::to_value(msgs)
+        .unwrap()
+        .pointer("/messages")
+        .and_then(serde_json::Value::as_array)
+        .expect("messages[]")
+        .iter()
+        .filter_map(|m| m.get("content").and_then(serde_json::Value::as_array))
+        .flatten()
+        .filter(|b| b.get("type").and_then(serde_json::Value::as_str) == Some("tool_use"))
+        .filter_map(|b| b.get("name").and_then(serde_json::Value::as_str))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// apex-hw0c requirement 2, as far as THIS crate can reach it: the encoder may
+/// name no tool the caller did not declare. It does NOT pin the acceptance's
+/// "the declared carrier name is resolvable by the dispatcher" leg — its
+/// "registry surface" is `D2_CARRIER`, a literal in this file, and a rename of
+/// `xai_grok_tools::SEARCH_TOOL_NAME` would leave this test green (the const's
+/// doc spells out the test that could close that leg).
+#[test]
+fn declared_search_carrier_name_resolves_in_the_registry_surface() {
+    let (call, answer) = d2_client_pair(
+        "call_name1",
+        vec![d2_def(
+            "lookup_shipping_eta",
+            serde_json::json!({"type": "object"}),
+        )],
+    );
+    let items = vec![
+        ConversationItem::user("hi"),
+        ConversationItem::Discovery { item: call },
+        ConversationItem::Discovery { item: answer },
+        ConversationItem::user("next"),
+    ];
+    // A static region of the shape a registering preset builds: the carrier is
+    // present under the name the registry answers it under — spelled by hand
+    // here, since this crate cannot import that name (see the const's doc).
+    let region = vec![
+        d2_tool(D2_CARRIER),
+        d2_tool("use_tool"),
+        d2_tool("base_tool"),
+    ];
+    let caller_names: BTreeSet<String> = region.iter().map(|t| t.name.clone()).collect();
+    let msgs = build_messages_request(&d2_armed_req(items, region));
+
+    // (1) Every call the request replays must name a tool the caller declared —
+    // a production static region carries exactly the registry's own names (the
+    // shell's mapping is cited on `TOOL_SEARCH_CARRIER_NAME`), so naming
+    // anything else here is the dispatcher's not-found path.
+    for name in d2_replayed_tool_use_names(&msgs) {
+        assert!(
+            caller_names.contains(&name),
+            "the encoder replayed a tool_use naming {name:?}, which the caller's \
+             registry surface does not declare ({caller_names:?}) — the dispatcher \
+             answers Tool not found for it: {msgs:#?}"
+        );
+    }
+
+    // (2) The encoder may only ADD names the dispatcher can answer: when the
+    // static region declares the carrier it canonicalises THAT entry in place
+    // (it declares no carrier of its own), plus the R-1 materialised set and the
+    // R-7 placeholder. The carrier-absent half of the rule is pinned by
+    // `carrier_absent_admitted_row_declares_no_search_carrier`.
+    // The R-7 placeholder and the apex-nfdb vendor declaration are the two
+    // allow-listed exceptions: neither is dispatched locally (the placeholder is
+    // never called, `conversation/messages.rs:1567`; the vendor entry is executed
+    // by the provider), so neither has a dispatcher name to resolve to.
+    let answer_names: BTreeSet<String> = ["lookup_shipping_eta"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let allowed: BTreeSet<String> = caller_names
+        .union(&answer_names)
+        .cloned()
+        .chain(std::iter::once("DeferredToolPlaceholder".to_owned()))
+        .chain(std::iter::once(NFDB_SEARCH_NAME.to_owned()))
+        .collect();
+    let tools = d2_tool_names(&msgs);
+    for name in &tools {
+        assert!(
+            allowed.contains(name),
+            "the encoder declared {name:?} in tools[], a name no dispatcher can \
+             resolve (allowed: {allowed:?}); tools[]={tools:?}"
+        );
+    }
+
+    // (3) One carrier, not two: the caller's static entry is canonicalised in
+    // place and the encoder adds no carrier entry of its own.
+    assert_eq!(
+        tools.iter().filter(|n| n.as_str() == D2_CARRIER).count(),
+        1,
+        "exactly one search carrier declaration: {tools:?}"
+    );
+}
+
+/// apex-hw0c: the carrier the encoder canonicalises is the caller's own static
+/// entry — the shell declares it from the registry
+/// (`xai-grok-shell/src/session/acp_session_impl/sampler_turn.rs:359`
+/// `ToolSpec::from(td.clone())`), so the encoder must rewrite THAT entry, in
+/// place. Position stability is the point: the R-6 `Last` cache breakpoint is
+/// pinned to the last static tool (messages.rs, the R-6 comment above the
+/// placeholder block), so appending a second carrier ahead of the placeholder
+/// would move the marker.
+#[test]
+fn search_carrier_canonicalised_in_place_not_appended() {
+    let (call, answer) = d2_client_pair(
+        "call_inplace",
+        vec![d2_def("lookup_eta", serde_json::json!({"type": "object"}))],
+    );
+    let items = vec![
+        ConversationItem::user("hi"),
+        ConversationItem::Discovery { item: call },
+        ConversationItem::Discovery { item: answer },
+        ConversationItem::user("next"),
+    ];
+    let region = vec![
+        d2_tool("base_alpha"),
+        d2_tool(D2_CARRIER),
+        d2_tool("base_beta"),
+    ];
+    let msgs = build_messages_request(&d2_armed_req(items, region));
+    let tools = d2_tool_names(&msgs);
+    assert_eq!(
+        tools.iter().filter(|n| n.as_str() == D2_CARRIER).count(),
+        1,
+        "one carrier declaration, not a canonicalised entry plus an append: {tools:?}"
+    );
+    let carrier_at = tools
+        .iter()
+        .position(|n| n.as_str() == D2_CARRIER)
+        .expect("the row declares the carrier");
+    assert_eq!(
+        carrier_at, 1,
+        "the carrier keeps its static-region index (position-stable): {tools:?}"
+    );
+    let placeholder_at = tools
+        .iter()
+        .position(|n| n == "DeferredToolPlaceholder")
+        .expect("an admitted row declares the R-7 placeholder");
+    assert!(
+        carrier_at < placeholder_at,
+        "the placeholder keeps its fixed first-slot-after-static index: {tools:?}"
+    );
+
+    // Canonicalised, not merely present: the static entry now carries the
+    // donor description and the R-3.1 schema, and stays a live tool.
+    let json = serde_json::to_value(&msgs).unwrap();
+    let entry = &json["tools"][carrier_at];
+    assert_eq!(
+        entry
+            .get("description")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .chars()
+            .count(),
+        953,
+        "the in-place entry is canonicalised to the donor description: {entry:#}"
+    );
+    let mut required: Vec<String> = entry["input_schema"]["required"]
+        .as_array()
+        .expect("required[]")
+        .iter()
+        .map(|v| v.as_str().unwrap_or_default().to_owned())
+        .collect();
+    required.sort();
+    assert_eq!(required, vec!["max_results", "query"], "{entry:#}");
+    assert_eq!(
+        entry.get("defer_loading"),
+        None,
+        "a live declared tool, not a materialised entry, and not a withheld one \
+         either: this admitted row (`d2_armed_req`, `:4714`) leaves the carrier's \
+         `exposure` at its default, so `conversation/messages.rs:1535` emits no key: {entry:#}"
+    );
+}
+
+/// apex-hw0c fix-1 (round-2 M1 and M3 are one bug seen through two lenses):
+/// **canonicalise-or-NOTHING**. Five toolsets register no search carrier while
+/// admission still admits their rows — the preset sweep and the `admitted()`
+/// derivation are on the R-3 declaration block in `conversation/messages.rs` —
+/// so such a row asked the encoder to DECLARE a tool nothing can answer while
+/// the advertisement sentence actively invited the call.
+///
+/// So a carrier-absent static region must name the carrier NOWHERE in the
+/// request: no `tools[]` entry, no advertisement fragment, and no replayed
+/// `tool_use` naming it. That last leg is policy, not a dodged 400: G-16 measured
+/// a `tool_reference` block naming a tool `tools[]` does not carry, while the
+/// plain-`tool_use`-NAME leg is R-5.2 row 4's measurement (SPEC-W2 G-16b) — a
+/// history `tool_use` naming an undeclared tool is ACCEPTED (200, measured on our
+/// Vertex route only). Its first live attempt,
+/// ~/hts-o-durable/captures/20261008T022136Z-undeclared-tooluse/FINDINGS.md, was
+/// VACUOUS (the `tools[]` filter left every tool deferred, so G-18's all-deferred
+/// 400 fired first); the verdict's full scope limits and provenance are on the
+/// `d2_carrier_declared` gate in `conversation/messages.rs`.
+///
+/// What this gate does buy sits on the silent side of R-5.2: both halves of the
+/// client-carrier pair degrade together (the `d2_carrier_declared` arm yields no
+/// name, so the answer half's `paired_id` finds no `tool_use` to close
+/// against) and, on this path, the pair never splits — a split pair is the G-20
+/// leg. The residual cost is row 2's, not row 1's: the R-1 materialised append is
+/// not gated on the carrier, so `tools[]` keeps the promoted names while the
+/// history that justified them is gone — R-1.1 violated, "Silent today" per the
+/// table, not a 400.
+///
+/// The row stays admitted — the R-7 placeholder is still emitted — so the
+/// absence below can only come from the declaration gate, not from a fixture
+/// that was never admitted in the first place.
+#[test]
+fn carrier_absent_admitted_row_declares_no_search_carrier() {
+    let (call, answer) = d2_client_pair(
+        "call_carrier_absent",
+        vec![d2_def("lookup_eta", serde_json::json!({"type": "object"}))],
+    );
+    let items = vec![
+        ConversationItem::user("hi"),
+        ConversationItem::Discovery { item: call },
+        ConversationItem::Discovery { item: answer },
+        ConversationItem::user("next"),
+    ];
+    // A carrier-absent surface of exactly the shape those presets build:
+    // non-empty (so the row admits), with no `search_tool` in it.
+    let region = vec![d2_tool("base_alpha"), d2_tool("base_beta")];
+    let req = d2_armed_req(items, region);
+    assert!(
+        req.search_admission
+            .is_some_and(|admission| admission.admitted()),
+        "the fixture must be an ADMITTED row, or it proves nothing about the gate"
+    );
+    let msgs = build_messages_request(&req);
+
+    let tools = d2_tool_names(&msgs);
+    assert!(
+        tools.iter().any(|n| n == "DeferredToolPlaceholder"),
+        "an admitted row still emits the R-7 placeholder — non-vacuity guard: \
+         admission is ON here, so a missing carrier is the gate's doing: {tools:?}"
+    );
+    assert!(
+        !tools.iter().any(|n| n == D2_CARRIER),
+        "the encoder declared {D2_CARRIER:?} in tools[] on a surface that never \
+         registers it; the dispatcher answers Tool not found for every call to it: \
+         tools[]={tools:?}"
+    );
+    assert!(
+        d2_advertisement(&msgs).is_none(),
+        "the advertisement tells the model to call {D2_CARRIER:?}, which this \
+         request does not declare: {:#?}",
+        serde_json::to_value(&msgs).unwrap()
+    );
+    assert!(
+        !d2_replayed_tool_use_names(&msgs)
+            .iter()
+            .any(|name| name == D2_CARRIER),
+        "no replayed tool_use may name a carrier the request does not declare: \
+         tools[]={tools:?}"
+    );
+}
+
+/// apex-hw0c requirement 3: the model-facing sentence must render the name the
+/// row actually declares. The two carrier slots are parsed OUT of the rendered
+/// fragment and looked up in the encoded `tools[]` — no constant is compared
+/// with a constant, so a sentence naming an undeclared tool is red here.
+///
+/// This is a FORWARD invariant, not a guard for the round-2 M1 defect: while the
+/// R-3 append existed the sentence and the appended entry were both
+/// `TOOL_SEARCH_CARRIER_NAME`, so the lookup below always matched and this test
+/// could not go red. `carrier_absent_admitted_row_declares_no_search_carrier`
+/// is the one that pins the defect.
+#[test]
+fn advertisement_names_a_declared_tool() {
+    let (call, answer) = d2_client_pair(
+        "call_adname",
+        vec![d2_def("lookup_eta", serde_json::json!({"type": "object"}))],
+    );
+    let items = vec![
+        ConversationItem::user("hi"),
+        ConversationItem::Discovery { item: call },
+        ConversationItem::Discovery { item: answer },
+        ConversationItem::user("next"),
+    ];
+    let msgs = build_messages_request(&d2_armed_req(
+        items,
+        vec![d2_tool("base_tool"), d2_tool(D2_CARRIER)],
+    ));
+    let fragment = d2_advertisement(&msgs)
+        .unwrap_or_else(|| panic!("the admitted row advertises its deferred set: {msgs:#?}"));
+    let sentence = fragment
+        .split('\n')
+        .next()
+        .expect("the sentence is the fragment's first line");
+
+    let named = |before: &str, after: &str| -> String {
+        sentence
+            .split(before)
+            .nth(1)
+            .unwrap_or_else(|| panic!("the sentence carries a {before:?} slot: {sentence:?}"))
+            .split(after)
+            .next()
+            .unwrap_or_else(|| panic!("the {before:?} slot closes with {after:?}: {sentence:?}"))
+            .to_owned()
+    };
+    let via = named("available via ", ". Their schemas");
+    let use_ = named("Use ", " with query");
+
+    let tools = d2_tool_names(&msgs);
+    for name in [&via, &use_] {
+        assert!(
+            tools.iter().any(|t| t == name),
+            "the advertisement names {name:?}, which the request does not declare \
+             (the model would be told to call an undeclared tool); tools[]={tools:?}, \
+             sentence={sentence:?}"
+        );
+    }
+    assert_eq!(
+        via, use_,
+        "both carrier slots name the same tool: {sentence:?}"
+    );
+}
+
+// ============================================================================
+// apex-nfdb (MSGVENDORDECL-1) — the vendor search declaration on Messages.
+//
+// Entry bytes are pinned from the 200-returning probe at
+// ~/hts-o-durable/captures/20261008T011235Z-vertex-native-search/A1-nobeta.req.json,
+// whose `tools[]` carries exactly one search entry, serialising to
+//   {"type":"tool_search_tool_bm25_20251119","name":"tool_search_tool_bm25"}
+// — `name` is NOT the dated slug, and the entry carries neither `defer_loading`
+// nor `cache_control`. Every assertion below goes through `build_messages_request`,
+// the real encoder: `MessagesRequestBuilder::tool()` would pass whether or not the
+// encoder ever emits the entry.
+// ============================================================================
+
+const NFDB_SEARCH_TYPE: &str = "tool_search_tool_bm25_20251119";
+const NFDB_SEARCH_NAME: &str = "tool_search_tool_bm25";
+
+/// The surface N1/N2/N4/N5/N6 share: three static client tools, so the R-6 `Last`
+/// breakpoint has a defined target at index 2.
+fn nfdb_tools() -> Vec<ToolSpec> {
+    nfdb_tools_n(3)
+}
+
+/// N3's variable-count surface.
+fn nfdb_tools_n(n: usize) -> Vec<ToolSpec> {
+    (0..n).map(|i| d2_tool(&format!("t{i}"))).collect()
+}
+
+/// The N-series base: one user turn over `tools`, with NO admission and no
+/// breakpoint. The three named builders below add those, so no callsite passes
+/// an anonymous `true` / `None` (AGENTS §7).
+fn nfdb_req(tools: Vec<ToolSpec>) -> ConversationRequest {
+    ConversationRequest::from_items(vec![ConversationItem::user("go")])
+        .with_model("test-model")
+        .with_tools(tools)
+}
+
+/// The row's `supports_search_tool = true`. `SearchAdmission::for_row` is the only
+/// construction path (ruling D1), and it takes the surface off the request itself,
+/// so the pair cannot desync from `req.tools`.
+fn nfdb_admitted(mut req: ConversationRequest) -> ConversationRequest {
+    req.search_admission = Some(SearchAdmission::for_row(true, &req.tools));
+    req
+}
+
+/// The row's `supports_search_tool = false`: the field is present, un-admitted.
+/// The third N2 arm covers the distinct state where the field is absent entirely.
+fn nfdb_row_flag_off(mut req: ConversationRequest) -> ConversationRequest {
+    req.search_admission = Some(SearchAdmission::for_row(false, &req.tools));
+    req
+}
+
+/// `tool_cache_breakpoint = Last` — R-6's stamp site.
+fn nfdb_last_breakpoint(mut req: ConversationRequest) -> ConversationRequest {
+    req.tool_cache_breakpoint = Some(ToolCacheBreakpoint::Last);
+    req
+}
+
+/// The encoded `tools[]` as JSON — the bytes that actually leave.
+fn nfdb_tools_json(req: &ConversationRequest) -> Vec<serde_json::Value> {
+    serde_json::to_value(build_messages_request(req))
+        .unwrap()
+        .pointer("/tools")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn nfdb_search_entries(req: &ConversationRequest) -> Vec<serde_json::Value> {
+    nfdb_tools_json(req)
+        .into_iter()
+        .filter(|t| t.get("type").and_then(serde_json::Value::as_str) == Some(NFDB_SEARCH_TYPE))
+        .collect()
+}
+
+/// N1: an admitted `messages` row declares the vendor search entry exactly once,
+/// with the capture's `type`/`name` pair.
+#[test]
+fn nfdb_n1_admitted_row_declares_the_vendor_search_entry() {
+    let req = nfdb_admitted(nfdb_req(nfdb_tools()));
+    let msgs = build_messages_request(&req);
+
+    let servers: Vec<&ToolParam> = msgs
+        .tools()
+        .expect("tools projected")
+        .iter()
+        .filter(|t| matches!(t, ToolParam::Server(_)))
+        .collect();
+    assert_eq!(
+        servers.len(),
+        1,
+        "an admitted row must declare exactly one server tool, the vendor search entry: {:?}",
+        msgs.tools().expect("tools projected")
+    );
+
+    let entries = nfdb_search_entries(&req);
+    assert_eq!(
+        entries.len(),
+        1,
+        "exactly one {NFDB_SEARCH_TYPE} entry in tools[]: {:?}",
+        nfdb_tools_json(&req)
+    );
+    assert_eq!(
+        entries[0],
+        serde_json::json!({ "type": NFDB_SEARCH_TYPE, "name": NFDB_SEARCH_NAME }),
+        "the entry is the capture's pair and nothing else: {}",
+        entries[0]
+    );
+}
+
+/// Byte offset of the first `cache_control` inside the serialised `tools[]`
+/// array. R-6's promise is that this offset does not move; scoping the search to
+/// the array keeps the message-block marker (which `apply_cache_breakpoints`
+/// stamps on the user text block) out of the measurement.
+fn nfdb_tool_marker_offset(req: &ConversationRequest) -> Option<usize> {
+    let arr = serde_json::to_value(build_messages_request(req))
+        .unwrap()
+        .get("tools")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    serde_json::to_string(&arr)
+        .unwrap()
+        .find("\"cache_control\"")
+}
+
+/// Indices of the `tools[]` entries carrying a `cache_control` marker — the
+/// shape `nfdb_n4` measures and `lk0d_e` compares across admission states.
+fn nfdb_marker_indices(tools: &[serde_json::Value]) -> Vec<usize> {
+    tools
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.get("cache_control").is_some())
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// N2: `supports_search_tool=false` emits no search entry and is byte-identical
+/// to HEAD. The two literals are `build_messages_request`'s own output captured at
+/// `50bccd2e` with the encoder unmodified, not hand-built expectations. The
+/// equality is also structural: the item's entire product delta is one block
+/// guarded by `req.search_admission.is_some_and(SearchAdmission::admitted)`
+/// (`conversation/messages.rs:1741`), so an un-admitted route cannot reach it — the
+/// literals are what would catch a future guard that let it.
+#[test]
+fn nfdb_n2_unadmitted_row_is_byte_identical_to_head() {
+    const HEAD_UNADMITTED_LAST: &str = r#"{"model":"test-model","messages":[{"role":"user","content":[{"type":"text","text":"go","cache_control":{"type":"ephemeral"}}]}],"max_tokens":0,"tools":[{"name":"t0","description":"the t0 tool","input_schema":{"type":"object","properties":{}}},{"name":"t1","description":"the t1 tool","input_schema":{"type":"object","properties":{}}},{"name":"t2","description":"the t2 tool","input_schema":{"type":"object","properties":{}},"cache_control":{"type":"ephemeral"}}]}"#;
+    const HEAD_UNADMITTED_NO_BREAKPOINT: &str = r#"{"model":"test-model","messages":[{"role":"user","content":[{"type":"text","text":"go","cache_control":{"type":"ephemeral"}}]}],"max_tokens":0,"tools":[{"name":"t0","description":"the t0 tool","input_schema":{"type":"object","properties":{}}},{"name":"t1","description":"the t1 tool","input_schema":{"type":"object","properties":{}}},{"name":"t2","description":"the t2 tool","input_schema":{"type":"object","properties":{}}}]}"#;
+
+    let no_admission = nfdb_last_breakpoint(nfdb_req(nfdb_tools()));
+    for (label, req, head) in [
+        (
+            "admission off + Last",
+            nfdb_last_breakpoint(nfdb_row_flag_off(nfdb_req(nfdb_tools()))),
+            HEAD_UNADMITTED_LAST,
+        ),
+        (
+            "admission off + no breakpoint",
+            nfdb_row_flag_off(nfdb_req(nfdb_tools())),
+            HEAD_UNADMITTED_NO_BREAKPOINT,
+        ),
+        (
+            "no admission field at all + Last",
+            no_admission,
+            HEAD_UNADMITTED_LAST,
+        ),
+    ] {
+        let wire = serde_json::to_string(&build_messages_request(&req)).unwrap();
+        assert_eq!(
+            wire, head,
+            "the un-admitted route must stay byte-identical to HEAD ({label}); got {wire}"
+        );
+        assert!(
+            nfdb_search_entries(&req).is_empty(),
+            "no search entry on an un-admitted row ({label}): {:?}",
+            nfdb_tools_json(&req)
+        );
+    }
+}
+
+/// N3: one declaration per request, never one per tool.
+#[test]
+fn nfdb_n3_admitted_row_declares_the_entry_once_however_many_tools() {
+    let req = nfdb_admitted(nfdb_req(nfdb_tools_n(30)));
+    let entries = nfdb_search_entries(&req);
+    assert_eq!(
+        entries.len(),
+        1,
+        "30 admitted tools must still yield exactly one vendor entry, not one per tool: {:?}",
+        nfdb_tools_json(&req)
+    );
+    assert_eq!(
+        nfdb_tools_json(&req)
+            .iter()
+            .filter(|t| t.get("name").and_then(serde_json::Value::as_str) == Some(NFDB_SEARCH_NAME))
+            .count(),
+        1,
+        "the entry is not duplicated under any other key: {:?}",
+        nfdb_tools_json(&req)
+    );
+}
+
+/// N4: the vendor entry is appended AFTER the R-6 stamp site, so the marker
+/// stays on the last static client tool and its byte offset does not move. This
+/// is the guard against the silent failure brief §3 describes.
+#[test]
+fn nfdb_n4_vendor_entry_never_collects_the_r6_cache_marker() {
+    let admitted = nfdb_last_breakpoint(nfdb_admitted(nfdb_req(nfdb_tools())));
+    let unadmitted = nfdb_last_breakpoint(nfdb_row_flag_off(nfdb_req(nfdb_tools())));
+
+    let tools = nfdb_tools_json(&admitted);
+    let marked = nfdb_marker_indices(&tools);
+    assert_eq!(
+        marked,
+        vec![2],
+        "exactly one marker, on the last STATIC client tool (index 2), never on the vendor \
+         entry or the placeholder: {tools:#?}"
+    );
+    assert_eq!(
+        tools[2].get("name").and_then(serde_json::Value::as_str),
+        Some("t2"),
+        "the marked entry is the last static client tool: {tools:#?}"
+    );
+
+    let search_idx = tools
+        .iter()
+        .position(|t| t.get("type").and_then(serde_json::Value::as_str) == Some(NFDB_SEARCH_TYPE))
+        .expect("the admitted row carries the vendor entry");
+    assert!(
+        search_idx > marked[0],
+        "the whole point of N4: the append sits AFTER the R-6 stamp site, so the \
+         marker stays on the last static client tool — vendor at {search_idx}, \
+         marker at {marked:?}: {tools:#?}"
+    );
+    assert!(
+        tools[search_idx].get("cache_control").is_none(),
+        "the vendor entry must not collect the marker: {:#}",
+        tools[search_idx]
+    );
+
+    assert_eq!(
+        nfdb_tool_marker_offset(&admitted),
+        nfdb_tool_marker_offset(&unadmitted),
+        "the marker's byte offset inside tools[] must be unchanged by the append (R-6 \
+         promotion-invariance)"
+    );
+    assert!(
+        nfdb_tool_marker_offset(&admitted).is_some(),
+        "the admitted row still has a marker at all: {:#?}",
+        nfdb_tools_json(&admitted)
+    );
+}
+
+/// N5: the capture's entry serialises exactly `type` + `name`. The affirmative
+/// evidence is `A1-nobeta.req.json` (HTTP 200), whose vendor entry carries neither
+/// `cache_control` nor `defer_loading`. `N1-all-deferred` is the on-point negative
+/// control for `defer_loading` — in that request this entry itself carries
+/// `defer_loading: true` and the body is refused ("At least one tool must have
+/// defer_loading=false"). `N2-cc-on-deferred` is NOT a control on this entry: its
+/// 400 names `lookup_weather`, a custom entry that carried both keys; this entry
+/// declares no `defer_loading`, so it never engages that provider rule.
+#[test]
+fn nfdb_n5_vendor_entry_serialises_neither_cache_control_nor_defer_loading() {
+    let req = nfdb_last_breakpoint(nfdb_admitted(nfdb_req(nfdb_tools())));
+    let entries = nfdb_search_entries(&req);
+    assert_eq!(entries.len(), 1, "{:#?}", nfdb_tools_json(&req));
+    let entry = &entries[0];
+    assert!(
+        entry.get("cache_control").is_none(),
+        "cache_control leaked: {entry}"
+    );
+    assert!(
+        entry.get("defer_loading").is_none(),
+        "defer_loading leaked: {entry}"
+    );
+    assert_eq!(
+        entry.as_object().map(|m| m.len()),
+        Some(2),
+        "the entry is exactly type + name: {entry}"
+    );
+}
+
+/// N6: the append is suppressed when the request's own `req.server_tools` already
+/// projected this declaration — brief §2's "exactly once per request" is a rule
+/// about the projected array, not about the new block alone. Both request fields
+/// are written from ONE `SamplingConfig`
+/// (`xai-chat-state/src/actor/request_builder.rs:88` and `:106`) and the
+/// `FieldSource::ProxyRow` / `FieldSource::Config` rungs can carry the member
+/// (`xai-grok-shell/src/agent/config.rs:4606-4616`), so the two authors are live
+/// together. Only the DATED spelling is exercised: the config layer canonicalises
+/// the `tool_search` family alias to it before `server_tools` is stored
+/// (`xai-grok-shell/src/agent/config.rs:6701`, `:6708-6718`, `:6727-6745`), so an
+/// uncanonicalised alias never reaches the encoder — and if it did,
+/// `server_tool_from_type` has no arm for the bare token and its
+/// `_ => return None` (`src/messages.rs:1236`, fn at `:1047`) drops the member, so
+/// the append would still fire and still fire exactly once.
+#[test]
+fn nfdb_n6_admitted_row_never_declares_the_vendor_entry_twice() {
+    let mut req = nfdb_admitted(nfdb_req(nfdb_tools()));
+    req.server_tools = Some(vec![NFDB_SEARCH_TYPE.to_owned()]);
+
+    let tools = nfdb_tools_json(&req);
+    let typed = tools
+        .iter()
+        .filter(|t| t.get("type").and_then(serde_json::Value::as_str) == Some(NFDB_SEARCH_TYPE))
+        .count();
+    assert_eq!(
+        typed, 1,
+        "an admitted row whose config also selects {NFDB_SEARCH_TYPE} must declare it \
+         exactly once — not once as the config member and again as the apex-nfdb \
+         append, since one `SamplingConfig` writes both request fields \
+         (`xai-chat-state/src/actor/request_builder.rs:88`, `:106`): {tools:#?}"
+    );
+    assert_eq!(
+        tools
+            .iter()
+            .filter(|t| t.get("name").and_then(serde_json::Value::as_str) == Some(NFDB_SEARCH_NAME))
+            .count(),
+        1,
+        "exactly one entry carries the capture's name {NFDB_SEARCH_NAME}: {tools:#?}"
+    );
+    // The guard must not DELETE the declaration: the config member survives, and
+    // the static region + R-7 placeholder are untouched.
+    assert_eq!(
+        tools
+            .iter()
+            .filter_map(|t| t.get("name").and_then(serde_json::Value::as_str))
+            .count(),
+        5,
+        "three static tools + the placeholder + exactly one vendor declaration: {tools:#?}"
+    );
+}
+
+/// N6b: the guard is keyed on THIS declaration, so it must not over-suppress. An
+/// admitted row whose config selects a different server-tool member still gets the
+/// vendor entry appended beside it.
+#[test]
+fn nfdb_n6b_other_server_tool_members_do_not_suppress_the_vendor_entry() {
+    let mut req = nfdb_admitted(nfdb_req(nfdb_tools()));
+    req.server_tools = Some(vec!["web_search_20250305".to_owned()]);
+
+    let tools = nfdb_tools_json(&req);
+    assert_eq!(
+        nfdb_search_entries(&req).len(),
+        1,
+        "an unrelated server-tool member must not suppress the vendor declaration: {tools:#?}"
+    );
+    assert!(
+        tools
+            .iter()
+            .any(|t| t.get("name").and_then(serde_json::Value::as_str) == Some("web_search")),
+        "the configured web_search member must still be projected: {tools:#?}"
+    );
+}
+
+/// N7: the append site and the config-side producer are two authors of the same
+/// declaration, and this pins them together. N1 compares against this file's own
+/// `NFDB_SEARCH_NAME`, so on its own it cannot see the append site drifting from
+/// `server_tool_from_type`'s arm (`src/messages.rs:1216-1222`); this compares the
+/// two emitted byte streams directly, which is the coupling the second author needs.
+#[test]
+fn nfdb_n7_append_site_and_the_producer_arm_stay_identical() {
+    let req = nfdb_admitted(nfdb_req(nfdb_tools()));
+    let entries = nfdb_search_entries(&req);
+    assert_eq!(entries.len(), 1, "{:#?}", nfdb_tools_json(&req));
+    let produced = crate::messages::server_tool_from_type(NFDB_SEARCH_TYPE)
+        .expect("the dated slug must stay in server_tool_from_type's map");
+    assert_eq!(
+        entries[0],
+        serde_json::to_value(&produced).unwrap(),
+        "the entry the encoder appends drifted from the one \
+         `server_tool_from_type({NFDB_SEARCH_TYPE})` builds: the vendor name is \
+         authored twice (`conversation/messages.rs`, the apex-nfdb append, and \
+         `src/messages.rs:1216`) and a rename must move both"
+    );
+}
+
+// ============================================================================
+// apex-lk0d (MSGDEFERLOWER-1) — Messages must LOWER `ToolExposure::Deferred`
+// onto the static client tool's own `tools[]` entry.
+//
+// The deferral DECISION is route-neutral and already runs: `turn_base_tool_specs`
+// (`xai-grok-shell/src/session/acp_session_impl/sampler_turn.rs:346-366`) sets
+// `spec.exposure = ToolExposure::Deferred` from
+// `models_manager.model_deferred_tools(current_model)`. Responses consumes it
+// (`conversation/responses.rs:834`); Messages did not — at the pinned base
+// `ef167848` its static map hardcoded `defer_loading: None`
+// (`git show ef167848:crates/codegen/xai-grok-sampling-types/src/conversation/messages.rs`,
+// line 1525), so a real built-in could never be withheld on a claude row.
+//
+// Why this seam and not another (measured, do not re-litigate):
+// ~/hts-o-durable/captures/20261008T130337Z-messages-defer-real-builtin/VERDICT.txt
+// = REAL-BUILTIN-SURFACED — with `read_file` and `search_replace` carrying
+// `defer_loading: true` in `tools[]`, the provider searched the request's OWN
+// `tools[]` and emitted `tool_use(read_file)`, `stop_reason: tool_use`. The corpus
+// Lane N searches is the body this encoder writes.
+// ============================================================================
+
+/// A static client tool the shell's decision has already marked withheld — the
+/// `ToolSpec` `turn_base_tool_specs` emits for a name in
+/// `model_deferred_tools(current_model)` (`sampler_turn.rs:361`).
+fn lk0d_withheld_tool(name: &str) -> ToolSpec {
+    ToolSpec {
+        exposure: ToolExposure::Deferred,
+        ..d2_tool(name)
+    }
+}
+
+/// `nfdb_tools()`'s three-tool surface with `t1` withheld: the R-6 `Last` target
+/// stays at index 2 and the withheld entry sits inside the static region.
+fn lk0d_surface() -> Vec<ToolSpec> {
+    vec![d2_tool("t0"), lk0d_withheld_tool("t1"), d2_tool("t2")]
+}
+
+/// The same shape with nothing withheld — the byte-identity baseline.
+fn lk0d_surface_all_immediate() -> Vec<ToolSpec> {
+    nfdb_tools()
+}
+
+/// The projected `tools[]` names in order (every entry this file exercises
+/// carries a `name`, including the dated server members).
+fn lk0d_tool_names(req: &ConversationRequest) -> Vec<String> {
+    nfdb_tools_json(req)
+        .iter()
+        .filter_map(|t| {
+            t.get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+/// The `defer_loading` value each projected entry carries, in order.
+fn lk0d_defer_flags(req: &ConversationRequest) -> Vec<Option<bool>> {
+    nfdb_tools_json(req)
+        .iter()
+        .map(|t| t.get("defer_loading").and_then(|v| v.as_bool()))
+        .collect()
+}
+
+/// (a) The RED check: an admitted row must lower `ToolExposure::Deferred` to
+/// `defer_loading: true` on the withheld built-in's own entry, and change nothing
+/// else in `tools[]`.
+#[test]
+fn lk0d_a_admitted_row_lowers_deferred_exposure_on_a_static_tool() {
+    let withheld = nfdb_admitted(nfdb_req(lk0d_surface()));
+    let plain = nfdb_admitted(nfdb_req(lk0d_surface_all_immediate()));
+
+    // Derived from the encoder's own admitted output rather than hand-built: the
+    // ONE difference a withheld tool may make is the one key on `t1`.
+    let mut expected = nfdb_tools_json(&plain);
+    expected[1]["defer_loading"] = serde_json::json!(true);
+
+    assert_eq!(
+        nfdb_tools_json(&withheld),
+        expected,
+        "an admitted row must mark the withheld static tool `t1` with \
+         `defer_loading: true` and change nothing else in tools[] (R-1.5: the \
+         tool keeps its full declaration — the lowering withholds, it does not drop)"
+    );
+    assert_eq!(
+        lk0d_defer_flags(&withheld),
+        vec![None, Some(true), None, Some(true), None],
+        "[t0, t1(withheld), t2, DeferredToolPlaceholder, vendor] — the R-7 \
+         placeholder is KEPT (donor parity, R-7.4; the ruling in brief §5 is \
+         unmade, so the default applies) and the vendor entry stays non-deferred"
+    );
+}
+
+/// (b) THE LOAD-BEARING CHECK — byte identity. Nothing is withheld unless the row
+/// admits, so an un-admitted surface that contains a deferred tool, and an
+/// admitted surface with nothing withheld, both serialise with NO `defer_loading`
+/// key and stay byte-identical to HEAD. This is what protects the rest of the
+/// corpus (SPEC-W2 G-16b); it is also the guard the named mutant dies on.
+#[test]
+fn lk0d_b_byte_identity_when_nothing_is_withheld() {
+    // `build_messages_request`'s own output for this exact three-tool surface,
+    // byte-identical to the literal `nfdb_n2_unadmitted_row_is_byte_identical_to_head`
+    // pins from `50bccd2e` and re-verified green against THIS cut's pre-edit bytes.
+    // The literal is on-point because the pre-cut encoder never read `exposure`,
+    // so a deferred `t1` could not have altered it.
+    //
+    // That makes this a verbatim second copy of nfdb_n2's
+    // `HEAD_UNADMITTED_NO_BREAKPOINT` (above in this file). Kept as two copies on
+    // purpose: nfdb_n2 witnesses the un-admitted route with nothing withheld and
+    // this one witnesses it with a withheld tool, so a single shared const would
+    // let one edit silence both guards at once.
+    const HEAD_STATIC_REGION: &str = r#"{"model":"test-model","messages":[{"role":"user","content":[{"type":"text","text":"go","cache_control":{"type":"ephemeral"}}]}],"max_tokens":0,"tools":[{"name":"t0","description":"the t0 tool","input_schema":{"type":"object","properties":{}}},{"name":"t1","description":"the t1 tool","input_schema":{"type":"object","properties":{}}},{"name":"t2","description":"the t2 tool","input_schema":{"type":"object","properties":{}}}]}"#;
+
+    for (label, withheld, plain) in [
+        (
+            "un-admitted (supports_search_tool=false) + withheld t1",
+            nfdb_row_flag_off(nfdb_req(lk0d_surface())),
+            nfdb_row_flag_off(nfdb_req(lk0d_surface_all_immediate())),
+        ),
+        (
+            "no admission field at all + withheld t1",
+            nfdb_req(lk0d_surface()),
+            nfdb_req(lk0d_surface_all_immediate()),
+        ),
+    ] {
+        let wire = serde_json::to_string(&build_messages_request(&withheld)).unwrap();
+        assert_eq!(
+            wire, HEAD_STATIC_REGION,
+            "the un-admitted route must stay byte-identical to HEAD even when the \
+             surface marks a tool deferred ({label}); got {wire}"
+        );
+        assert_eq!(
+            wire,
+            serde_json::to_string(&build_messages_request(&plain)).unwrap(),
+            "a deferred exposure must be invisible on an un-admitted row ({label})"
+        );
+        assert_eq!(
+            lk0d_defer_flags(&withheld),
+            vec![None; 3],
+            "no `defer_loading` key may reach an un-admitted tools[] ({label})"
+        );
+    }
+
+    // The admitted row with NOTHING withheld: the static region keeps emitting no
+    // key at all, so it is byte-identical to pre-cut; only the placeholder (which
+    // apex-waj.36 already emitted) carries the marker.
+    let plain_admitted = nfdb_admitted(nfdb_req(lk0d_surface_all_immediate()));
+    assert_eq!(
+        lk0d_defer_flags(&plain_admitted),
+        vec![None, None, None, Some(true), None],
+        "an admitted row that withholds nothing must add no key to any static entry"
+    );
+
+    // The same admitted surface measured against HEAD's BYTES rather than against
+    // key absence — brief §4 check 2 names both surfaces, and all three `HEAD_*`
+    // literals in this file (nfdb_n2's two, plus the one above) pin un-admitted
+    // bodies. Strip the two entries admission itself appends — R-7's placeholder
+    // (`conversation/messages.rs:1569-1581`) and the apex-nfdb vendor member
+    // (`:1741-1774`) — out of the encoder's own admitted body and what is left of
+    // `tools[]` must be HEAD's static region verbatim. Derived from this encoder's
+    // output plus the literal above, so it is not a hand-built expectation.
+    let mut admitted_body = serde_json::to_value(build_messages_request(&plain_admitted)).unwrap();
+    let admitted_tools = admitted_body
+        .get_mut("tools")
+        .and_then(serde_json::Value::as_array_mut)
+        .expect("tools[] projected");
+    admitted_tools.retain(|t| {
+        t.get("name").and_then(serde_json::Value::as_str) != Some("DeferredToolPlaceholder")
+            && t.get("type").and_then(serde_json::Value::as_str) != Some(NFDB_SEARCH_TYPE)
+    });
+    let head_body: serde_json::Value = serde_json::from_str(HEAD_STATIC_REGION).unwrap();
+    assert_eq!(
+        serde_json::to_string(admitted_tools).unwrap(),
+        serde_json::to_string(&head_body["tools"]).unwrap(),
+        "the admitted row with nothing withheld must serialise the same static-region \
+         bytes as HEAD once the two appended entries are removed; got {admitted_tools:?}"
+    );
+}
+
+/// (c) R-1.6 donor divergence: `Some(false)` is NEVER emitted on a static entry.
+/// The field's own doc (`src/messages.rs:614-621`) records that emitting
+/// `"defer_loading": false` diverges from the donor, and the lowering is written
+/// as `(..).then_some(true)` so the `false` value is unrepresentable — this pins
+/// that across every admission state, including an un-withheld static region beside
+/// a withheld one.
+#[test]
+fn lk0d_c_no_entry_ever_carries_defer_loading_false() {
+    for (label, req) in [
+        (
+            "admitted + withheld",
+            nfdb_admitted(nfdb_req(lk0d_surface())),
+        ),
+        (
+            "admitted + nothing withheld",
+            nfdb_admitted(nfdb_req(lk0d_surface_all_immediate())),
+        ),
+        (
+            "un-admitted + withheld",
+            nfdb_row_flag_off(nfdb_req(lk0d_surface())),
+        ),
+        ("no admission field + withheld", nfdb_req(lk0d_surface())),
+    ] {
+        assert!(
+            !lk0d_defer_flags(&req).contains(&Some(false)),
+            "a `false` defer_loading on a tools[] entry is the R-1.6 donor \
+             divergence ({label}): {:?}",
+            lk0d_defer_flags(&req)
+        );
+    }
+}
+
+/// (d) SPEC-W2 G-18, pinned from OUR side. The live endpoint refuses an
+/// all-deferred `tools[]` with "At least one tool must have defer_loading=false.
+/// All tools cannot be deferred."
+/// (`~/hts-o-durable/captures/20261008T011235Z-vertex-native-search/N1-all-deferred`,
+/// HTTP 400). This test says out loud what the encoder does: it does NOT withhold
+/// the deferral when every static tool is deferred — it emits every static entry
+/// with `defer_loading: true`, and the admitted row escapes the 400 only because
+/// the apex-nfdb vendor append is the one non-deferred member in the array. The
+/// H-12 lint is observe-only in release (`xai-grok-sampler/src/client.rs:1845-1870`),
+/// so nothing here repairs such a body.
+#[test]
+fn lk0d_d_all_deferred_admitted_surface_emits_every_static_entry_deferred() {
+    let all_withheld = nfdb_admitted(nfdb_req(vec![
+        lk0d_withheld_tool("t0"),
+        lk0d_withheld_tool("t1"),
+        lk0d_withheld_tool("t2"),
+    ]));
+    assert_eq!(
+        lk0d_defer_flags(&all_withheld),
+        vec![Some(true), Some(true), Some(true), Some(true), None],
+        "the encoder lowers every withheld static tool and keeps exactly one \
+         non-deferred entry, the vendor declaration"
+    );
+
+    let mut body = serde_json::to_value(build_messages_request(&all_withheld)).unwrap();
+    assert!(
+        crate::conversation::outbound_lint::lint_outbound_request(
+            crate::conversation::projection::Boundary::Vertex,
+            &body,
+        )
+        .iter()
+        .all(|v| v.rule != "H-12"),
+        "the shipped body clears H-12 only via the vendor entry: {body}"
+    );
+
+    // Non-vacuity: drop that one member from OUR OWN body and the same body is
+    // the provider's 400. Without this leg the assertion above would pass for a
+    // body that could never trip the rule in the first place.
+    let tools = body
+        .get_mut("tools")
+        .and_then(serde_json::Value::as_array_mut)
+        .expect("tools[] projected");
+    tools.retain(|t| t.get("type").and_then(serde_json::Value::as_str) != Some(NFDB_SEARCH_TYPE));
+    let violations = crate::conversation::outbound_lint::lint_outbound_request(
+        crate::conversation::projection::Boundary::Vertex,
+        &body,
+    );
+    assert!(
+        violations.iter().any(|v| v.rule == "H-12"),
+        "with the vendor member removed the same body is all-deferred and H-12 \
+         must name it (G-18): {violations:?}"
+    );
+}
+
+/// (e) The R-7 placeholder and the apex-nfdb vendor append keep their positions
+/// when a real static entry starts carrying `defer_loading` — stated as equality
+/// against the same encoder over the all-immediate surface, so it is a position
+/// claim and not a hand-built expectation. The byte-offset leg of `nfdb_n4` stays
+/// on the all-immediate pair on purpose: a withheld entry inserts a key AHEAD of
+/// the R-6 marker and moves that offset by design, which is this cut's intended
+/// consequence, not an R-6 regression.
+#[test]
+fn lk0d_e_deferred_static_entries_do_not_move_the_placeholder_or_the_append() {
+    let withheld = nfdb_last_breakpoint(nfdb_admitted(nfdb_req(lk0d_surface())));
+    let plain = nfdb_last_breakpoint(nfdb_admitted(nfdb_req(lk0d_surface_all_immediate())));
+
+    assert_eq!(
+        lk0d_tool_names(&withheld),
+        lk0d_tool_names(&plain),
+        "withholding a static tool must not add, drop or reorder a tools[] entry"
+    );
+    assert_eq!(
+        nfdb_marker_indices(&nfdb_tools_json(&withheld)),
+        nfdb_marker_indices(&nfdb_tools_json(&plain)),
+        "the R-6 marker must stay pinned to the last STATIC client tool (index 2) \
+         and never migrate onto the withheld entry, the placeholder or the vendor \
+         member (`conversation/messages.rs:1556-1559` is the stamp site)"
+    );
+    assert_eq!(
+        lk0d_tool_names(&withheld),
+        vec![
+            "t0",
+            "t1",
+            "t2",
+            "DeferredToolPlaceholder",
+            NFDB_SEARCH_NAME,
+        ],
+        "static region, then the R-7 placeholder, then the vendor append (after the \
+         R-6 stamp site — see nfdb_n4)"
+    );
+}
+
+/// (f) The wire shape this cut makes newly reachable, pinned because nothing
+/// else in the repo exercises it. With the row key `tools_cache_breakpoint =
+/// "last"` the R-6 marker is stamped on the LAST static client tool
+/// (`conversation/messages.rs:1543-1561`, the write at `:1559`) — and when that
+/// very entry is withheld it now also carries `defer_loading: true` (`:1535`),
+/// so the two keys land on one `tools[]` object. Pre-cut the co-occurrence was
+/// unrepresentable: that field was hardcoded `None` there
+/// (`git show ef167848:…/conversation/messages.rs`, line 1525) and the only
+/// entries that carried the key sat after the stamp site.
+///
+/// THE PROVIDER REFUSES THIS BODY, so nothing here may be quoted as provider
+/// acceptance. `~/hts-o-durable/captures/20261008T011235Z-vertex-native-search/N2-cc-on-deferred`
+/// is HTTP 400 (`.status`) reading "Tool 'lookup_weather' cannot have both
+/// defer_loading=true and cache_control set. Tools with defer_loading cannot use
+/// prompt caching." (`.resp.raw`); in `.req.json` `lookup_weather` is the only
+/// `tools[]` member carrying both keys, while `lookup_shipping_eta` carries
+/// `defer_loading: true` alone and is not named. The 200 arms of
+/// `~/hts-o-durable/captures/20261008T130337Z-messages-defer-real-builtin` never
+/// show the pair either — `B.req.json` and `C.req.json`, 3 tools each,
+/// `defer_loading` on two, `cache_control` on none.
+///
+/// Why a refused shape is pinned anyway: the marker exists only on a row that
+/// opts in, and neither the bake nor this machine's local config opts in —
+/// `tools_cache_breakpoint` appears 0 times in
+/// `crates/codegen/xai-grok-models/default_models.json` and 0 times in this
+/// machine's `~/.grok/config.toml`, and the string resolves to
+/// `ToolCacheBreakpoint` only at
+/// `xai-grok-shell/src/agent/config.rs:6881-6895`. That is the full extent of
+/// what this file can exclude: a proxy-served row may set the same key
+/// (`xai-grok-shell/src/agent/config.rs:4572-4574`, `FieldSource::ProxyRow`), so
+/// the pair being unreachable is a deployment fact, not a code guarantee. No
+/// local check flags it either: `conversation/outbound_lint.rs` has no rule that
+/// reads `cache_control`, and its `tools[]` all-deferred rule reads
+/// `defer_loading` alone (`conversation/outbound_lint.rs:533-535`), while the
+/// lint gate is a debug-only panic
+/// (`xai-grok-sampler/src/client.rs:1845-1870`). Whether to suppress the marker
+/// on a withheld last tool, lint the pair, or rule it unreachable is booked as
+/// bead `apex-y6wu.1` — it is outside this cut's "THE CHANGE (nothing else)".
+/// Until that ruling lands, this test is the only witness that the pair is
+/// reachable from `Last`. The §6 harness capture must exercise it before row G's
+/// bake is banked as firing, exactly like the append's unproven shipped position
+/// (`conversation/messages.rs:1738-1740`).
+#[test]
+fn lk0d_f_the_r6_marker_and_defer_loading_can_land_on_one_static_entry() {
+    let withheld_last = nfdb_last_breakpoint(nfdb_admitted(nfdb_req(vec![
+        d2_tool("t0"),
+        d2_tool("t1"),
+        lk0d_withheld_tool("t2"),
+    ])));
+    let plain = nfdb_last_breakpoint(nfdb_admitted(nfdb_req(lk0d_surface_all_immediate())));
+
+    let tools = nfdb_tools_json(&withheld_last);
+    // Whole-object: derived from the same encoder over the all-immediate pair,
+    // so the ONE permitted difference is the key on the marked entry.
+    let mut expected = nfdb_tools_json(&plain);
+    expected[2]["defer_loading"] = serde_json::json!(true);
+
+    assert_eq!(
+        tools, expected,
+        "withholding the LAST static tool puts `defer_loading: true` on the very \
+         entry the R-6 marker sits on (index 2) and changes no other byte of \
+         tools[]. The pinned body is a PROVIDER-400 WITNESS, not endorsed bytes: \
+         the endpoint refuses `cache_control` + `defer_loading` on one entry \
+         (capture 20261008T011235Z-vertex-native-search/N2-cc-on-deferred; the \
+         suppress-or-lint ruling is booked as apex-y6wu.1): {tools:#?}"
+    );
+}
+
+use crate as k0_types;
+
+fn k0_no_plan_requests() -> Vec<(&'static str, k0_types::ConversationRequest)> {
+    use k0_types::{ConversationItem as Item, ConversationRequest, ToolSpec};
+    use serde_json::json;
+
+    let discovery = |raw| Item::Discovery {
+        item: k0_types::conversation::tool_search::ToolSearchItem::from_wire(raw)
+            .expect("valid discovery fixture"),
+    };
+    let server_call = || {
+        discovery(json!({
+            "type": "server_tool_use", "id": "srvtoolu_k0", "name": "tool_search_tool_regex",
+            "input": {"query": "lookup account"}
+        }))
+    };
+    let server_result = |references| {
+        discovery(json!({
+            "type": "tool_search_tool_result", "tool_use_id": "srvtoolu_k0",
+            "content": {"type": "tool_search_tool_search_result", "tool_references": references}
+        }))
+    };
+    let references = || {
+        json!([
+            {"type": "tool_reference", "tool_name": "lookup"},
+            {"type": "tool_reference", "tool_name": "read_account"}
+        ])
+    };
+    let responses_call = || {
+        discovery(json!({
+            "type": "tool_search_call", "id": "tsc_k0", "call_id": "call_k0",
+            "status": "completed", "execution": "client",
+            "arguments": {"query": "select:lookup,read_account", "limit": 2}
+        }))
+    };
+    let responses_output = || {
+        discovery(json!({
+            "type": "tool_search_output", "id": "tso_k0", "call_id": "call_k0",
+            "status": "completed", "execution": "client", "tools": [
+                {"type": "function", "name": "lookup", "description": "Lookup an account",
+                 "parameters": {"type": "object", "properties": {"query": {"type": "string"}}}},
+                {"type": "function", "name": "read_account", "description": "Read an account",
+                 "parameters": {"type": "object", "properties": {"id": {"type": "string"}}}}
+            ]
+        }))
+    };
+    let mut ordinary_call = Item::assistant("checking the account");
+    if let Item::Assistant(assistant) = &mut ordinary_call {
+        assistant.tool_calls.push(k0_types::ToolCall {
+            namespace: None,
+            id: "client_k0".into(),
+            name: "lookup".into(),
+            arguments: "{\"query\":\"account\"}".into(),
+        });
+    }
+    let shapes = vec![
+        (
+            "native-completed",
+            vec![server_call(), server_result(references())],
+        ),
+        ("native-pending", vec![server_call()]),
+        ("native-unpaired-result", vec![server_result(references())]),
+        (
+            "native-empty",
+            vec![server_call(), server_result(json!([]))],
+        ),
+        (
+            "native-error",
+            vec![
+                server_call(),
+                discovery(json!({
+                    "type": "tool_search_tool_result", "tool_use_id": "srvtoolu_k0",
+                    "content": {"type": "tool_search_tool_result_error", "error_code": "too_many_requests"}
+                })),
+            ],
+        ),
+        (
+            "native-unbacked",
+            vec![
+                server_call(),
+                server_result(json!([
+                    {"type": "tool_reference", "tool_name": "departed_account"}
+                ])),
+            ],
+        ),
+        (
+            "native-split",
+            vec![
+                server_call(),
+                ordinary_call.clone(),
+                Item::tool_result("client_k0", "account found"),
+                server_result(references()),
+            ],
+        ),
+        (
+            "native-pending-handoff",
+            vec![
+                server_call(),
+                ordinary_call.clone(),
+                Item::tool_result("client_k0", "account found"),
+            ],
+        ),
+        (
+            "responses-only-completed",
+            vec![responses_call(), responses_output()],
+        ),
+        ("responses-only-pending", vec![responses_call()]),
+        ("responses-only-unpaired-output", vec![responses_output()]),
+        (
+            "responses-only-empty",
+            vec![
+                responses_call(),
+                discovery(json!({
+                    "type": "tool_search_output", "call_id": "call_k0", "status": "completed",
+                    "execution": "client", "tools": []
+                })),
+            ],
+        ),
+        (
+            "responses-only-error",
+            vec![
+                responses_call(),
+                discovery(json!({
+                    "type": "tool_search_output", "call_id": "call_k0", "status": "error",
+                    "execution": "client", "tools": [], "error": "search unavailable"
+                })),
+            ],
+        ),
+        (
+            "responses-only-split",
+            vec![
+                responses_call(),
+                ordinary_call.clone(),
+                Item::tool_result("client_k0", "account found"),
+                responses_output(),
+            ],
+        ),
+        (
+            "mixed-families",
+            vec![
+                server_call(),
+                server_result(references()),
+                Item::assistant("search again"),
+                responses_call(),
+                responses_output(),
+            ],
+        ),
+        (
+            "no-discovery",
+            vec![
+                ordinary_call,
+                Item::tool_result("client_k0", "account found"),
+            ],
+        ),
+    ];
+    shapes
+        .into_iter()
+        .map(|(name, middle)| {
+            let mut items = vec![
+                Item::system("Use the account tools."),
+                Item::user("Find my account."),
+            ];
+            items.extend(middle);
+            items.push(Item::user("Continue with the account."));
+            let tools = [
+                "search_tool",
+                "tool_search_tool_regex",
+                "lookup",
+                "read_account",
+            ]
+            .into_iter()
+            .map(|name| ToolSpec {
+                name: name.into(),
+                description: Some(format!("{name} description")),
+                parameters: json!({"type": "object", "properties": {"query": {"type": "string"}}}),
+                exposure: k0_types::ToolExposure::default(),
+            })
+            .collect();
+            let mut request = ConversationRequest::from_items(items).with_tools(tools);
+            request.cache_ttl = Some("1h".into());
+            request.tool_cache_breakpoint = Some(k0_types::ToolCacheBreakpoint::Last);
+            (name, request)
+        })
+        .collect()
+}
+
+#[test]
+fn messages_no_plan_preserves_pin_body() {
+    let observed: Vec<_> = k0_no_plan_requests()
+        .into_iter()
+        .map(|(name, request)| {
+            let body = build_messages_request(&request);
+            (name, serde_json::to_string(&body).unwrap())
+        })
+        .collect();
+    // Frozen from bb3a3f50 production before any counterfactual.
+    let expected = [
+        (
+            "native-completed",
+            r###"{"model":"","messages":[{"role":"user","content":[{"type":"text","text":"Find my account.","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"tool_use","id":"srvtoolu_k0","name":"tool_search_tool_regex","input":{"query":"lookup account"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"srvtoolu_k0","content":[{"type":"tool_reference","tool_name":"lookup"},{"type":"tool_reference","tool_name":"read_account"}]},{"type":"text","text":"Continue with the account.","cache_control":{"type":"ephemeral"}}]}],"max_tokens":0,"system":[{"type":"text","text":"Use the account tools.","cache_control":{"type":"ephemeral","ttl":"1h"}}],"tools":[{"name":"search_tool","description":"search_tool description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"tool_search_tool_regex","description":"tool_search_tool_regex description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"lookup","description":"lookup description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"read_account","description":"read_account description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}},"cache_control":{"type":"ephemeral"}}]}"###,
+        ),
+        (
+            "native-pending",
+            r###"{"model":"","messages":[{"role":"user","content":[{"type":"text","text":"Find my account."}]},{"role":"user","content":[{"type":"text","text":"Continue with the account.","cache_control":{"type":"ephemeral"}}]}],"max_tokens":0,"system":[{"type":"text","text":"Use the account tools.","cache_control":{"type":"ephemeral","ttl":"1h"}}],"tools":[{"name":"search_tool","description":"search_tool description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"tool_search_tool_regex","description":"tool_search_tool_regex description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"lookup","description":"lookup description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"read_account","description":"read_account description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}},"cache_control":{"type":"ephemeral"}}]}"###,
+        ),
+        (
+            "native-unpaired-result",
+            r###"{"model":"","messages":[{"role":"user","content":[{"type":"text","text":"Find my account.","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"text","text":"[tool_search results] 2 tools"}]},{"role":"user","content":[{"type":"text","text":"Continue with the account.","cache_control":{"type":"ephemeral"}}]}],"max_tokens":0,"system":[{"type":"text","text":"Use the account tools.","cache_control":{"type":"ephemeral","ttl":"1h"}}],"tools":[{"name":"search_tool","description":"search_tool description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"tool_search_tool_regex","description":"tool_search_tool_regex description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"lookup","description":"lookup description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"read_account","description":"read_account description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}},"cache_control":{"type":"ephemeral"}}]}"###,
+        ),
+        (
+            "native-empty",
+            r###"{"model":"","messages":[{"role":"user","content":[{"type":"text","text":"Find my account.","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"text","text":"[tool_search results] 0 tools"}]},{"role":"user","content":[{"type":"text","text":"Continue with the account.","cache_control":{"type":"ephemeral"}}]}],"max_tokens":0,"system":[{"type":"text","text":"Use the account tools.","cache_control":{"type":"ephemeral","ttl":"1h"}}],"tools":[{"name":"search_tool","description":"search_tool description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"tool_search_tool_regex","description":"tool_search_tool_regex description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"lookup","description":"lookup description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"read_account","description":"read_account description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}},"cache_control":{"type":"ephemeral"}}]}"###,
+        ),
+        (
+            "native-error",
+            r###"{"model":"","messages":[{"role":"user","content":[{"type":"text","text":"Find my account.","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"text","text":"[tool_search results] 0 tools"}]},{"role":"user","content":[{"type":"text","text":"Continue with the account.","cache_control":{"type":"ephemeral"}}]}],"max_tokens":0,"system":[{"type":"text","text":"Use the account tools.","cache_control":{"type":"ephemeral","ttl":"1h"}}],"tools":[{"name":"search_tool","description":"search_tool description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"tool_search_tool_regex","description":"tool_search_tool_regex description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"lookup","description":"lookup description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"read_account","description":"read_account description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}},"cache_control":{"type":"ephemeral"}}]}"###,
+        ),
+        (
+            "native-unbacked",
+            r###"{"model":"","messages":[{"role":"user","content":[{"type":"text","text":"Find my account.","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"text","text":"[tool_search results] 1 tool"}]},{"role":"user","content":[{"type":"text","text":"Continue with the account.","cache_control":{"type":"ephemeral"}}]}],"max_tokens":0,"system":[{"type":"text","text":"Use the account tools.","cache_control":{"type":"ephemeral","ttl":"1h"}}],"tools":[{"name":"search_tool","description":"search_tool description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"tool_search_tool_regex","description":"tool_search_tool_regex description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"lookup","description":"lookup description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"read_account","description":"read_account description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}},"cache_control":{"type":"ephemeral"}}]}"###,
+        ),
+        (
+            "native-split",
+            r###"{"model":"","messages":[{"role":"user","content":[{"type":"text","text":"Find my account."}]},{"role":"assistant","content":[{"type":"text","text":"checking the account"},{"type":"tool_use","id":"client_k0","name":"lookup","input":{"query":"account"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"client_k0","content":"account found","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"text","text":"[tool_search results] 2 tools"}]},{"role":"user","content":[{"type":"text","text":"Continue with the account.","cache_control":{"type":"ephemeral"}}]}],"max_tokens":0,"system":[{"type":"text","text":"Use the account tools.","cache_control":{"type":"ephemeral","ttl":"1h"}}],"tools":[{"name":"search_tool","description":"search_tool description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"tool_search_tool_regex","description":"tool_search_tool_regex description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"lookup","description":"lookup description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"read_account","description":"read_account description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}},"cache_control":{"type":"ephemeral"}}]}"###,
+        ),
+        (
+            "native-pending-handoff",
+            r###"{"model":"","messages":[{"role":"user","content":[{"type":"text","text":"Find my account.","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"text","text":"checking the account"},{"type":"tool_use","id":"client_k0","name":"lookup","input":{"query":"account"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"client_k0","content":"account found"},{"type":"text","text":"Continue with the account.","cache_control":{"type":"ephemeral"}}]}],"max_tokens":0,"system":[{"type":"text","text":"Use the account tools.","cache_control":{"type":"ephemeral","ttl":"1h"}}],"tools":[{"name":"search_tool","description":"search_tool description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"tool_search_tool_regex","description":"tool_search_tool_regex description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"lookup","description":"lookup description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"read_account","description":"read_account description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}},"cache_control":{"type":"ephemeral"}}]}"###,
+        ),
+        (
+            "responses-only-completed",
+            r###"{"model":"","messages":[{"role":"user","content":[{"type":"text","text":"Find my account.","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"tool_use","id":"call_k0","name":"search_tool","input":{"query":"select:lookup,read_account","limit":2}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_k0","content":[{"type":"tool_reference","tool_name":"lookup"},{"type":"tool_reference","tool_name":"read_account"}]},{"type":"text","text":"Continue with the account.","cache_control":{"type":"ephemeral"}}]}],"max_tokens":0,"system":[{"type":"text","text":"Use the account tools.","cache_control":{"type":"ephemeral","ttl":"1h"}}],"tools":[{"name":"search_tool","description":"search_tool description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"tool_search_tool_regex","description":"tool_search_tool_regex description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"lookup","description":"lookup description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"read_account","description":"read_account description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}},"cache_control":{"type":"ephemeral"}}]}"###,
+        ),
+        (
+            "responses-only-pending",
+            r###"{"model":"","messages":[{"role":"user","content":[{"type":"text","text":"Find my account."}]},{"role":"user","content":[{"type":"text","text":"Continue with the account.","cache_control":{"type":"ephemeral"}}]}],"max_tokens":0,"system":[{"type":"text","text":"Use the account tools.","cache_control":{"type":"ephemeral","ttl":"1h"}}],"tools":[{"name":"search_tool","description":"search_tool description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"tool_search_tool_regex","description":"tool_search_tool_regex description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"lookup","description":"lookup description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"read_account","description":"read_account description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}},"cache_control":{"type":"ephemeral"}}]}"###,
+        ),
+        (
+            "responses-only-unpaired-output",
+            r###"{"model":"","messages":[{"role":"user","content":[{"type":"text","text":"Find my account.","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"text","text":"[tool_search results] 2 tools"}]},{"role":"user","content":[{"type":"text","text":"Continue with the account.","cache_control":{"type":"ephemeral"}}]}],"max_tokens":0,"system":[{"type":"text","text":"Use the account tools.","cache_control":{"type":"ephemeral","ttl":"1h"}}],"tools":[{"name":"search_tool","description":"search_tool description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"tool_search_tool_regex","description":"tool_search_tool_regex description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"lookup","description":"lookup description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"read_account","description":"read_account description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}},"cache_control":{"type":"ephemeral"}}]}"###,
+        ),
+        (
+            "responses-only-empty",
+            r###"{"model":"","messages":[{"role":"user","content":[{"type":"text","text":"Find my account.","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"text","text":"[tool_search results] 0 tools"}]},{"role":"user","content":[{"type":"text","text":"Continue with the account.","cache_control":{"type":"ephemeral"}}]}],"max_tokens":0,"system":[{"type":"text","text":"Use the account tools.","cache_control":{"type":"ephemeral","ttl":"1h"}}],"tools":[{"name":"search_tool","description":"search_tool description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"tool_search_tool_regex","description":"tool_search_tool_regex description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"lookup","description":"lookup description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"read_account","description":"read_account description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}},"cache_control":{"type":"ephemeral"}}]}"###,
+        ),
+        (
+            "responses-only-error",
+            r###"{"model":"","messages":[{"role":"user","content":[{"type":"text","text":"Find my account.","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"text","text":"[tool_search results] 0 tools"}]},{"role":"user","content":[{"type":"text","text":"Continue with the account.","cache_control":{"type":"ephemeral"}}]}],"max_tokens":0,"system":[{"type":"text","text":"Use the account tools.","cache_control":{"type":"ephemeral","ttl":"1h"}}],"tools":[{"name":"search_tool","description":"search_tool description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"tool_search_tool_regex","description":"tool_search_tool_regex description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"lookup","description":"lookup description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"read_account","description":"read_account description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}},"cache_control":{"type":"ephemeral"}}]}"###,
+        ),
+        (
+            "responses-only-split",
+            r###"{"model":"","messages":[{"role":"user","content":[{"type":"text","text":"Find my account."}]},{"role":"assistant","content":[{"type":"text","text":"checking the account"},{"type":"tool_use","id":"client_k0","name":"lookup","input":{"query":"account"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"client_k0","content":"account found","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"text","text":"[tool_search results] 2 tools"}]},{"role":"user","content":[{"type":"text","text":"Continue with the account.","cache_control":{"type":"ephemeral"}}]}],"max_tokens":0,"system":[{"type":"text","text":"Use the account tools.","cache_control":{"type":"ephemeral","ttl":"1h"}}],"tools":[{"name":"search_tool","description":"search_tool description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"tool_search_tool_regex","description":"tool_search_tool_regex description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"lookup","description":"lookup description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"read_account","description":"read_account description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}},"cache_control":{"type":"ephemeral"}}]}"###,
+        ),
+        (
+            "mixed-families",
+            r###"{"model":"","messages":[{"role":"user","content":[{"type":"text","text":"Find my account."}]},{"role":"assistant","content":[{"type":"tool_use","id":"srvtoolu_k0","name":"tool_search_tool_regex","input":{"query":"lookup account"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"srvtoolu_k0","content":[{"type":"tool_reference","tool_name":"lookup"},{"type":"tool_reference","tool_name":"read_account"}],"cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"text","text":"search again"},{"type":"tool_use","id":"call_k0","name":"search_tool","input":{"query":"select:lookup,read_account","limit":2}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_k0","content":[{"type":"tool_reference","tool_name":"lookup"},{"type":"tool_reference","tool_name":"read_account"}]},{"type":"text","text":"Continue with the account.","cache_control":{"type":"ephemeral"}}]}],"max_tokens":0,"system":[{"type":"text","text":"Use the account tools.","cache_control":{"type":"ephemeral","ttl":"1h"}}],"tools":[{"name":"search_tool","description":"search_tool description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"tool_search_tool_regex","description":"tool_search_tool_regex description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"lookup","description":"lookup description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"read_account","description":"read_account description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}},"cache_control":{"type":"ephemeral"}}]}"###,
+        ),
+        (
+            "no-discovery",
+            r###"{"model":"","messages":[{"role":"user","content":[{"type":"text","text":"Find my account.","cache_control":{"type":"ephemeral"}}]},{"role":"assistant","content":[{"type":"text","text":"checking the account"},{"type":"tool_use","id":"client_k0","name":"lookup","input":{"query":"account"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"client_k0","content":"account found"},{"type":"text","text":"Continue with the account.","cache_control":{"type":"ephemeral"}}]}],"max_tokens":0,"system":[{"type":"text","text":"Use the account tools.","cache_control":{"type":"ephemeral","ttl":"1h"}}],"tools":[{"name":"search_tool","description":"search_tool description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"tool_search_tool_regex","description":"tool_search_tool_regex description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"lookup","description":"lookup description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}},{"name":"read_account","description":"read_account description","input_schema":{"type":"object","properties":{"query":{"type":"string"}}},"cache_control":{"type":"ephemeral"}}]}"###,
+        ),
+    ];
+    assert_eq!(observed.len(), expected.len());
+    for ((name, body), (expected_name, expected_body)) in observed.iter().zip(expected) {
+        assert_eq!(*name, expected_name);
+        assert_eq!(body, expected_body, "K0 T parent lowering parity: {name}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(body).unwrap(),
+            serde_json::from_str::<serde_json::Value>(expected_body).unwrap()
+        );
+    }
+}
+
+#[test]
+fn messages_ordinary_orphan_cleanup_unchanged() {
+    let mut assistant = ConversationItem::assistant("surviving assistant text");
+    if let ConversationItem::Assistant(item) = &mut assistant {
+        item.tool_calls.push(mk_call("unanswered-client"));
+    }
+    for orphan in [
+        vec![assistant],
+        vec![ConversationItem::tool_result(
+            "unmatched-client",
+            "orphan result",
+        )],
+    ] {
+        let mut items = vec![ConversationItem::user("surviving user text")];
+        let has_assistant = matches!(orphan[0], ConversationItem::Assistant(_));
+        items.extend(orphan);
+        items.push(ConversationItem::user("continue"));
+        let mut request = ConversationRequest::from_items(items).with_model("test-model");
+        request.max_output_tokens = Some(4096);
+        let body = build_messages_request(&request);
+        let encoded = crate::request_validation::validate_and_encode_messages_request(&body)
+            .expect("K0 repaired ordinary history must still encode");
+        let mut expected_items = vec![ConversationItem::user("surviving user text")];
+        if has_assistant {
+            expected_items.push(ConversationItem::assistant("surviving assistant text"));
+        }
+        expected_items.push(ConversationItem::user("continue"));
+        let mut expected_request =
+            ConversationRequest::from_items(expected_items).with_model("test-model");
+        expected_request.max_output_tokens = Some(4096);
+        let expected = build_messages_request(&expected_request);
+        assert_eq!(
+            serde_json::to_value(&body).unwrap(),
+            serde_json::to_value(&expected).unwrap(),
+            "K0 ordinary cleanup preserves all surviving text and removes only orphan blocks"
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(encoded.as_bytes()).unwrap(),
+            serde_json::to_value(&body).unwrap()
+        );
+    }
+}
+
+#[test]
+fn messages_surviving_duplicate_client_result_rejected() {
+    let call = ConversationItem::assistant_tool_calls(vec![mk_call("client-duplicate")]);
+    let result = ConversationItem::tool_result("client-duplicate", "first result");
+    let mut legal = ConversationRequest::from_items(vec![
+        ConversationItem::user("run the client tool"),
+        call,
+        result,
+    ])
+    .with_model("test-model");
+    legal.max_output_tokens = Some(4096);
+    let legal_body = build_messages_request(&legal);
+    crate::request_validation::validate_and_encode_messages_request(&legal_body)
+        .expect("K0 legal client pair must encode");
+    let mut duplicate = legal.clone();
+    duplicate.items.push(ConversationItem::tool_result(
+        "client-duplicate",
+        "second result",
+    ));
+    let body = build_messages_request(&duplicate);
+    let actual = serde_json::to_value(&body).unwrap();
+    let mut expected = serde_json::to_value(&legal_body).unwrap();
+    expected["messages"][2]["content"] = serde_json::json!([
+        {"type":"tool_result","tool_use_id":"client-duplicate","content":"first result"},
+        {"type":"tool_result","tool_use_id":"client-duplicate","content":"second result","cache_control":{"type":"ephemeral"}}
+    ]);
+    assert_eq!(
+        actual, expected,
+        "K0 duplicate client result survives set-based cleanup"
+    );
+    assert!(
+        matches!(
+            crate::request_validation::validate_and_encode_messages_request(&body),
+            Err(crate::request_validation::RequestValidationError::UnpairedToolResult { id }) if id == "client-duplicate"
+        ),
+        "K0 surviving duplicate client result must fail final pairing"
+    );
+}
+
+fn uk0d_server_discovery(names: &[&str]) -> Vec<ConversationItem> {
+    [
+        serde_json::json!({
+            "type": "server_tool_use", "id": "srvtoolu_uk0d",
+            "name": "tool_search_tool_bm25", "input": {"query": "server schema"},
+            "status": "completed"
+        }),
+        serde_json::json!({
+            "type": "tool_search_tool_result", "tool_use_id": "srvtoolu_uk0d",
+            "content": {"type": "tool_search_tool_search_result", "tool_references":
+                names.iter().map(|name| serde_json::json!({
+                    "type": "tool_reference", "tool_name": name
+                })).collect::<Vec<_>>()},
+            "status": "completed"
+        }),
+    ]
+    .into_iter()
+    .map(|raw| ConversationItem::Discovery {
+        item: ToolSearchItem::from_wire(raw).unwrap(),
+    })
+    .collect()
+}
+
+#[test]
+fn messages_inactive_server_search_replays_complete_v2_with_vendor_ids() {
+    let search_id = "srvtoolu_vrtx_f5";
+    let native = [
+        serde_json::json!({"type":"server_tool_use","id":search_id,"name":"tool_search_tool_bm25","input":{"query":"probe cluster","limit":5}}),
+        serde_json::json!({"type":"tool_search_tool_result","tool_use_id":search_id,"content":{"type":"tool_search_tool_search_result","tool_references":[{"type":"tool_reference","tool_name":"refprobe__cluster_probe"}]}}),
+    ];
+    let mut items = vec![ConversationItem::user("Find the cluster capability")];
+    items.extend(native.into_iter().map(|raw| ConversationItem::Discovery {
+        item: ToolSearchItem::from_wire(raw).unwrap(),
+    }));
+    items.extend([
+        ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
+            id: "toolu_f5".into(),
+            name: "refprobe__cluster_probe".into(),
+            arguments: "{\"cluster\":\"vsim\",\"command\":\"version\"}".into(),
+        }]),
+        ConversationItem::tool_result("toolu_f5", "probe ok: cluster=vsim command=version"),
+        ConversationItem::user("Use the discovered capability again"),
+    ]);
+    let mut tool = d2_tool("refprobe__cluster_probe");
+    tool.exposure = ToolExposure::Deferred;
+    let mut request = ConversationRequest::from_items(items)
+        .with_model("claude-opus-5.5")
+        .with_tools(vec![tool.clone()])
+        .with_max_output_tokens(4096);
+    request.search_admission = Some(SearchAdmission::for_row(true, &request.tools));
+    let body = build_messages_request(&request);
+    let encoded = crate::request_validation::validate_and_encode_messages_request(&body).unwrap();
+    let wire: serde_json::Value = serde_json::from_slice(encoded.as_bytes()).unwrap();
+    assert_eq!(
+        wire["messages"][1]["content"],
+        serde_json::json!([
+            {"type":"tool_use","id":search_id,"name":"tool_search_tool_bm25","input":{"query":"probe cluster","limit":5}}
+        ])
+    );
+    assert_eq!(
+        wire["messages"][2]["content"],
+        serde_json::json!([
+            {"type":"tool_result","tool_use_id":search_id,"content":[{"type":"tool_reference","tool_name":"refprobe__cluster_probe"}],"cache_control":{"type":"ephemeral"}}
+        ])
+    );
+    assert_eq!(wire["tools"][0]["input_schema"], tool.parameters);
+    assert_eq!(wire["tools"][0]["defer_loading"], true);
+    assert_eq!(
+        wire["tools"].as_array().unwrap().last().unwrap()["type"],
+        "tool_search_tool_bm25_20251119"
+    );
+    assert!(
+        !wire["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|message| message["content"].as_array().unwrap())
+            .any(|block| ["server_tool_use", "tool_search_tool_result"]
+                .contains(&block["type"].as_str().unwrap_or_default()))
+    );
+    let mut half_rewrite = wire;
+    half_rewrite["messages"][1]["content"][0]["type"] = "server_tool_use".into();
+    let half_rewrite: crate::messages::MessagesRequest =
+        serde_json::from_value(half_rewrite).unwrap();
+    assert!(
+        crate::request_validation::validate_and_encode_messages_request(&half_rewrite).is_err(),
+        "a raw server call must not be paired with a client result"
+    );
+}
+
+fn uk0d_history(
+    definitions: Vec<serde_json::Value>,
+    server_names: &[&str],
+) -> Vec<ConversationItem> {
+    let (call, output) = d2_client_pair("call_uk0d", definitions);
+    let mut history = vec![
+        ConversationItem::system("UK0D system"),
+        ConversationItem::user("Find records"),
+        ConversationItem::Discovery { item: call },
+        ConversationItem::Discovery { item: output },
+    ];
+    if !server_names.is_empty() {
+        history.extend(uk0d_server_discovery(server_names));
+    }
+    history.extend([
+        ConversationItem::assistant("Discovery complete"),
+        ConversationItem::user("Continue"),
+    ]);
+    history
+}
+
+fn uk0d_definition() -> serde_json::Value {
+    d2_def(
+        "historic__lookup",
+        serde_json::json!({
+            "type": "object", "properties": {
+                "query": {"type": "string"}, "limit": {"type": "integer", "minimum": 1}
+            }, "required": ["query"], "additionalProperties": false
+        }),
+    )
+}
+
+fn uk0d_request(items: Vec<ConversationItem>, tools: Vec<ToolSpec>) -> ConversationRequest {
+    let mut request = ConversationRequest::from_items(items)
+        .with_model("uk0d-generic")
+        .with_req_id("ordinary-request-not-title")
+        .with_conv_id("ordinary-conversation")
+        .with_max_output_tokens(1024)
+        .with_tools(tools);
+    request.cache_ttl = Some("1h".into());
+    request.tool_cache_breakpoint = Some(ToolCacheBreakpoint::Last);
+    request
+}
+
+fn uk0d_encode(request: &ConversationRequest) -> (serde_json::Value, String) {
+    let before = format!("{request:?}");
+    let body = build_messages_request(request);
+    let encoded = crate::request_validation::validate_and_encode_messages_request(&body).unwrap();
+    let repeated = crate::request_validation::validate_and_encode_messages_request(
+        &build_messages_request(request),
+    )
+    .unwrap();
+    assert_eq!(encoded.as_bytes(), repeated.as_bytes());
+    assert_eq!(
+        format!("{request:?}"),
+        before,
+        "encoding must not mutate input IR"
+    );
+    (
+        serde_json::from_slice(encoded.as_bytes()).unwrap(),
+        String::from_utf8(encoded.as_bytes().to_vec()).unwrap(),
+    )
+}
+
+fn uk0d_assert_messages_invariants(body: &serde_json::Value) {
+    let violations = crate::conversation::outbound_lint::lint_outbound_request(
+        crate::conversation::projection::Boundary::Vertex,
+        body,
+    );
+    assert!(
+        violations
+            .iter()
+            .all(|violation| !matches!(violation.rule, "H-11" | "H-12")),
+        "Messages-boundary reference/deferred invariants: {violations:?}"
+    );
+    assert!(body.get("tools").is_none_or(|tools| {
+        let tools = tools.as_array().unwrap();
+        tools.is_empty()
+            || tools
+                .iter()
+                .any(|tool| tool.get("defer_loading") != Some(&serde_json::json!(true)))
+    }));
+}
+
+#[test]
+fn uk0d_no_surface_history_uses_summary_only_replay() {
+    use crate::SearchAdmission;
+    let client = uk0d_history(vec![uk0d_definition()], &[]);
+    let backed = uk0d_history(vec![uk0d_definition()], &["historic__lookup"]);
+    let mut mixed = backed.clone();
+    let at = mixed.len() - 1;
+    mixed.splice(
+        at..at,
+        [
+            ConversationItem::assistant_tool_calls(vec![mk_call("call_uk0d_ordinary")]),
+            ConversationItem::tool_result("call_uk0d_ordinary", "ordinary result survives"),
+        ],
+    );
+    let namespaces = uk0d_history(
+        ["north", "south"]
+            .into_iter()
+            .map(|namespace| {
+                serde_json::json!({
+                    "type": "namespace", "name": namespace,
+                    "tools": [d2_def("lookup", serde_json::json!({
+                        "type": "object", "properties": {"query": {"type": "string"}},
+                        "required": ["query"], "additionalProperties": false
+                    }))]
+                })
+            })
+            .collect(),
+        &["north__lookup", "south__lookup"],
+    );
+    let mut server_only = vec![
+        ConversationItem::system("UK0D system"),
+        ConversationItem::user("Find records"),
+    ];
+    server_only.extend(uk0d_server_discovery(&["historic__lookup"]));
+    server_only.extend([
+        ConversationItem::assistant("Discovery complete"),
+        ConversationItem::user("Continue"),
+    ]);
+    let no_discovery = server_only
+        .iter()
+        .filter(|item| item.discovery().is_none())
+        .cloned()
+        .collect();
+    let mut bounded = client.clone();
+    bounded[2] = ConversationItem::Discovery {
+        item: ToolSearchItem::from_wire(serde_json::json!({
+            "type": "tool_search_call", "id": "tsc_call_uk0d", "call_id": "call_uk0d",
+            "execution": "client", "status": "completed",
+            "arguments": {"query": "long query ".repeat(1000)}
+        }))
+        .unwrap(),
+    };
+    let cases = vec![
+        ("client", client, None),
+        ("server-backed-by-output", backed.clone(), None),
+        ("mixed-with-ordinary-pair", mixed, None),
+        ("qualified-namespaces", namespaces, None),
+        ("server-pair-without-definitions", server_only, None),
+        ("no-discovery", no_discovery, None),
+        ("bounded-query", bounded, None),
+        (
+            "F1-skipped-mcp-member",
+            backed.clone(),
+            Some(vec!["mcp_toolset".into()]),
+        ),
+        (
+            "F1-unknown-member",
+            backed,
+            Some(vec!["unknown_uk0d_member".into()]),
+        ),
+    ];
+    for (case, history, server_tools) in cases {
+        for admission in [
+            None,
+            Some(SearchAdmission {
+                supports_search_tool: false,
+                has_searchable_tools: false,
+            }),
+            Some(SearchAdmission {
+                supports_search_tool: true,
+                has_searchable_tools: false,
+            }),
+        ] {
+            let mut request = uk0d_request(history.clone(), Vec::new());
+            request.search_admission = admission;
+            request.server_tools = server_tools.clone();
+            let (actual, raw) = uk0d_encode(&request);
+            assert!(
+                actual.get("tools").is_none(),
+                "UK0D no current surface must omit /tools: {case}, {admission:?}: {raw}"
+            );
+            let expected_summaries: Vec<_> = history
+                .iter()
+                .filter_map(ConversationItem::discovery)
+                .map(ToolSearchItem::text_summary)
+                .collect();
+            let mut textual = request.clone();
+            textual.items = history
+                .iter()
+                .map(|item| match item {
+                    ConversationItem::Discovery { item } => {
+                        ConversationItem::assistant(item.text_summary())
+                    }
+                    other => other.clone(),
+                })
+                .collect();
+            let (expected, expected_raw) = uk0d_encode(&textual);
+            assert_eq!(
+                actual, expected,
+                "one ordered bounded summary per retained Discovery: {case}"
+            );
+            assert_eq!(raw, expected_raw, "full encoded summary-only body: {case}");
+            let blocks: Vec<_> = actual["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|message| message["content"].as_array().unwrap())
+                .collect();
+            let summaries: Vec<_> = blocks
+                .iter()
+                .filter_map(|block| block["text"].as_str())
+                .filter(|text| text.starts_with("[tool_search"))
+                .collect();
+            assert_eq!(
+                summaries, expected_summaries,
+                "summary order and query survival: {case}"
+            );
+            for block in &blocks {
+                if block["type"] == "tool_use" {
+                    assert_eq!(
+                        block["id"], "call_uk0d_ordinary",
+                        "no active Discovery call: {case}"
+                    );
+                }
+                if block["type"] == "tool_result" {
+                    assert_eq!(
+                        block["tool_use_id"], "call_uk0d_ordinary",
+                        "no active Discovery output: {case}"
+                    );
+                }
+                assert_ne!(block["type"], "tool_reference");
+            }
+            if case == "mixed-with-ordinary-pair" {
+                assert!(blocks.iter().any(
+                    |block| block["type"] == "tool_use" && block["id"] == "call_uk0d_ordinary"
+                ));
+                assert!(blocks.iter().any(|block| block["type"] == "tool_result"
+                    && block["content"] == "ordinary result survives"));
+            }
+            if case == "server-pair-without-definitions" {
+                assert_eq!(
+                    summaries,
+                    [
+                        "[tool_search] \"server schema\"",
+                        "[tool_search results] 1 tool"
+                    ]
+                );
+            }
+            uk0d_assert_messages_invariants(&actual);
+        }
+    }
+}
+
+#[test]
+fn uk0d_tool_bearing_requests_preserve_deferred_contract() {
+    use crate::SearchAdmission;
+    use serde_json::json;
+    let admitted = Some(SearchAdmission {
+        supports_search_tool: true,
+        has_searchable_tools: true,
+    });
+    let unadmitted = Some(SearchAdmission {
+        supports_search_tool: false,
+        has_searchable_tools: true,
+    });
+    let mut withheld_z = d2_tool("base_z");
+    withheld_z.exposure = ToolExposure::Deferred;
+    let mut withheld_a = d2_tool("base_a");
+    withheld_a.exposure = ToolExposure::Deferred;
+    let eager_z = json!({"name":"base_z","description":"the base_z tool","input_schema":{"type":"object","properties":{}}});
+    let eager_a = json!({"name":"base_a","description":"the base_a tool","input_schema":{"type":"object","properties":{}},"cache_control":{"type":"ephemeral"}});
+    let mut cached_z = eager_z.clone();
+    cached_z["cache_control"] = json!({"type":"ephemeral"});
+    let mut deferred_z = eager_z.clone();
+    deferred_z["defer_loading"] = json!(true);
+    let mut deferred_a = eager_a.clone();
+    deferred_a["defer_loading"] = json!(true);
+    let placeholder = json!({
+        "name":"DeferredToolPlaceholder",
+        "description":"Reserved placeholder that keeps deferred tool loading active; never call this tool.",
+        "input_schema":{"type":"object","properties":{}},"defer_loading":true
+    });
+    let historical = json!({
+        "name":"historic__lookup","description":"look things up with historic__lookup",
+        "input_schema":{"type":"object","properties":{
+            "query":{"type":"string"},"limit":{"type":"integer","minimum":1}
+        },"required":["query"],"additionalProperties":false},"defer_loading":true
+    });
+    let bm25 = json!({"type":"tool_search_tool_bm25_20251119","name":"tool_search_tool_bm25"});
+    let web_fetch = json!({"type":"web_fetch_20260309","name":"web_fetch"});
+    let cases = vec![
+        (
+            "admitted-all-deferred",
+            vec![withheld_z.clone(), withheld_a.clone()],
+            admitted,
+            None,
+            vec![
+                deferred_z,
+                deferred_a.clone(),
+                placeholder.clone(),
+                historical.clone(),
+                bm25.clone(),
+            ],
+        ),
+        (
+            "admitted-mixed",
+            vec![d2_tool("base_z"), withheld_a.clone()],
+            admitted,
+            None,
+            vec![
+                eager_z.clone(),
+                deferred_a,
+                placeholder.clone(),
+                historical.clone(),
+                bm25.clone(),
+            ],
+        ),
+        (
+            "false-admission-clients",
+            vec![withheld_z.clone(), withheld_a.clone()],
+            unadmitted,
+            None,
+            vec![eager_z.clone(), eager_a.clone(), historical.clone()],
+        ),
+        (
+            "absent-admission-clients",
+            vec![withheld_z, withheld_a],
+            None,
+            None,
+            vec![eager_z, eager_a, historical.clone()],
+        ),
+        (
+            "carrier-absent-preset",
+            vec![d2_tool("base_z")],
+            admitted,
+            None,
+            vec![
+                cached_z.clone(),
+                placeholder.clone(),
+                historical.clone(),
+                bm25.clone(),
+            ],
+        ),
+        (
+            "server-only",
+            Vec::new(),
+            unadmitted,
+            Some(vec!["web_fetch_20260309".into()]),
+            vec![historical.clone(), web_fetch.clone()],
+        ),
+        (
+            "server-emission-skips",
+            Vec::new(),
+            unadmitted,
+            Some(vec![
+                "unknown_uk0d_member".into(),
+                "mcp_toolset".into(),
+                "web_fetch_20260309".into(),
+            ]),
+            vec![historical.clone(), web_fetch],
+        ),
+        (
+            "preserved-admission-empty-static",
+            Vec::new(),
+            admitted,
+            None,
+            vec![placeholder.clone(), historical.clone(), bm25.clone()],
+        ),
+        (
+            "explicit-bm25-not-duplicated",
+            vec![d2_tool("base_z")],
+            admitted,
+            Some(vec!["tool_search_tool_bm25_20251119".into()]),
+            vec![cached_z, placeholder, historical, bm25],
+        ),
+    ];
+    // These complete expected bodies are independent of the D2 builder.
+    let messages = json!([
+        {"role":"user","content":[{"type":"text","text":"Find records"}]},
+        {"role":"assistant","content":[
+            {"type":"text","text":"[tool_search] \"shipping ETA by order ID\""},
+            {"type":"text","text":"[tool_search results] 1 tool"},
+            {"type":"tool_use","id":"srvtoolu_uk0d","name":"tool_search_tool_bm25","input":{"query":"server schema"}}
+        ]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"srvtoolu_uk0d",
+            "content":[{"type":"tool_reference","tool_name":"historic__lookup"}],"cache_control":{"type":"ephemeral"}}]},
+        {"role":"assistant","content":[{"type":"text","text":"Discovery complete"}]},
+        {"role":"user","content":[{"type":"text","text":"Continue","cache_control":{"type":"ephemeral"}}]}
+    ]);
+    for (case, tools, admission, server_tools, expected_tools) in cases {
+        let mut request = uk0d_request(
+            uk0d_history(vec![uk0d_definition()], &["historic__lookup"]),
+            tools,
+        );
+        request.search_admission = admission;
+        request.server_tools = server_tools;
+        let (actual, raw) = uk0d_encode(&request);
+        let expected = json!({
+            "model":"uk0d-generic", "messages":messages, "max_tokens":1024,
+            "system":[{"type":"text","text":"UK0D system","cache_control":{"type":"ephemeral","ttl":"1h"}}],
+            "tools":expected_tools
+        });
+        assert_eq!(
+            actual, expected,
+            "UK0D full tool-bearing parent body: {case}"
+        );
+        let expected: crate::messages::MessagesRequest = serde_json::from_value(expected).unwrap();
+        assert_eq!(
+            raw,
+            serde_json::to_string(&expected).unwrap(),
+            "encoded parent bytes: {case}"
+        );
+        assert_eq!(request.search_admission, admission);
+        uk0d_assert_messages_invariants(&actual);
+    }
+    let request = uk0d_request(
+        vec![
+            ConversationItem::system("UK0D system"),
+            ConversationItem::user("Find records"),
+            ConversationItem::assistant("Discovery complete"),
+            ConversationItem::user("Continue"),
+        ],
+        Vec::new(),
+    );
+    let (actual, raw) = uk0d_encode(&request);
+    let expected = json!({
+        "model":"uk0d-generic", "max_tokens":1024,
+        "system":[{"type":"text","text":"UK0D system","cache_control":{"type":"ephemeral","ttl":"1h"}}],
+        "messages":[
+            {"role":"user","content":[{"type":"text","text":"Find records","cache_control":{"type":"ephemeral"}}]},
+            {"role":"assistant","content":[{"type":"text","text":"Discovery complete"}]},
+            {"role":"user","content":[{"type":"text","text":"Continue","cache_control":{"type":"ephemeral"}}]}
+        ]
+    });
+    assert_eq!(actual, expected, "no-Discovery title stays byte-identical");
+    let expected: crate::messages::MessagesRequest = serde_json::from_value(expected).unwrap();
+    assert_eq!(raw, serde_json::to_string(&expected).unwrap());
+    uk0d_assert_messages_invariants(&actual);
+}
+
+use super::native_search_history as k2_native;
+use super::projection as k2_projection;
+
+struct K2MessagesFixture {
+    request: ConversationRequest,
+    record: k2_native::NativeSearchHistoryV1,
+    source: k2_native::NativeSource,
+    ledger: k2_native::NativeLedger,
+    identity: k2_native::NativeIdentityExtension,
+    blobs: std::collections::BTreeMap<String, std::sync::Arc<[u8]>>,
+    domain: k2_projection::NativeReplayDomain,
+}
+
+fn k2_put(
+    blobs: &mut std::collections::BTreeMap<String, std::sync::Arc<[u8]>>,
+    kind: &str,
+    value: serde_json::Value,
+) -> k2_native::NativeBlobRef {
+    let bytes = serde_json::to_vec(&value).unwrap();
+    let reference = k2_native::NativeBlobRef {
+        kind: kind.into(),
+        byte_len: bytes.len() as u64,
+        digest: k2_projection::native_content_digest(&bytes),
+    };
+    blobs.insert(reference.digest.clone(), bytes.into());
+    reference
+}
+
+fn k2_messages_fixture(call: serde_json::Value, result: serde_json::Value) -> K2MessagesFixture {
+    use k2_native::*;
+    use serde_json::json;
+    let tools = vec![ToolSpec {
+        name: "alpha__lookup".into(),
+        description: Some("Exact native backing".into()),
+        parameters: json!({"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}),
+        exposure: ToolExposure::Deferred,
+    }];
+    let schema_bytes: std::sync::Arc<[u8]> =
+        serde_json::to_vec(&tools[0].parameters).unwrap().into();
+    let current = NativeEligibleInputs::checked(
+        vec![
+            NativeEligibleEntry::checked(
+                0,
+                NativeNamespaceKind::Mcp,
+                "alpha".into(),
+                "lookup".into(),
+                tools[0].clone(),
+                schema_bytes.clone(),
+                k2_projection::native_content_digest(&schema_bytes),
+            )
+            .unwrap(),
+        ],
+        1,
+    )
+    .unwrap();
+    let raw = [call, result];
+    let items = vec![
+        ConversationItem::user("Find exact records"),
+        ConversationItem::Discovery {
+            item: super::tool_search::ToolSearchItem::from_wire(raw[0].clone()).unwrap(),
+        },
+        ConversationItem::assistant("between native blocks"),
+        ConversationItem::Discovery {
+            item: super::tool_search::ToolSearchItem::from_wire(raw[1].clone()).unwrap(),
+        },
+        ConversationItem::user("Continue with records"),
+    ];
+    let request = ConversationRequest {
+        items,
+        model: Some("k2-native".into()),
+        max_output_tokens: Some(1024),
+        tools,
+        native_eligible_inputs: Some(std::sync::Arc::new(current)),
+        search_admission: Some(crate::SearchAdmission {
+            supports_search_tool: true,
+            has_searchable_tools: true,
+        }),
+        ..Default::default()
+    };
+    let mut blobs = std::collections::BTreeMap::new();
+    let origin = k2_put(
+        &mut blobs,
+        "producing_binding",
+        json!({"request":"k2-A","generation":17,"origin":{"status":"Unknown"}}),
+    );
+    let schema = k2_put(
+        &mut blobs,
+        "eligible_schema",
+        request.tools[0].parameters.clone(),
+    );
+    let eligible = k2_put(
+        &mut blobs,
+        "eligible_snapshot",
+        serde_json::to_value(NativeEligibleSnapshot {
+            version: 1,
+            namespace_kind: NativeNamespaceKind::Mcp,
+            qualified_namespace: "alpha".into(),
+            child_name: "lookup".into(),
+            schema,
+            binding: origin.clone(),
+        })
+        .unwrap(),
+    );
+    let coordinates = |occurrence: u64| NativeSourceCoordinate {
+        lineage: "k2-lineage".into(),
+        producing_binding: "k2-A".into(),
+        turn: 1,
+        item: if occurrence == 0 { 1 } else { 3 },
+        response: 0,
+        block: occurrence,
+        submember: None,
+        occurrence,
+    };
+    let blocks = raw
+        .iter()
+        .enumerate()
+        .map(|(index, block)| NativeRawBlock {
+            coordinates: coordinates(index as u64),
+            wire_index: index as u32,
+            arrival_ordinal: index as u64,
+            block: k2_put(&mut blobs, "raw_block", block.clone()),
+            partial: None,
+            state: NativeBlockState::ClosedFaithful,
+            eligible_ref: None,
+            eligible_unavailable: None,
+        })
+        .collect();
+    let references = native_candidate_references(&raw[1]).unwrap_or_default();
+    let links: Vec<_> = references
+        .iter()
+        .enumerate()
+        .map(|(index, _)| {
+            let mut source = coordinates(1);
+            source.submember = Some(index as u64);
+            NativeEligibleMemberLink {
+                source,
+                identity: NativeEligibleMemberIdentity::Backed {
+                    eligible_ref: eligible.clone(),
+                },
+            }
+        })
+        .collect();
+    let source = NativeSource {
+        schema_version: 2,
+        lineage: "k2-lineage".into(),
+        source_revision: 3,
+        producing_bindings: vec![NativeProducingBinding {
+            request: "k2-A".into(),
+            generation: Some(17),
+            origin: json!({"status":"Unknown"}),
+            origin_ref: origin.clone(),
+        }],
+        responses: vec![NativeResponseBoundary {
+            occurrence: 0,
+            request: "k2-A".into(),
+            lease: 1,
+            attempt: 1,
+            continuation: 0,
+            provider_response_id: Some(json!("msg_k2")),
+            source_stop_reason: Some("end_turn".into()),
+            block_start: 0,
+            block_end: 2,
+            stream_complete: true,
+            status: NativeResponseStatus::Accepted,
+        }],
+        ordered_blocks: blocks,
+        eligible_snapshots: vec![eligible],
+        older_sources: Vec::new(),
+    };
+    let source_ref = k2_put(
+        &mut blobs,
+        "source",
+        serde_json::to_value(NativeSourceV2::from_parts(source.clone(), links.clone())).unwrap(),
+    );
+    let active_ref = k2_put(
+        &mut blobs,
+        "active",
+        serde_json::to_value(NativeActive::default()).unwrap(),
+    );
+    let group = NativeGroupRecord {
+        key: "k2-pair".into(),
+        family: "Messages".into(),
+        execution: "server".into(),
+        origin_ref: origin,
+        validated_join: raw[0]
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
+        keyless_server_fifo: false,
+        members: vec![coordinates(0), coordinates(1)],
+        duplicate_observations: Vec::new(),
+        state: "Completed".into(),
+    };
+    let mut ledger = NativeLedger {
+        source_digest: source_ref.digest.clone(),
+        active_digest: active_ref.digest.clone(),
+        groups: vec![group],
+        ..Default::default()
+    };
+    ledger
+        .lifecycle
+        .groups
+        .insert("k2-pair".into(), "Completed".into());
+    ledger.accounting = [1u64, 3]
+        .into_iter()
+        .enumerate()
+        .map(|(occurrence, index)| NativeViewLink {
+            source: coordinates(occurrence as u64),
+            source_digest: source_ref.digest.clone(),
+            view_item: Some(index),
+            view_digest: Some(k2_projection::native_content_digest(
+                &serde_json::to_vec(&request.items[index as usize]).unwrap(),
+            )),
+            role: "Discovery".into(),
+            source_subrange: None,
+        })
+        .collect();
+    let reference_accounting: Vec<_> = links
+        .iter()
+        .map(|link| NativeEligibleMemberAccounting {
+            source: link.source.clone(),
+            source_digest: source_ref.digest.clone(),
+        })
+        .collect();
+    let ledger_ref = k2_put(
+        &mut blobs,
+        "ledger",
+        serde_json::to_value(NativeLedgerV2::from_parts(
+            ledger.clone(),
+            reference_accounting.clone(),
+        ))
+        .unwrap(),
+    );
+    let history_boundary = NativeHistoryBoundary {
+        items: request.items.len() as u64,
+        digest: k2_projection::native_content_digest(&serde_json::to_vec(&request.items).unwrap()),
+    };
+    let record = NativeSearchHistoryV1 {
+        schema_version: 2,
+        policy_revision: 1,
+        reader_floor: 2,
+        limits_revision: 1,
+        lineage: NativeLineage {
+            id: "k2-lineage".into(),
+            source_revision: 3,
+            source_digest: source_ref.digest.clone(),
+        },
+        generation: 5,
+        high_water: 7,
+        source: source_ref,
+        active: active_ref,
+        ledger: ledger_ref,
+        history_boundary,
+        exchange_snapshot: None,
+        previous_checkpoint: None,
+        capacity: Default::default(),
+    };
+    let domain = k2_projection::NativeReplayDomain {
+        backend: crate::ApiBackend::Messages,
+        dialect: k2_projection::NativeReplayDialect::Messages,
+        model: "k2-native".into(),
+        row: "k2-native".into(),
+        provider: "offline".into(),
+        deployment: "loopback".into(),
+        deployment_revision: "1".into(),
+        endpoint: "http://127.0.0.1/messages".into(),
+        principal: "nonsecret-fixture".into(),
+    };
+    K2MessagesFixture {
+        request,
+        record,
+        source,
+        ledger,
+        blobs,
+        domain,
+        identity: NativeIdentityExtension::Revision2 {
+            eligible_member_links: links,
+            eligible_member_accounting: reference_accounting,
+        },
+    }
+}
+
+impl K2MessagesFixture {
+    fn core(
+        &self,
+        qualified: bool,
+    ) -> Result<k2_native::NativeHistoryCore, k2_native::NativeHistoryRefusal> {
+        use k2_native::*;
+        use k2_projection::*;
+        let selected: Vec<_> = self
+            .source
+            .ordered_blocks
+            .iter()
+            .map(|block| block.coordinates.clone())
+            .collect();
+        let authorship = self
+            .source
+            .ordered_blocks
+            .iter()
+            .map(|block| (block.coordinates.occurrence, NativeIdAuthorship::Provider))
+            .collect();
+        let target = TargetRoute::new(
+            crate::ApiBackend::Messages,
+            Boundary::Vertex,
+            self.request.search_admission.unwrap(),
+        );
+        let result: serde_json::Value =
+            serde_json::from_slice(&self.blobs[&self.source.ordered_blocks[1].block.digest])
+                .unwrap();
+        let shape = NativeReplayShape {
+            family: NativeReplayFamily::MessagesServer,
+            keyless_server: false,
+            output_id_present: false,
+            completed: true,
+            result_error: result
+                .pointer("/content/type")
+                .and_then(serde_json::Value::as_str)
+                == Some("tool_search_tool_result_error"),
+            referenced_members: native_candidate_references(&result)
+                .unwrap_or_default()
+                .len() as u64,
+        };
+        prepare_native_history_core(
+            &NativePureHistory {
+                record: &self.record,
+                source: &self.source,
+                ledger: &self.ledger,
+                identity: &self.identity,
+                blobs: &self.blobs,
+                authorship: &authorship,
+            },
+            &NativeProjectionInputs {
+                target_model_id: "k2-native",
+                target: &target,
+                tools: &self.request.tools,
+                current: self.request.native_eligible_inputs.as_deref(),
+                selected: &selected,
+                origin_domains: &Default::default(),
+                pending: &Default::default(),
+                prior_f: None,
+            },
+            |_| {
+                (
+                    DiscoveryOrigin {
+                        boundary: Boundary::Vertex,
+                        owner_model_id: qualified.then(|| "k2-native".into()),
+                    },
+                    NativeQualification {
+                        source: qualified.then(|| self.domain.clone()),
+                        target: Some(self.domain.clone()),
+                        request: Some(self.domain.clone()),
+                        original_admission: self.request.search_admission.unwrap(),
+                        shape: shape.clone(),
+                        receipt: qualified.then(|| NativeShapeReceipt {
+                            target: self.domain.clone(),
+                            shape: shape.clone(),
+                            receipt_id: "K2-offline-shape-only".into(),
+                        }),
+                        intact_membership: true,
+                        current_backing: true,
+                        faithful_identity: true,
+                    },
+                )
+            },
+        )
+    }
+
+    fn context(&self) -> k2_native::NativeHistoryRequestContext {
+        use k2_native::*;
+        NativeHistoryRequestContext::captured(
+            NativeHistoryRequirement::Selected,
+            NativeHistoryCapture {
+                history: self.record.history_boundary.clone(),
+                history_revision: 11,
+                lineage: self.record.lineage.clone(),
+                native_generation: 5,
+                high_water: 7,
+                projection_revision: 0,
+                strict_append_sequence: 13,
+                binding_generation: 17,
+                install_generation: 19,
+                issued_request: "k2-A".into(),
+                target: self.domain.clone(),
+                execution: NativeHistoryExecution::Server,
+                original_admission: self.request.search_admission.unwrap(),
+                versions: NativeHistoryVersions {
+                    schema: 2,
+                    policy: 1,
+                    projection: 1,
+                    reader: 2,
+                    limits: 1,
+                },
+            },
+            NativeHistoryWriteAuthority::SendOnly,
+        )
+    }
+    fn projected_request(&self, core: &k2_native::NativeHistoryCore) -> ConversationRequest {
+        let mut request = self.request.clone();
+        for member in &core.decision.members {
+            let link = self
+                .ledger
+                .accounting
+                .iter()
+                .find(|link| link.source == member.source)
+                .unwrap();
+            let index = link.view_item.unwrap() as usize;
+            request.items[index] = match (&member.raw, &member.neutral) {
+                (Some(raw), None) => ConversationItem::Discovery {
+                    item: super::tool_search::ToolSearchItem::from_wire(raw.clone()).unwrap(),
+                },
+                (None, Some(neutral)) => ConversationItem::assistant(neutral.text.clone()),
+                _ => panic!("fixture requires one retained completed member"),
+            };
+        }
+        request.native_history = Some(crate::request_validation::NativeHistoryRequest::new(
+            self.context(),
+            None,
+        ));
+        request
+    }
+
+    fn plan(
+        &self,
+        request: &ConversationRequest,
+        core: k2_native::NativeHistoryCore,
+        carrier: k2_native::NativeFinalCarrier,
+    ) -> Result<k2_native::NativeHistoryPlan, k2_native::NativePlanRefusal> {
+        use k2_native::*;
+        let mut blobs = self.blobs.clone();
+        let declarations: Vec<serde_json::Value> =
+            serde_json::from_slice(carrier.declarations().unwrap()).unwrap();
+        let binding = self.source.producing_bindings[0].origin_ref.clone();
+        let identities = declarations
+            .iter()
+            .enumerate()
+            .filter_map(|(index, declaration)| {
+                let schema_value = declaration.get("input_schema")?;
+                let name = declaration.get("name").unwrap().as_str().unwrap();
+                let (namespace_kind, namespace, child) = match name.split_once("__") {
+                    Some((namespace, child)) => (NativeNamespaceKind::Mcp, namespace, child),
+                    None => (NativeNamespaceKind::GrokBuild, "grok_build", name),
+                };
+                let schema = k2_put(&mut blobs, "eligible_schema", schema_value.clone());
+                let provenance = k2_put(
+                    &mut blobs,
+                    "eligible_snapshot",
+                    serde_json::to_value(NativeEligibleSnapshot {
+                        version: 1,
+                        namespace_kind,
+                        qualified_namespace: namespace.into(),
+                        child_name: child.into(),
+                        schema: schema.clone(),
+                        binding: binding.clone(),
+                    })
+                    .unwrap(),
+                );
+                Some(NativeDeclarationIdentity {
+                    declaration_index: index as u64,
+                    child_index: None,
+                    namespace_kind,
+                    qualified_namespace: namespace.into(),
+                    child_name: child.into(),
+                    declaration: declaration.clone(),
+                    schema_bytes: blobs[&schema.digest].clone(),
+                    schema,
+                    provenance_bytes: blobs[&provenance.digest].clone(),
+                    provenance,
+                    binding_bytes: Some(blobs[&binding.digest].clone()),
+                })
+            })
+            .collect();
+        let finalization =
+            NativeFinalizationEvidence::checked_native_messages(request, &core, carrier.clone())?;
+        NativeHistoryPlan::checked_finalized(
+            self.context(),
+            NativeHistoryPlanInput {
+                record: self.record.clone(),
+                input_history_bytes: serde_json::to_vec(&self.request.items).unwrap().into(),
+                ledger_bytes: self.blobs[&self.record.ledger.digest].clone(),
+                lowering_request: request,
+                post_history_bytes: serde_json::to_vec(&request.items).unwrap().into(),
+                carrier,
+                identities,
+                qualification: core.accounting.qualification.clone(),
+                core,
+            },
+            finalization,
+        )?
+        .send_only()
+    }
+}
+
+fn k2_native_blocks(body: &serde_json::Value) -> Vec<serde_json::Value> {
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["content"].as_array().unwrap())
+        .filter(|block| {
+            matches!(
+                block["type"].as_str(),
+                Some("server_tool_use" | "tool_search_tool_result")
+            )
+        })
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn messages_native_pair_replays_unchanged() {
+    use k2_native::*;
+    use serde_json::json;
+    let contents = [
+        json!({"type":"tool_search_tool_search_result","tool_references":[{"type":"tool_reference","tool_name":"alpha__lookup"}]}),
+        json!({"type":"tool_search_tool_search_result","tool_references":[]}),
+        json!({"type":"tool_search_tool_result_error","error_code":"too_many_requests"}),
+    ];
+    for caller in [
+        None,
+        Some(json!({"type":"direct","retained":"exact caller object"})),
+    ] {
+        for content in &contents {
+            let mut call = json!({"type":"server_tool_use","id":"opaque-native-α","name":"tool_search_tool_regex","input":{"query":"exact\nα\\query"}});
+            if let Some(caller) = &caller {
+                call["caller"] = caller.clone();
+            }
+            let result = json!({"type":"tool_search_tool_result","tool_use_id":"opaque-native-α","content":content});
+            let fixture = k2_messages_fixture(call.clone(), result.clone());
+            let core = fixture.core(true).unwrap();
+            assert_eq!(
+                core.decision.groups[0].action,
+                k2_projection::NativeHistoryAction::Keep
+            );
+            let mut request = fixture.projected_request(&core);
+            let lowered = build_messages_request(&request);
+            let encoded =
+                crate::request_validation::validate_and_encode_messages_request(&lowered).unwrap();
+            let body: serde_json::Value = serde_json::from_slice(encoded.as_bytes()).unwrap();
+            assert_eq!(
+                k2_native_blocks(&body),
+                vec![call.clone(), result.clone()],
+                "authorized native blocks must not be retyped, summarized, expanded or minted"
+            );
+            assert_eq!(body["messages"].as_array().unwrap().len(), 3);
+            assert_eq!(
+                body["messages"][1],
+                json!({"role":"assistant","content":[call,{"type":"text","text":"between native blocks"},result]})
+            );
+            let carrier = NativeFinalCarrier::capture(encoded.as_bytes().to_vec().into()).unwrap();
+            let plan = fixture.plan(&request, core, carrier.clone()).unwrap();
+            let context = fixture.context();
+            request.native_history = Some(crate::request_validation::NativeHistoryRequest::new(
+                context.clone(),
+                Some(plan.clone()),
+            ));
+            assert_eq!(
+                crate::request_validation::check_native_history_request(
+                    &request,
+                    &context,
+                    Some(&plan)
+                ),
+                Ok(())
+            );
+            assert_eq!(
+                crate::request_validation::validate_native_messages_send(
+                    &context,
+                    Some(&plan),
+                    &carrier,
+                    Some(&carrier)
+                ),
+                Ok(NativeHistoryReady::SendOnly)
+            );
+            assert_eq!(
+                serde_json::to_vec(&build_messages_request(&request)).unwrap(),
+                encoded.as_bytes()
+            );
+        }
+    }
+}
+
+#[test]
+fn messages_replay_preserves_identity_and_rejects_bad_joins() {
+    use k2_native::*;
+    use serde_json::json;
+    let call = json!({"type":"server_tool_use","id":"srvtoolu_identity","name":"tool_search_tool_regex","input":{"query":"identity"}});
+    let result = json!({"type":"tool_search_tool_result","tool_use_id":"srvtoolu_identity","content":{"type":"tool_search_tool_search_result","tool_references":[]}});
+    let fixture = k2_messages_fixture(call.clone(), result.clone());
+    let core = fixture.core(true).unwrap();
+    let request = fixture.projected_request(&core);
+    let encoded = crate::request_validation::validate_and_encode_messages_request(
+        &build_messages_request(&request),
+    )
+    .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(encoded.as_bytes()).unwrap();
+    assert_eq!(
+        k2_native_blocks(&body),
+        vec![call.clone(), result.clone()],
+        "only genuine server-id joins may be replayed"
+    );
+    let carrier = NativeFinalCarrier::capture(encoded.as_bytes().to_vec().into()).unwrap();
+    let plan = fixture.plan(&request, core, carrier.clone()).unwrap();
+    let context = fixture.context();
+    assert_eq!(
+        crate::request_validation::validate_native_messages_send(&context, None, &carrier, None),
+        Err(NativePlanRefusal::MissingPlan)
+    );
+    let mut foreign = context.capture().clone();
+    foreign.target.row = "foreign-row".into();
+    let foreign = NativeHistoryRequestContext::captured(
+        NativeHistoryRequirement::Selected,
+        foreign,
+        NativeHistoryWriteAuthority::SendOnly,
+    );
+    assert_eq!(
+        crate::request_validation::check_native_history_request(&request, &foreign, Some(&plan)),
+        Err(NativePlanRefusal::StaleContext)
+    );
+    assert_eq!(
+        crate::request_validation::validate_native_messages_send(
+            &foreign,
+            Some(&plan),
+            &carrier,
+            Some(&carrier)
+        ),
+        Err(NativePlanRefusal::StaleContext)
+    );
+    let unproven = fixture.core(false).unwrap();
+    assert!(
+        unproven
+            .decision
+            .groups
+            .iter()
+            .all(|group| group.action != k2_projection::NativeHistoryAction::Keep)
+    );
+    let unproven = fixture.projected_request(&unproven);
+    let unproven = serde_json::to_value(build_messages_request(&unproven)).unwrap();
+    assert!(k2_native_blocks(&unproven).is_empty());
+    let inactive = serde_json::to_value(build_messages_request(&fixture.request)).unwrap();
+    assert!(
+        k2_native_blocks(&inactive).is_empty(),
+        "a srvtoolu prefix is not authority"
+    );
+    for (bad_call, bad_result) in [
+        (call.clone(), {
+            let mut value = result.clone();
+            value.as_object_mut().unwrap().remove("tool_use_id");
+            value
+        }),
+        (call.clone(), {
+            let mut value = result.clone();
+            value["tool_use_id"] = json!(7);
+            value
+        }),
+        (
+            {
+                let mut value = call.clone();
+                value["id"] = json!(false);
+                value
+            },
+            result.clone(),
+        ),
+        (call.clone(), {
+            let mut value = result.clone();
+            value["tool_use_id"] = json!("foreign");
+            value
+        }),
+        (call.clone(), {
+            let mut value = result.clone();
+            value["tool_use_id"] = json!("foreign");
+            value["id"] = call["id"].clone();
+            value
+        }),
+    ] {
+        let malformed = k2_messages_fixture(bad_call, bad_result);
+        assert!(
+            malformed.core(true).is_err(),
+            "unsafe or conflicting native membership must refuse, not KEEP"
+        );
+    }
+    let mut server_answer = serde_json::to_value(build_messages_request(&request)).unwrap();
+    server_answer["messages"][2]["content"] = json!([{"type":"tool_result","tool_use_id":"srvtoolu_identity","content":"not a client result"}]);
+    let server_answer: crate::messages::MessagesRequest =
+        serde_json::from_value(server_answer).unwrap();
+    assert!(
+        crate::request_validation::validate_and_encode_messages_request(&server_answer).is_err(),
+        "a server id must never receive a user client answer"
+    );
+    let mut wrong_join = request.clone();
+    let mut wrong_result = result;
+    wrong_result["tool_use_id"] = json!("foreign");
+    wrong_join.items[3] = ConversationItem::Discovery {
+        item: super::tool_search::ToolSearchItem::from_wire(wrong_result).unwrap(),
+    };
+    let wrong_join = serde_json::to_value(build_messages_request(&wrong_join)).unwrap();
+    assert!(
+        k2_native_blocks(&wrong_join).is_empty(),
+        "native result joins are validated across the full retained body"
+    );
 }
