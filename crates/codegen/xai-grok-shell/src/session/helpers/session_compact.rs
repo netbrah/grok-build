@@ -23,6 +23,7 @@ pub(crate) struct CompactionToolSurface {
     pub tools: Vec<ToolSpec>,
     pub hosted_tools: Vec<HostedTool>,
     pub search_admission: Option<xai_grok_sampling_types::SearchAdmission>,
+    pub tool_search: xai_grok_sampling_types::ToolSearchMode,
 }
 
 pub(crate) async fn send_compact_messages_request(
@@ -562,6 +563,7 @@ pub(crate) async fn generate_session_compact(
         tools,
         hosted_tools,
         search_admission,
+        tool_search,
     } = tool_surface;
     let num_messages = chat_history.len();
     let wire_tool_choice = match tool_choice {
@@ -690,6 +692,7 @@ pub(crate) async fn generate_session_compact(
                 tools,
                 hosted_tools,
                 search_admission,
+                tool_search,
                 model: Some(sampling_config.model.to_owned()),
                 temperature: Some(1.0),
                 reasoning_effort: sampling_config.reasoning_effort,
@@ -836,6 +839,7 @@ pub(crate) async fn generate_session_compact(
                 tools,
                 hosted_tools,
                 search_admission,
+                tool_search,
                 model: Some(sampling_config.model.to_owned()),
                 temperature: Some(1.0),
                 reasoning_effort: sampling_config.reasoning_effort,
@@ -928,6 +932,7 @@ pub(crate) async fn generate_session_compact(
                 tools,
                 hosted_tools,
                 search_admission,
+                tool_search,
                 tool_choice: Some(conversation_tool_choice),
                 model: Some(sampling_config.model.to_owned()),
                 temperature: Some(1.0),

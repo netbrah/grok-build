@@ -279,6 +279,7 @@ impl SessionActor {
             binding.config.supports_search_tool,
             &request.tools,
         ));
+        request.tool_search = binding.config.tool_search;
         self.project_bound_bridge_declarations(&mut request, binding, &projection)
             .map_err(|error| {
                 acp::Error::internal_error().data(format!(
@@ -289,6 +290,7 @@ impl SessionActor {
             tools: request.tools,
             hosted_tools: self.hosted_tools_for_turn(),
             search_admission: request.search_admission,
+            tool_search: request.tool_search,
         })
     }
 
@@ -1173,6 +1175,7 @@ impl SessionActor {
             .with_tools(tool_surface.tools);
         request.hosted_tools = tool_surface.hosted_tools;
         request.search_admission = tool_surface.search_admission;
+        request.tool_search = tool_surface.tool_search;
         request.max_output_tokens = sampling_config.max_completion_tokens;
         request.reasoning_effort = sampling_config.reasoning_effort;
         request.x_grok_session_id = Some(self.session_info.id.0.to_string());

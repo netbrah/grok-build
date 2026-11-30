@@ -6354,6 +6354,7 @@ fn declaration_channel(request: &xai_grok_sampling_types::ConversationRequest) -
     serde_json::to_string(&xai_grok_sampling_types::extra_tool_entries_for_route(
         &request.hosted_tools,
         request.search_admission,
+        request.tool_search,
     ))
     .expect("entries serialize")
 }
@@ -6492,6 +6493,7 @@ async fn the_row_flag_on_the_boot_config_admits_the_first_request() {
     let entries = xai_grok_sampling_types::extra_tool_entries_for_route(
         &request.hosted_tools,
         request.search_admission,
+        request.tool_search,
     );
     assert_eq!(
         entries

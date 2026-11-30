@@ -172,6 +172,7 @@ impl SessionActor {
             hosted_tools: call.hosted_tools,
             search_admission,
             native_eligible_inputs,
+            tool_search: self.models_manager.model_tool_search(&call.model),
             model: Some(call.model),
             temperature: None,
             // Effort changes the prompt ahead of the conversation history, so dropping it here would share no prefix with the main turn.

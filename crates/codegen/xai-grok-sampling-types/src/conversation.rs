@@ -1188,6 +1188,13 @@ pub struct ConversationRequest {
     /// field alone on a path `prompt_cache_key` makes cache-aligned (`session/compaction.rs:1045-1046`)
     /// and whose body builder already reads it (`xai-grok-sampler/src/client.rs:2736`).
     pub search_admission: Option<SearchAdmission>,
+    /// Per-row tool search mode. `Off` (default) leaves the admission bit in
+    /// charge, so `client` and `off` rows keep today's bytes. `Server` on
+    /// Responses emits exactly `{"type":"tool_search"}` and lowers
+    /// `defer_loading` even when [`SearchAdmission::admitted`] is false.
+    /// Responses `server` keeps [`crate::ToolSearchMode::legacy_admission_bit`]
+    /// closed so the client-shaped declaration is not what this mode emits.
+    pub tool_search: crate::ToolSearchMode,
     /// Host provenance only; absence grants no native identity or replay authority.
     pub native_eligible_inputs: Option<std::sync::Arc<native_search_history::NativeEligibleInputs>>,
     /// Config-selected server-tool union members (canonical dated type
@@ -3555,6 +3562,10 @@ mod chat_completions_tests;
 #[cfg(test)]
 #[path = "conversation/responses_tests.rs"]
 mod responses_tests;
+
+#[cfg(test)]
+#[path = "conversation/hosted_search_u2.rs"]
+mod hosted_search_u2;
 
 #[cfg(test)]
 #[path = "conversation/messages_tests.rs"]

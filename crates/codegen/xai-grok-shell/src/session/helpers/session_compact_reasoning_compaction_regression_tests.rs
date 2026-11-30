@@ -468,6 +468,7 @@ async fn responses_below_trigger_preserves_images_and_tools() {
             tools,
             hosted_tools: hosted,
             search_admission: None,
+            tool_search: Default::default(),
         },
         client,
         acp::SessionId::new("test-session"),

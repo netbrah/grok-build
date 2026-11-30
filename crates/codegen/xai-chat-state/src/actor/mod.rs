@@ -1427,6 +1427,7 @@ impl ChatStateActor {
             items: self.state.conversation.clone(),
             tools,
             search_admission: Some(admission),
+            tool_search: self.state.sampling_config.tool_search,
             native_eligible_inputs,
             model: Some(target_model),
             native_bound_preparation: Some(preparation.clone()),

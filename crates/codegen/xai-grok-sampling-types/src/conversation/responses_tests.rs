@@ -3372,7 +3372,7 @@ fn admitted_route_leads_the_channel_with_the_declaration() {
         HostedTool::WebSearch { options: None },
         HostedTool::XSearch { options: None },
     ];
-    let entries = extra_tool_entries_for_route(&hosted, Some(ADMITTED_ROUTE));
+    let entries = extra_tool_entries_for_route(&hosted, Some(ADMITTED_ROUTE), crate::ToolSearchMode::Off);
     assert_eq!(
         entries
             .iter()
@@ -3384,7 +3384,7 @@ fn admitted_route_leads_the_channel_with_the_declaration() {
 
     // A route with no hosted tools still gets the declaration: the typed body carries no `tools`
     // key in that shape, so the raw-JSON channel is its only way onto the wire.
-    let alone = extra_tool_entries_for_route(&[], Some(ADMITTED_ROUTE));
+    let alone = extra_tool_entries_for_route(&[], Some(ADMITTED_ROUTE), crate::ToolSearchMode::Off);
     assert_eq!(
         alone.len(),
         1,
@@ -3414,7 +3414,7 @@ fn unadmitted_route_entries_stay_byte_identical() {
         Some(NOTHING_SEARCHABLE),
         Some(ROW_DECLINES),
     ] {
-        let got = extra_tool_entries_for_route(&hosted, decline);
+        let got = extra_tool_entries_for_route(&hosted, decline, crate::ToolSearchMode::Off);
         assert_eq!(
             serde_json::to_string(&got).expect("entries serialize"),
             today,
@@ -3427,7 +3427,7 @@ fn unadmitted_route_entries_stay_byte_identical() {
         );
     }
     assert!(
-        extra_tool_entries_for_route(&[], None).is_empty(),
+        extra_tool_entries_for_route(&[], None, crate::ToolSearchMode::Off).is_empty(),
         "no hosted tools and no admission must stay an empty channel, so the sampler's splice \
          remains a no-op and the body grows no `tools` key"
     );
@@ -3445,7 +3445,7 @@ fn unadmitted_route_entries_stay_byte_identical() {
 /// inside the request-level `tools[]`, so it must not churn per request.
 #[test]
 fn admitted_route_declaration_is_client_executed() {
-    let entries = extra_tool_entries_for_route(&[], Some(ADMITTED_ROUTE));
+    let entries = extra_tool_entries_for_route(&[], Some(ADMITTED_ROUTE), crate::ToolSearchMode::Off);
     let declaration = &entries[0];
     assert_eq!(
         declaration["execution"],
@@ -3476,7 +3476,7 @@ fn admitted_route_declaration_is_client_executed() {
     );
     assert_eq!(
         serde_json::to_string(&entries).expect("entries serialize"),
-        serde_json::to_string(&extra_tool_entries_for_route(&[], Some(ADMITTED_ROUTE)))
+        serde_json::to_string(&extra_tool_entries_for_route(&[], Some(ADMITTED_ROUTE), crate::ToolSearchMode::Off))
             .expect("entries serialize"),
         "the declaration is byte-stable across producer calls — not churn the cached prefix"
     );
@@ -4619,7 +4619,7 @@ fn no_baked_admitting_row_drives_a_shape_the_decode_seam_refuses() {
         );
     }
 
-    let declaration = extra_tool_entries_for_route(&[], Some(ADMITTED_ROUTE))
+    let declaration = extra_tool_entries_for_route(&[], Some(ADMITTED_ROUTE), crate::ToolSearchMode::Off)
         .first()
         .cloned()
         .expect("the admitted route leads the channel with the tool_search declaration");

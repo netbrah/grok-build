@@ -1764,7 +1764,8 @@ fn extract_context_total(value: &serde_json::Value) -> Option<u32> {
 ///
 /// A `tool_search` DECLARATION among the entries is hoisted to index 0 of the final array,
 /// ahead of the typed `tools` the serialized body already carries; every other entry appends
-/// behind them.
+/// behind them. The hosted Responses `server` entry is exactly `{"type":"tool_search"}`,
+/// so this same hoist places it at `tools[0]`.
 ///
 /// Entries with no declaration — a closed route (`search_admission` `None` or
 /// `!SearchAdmission::admitted()`), which `extra_tool_entries_for_route` answers with the
@@ -3657,6 +3658,7 @@ impl SamplingClient {
         let extra_tool_entries = xai_grok_sampling_types::extra_tool_entries_for_route(
             &request.hosted_tools,
             request.search_admission,
+            request.tool_search,
         );
         let raw_input_replacements = request.raw_responses_input_replacements(
             xai_grok_sampling_types::ResponsesReplayDialect::Codex,
@@ -4694,6 +4696,7 @@ impl SamplingClient {
         let extra_tools = xai_grok_sampling_types::extra_tool_entries_for_route(
             &request.hosted_tools,
             request.search_admission,
+            request.tool_search,
         );
 
         // Codex compaction carriers splice their opaque provider items back in
@@ -4793,6 +4796,7 @@ impl SamplingClient {
         let extra_tools = xai_grok_sampling_types::extra_tool_entries_for_route(
             &request.hosted_tools,
             request.search_admission,
+            request.tool_search,
         );
 
         // Codex compaction carriers splice their opaque provider items back in
@@ -9210,7 +9214,11 @@ mod tests {
             has_searchable_tools: true,
         };
         let entries =
-            xai_grok_sampling_types::extra_tool_entries_for_route(&hosted, Some(admitted_route));
+            xai_grok_sampling_types::extra_tool_entries_for_route(
+                &hosted,
+                Some(admitted_route),
+                xai_grok_sampling_types::ToolSearchMode::Off,
+            );
         let tool_types = |body: &serde_json::Value| {
             body["tools"]
                 .as_array()
@@ -9273,7 +9281,11 @@ mod tests {
             let mut routed = typed_body();
             splice_extra_tool_entries(
                 &mut routed,
-                xai_grok_sampling_types::extra_tool_entries_for_route(&hosted, decline),
+                xai_grok_sampling_types::extra_tool_entries_for_route(
+                    &hosted,
+                    decline,
+                    xai_grok_sampling_types::ToolSearchMode::Off,
+                ),
             );
             let mut current = typed_body();
             splice_extra_tool_entries(&mut current, today.clone());
@@ -9287,7 +9299,11 @@ mod tests {
         let mut no_additions = serde_json::json!({ "model": "gpt-5.6-sol" });
         splice_extra_tool_entries(
             &mut no_additions,
-            xai_grok_sampling_types::extra_tool_entries_for_route(&[], None),
+            xai_grok_sampling_types::extra_tool_entries_for_route(
+                &[],
+                None,
+                xai_grok_sampling_types::ToolSearchMode::Off,
+            ),
         );
         assert!(
             no_additions.get("tools").is_none(),
@@ -9370,6 +9386,46 @@ mod tests {
             serde_json::json!("client"),
             "ruling D5: the execution value that reaches the wire is `client`"
         );
+    }
+
+    /// Hosted Responses `server` on the Codex compaction body. The admission bit
+    /// stays false (`legacy_admission_bit` is closed for this mode) and the
+    /// entry is exactly `{"type":"tool_search"}`. Stream and unary pass
+    /// `request.tool_search` into the same helper, so this body is the sync pin
+    /// for all three sites.
+    #[test]
+    fn server_route_sends_the_bare_declaration_on_the_codex_compaction_body() {
+        let client = codex_compaction_body_test_client();
+        let mut request = route_request(Some(xai_grok_sampling_types::SearchAdmission {
+            supports_search_tool: false,
+            has_searchable_tools: true,
+        }));
+        request.tool_search = xai_grok_sampling_types::ToolSearchMode::Server;
+        if let Some(tool) = request.tools.first_mut() {
+            tool.exposure = xai_grok_sampling_types::ToolExposure::Deferred;
+        }
+        let body = client
+            .codex_compaction_request_body(
+                &request,
+                "",
+                /* include_compaction_trigger */ true,
+                &mut DAnchorState::default(),
+            )
+            .expect("compaction body builds");
+        let tools = body["tools"]
+            .as_array()
+            .expect("server compaction body carries tools");
+        assert_eq!(
+            serde_json::to_string(tools.first().expect("declaration")).expect("serializes"),
+            r#"{"type":"tool_search"}"#,
+            "the hosted declaration is bare and leads tools[]"
+        );
+        let function = tools
+            .iter()
+            .find(|tool| tool["type"] == "function")
+            .expect("deferred function tool");
+        assert_eq!(function["defer_loading"], serde_json::json!(true));
+        assert_eq!(function["name"], serde_json::json!("read_file"));
     }
 
     /// A `SamplingClient` on a local listener that answers one responses request
