@@ -1,30 +1,30 @@
 # Grok verification map
 
-Use this index to select one user journey and its proof, not to launch the entire map. All recipes inherit `SKILL` and `VERIFY` from [Launch](../SKILL.md); use a unique `NAME` and matching `RUN` for each fixture/profile. Run doctor before driving and cleanup afterward, including failed attempts. Evidence stays outside Git.
+Select one feature and an explicit environment profile, not the whole map. Read [Launch](../SKILL.md) and export its public profile variables first. `NAME` is unique and `RUN="$VERIFY_EVIDENCE_ROOT/$NAME"`; profile files own all host, path, model and credential details.
 
 ## Baseline preconditions
 
-- Installed `grok` at the pinned revision; Python 3.11+; proxy key supplied as an environment variable, never an argument or copied value.
-- Provisioned CA bundle and read-only operator config. Mac defaults are documented in the skill; fleet agents supply their own paths through the documented overrides.
-- Owned temp HOME/GROK_HOME/cwd outside Git. Never drive the operator's running session or leader.
-- One inert MCP fixture only: `refprobe` or the 300-tool `fleet`, selected at init. No real fleet service mutations are performed.
-- Existing ACP `run.py` selected explicitly or discovered in the documented sibling/checkout. The nine-case set needs the correct external case tree, not merely a matching source checkout.
+- Installed binary and read-only config match the chosen profile; Python 3.11+; required key names are present without values printed.
+- Proxy environment: use its configured CA/case tree. First-party template: no proxy, no extra CA, adapt paths/pathspecs and upstream compatibility before acknowledging live use.
+- Owned HOME/GROK_HOME/cwd/temp outside Git; never drive an operator session or leader. Only inert fixtures are seeded.
+- Doctor PASS before live driving; `OFFLINE-PASS` only certifies local checks, not provider reachability or template verification.
 
 ## Driving and proof conventions
 
-- Require action, returned state/result, exit/stop status and paired wire evidence. A declared tool is not an executed tool; a successful auxiliary call is not a successful user turn.
-- Read `evidence.json.primary_requests` and `actions.json`; exclude title/recap/dashboard calls even when they share the model and transcript. Keep their outcomes separately.
-- A missing precondition or unobserved interleave is a failed/incomplete journey, not a weakened assertion or a substitute mock.
-- These recipes package user commands that ran in the prior campaign drivers. The newly generated wrappers are freshly exercised only where [PROOF.md](../PROOF.md) says so. Prior live results are not promoted into fresh helper/fleet coverage.
+- Count all forwarded POSTs against the profile budget, including title/recap/dashboard/retry calls. First-party features are capped at two; no silent retry or budget increase.
+- Use `evidence.json.primary_requests` and `actions.json` boundaries. Require action, actual result/state, exit/stop status and paired complete wire evidence.
+- Missing paths, capabilities, native interleaves or budget are incomplete proof, not a weaker journey or a stand-in success.
+- Proxy receipts remain proxy receipts. First-party light variants below are **UNVERIFIED-ON-THIS-MACHINE**; protocol smoke is not native-search/compaction parity.
+- Read [PROOF.md](../PROOF.md) for freshly exercised versus inherited recipes; cleanup never removes evidence.
 
 ## Features
 
-| Feature | Entry / fixture | Observable proof |
+| Feature | Full profile / observable proof | First-party light variant |
 |---|---|---|
-| [Messages native search](native-messages.md) | ACP or headless + `-c`; fleet | Server BM25, paired native response, two fresh calls/reuse; first-attempt 200 after observed interleaving |
-| [Responses native search](native-responses.md) | ACP; refprobe | Client `tool_search`, actual call/output replay and fixture result |
-| [Gemini backend and code execution](gemini-code-execution.md) | ACP; refprobe or none | Three turns, execution/replay, arithmetic and clean Opus switch |
-| [Compaction](compaction.md) | ACP `/compact`; refprobe | Local 8192 fallback or remote-v2 trigger/output, preserved surface and fresh follow-up |
-| [Model switch](model-switch.md) | ACP `session/set_model`; refprobe | New row actually answers using preserved user history |
-| [Baked catalogue](baked-catalogue.md) | `grok models` and ACP; refprobe | Eleven IDs, folded aliases, real window menus and Gemini `codeExecution` |
-| [Nine-case regression](redteam-regression.md) | Existing `run.py`; bundled refprobe path adapter | Exactly nine independent case verdicts, binary pin and complete report |
+| [Messages search](native-messages.md) | Proxy: server BM25, reuse and interleaved-thinking continuation | Cheap Messages protocol smoke only; native model needs separate adaptation/credit |
+| [Responses search](native-responses.md) | Proxy: client search call/output and fixture execution | Cheap Responses protocol smoke only; no native claim on the template row |
+| [Gemini code execution](gemini-code-execution.md) | Proxy: three turns, exact replay and clean switch | Unsupported by the two-key template; do not substitute another backend |
+| [Compaction](compaction.md) | Proxy: local capped or remote-v2 native-surface proof | Generic upstream local compaction needs an adapted runner/actual artifact; no trigger parity |
+| [Model switch](model-switch.md) | Proxy: real switch RPC and recalled user history | One-call `-c -m NEW_MODEL` recall from a completed cheap baseline |
+| [Baked catalogue](baked-catalogue.md) | Proxy: eleven rows/windows and baked native declaration | Metadata-only model listing, not eleven-row parity |
+| [Nine-case regression](redteam-regression.md) | Proxy: exact roster and nine independent verdicts | One/two cheap protocol calls, never the proxy battery |

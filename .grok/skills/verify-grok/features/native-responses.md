@@ -1,27 +1,29 @@
 # Native tool search on Responses rows
 
-A Sol, Luna or Terra user discovers and executes the inert cluster probe through provider-native, **client-executed** search, then recalls the actual result from the same session.
+The proxy Responses row discovers and executes refprobe through provider-native **client-executed** search, then recalls its actual result from the same session.
 
 ## Sub-features
 
-- `responses-client`: declaration is `tool_search` with `execution: client`.
-- `responses-carrier`: an actual `tool_search_call` and client `tool_search_output` survive the next send.
-- `responses-result`: refprobe really executes and its returned text is recalled.
+- `responses-client`: declaration has `execution: client`.
+- `responses-carrier`: actual search call and client output survive the next send.
+- `responses-result`: refprobe executes and returned text is recalled.
 
 ## How to get to it (user POV)
 
-Select `gpt-6.1-sol`, `gpt-6-luna` or `gpt-6.1-terra` with `-m`, then ask for a cluster probe. Headless follow-up uses `-c`; the mapped repeatable path uses ACP user turns.
+Select `$RESPONSES_SEARCH_MODEL` with `-m` or ACP, ask for a cluster probe, then continue with the same conversation.
 
 ## Driving it with verify-grok
 
-Preconditions: native search enabled on a Responses row; a fresh `--fixture refprobe` run; doctor PASS. The default journey uses Sol.
+Preconditions: proxy profile, native-search-enabled Responses row, fresh refprobe run and doctor PASS.
 
-- **Launch.** Set a unique `NAME` and `RUN`; run `python3 -B "$VERIFY" init --name "$NAME" --fixture refprobe` and doctor.
-- **Drive.** Run `python3 -B "$VERIFY" acp --run "$RUN" --journey responses-client --max-posts 12`. Add `--model gpt-6-luna` or `--model gpt-6.1-terra` for the corresponding row.
-- **Prove.** Run `python3 -B "$VERIFY" evidence --run "$RUN" --check responses-client`. Require real typed call/output items, fixture execution, `store:false`, completed 200 streams and the recalled `probe ok: cluster=vsim command=version` text. Cleanup preserves the carrier captures.
+- **Launch.** Run `python3 -B "$VERIFY" init --profile "$PROFILE" --name "$NAME" --fixture refprobe` and doctor.
+- **Drive.** Run `python3 -B "$VERIFY" acp --run "$RUN" --journey responses-client --model "$RESPONSES_SEARCH_MODEL" --max-posts 12`.
+- **Prove.** Run `python3 -B "$VERIFY" evidence --run "$RUN" --check responses-client`. Require typed search call/output, actual fixture result, `store:false`, complete 200 streams and recalled probe text; cleanup preserves carriers.
+- **First-party lighter variant — UNVERIFIED.** Run `python3 -B "$VERIFY" headless --run "$RUN" --label responses-smoke --model "$OPENAI_MODEL" --max-turns 1 --max-posts 2 --prompt 'Reply with exactly RESPONSES-PROFILE-OK. Do not use tools.' --expect RESPONSES-PROFILE-OK` on the adapted direct template. Require the direct row's primary request, terminal and answer. The cheap row deliberately disables native search; this is **protocol smoke, not search parity**.
 
 ## Gotchas
 
-- This is not OpenAI hosted execution. The harness answers the search call; no claim about a not-yet-shipped hosted mode is made.
-- The 300-tool index need not ride as 300 top-level Responses schemas. Definitions appear in the bounded client output; do not use the Messages declaration-count oracle here.
-- These user journeys ran through the native Sol/Luna/Terra two-turn cases in `NATIVE-SEARCH-FIX-r1.md`; the bridge/client comparison also ran in `TOOLSEARCH-AB-MIN-r1.md` r2. Their fresh wrapper rerun status is in `PROOF.md`.
+- The full proxy client-search journey is not OpenAI hosted execution and is not enabled in the first-party template.
+- A local 300-tool index is not 300 top-level Responses schemas; use the typed output/call oracle, not Messages counts.
+- A supported direct native-search model needs its own adapted role/capability and credit approval; never relabel proxy receipts.
+- Prior user journeys and A/B results are linked from the proxy profile; fresh wrapper coverage is in `PROOF.md`.

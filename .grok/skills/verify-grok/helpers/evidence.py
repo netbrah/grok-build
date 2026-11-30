@@ -162,7 +162,8 @@ def check_drive(drive, check="transport"):
             turns.append([row for row in gemini if action and action["start_sequence"] <= row["request"]["sequence"] <= action["end_sequence"]])
         original = [item for row in turns[0] for item in row["items"] if "executableCode" in item or "codeExecutionResult" in item]
         replay = [item for item in walk(turns[1][0]["request"]["body"].get("contents", [])) if "executableCode" in item or "codeExecutionResult" in item] if turns[1] else []
-        opus = [row for row in primary if row["model"] == "claude-opus-5.5"]
+        target = next((action.get("model") for action in actions if action["label"] == "turn-3"), None)
+        switched = [row for row in primary if target and row["model"] == target]
         checks.update(
             two_gemini_turns=all(bool(turn) for turn in turns),
             same_gemini_model=all(bool(turn) for turn in turns) and turns[0][0]["model"] == turns[1][0]["model"],
@@ -170,8 +171,8 @@ def check_drive(drive, check="transport"):
             native_executions_succeeded=any("codeExecutionResult" in item for item in original) and all(item["codeExecutionResult"].get("outcome") == "OUTCOME_OK" for item in original if "codeExecutionResult" in item),
             native_result_5736396=any(re.search(r"(?<!\d)5736396(?!\d)", re.sub(r"[,\s]", "", str(item.get("codeExecutionResult", {}).get("output", "")))) is not None for item in original),
             code_parts_ids_and_signatures_replayed=bool(original) and original == replay,
-            opus_switch_observed=bool(opus),
-            no_foreign_gemini_parts=bool(opus) and all(not any(key in item for key in ("executableCode", "codeExecutionResult", "thoughtSignature")) for row in opus for item in walk(row["request"]["body"])),
+            target_switch_observed=bool(switched),
+            no_foreign_gemini_parts=bool(switched) and all(not any(key in item for key in ("executableCode", "codeExecutionResult", "thoughtSignature")) for row in switched for item in walk(row["request"]["body"])),
         )
     calls_path = drive / "mcp-calls.jsonl"
     calls = [json.loads(line) for line in calls_path.read_text().splitlines()] if calls_path.exists() else []

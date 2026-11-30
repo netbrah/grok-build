@@ -1,29 +1,28 @@
 # Baked-catalogue fallback
 
-Without a usable remote catalogue, a user still sees the eleven bundled rows, selects their real context-window menus, and can use Gemini's baked native code execution.
+The full proxy/APEX proof lists its eleven bundled rows, selects their real window menus and checks the baked native declaration without semantic row overrides.
 
 ## Sub-features
 
-- `bake-rows`: exactly eleven bundled IDs, no separate `-1m` aliases.
-- `bake-windows`: advertised default windows/menus and supported Opus window selections come from the real binary.
-- `bake-gemini`: the baked Gemini row emits `codeExecution` without a semantic config override.
+- `bake-rows`: exact bundled IDs, no separate `-1m` aliases.
+- `bake-windows`: actual defaults/menus and accepted window selections.
+- `bake-native`: configured baked native execution declaration.
 
 ## How to get to it (user POV)
 
-Run `grok models`; choose a model/window in an ACP client (`session/set_model` with `_meta.contextWindow`); then ask Gemini for native code execution. No Rust build or remote catalogue substitute is involved.
+Run `grok models`, choose a model/window through ACP and ask the profile's native row for code execution. Model/catalogue paths come from the profile.
 
 ## Driving it with verify-grok
 
-Preconditions: new `--baked` run, empty private HOME/cache, doctor PASS. Only transport redirects may override bundled rows.
+Preconditions: proxy profile with baked support, new empty private home/cache and doctor PASS. Only transport redirects may override bundled rows.
 
-- **Launch.** Set `NAME="baked-$(date -u +%Y%m%dT%H%M%SZ)"`, `RUN="$HOME/grok-verify-evidence/$NAME"`; run `python3 -B "$VERIFY" init --name "$NAME" --baked --fixture refprobe` and doctor.
-- **Rows.** Run `python3 -B "$VERIFY" models --run "$RUN"`. Require the eleven expected IDs from the installed binary's actual output, not a count from source JSON alone.
-- **Windows.** Run `python3 -B "$VERIFY" acp --run "$RUN" --journey baked-windows`. `baked-windows.json` compares real ACP model metadata to the pinned bake and records successful Opus selections at 262144, 500000 and 1000000. No inference prompt is sent.
-- **Gemini.** Run `python3 -B "$VERIFY" headless --run "$RUN" --label baked-gemini --model gemini-3.8-flash --check gemini-declaration --prompt 'Reply with exactly BAKED-GEMINI-OK. Do not use client tools.' --expect BAKED-GEMINI-OK`. For actual execution/replay rather than declaration, run the full `gemini-code` journey. Cleanup preserves both kinds of proof.
+- **Launch/rows.** Run `python3 -B "$VERIFY" init --profile "$PROFILE" --name "$NAME" --baked --fixture refprobe`, doctor, then `python3 -B "$VERIFY" models --run "$RUN"`. Compare actual output to the profile's pinned catalogue, not a source count alone.
+- **Windows.** Run `python3 -B "$VERIFY" acp --run "$RUN" --journey baked-windows --model "$BAKED_WINDOW_MODEL" --max-posts 1`. Require real public defaults/menus and all supported selections; no inference prompt is sent.
+- **Native declaration.** Use `python3 -B "$VERIFY" headless --run "$RUN" --label baked-native --model "$GEMINI_MODEL" --check gemini-declaration --max-posts 2 --prompt 'Reply with exactly BAKED-NATIVE-OK. Do not use client tools.' --expect BAKED-NATIVE-OK`. The full code/replay journey is a separate proxy budget.
+- **First-party lighter variant — UNVERIFIED.** On the adapted template run `python3 -B "$VERIFY" models --run "$RUN"` and inspect actual direct-row availability/identity. This is metadata-only smoke, not APEX eleven-row/window/native parity. `--baked` is deliberately refused in that template.
 
 ## Gotchas
 
-- Removing `models_base_url` alone does not force this path. Both `xai_api_base_url` and `cli_chat_proxy_base_url` are disabled, with remote environment overrides excluded. Never add `api_backend`, windows or `server_tools` to a baked row override.
-- The eleven-row fallback and native Gemini command ran in `.scratch/catalogue-flip/bake_live.py`, documented in `CATALOGUE-FLIP-r1.md`. Failed endpoint attempts are not acceptance evidence.
-- The displayed default is `_meta.totalContextTokens`; `_meta.contextWindow` is the selection input, not the default output field. The generated helper's row/menu/selection proof ran without inference prompts; see `PROOF.md`.
-- Window menus/selections are not evidence of a 1M-filled live context or every Gemini row's execution capacity.
+- Removing one remote catalogue setting is insufficient; the profile disables both catalogue fallthrough endpoints and strips semantic row overrides.
+- Output default is `totalContextTokens`; selection input is `contextWindow`. Do not confuse them.
+- Menus/selections do not certify filled-context capacity. Proxy commands/receipts and exact paths are owned by its profile.

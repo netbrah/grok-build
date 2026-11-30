@@ -1,100 +1,91 @@
 ---
 name: verify-grok
-description: Drive the installed APEX grok CLI and ACP harness in an isolated home, capture real Responses, Messages and Gemini traffic, and prove features or regressions. Use for /verify-grok, live grok verification, native tool search, compaction, model switching, Gemini code execution, or baked-catalogue checks.
+description: Drive an installed grok CLI/ACP binary through an explicit environment profile, capture primary wire requests and prove features. Use /verify-grok for live proxy verification; use the unverified first-party template for tiny direct-provider checks after adapting the target host.
 ---
 
 # Verify Grok
 
-Read [the feature index](features/README.md) first. This skill drives the **installed binary**, not Cargo or a hand-built HTTP request. Live inference spends tokens; select one feature and a bounded budget. Never build, install, push, edit the operator config, or run the full regression set just to test this skill.
+Read [the feature index](features/README.md) and choose an **environment profile** before driving the installed binary. Never build, install, push, edit the operator config, or send hand-built inference requests as a substitute for the real CLI/ACP path. Live inference spends credit; one successful profile is not evidence for another.
+
+## Environment profiles
+
+- [proxy-palanisd-mac-1](profiles/proxy-palanisd-mac-1/README.md): **VERIFIED-LIVE**, APEX/proxy environment. All live receipts produced on the origin Mac belong to this profile.
+- [first-party](profiles/first-party/README.md): **UNVERIFIED-ON-THIS-MACHINE**, documented template for the no-proxy M4 Max using upstream grok-build. Adapt its paths/pathspecs and installed version before any live use. The template has direct provider rows, no extra CA and a hard two-POST budget per feature.
+
+Profile files are the sole home of machine-specific paths, hosts, credential-variable names, model rows/roles, binary pins, catalogue endpoints, case locations and budgets. `profile --shell` exports only public path/model variables; it never exports credential values. A selected profile never silently falls back to another environment or the normal xAI lane.
 
 ## Launch
 
-Prerequisites: macOS or Linux, Python 3.11+, an installed `grok`, a provisioned NetApp CA bundle, and `CODEX_LLM_PROXY_KEY` in the environment. Do not print the key. The Mac build pin is `grok 1.0.45 (e5a5ce0fe30a)`, SHA-256 `14cf2bb7b50b6eea8efa7506e4d7afd3f06b2b65e38d1b9227c58790053d947b`. Linux binaries have platform-specific hashes; the helper records their actual hash and requires the same version/revision.
-
-From a trusted checkout containing this skill:
+Prerequisites: Python 3.11+, an installed binary, a baseline read-only config and the credentials/trust setup declared by the selected profile. From this project skill, or an explicitly selected published skill directory:
 
 ```sh
 SKILL="$(git rev-parse --show-toplevel)/.grok/skills/verify-grok"
 VERIFY="$SKILL/helpers/verify_grok.py"
-NAME="cold-gemini-$(date -u +%Y%m%dT%H%M%SZ)"
-RUN="$HOME/grok-verify-evidence/$NAME"
-python3 -B "$VERIFY" init --name "$NAME" --fixture refprobe
+PROFILE=proxy-palanisd-mac-1
+python3 -B "$VERIFY" profile --profile "$PROFILE"
+eval "$(python3 -B "$VERIFY" profile --profile "$PROFILE" --shell)"
+NAME="verify-$(date -u +%Y%m%dT%H%M%SZ)"
+RUN="$VERIFY_EVIDENCE_ROOT/$NAME"
+python3 -B "$VERIFY" init --profile "$PROFILE" --name "$NAME" --fixture refprobe
 python3 -B "$VERIFY" doctor --run "$RUN"
 ```
 
-`READY` means the sanitized config, CA, sole inert MCP fixture and empty working directory exist; **doctor PASS** makes it worth driving. Each drive binds its own loopback recorder to port 0, then starts the real binary. There is no shared server to keep alive.
+For a published copy, set `SKILL` to its actual directory; helpers do not infer an app worktree from the skill location. The profile supplies the code/catalogue/case paths. Explicit `--binary`, `--config`, `--ca`, `--redteam-root`, `--temp-parent` and `--evidence-dir` overrides are available; unresolved template paths fail visibly.
 
-`init` defaults to `$HOME/.local/bin/grok`, `$HOME/.grok/config.toml`, and `$HOME/.config/grok-ca/netapp-chain.pem`. Override paths with `--binary`, `--config`, `--ca`, `--evidence-dir`, and `--redteam-root`, or `VERIFY_GROK_BIN`, `VERIFY_GROK_CONFIG`, `VERIFY_GROK_CA_BUNDLE`, `VERIFY_GROK_REDTEAM_ROOT`. A Linux/fleet agent supplies its own paths; no `/Users/palanisd` path is required by the helpers. A zero-config host without explicit model rows uses `--baked`; Cargo/Rustup directories need not exist because no build is performed.
+`READY` means the owned temp HOME/GROK_HOME/cwd, sanitized config and chosen inert fixture exist outside Git. Doctor PASS makes it worth driving. Profiles with a CA copy it privately and export the two extra-trust variables; the first-party template copies no CA and exports neither. Cargo/Rustup homes are pinned separately before HOME changes, but no Cargo command is run. Plugins/imported agents/hooks/rules/MCPs, memory, web tools and post-turn summaries are disabled. Initial title calls may still occur.
 
-On this Mac the current runner/cases are in `/Users/palanisd/Projects/upstream/wt/grok-build-responses/smoke/redteam`, **not** the code worktree. Discovery prefers that sibling when present, otherwise the checkout's `smoke/redteam`. An explicit root never falls back silently. The nine-case preflight reports missing cases, not success. `state.json` records the selected root and each ACP drive pins its `run.py` hash.
+The first-party template seeds only its direct rows, not proxy or normal xAI rows from the baseline config. Its initial adapted-host proof needs explicit `init --allow-unverified`; that acknowledgment does not raise its budget or turn proxy evidence into first-party verification. Use `doctor --offline` for local key-presence/identity checks without provider access. Do not activate that template live on the origin Mac.
 
-Isolation uses an owned `/tmp/verify-grok-*` root outside Git: separate `HOME`, `GROK_HOME`, cwd and TMPDIR. It pins `CARGO_HOME` and `RUSTUP_HOME` from the original environment/home **before** changing HOME (this Mac: `/Users/palanisd/.cargo` and `/Users/palanisd/.rustup`). No command here runs Cargo. `GROK_EXTRA_CA_BUNDLE` and `SSL_CERT_FILE` point to the private CA copy. Plugins, imported agents/hooks/rules/MCPs, memory, web tools and post-turn summaries are disabled; only the selected inert fixture is seeded. Initial title calls may still occur and are excluded from primary proof.
-
-For the baked catalogue use a **new** run: `init --name baked --baked --fixture refprobe`. It removes `models_base_url`, `models_list_url`, model role/allow-list overrides and every semantic row override. Both `xai_api_base_url` and `cli_chat_proxy_base_url` point to unused loopback port 1; remote catalogue environment overrides are absent from the child allowlist. Only `base_url`/`env_key` row redirects remain. Inference still reaches the live proxy; it does not go to port 1.
+Baked catalogue and full compaction scenarios require the proxy profile. `--baked` removes remote catalogue/semantic row overrides and uses the profile's disabled catalogue endpoints. `--scenario compaction-local` selects the capped local path; `--scenario compaction-remote` retains the existing supported cap. `--profile` always names an environment, never a compaction engine.
 
 ## Doctor
 
-Run `python3 -B "$VERIFY" doctor --run "$RUN"` before driving, and again whenever setup looks wrong. It records binary SHA/version, CA hash, immutable source-config hash, owned/non-operator homes outside Git, Cargo/Rustup homes, key **presence only**, and an authenticated GET of the proxy's `/v1/models`. PASS requires a nonempty model list, not merely TCP reachability. This is not a terminal-capability `grok doctor` substitute; it checks this inference instance. It writes only the verification receipt and makes no inference call.
+`python3 -B "$VERIFY" doctor --run "$RUN"` records actual binary SHA/version, immutable config hash, owned/non-operator homes outside Git, pinned toolchain homes and credential **presence only**. Its live metadata GETs and header schemes come from the profile. Require nonempty model lists/200, not merely TCP reachability. `doctor --offline` makes no provider request and returns `OFFLINE-PASS`; this never marks the first-party template verified. No credential value is printed.
 
 ## Drive
 
-For the cold proof, drive [Gemini native code execution](features/gemini-code-execution.md):
+Start with one cheap user-path marker, not a full proxy battery:
 
 ```sh
-python3 -B "$VERIFY" acp --run "$RUN" --journey gemini-code --max-posts 8 --timeout 180
-python3 -B "$VERIFY" evidence --run "$RUN" --check gemini-code
-python3 -B "$VERIFY" cleanup --run "$RUN"
-python3 -B "$VERIFY" evidence --run "$RUN" --check gemini-code
+python3 -B "$VERIFY" headless --run "$RUN" --label seed --model "$SMOKE_MODEL" \
+  --max-turns 1 --max-posts 2 --prompt 'Remember VERIFY_GROK_HEADLESS_218 and reply with it. Do not use tools.' \
+  --expect VERIFY_GROK_HEADLESS_218
+python3 -B "$VERIFY" evidence --run "$RUN"
 ```
 
-The ACP helper imports the selected **existing `run.py` AcpSession**, initializes `grok agent stdio`, enters a real session, enables `/always-approve on` only in that owned session, and sends user prompts. It uses `session/set_model` for the Opus switch. It does not seed chat history or call internal setters. A POST cap counts **all** forwarded POSTs, including side calls; per-prompt deadlines and `--max-posts` bound a run. A timeout, missing prerequisite, unknown request role or missing terminal is failure, never zero-cost success.
+Underneath this is the real `grok -m MODEL -p PROMPT` path with no-subagent/web flags, recorded stdout/stderr, exit/timeout and state. A continuation adds `-c` in the same private cwd/home. The [model-switch light variant](features/model-switch.md) uses one new cheap recall call from an already completed baseline; do not conceal extra seeds/titles in a feature budget.
 
-Headless entry and same-cwd continuation use the actual `-m`, `-p` and `-c` path:
+For the **proxy** three-turn proof use `python3 -B "$VERIFY" acp --run "$RUN" --journey gemini-code --model "$GEMINI_MODEL" --to-model "$SWITCH_TO_MODEL" --max-posts 8`, then `evidence --check gemini-code`. ACP imports the profile's existing `run.py` client, initializes the real stdio agent/session and sends user prompts. It uses real slash commands/model switching, never seeded history or internal setters. Missing runner/capability/profile support is failure.
 
-```sh
-python3 -B "$VERIFY" headless --run "$RUN" --label seed --model gemini-3.8-flash \
-  --prompt 'Remember VERIFY_GROK_HEADLESS_218 and reply with it. Do not use tools.' --expect VERIFY_GROK_HEADLESS_218
-python3 -B "$VERIFY" headless --run "$RUN" --label continue --model gemini-3.8-flash --continue \
-  --prompt 'Repeat the exact marker from the previous turn. Do not use tools.' --expect VERIFY_GROK_HEADLESS_218
-```
+Every forwarded POST counts, including title/recap/dashboard/retry calls. First-party caps cannot exceed two and its cheap defaults have one agent turn; the helper refuses larger requests before execution. Proxy native-search/compaction recipes use only their separately authorized budgets. A timeout, exhausted cap, unknown POST role or missing terminal is incomplete proof, not a retry invitation.
 
-These commands require a live, **not cleaned** run. To try this after the cold proof, initialize another unique name first. Underneath, the command is `grok -m MODEL -p PROMPT --no-subagents --disable-web-search --max-turns 6 --always-approve`, with `-c` on continuation. `--effort` adds the real `--reasoning-effort` flag. Evidence records argv, cwd, stdout/stderr, exit/timeout and the resulting session files.
-
-Choose the matching feature recipe rather than running every journey. Messages reuse/interleave requires `--fixture fleet`; Responses and compaction use `--fixture refprobe`. Compaction requires the matching `--profile compaction-local` or `compaction-remote` at init. The remote profile retains the existing cap and refuses a below-20k cap; the local profile deliberately chooses 8192. A `models` drive and `baked-windows` ACP journey make no inference requests.
-
-The regression adapter is explicit: `python3 -B "$VERIFY" redteam --run "$RUN"` checks the **exact nine-file roster** without live calls. Add `--execute --budget 80` only when that larger run is authorized. It reuses `run.py`, preserves prompts/assertions, and rebinds only cwd and the refprobe executable/args in memory for portability. No case in the external worktree is edited.
+The proxy `redteam` command preflights the profile's exact case roster without live calls. `--execute` uses that profile's regression authorization; the first-party template refuses it. The adapter preserves assertions/prompts and changes only owned cwd/fixture paths in memory.
 
 ## Evidence
 
-Proof lives in `$HOME/grok-verify-evidence/NAME` (or the selected evidence directory), outside Git. Each drive records its action/RPC transcript, effective **sanitized** config, process identity, request/response pairs and `evidence.json`. Session files and logs are written directly into that persistent evidence directory through owned symlinks. Never commit raw captures.
+Evidence lives at `$RUN`, outside Git, and survives cleanup. Each drive records actions/RPCs, effective sanitized config, process identity, request/response pairs and `evidence.json`; `environment.json` and state pin the selected profile file/hash and actual paths/models. Session/log directories write directly to the persistent proof folder through owned links. Never commit raw captures.
 
-The recorder forwards original request-body bytes and native URL paths to the configured origin. It handles Responses `/v1/responses`, Messages `/v1/messages`, Chat Completions, and Gemini `/v1beta/models/MODEL:streamGenerateContent?alt=sse`. Gemini's model comes from the URL, **not `body.model`**. Request artifacts retain parsed body, raw-body hash/length, header **names** and noncredential request ID; response artifacts retain streaming bytes, raw-response hash/length, HTTP status, EOF and elapsed time. Credentials and auth-prefix fields are never evidence to quote. Redacted fidelity evidence fails the code/signature comparison instead of silently passing.
+The recorder prefixes local URLs by original origin and removes that routing prefix before forwarding. It does not rewrite request-body bytes or native API paths; auth must belong to that origin. This keeps two direct providers and proxy routes separate without sending one profile's key to another host. Gemini derives its model from the URL, not `body.model`. Artifacts retain parsed body, raw hashes/lengths, header **names**, noncredential IDs, complete streamed response bytes/status/EOF/time; never quote credential/auth-prefix values.
 
-Use `evidence.json.primary_requests` in recorded order, with `actions.json` turn boundaries. It separately lists title, recap, dashboard, metadata and compaction requests. One user turn can contain several primary POSTs. Do not select `req-0001` as turn one, count every POST as an inference, or use a declaration/usage field alone as execution proof. Unknown POST roles fail visibly. Side-call status is preserved but never substitutes for primary success.
+Use the primary index with actual user-turn boundaries. Metadata, titles, recap, dashboard and compaction remain separate; one turn can have several primary POSTs. Do not use the first numbered request, declarations or usage alone as execution proof. Require returned results/state, complete 200 streams and the mapped observable outcome. Native code additionally requires successful provider execution, exact part/ID/signature replay and a clean switched wire. Redacted fidelity evidence fails instead of masking differences.
 
-Require real returned results, HTTP 200 plus the wire's terminal marker, useful completed user turns, and the feature's observable state. Gemini proof additionally requires provider `executableCode` and `codeExecutionResult`, exact same-model replay including IDs/signatures, correct arithmetic, and their absence on the Opus wire. Search proof requires actual search response blocks and inert MCP execution. Compaction proof distinguishes an input `compaction_trigger` from local summary artifacts. The recorder observes **harness → deployed proxy**, not proxy → first-party provider.
-
-Standalone offline extraction is also executable:
-
-```sh
-python3 -B "$SKILL/helpers/evidence.py" "$RUN/drives/gemini-code" --check gemini-code
-```
+Proxy captures observe harness → configured proxy, not first-party delivery. First-party delivery is unverified until its adapted target runs. Standalone offline extraction is `python3 -B "$SKILL/helpers/evidence.py" "$RUN/drives/LABEL" --check CHECK`.
 
 ## Cleanup
 
 ```sh
 python3 -B "$VERIFY" cleanup --run "$RUN"
-python3 -B "$VERIFY" evidence --run "$RUN" --check gemini-code
-python3 -B "$VERIFY" sweep "$SKILL" "$RUN"
+python3 -B "$VERIFY" evidence --run "$RUN"
+python3 -B "$VERIFY" sweep --profile "$PROFILE" "$SKILL" "$RUN"
 ```
 
-Cleanup verifies the owned marker and PID start identities, refuses an active unrelated helper, and removes only that run's temporary root. Each drive's `finally` already stops its own binary/process group and loopback server. No process-name kill, operator leader kill, Cargo cleanup, shared HOME deletion or Git cleanup is used. Cleanup is repeatable. The final receipt requires the temp root gone, proof directory still present, and unchanged source config/binary. Run cleanup after a failed attempt too; inspect/retain the failed evidence, then launch a new name. Never reuse a drive label or overwrite captures.
+Cleanup checks ownership markers/PID starts, refuses a concurrently active unrelated helper and removes only this run's temp root. Drives already stop their own process group/server in `finally`. No process-name/leader kill, Cargo cleanup, shared-home deletion or Git cleanup is used. Require removed temp state, surviving proof and unchanged source config/binary. Clean failed attempts too, retain their evidence and use new names/labels.
 
 ## Helpers
 
-- `python3 -B "$VERIFY" --help` lists the control commands above. Entry scripts and fixtures are executable; Python is shown explicitly for consistent interpreter selection.
-- `python3 -B "$SKILL/helpers/test_helpers.py"` runs only deterministic offline helper tests, not product tests or provider calls. `common.py` and `capture.py` are imported support modules, not additional launch commands.
-- Init seeds either `python3 fixtures/refprobe_mcp.py` or `python3 fixtures/fleet_mcp.py` into the private MCP config using the resolved interpreter and copied fixture path. Both speak stdio JSON-RPC and have no external service mutations. The fleet fixture exposes 300 tools; refprobe retains the nested `$ref` schema. Invoking a fixture directly waits for JSON-RPC stdin; it is not a network server.
-- `sweep` scans case-insensitive `sk[-_]` tokens with 16+ trailing characters, JWTs, long Bearer tokens and literal credentials. The mandatory proxy key plus non-path secret-named environment values are loaded through a **0600 pattern file**, never argv; the pattern file is removed afterward. It fails on an unset proxy key or a hit, and reports paths/counts only. Do not quote raw logs before this check.
+- `python3 -B "$VERIFY" --help` lists controls; `profile --profile "$PROFILE" --shell` exports public variables safely. Main/evidence/tests and fixtures are executable. Imported `common.py`, `capture.py` and `profiles.py` are support modules, not extra launch commands.
+- `python3 -B "$SKILL/helpers/test_helpers.py"` runs deterministic offline helper/profile tests, no provider calls or product builds.
+- Init copies the selected `refprobe_mcp.py` or `fleet_mcp.py` and interpreter into private stdio MCP settings. Both have no external service mutations; the fleet has 300 tools and refprobe preserves its nested `$ref` schema.
+- `sweep --profile "$PROFILE"` checks case-insensitive sk/JWT/long-Bearer shapes and literal required-profile/all-environment secrets via a removed **0600 pattern file**, never argv. Unset required keys or hits fail; only names/counts/paths are reported.
 
-Use `/maintain-verification-skill` (`/pstack:maintain-verification-skill` in Claude Code) to keep the feature map and these commands aligned with future app changes. The [proof record](PROOF.md) distinguishes fresh helper proof from inherited feature receipts and unrun surfaces.
+Use `/maintain-verification-skill` (`/pstack:maintain-verification-skill` in Claude Code) to keep profiles and the feature map honest as the app changes. [PROOF.md](PROOF.md) states exactly which profile/path ran and what remains unverified.

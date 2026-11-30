@@ -1,0 +1,74 @@
+{
+  "schema_version": 1,
+  "id": "proxy-palanisd-mac-1",
+  "kind": "proxy",
+  "status": "VERIFIED-LIVE",
+  "machine": "palanisd-mac-1",
+  "seed_mode": "operator",
+  "expected_version": "grok 1.0.45 (e5a5ce0fe30a)",
+  "expected_binary_sha256": "14cf2bb7b50b6eea8efa7506e4d7afd3f06b2b65e38d1b9227c58790053d947b",
+  "catalogue_origin": "https://llm-proxy-api.ai.eng.netapp.com",
+  "catalogue_base_url": "https://llm-proxy-api.ai.eng.netapp.com/v1",
+  "default_env_key": "CODEX_LLM_PROXY_KEY",
+  "required_credentials": ["CODEX_LLM_PROXY_KEY"],
+  "disabled_catalogue_endpoints": {
+    "xai_api_base_url": "http://127.0.0.1:1/v1",
+    "cli_chat_proxy_base_url": "http://127.0.0.1:1/v1"
+  },
+  "paths": {
+    "binary": "/Users/palanisd/.local/bin/grok",
+    "config": "/Users/palanisd/.grok/config.toml",
+    "ca": "/Users/palanisd/.config/grok-ca/netapp-chain.pem",
+    "code_worktree": "/Users/palanisd/Projects/upstream/wt/grok-verify-skill",
+    "redteam_root": "/Users/palanisd/Projects/upstream/wt/grok-build-responses/smoke/redteam",
+    "baked_catalog": "/Users/palanisd/Projects/upstream/wt/grok-verify-skill/crates/codegen/xai-grok-models/default_models.json",
+    "evidence_root": "/Users/palanisd/grok-verify-evidence",
+    "temp_parent": "/tmp",
+    "cargo_home": "/Users/palanisd/.cargo",
+    "rustup_home": "/Users/palanisd/.rustup"
+  },
+  "roles": {
+    "smoke": "gemini-3.8-flash",
+    "openai": "gpt-6.1-sol",
+    "anthropic": "claude-opus-5.5",
+    "messages_search": "claude-opus-5.5",
+    "responses_search": "gpt-6.1-sol",
+    "gemini": "gemini-3.8-flash",
+    "switch_from": "gpt-6.1-sol",
+    "switch_to": "claude-opus-5.5",
+    "baked_windows": "claude-opus-5.5"
+  },
+  "budgets": {"headless": 2, "acp": 12, "maximum_posts": 12, "max_turns": 6, "timeout": 180, "regression": 80},
+  "regression_cases": ["k5s6-smoke-sol", "k5s6-smoke-opus", "k5s6-smoke-qwen", "k5s6-smoke-grok", "k5s6-smoke-opus-searchon", "k5s6-native-opus-2turn-v2", "k5s6-native-sol-2turn", "ts-native-luna-2turn", "ts-native-terra61-2turn"],
+  "baked_allowed": true,
+  "enabled_journeys": ["gemini-code", "messages-reuse", "messages-interleave", "responses-client", "compaction-local", "compaction-remote", "model-switch", "baked-windows"],
+  "doctor_requests": [
+    {"name": "proxy_models", "url": "https://llm-proxy-api.ai.eng.netapp.com/v1/models", "credential": "CODEX_LLM_PROXY_KEY", "headers": {"Authorization": "Bearer {credential}"}}
+  ],
+  "config_snapshot_sha256": "ffaff3d51db3594af809e38a17c661d47461ed9f453f297f77a99962237ad9be",
+  "config_rows": {
+    "gpt-6.1-sol": {"api_backend": "responses", "context_windows": [262144, 500000, 922000], "supports_search_tool": true},
+    "gpt-6-luna": {"api_backend": "responses", "context_windows": [262144, 500000, 922000], "supports_search_tool": true},
+    "gpt-6.1-terra": {"api_backend": "responses", "context_windows": [262144, 500000, 922000], "supports_search_tool": true},
+    "claude-opus-5.5": {"api_backend": "messages", "context_windows": [262144, 500000, 1000000], "supports_search_tool": true},
+    "claude-sonnet-5.5": {"api_backend": "messages", "context_windows": [262144, 500000, 1000000], "supports_search_tool": true},
+    "claude-haiku-4-5": {"api_backend": "messages", "context_window": 200000},
+    "grok-4.7": {"api_backend": "chat_completions", "context_window": 524288},
+    "qwen3.8-flash-next": {"api_backend": "responses", "model": "qwen3.8-flash-next", "base_url": "https://inference.gitops-inf-onprem-cls-01.cls.eng.netapp.com/v1", "env_key": "GROK_DIRECT_PLACEHOLDER_KEY"},
+    "qwen3.8-flash-next-messages": {"api_backend": "messages", "model": "qwen3.8-flash-next", "base_url": "https://inference.gitops-inf-onprem-cls-01.cls.eng.netapp.com/v1", "env_key": "GROK_DIRECT_PLACEHOLDER_KEY"},
+    "gemini-4-argon": {"api_backend": "generate_content", "base_url": "https://llm-proxy-api.ai.eng.netapp.com/v1beta", "context_windows": [262144, 500000, 1048576], "server_tools": "code_execution", "supports_search_tool": false},
+    "gemini-4-carbon": {"api_backend": "generate_content", "base_url": "https://llm-proxy-api.ai.eng.netapp.com/v1beta", "context_windows": [262144, 500000, 1048576], "server_tools": "code_execution", "supports_search_tool": false},
+    "gemini-3.8-flash": {"api_backend": "generate_content", "base_url": "https://llm-proxy-api.ai.eng.netapp.com/v1beta", "context_windows": [262144, 500000, 1048576], "server_tools": "code_execution", "supports_search_tool": false},
+    "gemini-3.8-flash-cyber": {"api_backend": "generate_content", "base_url": "https://llm-proxy-api.ai.eng.netapp.com/v1beta", "context_windows": [262144, 500000, 1048576], "server_tools": "code_execution", "supports_search_tool": false}
+  },
+  "evidence_runs": {
+    "cold_failed": "/Users/palanisd/grok-verify-evidence/cold-gemini-20261130T035840Z",
+    "cold": "/Users/palanisd/grok-verify-evidence/cold-gemini-20261130T040809Z",
+    "broken_restored": "/Users/palanisd/grok-verify-evidence/broken-code-20261130T041247Z",
+    "baked_failed": "/Users/palanisd/grok-verify-evidence/baked-zero-turn-20261130T041639Z",
+    "baked": "/Users/palanisd/grok-verify-evidence/baked-zero-turn-20261130T043002Z",
+    "profile_layer": "/Users/palanisd/grok-verify-evidence/profile-layer-20261130T052459Z"
+  },
+  "campaign_evidence_root": "/Users/palanisd/Projects/upstream/grok/plans/items/ship-gemini-merge",
+  "regression_report": "/Users/palanisd/Projects/upstream/wt/grok-build-responses/smoke/redteam/report/catalogue-e5a5ce0f-20261130T015326Z"
+}

@@ -1,28 +1,29 @@
 # Native tool search on Messages rows
 
-An Opus or Sonnet user discovers a tool through provider-hosted BM25, executes it, then reuses it in the same session without another discovery. A separate stress journey proves a usable first continuation after interleaved thinking/search.
+The proxy Messages row discovers a tool through provider BM25, executes it and reuses it in the same session. A separate stress journey proves the first usable continuation after interleaved thinking/search.
 
 ## Sub-features
 
-- `messages-bm25`: native server search with full deferred fleet schemas and no legacy bridge.
-- `messages-reuse`: finance then payroll are actually looked up in two user turns.
-- `messages-interleave`: observed thinking/search/thinking followed by first-attempt HTTP 200.
+- `messages-bm25`: native server search, deferred fleet schemas, no legacy bridge.
+- `messages-reuse`: finance then payroll really execute in two user turns.
+- `messages-interleave`: captured thinking/search/thinking followed by first-attempt 200.
 
 ## How to get to it (user POV)
 
-Choose `claude-opus-5.5` or `claude-sonnet-5.5` with `grok -m MODEL -p PROMPT`; continue with `-c` in the same cwd/home. An ACP client reaches the same feature through the selected session model and user prompts.
+Choose `$MESSAGES_SEARCH_MODEL` with `-m` or the ACP model selector; ask for a fleet lookup and continue in the same home/cwd.
 
 ## Driving it with verify-grok
 
-Preconditions: the selected operator row uses Messages and enables native search; init a fresh run with `--fixture fleet`. Do not toggle capabilities just to hide an unmet precondition.
+Preconditions: `$VERIFY_PROFILE_KIND=proxy`, native search enabled on the selected row, fresh fleet run and doctor PASS.
 
-- **Launch.** Set `NAME="messages-$(date -u +%Y%m%dT%H%M%SZ)"`, `RUN="$HOME/grok-verify-evidence/$NAME"`; run `python3 -B "$VERIFY" init --name "$NAME" --fixture fleet` and `python3 -B "$VERIFY" doctor --run "$RUN"`.
-- **Reuse.** Run `python3 -B "$VERIFY" acp --run "$RUN" --journey messages-reuse --max-posts 12`. Require the native call/result pair, deferred MCP schemas, no bridge, finance/payroll fixture calls, both returned check tokens and no search in turn two.
-- **Stress.** In another fresh fleet run, execute `python3 -B "$VERIFY" acp --run "$RUN" --journey messages-interleave --effort max --max-posts 12`. `--model claude-sonnet-5.5` selects the Sonnet control. Require a captured interleave and its first next primary request returning 200; an unobserved interleave is not proof.
-- **Retain proof.** Run `python3 -B "$VERIFY" evidence --run "$RUN"`, then cleanup. Read parsed server blocks and actual fixture results, not a usage counter.
+- **Launch.** Set unique `NAME`/`RUN`; run `python3 -B "$VERIFY" init --profile "$PROFILE" --name "$NAME" --fixture fleet` and doctor.
+- **Reuse.** Run `python3 -B "$VERIFY" acp --run "$RUN" --journey messages-reuse --model "$MESSAGES_SEARCH_MODEL" --max-posts 12`. Require native pair, deferred schemas, bridge absence, both fresh fixture results and no search in turn two.
+- **Stress.** In another fleet run use `--journey messages-interleave --model "$MESSAGES_SEARCH_MODEL" --effort max --max-posts 12`. Require an observed interleave and its first next primary 200; unobserved is not PASS.
+- **First-party lighter variant — UNVERIFIED.** On the adapted template use `python3 -B "$VERIFY" headless --run "$RUN" --label messages-smoke --model "$ANTHROPIC_MODEL" --max-turns 1 --max-posts 2 --prompt 'Reply with exactly MESSAGES-PROFILE-OK. Do not use tools.' --expect MESSAGES-PROFILE-OK`. This verifies direct Messages routing/terminal/answer, **not BM25**. A real direct native-search trial needs a supported model/role and separately approved tiny budget; the cheap template does not advertise search.
 
 ## Gotchas
 
-- Initial title calls can be the first POST. The primary helper excludes them.
-- The original max-effort 300-tool commands and first-attempt results ran in `CATALOGUE-FLIP-r1.md`; two-turn `-p`/`-c` reuse ran in `TOOLSEARCH-AB-MIN-r1.md` under the campaign's `items/ship-gemini-merge` directory. Their fixtures are the source of this bundled fleet fixture.
-- Haiku's original refprobe proof is distinct from this fleet stress recipe. Arbitrary text/redacted-thinking fidelity and Selected cutover are not certified by this check.
+- The 300-tool reuse/stress battery requires the proxy profile and exceeds the template's two-POST budget.
+- Initial title calls are auxiliary but consume budget. Never use the first POST as the first user inference.
+- Original max-effort and reuse commands/receipts are indexed by the proxy profile; they do not prove direct Anthropic behavior.
+- Haiku/refprobe, arbitrary text/redacted-thinking fidelity and Selected cutover are distinct claims, not certified here.

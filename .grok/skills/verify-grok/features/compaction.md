@@ -1,27 +1,29 @@
 # Compaction: local fallback and remote-v2
 
-A user compacts an existing tool-using Sol conversation, then continues with a fresh tool lookup without losing the supported native search/deferral surface.
+The full proxy journey compacts a tool-using conversation, then performs a fresh probe without losing its native search/deferral surface.
 
 ## Sub-features
 
-- `compact-local`: an 8192 output cap selects local full-replace summarization, not an invalid remote trigger.
-- `compact-remote`: a supported existing cap permits a real remote-v2 trigger and provider compaction output.
-- `compact-continue`: the next primary keeps native client search, read-file deferral and `store:false`, then executes the new probe.
+- `compact-local`: captured 8192 cap selects local replacement, not an invalid native trigger.
+- `compact-remote`: supported cap permits actual remote-v2 trigger/output.
+- `compact-continue`: next primary preserves search/deferral/store policy and executes the new probe.
 
 ## How to get to it (user POV)
 
-In a Sol session run `/compact` after discovering/calling refprobe with `version`; then ask for `help`. ACP `session/prompt` carries the same slash command and follow-up.
+In a session using `$OPENAI_MODEL`, discover/call refprobe with `version`, run `/compact`, then ask for `help`. ACP carries the real slash command.
 
 ## Driving it with verify-grok
 
-Preconditions: fresh Sol/refprobe run and doctor PASS. Pick one engine; do not try both with one profile.
+Preconditions: proxy profile, fresh refprobe run and doctor PASS. Choose one scenario; environment selection is separate.
 
-- **Local.** Set a unique `NAME`/`RUN`; run `python3 -B "$VERIFY" init --name "$NAME" --fixture refprobe --profile compaction-local`, doctor, then `python3 -B "$VERIFY" acp --run "$RUN" --journey compaction-local --max-posts 12`.
-- **Remote.** In another run initialize with `--profile compaction-remote`, doctor, then `python3 -B "$VERIFY" acp --run "$RUN" --journey compaction-remote --max-posts 12`. The helper retains the original Sol cap and refuses a cap below 20000 instead of widening it.
-- **Prove.** Run `python3 -B "$VERIFY" evidence --run "$RUN"`. Require a nonempty successful local compaction artifact and no trigger at 8192, or an input `compaction_trigger` plus actual provider `compaction` output for remote-v2. Both compact and next-primary bodies retain search/deferral, the cap and `store:false`; actual refprobe calls are `version` then `help`. Cleanup retains summaries and captures.
+- **Local.** Run `python3 -B "$VERIFY" init --profile "$PROFILE" --name "$NAME" --fixture refprobe --scenario compaction-local`, doctor, then `python3 -B "$VERIFY" acp --run "$RUN" --journey compaction-local --max-posts 12`.
+- **Remote.** In another run choose `--scenario compaction-remote`, then `--journey compaction-remote --max-posts 12`. Retain the existing cap; a below-minimum cap is not silently widened.
+- **Prove.** Run `python3 -B "$VERIFY" evidence --run "$RUN"`. Require a successful nonempty local artifact/no trigger, or native input trigger plus actual provider compaction output. Preserve cap/search/deferral/store policy and fresh `version`/`help` execution. Cleanup retains artifacts.
+- **First-party lighter variant — UNVERIFIED target-side adaptation.** Generic upstream local compaction can be checked on an already completed cheap baseline: use the adapted compatible ACP runner to send `/compact Preserve the previous marker` once, then at most one marker-recall prompt. Require the actual nonempty compaction artifact and retained marker, with no proxy trigger assumption. Keep the profile's two-POST cap including auxiliaries. The full named proxy scenarios are intentionally disabled in the template; if runner/history/title behavior is not adapted, report the unmet precondition rather than run them.
 
 ## Gotchas
 
-- Remote-v2 is a normal streaming POST `/v1/responses` with a **trailing input item**, not a `/responses/compact` endpoint or top-level trigger field.
-- Deferral here is the supported `deferred_tools = "read_file"` control, not a claim that all MCP schemas ride top-level on Responses.
-- These exact user sequences ran in `.scratch/native-search/live-160f4a26/probe_binary.py`, with local P5-r3 and remote P5b receipts described in `NATIVE-SEARCH-FIX-r1.md`. Their helper rerun is not implied by the new Gemini cold proof.
+- Remote-v2 here is a streaming Responses request with a trailing input trigger, not a generic direct-provider compact endpoint.
+- The supported read-file deferral control does not prove top-level MCP deferral on every provider.
+- A plain answer saying “compacted” is not proof; inspect the artifact and next request.
+- Proxy source receipts are indexed in its profile; none establish direct-provider compaction behavior.

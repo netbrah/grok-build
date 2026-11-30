@@ -1,27 +1,29 @@
 # Model switch
 
-A user changes the selected model without starting a different conversation, and the new model answers using actual prior user history.
+A user selects another model without replacing the conversation, and the new row answers using actual prior user history.
 
 ## Sub-features
 
-- `switch-accepted`: ACP returns a successful `session/set_model` verdict.
-- `switch-used`: a primary request actually uses the new model and recalls the prior marker.
-- `switch-native-code`: Gemini → Opus strips foreign code/signature parts, covered by the Gemini journey.
+- `switch-accepted`: successful real ACP switch verdict.
+- `switch-used`: a primary request uses the new row and recalls the marker.
+- `switch-native-code`: code-bearing native switch strips foreign fields, covered by the proxy Gemini journey.
 
 ## How to get to it (user POV)
 
-Select a model with `-m` at launch. In an ACP client change the session model with `session/set_model`; the CLI equivalent is continuing the same cwd/session with `-c -m NEW_MODEL`.
+Use `session/set_model` in ACP, or `-c -m NEW_MODEL` in the same private cwd/home. Models come from `$SWITCH_FROM_MODEL` and `$SWITCH_TO_MODEL`, not a machine-specific literal.
 
 ## Driving it with verify-grok
 
-Preconditions: a fresh default/refprobe run, both model rows reachable, doctor PASS. The default switch is Sol → Opus.
+Preconditions: both profile rows reachable, a completed baseline for the lighter variant, doctor PASS and owned state not yet cleaned.
 
-- **Drive.** Run `python3 -B "$VERIFY" acp --run "$RUN" --journey model-switch --max-posts 6`. Override the starting row with `--model` or target with `--to-model` when that row is configured.
-- **Prove.** Run `python3 -B "$VERIFY" evidence --run "$RUN" --check model-switch`. Require successful switch RPC, primary requests on two rows, completed 200 streams and the new row's recalled `VERIFY_GROK_SWITCH_218`. Cleanup, then recheck the same evidence.
-- **Code-bearing switch.** Use `--journey gemini-code` instead when foreign code/signature stripping is the feature under test; a plain marker switch does not certify it.
+- **Proxy full journey.** Run `python3 -B "$VERIFY" acp --run "$RUN" --journey model-switch --model "$SWITCH_FROM_MODEL" --to-model "$SWITCH_TO_MODEL" --max-posts 6`, then `evidence --check model-switch`. Require successful RPC, two actual rows, complete 200 streams and recalled `VERIFY_GROK_SWITCH_218`.
+- **First-party lighter variant — UNVERIFIED.** From an already completed cheap baseline that returned `VERIFY_GROK_HEADLESS_218`, run `python3 -B "$VERIFY" headless --run "$RUN" --label switch-light --model "$ANTHROPIC_MODEL" --continue --max-turns 1 --max-posts 2 --prompt 'Repeat the exact marker from the previous turn. Do not use tools.' --expect VERIFY_GROK_HEADLESS_218`. Inspect this primary's row/endpoint and returned marker alongside the prior baseline capture. This normally needs one new primary call; do not hide an extra seed/title inside the two-POST feature budget.
+- **Retain.** Cleanup after inspection; the capture and actual CLI `-c` argv must survive.
+- **Code-bearing variant.** Use the proxy `gemini-code` journey when foreign native parts are the claim; a plain marker switch does not certify it.
 
 ## Gotchas
 
-- Changing cwd or GROK_HOME creates a different continuation lookup; keep both fixed.
-- A successful RPC alone does not prove the next wire request used the new model.
-- Real cross-wire switching ran in the three-turn `GEMINI-CODE-EXEC-r1.md` proof. The plain marker wrapper is seeded coverage; its fresh status is in `PROOF.md`.
+- A successful RPC alone does not prove the next request selected the new row.
+- Changing HOME/GROK_HOME/cwd breaks continuation lookup. The baseline must be a real prior user turn, not seeded JSON history.
+- A two-turn ACP variant on the template must fit titles in the same cap and have an adapted upstream runner; otherwise use the completed-baseline continuation.
+- Proxy and first-party receipts are separate; the template remains unverified until target execution.

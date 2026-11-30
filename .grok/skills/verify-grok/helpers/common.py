@@ -7,14 +7,12 @@ import tempfile
 import tomllib
 from urllib.parse import urlsplit
 
-PROXY = "https://llm-proxy-api.ai.eng.netapp.com"
-EXPECTED_VERSION = "grok 1.0.45 (e5a5ce0fe30a)"
 ROW_FIELDS = set("api_backend auth_scheme auto_compact_threshold_percent base_url cache_ttl "
                  "context_window context_windows deferred_tools description env_key env_http_headers "
                  "extra_headers max_completion_tokens model model_family multi_agent_v2 name "
                  "reasoning_effort reasoning_efforts server_tools strict_responses_input "
                  "supports_backend_search supports_reasoning_effort supports_search_tool".split())
-PUBLIC_HEADERS = {"anthropic-beta", "x-codex-beta-features", "x-grok-api-version"}
+PUBLIC_HEADERS = {"anthropic-beta", "anthropic-version", "x-codex-beta-features", "x-grok-api-version"}
 SECRET_SHAPES = re.compile(
     rb"(?i)(?<![a-z0-9])sk[-_][a-z0-9_-]{16,}|"
     rb"eyJ[a-z0-9_-]+\.[a-z0-9_-]+\.[a-z0-9_-]+|"
@@ -105,10 +103,10 @@ class Redactor:
         return SECRET_SHAPES.sub(b"[credential-redacted]", data)
 
 
-def sanitized_config(source, baked_rows=None):
+def sanitized_config(source, baked_rows=None, *, defaults):
     redactor = Redactor()
     endpoints = source.get("endpoints", {})
-    original_base = safe_base(endpoints.get("models_base_url", PROXY + "/v1"))
+    original_base = safe_base(endpoints.get("models_base_url", defaults["catalogue_base_url"]))
     rows = {}
     routes = {}
     originals = ({row["id"]: row for row in baked_rows} if baked_rows is not None
@@ -124,9 +122,9 @@ def sanitized_config(source, baked_rows=None):
         else:
             row = {}
         base = safe_base(original.get("base_url", original_base))
-        key = original.get("env_key", endpoints.get("default_env_key", "CODEX_LLM_PROXY_KEY"))
+        key = original.get("env_key", endpoints.get("default_env_key", defaults["default_env_key"]))
         if baked_rows is not None:
-            key = "CODEX_LLM_PROXY_KEY"
+            key = defaults["default_env_key"]
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
             raise ValueError("env_key must name an environment variable")
         row.update(base_url=base, env_key=key)
@@ -147,7 +145,7 @@ def sanitized_config(source, baked_rows=None):
         raise ValueError("operator config has no model rows")
     config = {
         "disable_web_search": True, "disabled_mcp_servers": [], "model": rows,
-        "endpoints": {"default_env_key": endpoints.get("default_env_key", "CODEX_LLM_PROXY_KEY")},
+        "endpoints": {"default_env_key": endpoints.get("default_env_key", defaults["default_env_key"])},
         "features": {"turn_summary": False, "remote_compaction_v2": True},
         "plugins": {"enabled": []}, "memory": {"enabled": False},
         "compat": {vendor: {key: False for key in ("agents", "hooks", "mcps", "rules", "sessions", "skills")}
@@ -160,8 +158,7 @@ def sanitized_config(source, baked_rows=None):
         config["models"]["allowed_models"] = list(rows)
         config["endpoints"]["models_base_url"] = original_base
     else:
-        config["endpoints"].update(xai_api_base_url="http://127.0.0.1:1/v1",
-                                   cli_chat_proxy_base_url="http://127.0.0.1:1/v1")
+        config["endpoints"].update(defaults["disabled_catalogue_endpoints"])
     return config, routes
 
 
@@ -174,9 +171,10 @@ def child_env(state):
     root = Path(state["temp_root"])
     env.update(HOME=str(root / "user-home"), GROK_HOME=str(root / "grok-home"),
                TMPDIR=str(root / "tmp"), CARGO_HOME=state["cargo_home"], RUSTUP_HOME=state["rustup_home"],
-               GROK_EXTRA_CA_BUNDLE=str(root / "grok-home/ca.pem"),
-               SSL_CERT_FILE=str(root / "grok-home/ca.pem"), GROK_AUTH_EXPIRED="1",
-               GROK_AGENT_DASHBOARD="0", FLEET_CALL_LOG=str(Path(state["evidence"]) / "mcp-calls.jsonl"))
+               GROK_AUTH_EXPIRED="1", GROK_AGENT_DASHBOARD="0",
+               FLEET_CALL_LOG=str(Path(state["evidence"]) / "mcp-calls.jsonl"))
+    if state.get("ca_path"):
+        env.update(GROK_EXTRA_CA_BUNDLE=state["ca_path"], SSL_CERT_FILE=state["ca_path"])
     return env
 
 
@@ -207,11 +205,12 @@ def scrub_tree(root):
         private_write(path, redactor.scrub(data))
 
 
-def sweep(roots):
-    if not os.environ.get("CODEX_LLM_PROXY_KEY"):
-        raise ValueError("CODEX_LLM_PROXY_KEY is unset; literal sweep cannot certify absence")
-    required = os.environ["CODEX_LLM_PROXY_KEY"].encode()
-    values = sorted(set(credential_values() + [required, required.split(b"key=", 1)[-1]]), key=len, reverse=True)
+def sweep(roots, required_credentials):
+    missing = [name for name in required_credentials if not os.environ.get(name)]
+    if missing:
+        raise ValueError("required credential(s) unset; literal sweep cannot certify absence: " + ", ".join(missing))
+    required = [os.environ[name].encode() for name in required_credentials]
+    values = sorted(set(credential_values() + required + [value.split(b"key=", 1)[-1] for value in required]), key=len, reverse=True)
     for root in roots:
         if not Path(root).is_dir():
             raise ValueError("sweep roots must be existing directories")
