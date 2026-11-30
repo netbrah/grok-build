@@ -15,6 +15,30 @@ const isServer = (it) => it && it.execution === 'server';
 const typeOf = (it) => (it && typeof it === 'object' ? it.type : undefined);
 
 // ---- u2: the declaration -------------------------------------------------
+// Deferred tools, as the provider's declare-iff rule counts them (r6, EL 2026-11-30).
+// - a top-level tool with defer_loading:true (function; also `type: mcp`, which docs and
+//   openapi allow but no capture covers: tools-tool-search.md:14, openapi.yaml:57691-57694@abe304d);
+// - each member function of a `type: namespace` with defer_loading:true. Docs: "For
+//   namespaces, defer_loading applies to the functions inside the namespace, not to the
+//   namespace object itself" (harness-lab docs/openai/.../tools-tool-search.md:20). Measured
+//   200 with bare tool_search and deferred namespace members only, zero top-level deferred
+//   tools: P1-mini/mcp_hosted_t1.req.json, u2u4-sol/t1_ns.req.json (first-party captures,
+//   @0a8f2a5 / @b3f06f4). F2 brief: F1's predicate "must count deferred namespace members"
+//   (hs-f2-mcp-deferred.md:50-52, harness-lab PR #59 @aa110842).
+// - NOT defer_loading on the namespace object: NamespaceToolParam has no such field
+//   (openapi.yaml:85387-85420@abe304d); U2.NoDoubleExposure.NamespaceDefer rejects it.
+const isNamespace = (t) => typeOf(t) === 'namespace';
+const membersOf = (t) => (Array.isArray(t?.tools) ? t.tools : []);
+export function deferredToolCount(tools) {
+  let n = 0;
+  for (const t of tools || []) {
+    if (!t || typeOf(t) === TOOL_SEARCH) continue;
+    if (isNamespace(t)) n += membersOf(t).filter((m) => m && m.defer_loading === true).length;
+    else if (t.defer_loading === true) n++;
+  }
+  return n;
+}
+
 // mode: 'off' | 'client' | 'server'. strictBare: server entry must be exactly {"type":"tool_search"}.
 export function checkDeclaration(body, mode, { strictBare = true } = {}) {
   const out = [];
@@ -30,7 +54,8 @@ export function checkDeclaration(body, mode, { strictBare = true } = {}) {
   // (hs-live P2, EL 2026-11-30; grok-build responses.rs:919-932@6448546d declares
   // unconditionally on Server rows). Zero deferred tools: no declaration, and the
   // body is otherwise the Off body (checked against the model in fast-check).
-  if (mode === 'server' && !tools.some((t) => t && t.defer_loading === true)) {
+  // r6: deferred namespace members count (see deferredToolCount).
+  if (mode === 'server' && deferredToolCount(tools) === 0) {
     if (decls.length) out.push(v('U2.ExactlyOneDeclaration', `tools[${decls[0][1]}]`, `server row declares tool_search with zero defer_loading tools (measured 400, hs-live P2)`));
     return out;
   }
@@ -57,7 +82,8 @@ export function checkDeferLoading(body, deferred) {
   const out = [];
   const tools = Array.isArray(body?.tools) ? body.tools : [];
   for (const name of deferred) {
-    const t = tools.find((x) => x && (x.name === name || x?.function?.name === name));
+    const flat = tools.flatMap((x) => (isNamespace(x) ? membersOf(x) : [x]));
+    const t = flat.find((x) => x && (x.name === name || x?.function?.name === name));
     if (!t) continue; // absence is the declaration's business, not this rule's
     if (t.defer_loading !== true) out.push(v('U2.DeferLoadingKept', name, 'deferred tool lost defer_loading:true'));
   }
@@ -66,15 +92,23 @@ export function checkDeferLoading(body, deferred) {
 
 // server body vs client body for the same session: identical except the one
 // declaration entry, and the non-declaration tools keep order and bytes.
-export function checkServerVsClient(serverBody, clientBody) {
+// r6: the F2 delta (mcp__ namespaces added on the server body, search_tool/use_tool
+// withheld) is set aside ONLY on an eligible row: a Codex-dialect Responses Server row
+// (`dialect:"codex"` on the u2-pair line) with >=1 MCP member (F2 brief :16-21, :47;
+// øp knowledge/lead/sitrep.md:60@744160e "Codex-dialect Responses server rows only").
+// The delta itself is judged by U2.NoDoubleExposure*. Any other row, including a pair
+// with no dialect tag, stays byte-strict, so the F2 delta on an ineligible row fails here.
+export function checkServerVsClient(serverBody, clientBody, { dialect } = {}) {
   const out = [];
-  const strip = (b) => {
+  const f2 = dialect === 'codex' && mcpMembers(serverBody?.tools || []).length > 0;
+  const strip = (b, side) => {
     const c = structuredClone(b);
-    c.tools = (c.tools || []).filter((t) => typeOf(t) !== TOOL_SEARCH);
+    c.tools = (c.tools || []).filter((t) => typeOf(t) !== TOOL_SEARCH
+      && !(f2 && isBridge(t)) && !(f2 && side === 'server' && isMcpNamespace(t)));
     return c;
   };
-  const a = JSON.stringify(strip(serverBody));
-  const b = JSON.stringify(strip(clientBody));
+  const a = JSON.stringify(strip(serverBody, 'server'));
+  const b = JSON.stringify(strip(clientBody, 'client'));
   if (a !== b) out.push(v('U2.OnlyDeclarationDiffers', 'body', 'server and client bodies differ outside the declaration'));
   return out;
 }
@@ -82,6 +116,71 @@ export function checkServerVsClient(serverBody, clientBody) {
 // off/client rows: byte-identical to the baseline body captured before u2.
 export function checkByteIdentical(bodyText, baselineText) {
   return bodyText === baselineText ? [] : [v('U2.ByteIdentical', 'body', 'bytes differ from baseline')];
+}
+
+// ---- u2 / F2: no double exposure ---------------------------------------------------
+// F2 (harness-lab PR #59 @aa110842, brief campaigns/hosted-search/briefs/hs-f2-mcp-deferred.md)
+// emits each MCP server as {"type":"namespace","name":"mcp__<server>","tools":[member
+// functions with defer_loading:true]} (:39-43) on Responses + ToolSearchMode::Server +
+// ResponsesReplayDialect::Codex rows only (:16-21), and withholds the bridge there
+// "whenever F2 emits at least one MCP member": "Each MCP member then has exactly one call
+// path, and the bridge is never present beside them" (:46-48). Invariant asked of formal
+// (:100): "on a Server row, no MCP member is reachable both as a deferred function or
+// namespace member and through search_tool/use_tool".
+//   U2.NoDoubleExposure (a): no MCP member has two call paths on a Server row: not through
+//     the bridge (search_tool/use_tool present, and the member's catalog key
+//     `<server>__<tool>` (:45; xai-grok-mcp/src/tool_name.rs qualify_mcp_tool_name) is in
+//     `bridge_catalog` when the line carries one; without it the whole catalog is assumed
+//     reachable), and not as a top-level function named `<server>__<tool>` or
+//     `mcp__<server>__<tool>` (:48 "exactly one call path").
+//   U2.NoDoubleExposure.NamespaceDefer (b): defer_loading never sits on a namespace object
+//     (:42; docs tools-tool-search.md:20; NamespaceToolParam has no such field).
+//   U2.NoDoubleExposure.BridgeWithheld (c): on a Codex-dialect Server row (`dialect:"codex"`
+//     on the trace line; the brief scopes nothing else) with at least one MCP member, neither
+//     search_tool nor use_tool is in tools, whatever the bridge catalog holds (:47-48).
+//     Zero MCP members: the bridge may stay (:49). Rows without a dialect tag are not judged
+//     by (c); (a) still applies to them.
+export const BRIDGE_NAMES = new Set(['search_tool', 'use_tool']); // search_tool/mod.rs:14, use_tool/mod.rs:15
+export const MCP_NS_PREFIX = 'mcp__';
+const toolName = (t) => t?.name ?? t?.function?.name;
+const isBridge = (t) => typeOf(t) === 'function' && BRIDGE_NAMES.has(toolName(t));
+const isMcpNamespace = (t) => isNamespace(t) && typeof t.name === 'string' && t.name.startsWith(MCP_NS_PREFIX);
+// every function member of an mcp__<server> namespace, with its catalog key
+export function mcpMembers(tools) {
+  const out = [];
+  (tools || []).forEach((t, i) => {
+    if (!isMcpNamespace(t)) return;
+    const server = t.name.slice(MCP_NS_PREFIX.length);
+    membersOf(t).forEach((m, j) => {
+      if (m && typeOf(m) === 'function' && typeof m.name === 'string')
+        out.push({ at: `tools[${i}].tools[${j}]`, ns: t.name, name: m.name, key: `${server}__${m.name}`, deferred: m.defer_loading === true });
+    });
+  });
+  return out;
+}
+export function checkNoDoubleExposure(body, { dialect, bridgeCatalog } = {}) {
+  const out = [];
+  const tools = Array.isArray(body?.tools) ? body.tools : [];
+  tools.forEach((t, i) => {
+    if (isNamespace(t) && 'defer_loading' in t)
+      out.push(v('U2.NoDoubleExposure.NamespaceDefer', `tools[${i}]`, `defer_loading on namespace object ${t.name} (members only: tools-tool-search.md:20, brief :42)`));
+  });
+  const members = mcpMembers(tools);
+  if (!members.length) return out;
+  const bridge = tools.map((t, i) => [t, i]).filter(([t]) => isBridge(t));
+  const topLevel = new Map(tools.map((t, i) => [t, i]).filter(([t]) => typeOf(t) === 'function' && !isBridge(t)).map(([t, i]) => [toolName(t), i]));
+  const catalog = Array.isArray(bridgeCatalog) ? new Set(bridgeCatalog) : null;
+  for (const m of members) {
+    if (bridge.length && (!catalog || catalog.has(m.key)))
+      out.push(v('U2.NoDoubleExposure', m.at, `${m.ns}.${m.name} is also reachable through ${bridge.map(([t]) => toolName(t)).join('/')} (catalog key ${m.key})`));
+    for (const alias of [m.key, `${m.ns}__${m.name}`])
+      if (topLevel.has(alias))
+        out.push(v('U2.NoDoubleExposure', m.at, `${m.ns}.${m.name} is also a top-level function tools[${topLevel.get(alias)}] (${alias})`));
+  }
+  if (dialect === 'codex')
+    for (const [t, i] of bridge)
+      out.push(v('U2.NoDoubleExposure.BridgeWithheld', `tools[${i}]`, `${toolName(t)} on a Codex-dialect Server row with ${members.length} MCP member(s) (brief :47-48)`));
+  return out;
 }
 
 // ---- u3: replayed input ----------------------------------------------------
@@ -257,21 +356,23 @@ export function checkNoRawAfterRemote(input) {
 }
 
 // ---- one trace line ----------------------------------------------------------
-// {wire, mode?, deferred?, body} | {kind:"u2-pair", client, server, deferred?}
+// {wire, mode?, deferred?, dialect?, bridge_catalog?, body} | {kind:"u2-pair", client, server, deferred?, dialect?, bridge_catalog?}
 export function checkLine(line) {
   if (line.kind === 'u2-pair') {
     return [
       ...checkDeclaration(line.server, 'server'),
       ...checkDeclaration(line.client, 'client'),
       ...checkDeferLoading(line.server, line.deferred || []),
-      ...checkServerVsClient(line.server, line.client),
+      ...checkServerVsClient(line.server, line.client, { dialect: line.dialect }),
+      ...checkNoDoubleExposure(line.server, { dialect: line.dialect, bridgeCatalog: line.bridge_catalog }),
     ];
   }
   if (line.kind === 'u2-identity') return checkByteIdentical(line.body_text, line.baseline_text);
   const out = [...checkNoMixedSend(line.body, line.wire), ...checkNoRawAfterRemote(line.body?.input)];
   if (line.wire === 'responses') {
     if (line.mode) out.push(...checkDeclaration(line.body, line.mode));
-    if (line.mode === 'server') out.push(...checkDeferLoading(line.body, line.deferred || []));
+    if (line.mode === 'server') out.push(...checkDeferLoading(line.body, line.deferred || []),
+      ...checkNoDoubleExposure(line.body, { dialect: line.dialect, bridgeCatalog: line.bridge_catalog }));
     out.push(...checkReplayInput(line.body?.input, { wireAdjacent: !!line.wire_adjacent, allowList: !!line.allow_list, stored: line.stored }));
   }
   return out;
