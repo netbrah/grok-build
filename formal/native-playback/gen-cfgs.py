@@ -118,28 +118,121 @@ fl("latch_boundary", src="boundary", invs=["W_RawReturn"]); fl("item", fix="item
 fl("latch_big", mt=4, invs=["W_RawReturn", "W_f1"])
 
 # ---- CipherSwitch (FC): apex ruling 14, NoForeignCiphertextAfterProjectedSwitch, holes h1/h2, item 3 ----
-FCI = ["NoForeignCiphertextAfterProjectedSwitch", "NFC_AnySwitch", "NFC_Scoped", "NFC_ScopedAny",
-       "NoForeignMinterAfterProjectedSwitch", "NoForeignMinterCt", "NoNonClaudeSig", "NoOrphanReplay_RETIRED"]
-def fc(tag, h1="FALSE", h2="off", r8="off", doom="TRUE", pre="TRUE", az=False, mut="none", invs=FCI):
+# ruling 15 (HANDOFF-apex-harness.md:330-380@833b1e4): NFC_R15 (ScopedAny + carve-outs A, B), o1-o3, policies
+FCI = ["NoForeignCiphertextAfterProjectedSwitch", "NFC_AnySwitch", "NFC_Scoped", "NFC_ScopedAny", "NFC_R15",
+       "NoForeignMinterAfterProjectedSwitch", "NoForeignMinterCt", "NoNonClaudeSig", "NoOrphanReplay_RETIRED",
+       "O1_OrphanStripped", "O2_T0Kept", "O3_GateNotBypassed"]
+def fc(tag, h1="FALSE", h2="off", r8="off", doom="TRUE", pre="TRUE", az=False, mut="none", invs=FCI,
+       fix="skip", pol="switch", pend="mem", crash="FALSE", side="FALSE", legacy="FALSE", gate="FALSE",
+       pins="untagged", p400="FALSE", p5="FALSE", msw=3, neut="FALSE", ic="none", ms=4, cc=False):
     models, claude, azs = ('{"c1", "g1", "g2"}', '{"c1"}', '{"g1", "g2"}') if az else ('{"c1", "c2", "g1"}', '{"c1", "c2"}', '{"g1"}')
+    if cc: models, claude, azs = '{"c1", "c2"}', '{"c1", "c2"}', '{}'  # Claude-only: isolates carve-out B
     for inv in invs:
         w(f"FC_{tag}__{inv}", [("MODELS", models), ("CLAUDE", claude), ("AZ", azs), ("H1", h1), ("H2", f'"{h2}"'),
           ("R8", f'"{r8}"'), ("DOOM", doom), ("PRE", pre), ("AZKEEP", "TRUE" if az else "FALSE"),
-          ("MUT", f'"{mut}"'), ("MaxItems", 3), ("MaxSends", 4), ("MaxSwitch", 3)], ["TypeOK", inv])
-for r8 in ["off", "on", "item3"]:
-    pfx = "" if r8 == "off" else f"{r8}_"
-    for orph in [True, False]:
-        o = dict() if orph else dict(doom="FALSE", pre="FALSE")
-        sfx = "" if orph else "_noorph"
-        fc(f"{pfx}base{sfx}", r8=r8, **o)
-        fc(f"{pfx}h1{sfx}", h1="TRUE", r8=r8, **o)
-        fc(f"{pfx}h2skip{sfx}", h2="skip", r8=r8, **o)
-        fc(f"{pfx}h2code{sfx}", h2="code", r8=r8, **o)
-        fc(f"{pfx}h1_h2code{sfx}", h1="TRUE", h2="code", r8=r8, **o)
-fc("base", invs=["W_ProjWork", "W_OrphanCt", "W_OrphanCtAfterProj", "W_SendAfterProj"])
-fc("h1", h1="TRUE", invs=["W_Mid"]); fc("h2skip", h2="skip", invs=["W_Mid"])
-fc("h2code", h2="code", invs=["W_ProjWork"])
-fc("azkeep", az=True); fc("azkeep", az=True, invs=["W_ProjWork"])
+          ("MUT", f'"{mut}"'), ("OWNERFIX", f'"{fix}"'), ("POLICY", f'"{pol}"'), ("PEND", f'"{pend}"'),
+          ("CRASH", crash), ("SIDE", side), ("LEGACY", legacy), ("GATE", gate), ("PINCASE", f'"{pins}"'),
+          ("PROV400", p400), ("P5INIT", p5), ("NEUT", neut), ("INITCASE", f'"{ic}"'), ("MaxItems", 3), ("MaxSends", ms), ("MaxSwitch", msw)], ["TypeOK", inv])
+for fx in ["skip", "nearest"]:
+    fp = "" if fx == "skip" else "fix_"
+    for r8 in ["off", "on", "item3"]:
+        pfx = fp + ("" if r8 == "off" else f"{r8}_")
+        for orph in [True, False]:
+            o = dict(fix=fx) if orph else dict(doom="FALSE", pre="FALSE", fix=fx)
+            sfx = "" if orph else "_noorph"
+            fc(f"{pfx}base{sfx}", r8=r8, **o)
+            fc(f"{pfx}h1{sfx}", h1="TRUE", r8=r8, **o)
+            fc(f"{pfx}h2skip{sfx}", h2="skip", r8=r8, **o)
+            fc(f"{pfx}h2code{sfx}", h2="code", r8=r8, **o)
+            fc(f"{pfx}h1_h2code{sfx}", h1="TRUE", h2="code", r8=r8, **o)
+    fc(f"{fp}azkeep", az=True, fix=fx); fc(f"{fp}azkeep_h1", az=True, h1="TRUE", fix=fx)
+    fc(f"{fp}base", fix=fx, invs=["W_ProjWork", "W_OrphanCt", "W_OrphanCtAfterProj", "W_SendAfterProj", "W_T0"])
+    fc(f"{fp}h1", h1="TRUE", fix=fx, invs=["W_Mid", "W_CarveB"])
+fc("h2skip", h2="skip", invs=["W_Mid"]); fc("h2code", h2="code", invs=["W_ProjWork"])
+fc("azkeep", az=True, invs=["W_ProjWork"])
 fc("mut_noProject", mut="noProject"); fc("mut_noneKept", mut="noneKept")
+# r15 item 3 (pending øp): close h1 at the next send vs at turn end; item 3, orphans on
+POLI = ["NoNonClaudeSig", "NoForeignMinterCt", "NFC_R15", "NoForeignMinterAfterProjectedSwitch", "O1_OrphanStripped"]
+SHAPES = {"h1": dict(h1="TRUE"), "h2skip": dict(h2="skip"), "h1_h2code_crash": dict(h1="TRUE", h2="code", crash="TRUE"),
+          "h1_side": dict(h1="TRUE", side="TRUE")}
+for pol in ["switch", "nextSend", "turnEnd"]:
+    for pend in (["mem"] if pol == "switch" else ["mem", "persist"]):
+        for shp, kw in SHAPES.items():
+            fc(f"pol_{pol}_{pend}_{shp}", r8="item3", pol=pol, pend=pend, invs=POLI, **kw)
+            if pol != "switch": fc(f"pol_{pol}_{pend}_{shp}", r8="item3", pol=pol, pend=pend, invs=["W_Hook"], **kw)
+fc("pol_nextSend_mem_h1_side", r8="item3", pol="nextSend", h1="TRUE", side="TRUE", invs=["W_Side"])
+
+# r15 addenda C: legacy-only orphan generator (apex @e74e128/d8a8462) vs the r14 generator (item3_* rows)
+LEGI = ["NoForeignCiphertextAfterProjectedSwitch", "NFC_R15", "NoNonClaudeSig", "NoForeignMinterAfterProjectedSwitch",
+        "O1_OrphanStripped", "P5_NoOrphanSig"]
+for shp, kw in {"base": {}, "h1": dict(h1="TRUE"), "h2skip": dict(h2="skip"), "h1_h2code": dict(h1="TRUE", h2="code")}.items():
+    for fx in ["skip", "nearest"]:
+        fc(("leg_" if fx == "skip" else "fix_leg_") + f"item3_{shp}", r8="item3", doom="FALSE", legacy="TRUE", fix=fx, invs=LEGI, **kw)
+# r15 addenda A: send-time mint-tag gate cases on h1 (finding 7 corrected), with the 400 view
+for pc in ["untagged", "same", "mismatch", "oneT", "oneI"]:
+    fc(f"gate_{pc}_h1", h1="TRUE", r8="item3", doom="FALSE", legacy="TRUE", gate="TRUE", pins=pc, p400="TRUE", msw=1,
+       invs=["NoClaudeCtOnResponses", "No400", "Err1", "Err2"])
+# r15 addenda B/D/E + addendum 3 (@ddbdb40): policy x case, 400/retry counts (gate on, untagged =
+# RetainOptimistic worst case), neutral render on. t4'' primary, fwd comparison, t4' flagged (withdrawn)
+PCI = ["P5_NoOrphanSig", "NoNonClaudeSig", "NoClaudeCtOnResponses", "R13_OpenTurnClaudeKept",
+       "No400", "Err1", "Err2", "NoWipe"]
+POLS = {"t4pp": dict(r8="t4pp"), "fwd": dict(r8="item3"), "current": dict(r8="on"),
+        "next": dict(r8="item3", pol="nextSend", pend="persist"), "end": dict(r8="item3", pol="turnEnd", pend="persist"),
+        "t4ppnext": dict(r8="t4pp", pol="nextSend", pend="persist"), "FLAGGED_t4p": dict(r8="t4p"), "t4ppb": dict(r8="t4ppb")}
+CASES = {"p5": dict(h1="TRUE", p5="TRUE"), "h1": dict(h1="TRUE"), "h2skip": dict(h2="skip"),
+         "crash": dict(h1="TRUE", h2="code", crash="TRUE"), "side": dict(h1="TRUE", side="TRUE")}
+for pn, pk in POLS.items():
+    for cn, ck in CASES.items():
+        fc(f"pc_{pn}_{cn}", doom="FALSE", legacy="TRUE", gate="TRUE", p400="TRUE", neut="TRUE", msw=1,
+           invs=PCI, **pk, **ck)
+fc("pc_fwd_p5", h1="TRUE", p5="TRUE", r8="item3", doom="FALSE", legacy="TRUE", gate="TRUE", p400="TRUE",
+   neut="TRUE", msw=1, invs=["W_P5Reach", "W_Neut"])
+# np-fix-orphan-owner kept as a variant only (dropped job): one row per hazard on h1
+fc("pc_fwd_fixvariant_h1", h1="TRUE", r8="item3", doom="FALSE", legacy="TRUE", gate="TRUE", p400="TRUE",
+   neut="TRUE", msw=1, fix="nearest", invs=PCI)
+# t4'' unit cases n1 / n2 / n3 (fixed start on c1, no switch, two sends), under each encoder rule
+NI = ["N1_NoForeignBehindNeutral", "N2_ClaudeBehindNeutralKept", "N3_NoOwnerlessSig", "R13_OpenTurnClaudeKept"]
+for n in ["n1", "n2", "n3"]:
+    for rn, r8 in [("t4pp", "t4pp"), ("t4ppb", "t4ppb"), ("fwd", "item3"), ("current", "on"), ("FLAGGED_t4p", "t4p")]:
+        fc(f"n_{n}_{rn}", r8=r8, doom="FALSE", pre="FALSE", neut="TRUE", ic=n, msw=0, ms=2, invs=NI)
+# o2 pin under the shared skip-None helper, with the neutral render
+fc("o2_neut_h1", h1="TRUE", r8="t4pp", doom="FALSE", legacy="TRUE", neut="TRUE", invs=["O2_T0Kept", "W_T0"])
+
+# FOR-8 P2: carve-out B, NFC_ScopedAny / NFC_R15 (encoder owner) / NFC_R15H (t4'' helper owner) on h1, h2skip.
+# generators: r14 (doom orphans, FLAGGED, withdrawn premise) vs leg (add.2 narrowed: legacy no-model_id only)
+P2I = ["NFC_ScopedAny", "NFC_R15", "NFC_R15H", "NoForeignMinterAfterProjectedSwitch", "NoNonClaudeSig", "W_CarveB"]
+P2G = {"FLAGGEDr14": dict(), "leg": dict(doom="FALSE", legacy="TRUE")}
+for gn, gk in P2G.items():
+    for r8 in ["off", "t4pp"]:
+        fc(f"p2_{gn}_{r8}_h1", h1="TRUE", r8=r8, invs=P2I, **gk)
+        fc(f"p2_{gn}_{r8}_h2skip", h2="skip", r8=r8, invs=P2I, **gk)
+        fc(f"p2_{gn}_{r8}_cc_h1", h1="TRUE", r8=r8, cc=True, invs=P2I, **gk)
+# t4ppb ~ apex add.5 optional narrowing (owner only from the item's own response; legacy None unresolved), needs øp
+for shp, kw in {"h1": dict(h1="TRUE"), "h2skip": dict(h2="skip"), "base": {}}.items():
+    fc(f"p2_leg_t4ppb_{shp}", r8="t4ppb", doom="FALSE", legacy="TRUE", invs=P2I, **kw)
+
+# FOR-8 P3: project-at-next-send vs project-at-turn-end under t4'' + PROV400 (gate on, untagged = RetainOptimistic).
+# noleg cases (no stored orphan) attribute every 400 to the switch path; p5 uses its fixed legacy start.
+P3I = ["NoNonClaudeSig", "NoClaudeCtOnResponses", "P5_NoOrphanSig", "R13_OpenTurnClaudeKept", "No400", "Err1", "Err2", "NoWipe"]
+P3P = {"switch": dict(), "nextP": dict(pol="nextSend", pend="persist"), "endP": dict(pol="turnEnd", pend="persist"),
+       "nextM": dict(pol="nextSend", pend="mem"), "endM": dict(pol="turnEnd", pend="mem")}
+P3C = {"h1": dict(h1="TRUE"), "resume": dict(h1="TRUE", h2="code"), "side": dict(h1="TRUE", side="TRUE"),
+       "crash": dict(h1="TRUE", h2="code", crash="TRUE")}
+for pn, pk in P3P.items():
+    for cn, ck in P3C.items():
+        fc(f"p3_{pn}_{cn}", r8="t4pp", doom="FALSE", pre="FALSE", gate="TRUE", p400="TRUE", neut="TRUE", msw=1, invs=P3I, **pk, **ck)
+    fc(f"p3_{pn}_p5", r8="t4pp", doom="FALSE", legacy="TRUE", gate="TRUE", p400="TRUE", neut="TRUE", msw=1, h1="TRUE", p5="TRUE", invs=P3I, **pk)
+fc("p3_nextP_resume", r8="t4pp", doom="FALSE", pre="FALSE", gate="TRUE", p400="TRUE", neut="TRUE", msw=1, h1="TRUE", h2="code",
+   pol="nextSend", pend="persist", invs=["W_Hook"])
+fc("p3_endP_resume", r8="t4pp", doom="FALSE", pre="FALSE", gate="TRUE", p400="TRUE", neut="TRUE", msw=1, h1="TRUE", h2="code",
+   pol="turnEnd", pend="persist", invs=["W_Hook"])
+
+# FOR-8 P4: mint-tag gate (conversation.rs:157-169,171-226@48d5b010) runs after h1; compares pins, not providers.
+# noleg: only the h1 path carries Claude ciphertext to the Responses target; leg_base: a legacy (untagged) record, no switch.
+P4I = ["NoClaudeCtOnResponses", "No400", "Err1", "W_GateSeen"]
+for pc in ["untagged", "same", "mismatch", "oneT", "oneI"]:
+    fc(f"gate4_{pc}_h1", h1="TRUE", r8="t4pp", doom="FALSE", pre="FALSE", gate="TRUE", pins=pc, p400="TRUE", msw=1, invs=P4I)
+    fc(f"gate4_{pc}_leg_base", r8="t4pp", doom="FALSE", legacy="TRUE", gate="TRUE", pins=pc, p400="TRUE", msw=0,
+       invs=["NoClaudeCtOnResponses", "No400"])
 
 print(len([f for f in os.listdir("cfg") if f.endswith(".cfg")]), "cfgs")
