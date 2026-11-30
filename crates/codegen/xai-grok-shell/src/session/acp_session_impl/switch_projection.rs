@@ -15,10 +15,11 @@
 use std::path::PathBuf;
 
 use xai_chat_state::StripOutcome;
+use xai_grok_sampling_types::ConversationItem;
 use xai_grok_sampling_types::conversation::native_search_history::{
     NativeHistoryRequirement, NativeUnavailable,
 };
-use xai_grok_sampling_types::conversation::projection::TargetRoute;
+use xai_grok_sampling_types::conversation::projection::{TargetRoute, project_switch_history};
 
 use crate::session::acp_session::SessionActor;
 
@@ -74,6 +75,33 @@ pub(crate) fn clear_stubbed_chat_state_switch_outcome() {
 #[cfg(test)]
 fn take_stubbed_chat_state_switch_outcome() -> Option<StripOutcome> {
     NEXT_CHAT_STATE_SWITCH_OUTCOME.with(|slot| slot.borrow_mut().take())
+}
+
+/// Installed-row target for a request-local switch projection.
+///
+/// The main send and every side seam take this from [`SessionActor::pending_switch_target`],
+/// so they cannot disagree on the model, pin, or route.
+#[derive(Debug, Clone)]
+pub(crate) struct SwitchTarget {
+    pub(crate) model: String,
+    pub(crate) pin: Option<String>,
+    pub(crate) route: TargetRoute,
+}
+
+/// Request-local apply. Same argument shape as the actor's persisted pass:
+/// `boundary` is `route.boundary()`. Does not write the store.
+pub(crate) fn project_request_items(
+    items: Vec<ConversationItem>,
+    target: &SwitchTarget,
+) -> Vec<ConversationItem> {
+    project_switch_history(
+        &items,
+        &target.model,
+        target.route.boundary(),
+        target.pin.as_deref(),
+        &target.route,
+    )
+    .items
 }
 
 /// Chat-state [`StripOutcome`], or the native arm's [`Result`].
@@ -310,25 +338,12 @@ impl SessionActor {
             || pending_marker_path(self).is_some_and(|path| path.is_file())
     }
 
-    /// First request build after a mid-turn switch. Recomputes the projection
-    /// inputs from the installed row, projects, then clears the marker only when
-    /// that projection settled (`Applied`, `NoMatch`, or a native `Ok`).
-    /// `WriteFailed`, `ActorUnavailable`, a native `Err`, and a missing sampling
-    /// config leave the marker armed so a later build retries. Clearing happens
-    /// after `apply_switch_projection` returns, so a crash during the projection
-    /// retries; a second apply of an already-projected store is `NoMatch`.
-    pub(super) async fn project_pending_switch_if_armed(&self) {
-        if !self.pending_switch_projection_armed() {
-            return;
-        }
-        let Some(config) = self.chat_state_handle.get_sampling_config().await else {
-            tracing::warn!(
-                session_id = %self.session_info.id.0,
-                "pending switch projection left armed: sampling config missing"
-            );
-            return;
-        };
-        let target_pin = config
+    /// Recompute the projection inputs from the installed row.
+    /// `None` when that row has no sampling config. Silent: the caller decides
+    /// whether a missing config is worth a warning.
+    async fn installed_switch_target(&self) -> Option<SwitchTarget> {
+        let config = self.chat_state_handle.get_sampling_config().await?;
+        let pin = config
             .extra_headers
             .get(xai_grok_sampling_types::ENC_AFFINITY_PIN_HEADER)
             .map(String::as_str)
@@ -353,11 +368,46 @@ impl SessionActor {
             row_supports_search_tool,
             &declared_tools,
         );
+        Some(SwitchTarget {
+            model: config.model,
+            pin,
+            route,
+        })
+    }
+
+    /// The target a request-local projection must use, or `None` when the
+    /// marker is not armed or the installed row has no sampling config.
+    /// Side seams and the main-send consume share this so they cannot disagree.
+    pub(crate) async fn pending_switch_target(&self) -> Option<SwitchTarget> {
+        if !self.pending_switch_projection_armed() {
+            return None;
+        }
+        self.installed_switch_target().await
+    }
+
+    /// First request build after a mid-turn switch. Recomputes the projection
+    /// inputs from the installed row, projects, then clears the marker only when
+    /// that projection settled (`Applied`, `NoMatch`, or a native `Ok`).
+    /// `WriteFailed`, `ActorUnavailable`, a native `Err`, and a missing sampling
+    /// config leave the marker armed so a later build retries. Clearing happens
+    /// after `apply_switch_projection` returns, so a crash during the projection
+    /// retries; a second apply of an already-projected store is `NoMatch`.
+    pub(super) async fn project_pending_switch_if_armed(&self) {
+        if !self.pending_switch_projection_armed() {
+            return;
+        }
+        let Some(target) = self.pending_switch_target().await else {
+            tracing::warn!(
+                session_id = %self.session_info.id.0,
+                "pending switch projection left armed: sampling config missing"
+            );
+            return;
+        };
         let outcome = self
             .apply_switch_projection(
-                &config.model,
-                target_pin.as_deref(),
-                &route,
+                &target.model,
+                target.pin.as_deref(),
+                &target.route,
                 select_native_history(),
             )
             .await;

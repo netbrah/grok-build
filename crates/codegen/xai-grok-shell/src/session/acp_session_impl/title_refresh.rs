@@ -110,7 +110,7 @@ impl SessionActor {
     }
 
     /// One tool-free model call producing a cleaned whole-conversation title, or `None` on any setup/model failure or empty output.
-    async fn generate_refreshed_title(
+    pub(crate) async fn generate_refreshed_title(
         &self,
         conversation: Vec<ConversationItem>,
     ) -> Option<String> {
@@ -143,6 +143,7 @@ impl SessionActor {
                 backend: setup.client.api_backend(),
                 conv_id: format!("title-refresh-{}", uuid::Uuid::new_v4()),
                 req_id: format!("xai-title-refresh-{}", uuid::Uuid::new_v4()),
+                pending_switch: setup.pending_switch().cloned(),
             },
             setup.history_entry(),
         ) {

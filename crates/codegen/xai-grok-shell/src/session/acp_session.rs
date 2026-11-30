@@ -127,6 +127,7 @@ mod image_strip;
 mod model_bound_strip;
 #[path = "acp_session_impl/switch_projection.rs"]
 mod switch_projection;
+pub(crate) use switch_projection::{SwitchTarget, project_request_items};
 #[path = "acp_session_impl/interjection.rs"]
 mod interjection;
 #[path = "acp_session_impl/sampling_events.rs"]

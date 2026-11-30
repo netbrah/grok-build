@@ -9314,6 +9314,7 @@ async fn u3_bridge_identity_surfaces() {
             backend: ApiBackend::Responses,
             conv_id: "u3-aux".into(),
             req_id: "u3-aux-request".into(),
+            pending_switch: None,
         });
         let auxiliary_identity = auxiliary.native_eligible_inputs.as_ref().unwrap();
         assert!(

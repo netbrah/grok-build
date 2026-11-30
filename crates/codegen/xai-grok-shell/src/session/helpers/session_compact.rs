@@ -539,6 +539,7 @@ pub(crate) async fn generate_session_compact(
     wall_clock_budget_secs: u64,
     tool_choice: crate::util::config::CompactionToolChoice,
     cancel: &tokio_util::sync::CancellationToken,
+    pending_switch: Option<&crate::session::acp_session::SwitchTarget>,
 ) -> Result<CompactOutput, CompactFailure> {
     if cancel.is_cancelled() {
         return Err(CompactFailure::Cancelled);
@@ -683,9 +684,17 @@ pub(crate) async fn generate_session_compact(
             }
         }
         ApiBackend::Responses => {
-            // Send `ConversationItem`s directly; this preserves encrypted reasoning
+            // Send `ConversationItem`s directly; this preserves encrypted reasoning.
+            // Request-local projection of an armed switch. The attempt's own input
+            // is the source, so a later strip-once retry has no Reasoning left to project.
+            let items = match pending_switch {
+                Some(target) => {
+                    crate::session::acp_session::project_request_items(chat_history, target)
+                }
+                None => chat_history,
+            };
             let request = ConversationRequest {
-                items: chat_history,
+                items,
                 tool_choice: (!tools.is_empty()).then_some(conversation_tool_choice),
                 tools,
                 hosted_tools,
@@ -699,6 +708,8 @@ pub(crate) async fn generate_session_compact(
                 x_grok_agent_id: Some(xai_grok_telemetry::id::agent_id()),
                 ..Default::default()
             };
+            #[cfg(test)]
+            record_local_compact_request(&request);
             let stream_result =
                 // STABLE-REMINDER-1 (apex-ayl.110): side-call path (no
                 // per-session anchor) — `&mut None`. This request carries
@@ -1033,6 +1044,27 @@ pub(crate) async fn generate_session_compact(
     } else {
         Ok(output)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static LOCAL_COMPACT_REQUESTS: std::cell::RefCell<Vec<ConversationRequest>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn record_local_compact_request(request: &ConversationRequest) {
+    LOCAL_COMPACT_REQUESTS.with(|slot| slot.borrow_mut().push(request.clone()));
+}
+
+#[cfg(test)]
+pub(crate) fn reset_local_compact_requests_for_test() {
+    LOCAL_COMPACT_REQUESTS.with(|slot| slot.borrow_mut().clear());
+}
+
+#[cfg(test)]
+pub(crate) fn take_local_compact_requests_for_test() -> Vec<ConversationRequest> {
+    LOCAL_COMPACT_REQUESTS.with(|slot| std::mem::take(&mut *slot.borrow_mut()))
 }
 
 /// Tests for `classify_sampling_error` and `classify_response_event_error`.
