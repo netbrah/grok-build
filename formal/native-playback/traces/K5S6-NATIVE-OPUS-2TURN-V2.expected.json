@@ -1,0 +1,25 @@
+{
+ "id": "K5S6-NATIVE-OPUS-2TURN-V2",
+ "source": "grok-build f8d726aa:smoke/redteam/cases/k5s6-native-opus-2turn-v2.json",
+ "kind": "expected",
+ "steps": [
+  {
+   "op": "turn",
+   "b": "msgs",
+   "sst": "T",
+   "out": "ok",
+   "mode": "any",
+   "raw": "any",
+   "d2": "any"
+  },
+  {
+   "op": "turn",
+   "b": "msgs",
+   "sst": "T",
+   "out": "ok",
+   "mode": "Selected",
+   "raw": "T",
+   "d2": "any"
+  }
+ ]
+}
