@@ -229,7 +229,8 @@ fn test_messages_request_cache_breakpoint_skips_thinking() {
     let req = ConversationRequest::from_items(vec![
         ConversationItem::user("Fix the bug"),
         ConversationItem::Reasoning(reasoning.into()),
-        ConversationItem::assistant("Fixed it."),
+        // t4″: own-slug owner; an ownerless signed block is suppressed.
+        ConversationItem::assistant_with_model("Fixed it.", "messages-compatible-model"),
     ])
     .with_model("messages-compatible-model");
 
@@ -347,13 +348,12 @@ fn test_messages_request_cache_ttl_without_system_prefix_lands_on_first_message(
 #[test]
 fn test_messages_request_cache_ttl_5m_and_unknown_serialize_no_ttl() {
     for ttl in ["5m", "7d"] {
-        let mut req =
-            ConversationRequest::from_items(vec![
-                ConversationItem::system("You are a helpful assistant."),
-                ConversationItem::user("Fix the bug"),
-                ConversationItem::assistant("done"),
-            ])
-            .with_model("messages-compatible-model");
+        let mut req = ConversationRequest::from_items(vec![
+            ConversationItem::system("You are a helpful assistant."),
+            ConversationItem::user("Fix the bug"),
+            ConversationItem::assistant("done"),
+        ])
+        .with_model("messages-compatible-model");
         req.cache_ttl = Some(ttl.to_owned());
 
         let json = serde_json::to_value(build_messages_request(&req)).unwrap();
@@ -410,11 +410,7 @@ fn test_messages_request_cache_ttl_unset_keeps_wire_byte_identical() {
     );
     let messages = json["messages"].as_array().unwrap();
     assert_eq!(
-        messages[0]["content"]
-            .as_array()
-            .unwrap()
-            .last()
-            .unwrap()["cache_control"],
+        messages[0]["content"].as_array().unwrap().last().unwrap()["cache_control"],
         serde_json::json!({ "type": "ephemeral" }),
         "no-system no-tier: the previous-boundary breakpoint keeps its \
          pre-cut 5m shape and no head breakpoint is added; {json:#}"
@@ -458,8 +454,8 @@ fn test_messages_request_r5_full_matrix_no_budget() {
         ("claude-sonnet-4-5", 0),
     ];
     for &(slug, expected) in cases {
-        let req = ConversationRequest::from_items(vec![ConversationItem::user("hi")])
-            .with_model(slug);
+        let req =
+            ConversationRequest::from_items(vec![ConversationItem::user("hi")]).with_model(slug);
         let json = serde_json::to_value(build_messages_request(&req)).unwrap();
         assert_eq!(
             json["max_tokens"].as_u64(),
@@ -579,7 +575,9 @@ fn test_tool_result_with_images_to_anthropic() {
     let messages_req = build_messages_request(&req);
 
     // Find the user message that contains the tool result (the Messages API wraps tool results in user messages)
-    let tool_result_msg = messages_req.messages().iter()
+    let tool_result_msg = messages_req
+        .messages()
+        .iter()
         .find(|m| {
             if let crate::messages::MessageContent::Blocks(blocks) = &m.content {
                 blocks
@@ -793,7 +791,8 @@ fn d6_golden_f_invariants() {
     );
     let msgs = build_messages_request(&req);
     assert_eq!(
-        msgs.max_tokens(), 4096,
+        msgs.max_tokens(),
+        4096,
         "max_tokens carries the request value"
     );
     assert!(
@@ -1040,7 +1039,9 @@ fn s021_adjacent_pair_preserved() {
         ConversationItem::tool_result("tc1", "files"),
     ]);
     let msgs = build_messages_request(&req);
-    let asst_idx = msgs.messages().iter()
+    let asst_idx = msgs
+        .messages()
+        .iter()
         .position(|m| {
             matches!(
                 &m.content,
@@ -1171,7 +1172,9 @@ fn s021_e2e_resume_parallel_calls_aborted() {
     ]);
     let msgs = build_messages_request(&req);
     // user("run both") -> asst(tcA) -> user(tcA) -> asst(tcB) -> user(tcB)
-    let roles: Vec<&str> = msgs.messages().iter()
+    let roles: Vec<&str> = msgs
+        .messages()
+        .iter()
         .map(|m| match m.role {
             crate::messages::MessageRole::User => "user",
             crate::messages::MessageRole::Assistant => "assistant",
@@ -1242,15 +1245,17 @@ fn messages_wire_satisfies_adjacency_invariant_for_any_input() {
                 3 => {
                     let item = crate::synthesized_reasoning_item("think");
                     let signed = next(&mut state) % 2 == 0;
-                    items.push(ConversationItem::Reasoning(if signed {
-                        crate::rs::ReasoningItem {
-                            encrypted_content: Some("sig".to_string()),
-                            ..item
+                    items.push(ConversationItem::Reasoning(
+                        if signed {
+                            crate::rs::ReasoningItem {
+                                encrypted_content: Some("sig".to_string()),
+                                ..item
+                            }
+                        } else {
+                            item
                         }
-                    } else {
-                        item
-                    }
-                    .into()));
+                        .into(),
+                    ));
                 }
                 _ => items.push(ConversationItem::tool_result(
                     format!("id_{}", next(&mut state) % 4),
@@ -1262,7 +1267,11 @@ fn messages_wire_satisfies_adjacency_invariant_for_any_input() {
         let msgs = build_messages_request(&req);
         match check_adjacency_invariant(msgs.messages()) {
             Ok(()) => {}
-            Err(err) => panic!("items={:?} messages={:?}: {err}", req.items, msgs.messages()),
+            Err(err) => panic!(
+                "items={:?} messages={:?}: {err}",
+                req.items,
+                msgs.messages()
+            ),
         }
     }
 }
@@ -1295,7 +1304,9 @@ fn test_thinking_stripped_from_earlier_assistant_messages() {
     let msgs = build_messages_request(&req);
 
     // First assistant message: thinking stripped, only tool_use remains
-    let first_assistant = msgs.messages().iter()
+    let first_assistant = msgs
+        .messages()
+        .iter()
         .find(|m| {
             matches!(
                 &m.content,
@@ -1315,7 +1326,9 @@ fn test_thinking_stripped_from_earlier_assistant_messages() {
     }
 
     // Last assistant message keeps its (verbatim, signed) thinking
-    let last_assistant = msgs.messages().iter()
+    let last_assistant = msgs
+        .messages()
+        .iter()
         .rfind(|m| matches!(m.role, crate::messages::MessageRole::Assistant))
         .unwrap();
     let crate::messages::MessageContent::Blocks(blocks) = &last_assistant.content else {
@@ -1366,7 +1379,9 @@ fn test_single_assistant_message_thinking_preserved() {
         ConversationItem::assistant("Answer"),
     ]);
     let msgs = build_messages_request(&req);
-    let last = msgs.messages().iter()
+    let last = msgs
+        .messages()
+        .iter()
         .rfind(|m| matches!(m.role, crate::messages::MessageRole::Assistant))
         .expect("assistant message must exist");
     let crate::messages::MessageContent::Blocks(blocks) = &last.content else {
@@ -1390,19 +1405,24 @@ fn test_single_assistant_message_thinking_preserved() {
 #[test]
 fn test_opus47_empty_thinking_with_signature_dropped() {
     let req = ConversationRequest::from_items(vec![
-        ConversationItem::Reasoning(crate::rs::ReasoningItem {
-            id: Some(String::new()),
-            summary: Vec::new(),
-            content: None,
-            encrypted_content: Some("Er4CCmUIDhACGAIqQMQHBF5Vrealsig==".to_string()),
-            status: None,
-        }.into()),
+        ConversationItem::Reasoning(
+            crate::rs::ReasoningItem {
+                id: Some(String::new()),
+                summary: Vec::new(),
+                content: None,
+                encrypted_content: Some("Er4CCmUIDhACGAIqQMQHBF5Vrealsig==".to_string()),
+                status: None,
+            }
+            .into(),
+        ),
         ConversationItem::assistant("Real reply"),
     ]);
     let msgs = build_messages_request(&req);
     // Both items coalesce into one assistant message; the empty-thinking
     // block must be absent so only the text block survives.
-    let last = msgs.messages().iter()
+    let last = msgs
+        .messages()
+        .iter()
         .rfind(|m| matches!(m.role, crate::messages::MessageRole::Assistant))
         .expect("assistant message must exist");
     let crate::messages::MessageContent::Blocks(blocks) = &last.content else {
@@ -1437,7 +1457,9 @@ fn test_unsigned_thinking_stripped_from_latest_assistant() {
         ConversationItem::assistant("Final answer"),
     ]);
     let msgs = build_messages_request(&req);
-    let last = msgs.messages().iter()
+    let last = msgs
+        .messages()
+        .iter()
         .rfind(|m| matches!(m.role, crate::messages::MessageRole::Assistant))
         .expect("assistant message must exist");
     let crate::messages::MessageContent::Blocks(blocks) = &last.content else {
@@ -1485,7 +1507,9 @@ fn test_unsigned_reasoning_only_latest_assistant_removed() {
         }
     }
     assert!(
-        !msgs.messages().iter()
+        !msgs
+            .messages()
+            .iter()
             .any(|m| matches!(m.role, crate::messages::MessageRole::Assistant)),
         "the emptied assistant message must be removed: {:#?}",
         msgs.messages()
@@ -1505,7 +1529,9 @@ fn test_verbatim_pair_survives_but_unsigned_dropped_in_latest() {
         mk_reasoning("reconstructed thinking", None),
     ]);
     let msgs = build_messages_request(&req);
-    let last = msgs.messages().iter()
+    let last = msgs
+        .messages()
+        .iter()
         .rfind(|m| matches!(m.role, crate::messages::MessageRole::Assistant))
         .expect("assistant message must exist");
     let crate::messages::MessageContent::Blocks(blocks) = &last.content else {
@@ -1645,7 +1671,9 @@ fn test_older_thinking_over_cap_dropped() {
         "over-cap older pair must be dropped: {older:?}"
     );
     assert!(
-        older.iter().any(|b| b["type"] == "text" && b["text"] == "a1"),
+        older
+            .iter()
+            .any(|b| b["type"] == "text" && b["text"] == "a1"),
         "the older message is retained (non-thinking block): {older:?}"
     );
     let thinking = latest
@@ -1676,11 +1704,15 @@ fn test_older_thinking_unsigned_dropped() {
         "unsigned older thinking must be dropped: {older:?}"
     );
     assert!(
-        older.iter().any(|b| b["type"] == "text" && b["text"] == "a1"),
+        older
+            .iter()
+            .any(|b| b["type"] == "text" && b["text"] == "a1"),
         "the older message is retained: {older:?}"
     );
     assert!(
-        latest.iter().any(|b| b["type"] == "thinking" && b["signature"] == "sig-B"),
+        latest
+            .iter()
+            .any(|b| b["type"] == "thinking" && b["signature"] == "sig-B"),
         "latest arm unchanged: {latest:?}"
     );
 }
@@ -1707,11 +1739,15 @@ fn test_older_thinking_signature_only_dropped() {
         "signature-only older block must be dropped: {older:?}"
     );
     assert!(
-        older.iter().any(|b| b["type"] == "text" && b["text"] == "a1"),
+        older
+            .iter()
+            .any(|b| b["type"] == "text" && b["text"] == "a1"),
         "the older message is retained: {older:?}"
     );
     assert!(
-        latest.iter().any(|b| b["type"] == "thinking" && b["signature"] == "sig-B"),
+        latest
+            .iter()
+            .any(|b| b["type"] == "thinking" && b["signature"] == "sig-B"),
         "latest arm unchanged: {latest:?}"
     );
 }
@@ -1737,7 +1773,11 @@ fn test_r8_suppressed_thinking_not_replayed() {
     let msgs = replay_assistant_blocks(&replay_json_messages(&req));
     let a1 = msgs
         .iter()
-        .find(|blocks| blocks.iter().any(|b| b["type"] == "text" && b["text"] == "a1"))
+        .find(|blocks| {
+            blocks
+                .iter()
+                .any(|b| b["type"] == "text" && b["text"] == "a1")
+        })
         .expect("the owning (a1) assistant message");
     assert!(
         a1.iter().all(|b| b["type"] != "thinking"),
@@ -1768,16 +1808,18 @@ fn test_r8_lookahead_era_boundaries() {
     let msgs_i = replay_assistant_blocks(&replay_json_messages(&req_i));
     assert_eq!(msgs_i.len(), 1, "one assistant message expected");
 
-    // Face (ii) — new-era-first (preceding = old model, forward owner = request model).
+    // Face (ii) — new-era-first (preceding = non-Claude, forward owner = the
+    // Claude request model). The forward owner is Claude, so the block is
+    // forwarded; a carried preceding-owner flag would suppress it.
     let req_ii = ConversationRequest::from_items(vec![
         ConversationItem::user("q1"),
         mk_reasoning("era-foreign-2", Some("sig-F2")),
         ConversationItem::assistant_with_model("a-old-2", "old-model"),
         ConversationItem::user("q2"),
         mk_reasoning("new-era-first", Some("sig-N")),
-        ConversationItem::assistant_with_model("a-new-2", "new-model"),
+        ConversationItem::assistant_with_model("a-new-2", "claude-sonnet-5"),
     ])
-    .with_model("new-model");
+    .with_model("claude-sonnet-5");
     let msgs_ii = replay_assistant_blocks(&replay_json_messages(&req_ii));
     assert_eq!(msgs_ii.len(), 2, "two assistant messages expected");
     let latest_ii = msgs_ii.last().expect("latest assistant message");
@@ -1828,7 +1870,9 @@ fn test_thinking_replay_off_switch() {
         "off switch drops the older signed pair (legacy strip): {older:?}"
     );
     assert!(
-        older.iter().any(|b| b["type"] == "text" && b["text"] == "a1"),
+        older
+            .iter()
+            .any(|b| b["type"] == "text" && b["text"] == "a1"),
         "the older message text survives the strip: {older:?}"
     );
     let thinking = latest
@@ -1848,7 +1892,11 @@ fn test_older_redacted_thinking_replayed_verbatim() {
         replay_msg(crate::messages::MessageRole::User, vec![rtext("q1")]),
         replay_msg(
             crate::messages::MessageRole::Assistant,
-            vec![rthink("old-think-A", "sig-A"), rredact("redacted-X"), rtext("a1")],
+            vec![
+                rthink("old-think-A", "sig-A"),
+                rredact("redacted-X"),
+                rtext("a1"),
+            ],
         ),
         replay_msg(crate::messages::MessageRole::User, vec![rtext("q2")]),
         replay_msg(
@@ -1930,12 +1978,14 @@ fn test_older_redacted_thinking_over_cap_retained() {
         replay_msg(crate::messages::MessageRole::User, vec![rtext("q1")]),
         replay_msg(
             crate::messages::MessageRole::Assistant,
-            vec![rthink("old-think-A", &over_cap_sig), rredact("redacted-X"), rtext("a1")],
+            vec![
+                rthink("old-think-A", &over_cap_sig),
+                rredact("redacted-X"),
+                rtext("a1"),
+            ],
         ),
-        replay_msg(
-            crate::messages::MessageRole::Assistant,
-            vec![rtext("a2")],
-        ),
+        replay_msg(crate::messages::MessageRole::User, vec![rtext("q2")]),
+        replay_msg(crate::messages::MessageRole::Assistant, vec![rtext("a2")]),
     ];
     strip_thinking_blocks(&mut msgs, true);
     let older = msgs
@@ -1952,7 +2002,9 @@ fn test_older_redacted_thinking_over_cap_retained() {
         panic!();
     };
     assert!(
-        blocks.iter().all(|b| !matches!(b, crate::messages::ContentBlock::Thinking { .. })),
+        blocks
+            .iter()
+            .all(|b| !matches!(b, crate::messages::ContentBlock::Thinking { .. })),
         "over-cap older pair must be dropped by the cap branch: {blocks:?}"
     );
     let crate::messages::ContentBlock::RedactedThinking { data } = blocks
@@ -1963,6 +2015,889 @@ fn test_older_redacted_thinking_over_cap_retained() {
         panic!();
     };
     assert_eq!(data, "redacted-X");
+}
+
+// ============================================================================
+// hs-fix-thinking-run (apex ruling 13 + ruling 14 item 3).
+// Kept thinking is one oldest contiguous run. The open turn — every assistant
+// message after the last real user message, including both D2 halves — is
+// exempt. On Messages, R8 suppresses only a non-Claude owner.
+// ============================================================================
+
+fn thinking_run_by_text<'a>(
+    assistants: &'a [Vec<serde_json::Value>],
+    text: &str,
+) -> &'a [serde_json::Value] {
+    assistants
+        .iter()
+        .find(|blocks| {
+            blocks
+                .iter()
+                .any(|b| b["type"] == "text" && b["text"] == text)
+        })
+        .unwrap_or_else(|| panic!("assistant message with text {text:?} missing: {assistants:?}"))
+}
+
+fn thinking_run_sig(blocks: &[serde_json::Value]) -> Option<&str> {
+    blocks.iter().find_map(|b| {
+        (b["type"] == "thinking")
+            .then(|| b["signature"].as_str())
+            .flatten()
+    })
+}
+
+/// t1 (ruling 13): older A, oversize B, older C. The cap drops the oldest
+/// run through B, so A and B lose thinking and C keeps its signed pair.
+/// Per-message drop keeps A (RED at f8d726aa).
+#[test]
+fn thinking_run_t1_oversize_middle_drops_oldest_prefix() {
+    let over_cap_sig = "x".repeat(450_000);
+    let req = ConversationRequest::from_items(vec![
+        ConversationItem::user("qA"),
+        mk_reasoning("think-A", Some("sig-A")),
+        ConversationItem::assistant("answer-A"),
+        ConversationItem::user("qB"),
+        mk_reasoning("think-B", Some(over_cap_sig.as_str())),
+        ConversationItem::assistant("answer-B"),
+        ConversationItem::user("qC"),
+        mk_reasoning("think-C", Some("sig-C")),
+        ConversationItem::assistant("answer-C"),
+        ConversationItem::user("qOpen"),
+        mk_reasoning("think-open", Some("sig-open")),
+        ConversationItem::assistant("answer-open"),
+    ]);
+    let assistants = replay_assistant_blocks(&replay_json_messages(&req));
+    let a = thinking_run_by_text(&assistants, "answer-A");
+    let b = thinking_run_by_text(&assistants, "answer-B");
+    let c = thinking_run_by_text(&assistants, "answer-C");
+    let open = thinking_run_by_text(&assistants, "answer-open");
+    assert!(
+        a.iter().all(|block| block["type"] != "thinking"),
+        "A is at or before the oversize drop point, so its thinking is out: {a:?}"
+    );
+    assert!(
+        b.iter().all(|block| block["type"] != "thinking"),
+        "oversize B drops its thinking: {b:?}"
+    );
+    assert!(
+        b.iter()
+            .any(|block| block["type"] == "text" && block["text"] == "answer-B"),
+        "B itself is retained: {b:?}"
+    );
+    let c_thinking = c
+        .iter()
+        .find(|block| block["type"] == "thinking")
+        .expect("C is after the drop point and keeps its signed pair");
+    assert_eq!(c_thinking["thinking"], "think-C");
+    assert_eq!(c_thinking["signature"], "sig-C");
+    assert_eq!(
+        thinking_run_sig(open),
+        Some("sig-open"),
+        "the open turn is not the drop point: {open:?}"
+    );
+}
+
+/// The orphan rule (`has_non_thinking`) is the other per-message middle drop.
+/// A thinking-only older message is k, so every assistant at or before it
+/// loses thinking. A per-message drop keeps A.
+#[test]
+fn thinking_run_t1b_thinking_only_middle_drops_oldest_prefix() {
+    let mut msgs = vec![
+        replay_msg(crate::messages::MessageRole::User, vec![rtext("qA")]),
+        replay_msg(
+            crate::messages::MessageRole::Assistant,
+            vec![rthink("think-A", "sig-A"), rtext("answer-A")],
+        ),
+        replay_msg(crate::messages::MessageRole::User, vec![rtext("qB")]),
+        replay_msg(
+            crate::messages::MessageRole::Assistant,
+            vec![rthink("think-B", "sig-B")],
+        ),
+        replay_msg(crate::messages::MessageRole::User, vec![rtext("qC")]),
+        replay_msg(
+            crate::messages::MessageRole::Assistant,
+            vec![rthink("think-C", "sig-C"), rtext("answer-C")],
+        ),
+        replay_msg(crate::messages::MessageRole::User, vec![rtext("qOpen")]),
+        replay_msg(
+            crate::messages::MessageRole::Assistant,
+            vec![rtext("answer-open")],
+        ),
+    ];
+    strip_thinking_blocks(&mut msgs, true);
+    let a = msgs
+        .iter()
+        .find(|m| {
+            matches!(
+                &m.content,
+                crate::messages::MessageContent::Blocks(blocks)
+                    if blocks.iter().any(|b| matches!(b, crate::messages::ContentBlock::Text { text, .. } if text == "answer-A"))
+            )
+        })
+        .expect("answer-A retained");
+    let crate::messages::MessageContent::Blocks(a_blocks) = &a.content else {
+        panic!();
+    };
+    assert!(
+        a_blocks
+            .iter()
+            .all(|b| !matches!(b, crate::messages::ContentBlock::Thinking { .. })),
+        "thinking-only B pulls A into the dropped prefix: {a_blocks:?}"
+    );
+    assert!(
+        msgs.iter().all(|m| {
+            !matches!(
+                &m.content,
+                crate::messages::MessageContent::Blocks(blocks)
+                    if blocks.iter().any(|b| matches!(b, crate::messages::ContentBlock::Thinking { signature, .. } if signature == "sig-B"))
+            )
+        }),
+        "thinking-only B does not keep its thinking"
+    );
+    let c = msgs
+        .iter()
+        .find(|m| {
+            matches!(
+                &m.content,
+                crate::messages::MessageContent::Blocks(blocks)
+                    if blocks.iter().any(|b| matches!(b, crate::messages::ContentBlock::Text { text, .. } if text == "answer-C"))
+            )
+        })
+        .expect("answer-C retained");
+    let crate::messages::MessageContent::Blocks(c_blocks) = &c.content else {
+        panic!();
+    };
+    assert!(
+        c_blocks.iter().any(|b| matches!(
+            b,
+            crate::messages::ContentBlock::Thinking { thinking, signature }
+                if thinking == "think-C" && signature == "sig-C"
+        )),
+        "C is after k and keeps its signed pair: {c_blocks:?}"
+    );
+}
+
+/// t2 (ruling 13): an open D2 search turn stays `A[T0, tool_use] · U · A[T1]`
+/// with both signed blocks kept, even when T0 is over the cap. A last-assistant
+/// exemption drops T0 (RED at f8d726aa) and opens a gap in front of T1.
+#[test]
+fn thinking_run_t2_open_turn_keeps_both_d2_halves() {
+    let over_cap_sig = "y".repeat(450_000);
+    let req = ConversationRequest::from_items(vec![
+        ConversationItem::user("earlier question"),
+        mk_reasoning("think-earlier", Some("sig-earlier")),
+        ConversationItem::assistant("earlier answer"),
+        ConversationItem::user("search the docs"),
+        mk_reasoning("think-T0", Some(over_cap_sig.as_str())),
+        ConversationItem::assistant_tool_calls(vec![mk_call("toolu_t0")]),
+        ConversationItem::tool_result("toolu_t0", "hits"),
+        mk_reasoning("think-T1", Some("sig-T1")),
+        ConversationItem::assistant("found it"),
+    ]);
+    let messages = replay_json_messages(&req);
+    let t0 = messages
+        .iter()
+        .position(|m| {
+            m["role"] == "assistant"
+                && m["content"].as_array().is_some_and(|blocks| {
+                    blocks
+                        .iter()
+                        .any(|b| b["type"] == "tool_use" && b["id"] == "toolu_t0")
+                })
+        })
+        .expect("D2 first half");
+    let t0_blocks = messages[t0]["content"].as_array().expect("T0 blocks");
+    let t0_thinking = t0_blocks
+        .iter()
+        .find(|b| b["type"] == "thinking")
+        .expect("open-turn T0 is kept even when the message is over the cap");
+    assert_eq!(t0_thinking["thinking"], "think-T0");
+    assert_eq!(
+        t0_thinking["signature"].as_str().map(str::len),
+        Some(over_cap_sig.len()),
+        "T0 signature rides unchanged"
+    );
+    assert_eq!(t0_blocks[0]["type"], "thinking");
+    assert_eq!(t0_blocks[1]["type"], "tool_use");
+    assert_eq!(
+        messages[t0 + 1]["role"],
+        "user",
+        "D2 split keeps the tool result between halves"
+    );
+    let between = messages[t0 + 1]["content"].as_array().expect("tool result");
+    assert!(
+        between
+            .iter()
+            .any(|b| b["type"] == "tool_result" && b["tool_use_id"] == "toolu_t0"),
+        "the halves are not rejoined: {between:?}"
+    );
+    assert_eq!(messages[t0 + 2]["role"], "assistant");
+    let t1_blocks = messages[t0 + 2]["content"].as_array().expect("T1 blocks");
+    let t1_thinking = t1_blocks
+        .iter()
+        .find(|b| b["type"] == "thinking")
+        .expect("T1 kept");
+    assert_eq!(t1_thinking["thinking"], "think-T1");
+    assert_eq!(t1_thinking["signature"], "sig-T1");
+    let assistants = replay_assistant_blocks(&messages);
+    let earlier = thinking_run_by_text(&assistants, "earlier answer");
+    assert_eq!(
+        thinking_run_sig(earlier),
+        Some("sig-earlier"),
+        "an open-turn oversize message is not a prefix drop point: {earlier:?}"
+    );
+    let sigs: Vec<&str> = assistants
+        .iter()
+        .filter_map(|blocks| thinking_run_sig(blocks))
+        .collect();
+    assert_eq!(
+        sigs,
+        vec![
+            "sig-earlier",
+            t0_thinking["signature"].as_str().unwrap(),
+            "sig-T1"
+        ],
+        "no thinking block is omitted between the kept blocks"
+    );
+}
+
+/// t3 (øp 07:04 ET): a prior-turn block owned by a different Claude model is
+/// forwarded unchanged. Restoring the slug mismatch strip turns this red.
+#[test]
+fn thinking_run_t3_claude_to_claude_thinking_forwarded() {
+    let req = ConversationRequest::from_items(vec![
+        ConversationItem::user("q1"),
+        mk_reasoning("opus-think", Some("sig-opus")),
+        ConversationItem::assistant_with_model("opus answer", "claude-opus-4-6"),
+        ConversationItem::user("q2"),
+        mk_reasoning("sonnet-think", Some("sig-sonnet")),
+        ConversationItem::assistant_with_model("sonnet answer", "claude-sonnet-5"),
+    ])
+    .with_model("claude-sonnet-5");
+    let assistants = replay_assistant_blocks(&replay_json_messages(&req));
+    let opus = thinking_run_by_text(&assistants, "opus answer");
+    let opus_thinking = opus
+        .iter()
+        .find(|b| b["type"] == "thinking")
+        .expect("Claude-owned thinking from another Claude model is forwarded");
+    assert_eq!(opus_thinking["thinking"], "opus-think");
+    assert_eq!(opus_thinking["signature"], "sig-opus");
+    assert_eq!(
+        thinking_run_sig(thinking_run_by_text(&assistants, "sonnet answer")),
+        Some("sig-sonnet")
+    );
+}
+
+/// t4 (ruling 14; re-read under t4″, øp 08:19 ET; renamed per apex r15
+/// addendum 9). NOT "owner-None is forwarded": t4″ suppresses a truly
+/// ownerless signed block (n3). This block is forwarded only because the
+/// skip-None scan crosses the `model_id: None` assistant AND the user turn
+/// to the later claude-sonnet-5 owner (the accepted n5 hole), and it sits in
+/// the kept run like any other block. The None-stops owner rule (naive t4′,
+/// fail-closed on None) goes red here and in n2.
+#[test]
+fn thinking_run_t4_skip_none_crosses_turn_to_later_owner() {
+    let req = ConversationRequest::from_items(vec![
+        ConversationItem::user("q0"),
+        mk_reasoning("prior-think", Some("sig-prior")),
+        ConversationItem::assistant_with_model("prior answer", "claude-sonnet-5"),
+        ConversationItem::user("q1"),
+        mk_reasoning("orphan-think", Some("sig-none")),
+        ConversationItem::assistant("orphan answer"),
+        ConversationItem::user("q2"),
+        mk_reasoning("current-think", Some("sig-current")),
+        ConversationItem::assistant_with_model("current answer", "claude-sonnet-5"),
+    ])
+    .with_model("claude-sonnet-5");
+    let assistants = replay_assistant_blocks(&replay_json_messages(&req));
+    let orphan = thinking_run_by_text(&assistants, "orphan answer");
+    let orphan_thinking = orphan
+        .iter()
+        .find(|b| b["type"] == "thinking")
+        .expect("skip-None crosses the None assistant and the user turn to the later claude-sonnet-5 owner, so the block is forwarded");
+    assert_eq!(orphan_thinking["thinking"], "orphan-think");
+    assert_eq!(orphan_thinking["signature"], "sig-none");
+    let sigs: Vec<Option<&str>> = assistants
+        .iter()
+        .map(|blocks| thinking_run_sig(blocks))
+        .collect();
+    assert_eq!(
+        sigs,
+        vec![Some("sig-prior"), Some("sig-none"), Some("sig-current")],
+        "the block resolved to the later Claude owner takes its place in the kept run: {assistants:?}"
+    );
+}
+
+/// t5 (øp 07:04 ET, pin: already the f8 behavior). A `gpt-…` signed block on a
+/// Claude request is not forwarded. Dropping the boundary check forwards it.
+#[test]
+fn thinking_run_t5_non_claude_owner_not_forwarded() {
+    let req = ConversationRequest::from_items(vec![
+        ConversationItem::user("q1"),
+        mk_reasoning("gpt-think", Some("sig-gpt")),
+        ConversationItem::assistant_with_model("gpt answer", "gpt-5.4"),
+        ConversationItem::user("q2"),
+        mk_reasoning("claude-think", Some("sig-claude")),
+        ConversationItem::assistant_with_model("claude answer", "claude-sonnet-5"),
+    ])
+    .with_model("claude-sonnet-5");
+    let assistants = replay_assistant_blocks(&replay_json_messages(&req));
+    let gpt = thinking_run_by_text(&assistants, "gpt answer");
+    assert!(
+        gpt.iter().all(|b| b["type"] != "thinking"),
+        "a non-Claude owner stays suppressed on a Claude request: {gpt:?}"
+    );
+    assert!(
+        gpt.iter()
+            .any(|b| b["type"] == "text" && b["text"] == "gpt answer"),
+        "the portable text stands: {gpt:?}"
+    );
+    assert_eq!(
+        thinking_run_sig(thinking_run_by_text(&assistants, "claude answer")),
+        Some("sig-claude")
+    );
+}
+
+fn assistant_with_tool_call(text: &str, call_id: &str, model: &str) -> ConversationItem {
+    ConversationItem::Assistant(AssistantItem {
+        content: text.into(),
+        tool_calls: vec![ToolCall {
+            namespace: None,
+            id: call_id.into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+        }],
+        model_id: Some(model.into()),
+        model_fingerprint: None,
+        reasoning_effort: None,
+    })
+}
+
+fn block_types(blocks: &[serde_json::Value]) -> Vec<&str> {
+    blocks
+        .iter()
+        .map(|b| b["type"].as_str().unwrap_or("?"))
+        .collect()
+}
+
+/// Arrival order (f1b hoist dropped, harness-lead 09:20 ET): with
+/// ef9fb87d's storage order a Reasoning after an Assistant in one buffer is
+/// a neutral-render T2 that arrived after the stand-ins, so it is appended in
+/// item order, never hoisted. A-then-R is hand-built here.
+#[test]
+fn thinking_run_f1_following_sibling_keeps_arrival_order() {
+    let req = ConversationRequest::from_items(vec![
+        ConversationItem::user("q1"),
+        assistant_with_tool_call("let me check", "call_f1", "claude-opus-9"),
+        mk_reasoning("sibling-think", Some("sig-sibling")),
+        ConversationItem::tool_result("call_f1", "fn main() {}"),
+        ConversationItem::user("q2"),
+        // t4″: the owner is forward skip-None; a Claude owner after the
+        // turn keeps the block forwarded so this pins placement only.
+        ConversationItem::assistant_with_model("next answer", "claude-sonnet-5"),
+    ])
+    .with_model("claude-sonnet-5");
+    let assistants = replay_assistant_blocks(&replay_json_messages(&req));
+    let turn = thinking_run_by_text(&assistants, "let me check");
+    assert_eq!(
+        block_types(turn),
+        vec!["text", "tool_use", "thinking"],
+        "the forwarded thinking keeps arrival order: {turn:?}"
+    );
+    assert_eq!(turn[2]["signature"], "sig-sibling");
+}
+
+/// Arrival order (f1b hoist dropped, harness-lead 09:20 ET): with
+/// ef9fb87d's storage order a Reasoning after an Assistant in one buffer is
+/// a neutral-render T2 that arrived after the stand-ins, so it is appended in
+/// item order, never hoisted. A-then-R is hand-built here.
+/// Two following siblings keep item order after the assistant.
+#[test]
+fn thinking_run_f1_following_siblings_keep_item_order() {
+    let req = ConversationRequest::from_items(vec![
+        ConversationItem::user("q1"),
+        assistant_with_tool_call("let me check", "call_f1", "claude-opus-9"),
+        mk_reasoning("first-think", Some("sig-first")),
+        mk_reasoning("second-think", Some("sig-second")),
+        ConversationItem::tool_result("call_f1", "fn main() {}"),
+        ConversationItem::user("q2"),
+        // t4″: the owner is forward skip-None; a Claude owner after the
+        // turn keeps the block forwarded so this pins placement only.
+        ConversationItem::assistant_with_model("next answer", "claude-sonnet-5"),
+    ])
+    .with_model("claude-sonnet-5");
+    let assistants = replay_assistant_blocks(&replay_json_messages(&req));
+    let turn = thinking_run_by_text(&assistants, "let me check");
+    assert_eq!(
+        block_types(turn),
+        vec!["text", "tool_use", "thinking", "thinking"],
+        "{turn:?}"
+    );
+    assert_eq!(turn[2]["signature"], "sig-first");
+    assert_eq!(turn[3]["signature"], "sig-second");
+}
+
+/// f1: a Reasoning that OPENS its turn (Claude's own stream order) still
+/// leads (pin: already the c1d87640 behavior), and no assistant message in
+/// golden G carries a thinking block after a non-thinking block (RED at
+/// c1d87640: [text, tool_use, thinking, text]).
+#[test]
+fn thinking_run_f1_leading_reasoning_and_golden_g_order() {
+    let req = ConversationRequest::from_items(vec![
+        ConversationItem::user("q1"),
+        mk_reasoning("lead-think", Some("sig-lead")),
+        assistant_with_tool_call("let me check", "call_f1", "claude-sonnet-5"),
+        ConversationItem::tool_result("call_f1", "fn main() {}"),
+        ConversationItem::user("q2"),
+    ])
+    .with_model("claude-sonnet-5");
+    let assistants = replay_assistant_blocks(&replay_json_messages(&req));
+    let turn = thinking_run_by_text(&assistants, "let me check");
+    assert_eq!(
+        block_types(turn),
+        vec!["thinking", "text", "tool_use"],
+        "{turn:?}"
+    );
+
+    for blocks in replay_assistant_blocks(&replay_json_messages(&fixture_g())) {
+        let first_other = blocks.iter().position(|b| b["type"] != "thinking");
+        if let Some(i) = first_other {
+            assert!(
+                blocks[i..].iter().all(|b| b["type"] != "thinking"),
+                "golden G: thinking after a non-thinking block: {blocks:?}"
+            );
+        }
+    }
+}
+
+fn assistant_text(text: &str, model: &str) -> ConversationItem {
+    ConversationItem::Assistant(AssistantItem {
+        content: text.into(),
+        tool_calls: vec![],
+        model_id: Some(model.into()),
+        model_fingerprint: None,
+        reasoning_effort: None,
+    })
+}
+
+/// Arrival order (f1b hoist dropped, harness-lead 09:20 ET): with
+/// ef9fb87d's storage order a Reasoning after an Assistant in one buffer is
+/// a neutral-render T2 that arrived after the stand-ins, so it is appended in
+/// item order, never hoisted. A-then-R is hand-built here.
+/// Consecutive assistants merge into ONE wire message; a following
+/// Reasoning is appended after both, not hoisted to the message head.
+#[test]
+fn thinking_run_f1b_merged_assistants_keep_arrival_order() {
+    let req = ConversationRequest::from_items(vec![
+        ConversationItem::user("q1"),
+        assistant_text("first part", "claude-opus-9"),
+        assistant_with_tool_call("let me check", "call_f1b", "claude-opus-9"),
+        mk_reasoning("merged-think", Some("sig-merged")),
+        ConversationItem::tool_result("call_f1b", "fn main() {}"),
+        ConversationItem::user("q2"),
+        // t4″: the owner is forward skip-None; a Claude owner after the
+        // turn keeps the block forwarded so this pins placement only.
+        ConversationItem::assistant_with_model("next answer", "claude-sonnet-5"),
+    ])
+    .with_model("claude-sonnet-5");
+    let assistants = replay_assistant_blocks(&replay_json_messages(&req));
+    let turn = thinking_run_by_text(&assistants, "let me check");
+    assert_eq!(
+        block_types(turn),
+        vec!["text", "text", "tool_use", "thinking"],
+        "the forwarded thinking keeps arrival order in the merged message: {turn:?}"
+    );
+    assert_eq!(turn[0]["text"], "first part");
+    assert_eq!(turn[1]["text"], "let me check");
+    assert_eq!(turn[3]["signature"], "sig-merged");
+}
+
+// ----------------------------------------------------------------------------
+// t4″ (øp 08:19 ET: "adopt t4″: shared skip-None owner helper, drop
+// non-Claude and ownerless signed blocks"; apex r15 addenda 3 and 5) and the
+// #8 slug blocker (apex addendum 5).
+// ----------------------------------------------------------------------------
+
+fn body_sigs(req: &ConversationRequest) -> Vec<String> {
+    replay_json_messages(req)
+        .iter()
+        .flat_map(|m| m["content"].as_array().cloned().unwrap_or_default())
+        .filter(|b| b["type"] == "thinking")
+        .filter_map(|b| b["signature"].as_str().map(str::to_owned))
+        .collect()
+}
+
+fn t4pp_search_tools() -> Vec<ToolSpec> {
+    ["search_tool", "tool_search_tool_regex", "lookup", "read_account"]
+        .into_iter()
+        .map(|name| ToolSpec {
+            name: name.into(),
+            description: Some(format!("{name} description")),
+            parameters: serde_json::json!({"type": "object", "properties": {"query": {"type": "string"}}}),
+            exposure: crate::ToolExposure::default(),
+        })
+        .collect()
+}
+
+fn t4pp_server_call() -> ConversationItem {
+    ConversationItem::Discovery {
+        item: super::tool_search::ToolSearchItem::from_wire(serde_json::json!({
+            "type": "server_tool_use", "id": "srvtoolu_t4", "name": "tool_search_tool_regex",
+            "input": {"query": "lookup account"}
+        }))
+        .unwrap(),
+    }
+}
+
+fn t4pp_server_result() -> ConversationItem {
+    ConversationItem::Discovery {
+        item: super::tool_search::ToolSearchItem::from_wire(serde_json::json!({
+            "type": "tool_search_tool_result", "tool_use_id": "srvtoolu_t4",
+            "content": {"type": "tool_search_tool_search_result", "tool_references": [
+                {"type": "tool_reference", "tool_name": "lookup"}
+            ]}
+        }))
+        .unwrap(),
+    }
+}
+
+/// t5b (apex #8 blocker; harness-lead): a Messages row whose request model id
+/// lacks "claude" keeps its OWN thinking (owner == request slug), open tool
+/// loop included. At 0937e96b the non-Vertex owner was suppressed, so the
+/// open loop sent [text, tool_use]. A foreign owner on the same row is still
+/// suppressed.
+#[test]
+fn thinking_run_t5b_own_slug_thinking_never_suppressed() {
+    let alias = "sonnet-5-5";
+    let req = ConversationRequest::from_items(vec![
+        ConversationItem::user("q1"),
+        mk_reasoning("gpt-think", Some("sig-gpt")),
+        ConversationItem::assistant_with_model("gpt answer", "gpt-5.4"),
+        ConversationItem::user("q2"),
+        mk_reasoning("own-think", Some("sig-own")),
+        assistant_with_tool_call("own answer", "call_t5b", alias),
+        ConversationItem::tool_result("call_t5b", "fn main() {}"),
+    ])
+    .with_model(alias);
+    let assistants = replay_assistant_blocks(&replay_json_messages(&req));
+    let own = thinking_run_by_text(&assistants, "own answer");
+    assert_eq!(
+        block_types(own),
+        vec!["thinking", "text", "tool_use"],
+        "own-slug thinking rides in the open tool loop: {own:?}"
+    );
+    assert_eq!(own[0]["signature"], "sig-own");
+    let gpt = thinking_run_by_text(&assistants, "gpt answer");
+    assert!(
+        gpt.iter().all(|b| b["type"] != "thinking"),
+        "a foreign owner on a non-claude-named row stays suppressed: {gpt:?}"
+    );
+}
+
+/// n1 (apex r15 addendum 3; RED at f8d726aa and at 0937e96b): gpt-owned
+/// signed reasoning behind a neutral `Assistant(None)` render resolves (skip
+/// None) to its gpt owner and is NOT forwarded to a Claude request.
+#[test]
+fn thinking_run_n1_neutral_none_does_not_hide_a_gpt_owner() {
+    let req = ConversationRequest::from_items(vec![
+        ConversationItem::user("q1"),
+        mk_reasoning("g1-think", Some("sig-g1")),
+        ConversationItem::assistant("[neutral render]"),
+        ConversationItem::assistant_with_model("gpt answer", "gpt-5.4"),
+        ConversationItem::user("q2"),
+        mk_reasoning("claude-think", Some("sig-claude")),
+        ConversationItem::assistant_with_model("claude answer", "claude-sonnet-5"),
+    ])
+    .with_model("claude-sonnet-5");
+    assert_eq!(body_sigs(&req), vec!["sig-claude".to_string()]);
+}
+
+/// n2 (pin; kills the naive t4′ mutant, stop-at-None + fail-closed): Claude's
+/// own signed reasoning behind a neutral `Assistant(None)` resolves to its
+/// real Claude owner and IS forwarded.
+#[test]
+fn thinking_run_n2_neutral_none_keeps_claude_thinking() {
+    let req = ConversationRequest::from_items(vec![
+        ConversationItem::user("q1"),
+        mk_reasoning("c1-think", Some("sig-c1")),
+        ConversationItem::assistant("[neutral render]"),
+        ConversationItem::assistant_with_model("c1 answer", "claude-sonnet-5"),
+        ConversationItem::user("q2"),
+    ])
+    .with_model("claude-sonnet-5");
+    let assistants = replay_assistant_blocks(&replay_json_messages(&req));
+    let turn = thinking_run_by_text(&assistants, "c1 answer");
+    assert_eq!(turn[0]["type"], "thinking", "{turn:?}");
+    assert_eq!(turn[0]["signature"], "sig-c1");
+}
+
+/// n3 (RED at 0937e96b; mutant: forward): a trailing signed reasoning with no
+/// `Some` owner after it is not forwarded on a Claude request.
+#[test]
+fn thinking_run_n3_trailing_ownerless_signed_not_forwarded() {
+    let req = ConversationRequest::from_items(vec![
+        ConversationItem::user("q1"),
+        mk_reasoning("a1-think", Some("sig-a1")),
+        ConversationItem::assistant_with_model("a1", "claude-sonnet-5"),
+        ConversationItem::user("q2"),
+        mk_reasoning("trailing-think", Some("sig-trailing")),
+    ])
+    .with_model("claude-sonnet-5");
+    assert_eq!(body_sigs(&req), vec!["sig-a1".to_string()]);
+}
+
+/// n4 (pin, apex r15 addendum 5): EL's two q1 permutations. The ONE helper
+/// resolves R forward (skip None) and projection and the encoder agree:
+/// prev opus / next gpt-5 → stripped and suppressed; prev gpt-5 / next
+/// sonnet-5 → kept (T0) and forwarded. At 0937e96b the two disagreed.
+#[test]
+fn thinking_run_n4_projection_and_encoder_share_the_owner() {
+    use crate::conversation::projection::{
+        Boundary, forward_owner_models, inert_route, project_switch_history,
+    };
+    let target = "claude-sonnet-5";
+    for (prev, next, forwarded) in [("claude-opus-9", "gpt-5", false), ("gpt-5", target, true)] {
+        let items = vec![
+            ConversationItem::user("q1"),
+            assistant_with_tool_call("prev answer", "call_n4", prev),
+            mk_reasoning("n4-think", Some("sig-n4")),
+            ConversationItem::tool_result("call_n4", "ok"),
+            ConversationItem::user("q2"),
+            assistant_text("next answer", next),
+            ConversationItem::user("q3"),
+        ];
+        assert_eq!(
+            forward_owner_models(&items)[2],
+            Some(next),
+            "helper verdict"
+        );
+        let projected = project_switch_history(
+            &items,
+            target,
+            Boundary::Vertex,
+            None,
+            &inert_route(Boundary::Vertex),
+        );
+        let kept = projected.items.iter().any(|i| {
+            matches!(i, ConversationItem::Reasoning(r)
+                if r.encrypted_content.as_deref() == Some("sig-n4"))
+        });
+        let encoded = body_sigs(&ConversationRequest::from_items(items.clone()).with_model(target))
+            .contains(&"sig-n4".to_string());
+        assert_eq!(kept, forwarded, "projection, prev={prev} next={next}");
+        assert_eq!(encoded, forwarded, "encoder, prev={prev} next={next}");
+    }
+}
+
+/// n6 (pin, apex r15 addendum 5; the D2-flush owner leak): a neutral
+/// `Assistant(None)` is buffered, the paired D2 discovery flush closes it,
+/// and R2 follows. R2 resolves to its gpt owner and is suppressed; the stale
+/// buffered owner (None ⇒ forwarded at 0937e96b) no longer exists.
+#[test]
+fn thinking_run_n6_d2_flush_does_not_leak_a_stale_owner() {
+    let req = ConversationRequest::from_items(vec![
+        ConversationItem::user("q1"),
+        ConversationItem::assistant("[neutral render]"),
+        t4pp_server_call(),
+        t4pp_server_result(),
+        mk_reasoning("r2-think", Some("sig-r2")),
+        ConversationItem::assistant_with_model("gpt answer", "gpt-5.4"),
+        ConversationItem::user("q2"),
+    ])
+    .with_tools(t4pp_search_tools())
+    .with_model("claude-sonnet-5");
+    let messages = replay_json_messages(&req);
+    assert!(
+        messages
+            .iter()
+            .any(|m| m["content"].as_array().is_some_and(|c| c
+                .iter()
+                .any(|b| b["type"] == "tool_result" && b["tool_use_id"] == "srvtoolu_t4"))),
+        "the D2 pair flushed: {messages:?}"
+    );
+    assert!(body_sigs(&req).is_empty(), "{messages:?}");
+}
+
+/// Arrival order: a discovery server_tool_use buffered with no assistant,
+/// then R — the block is APPENDED after the tool_use (Claude's own
+/// interleaved stream order).
+#[test]
+fn thinking_run_server_block_then_reasoning_appends() {
+    let req = ConversationRequest::from_items(vec![
+        ConversationItem::user("q1"),
+        t4pp_server_call(),
+        mk_reasoning("between-think", Some("sig-between")),
+        t4pp_server_result(),
+        ConversationItem::assistant_with_model("answer", "claude-sonnet-5"),
+        ConversationItem::user("q2"),
+    ])
+    .with_tools(t4pp_search_tools())
+    .with_model("claude-sonnet-5");
+    let messages = replay_json_messages(&req);
+    let call = messages
+        .iter()
+        .find(|m| {
+            m["role"] == "assistant"
+                && m["content"]
+                    .as_array()
+                    .is_some_and(|c| c.iter().any(|b| b["id"] == "srvtoolu_t4"))
+        })
+        .expect("the call-half message");
+    assert_eq!(
+        block_types(call["content"].as_array().unwrap()),
+        vec!["tool_use", "thinking"],
+        "{messages:?}"
+    );
+}
+
+/// Arrival order with a server block (f1b hoist dropped; ant @01a3657:
+/// thinking after server_tool_use is legal): [server_tool_use, A, R] keeps
+/// item order, so the thinking never jumps the server block.
+#[test]
+fn thinking_run_server_block_then_assistant_then_reasoning_keeps_arrival_order() {
+    let req = ConversationRequest::from_items(vec![
+        ConversationItem::user("q1"),
+        t4pp_server_call(),
+        ConversationItem::assistant_with_model("answer", "claude-sonnet-5"),
+        mk_reasoning("after-think", Some("sig-after")),
+        t4pp_server_result(),
+        ConversationItem::assistant_with_model("done", "claude-sonnet-5"),
+        ConversationItem::user("q2"),
+    ])
+    .with_tools(t4pp_search_tools())
+    .with_model("claude-sonnet-5");
+    let assistants = replay_assistant_blocks(&replay_json_messages(&req));
+    let turn = thinking_run_by_text(&assistants, "answer");
+    assert_eq!(
+        block_types(turn),
+        vec!["tool_use", "text", "thinking"],
+        "{turn:?}"
+    );
+    assert_eq!(turn[2]["signature"], "sig-after");
+}
+
+// ----------------------------------------------------------------------------
+// apex #8 re-review @f6ac9658 (harness-lab@601d85c HANDOFF-apex-harness.md,
+// r15 addendum 9): p-A, p-B, t5c. Lifted from apex's scratch tests
+// (apex_a_*, apex_b_*, apex_m1_*), adapted.
+// ----------------------------------------------------------------------------
+
+fn last_assistant_shape(req: &ConversationRequest) -> Vec<String> {
+    let assistants = replay_assistant_blocks(&replay_json_messages(req));
+    let last = assistants.last().expect("an assistant message");
+    last.iter()
+        .map(|b| match b["type"].as_str().unwrap_or("?") {
+            "thinking" => format!("thinking:{}", b["signature"].as_str().unwrap_or("")),
+            "text" => format!("text:{}", b["text"].as_str().unwrap_or("")),
+            t => t.to_string(),
+        })
+        .collect()
+}
+
+/// p-A (apex r15 addendum 9): the neutral render of a Claude-origin turn
+/// under ef9fb87d's block-close storage, [R1, A(None), A(None), R2,
+/// A(claude, tool_use)], replays in ARRIVAL order: T2 stays after both
+/// stand-ins. The 2124b104 hoist sent [T1, T2, stand-in, stand-in,
+/// tool_use], thinking moved ahead of the search blocks (ant lab#47/#48).
+#[test]
+fn thinking_run_pa_neutral_render_keeps_arrival_order() {
+    let slug = "claude-opus-5-5";
+    let req = ConversationRequest::from_items(vec![
+        ConversationItem::user("q1"),
+        mk_reasoning("t1", Some("sig-t1")),
+        ConversationItem::assistant("[stand-in call]"),
+        ConversationItem::assistant("[stand-in result]"),
+        mk_reasoning("t2", Some("sig-t2")),
+        assistant_with_tool_call("", "call_a", slug),
+        ConversationItem::tool_result("call_a", "ok"),
+    ])
+    .with_model(slug);
+    assert_eq!(
+        last_assistant_shape(&req),
+        vec![
+            "thinking:sig-t1",
+            "text:[stand-in call]",
+            "text:[stand-in result]",
+            "thinking:sig-t2",
+            "tool_use"
+        ],
+        "provider-relative (arrival) order"
+    );
+}
+
+fn pb_web_search_btc() -> ConversationItem {
+    ConversationItem::BackendToolCall(BackendToolCallItem {
+        kind: BackendToolKind::WebSearch(rs::WebSearchToolCall {
+            id: "ws_pb".to_string(),
+            status: rs::WebSearchCallStatus::Completed,
+            action: Some(rs::WebSearchToolCallAction::Search(
+                rs::WebSearchActionSearch {
+                    query: Some("pb".to_string()),
+                    queries: None,
+                    sources: Some(vec![]),
+                },
+            )),
+        }),
+    })
+}
+
+fn pb_items(owner: &str) -> Vec<ConversationItem> {
+    vec![
+        ConversationItem::user("q1"),
+        mk_reasoning("r1", Some("sig-r1")),
+        pb_web_search_btc(),
+        ConversationItem::assistant("[stand-in call]"),
+        ConversationItem::assistant("[stand-in result]"),
+        mk_reasoning("r2", Some("sig-r2")),
+        ConversationItem::assistant_with_model("answer", owner),
+        ConversationItem::user("q2"),
+    ]
+}
+
+/// p-B (apex r15 addendum 9, optional pin): a Responses-origin neutral render
+/// keeps a same-response web_search BackendToolCall in place,
+/// [R1, ws, A(None), A(None), R2, A(owner)]. Wherever R2 is kept it lands
+/// after both stand-ins, with no panic (2124b104's debug_assert fired on all
+/// three). On a Claude row with a gpt owner, R2 is suppressed before
+/// placement.
+#[test]
+fn thinking_run_pb_responses_neutral_render_keeps_arrival_order() {
+    let r2_after_stand_ins = |req: &ConversationRequest| {
+        let msgs = replay_assistant_blocks(&replay_json_messages(req));
+        let blocks: Vec<&serde_json::Value> = msgs.iter().flatten().collect();
+        let pos = |pred: &dyn Fn(&serde_json::Value) -> bool| blocks.iter().position(|b| pred(b));
+        let r2 = pos(&|b| b["signature"] == "sig-r2").expect("R2 kept");
+        let stand_in = pos(&|b| b["text"] == "[stand-in result]").expect("stand-in");
+        assert!(r2 > stand_in, "R2 after both stand-ins: {msgs:?}");
+    };
+    for (owner, slug) in [
+        ("gpt-5.5", Some("gpt-5.5")),
+        ("claude-sonnet-5-5", Some("claude-opus-5-5")),
+        ("gpt-5.5", None),
+    ] {
+        let mut req = ConversationRequest::from_items(pb_items(owner));
+        req.model = slug.map(str::to_owned);
+        r2_after_stand_ins(&req);
+    }
+    let suppressed =
+        ConversationRequest::from_items(pb_items("gpt-5.5")).with_model("claude-opus-5-5");
+    assert!(body_sigs(&suppressed).is_empty());
+}
+
+/// t5c (apex r15 addendum 9; kills mutant `slug_is_claude := true`): on a
+/// non-"claude"-named Messages row (sonnet-5-5), a DIFFERENT Claude model's
+/// signed thinking is suppressed: the "both Claude" carve-out needs the slug
+/// itself to classify as Claude.
+#[test]
+fn thinking_run_t5c_alias_row_suppresses_foreign_claude_owner() {
+    let req = ConversationRequest::from_items(vec![
+        ConversationItem::user("q1"),
+        mk_reasoning("opus-think", Some("sig-opus")),
+        ConversationItem::assistant_with_model("opus answer", "claude-opus-5-5"),
+        ConversationItem::user("q2"),
+    ])
+    .with_model("sonnet-5-5");
+    assert!(body_sigs(&req).is_empty());
 }
 
 // ============================================================================
@@ -2877,6 +3812,8 @@ fn unknown_scheme_image_fallback_text_is_invalid_label() {
 fn r8_fixture(model_id: Option<&str>, request_model: Option<&str>) -> ConversationRequest {
     let mut req = ConversationRequest::from_items(vec![
         ConversationItem::user("read the file"),
+        // Producer order (apex r15 addendum 5): reasoning before its assistant.
+        reasoning_sibling("rs_1", "thinking text", Some("sig_rt_1")),
         ConversationItem::Assistant(AssistantItem {
             content: "portable answer".into(),
             tool_calls: vec![ToolCall {
@@ -2889,7 +3826,6 @@ fn r8_fixture(model_id: Option<&str>, request_model: Option<&str>) -> Conversati
             model_fingerprint: None,
             reasoning_effort: None,
         }),
-        reasoning_sibling("rs_1", "thinking text", Some("sig_rt_1")),
         ConversationItem::tool_result("rt_1", "file contents"),
     ]);
     req.model = request_model.map(str::to_string);
@@ -2907,14 +3843,12 @@ fn r8_assistant_blocks(req: &ConversationRequest) -> Vec<serde_json::Value> {
 }
 
 /// Provenance: hyper-grok-build@45e984f3 — packages/ai/xai-grok-sampler/src/pi_messages.rs :: identity_mismatch_falls_back_to_portable_text_and_tool_calls (re-expressed; Pi wire evidence — endpoint identity mapped to model-id identity: grok has no endpoint-identity field, and every messages row resolves to the single proxy endpoint, so the catalog slug IS the identity)
-/// An assistant item stamped with a model_id different from the request's
-/// model slug replays its portable text + tool calls but NOT its signed
-/// thinking: the sibling Reasoning item's Thinking block is suppressed at
-/// translation time (R8's flag). Without R8 the signed pair would survive
-/// the MW-1 latest-assistant strip (verbatim pair) and serialize.
+/// A non-Claude owner on a Claude request replays its portable text + tool
+/// calls but NOT its signed thinking. Claude-to-Claude forwarding is
+/// `thinking_run_t3_claude_to_claude_thinking_forwarded` (ruling 14 item 3).
 #[test]
 fn identity_mismatch_falls_back_to_portable_text_and_tool_calls() {
-    let req = r8_fixture(Some("claude-opus-9"), Some("claude-sonnet-5"));
+    let req = r8_fixture(Some("gpt-5.4"), Some("claude-sonnet-5"));
     let blocks = r8_assistant_blocks(&req);
     assert!(
         blocks
@@ -2948,16 +3882,19 @@ fn r8_matched_model_thinking_unaffected() {
     assert_eq!(thinking["signature"], "sig_rt_1");
 }
 
-/// Fresh-written: R8 negative arm — `model_id: None` items are untouched by
-/// the identity rule (no identity to compare).
+/// t4″ (øp 08:19 ET; supersedes the r14 owner-None forward): a signed block
+/// whose only following assistant has `model_id: None` has no `Some` owner
+/// (skip-None finds none), so it is suppressed on a Messages request. The
+/// portable text and tool_use stand.
 #[test]
-fn r8_none_model_id_unaffected() {
+fn r8_none_model_id_signed_suppressed() {
     let req = r8_fixture(None, Some("claude-sonnet-5"));
     let blocks = r8_assistant_blocks(&req);
     assert!(
-        blocks.iter().any(|b| b["type"] == "thinking"),
-        "None model_id: signed thinking survives: {blocks:?}"
+        blocks.iter().all(|b| b["type"] != "thinking"),
+        "None model_id, no Some owner: signed thinking is suppressed: {blocks:?}"
     );
+    assert!(blocks.iter().any(|b| b["type"] == "tool_use"), "{blocks:?}");
 }
 
 /// Fresh-written: R8 no-op guard — a None/empty request model makes the whole
@@ -2980,9 +3917,9 @@ fn r8_none_request_model_is_noop() {
 
 /// The MW-2 D6 fixture (spec D6, revised per gap 7): exercises R1+R2+R3+R7+R8
 /// in one body (R4 is response-side — its own deserialize tests, not this
-/// golden). user(image) → mismatched-model assistant + tool_call with
-/// parseable non-object arguments `[]` → signed sibling Reasoning (suppressed)
-/// → compaction carrier (raw sentinel never surfaces) → tool_result → user.
+/// golden). user(image) → other-Claude assistant + tool_call with
+/// parseable non-object arguments `[]`, preceded by its signed Reasoning
+/// (forwarded: both Claude) → compaction carrier (raw sentinel never surfaces) → tool_result → user.
 /// claude-sonnet-5; effort=None; max_tokens SET.
 fn fixture_g() -> ConversationRequest {
     ConversationRequest {
@@ -2998,6 +3935,10 @@ fn fixture_g() -> ConversationRequest {
                 ],
                 ..Default::default()
             }),
+            // Producer order (apex r15 addendum 5): the reasoning is stored
+            // before its assistant. The A-then-R shape is guarded by
+            // thinking_run_f1b_merged_assistants_keep_arrival_order.
+            reasoning_sibling("rs_g1", "weighing how to read it", Some("sig_g1")),
             ConversationItem::Assistant(AssistantItem {
                 content: "let me check".into(),
                 tool_calls: vec![ToolCall {
@@ -3006,11 +3947,10 @@ fn fixture_g() -> ConversationRequest {
                     name: "read_file".into(),
                     arguments: "[]".into(), // parseable NON-object: R2's {} coercion is in the bytes
                 }],
-                model_id: Some("claude-opus-9".into()), // mismatched: R8 suppresses the sibling thinking
+                model_id: Some("claude-opus-9".into()), // other Claude: R8 forwards the sibling thinking
                 model_fingerprint: None,
                 reasoning_effort: None,
             }),
-            reasoning_sibling("rs_g1", "weighing how to read it", Some("sig_g1")),
             ConversationItem::BackendToolCall(BackendToolCallItem {
                 kind: BackendToolKind::CodexRawInput(CodexRawInputItem {
                     id: "cmp_g1".to_string(),
@@ -3051,9 +3991,9 @@ fn d6_golden_g_serialization_holds() {
 
 /// Fresh-written: MW-2 spec D6 (gap 7) + A4 — fixture-G invariants: the SET
 /// max_tokens carries the request value (D4 ruling: explicit budget), R1 merge
-/// → 3 messages, R7 sentinel absent + safe label present, R8 thinking absent,
-/// R2 parseable non-object args in the bytes, R3 base64 preserved, MW-1 rules
-/// 2/3 + the hoist invariant.
+/// → 3 messages, R7 sentinel absent + safe label present, the Claude-owned
+/// sibling thinking is forwarded, R2 parseable non-object args in the bytes,
+/// R3 base64 preserved, MW-1 rule 3 + the hoist invariant.
 #[test]
 fn d6_golden_g_invariants() {
     let req = fixture_g();
@@ -3066,7 +4006,8 @@ fn d6_golden_g_invariants() {
     let json = serde_json::to_string(&req_built).unwrap();
 
     assert_eq!(
-        req_built.max_tokens(), 4096,
+        req_built.max_tokens(),
+        4096,
         "max_tokens carries the request value"
     );
     assert_eq!(
@@ -3083,8 +4024,12 @@ fn d6_golden_g_invariants() {
         "R7: the compaction carrier renders its safe fallback label"
     );
     assert!(
-        !json.contains("\"thinking\""),
-        "R8: the mismatched-model sibling thinking must be absent"
+        json.contains("\"thinking\":\"weighing how to read it\""),
+        "R8: Claude-owned sibling thinking is forwarded on a Claude request"
+    );
+    assert!(
+        json.contains("\"signature\":\"sig_g1\""),
+        "R8: the forwarded signature rides unchanged"
     );
     assert!(
         json.contains("\"input\":{}"),
@@ -3095,8 +4040,10 @@ fn d6_golden_g_invariants() {
         "R3: the base64 image data is preserved in the bytes"
     );
     assert_adjacency_invariant(req_built.messages());
-    // MW-1 invariants (A4): no thinking (rule 2), not ending on assistant
-    // (rule 3), tool_result hoisted to the front of the merged user message.
+    // MW-1 invariants (A4): not ending on assistant (rule 3), tool_result
+    // hoisted to the front of the merged user message. The sibling thinking
+    // is a signed Claude-owned pair on a closed turn under the cap, so the
+    // oldest-prefix replay keeps it.
     let last = req_built.messages().last().unwrap();
     assert!(
         matches!(last.role, crate::messages::MessageRole::User),
@@ -3263,7 +4210,9 @@ fn tool_result_error_projects_is_error_true() {
     let tr_block = &json["messages"][2]["content"][0];
     assert_eq!(tr_block["type"], "tool_result");
     assert_eq!(
-        tr_block.get("is_error").and_then(serde_json::Value::as_bool),
+        tr_block
+            .get("is_error")
+            .and_then(serde_json::Value::as_bool),
         Some(true),
         "failed tool result must project is_error: true; got: {tr_block:#}"
     );
@@ -3286,7 +4235,10 @@ fn success_tool_result_omits_is_error_key() {
     let json = serde_json::to_string(&build_messages_request(&req)).unwrap();
     let value: serde_json::Value = serde_json::from_str(&json).unwrap();
     let mut tool_result_blocks = 0usize;
-    for msg in value["messages"].as_array().expect("request must carry a messages array") {
+    for msg in value["messages"]
+        .as_array()
+        .expect("request must carry a messages array")
+    {
         if msg["role"] != "user" {
             continue;
         }
@@ -3328,9 +4280,7 @@ fn compactn3_user_block_texts(projected: &crate::messages::MessagesRequest) -> V
                 .iter()
                 .map(|b| match b {
                     crate::messages::ContentBlock::Text { text, .. } => text.clone(),
-                    crate::messages::ContentBlock::ToolResult { .. } => {
-                        "[tool_result]".to_string()
-                    }
+                    crate::messages::ContentBlock::ToolResult { .. } => "[tool_result]".to_string(),
                     _ => "[non-text]".to_string(),
                 })
                 .collect(),
@@ -3469,7 +4419,6 @@ fn compactn3_parity_shapes() -> Vec<(&'static str, ConversationRequest)> {
     ]
 }
 
-
 /// apex-ayl.89 (RED 1b — I1 parity guard): the projections of the four
 /// non-CM shapes from `compactn3_parity_shapes()`, captured PRE-CUT and
 /// pinned byte-for-byte (fix-pass 1 m6: ≥3 shapes). C3c must not change
@@ -3560,9 +4509,7 @@ fn mgw_f2_thinking_top_k_gate_still_live() {
     // U-PARITY-1 (gate regression pin, green both sides): Gate 4/5 already
     // rejects thinking × top_k locally pre-HTTP (closed-set obligations).
     use crate::messages::{MessageContent, MessageRole, ThinkingConfig};
-    use crate::request_builder::{
-        DraftMessagesRequest, MessagesRequestBuilder,
-    };
+    use crate::request_builder::{DraftMessagesRequest, MessagesRequestBuilder};
     use crate::request_validation::RequestValidationError;
     for thinking in [
         ThinkingConfig::Enabled { budget_tokens: 500 },
@@ -3805,7 +4752,12 @@ fn mgw_f5_u_red_4_last_tool_carries_the_breakpoint() {
             .with_tools(tools.clone());
         req_off.tool_cache_breakpoint = bp;
         let msgs_off = build_messages_request(&req_off);
-        for (i, t) in msgs_off.tools().expect("tools projected").iter().enumerate() {
+        for (i, t) in msgs_off
+            .tools()
+            .expect("tools projected")
+            .iter()
+            .enumerate()
+        {
             let none_cc = match t {
                 ToolParam::Custom(c) => c.cache_control.is_none(),
                 ToolParam::Server(_) => false,
@@ -3829,9 +4781,7 @@ fn mgw_f5_u_red_4_last_tool_carries_the_breakpoint() {
 // (21 dated GA + BETA mcp_toolset members) + mcp_servers decl surface.
 // ============================================================================
 
-use crate::messages::{
-    server_tool_from_type, McpServerDecl, ToolParam, ToolServer,
-};
+use crate::messages::{McpServerDecl, ToolParam, ToolServer, server_tool_from_type};
 
 #[test]
 fn mgw_f1_u_red_1_family_default_member_projects() {
@@ -3902,26 +4852,106 @@ fn mgw_f1_u_red_2_variant_table_goldens() {
     // toolset, mcp_toolset) assert NO name key.
     // PRE-CUT: the union + map do not exist ⇒ compile RED.
     let cases: &[(&str, Option<&str>, serde_json::Value)] = &[
-        ("bash_20250124", Some("bash"), serde_json::json!({"type": "bash_20250124", "name": "bash"})),
-        ("code_execution_20250522", Some("code_execution"), serde_json::json!({"type": "code_execution_20250522", "name": "code_execution"})),
-        ("code_execution_20250825", Some("code_execution"), serde_json::json!({"type": "code_execution_20250825", "name": "code_execution"})),
-        ("code_execution_20260120", Some("code_execution"), serde_json::json!({"type": "code_execution_20260120", "name": "code_execution"})),
-        ("code_execution_20260521", Some("code_execution"), serde_json::json!({"type": "code_execution_20260521", "name": "code_execution"})),
-        ("browser_toolset_20260801", None, serde_json::json!({"type": "browser_toolset_20260801"})),
-        ("memory_20250818", Some("memory"), serde_json::json!({"type": "memory_20250818", "name": "memory"})),
-        ("computer_toolset_20260801", None, serde_json::json!({"type": "computer_toolset_20260801"})),
-        ("text_editor_20250124", Some("str_replace_editor"), serde_json::json!({"type": "text_editor_20250124", "name": "str_replace_editor"})),
-        ("text_editor_20250429", Some("str_replace_based_edit_tool"), serde_json::json!({"type": "text_editor_20250429", "name": "str_replace_based_edit_tool"})),
-        ("text_editor_20250728", Some("str_replace_based_edit_tool"), serde_json::json!({"type": "text_editor_20250728", "name": "str_replace_based_edit_tool"})),
-        ("web_search_20250305", Some("web_search"), serde_json::json!({"type": "web_search_20250305", "name": "web_search"})),
-        ("web_fetch_20250910", Some("web_fetch"), serde_json::json!({"type": "web_fetch_20250910", "name": "web_fetch"})),
-        ("web_search_20260209", Some("web_search"), serde_json::json!({"type": "web_search_20260209", "name": "web_search"})),
-        ("web_fetch_20260209", Some("web_fetch"), serde_json::json!({"type": "web_fetch_20260209", "name": "web_fetch"})),
-        ("web_fetch_20260309", Some("web_fetch"), serde_json::json!({"type": "web_fetch_20260309", "name": "web_fetch"})),
-        ("web_search_20260318", Some("web_search"), serde_json::json!({"type": "web_search_20260318", "name": "web_search"})),
-        ("web_fetch_20260318", Some("web_fetch"), serde_json::json!({"type": "web_fetch_20260318", "name": "web_fetch"})),
-        ("tool_search_tool_bm25_20251119", Some("tool_search_tool_bm25"), serde_json::json!({"type": "tool_search_tool_bm25_20251119", "name": "tool_search_tool_bm25"})),
-        ("tool_search_tool_regex_20251119", Some("tool_search_tool_regex"), serde_json::json!({"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"})),
+        (
+            "bash_20250124",
+            Some("bash"),
+            serde_json::json!({"type": "bash_20250124", "name": "bash"}),
+        ),
+        (
+            "code_execution_20250522",
+            Some("code_execution"),
+            serde_json::json!({"type": "code_execution_20250522", "name": "code_execution"}),
+        ),
+        (
+            "code_execution_20250825",
+            Some("code_execution"),
+            serde_json::json!({"type": "code_execution_20250825", "name": "code_execution"}),
+        ),
+        (
+            "code_execution_20260120",
+            Some("code_execution"),
+            serde_json::json!({"type": "code_execution_20260120", "name": "code_execution"}),
+        ),
+        (
+            "code_execution_20260521",
+            Some("code_execution"),
+            serde_json::json!({"type": "code_execution_20260521", "name": "code_execution"}),
+        ),
+        (
+            "browser_toolset_20260801",
+            None,
+            serde_json::json!({"type": "browser_toolset_20260801"}),
+        ),
+        (
+            "memory_20250818",
+            Some("memory"),
+            serde_json::json!({"type": "memory_20250818", "name": "memory"}),
+        ),
+        (
+            "computer_toolset_20260801",
+            None,
+            serde_json::json!({"type": "computer_toolset_20260801"}),
+        ),
+        (
+            "text_editor_20250124",
+            Some("str_replace_editor"),
+            serde_json::json!({"type": "text_editor_20250124", "name": "str_replace_editor"}),
+        ),
+        (
+            "text_editor_20250429",
+            Some("str_replace_based_edit_tool"),
+            serde_json::json!({"type": "text_editor_20250429", "name": "str_replace_based_edit_tool"}),
+        ),
+        (
+            "text_editor_20250728",
+            Some("str_replace_based_edit_tool"),
+            serde_json::json!({"type": "text_editor_20250728", "name": "str_replace_based_edit_tool"}),
+        ),
+        (
+            "web_search_20250305",
+            Some("web_search"),
+            serde_json::json!({"type": "web_search_20250305", "name": "web_search"}),
+        ),
+        (
+            "web_fetch_20250910",
+            Some("web_fetch"),
+            serde_json::json!({"type": "web_fetch_20250910", "name": "web_fetch"}),
+        ),
+        (
+            "web_search_20260209",
+            Some("web_search"),
+            serde_json::json!({"type": "web_search_20260209", "name": "web_search"}),
+        ),
+        (
+            "web_fetch_20260209",
+            Some("web_fetch"),
+            serde_json::json!({"type": "web_fetch_20260209", "name": "web_fetch"}),
+        ),
+        (
+            "web_fetch_20260309",
+            Some("web_fetch"),
+            serde_json::json!({"type": "web_fetch_20260309", "name": "web_fetch"}),
+        ),
+        (
+            "web_search_20260318",
+            Some("web_search"),
+            serde_json::json!({"type": "web_search_20260318", "name": "web_search"}),
+        ),
+        (
+            "web_fetch_20260318",
+            Some("web_fetch"),
+            serde_json::json!({"type": "web_fetch_20260318", "name": "web_fetch"}),
+        ),
+        (
+            "tool_search_tool_bm25_20251119",
+            Some("tool_search_tool_bm25"),
+            serde_json::json!({"type": "tool_search_tool_bm25_20251119", "name": "tool_search_tool_bm25"}),
+        ),
+        (
+            "tool_search_tool_regex_20251119",
+            Some("tool_search_tool_regex"),
+            serde_json::json!({"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"}),
+        ),
     ];
     for (slug, name_literal, golden) in cases {
         let name_literal: Option<&str> = *name_literal;
@@ -3946,7 +4976,11 @@ fn mgw_f1_u_red_2_variant_table_goldens() {
             ),
         }
     }
-    assert_eq!(cases.len(), 20, "20 dated GA slugs (the 21st is mcp_toolset below)");
+    assert_eq!(
+        cases.len(),
+        20,
+        "20 dated GA slugs (the 21st is mcp_toolset below)"
+    );
 
     // mcp_toolset (BETA): required mcp_server_name (producer-filled), NO
     // name key; default form = {type, mcp_server_name}.
@@ -3958,12 +4992,14 @@ fn mgw_f1_u_red_2_variant_table_goldens() {
     };
     let bytes = serde_json::to_string(&mcp).unwrap();
     assert_eq!(
-        bytes,
-        r#"{"type":"mcp_toolset","mcp_server_name":"search"}"#,
+        bytes, r#"{"type":"mcp_toolset","mcp_server_name":"search"}"#,
         "mcp_toolset default form byte pin"
     );
     let value: serde_json::Value = serde_json::from_str(&bytes).unwrap();
-    assert!(value.get("name").is_none(), "mcp_toolset is nameless: {bytes}");
+    assert!(
+        value.get("name").is_none(),
+        "mcp_toolset is nameless: {bytes}"
+    );
 }
 
 #[test]
@@ -4079,7 +5115,9 @@ fn mgw_f1_u_parity_2_client_then_server_order() {
         .expect("5 members projected");
     assert_eq!(arr.len(), 5, "{json:#}");
     assert_eq!(
-        arr.iter().map(|t| t.get("name").and_then(|n| n.as_str())).collect::<Vec<_>>(),
+        arr.iter()
+            .map(|t| t.get("name").and_then(|n| n.as_str()))
+            .collect::<Vec<_>>(),
         vec![
             Some("c1"),
             Some("c2"),
@@ -4199,7 +5237,10 @@ fn d2_tool(name: &str) -> ToolSpec {
 /// A client-executed discovery pair (Responses family): a `tool_search_call`
 /// joined to a completed `tool_search_output` by `call_id`, the answer
 /// carrying the full definitions (the only quadrant that stores schemas).
-fn d2_client_pair(call_id: &str, tools: Vec<serde_json::Value>) -> (ToolSearchItem, ToolSearchItem) {
+fn d2_client_pair(
+    call_id: &str,
+    tools: Vec<serde_json::Value>,
+) -> (ToolSearchItem, ToolSearchItem) {
     let call = tool_search::ToolSearchItem::from_wire(serde_json::json!({
         "id": format!("tsc_{call_id}"),
         "type": "tool_search_call",
@@ -4264,7 +5305,11 @@ fn materialise_tools_equals_base_union_references() {
     ];
     let req = ConversationRequest::from_items(items)
         .with_model("test-model")
-        .with_tools(vec![d2_tool(D2_CARRIER), d2_tool("base_alpha"), d2_tool("base_beta")]);
+        .with_tools(vec![
+            d2_tool(D2_CARRIER),
+            d2_tool("base_alpha"),
+            d2_tool("base_beta"),
+        ]);
     let msgs = build_messages_request(&req);
     let mut names = d2_tool_names(&msgs);
     names.sort();
@@ -4277,15 +5322,30 @@ fn materialise_tools_equals_base_union_references() {
         "mcp__codegraph__codegraph_status",
     ];
     expected.sort();
-    assert_eq!(names, expected, "tools[] must be BASE ∪ PROMOTED: {names:?}");
+    assert_eq!(
+        names, expected,
+        "tools[] must be BASE ∪ PROMOTED: {names:?}"
+    );
 }
 
 #[test]
 fn materialise_dedups_by_distinct_name() {
     // T-1.2: two discovery answers promoting one name (two tool_reference
     // blocks across the conversation) → exactly ONE declared entry.
-    let (c1, a1) = d2_client_pair("call_d1", vec![d2_def("dup_tool", serde_json::json!({"type": "object", "properties": {"a": {"type": "string"}}}))]);
-    let (c2, a2) = d2_client_pair("call_d2", vec![d2_def("dup_tool", serde_json::json!({"type": "object", "properties": {"b": {"type": "string"}}}))]);
+    let (c1, a1) = d2_client_pair(
+        "call_d1",
+        vec![d2_def(
+            "dup_tool",
+            serde_json::json!({"type": "object", "properties": {"a": {"type": "string"}}}),
+        )],
+    );
+    let (c2, a2) = d2_client_pair(
+        "call_d2",
+        vec![d2_def(
+            "dup_tool",
+            serde_json::json!({"type": "object", "properties": {"b": {"type": "string"}}}),
+        )],
+    );
     let items = vec![
         ConversationItem::user("hi"),
         ConversationItem::Discovery { item: c1 },
@@ -4351,7 +5411,8 @@ fn materialised_entry_carries_full_schema() {
         "properties": { "order_id": { "type": "string" } },
         "required": ["order_id"]
     });
-    let (call, answer) = d2_client_pair("call_s1", vec![d2_def("lookup_shipping_eta", full.clone())]);
+    let (call, answer) =
+        d2_client_pair("call_s1", vec![d2_def("lookup_shipping_eta", full.clone())]);
     let items = vec![
         ConversationItem::user("hi"),
         ConversationItem::Discovery { item: call },
@@ -4366,7 +5427,11 @@ fn materialised_entry_carries_full_schema() {
     let entry = json
         .pointer("/tools")
         .and_then(serde_json::Value::as_array)
-        .and_then(|t| t.iter().find(|e| e.get("name").and_then(serde_json::Value::as_str) == Some("lookup_shipping_eta")))
+        .and_then(|t| {
+            t.iter().find(|e| {
+                e.get("name").and_then(serde_json::Value::as_str) == Some("lookup_shipping_eta")
+            })
+        })
         .expect("the promoted tool is declared: {json:#}");
     assert_eq!(
         entry.get("input_schema"),
@@ -4383,7 +5448,10 @@ fn materialised_entry_is_defer_loading_true() {
     // `conversation/messages.rs:1535`, pinned by `lk0d_a`). Every tool here is
     // `d2_tool`-built and that fixture leaves `exposure` at its default
     // (`:4147`), so this surface withholds nothing.
-    let (call, answer) = d2_client_pair("call_dl1", vec![d2_def("promo", serde_json::json!({"type": "object"}))]);
+    let (call, answer) = d2_client_pair(
+        "call_dl1",
+        vec![d2_def("promo", serde_json::json!({"type": "object"}))],
+    );
     let items = vec![
         ConversationItem::user("hi"),
         ConversationItem::Discovery { item: call },
@@ -4395,7 +5463,10 @@ fn materialised_entry_is_defer_loading_true() {
         .with_tools(vec![d2_tool(D2_CARRIER), d2_tool("static_tool")]);
     let msgs = build_messages_request(&req);
     let json = serde_json::to_value(&msgs).unwrap();
-    let tools = json.pointer("/tools").and_then(serde_json::Value::as_array).expect("tools[]");
+    let tools = json
+        .pointer("/tools")
+        .and_then(serde_json::Value::as_array)
+        .expect("tools[]");
     for (i, entry) in tools.iter().enumerate() {
         match entry.get("name").and_then(serde_json::Value::as_str) {
             Some("promo") => assert_eq!(
@@ -4500,7 +5571,10 @@ fn tool_use_id_echoed_exactly() {
     // Messages family) — the adjacency pass matches on exactly this.
     let (call, answer) = d2_client_pair(
         "call_echo_9x",
-        vec![d2_def("lookup_shipping_eta", serde_json::json!({"type": "object"}))],
+        vec![d2_def(
+            "lookup_shipping_eta",
+            serde_json::json!({"type": "object"}),
+        )],
     );
     let items = vec![
         ConversationItem::user("q"),
@@ -4512,7 +5586,10 @@ fn tool_use_id_echoed_exactly() {
         .with_tools(vec![d2_tool(D2_CARRIER)]);
     let msgs = build_messages_request(&req);
     let json = serde_json::to_value(&msgs).unwrap();
-    let messages = json.pointer("/messages").and_then(serde_json::Value::as_array).unwrap();
+    let messages = json
+        .pointer("/messages")
+        .and_then(serde_json::Value::as_array)
+        .unwrap();
     let use_id = messages
         .iter()
         .find_map(|m| {
@@ -4545,7 +5622,11 @@ fn tool_use_id_echoed_exactly() {
         use_id, result_id,
         "the id echo must be byte-for-byte: use={use_id:?} result={result_id:?}"
     );
-    assert_eq!(use_id, serde_json::json!("call_echo_9x"), "the echoed id is the pair's join key: {use_id:?}");
+    assert_eq!(
+        use_id,
+        serde_json::json!("call_echo_9x"),
+        "the echoed id is the pair's join key: {use_id:?}"
+    );
 }
 
 #[test]
@@ -4554,8 +5635,10 @@ fn no_cache_control_under_tools() {
     // the materialised entries included (R-6: budget ≤ 4 total, ≤ 3 when
     // off; the tool marker spends the free 4th slot only when Last).
     for bp in [Some(ToolCacheBreakpoint::Off), None] {
-        let (call, answer) =
-            d2_client_pair("call_cc1", vec![d2_def("promo", serde_json::json!({"type": "object"}))]);
+        let (call, answer) = d2_client_pair(
+            "call_cc1",
+            vec![d2_def("promo", serde_json::json!({"type": "object"}))],
+        );
         let items = vec![
             ConversationItem::user("hi"),
             ConversationItem::Discovery { item: call },
@@ -4568,7 +5651,10 @@ fn no_cache_control_under_tools() {
         req.tool_cache_breakpoint = bp;
         let msgs = build_messages_request(&req);
         let json = serde_json::to_value(&msgs).unwrap();
-        let tools = json.pointer("/tools").and_then(serde_json::Value::as_array).expect("tools[]");
+        let tools = json
+            .pointer("/tools")
+            .and_then(serde_json::Value::as_array)
+            .expect("tools[]");
         assert!(!tools.is_empty(), "tools[] projected: {json:#}");
         for (i, entry) in tools.iter().enumerate() {
             assert_eq!(
@@ -4676,9 +5762,15 @@ fn placeholder_index_stable() {
     let before_tools: Vec<serde_json::Value> = {
         let req = armed(vec![ConversationItem::user("hi")], static_tools.clone());
         let json = serde_json::to_value(&build_messages_request(&req)).unwrap();
-        json.pointer("/tools").and_then(serde_json::Value::as_array).unwrap().clone()
+        json.pointer("/tools")
+            .and_then(serde_json::Value::as_array)
+            .unwrap()
+            .clone()
     };
-    let (call, answer) = d2_client_pair("call_ph1", vec![d2_def("promo", serde_json::json!({"type": "object"}))]);
+    let (call, answer) = d2_client_pair(
+        "call_ph1",
+        vec![d2_def("promo", serde_json::json!({"type": "object"}))],
+    );
     let items = vec![
         ConversationItem::user("hi"),
         ConversationItem::Discovery { item: call },
@@ -4687,8 +5779,11 @@ fn placeholder_index_stable() {
     ];
     let req = armed(items, static_tools);
     let json = serde_json::to_value(&build_messages_request(&req)).unwrap();
-    let after_tools: Vec<serde_json::Value> =
-        json.pointer("/tools").and_then(serde_json::Value::as_array).unwrap().clone();
+    let after_tools: Vec<serde_json::Value> = json
+        .pointer("/tools")
+        .and_then(serde_json::Value::as_array)
+        .unwrap()
+        .clone();
 
     // Unarmed control: no placeholder at all.
     let unarmed = ConversationRequest::from_items(vec![ConversationItem::user("hi")])
@@ -4702,14 +5797,17 @@ fn placeholder_index_stable() {
     assert!(
         unarmed_tools
             .iter()
-            .all(|t| t.get("name").and_then(serde_json::Value::as_str) != Some("DeferredToolPlaceholder")),
+            .all(|t| t.get("name").and_then(serde_json::Value::as_str)
+                != Some("DeferredToolPlaceholder")),
         "no placeholder on an unadmitted row: {unarmed_json:#}"
     );
 
     let index_of = |tools: &[serde_json::Value]| {
         tools
             .iter()
-            .position(|t| t.get("name").and_then(serde_json::Value::as_str) == Some("DeferredToolPlaceholder"))
+            .position(|t| {
+                t.get("name").and_then(serde_json::Value::as_str) == Some("DeferredToolPlaceholder")
+            })
             .expect("the admitted row carries the placeholder: {tools:#?}")
     };
     let (before_idx, after_idx) = (index_of(&before_tools), index_of(&after_tools));
@@ -4718,7 +5816,10 @@ fn placeholder_index_stable() {
         "the placeholder index must be promotion-invariant (the donor len-2 rule moves it): \
          before={before_idx} after={after_idx}"
     );
-    assert_eq!(before_idx, 3, "the fixed index is the first slot after the static region: {before_tools:#?}");
+    assert_eq!(
+        before_idx, 3,
+        "the fixed index is the first slot after the static region: {before_tools:#?}"
+    );
     assert_eq!(
         before_tools[before_idx], expected_placeholder,
         "the placeholder is emitted verbatim: {:#}",
@@ -4811,7 +5912,11 @@ fn d2_replayed_reference_names(msgs: &crate::messages::MessagesRequest) -> Vec<S
         .expect("tool_result content is a block array")
         .iter()
         .filter(|b| b.get("type").and_then(serde_json::Value::as_str) == Some("tool_reference"))
-        .filter_map(|b| b.get("tool_name").and_then(serde_json::Value::as_str).map(str::to_owned))
+        .filter_map(|b| {
+            b.get("tool_name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
         .collect()
 }
 
@@ -4903,7 +6008,9 @@ fn advertisement_invariant_under_promotion() {
     let items = vec![
         ConversationItem::user("hi"),
         ConversationItem::Discovery { item: call.clone() },
-        ConversationItem::Discovery { item: answer.clone() },
+        ConversationItem::Discovery {
+            item: answer.clone(),
+        },
         ConversationItem::user("next"),
     ];
     // The turn the promotion lands on. The carrier rides the fixture's own
@@ -4929,10 +6036,10 @@ fn advertisement_invariant_under_promotion() {
         vec![d2_tool("base_tool"), d2_tool(D2_CARRIER)],
     ));
     let expected = format!("{D2_AD_SENTENCE}\nalpha_tool\nzeta_tool");
-    let at_fragment = d2_advertisement(&at_promotion)
-        .expect("the row advertises at the promotion turn");
-    let later_fragment = d2_advertisement(&later)
-        .expect("the row still advertises on a later turn");
+    let at_fragment =
+        d2_advertisement(&at_promotion).expect("the row advertises at the promotion turn");
+    let later_fragment =
+        d2_advertisement(&later).expect("the row still advertises on a later turn");
     assert_eq!(
         at_fragment, expected,
         "every loaded (promoted) name stays in the advertisement"
@@ -4979,8 +6086,7 @@ fn advertisement_disjoint_from_static_tools() {
         d2_tool("static_only"),
     ];
     let msgs = build_messages_request(&d2_armed_req(items, static_tools.clone()));
-    let fragment = d2_advertisement(&msgs)
-        .expect("the admitted row advertises its deferred set");
+    let fragment = d2_advertisement(&msgs).expect("the admitted row advertises its deferred set");
     let names: Vec<&str> = fragment
         .split('\n')
         .skip(1)
@@ -5117,7 +6223,9 @@ fn toolsearch_schema_matches_donor() {
                 .find(|e| e.get("name").and_then(serde_json::Value::as_str) == Some(D2_CARRIER))
         })
         .unwrap_or_else(|| panic!("the admitted row declares the search carrier: {json:#}"));
-    let schema = entry.get("input_schema").expect("the declaration carries input_schema");
+    let schema = entry
+        .get("input_schema")
+        .expect("the declaration carries input_schema");
     let required = schema
         .get("required")
         .and_then(serde_json::Value::as_array)
@@ -5161,10 +6269,19 @@ fn toolsearch_schema_matches_donor() {
     };
     assert_eq!(
         keys(schema),
-        vec!["$schema", "type", "properties", "required", "additionalProperties"]
+        vec![
+            "$schema",
+            "type",
+            "properties",
+            "required",
+            "additionalProperties"
+        ]
     );
     assert_eq!(keys(&schema["properties"]), vec!["query", "max_results"]);
-    assert_eq!(keys(&schema["properties"]["query"]), vec!["description", "type"]);
+    assert_eq!(
+        keys(&schema["properties"]["query"]),
+        vec!["description", "type"]
+    );
     assert_eq!(
         keys(&schema["properties"]["max_results"]),
         vec!["description", "default", "type"]

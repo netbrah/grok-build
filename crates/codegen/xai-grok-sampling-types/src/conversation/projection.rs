@@ -258,10 +258,11 @@ pub fn project_switch_history(
     let mut projected = Vec::with_capacity(items.len());
     let mut drops = Vec::new();
     let mut reasoning_ord = 0usize;
+    let owners = forward_owner_models(items);
     for (idx, item) in items.iter().enumerate() {
         match item {
             ConversationItem::Reasoning(r) => {
-                let owner = forward_owner_model(items, idx);
+                let owner = owners[idx];
                 projected.push(ConversationItem::Reasoning(project_reasoning(
                     r,
                     owner,
@@ -351,15 +352,28 @@ pub(crate) fn inert_route(boundary: Boundary) -> TargetRoute {
     )
 }
 
-/// Forward attribution (sdd-71 §2.3): the owning model of a reasoning item
-/// is the `model_id` of the next `Assistant` item after it that carries a
-/// resolvable model. `None` when unresolvable (trailing run / no owner) —
-/// fail-closed: treat as foreign, never KEEP.
-fn forward_owner_model(items: &[ConversationItem], idx: usize) -> Option<&str> {
-    items.iter().skip(idx + 1).find_map(|item| match item {
-        ConversationItem::Assistant(a) => a.model_id.as_deref(),
-        _ => None,
-    })
+/// Forward attribution (sdd-71 §2.3; t4″, øp 08:19 ET, apex r15 addenda 3
+/// and 5): the owning model of the item at index `i` is the `model_id` of
+/// the next `Assistant` after it that carries a `Some` model, skipping
+/// `model_id: None` assistants (the neutral native render sits between
+/// Claude's reasoning and its decoder-stamped owner). `None` when no such
+/// assistant follows (trailing run / no owner) — fail-closed: treat as
+/// foreign, never KEEP. The ONE owner rule: switch-time projection and the
+/// `/messages` encoder's R8 both read it, so the two can never attribute a
+/// reasoning item differently. Every producer stores reasoning before its
+/// assistant, so there is no backward (preceding-assistant) branch.
+pub(crate) fn forward_owner_models(items: &[ConversationItem]) -> Vec<Option<&str>> {
+    let mut owners = vec![None; items.len()];
+    let mut next: Option<&str> = None;
+    for (i, item) in items.iter().enumerate().rev() {
+        owners[i] = next;
+        if let ConversationItem::Assistant(a) = item
+            && let Some(m) = a.model_id.as_deref()
+        {
+            next = Some(m);
+        }
+    }
+    owners
 }
 
 /// One reasoning item through the ladder (sdd-71 §3 decision table), with
@@ -850,7 +864,7 @@ impl TargetRoute {
 
 /// Where the discovery record came from: the boundary that minted it, and the
 /// row that owns it. `owner_model_id` is `None` when attribution is
-/// unresolvable (mirrors [`forward_owner_model`]); that is never a KEEP.
+/// unresolvable (mirrors [`forward_owner_models`]); that is never a KEEP.
 #[derive(Debug, Clone)]
 #[allow(dead_code)] // pending apex-waj.2 (the projector arms that read the tuple; D0..D3 ladder apex-waj.29, in flight); the route tuple itself landed with apex-waj.35
 pub struct DiscoveryOrigin {
