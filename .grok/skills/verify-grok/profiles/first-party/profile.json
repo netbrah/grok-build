@@ -3,11 +3,11 @@
   "id": "first-party",
   "kind": "first-party",
   "status": "UNVERIFIED-ON-THIS-MACHINE",
-  "machine": "M4 Max grok-bot Mac; adapt this template on that host",
+  "machine": "M4-Max.local (Apple M4 Max); host paths adapted, still unverified",
   "seed_mode": "profile",
-  "binary_flavor": "upstream grok-build; normal xAI grok-4.7 use is not a verification lane",
-  "expected_version": null,
-  "expected_binary_sha256": null,
+  "binary_flavor": "upstream grok-build grok-responses from fork-bin-f8d726aa; normal xAI grok-4.7 use is not a verification lane",
+  "expected_version": "grok 1.0.45 (f8d726aafb24)",
+  "expected_binary_sha256": "fdf3e9f1a2156bafb174279719137b7b1c3077c07acd3a06b855d09038e02438",
   "catalogue_origin": "https://api.openai.com",
   "catalogue_base_url": "https://api.openai.com/v1",
   "default_env_key": "OPENAI_API_KEY",
@@ -17,16 +17,16 @@
     "cli_chat_proxy_base_url": "http://127.0.0.1:1/v1"
   },
   "paths": {
-    "binary": "${HOME}/.local/bin/grok",
-    "config": "${HOME}/.grok/config.toml",
+    "binary": "/Users/op/Projects/wt/grok-build/detached--fork-bin-f8d726aa/target/release/grok-responses",
+    "config": "/Users/op/.grok/config.toml",
     "ca": null,
-    "code_worktree": "${VERIFY_GROK_CODE_WORKTREE}",
+    "code_worktree": "/Users/op/Projects/wt/grok-build/feat--verify-grok-firstparty",
     "redteam_root": null,
     "baked_catalog": null,
-    "evidence_root": "${HOME}/grok-verify-evidence",
-    "temp_parent": "${TMPDIR}",
-    "cargo_home": "${HOME}/.cargo",
-    "rustup_home": "${HOME}/.rustup"
+    "evidence_root": "/Users/op/grok-verify-evidence",
+    "temp_parent": "/private/var/folders/lx/93g8pxr57p3f7b9zdyb9m1yh0000gn/T",
+    "cargo_home": "/Users/op/.cargo",
+    "rustup_home": "/Users/op/.rustup"
   },
   "roles": {
     "smoke": "gpt-4.1-mini",
@@ -50,6 +50,6 @@
     {"name": "openai_models", "url": "https://api.openai.com/v1/models", "credential": "OPENAI_API_KEY", "headers": {"Authorization": "Bearer {credential}"}},
     {"name": "anthropic_models", "url": "https://api.anthropic.com/v1/models", "credential": "ANTHROPIC_API_KEY", "headers": {"x-api-key": "{credential}", "anthropic-version": "2023-06-01"}}
   ],
-  "adapt_pathspecs": ["binary/config paths", "upstream code_worktree", "owned evidence/temp directories outside Git", "optional compatible ACP run.py; do not point at absent proxy cases"],
-  "notes": ["No proxy and no extra CA bundle.", "Limited-credit template: at most two forwarded POSTs per feature, including title calls and retries.", "Cheap model IDs are template choices; confirm availability and upstream config/CLI support on the M4 Max before live use.", "Do not use this profile to claim proxy native-search, Gemini, compaction-trigger or nine-case parity.", "Never pass first-party keys to the normal xAI lane; private rows and disabled catalogue fallthrough keep the verification target explicit."]
+  "adapt_pathspecs": ["binary pinned to fork-bin-f8d726aa grok-responses", "read-only baseline config at the operator home; runtime GROK_HOME stays the owned temp home", "code_worktree pinned to feat--verify-grok-firstparty", "evidence and temp pinned outside Git", "CARGO_HOME and RUSTUP_HOME pinned; no ACP run.py and no proxy case paths"],
+  "notes": ["No proxy and no extra CA bundle.", "Limited-credit template: at most two forwarded POSTs per feature, including title calls and retries.", "Cheap model IDs are template choices; confirm availability and upstream config/CLI support on the M4 Max before live use.", "Do not use this profile to claim proxy native-search, Gemini, compaction-trigger or nine-case parity.", "Never pass first-party keys to the normal xAI lane; private rows and disabled catalogue fallthrough keep the verification target explicit.", "Adapted on M4-Max.local. Runtime HOME and GROK_HOME are the owned temp directories from init, not the operator ~/.grok. The version pin is the private-home identity; the operator home appends a channel suffix and is not the verification home. CARGO_HOME is /Users/op/.cargo and RUSTUP_HOME is /Users/op/.rustup. Status stays UNVERIFIED-ON-THIS-MACHINE until a live target proof."]
 }
