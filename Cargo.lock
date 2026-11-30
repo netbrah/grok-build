@@ -14618,6 +14618,7 @@ dependencies = [
  "eventsource-stream",
  "futures-util",
  "indexmap",
+ "proptest",
  "rcgen",
  "reqwest 0.12.24",
  "rustls",
