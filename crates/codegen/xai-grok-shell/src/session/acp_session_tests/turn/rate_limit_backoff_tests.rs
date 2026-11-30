@@ -623,7 +623,7 @@ async fn bound_submit_and_paced_resubmit_stay_on_built_row() {
                                 "city": {"type": "string"}
                             }, "required": ["city"]}),
                             exposure: ToolExposure::Deferred,
-                        
+
                             namespace: None,
                         },
                         ToolSpec {
@@ -631,7 +631,7 @@ async fn bound_submit_and_paced_resubmit_stay_on_built_row() {
                             description: Some("prepared reader".into()),
                             parameters: serde_json::json!({"type": "object"}),
                             exposure: ToolExposure::Immediate,
-                        
+
                             namespace: None,
                         },
                     ];

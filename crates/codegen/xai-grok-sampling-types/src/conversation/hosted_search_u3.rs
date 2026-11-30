@@ -85,7 +85,7 @@ fn server_request(items: Vec<ConversationItem>) -> ConversationRequest {
             description: Some("Look up the shipping ETA for an order ID.".into()),
             parameters: shipping_parameters(),
             exposure: ToolExposure::Deferred,
-        
+
             namespace: None,
         },
         ToolSpec {
@@ -93,7 +93,7 @@ fn server_request(items: Vec<ConversationItem>) -> ConversationRequest {
             description: Some("Look up whether an order has shipped.".into()),
             parameters: shipping_parameters(),
             exposure: ToolExposure::Deferred,
-        
+
             namespace: None,
         },
         ToolSpec {
@@ -105,7 +105,7 @@ fn server_request(items: Vec<ConversationItem>) -> ConversationRequest {
                 "additionalProperties": false
             }),
             exposure: ToolExposure::Immediate,
-        
+
             namespace: None,
         },
     ];

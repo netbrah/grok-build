@@ -97,7 +97,7 @@ async fn responses_large_tool_result_images_fit_transport_limit() {
         description: Some("Reads a file".into()),
         parameters: json!({"type":"object","properties":{}}),
         exposure: ToolExposure::default(),
-    
+
         namespace: None,
     }];
     let mut source = vec![

@@ -445,7 +445,7 @@ impl BridgeDeclarationProjection {
             ),
             parameters: schema,
             exposure: xai_grok_sampling_types::ToolExposure::default(),
-        
+
             namespace: None,
         };
         let entry = Self::checked_native_entry(

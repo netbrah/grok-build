@@ -499,7 +499,7 @@ fn const_becomes_single_value_enum_in_function_declarations() {
         description: None,
         parameters: schema.clone(),
         exposure: ToolExposure::default(),
-    
+
         namespace: None,
     }]);
     let b = body(&req);

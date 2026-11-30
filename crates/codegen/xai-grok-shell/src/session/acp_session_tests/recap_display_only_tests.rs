@@ -1913,7 +1913,7 @@ fn register_recap_mcp(actor: &SessionActor) -> Vec<xai_grok_sampling_types::Tool
             description: Some(description.into()),
             parameters: schema,
             exposure: xai_grok_sampling_types::ToolExposure::Deferred,
-        
+
             namespace: None,
         });
     }

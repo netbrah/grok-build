@@ -99,7 +99,7 @@ fn gen_tools(rng: &mut Rng) -> Vec<GenTool> {
                 } else {
                     ToolExposure::Immediate
                 },
-            
+
                 namespace: None,
             },
             strict,
@@ -159,7 +159,7 @@ fn inject_hosted_collision(
             description: Some(gen_description(rng)),
             parameters: json!({"type": "object", "properties": {}}),
             exposure: ToolExposure::Deferred,
-        
+
             namespace: None,
         },
         strict: rng.bool(),
@@ -556,7 +556,7 @@ fn shipping_tools() -> Vec<GenTool> {
                 "additionalProperties": false
             }),
             exposure: ToolExposure::Deferred,
-        
+
             namespace: None,
         },
         strict: true,

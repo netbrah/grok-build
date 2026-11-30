@@ -295,7 +295,7 @@ async fn chat_completions_below_trigger_preserves_images_and_tools() {
         description: Some("Reads a file".to_string()),
         parameters: json!({"type": "object", "properties": {}}),
         exposure: ToolExposure::default(),
-    
+
         namespace: None,
     }];
     let client = Client::new(config.clone()).unwrap();
@@ -460,7 +460,7 @@ async fn responses_below_trigger_preserves_images_and_tools() {
         description: Some("Reads a file".to_string()),
         parameters: json!({"type": "object", "properties": {}}),
         exposure: ToolExposure::default(),
-    
+
         namespace: None,
     }];
     let hosted = vec![HostedTool::WebSearch { options: None }];

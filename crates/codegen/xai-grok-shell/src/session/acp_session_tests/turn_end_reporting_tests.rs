@@ -1252,7 +1252,7 @@ async fn fork_snapshot_and_children_exclude_registered_mcp() {
             description: Some("Return your final answer as JSON matching the required schema. Call this exactly once, at the end.".into()),
             parameters: serde_json::json!({"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"],"additionalProperties":false}),
             exposure: ToolExposure::Immediate,
-        
+
             namespace: None,
         };
         for (flag, is_subagent) in [(true, true), (false, true), (true, false), (false, false)] {

@@ -4973,7 +4973,7 @@ impl SessionActor {
                     ),
                     parameters: schema,
                     exposure: ToolExposure::default(),
-                
+
                     namespace: None,
                 });
             }
