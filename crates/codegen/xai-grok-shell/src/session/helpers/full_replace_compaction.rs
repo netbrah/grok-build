@@ -64,6 +64,7 @@ pub(crate) struct ShellCompactionSampler {
     wall_clock_budget_secs: u64,
     tool_choice: crate::util::config::CompactionToolChoice,
     cancel: tokio_util::sync::CancellationToken,
+    pending_switch: Option<crate::session::acp_session::SwitchTarget>,
     state: Mutex<SamplerState>,
 }
 
@@ -81,6 +82,7 @@ impl ShellCompactionSampler {
         wall_clock_budget_secs: u64,
         tool_choice: crate::util::config::CompactionToolChoice,
         cancel: tokio_util::sync::CancellationToken,
+        pending_switch: Option<crate::session::acp_session::SwitchTarget>,
     ) -> Self {
         Self {
             use_short_prompt,
@@ -94,6 +96,7 @@ impl ShellCompactionSampler {
             wall_clock_budget_secs,
             tool_choice,
             cancel,
+            pending_switch,
             state: Mutex::new(SamplerState::default()),
         }
     }
@@ -140,6 +143,7 @@ impl CompactionSampler for ShellCompactionSampler {
             self.wall_clock_budget_secs,
             self.tool_choice,
             &self.cancel,
+            self.pending_switch.as_ref(),
         )
         .await
         {

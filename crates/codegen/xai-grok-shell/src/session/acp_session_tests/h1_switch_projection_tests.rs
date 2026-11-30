@@ -798,3 +798,6 @@ async fn pending_marker_survives_model_bound_strip_write_failed() {
         })
         .await;
 }
+
+#[path = "h1_sidecall_projection_tests.rs"]
+mod sidecall_projection;
