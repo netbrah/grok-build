@@ -1,8 +1,11 @@
 //! Encoder pins for hosted tool search unit 4.
 //!
-//! A hosted pair survives local compaction verbatim and is absent after a
-//! Codex remote-compaction install. A wire switch drops the other family's
-//! pair, and the Codex splice refuses Messages kinds even when that drop was
+//! Local compaction is pinned only through `local_tail`, a hand-rolled window
+//! that keeps a complete pair; production `for_compaction` keeps no
+//! `Discovery` at all (ruling 10). A hosted pair is absent after a Codex
+//! remote-compaction install. A switch between Responses and Messages drops
+//! the other family's pair; Chat Completions and GenerateContent keep it and
+//! render text. The Codex splice refuses Messages kinds even when that drop was
 //! skipped. `FORMAL_TRACE_OUT`, when set, receives the encoded bodies.
 //! `FORMAL_MUTANT_OUT` receives the pre-fix leak (`today_no_arm` /
 //! `project_one_direction`): Messages kinds spliced onto a Responses body.
@@ -413,19 +416,67 @@ fn projection_drops_foreign_hosted_pairs_both_ways() {
         ["server_tool_use", "tool_search_tool_result"]
     );
 
+    // Chat Completions and GenerateContent own neither family. Both pairs stay
+    // and each encoder demotes them to text (the D3 stub, `projection.rs` D3
+    // tier; `gemini.rs` `text_summary()`), so R→CC→R keeps the pair.
     for backend in [ApiBackend::ChatCompletions, ApiBackend::GenerateContent] {
-        let dropped = project(&responses.items, backend.clone());
-        assert_eq!(
-            discovery_kinds(&dropped.items),
-            Vec::<&str>::new(),
-            "{backend:?}"
-        );
-        assert!(
-            dropped
-                .drops
-                .iter()
-                .all(|drop| drop.reason.as_str() == "foreign_hosted_tool_search")
-        );
+        for (label, round, kinds) in [
+            (
+                "responses",
+                &responses,
+                ["tool_search_call", "tool_search_output"],
+            ),
+            (
+                "messages",
+                &messages,
+                ["server_tool_use", "tool_search_tool_result"],
+            ),
+        ] {
+            let kept = project(&round.items, backend.clone());
+            assert!(
+                kept.drops.is_empty(),
+                "{backend:?} {label}: {:?}",
+                kept.drops
+            );
+            assert_eq!(discovery_kinds(&kept.items), kinds, "{backend:?} {label}");
+            assert_eq!(kept.items.len(), round.items.len(), "{backend:?} {label}");
+        }
+    }
+}
+
+/// D3 pin: a switch to a Chat Completions row keeps the hosted pair, and the
+/// Chat Completions encoder renders each half as one bare assistant text stub.
+/// Nothing hosted reaches the wire and no tool id is invented.
+#[test]
+fn chat_completions_switch_keeps_the_pair_as_the_d3_stub() {
+    for (label, round) in [
+        ("responses", responses_round()),
+        ("messages", messages_round()),
+    ] {
+        let projected = project(&round.items, ApiBackend::ChatCompletions);
+        assert!(projected.drops.is_empty(), "{label}: {:?}", projected.drops);
+        let summaries: Vec<String> = projected
+            .items
+            .iter()
+            .filter_map(ConversationItem::discovery)
+            .map(|item| item.text_summary().to_string())
+            .collect();
+        assert_eq!(summaries.len(), 2, "{label}: both halves stay");
+        let messages = conversation_to_chat_messages(projected.items.clone());
+        let wire = serde_json::to_value(&messages).expect("chat messages serialize");
+        assert!(hosted_types(&wire).is_empty(), "{label}: {wire}");
+        let stubs: Vec<_> = messages
+            .iter()
+            .filter(|message| match &message.content {
+                crate::types::MessageContent::Text(text) => summaries.contains(text),
+                crate::types::MessageContent::Blocks(_) => false,
+            })
+            .collect();
+        assert_eq!(stubs.len(), 2, "{label}: one stub per half in {wire}");
+        for stub in stubs {
+            assert!(stub.tool_calls.is_empty(), "{label}");
+            assert_eq!(stub.tool_call_id, None, "{label}: no tool id is invented");
+        }
     }
 }
 
