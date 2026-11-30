@@ -1,6 +1,6 @@
 ---
 name: verify-grok
-description: Drive an installed grok CLI/ACP binary through an explicit environment profile, capture primary wire requests and prove features. Use /verify-grok for live proxy verification; use the unverified first-party template for tiny direct-provider checks after adapting the target host.
+description: Drive an installed grok CLI/ACP binary through an explicit environment profile, capture primary wire requests and prove features. Use /verify-grok for live proxy verification; the first-party profile has one verified gpt-6.1-sol marker and still needs a separate proof for every other direct-provider check.
 ---
 
 # Verify Grok
@@ -10,7 +10,7 @@ Read [the feature index](features/README.md) and choose an **environment profile
 ## Environment profiles
 
 - [proxy-palanisd-mac-1](profiles/proxy-palanisd-mac-1/README.md): **VERIFIED-LIVE**, APEX/proxy environment. All live receipts produced on the origin Mac belong to this profile.
-- [first-party](profiles/first-party/README.md): **UNVERIFIED-ON-THIS-MACHINE**, documented template for the no-proxy M4 Max using upstream grok-build. Adapt its paths/pathspecs and installed version before any live use. The template has direct provider rows, no extra CA and a hard two-POST budget per feature.
+- [first-party](profiles/first-party/README.md): **VERIFIED** for one headless `gpt-6.1-sol` marker on the no-proxy M4 Max. Other first-party features stay unverified. The profile has direct provider rows, no extra CA and a hard two-POST budget per feature. `gpt-4.1-mini` is not an eligible row.
 
 Profile files are the sole home of machine-specific paths, hosts, credential-variable names, model rows/roles, binary pins, catalogue endpoints, case locations and budgets. `profile --shell` exports only public path/model variables; it never exports credential values. A selected profile never silently falls back to another environment or the normal xAI lane.
 
@@ -69,7 +69,7 @@ The recorder prefixes local URLs by original origin and removes that routing pre
 
 Use the primary index with actual user-turn boundaries. Metadata, titles, recap, dashboard and compaction remain separate; one turn can have several primary POSTs. Do not use the first numbered request, declarations or usage alone as execution proof. Require returned results/state, complete 200 streams and the mapped observable outcome. Native code additionally requires successful provider execution, exact part/ID/signature replay and a clean switched wire. Redacted fidelity evidence fails instead of masking differences.
 
-Proxy captures observe harness → configured proxy, not first-party delivery. First-party delivery is unverified until its adapted target runs. Standalone offline extraction is `python3 -B "$SKILL/helpers/evidence.py" "$RUN/drives/LABEL" --check CHECK`.
+Proxy captures observe harness → configured proxy, not first-party delivery. The recorded first-party delivery is the `gpt-6.1-sol` headless marker; other direct-provider paths stay unverified until their own adapted target runs. Standalone offline extraction is `python3 -B "$SKILL/helpers/evidence.py" "$RUN/drives/LABEL" --check CHECK`.
 
 ## Cleanup
 

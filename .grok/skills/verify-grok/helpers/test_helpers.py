@@ -236,7 +236,7 @@ class Helpers(unittest.TestCase):
 
     def test_first_party_template_is_explicit_no_proxy_and_budget_limited(self):
         environment = load_profile("first-party")
-        self.assertEqual(environment["status"], "UNVERIFIED-ON-THIS-MACHINE")
+        self.assertEqual(environment["status"], "VERIFIED")
         self.assertIsNone(environment["paths"]["ca"])
         prepared = profile_source(environment, {"model": {"proxy-only": {"base_url": "https://proxy.example.test/v1"}}})
         config, routes = sanitized_config(prepared, defaults=profile_defaults(environment))
