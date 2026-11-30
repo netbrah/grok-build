@@ -451,6 +451,7 @@ mod tests {
             let config = SamplingConfig {
                 api_backend,
                 supports_search_tool,
+                tool_search: Default::default(),
                 base_url: "https://row.invalid/v1".into(),
                 mtls_cert_dir: None,
                 model: "candidate-test".into(),

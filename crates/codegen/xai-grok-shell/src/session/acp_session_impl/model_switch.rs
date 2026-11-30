@@ -115,6 +115,7 @@ impl SessionActor {
         let row_supports_search_tool = self
             .models_manager
             .model_supports_search_tool(&sampling_config.model);
+        let row_tool_search = self.models_manager.model_tool_search(&sampling_config.model);
         let replacement_config = xai_grok_sampling_types::SamplingConfig {
             base_url: sampling_config.base_url.clone(),
             mtls_cert_dir: sampling_config.mtls_cert_dir.clone(),
@@ -144,6 +145,7 @@ impl SessionActor {
             disable_parallel_tool_use: sampling_config.disable_parallel_tool_use,
             tool_cache_breakpoint: sampling_config.tool_cache_breakpoint,
             supports_search_tool: row_supports_search_tool,
+            tool_search: row_tool_search,
             // MGW F1 (apex-ayl.115): the config-selected server-tool
             // surface rides the sampler carrier (F2 carrier precedent).
             server_tools: sampling_config.server_tools.clone(),

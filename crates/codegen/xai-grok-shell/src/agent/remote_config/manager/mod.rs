@@ -609,6 +609,16 @@ impl ModelsManager {
             .unwrap_or(false)
     }
 
+    /// The row's [`xai_grok_sampling_types::ToolSearchMode`]. A missing catalog
+    /// row is `Off`: the mode is never guessed from the slug.
+    pub(crate) fn model_tool_search(
+        &self,
+        model_id: &str,
+    ) -> xai_grok_sampling_types::ToolSearchMode {
+        self.with_catalog_entry(model_id, |e| e.info().tool_search)
+            .unwrap_or_default()
+    }
+
     /// The operator's `deferred_tools` list for `model_id`'s catalog row
     /// (apex-waj.86) — the tool NAMES to withhold (`defer_loading`) on the
     /// admitted route, resolved from the comma-separated `[model.<id>]` value

@@ -813,6 +813,9 @@ fn content_parts_to_easy_input_content(parts: &[ContentPart]) -> rs::EasyInputCo
 /// pre-lowering output (plan scope rule).
 fn build_responses_tools(req: &ConversationRequest) -> Vec<rs::Tool> {
     let admitted = req.search_admission.is_some_and(SearchAdmission::admitted);
+    // Responses `server` keeps the admission bit false so the client-shaped
+    // declaration is not emitted. Defer still lowers on that mode.
+    let lowers_defer = admitted || req.tool_search == crate::ToolSearchMode::Server;
     let tools: Vec<rs::Tool> = req
         .tools
         .iter()
@@ -832,7 +835,7 @@ fn build_responses_tools(req: &ConversationRequest) -> Vec<rs::Tool> {
                 description: t.description.clone(),
                 parameters: Some(t.parameters.clone()),
                 strict: None,
-                defer_loading: (admitted && t.exposure == ToolExposure::Deferred).then_some(true),
+                defer_loading: (lowers_defer && t.exposure == ToolExposure::Deferred).then_some(true),
                 r#async: None,
                 output_schema: None,
                 allowed_callers: None,
@@ -866,8 +869,9 @@ pub fn extra_tool_entries(hosted_tools: &[HostedTool]) -> Vec<serde_json::Value>
 /// `responses_tests::unadmitted_route_entries_stay_byte_identical`.
 ///
 /// This is the one place the declaration is assembled for a route, which is why ruling
-/// `map/RULINGS-o1o5.md` §D5 puts the `execution` choice here. It is
-/// `ToolSearchExecution::Client` and it must stay so: the live strict row `gpt-5.6-sol` (Azure
+/// `map/RULINGS-o1o5.md` §D5 puts the `execution` choice here. The admitted
+/// (non-`Server`) branch is `ToolSearchExecution::Client` and it must stay so:
+/// the live strict row `gpt-5.6-sol` (Azure
 /// through the proxy) answers `execution: "server"` with **400** whenever the entry carries a
 /// `description` or `parameters`, and `tool_search_declaration_entry` emits both, so an
 /// `execution: Server` pairing below would 400 every request on that row, and no type prevents
@@ -913,7 +917,17 @@ pub fn extra_tool_entries(hosted_tools: &[HostedTool]) -> Vec<serde_json::Value>
 pub fn extra_tool_entries_for_route(
     hosted_tools: &[HostedTool],
     admission: Option<SearchAdmission>,
+    tool_search: crate::ToolSearchMode,
 ) -> Vec<serde_json::Value> {
+    // Responses `server` emits the bare declaration even when the admission bit
+    // is false (that bit stays closed so this branch is not the client shape).
+    // An empty surface still declares: the hosted entry is the search tool.
+    if tool_search == crate::ToolSearchMode::Server {
+        return extra_tool_entries_with_declaration(
+            hosted_tools,
+            Some(hosted_tool_search_declaration()),
+        );
+    }
     if !admission.is_some_and(SearchAdmission::admitted) {
         return extra_tool_entries_with_declaration(hosted_tools, None);
     }
@@ -926,6 +940,54 @@ pub fn extra_tool_entries_for_route(
             TOOL_SEARCH_DEFAULT_LIMIT,
         )),
     )
+}
+
+/// Exactly `{"type":"tool_search"}`.
+///
+/// Do not build this with [`tool_search_declaration_entry`] and
+/// `ToolSearchExecution::Server`. That builder always adds `description` and
+/// `parameters`, and a server entry carrying either is the measured 400.
+pub(super) fn hosted_tool_search_declaration() -> serde_json::Value {
+    serde_json::json!({ "type": TOOL_SEARCH_DECLARATION_TYPE })
+}
+
+/// Serialized Responses body: typed `CreateResponse` plus the hosted-tool
+/// channel, with a `tool_search` declaration hoisted to `tools[0]`.
+///
+/// The hoist matches `splice_extra_tool_entries` (`xai-grok-sampler` client)
+/// and the Selected-plan rebuild in `native_search_history::checked_responses`.
+/// First-party hosted 200s have put this entry last; `tools[0]` is what this
+/// tree emits and is unproven on a live hosted POST until hs-live.
+pub(super) fn responses_route_body(req: &ConversationRequest) -> serde_json::Value {
+    let mut body = serde_json::to_value(rs::CreateResponse::from(req))
+        .expect("CreateResponse serializes");
+    let extras =
+        extra_tool_entries_for_route(&req.hosted_tools, req.search_admission, req.tool_search);
+    splice_responses_extra_tools(&mut body, extras);
+    body
+}
+
+/// Same partition as the sampler splice: `type == tool_search` at index 0,
+/// every other extra entry appended.
+pub(super) fn splice_responses_extra_tools(
+    request_body: &mut serde_json::Value,
+    entries: Vec<serde_json::Value>,
+) {
+    if entries.is_empty() {
+        return;
+    }
+    let (declarations, hosted): (Vec<_>, Vec<_>) = entries.into_iter().partition(|entry| {
+        entry.get("type").and_then(serde_json::Value::as_str) == Some(TOOL_SEARCH_DECLARATION_TYPE)
+    });
+    if let Some(tools) = request_body.get_mut("tools").and_then(|v| v.as_array_mut()) {
+        tools.splice(0..0, declarations);
+        tools.extend(hosted);
+        return;
+    }
+    let tools = serde_json::Value::Array(declarations.into_iter().chain(hosted).collect());
+    if let Some(object) = request_body.as_object_mut() {
+        object.insert("tools".to_owned(), tools);
+    }
 }
 
 // ─── Hosted `tool_search` declaration ───────────────────────────────────────

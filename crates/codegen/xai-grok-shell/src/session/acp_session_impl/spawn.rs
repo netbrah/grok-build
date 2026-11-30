@@ -145,6 +145,7 @@ pub(crate) fn chat_state_sampling_config(
         disable_parallel_tool_use: sampling_config.disable_parallel_tool_use,
         tool_cache_breakpoint: sampling_config.tool_cache_breakpoint,
         supports_search_tool: models_manager.model_supports_search_tool(&sampling_config.model),
+        tool_search: models_manager.model_tool_search(&sampling_config.model),
         // MGW F1 (apex-ayl.115): the config-selected server-tool surface
         // rides the sampler carrier (F2 carrier precedent).
         server_tools: sampling_config.server_tools.clone(),
@@ -3360,6 +3361,7 @@ mod boot_search_admission_tests {
         let entries = xai_grok_sampling_types::extra_tool_entries_for_route(
             &request.hosted_tools,
             request.search_admission,
+            request.tool_search,
         );
         assert_eq!(
             entries
@@ -3424,6 +3426,7 @@ mod boot_search_admission_tests {
                 serde_json::to_string(&xai_grok_sampling_types::extra_tool_entries_for_route(
                     &request.hosted_tools,
                     request.search_admission,
+                    request.tool_search,
                 ))
                 .expect("entries serialize");
             assert!(

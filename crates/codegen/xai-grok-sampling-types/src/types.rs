@@ -1246,11 +1246,12 @@ impl ToolSearchMode {
         }
     }
 
-    /// Admission bit today's declaration already reads.
+    /// Admission bit today's client declaration already reads.
     ///
-    /// Responses `server` stays closed: the hosted declaration is a later unit,
-    /// and opening the bit here would emit the client shape. Messages `client`
-    /// stays closed because config load rejects it.
+    /// Responses `server` stays false. Opening the bit would emit the client
+    /// shape through `tool_search_declaration_entry`. The request's
+    /// `tool_search` mode selects the bare hosted entry instead. Messages
+    /// `client` stays closed because config load rejects it.
     pub fn legacy_admission_bit(self, backend: ApiBackend) -> bool {
         matches!(
             (self, backend),
@@ -1376,6 +1377,13 @@ pub struct SamplingConfig {
     /// and an un-admitted route emits byte-identically to the pre-field body.
     #[serde(default)]
     pub supports_search_tool: bool,
+    /// Per-row [`ToolSearchMode`], copied from the catalog row the same way
+    /// `supports_search_tool` is. `Off` (serde default) keeps a persisted
+    /// config. Responses `server` does not open [`ToolSearchMode::legacy_admission_bit`];
+    /// the request builder copies this onto `ConversationRequest::tool_search`,
+    /// and the Responses encoder emits the bare hosted declaration from that field.
+    #[serde(default)]
+    pub tool_search: ToolSearchMode,
     /// Config-selected server-tool union members (canonical dated type
     /// strings; the shell row key is the comma-separated STRING
     /// `server_tools`, resolved at config resolution) (MSGW F1, apex-ayl.115).
@@ -1458,6 +1466,7 @@ impl Default for SamplingConfig {
             disable_parallel_tool_use: None,
             tool_cache_breakpoint: None,
             supports_search_tool: false,
+            tool_search: ToolSearchMode::Off,
             server_tools: None,
             mcp_servers: None,
             mcp_toolset_server: None,
