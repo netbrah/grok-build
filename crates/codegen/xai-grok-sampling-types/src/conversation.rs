@@ -2813,7 +2813,21 @@ impl ConversationRequest {
                     (
                         ResponsesReplayDialect::Codex,
                         BackendToolKind::CodexRawInput(raw),
-                    ) => Some(raw.raw.clone()),
+                    ) => {
+                        // Output `CompactionBody` stores `created_by`; the
+                        // compaction input schema does not. First-party 400s
+                        // `unknown_parameter` if a replayed compaction item
+                        // carries it. Strip it on this splice only, and only
+                        // when `type` is `compaction`. Storage is unchanged.
+                        let mut value = raw.raw.clone();
+                        if value.get("type").and_then(serde_json::Value::as_str)
+                            == Some("compaction")
+                            && let Some(fields) = value.as_object_mut()
+                        {
+                            fields.remove("created_by");
+                        }
+                        Some(value)
+                    }
                     (ResponsesReplayDialect::Xai, BackendToolKind::XSearch(call)) => {
                         Some(x_search_call_wire_value(call))
                     }
@@ -6882,6 +6896,89 @@ mod tests {
         let replay = request.raw_responses_input_replacements(ResponsesReplayDialect::Codex);
         assert_eq!(replay.len(), 1);
         assert!(replay[0].value.get("id").is_none());
+    }
+
+    /// A decoded compaction output item stores `created_by` (`CompactionBody`
+    /// has the field) and must omit it from the Codex replay splice.
+    /// `CompactionSummaryItemParam` has no `created_by`, and first-party
+    /// returns 400 `unknown_parameter` when a replayed compaction item
+    /// carries it. Upstream codex's `Compaction` variant never emits the
+    /// field. Storage keeps the decoded copy.
+    #[test]
+    fn typed_compaction_output_replays_without_created_by() {
+        let response = rs::Response {
+            background: None,
+            billing: None,
+            conversation: None,
+            created_at: 0,
+            completed_at: None,
+            error: None,
+            id: "resp_compact".into(),
+            incomplete_details: None,
+            instructions: None,
+            max_output_tokens: None,
+            metadata: None,
+            model: "gpt-5.6-sol".into(),
+            object: "response".into(),
+            output: vec![rs::OutputItem::Compaction(rs::CompactionBody {
+                id: String::new(),
+                encrypted_content: "opaque-v2-summary".into(),
+                created_by: Some("server".into()),
+            })],
+            parallel_tool_calls: None,
+            previous_response_id: None,
+            prompt: None,
+            prompt_cache_key: None,
+            prompt_cache_retention: None,
+            reasoning: None,
+            safety_identifier: None,
+            service_tier: None,
+            status: rs::Status::Completed,
+            temperature: None,
+            text: None,
+            tool_choice: None,
+            tools: None,
+            top_logprobs: None,
+            top_p: None,
+            truncation: None,
+            usage: None,
+            prompt_cache_options: None,
+            prompt_cache_diagnostics: None,
+            moderation: None,
+        };
+
+        let items = response_to_conversation_items(response).expect("the projection succeeds for this response");
+        let ConversationItem::BackendToolCall(compaction) = &items[0] else {
+            panic!("compaction output must remain a raw provider item");
+        };
+        let BackendToolKind::CodexRawInput(raw) = &compaction.kind else {
+            panic!("compaction output must remain a Codex raw input");
+        };
+        assert_eq!(raw.raw["type"], "compaction");
+        assert_eq!(raw.raw["encrypted_content"], "opaque-v2-summary");
+        assert_eq!(raw.raw["created_by"], "server");
+
+        let request = ConversationRequest::from_items(items);
+        let replay = request.raw_responses_input_replacements(ResponsesReplayDialect::Codex);
+        assert_eq!(replay.len(), 1);
+        assert_eq!(replay[0].value["type"], "compaction");
+        assert_eq!(replay[0].value["encrypted_content"], "opaque-v2-summary");
+        assert!(
+            replay[0].value.get("created_by").is_none(),
+            "codex replay of a compaction item must omit created_by, got {}",
+            replay[0].value
+        );
+
+        let ConversationItem::BackendToolCall(stored) = &request.items[0] else {
+            panic!("stored compaction must remain a raw provider item");
+        };
+        let BackendToolKind::CodexRawInput(stored_raw) = &stored.kind else {
+            panic!("stored compaction must remain a Codex raw input");
+        };
+        assert_eq!(
+            stored_raw.raw["created_by"], "server",
+            "storage keeps the decoded created_by"
+        );
     }
 
     /// Provenance: open-grok@240c99c9 xai-grok-sampling-types/src/conversation.rs:14195 :: codex_raw_replacement_indexes_follow_flattened_assistant_items (verbatim)
