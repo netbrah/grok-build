@@ -9440,6 +9440,86 @@ mod tests {
         assert_eq!(function["name"], serde_json::json!("read_file"));
     }
 
+    /// `/responses/compact` is this body. A stored server pair carries
+    /// `created_by` and `tools_dropped`; the encoded `input` must not, and the
+    /// pair itself must still be in the request.
+    #[test]
+    fn compact_request_sends_the_server_pair_without_created_by() {
+        let client = codex_compaction_body_test_client();
+        let call = serde_json::json!({
+            "id": "tsc_compact",
+            "type": "tool_search_call",
+            "status": "completed",
+            "arguments": {"paths": ["read_file"]},
+            "execution": "server",
+            "call_id": null,
+            "created_by": "server"
+        });
+        let output = serde_json::json!({
+            "id": "tso_compact",
+            "type": "tool_search_output",
+            "status": "completed",
+            "execution": "server",
+            "call_id": null,
+            "tools": [{"type": "function", "name": "read_file", "output_schema": null}],
+            "created_by": "server",
+            "tools_dropped": ["internal_only"]
+        });
+        let mut request = route_request(Some(xai_grok_sampling_types::SearchAdmission {
+            supports_search_tool: false,
+            has_searchable_tools: true,
+        }));
+        request.tool_search = xai_grok_sampling_types::ToolSearchMode::Server;
+        if let Some(tool) = request.tools.first_mut() {
+            tool.exposure = xai_grok_sampling_types::ToolExposure::Deferred;
+        }
+        request.items.extend([
+            xai_grok_sampling_types::ConversationItem::Discovery {
+                item: xai_grok_sampling_types::conversation::tool_search::ToolSearchItem::from_wire(call)
+                    .expect("call"),
+            },
+            xai_grok_sampling_types::ConversationItem::Discovery {
+                item: xai_grok_sampling_types::conversation::tool_search::ToolSearchItem::from_wire(output)
+                    .expect("output"),
+            },
+        ]);
+        let body = client
+            .codex_compaction_request_body(
+                &request,
+                "",
+                /* include_compaction_trigger */ false,
+                &mut DAnchorState::default(),
+            )
+            .expect("compaction body builds");
+        let input = body["input"].as_array().expect("input");
+        let mut saw_call = false;
+        let mut saw_output = false;
+        for item in input {
+            assert!(item.get("created_by").is_none(), "{item}");
+            assert!(item.get("tools_dropped").is_none(), "{item}");
+            match item.get("type").and_then(|kind| kind.as_str()) {
+                Some("tool_search_call") => saw_call = true,
+                Some("tool_search_output") => saw_output = true,
+                _ => {}
+            }
+        }
+        assert!(saw_call && saw_output, "the pair is in the compact request: {input:?}");
+        assert_eq!(
+            serde_json::to_string(body["tools"].as_array().expect("tools").first().expect("declaration"))
+                .expect("serializes"),
+            r#"{"type":"tool_search"}"#
+        );
+        assert_eq!(
+            body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["name"] == "read_file")
+                .expect("deferred tool")["defer_loading"],
+            serde_json::json!(true)
+        );
+    }
+
     /// A `SamplingClient` on a local listener that answers one responses request
     /// and hands back the body it received.
     async fn spawn_capture_client(

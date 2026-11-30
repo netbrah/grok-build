@@ -2868,11 +2868,21 @@ impl ConversationRequest {
                     // row pinned to `gemini-3.8-flash` is CONDITIONAL on that row
                     // declaring `supports_search_tool` (an unowned config change, N2).
                     ResponsesReplayDialect::Other => None,
-                    // Donor parity: codex replays its own pairs on this wire
+                    // Donor parity: codex replays its own Responses pairs on this wire
                     // (`fixtures/codex/CX1-toolsearch-mcp-dryrun/next-turn.json`
                     // `input[3]`/`input[4]`, `CX3-toolsearch-5.5-LIVE/next-turn.json`
-                    // `input[11]`/`input[12]`).
-                    ResponsesReplayDialect::Codex => Some(discovery.responses_replay_value()),
+                    // `input[11]`/`input[12]`). Messages kinds are not Responses input.
+                    // Splicing them is the M→R leak (`server_tool_use` /
+                    // `tool_search_tool_result` on a Codex body). The placeholder stays,
+                    // which covers a resumed session and a family switch whose
+                    // compaction was skipped while a turn was in flight.
+                    ResponsesReplayDialect::Codex => match discovery.kind() {
+                        tool_search::ToolSearchKind::Call | tool_search::ToolSearchKind::Output => {
+                            Some(discovery.responses_replay_value())
+                        }
+                        tool_search::ToolSearchKind::ServerToolUse
+                        | tool_search::ToolSearchKind::ToolSearchToolResult => None,
+                    },
                     // No captured grok row models either item type; splicing an
                     // un-modelled input type is a hard 400 (the `compaction`
                     // precedent, `xai-grok-sampler/src/client.rs:2812-2820`), so keep
@@ -3573,6 +3583,10 @@ mod hosted_search_u2;
 #[cfg(test)]
 #[path = "conversation/hosted_search_u3.rs"]
 mod hosted_search_u3;
+
+#[cfg(test)]
+#[path = "conversation/hosted_search_u4.rs"]
+mod hosted_search_u4;
 
 #[cfg(test)]
 #[path = "conversation/messages_tests.rs"]
