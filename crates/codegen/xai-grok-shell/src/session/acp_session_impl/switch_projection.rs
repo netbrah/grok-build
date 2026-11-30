@@ -39,8 +39,8 @@ thread_local! {
     static PENDING_PROJECTION_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
     static SWITCH_PROJECTION_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     // One-shot chat-state outcome. p6 and p7 install ActorUnavailable or
-    // WriteFailed so the production clear sees that result. The real projector
-    // is not called for that one attempt.
+    // WriteFailed so the production clear sees that result. ActorUnavailable
+    // skips the projector; WriteFailed runs it first, as production does.
     static NEXT_CHAT_STATE_SWITCH_OUTCOME: std::cell::RefCell<Option<StripOutcome>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -108,6 +108,7 @@ pub(crate) fn project_request_items(
 ///
 /// A pending marker clears only when this settled: `Applied`, `NoMatch`, or a
 /// native `Ok`. `WriteFailed`, `ActorUnavailable`, and a native `Err` leave it armed.
+#[must_use]
 pub(crate) enum SwitchProjectionOutcome {
     Stored(StripOutcome),
     Native(Result<bool, NativeUnavailable>),
@@ -275,12 +276,22 @@ impl SessionActor {
             }
         };
         let outcome = if let Some(stubbed) = stubbed {
+            // Production's WriteFailed has already projected memory (`rewrite_history`
+            // mutates before the disk ack). The stub keeps that half so p7 sees the
+            // production shape; only the disk outcome is stubbed.
+            if matches!(stubbed, StripOutcome::WriteFailed { .. }) {
+                let _ = self
+                    .chat_state_handle
+                    .project_switch_history(target_model, target_pin, route)
+                    .await;
+            }
             stubbed
         } else {
             self.chat_state_handle
                 .project_switch_history(target_model, target_pin, route)
                 .await
         };
+        let outcome = self.settle_unacked_switch_projection(outcome).await;
         let (outcome_label, changed) = match outcome {
             StripOutcome::Applied { stripped } => ("applied", stripped),
             StripOutcome::NoMatch => ("no_match", 0),
@@ -297,6 +308,40 @@ impl SessionActor {
             })),
         );
         SwitchProjectionOutcome::Stored(outcome)
+    }
+
+    /// h1 B1 (apex ruling 15 addendum 13). A real `WriteFailed` already rewrote
+    /// memory (`xai-chat-state` `rewrite_history` mutates before the ack and never
+    /// rolls back), so the next projection is `NoMatch` while the disk still holds
+    /// the unprojected history. After a `WriteFailed`, a `NoMatch` settles only
+    /// through a disk-acked rewrite of the current history; until that write is
+    /// acked the outcome stays `WriteFailed` and the pending marker stays armed.
+    /// A `NoMatch` with no earlier failure still settles as before.
+    async fn settle_unacked_switch_projection(&self, outcome: StripOutcome) -> StripOutcome {
+        let outcome = match outcome {
+            StripOutcome::NoMatch if self.switch_projection_unacked.get() => {
+                self.chat_state_handle.rewrite_history_acked().await
+            }
+            other => other,
+        };
+        self.note_strip_rewrite_outcome(&outcome);
+        outcome
+    }
+
+    /// h1 B1 + N4 (apex ruling 15 addenda 13 and 17): every strip-flavour rewrite
+    /// (`ImageStrip`, `ModelBoundStrip`, `SwitchProjection`) mutates memory before its
+    /// disk ack and never rolls back (`xai-chat-state` `rewrite_history`). After any
+    /// of them comes back `WriteFailed`, the disk is behind memory, so a later
+    /// switch projection that finds nothing to change must still land an acked
+    /// rewrite before it clears the pending marker. Any acked full-history rewrite
+    /// (`Applied`) catches the disk up. The bit is set whether or not a marker is
+    /// armed yet: a strip that fails before a mid-turn switch leaves the same gap.
+    pub(crate) fn note_strip_rewrite_outcome(&self, outcome: &StripOutcome) {
+        match outcome {
+            StripOutcome::WriteFailed { .. } => self.switch_projection_unacked.set(true),
+            StripOutcome::Applied { .. } => self.switch_projection_unacked.set(false),
+            StripOutcome::NoMatch | StripOutcome::ActorUnavailable => {}
+        }
     }
 
     /// The gate at `model_switch.rs` declined a real model-id change only

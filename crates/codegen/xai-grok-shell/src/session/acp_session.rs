@@ -765,6 +765,10 @@ pub(crate) struct SessionActor {
     /// actor, so a later actor allocated at the same address does not inherit
     /// it. The on-disk presence file is what a resumed session reads after a crash.
     pub(crate) pending_switch_projection: std::cell::Cell<bool>,
+    /// h1 B1 (apex ruling 15 addendum 13): the last chat-state switch projection
+    /// came back `WriteFailed`. Memory is projected but the disk is not, so a
+    /// later `NoMatch` settles only through a disk-acked rewrite.
+    pub(crate) switch_projection_unacked: std::cell::Cell<bool>,
     /// Start of the current transient-recovery episode (first failed attempt; cleared on a successful sample).
     /// Prompt-scoped with the counter above.
     pub(crate) transient_episode_start: std::cell::Cell<Option<tokio::time::Instant>>,

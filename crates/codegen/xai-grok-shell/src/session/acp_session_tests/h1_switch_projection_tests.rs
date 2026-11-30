@@ -2,7 +2,10 @@
 //! after a mid-turn model switch. p1–p4 are apex `HANDOFF-apex-harness.md:416-421`;
 //! p5 is `:459-462`. p3 is the idle-switch pin (exactly one projection).
 //! p6 and p7 are addendum 10 gap A (`:1030-1033@9bdd34e`): the pending marker
-//! stays armed on `ActorUnavailable` and `WriteFailed`.
+//! stays armed on `ActorUnavailable` and `WriteFailed`. p7 uses the outcome stub;
+//! p7r is the real `WriteFailed` retry and p8 the idle-path clear (addendum 13,
+//! B1 and B2, `:1390-1457@ced15b7`; addendum 23 `:1934-1987@d92d1ab`). p7s is N4
+//! (addendum 17 `:1660-1711@739755c`): a failed `ModelBoundStrip` write while armed.
 
 use std::sync::Arc;
 
@@ -10,8 +13,8 @@ use xai_grok_sampling_types::{ApiBackend, ConversationItem, ConversationRequest}
 
 use super::SessionActor;
 use super::support::{
-    actor_on_row, entry_with_search_flag, manager_with_entries, running_task_stub,
-    test_model_switch,
+    actor_on_row, actor_on_row_with_chat_persistence, entry_with_search_flag, manager_with_entries,
+    running_task_stub, test_model_switch,
 };
 use super::switch_projection::{
     self, clear_stubbed_chat_state_switch_outcome, forget_in_memory_pending_switch_projection,
@@ -29,6 +32,9 @@ const P4_CIPHERTEXT: &str = "h1-p4-g1-ciphertext";
 const P5_CIPHERTEXT: &str = "h1-p5-ownerless-signature";
 const P6_CIPHERTEXT: &str = "h1-p6-g1-ciphertext";
 const P7_CIPHERTEXT: &str = "h1-p7-g1-ciphertext";
+const P7R_CIPHERTEXT: &str = "h1-p7r-g1-ciphertext";
+const P8_CIPHERTEXT: &str = "h1-p8-g1-ciphertext";
+const P7S_CIPHERTEXT: &str = "h1-p7s-g1-ciphertext";
 
 struct MarkerDirGuard;
 
@@ -446,8 +452,8 @@ async fn pending_marker_survives_write_failed() {
             });
             let failed = next_send(&actor_a).await;
             assert!(
-                has_ciphertext(&failed.items, P7_CIPHERTEXT),
-                "WriteFailed does not project this build"
+                !has_ciphertext(&failed.items, P7_CIPHERTEXT),
+                "WriteFailed projected memory before the disk failed, as production does"
             );
             assert!(
                 marker.is_file(),
@@ -491,6 +497,304 @@ async fn pending_marker_survives_write_failed() {
             assert!(!has_ciphertext(&stored(&actor_b).await, P7_CIPHERTEXT));
             assert!(!messages_body(&request).contains(P7_CIPHERTEXT));
             assert!(!marker.is_file(), "the settled projection clears the marker");
+        })
+        .await;
+}
+
+/// p7r's disk: strip rewrites ack or fail per `fail_strip`, and the last acked
+/// rewrite is what a resume would read. `None` means the disk still holds the
+/// seeded, unprojected history.
+#[derive(Default)]
+struct StripDisk {
+    fail_strip: bool,
+    strip_attempts: usize,
+    acked: Option<Vec<ConversationItem>>,
+}
+
+struct FlakyStripPersistence {
+    disk: Arc<std::sync::Mutex<StripDisk>>,
+}
+
+impl xai_chat_state::ChatPersistence for FlakyStripPersistence {
+    fn persist_message(&mut self, _item: &ConversationItem) {}
+    fn persist_working_directory_switch_and_ack(
+        &mut self,
+        item: &ConversationItem,
+    ) -> tokio::sync::oneshot::Receiver<
+        Result<xai_chat_state::StrictAppendAck, xai_chat_state::StrictAppendError>,
+    > {
+        xai_chat_state::ChatPersistence::persist_working_directory_switch_and_ack(
+            &mut xai_chat_state::NullChatPersistence,
+            item,
+        )
+    }
+    fn replace_history(&mut self, _items: &[ConversationItem]) {}
+    fn replace_history_for_strip_and_ack(
+        &mut self,
+        items: &[ConversationItem],
+    ) -> tokio::sync::oneshot::Receiver<std::io::Result<()>> {
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        let mut disk = self.disk.lock().unwrap();
+        disk.strip_attempts += 1;
+        let ack = if disk.fail_strip {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "p7r disk full",
+            ))
+        } else {
+            disk.acked = Some(items.to_vec());
+            Ok(())
+        };
+        let _ = reply.send(ack);
+        receiver
+    }
+    fn flush(&mut self) {}
+}
+
+/// p7r, addendum 13 B1: a real `WriteFailed`. The projector rewrites memory
+/// before the disk ack fails, so the next projection is `NoMatch` while the disk
+/// still holds the unprojected history. The marker stays armed until a write is
+/// acked.
+#[tokio::test(flavor = "current_thread")]
+async fn pending_marker_survives_real_write_failed_until_disk_ack() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            reset_switch_projection_calls_for_test();
+            let marker_dir = tempfile::tempdir().expect("marker dir");
+            set_pending_switch_projection_dir_for_test(Some(marker_dir.path().to_path_buf()));
+            let _guard = MarkerDirGuard;
+            let marker = marker_dir
+                .path()
+                .join(switch_projection::PENDING_SWITCH_PROJECTION_FILE);
+            let disk = Arc::new(std::sync::Mutex::new(StripDisk {
+                fail_strip: true,
+                ..Default::default()
+            }));
+            let (manager, _tmp) = manager_for(&[G1, C1]);
+            let actor = actor_on_row_with_chat_persistence(
+                G1,
+                manager,
+                Box::new(FlakyStripPersistence { disk: disk.clone() }),
+            )
+            .await;
+            seed(&actor, history_owned(P7R_CIPHERTEXT, G1)).await;
+            arm_turn(&actor).await;
+            switch_to(&actor, C1, ApiBackend::Messages).await;
+            assert!(
+                marker.is_file(),
+                "the mid-turn switch arms the marker on disk"
+            );
+
+            let send1 = next_send(&actor).await;
+            assert!(
+                !has_ciphertext(&send1.items, P7R_CIPHERTEXT),
+                "send 1 projects memory before the disk write fails"
+            );
+            assert!(!has_ciphertext(&stored(&actor).await, P7R_CIPHERTEXT));
+            assert!(
+                disk.lock().unwrap().acked.is_none(),
+                "send 1's strip write failed"
+            );
+            assert!(marker.is_file(), "a real WriteFailed keeps the marker");
+            assert!(actor.switch_projection_unacked.get());
+
+            // apex add24 n2: a compaction install goes through `replace_history`,
+            // which has no ack. It must not count as one: flag and marker stay.
+            let current = stored(&actor).await;
+            actor
+                .chat_state_handle
+                .replace_conversation_for_compaction(current);
+            let _ = stored(&actor).await;
+            assert!(
+                actor.switch_projection_unacked.get(),
+                "an unacked compaction install keeps the unacked flag"
+            );
+            assert!(
+                marker.is_file(),
+                "an unacked compaction install keeps the marker"
+            );
+            assert!(disk.lock().unwrap().acked.is_none());
+
+            let send2 = next_send(&actor).await;
+            assert!(!has_ciphertext(&send2.items, P7R_CIPHERTEXT));
+            assert!(
+                disk.lock().unwrap().acked.is_none(),
+                "the disk still holds the unprojected history"
+            );
+            assert!(
+                marker.is_file(),
+                "send 2 after an unacked projection must keep the marker: NoMatch is not a disk ack"
+            );
+            assert!(actor.pending_switch_projection.get());
+
+            disk.lock().unwrap().fail_strip = false;
+            let send3 = next_send(&actor).await;
+            assert!(!has_ciphertext(&send3.items, P7R_CIPHERTEXT));
+            assert!(
+                !marker.is_file(),
+                "the disk-acked rewrite clears the marker"
+            );
+            assert!(!actor.pending_switch_projection.get());
+            let resumed = disk
+                .lock()
+                .unwrap()
+                .acked
+                .clone()
+                .expect("send 3 acked a rewrite");
+            assert!(
+                !has_ciphertext(&resumed, P7R_CIPHERTEXT),
+                "a resume reads projected bytes"
+            );
+            assert_eq!(
+                disk.lock().unwrap().strip_attempts,
+                3,
+                "one strip write per send until one is acked"
+            );
+
+            let send4 = next_send(&actor).await;
+            assert!(!has_ciphertext(&send4.items, P7R_CIPHERTEXT));
+            assert_eq!(
+                disk.lock().unwrap().strip_attempts,
+                3,
+                "a settled projection writes nothing more"
+            );
+        })
+        .await;
+}
+
+/// p8, addendum 13 B2: an idle switch whose projection does not settle keeps
+/// a marker left by an earlier mid-turn switch (the idle clear in
+/// `model_switch.rs`).
+#[tokio::test(flavor = "current_thread")]
+async fn idle_switch_failed_projection_keeps_leftover_marker() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let _clear_stub = OutcomeStubGuard;
+            reset_switch_projection_calls_for_test();
+            let marker_dir = tempfile::tempdir().expect("marker dir");
+            set_pending_switch_projection_dir_for_test(Some(marker_dir.path().to_path_buf()));
+            let _guard = MarkerDirGuard;
+            let marker = marker_dir
+                .path()
+                .join(switch_projection::PENDING_SWITCH_PROJECTION_FILE);
+            let (manager, _tmp) = manager_for(&[G1, C1, GPT]);
+            let actor = actor_on_row(G1, manager).await;
+            seed(&actor, history_owned(P8_CIPHERTEXT, G1)).await;
+            arm_turn(&actor).await;
+            switch_to(&actor, C1, ApiBackend::Messages).await;
+            assert!(marker.is_file(), "the mid-turn switch leaves a marker");
+            assert_eq!(switch_projection_calls_for_test(), 0);
+
+            actor.state.lock().await.running_task = None;
+            stub_next_chat_state_switch_outcome(xai_chat_state::StripOutcome::ActorUnavailable);
+            switch_to(&actor, GPT, ApiBackend::Responses).await;
+            assert_eq!(
+                switch_projection_calls_for_test(),
+                1,
+                "the idle switch projects once"
+            );
+            assert!(
+                has_ciphertext(&stored(&actor).await, P8_CIPHERTEXT),
+                "ActorUnavailable projected nothing"
+            );
+            assert!(
+                marker.is_file(),
+                "an unsettled idle projection must keep the leftover marker"
+            );
+            assert!(actor.pending_switch_projection.get());
+
+            let request = next_send(&actor).await;
+            assert_eq!(
+                switch_projection_calls_for_test(),
+                2,
+                "the next send projects the kept marker"
+            );
+            assert!(!has_ciphertext(&request.items, P8_CIPHERTEXT));
+            assert!(!responses_body(&request).contains(P8_CIPHERTEXT));
+            assert!(
+                !marker.is_file(),
+                "the settled send projection clears the marker"
+            );
+        })
+        .await;
+}
+
+/// p7s, addendum 17 N4 / addendum 23: an order-400 `ModelBoundStrip` whose disk write fails
+/// while the switch marker is armed. The strip already emptied memory of
+/// reasoning, so the next projection is `NoMatch`; the marker must stay until a
+/// rewrite is acked.
+#[tokio::test(flavor = "current_thread")]
+async fn pending_marker_survives_model_bound_strip_write_failed() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            reset_switch_projection_calls_for_test();
+            let marker_dir = tempfile::tempdir().expect("marker dir");
+            set_pending_switch_projection_dir_for_test(Some(marker_dir.path().to_path_buf()));
+            let _guard = MarkerDirGuard;
+            let marker = marker_dir
+                .path()
+                .join(switch_projection::PENDING_SWITCH_PROJECTION_FILE);
+            let disk = Arc::new(std::sync::Mutex::new(StripDisk {
+                fail_strip: true,
+                ..Default::default()
+            }));
+            let (manager, _tmp) = manager_for(&[G1, C1]);
+            let actor = actor_on_row_with_chat_persistence(
+                G1,
+                manager,
+                Box::new(FlakyStripPersistence { disk: disk.clone() }),
+            )
+            .await;
+            seed(&actor, history_owned(P7S_CIPHERTEXT, G1)).await;
+            arm_turn(&actor).await;
+            switch_to(&actor, C1, ApiBackend::Messages).await;
+            assert!(
+                marker.is_file(),
+                "the mid-turn switch arms the marker on disk"
+            );
+
+            let rid = xai_grok_sampler::RequestId::from("req-h1-p7s");
+            actor.handle_model_bound_stripped(rid.clone(), 1).await;
+            actor.apply_pending_model_bound_strip(&rid).await;
+            assert!(
+                !has_ciphertext(&stored(&actor).await, P7S_CIPHERTEXT),
+                "the model-bound strip emptied memory of the ciphertext"
+            );
+            assert_eq!(disk.lock().unwrap().strip_attempts, 1);
+            assert!(
+                disk.lock().unwrap().acked.is_none(),
+                "the strip write failed"
+            );
+
+            let send1 = next_send(&actor).await;
+            assert!(!has_ciphertext(&send1.items, P7S_CIPHERTEXT));
+            assert!(
+                disk.lock().unwrap().acked.is_none(),
+                "the disk still holds the unstripped, unprojected history"
+            );
+            assert!(
+                marker.is_file(),
+                "a NoMatch over an unacked strip must keep the marker"
+            );
+            assert!(actor.pending_switch_projection.get());
+
+            disk.lock().unwrap().fail_strip = false;
+            let send2 = next_send(&actor).await;
+            assert!(!has_ciphertext(&send2.items, P7S_CIPHERTEXT));
+            assert!(
+                !marker.is_file(),
+                "the disk-acked rewrite clears the marker"
+            );
+            let resumed = disk
+                .lock()
+                .unwrap()
+                .acked
+                .clone()
+                .expect("send 2 acked a rewrite");
+            assert!(
+                !has_ciphertext(&resumed, P7S_CIPHERTEXT),
+                "a resume reads stripped bytes"
+            );
         })
         .await;
 }

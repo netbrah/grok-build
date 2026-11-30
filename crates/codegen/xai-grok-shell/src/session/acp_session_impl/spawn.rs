@@ -1864,6 +1864,7 @@ pub(crate) async fn spawn_session_actor(
             ),
         transient_retries_prompt_total: std::cell::Cell::new(0),
         pending_switch_projection: std::cell::Cell::new(false),
+        switch_projection_unacked: std::cell::Cell::new(false),
         transient_episode_start: std::cell::Cell::new(None),
         auth_method_id,
         model_auth_memo: std::cell::RefCell::new(None),
