@@ -200,8 +200,12 @@ pub(crate) fn production_native_replay_domain(
 pub(crate) enum NativeHistoryBeforeFinalize {
     /// Append a user item after the preparation is sealed, so the commit sees a race.
     AppendUser(&'static str),
-    /// Make the in-memory checkpoint disagree with disk, so the commit is durable-stale.
+    /// Make the in-memory checkpoint disagree with disk. The authority digest stays set.
     DivergeCheckpoint,
+    /// A native write times out after it lands. Disk advances. Memory and its digest stay.
+    LandTimedOutWrite,
+    /// A native write lands in memory and on disk after the seal.
+    AdvanceAgreedGeneration,
 }
 
 #[cfg(test)]
@@ -215,15 +219,13 @@ tokio::task_local! {
     pub(crate) static HISTORY_S3_TEST_REQUIREMENT: NativeHistoryRequirement;
     pub(crate) static HISTORY_S3_TEST_DOMAIN: xai_grok_sampling_types::conversation::native_search_history::NativeReplayDomain;
     pub(crate) static NATIVE_HISTORY_BEFORE_FINALIZE: std::rc::Rc<
-        std::cell::RefCell<Option<NativeHistoryBeforeFinalize>>,
+        std::cell::RefCell<std::collections::VecDeque<NativeHistoryBeforeFinalize>>,
     >;
 }
 
 /// Row decision for native history. `Selected` only for Messages with the
 /// catalog search flag and a non-empty declared tool surface. Every other
-/// row is `Inactive`. The xAI capability field is not on the row, so this
-/// cutover does not consult a base URL. `HISTORY_S3_TEST_REQUIREMENT`, when
-/// set, still wins.
+/// row is `Inactive`. `HISTORY_S3_TEST_REQUIREMENT`, when set, still wins.
 pub(crate) fn select_native_history(
     backend: xai_grok_sampling_types::ApiBackend,
     supports_search_tool: bool,
@@ -233,8 +235,6 @@ pub(crate) fn select_native_history(
     if let Ok(requirement) = HISTORY_S3_TEST_REQUIREMENT.try_with(|requirement| *requirement) {
         return requirement;
     }
-    // The xAI capability field is not on the row. Review finding design-1 says
-    // a base-URL check is not that field. Do not key this decision off the model name.
     if backend == xai_grok_sampling_types::ApiBackend::Messages
         && supports_search_tool
         && has_searchable_tools
@@ -270,8 +270,7 @@ impl SessionActor {
         select_native_history(
             config.api_backend,
             config.supports_search_tool,
-            has_searchable_tools,
-        )
+            has_searchable_tools)
     }
 }
 

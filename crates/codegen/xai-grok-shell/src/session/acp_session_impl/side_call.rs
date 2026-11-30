@@ -230,8 +230,7 @@ impl SessionActor {
         let requirement = super::switch_projection::select_native_history(
             binding.config.api_backend.clone(),
             binding.config.supports_search_tool,
-            false,
-        );
+            false);
         let history_entry = xai_chat_state::NativeHistoryEntry::send_only(requirement);
         Ok(SideCallSetup {
             binding,
@@ -1005,7 +1004,7 @@ pub(super) mod tests {
                         a.config.ultra_wire_effort,
                         Some(SearchAdmission {
                             supports_search_tool: true,
-                            has_searchable_tools: false
+                            has_searchable_tools: false,
                         })
                     ),
                     "production title request must use its setup binding"

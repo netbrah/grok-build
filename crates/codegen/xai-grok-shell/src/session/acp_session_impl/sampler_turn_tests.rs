@@ -10424,8 +10424,7 @@ async fn native_history_bridge_r11_uses_neutral_group_projection() {
             crate::session::acp_session::switch_projection::select_native_history(
                 xai_grok_sampling_types::ApiBackend::Messages,
                 true,
-                true,
-            ),
+                true),
             xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected,
             "K5 switches the production selector on"
         );

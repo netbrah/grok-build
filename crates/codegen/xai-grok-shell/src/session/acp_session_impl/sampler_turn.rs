@@ -494,24 +494,30 @@ impl SessionActor {
         supports_search_tool: bool,
         projection: &BridgeDeclarationProjection,
     ) -> Result<(), crate::sampling::error::SamplingError> {
-        let admitted = request
-            .search_admission
-            .is_some_and(xai_grok_sampling_types::SearchAdmission::admitted);
-        // Selected is the only mode that projects history groups. Inactive
-        // production turns keep the declaration filter below and do not rewrite
-        // stored discovery.
-        if super::switch_projection::select_native_history(
+        let admission = request.search_admission;
+        let admitted = admission.is_some_and(xai_grok_sampling_types::SearchAdmission::admitted);
+        // Site 3 and the request admission are the same post-strip value.
+        // The binding's supports_search_tool is not a second vote: reusing
+        // the stored mode here makes a strip-cell rewrite reachable.
+        let _ = supports_search_tool;
+        let selected = super::switch_projection::select_native_history(
             backend.clone(),
-            supports_search_tool,
-            xai_grok_sampling_types::SearchAdmission::for_row(supports_search_tool, &request.tools)
-                .has_searchable_tools,
-        )
+            admission.is_some_and(|value| value.supports_search_tool),
+            admission.is_some_and(|value| value.has_searchable_tools));
+        if selected
             == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected
         {
-            // Responses keeps client tool_search discovery. Admitted Messages
-            // keeps server_tool_use discovery. Rewriting either after the
-            // bound build seals the send mapping makes the commit see a
-            // different history and refuse StaleHistory.
+            #[cfg(test)]
+            let selector_forced =
+                super::switch_projection::HISTORY_S3_TEST_REQUIREMENT.try_with(|_| ()).is_ok();
+            #[cfg(not(test))]
+            let selector_forced = false;
+            if !selector_forced {
+                debug_assert!(
+                    admitted,
+                    "post-seal rewrite defect: Selected without the post-strip admission"
+                );
+            }
             let keep_discovery = admitted
                 && matches!(
                     *backend,
@@ -519,6 +525,15 @@ impl SessionActor {
                         | xai_grok_sampling_types::ApiBackend::Messages
                 );
             if !keep_discovery {
+                if !selector_forced {
+                    tracing::error!(
+                        "native history defect: Selected turn reached project_absent_bridge_group"
+                    );
+                    debug_assert!(
+                        false,
+                        "Selected turn reached project_absent_bridge_group"
+                    );
+                }
                 project_absent_bridge_group(request)?;
             }
         }

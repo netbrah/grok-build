@@ -1172,8 +1172,7 @@ async fn memory_flush_outgoing_request_is_text_only() {
                 crate::session::acp_session::switch_projection::select_native_history(
                     xai_grok_sampling_types::ApiBackend::Messages,
                     false,
-                    false,
-                ),
+                    false),
                 xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive
             );
             eprintln!("W16_WIRE messages=1 text_only=true native_search=off");

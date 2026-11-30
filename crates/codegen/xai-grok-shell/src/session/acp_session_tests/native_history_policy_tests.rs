@@ -15655,7 +15655,7 @@ fn messages_discovery_history_sends_without_stale_history() {
     assert_eq!(
         super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
         NativeHistoryRequirement::Selected,
-        "Selected is Messages and supports_search_tool and searchable tools. The xAI conjunct is not in this cutover."
+        "Selected is Messages, the search flag, and searchable tools"
     );
     assert_eq!(
         super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, false),
@@ -15671,7 +15671,7 @@ fn messages_discovery_history_sends_without_stale_history() {
         NativeHistoryRequirement::Inactive
     );
     eprintln!(
-        "criterion 5: Selected is Messages and supports_search_tool and searchable tools. The xAI conjunct is not in this cutover."
+        "criterion 5: Selected requires Messages, the search flag, and searchable tools"
     );
     super::length_salvage_tests::block_on_session(|| {
         super::length_salvage_tests::current_thread_local(async {
@@ -16027,9 +16027,11 @@ fn stale_history_race_rebuilds_from_actor_memory() {
             );
             let session = stale_history_session(&server).await;
             let actor = session.actor.clone();
-            let slot = std::rc::Rc::new(std::cell::RefCell::new(Some(
-                NativeHistoryBeforeFinalize::AppendUser("race append after seal"),
-            )));
+            let slot = std::rc::Rc::new(std::cell::RefCell::new(
+                std::collections::VecDeque::from([NativeHistoryBeforeFinalize::AppendUser(
+                    "race append after seal",
+                )]),
+            ));
             let outcome = NATIVE_HISTORY_BEFORE_FINALIZE
                 .scope(slot, run_native_history_prompt(&actor, "race base", "stale-race"))
                 .await;
@@ -16091,9 +16093,9 @@ fn stale_history_durable_reloads_disk_before_rebuild() {
                 first.is_ok(),
                 "the turn that writes the disk checkpoint must complete: {first_err}"
             );
-            let slot = std::rc::Rc::new(std::cell::RefCell::new(Some(
-                NativeHistoryBeforeFinalize::DivergeCheckpoint,
-            )));
+            let slot = std::rc::Rc::new(std::cell::RefCell::new(
+                std::collections::VecDeque::from([NativeHistoryBeforeFinalize::DivergeCheckpoint]),
+            ));
             let second = NATIVE_HISTORY_BEFORE_FINALIZE
                 .scope(
                     slot,
@@ -16120,6 +16122,158 @@ fn stale_history_durable_reloads_disk_before_rebuild() {
             );
             eprintln!(
                 "criterion 5: StaleHistoryDurable reloads the disk checkpoint before rebuild"
+            );
+        });
+    });
+}
+
+#[test]
+fn stale_history_late_ack_with_digest_reloads() {
+    use super::switch_projection::{NativeHistoryBeforeFinalize, NATIVE_HISTORY_BEFORE_FINALIZE};
+    super::length_salvage_tests::block_on_session(|| {
+        super::length_salvage_tests::current_thread_local(async {
+            let server = xai_grok_test_support::MockInferenceServer::start()
+                .await
+                .expect("mock server");
+            server.enqueue_response(
+                "/v1/messages",
+                super::length_salvage_tests::messages_stop_sse("late ack first"),
+            );
+            server.enqueue_response(
+                "/v1/messages",
+                super::length_salvage_tests::messages_stop_sse("late ack second"),
+            );
+            let session = stale_history_session(&server).await;
+            let actor = session.actor.clone();
+            let first = run_native_history_prompt(&actor, "late ack base", "stale-late-ack-1").await;
+            let first_err = first.as_ref().err().map(|e| format!("{e}")).unwrap_or_default();
+            assert!(first.is_ok(), "the digest-bearing checkpoint turn must complete: {first_err}");
+            let slot = std::rc::Rc::new(std::cell::RefCell::new(
+                std::collections::VecDeque::from([NativeHistoryBeforeFinalize::LandTimedOutWrite]),
+            ));
+            let second = NATIVE_HISTORY_BEFORE_FINALIZE
+                .scope(slot, run_native_history_prompt(&actor, "late ack reload", "stale-late-ack-2"))
+                .await;
+            let err = second.as_ref().err().map(|e| format!("{e}")).unwrap_or_default();
+            assert!(
+                second.is_ok(),
+                "a landed timeout with the authority digest still set reloads from disk: {err}"
+            );
+            let sent = server.requests().into_iter().any(|request| {
+                serde_json::to_string(&request.body).unwrap_or_default().contains("late ack reload")
+            });
+            assert!(sent, "the reload must still send the turn");
+        });
+    });
+}
+
+#[test]
+fn stale_history_durable_after_two_races_reloads() {
+    use super::switch_projection::{NativeHistoryBeforeFinalize, NATIVE_HISTORY_BEFORE_FINALIZE};
+    super::length_salvage_tests::block_on_session(|| {
+        super::length_salvage_tests::current_thread_local(async {
+            let server = xai_grok_test_support::MockInferenceServer::start()
+                .await
+                .expect("mock server");
+            server.enqueue_response(
+                "/v1/messages",
+                super::length_salvage_tests::messages_stop_sse("race budget first"),
+            );
+            server.enqueue_response(
+                "/v1/messages",
+                super::length_salvage_tests::messages_stop_sse("race budget second"),
+            );
+            let session = stale_history_session(&server).await;
+            let actor = session.actor.clone();
+            let first = run_native_history_prompt(&actor, "race budget base", "stale-race-budget-1").await;
+            let first_err = first.as_ref().err().map(|e| format!("{e}")).unwrap_or_default();
+            assert!(first.is_ok(), "the checkpoint turn must complete: {first_err}");
+            let slot = std::rc::Rc::new(std::cell::RefCell::new(std::collections::VecDeque::from([
+                NativeHistoryBeforeFinalize::AppendUser("race one after seal"),
+                NativeHistoryBeforeFinalize::AppendUser("race two after seal"),
+                NativeHistoryBeforeFinalize::AdvanceAgreedGeneration,
+            ])));
+            let second = NATIVE_HISTORY_BEFORE_FINALIZE
+                .scope(
+                    slot,
+                    run_native_history_prompt(&actor, "durable after races", "stale-race-budget-2"),
+                )
+                .await;
+            let err = second.as_ref().err().map(|e| format!("{e}")).unwrap_or_default();
+            assert!(
+                second.is_ok(),
+                "after two race retries a durable generation advance still reloads and sends: {err}"
+            );
+            let body = server
+                .requests()
+                .into_iter()
+                .filter_map(|request| serde_json::to_string(&request.body).ok())
+                .find(|body| body.contains("durable after races"))
+                .unwrap_or_default();
+            assert!(
+                body.contains("race one after seal") && body.contains("race two after seal"),
+                "the send follows both race rebuilds: {body}"
+            );
+        });
+    });
+}
+
+#[test]
+fn selected_implies_admitted_from_the_post_strip_admission() {
+    use super::switch_projection::select_native_history;
+    use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
+    use xai_grok_sampling_types::SearchAdmission;
+    let cases = [
+        SearchAdmission { supports_search_tool: true, has_searchable_tools: true },
+        SearchAdmission { supports_search_tool: true, has_searchable_tools: false },
+        SearchAdmission { supports_search_tool: false, has_searchable_tools: true },
+        SearchAdmission { supports_search_tool: true, has_searchable_tools: true },
+    ];
+    for admission in cases {
+        let selected = select_native_history(
+            xai_grok_sampling_types::ApiBackend::Messages,
+            admission.supports_search_tool,
+            admission.has_searchable_tools);
+        if selected == NativeHistoryRequirement::Selected {
+            assert!(admission.admitted(), "Selected implies Admitted: {admission:?}");
+        }
+    }
+    super::length_salvage_tests::block_on_session(|| {
+        super::length_salvage_tests::current_thread_local(async {
+            let server = xai_grok_test_support::MockInferenceServer::start().await.expect("mock server");
+            let session = NativeHistorySession::new(&server).await;
+            let actor = session.actor.clone();
+            let mut request = xai_grok_sampling_types::ConversationRequest {
+                items: vec![xai_grok_sampling_types::ConversationItem::Discovery {
+                    item: xai_grok_sampling_types::tool_search::ToolSearchItem::from_wire(serde_json::json!({
+                        "type": "server_tool_use",
+                        "id": "srvtoolu_skew",
+                        "name": "tool_search_tool_regex",
+                        "input": {"query": "skew query"}
+                    })).unwrap(),
+                }],
+                tools: vec![super::support::declared_tool_spec("warehouse_lookup")],
+                search_admission: Some(SearchAdmission {
+                    supports_search_tool: false,
+                    has_searchable_tools: false,
+                }),
+                ..Default::default()
+            };
+            let before = request.items.clone();
+            let projection = super::BridgeDeclarationProjection::prepared(
+                super::ToolSpecBundle::default(),
+                Default::default(),
+            );
+            actor.project_bridge_declarations(
+                &mut request,
+                &xai_grok_sampling_types::ApiBackend::Messages,
+                true,
+                &projection,
+            ).expect("site 3 accepts the unadmitted surface");
+            assert_eq!(
+                serde_json::to_value(&request.items).unwrap(),
+                serde_json::to_value(&before).unwrap(),
+                "site 3 uses the request admission, so a different supports_search_tool does not rewrite"
             );
         });
     });

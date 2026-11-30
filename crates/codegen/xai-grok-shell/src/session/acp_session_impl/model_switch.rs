@@ -261,8 +261,7 @@ impl SessionActor {
             let native_requirement = super::switch_projection::select_native_history(
                 sampling_config.api_backend.clone(),
                 row_supports_search_tool,
-                has_searchable_tools,
-            );
+                has_searchable_tools);
             self.apply_switch_projection(
                 &sampling_config.model,
                 target_pin,

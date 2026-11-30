@@ -2769,7 +2769,8 @@ impl SessionActor {
         let mut turn_tools_called: Vec<String> = Vec::new();
         let mut tool_turn_count: usize = 1;
         let mut loop_index: u32 = 0;
-        let mut stale_history_retries: u32 = 0;
+        let mut stale_history_race_retries: u32 = 0;
+        let mut stale_history_durable_retries: u32 = 0;
         let mut stored_native_requirement: Option<
             xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement,
         > = None;
@@ -2987,6 +2988,16 @@ impl SessionActor {
             // production selector, attached AFTER the transforms so a fork
             // replacement or appended structured output can never drop it.
             // A StaleHistory retry reuses this value. It does not call the selector again.
+            let effective_tools = if sampling_config.as_ref().is_some_and(|cfg| {
+                cfg.api_backend == xai_grok_sampling_types::ApiBackend::Messages
+                    && cfg.supports_search_tool
+            }) {
+                effective_tools.without_names(&["search_tool", "use_tool"])
+            } else {
+                effective_tools
+            };
+            // Stored mode and the request admission share this post-strip
+            // surface. Site 3 reads the admission, not this stored bit.
             let native_requirement = if let Some(stored) = stored_native_requirement {
                 stored
             } else {
@@ -3005,8 +3016,7 @@ impl SessionActor {
                 let requirement = super::switch_projection::select_native_history(
                     backend,
                     supports_search_tool,
-                    has_searchable_tools,
-                );
+                    has_searchable_tools);
                 stored_native_requirement = Some(requirement);
                 requirement
             };
@@ -3038,14 +3048,6 @@ impl SessionActor {
                     xai_chat_state::NativeHistoryEntry::captured(native_requirement,
                         xai_chat_state::NativeHistoryEntryIntent::OwningPrimary(native_owner_guard.as_ref().ok_or_else(|| crate::sampling::error::local_error("native_history_owner_missing", "native owner guard is missing"))?.token()))
                 }
-            };
-            let effective_tools = if sampling_config.as_ref().is_some_and(|cfg| {
-                cfg.api_backend == xai_grok_sampling_types::ApiBackend::Messages
-                    && cfg.supports_search_tool
-            }) {
-                effective_tools.without_names(&["search_tool", "use_tool"])
-            } else {
-                effective_tools
             };
             let effective_tools = effective_tools
                 .with_history_entry(native_entry.clone())
@@ -3200,7 +3202,7 @@ impl SessionActor {
             if native_requirement == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected {
                 #[cfg(test)]
                 if let Ok(Some(action)) = super::switch_projection::NATIVE_HISTORY_BEFORE_FINALIZE
-                    .try_with(|slot| slot.borrow_mut().take())
+                    .try_with(|slot| slot.borrow_mut().pop_front())
                 {
                     use super::switch_projection::NativeHistoryBeforeFinalize;
                     match action {
@@ -3215,6 +3217,18 @@ impl SessionActor {
                                 .diverge_native_checkpoint_from_disk()
                                 .await;
                         }
+                        NativeHistoryBeforeFinalize::LandTimedOutWrite => {
+                            self.chat_state_handle
+                                .land_timed_out_native_write()
+                                .await
+                                .expect("timed-out native write lands while the authority digest stays set");
+                        }
+                        NativeHistoryBeforeFinalize::AdvanceAgreedGeneration => {
+                            self.chat_state_handle
+                                .advance_agreed_native_generation()
+                                .await
+                                .expect("agreed native generation lands in memory and on disk");
+                        }
                     }
                 }
                 match self.finalize_native_history_primary(request, &mut binding).await {
@@ -3222,17 +3236,18 @@ impl SessionActor {
                     Err(error)
                         if crate::sampling::error::error_code_from_data(&error)
                             == Some("native_history_stale_race")
-                            && stale_history_retries < 2 =>
+                            && stale_history_race_retries < 2 =>
                     {
-                        // The request moved after the seal, or another writer appended.
-                        // Rebuild from the actor's current history. The mode stays stored.
-                        stale_history_retries += 1;
+                        // Another writer appended, or the history boundary moved.
+                        // Rebuild from the actor's current history. Race retries
+                        // do not spend the durable reload budget.
+                        stale_history_race_retries += 1;
                         continue;
                     }
                     Err(error)
                         if crate::sampling::error::error_code_from_data(&error)
                             == Some("native_history_stale_durable")
-                            && stale_history_retries < 2 =>
+                            && stale_history_durable_retries < 2 =>
                     {
                         let reloaded = self
                             .chat_state_handle
@@ -3242,17 +3257,17 @@ impl SessionActor {
                         if !reloaded {
                             return Err(error);
                         }
-                        stale_history_retries += 1;
+                        stale_history_durable_retries += 1;
                         continue;
                     }
                     Err(error) => return Err(error),
                 }
-                stale_history_retries = 0;
+                stale_history_race_retries = 0;
+                stale_history_durable_retries = 0;
                 self.publish_bound_projection(&request, &binding, selected_functions).await;
             }
             if let Err(block) = xai_grok_sampling_types::conversation::local_tool_search_guard::local_tool_search_guard(
                 &request,
-                crate::util::is_xai_api_url(&binding.config.base_url),
             ) {
                 return Err(crate::sampling::error::local_error(
                     "local_tool_search_refused",

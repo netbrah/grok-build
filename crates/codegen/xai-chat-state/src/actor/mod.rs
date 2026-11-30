@@ -528,6 +528,14 @@ impl ChatStateActor {
                 let diverged = self.diverge_native_checkpoint_from_disk();
                 let _ = reply.send(diverged);
             }
+            ChatStateCommand::LandTimedOutNativeWrite { reply } => {
+                let result = self.persist_successor_generation(false).await;
+                let _ = reply.send(result);
+            }
+            ChatStateCommand::AdvanceAgreedNativeGeneration { reply } => {
+                let result = self.persist_successor_generation(true).await;
+                let _ = reply.send(result);
+            }
             ChatStateCommand::SeedNativeWaitingClient { client_id, reply } => {
                 let seeded = self.seed_native_waiting_client(client_id);
                 let _ = reply.send(seeded);
@@ -1033,11 +1041,97 @@ impl ChatStateActor {
         if checkpoint.record.generation == 0 {
             checkpoint.record.generation = 1;
         }
-        checkpoint.authority_digest = None;
+        // The digest stays set. Clearing it hid a late ack: the disk check
+        // was skipped and the turn got a plain StaleHistory.
         let mut bytes = checkpoint.bytes.to_vec();
         bytes.push(0xff);
         checkpoint.bytes = bytes.into();
         true
+    }
+
+    /// Persist one successor generation.
+    /// `install_in_memory` is false for a timed-out write that landed: memory
+    /// and its authority digest stay put. True installs the disk checkpoint
+    /// so memory and disk agree at the new generation.
+    async fn persist_successor_generation(&mut self, install_in_memory: bool) -> Result<(), String> {
+        use crate::persistence::native::{NativeAppendAck, NativeCheckpoint, NativeWrite, digest};
+        let current = self
+            .state
+            .native
+            .checkpoint
+            .clone()
+            .ok_or_else(|| "no native checkpoint".to_owned())?;
+        if current.record.generation == 0 {
+            return Err("checkpoint generation is 0".to_owned());
+        }
+        if current.authority_digest.is_none() {
+            return Err("authority digest is unset; this stimulus must not clear it".to_owned());
+        }
+        let digest_before = current.authority_digest.clone();
+        let bytes_before = current.bytes.clone();
+        let generation_before = current.record.generation;
+        let successor = NativeCheckpoint::successor_generation(&current)
+            .map_err(|reason| format!("successor generation refused: {reason:?}"))?;
+        let expected_generation = successor.record.generation;
+        let expected_digest = digest(&successor.bytes);
+        let write = NativeWrite {
+            previous_generation: generation_before,
+            transaction: format!("late-ack:{expected_generation}"),
+            checkpoint: std::sync::Arc::new(successor),
+        };
+        let ack = self
+            .persistence
+            .persist_native_checkpoint_and_ack(
+                write,
+                crate::persistence::native::NativePendingProtection::default(),
+            )
+            .await
+            .map_err(|_| "native generation persist reply dropped".to_owned())?
+            .map_err(|reason| format!("native generation persist refused: {reason:?}"))?;
+        match ack {
+            NativeAppendAck::Applied {
+                generation,
+                digest: got,
+            } if generation == expected_generation && got == expected_digest => {}
+            other => return Err(format!("unexpected native generation ack: {other:?}")),
+        }
+        if install_in_memory {
+            let installed = self.reload_native_history_from_disk().await.map_err(|reason| {
+                format!("reload after agreed generation failed: {reason:?}")
+            })?;
+            if !installed {
+                return Err("reload after agreed generation found no checkpoint".to_owned());
+            }
+            let checkpoint = self
+                .state
+                .native
+                .checkpoint
+                .as_ref()
+                .ok_or_else(|| "agreed generation dropped the checkpoint".to_owned())?;
+            if checkpoint.record.generation != expected_generation {
+                return Err(format!(
+                    "installed generation {} != {expected_generation}",
+                    checkpoint.record.generation
+                ));
+            }
+            if checkpoint.authority_digest.is_none() {
+                return Err("agreed generation cleared the authority digest".to_owned());
+            }
+            return Ok(());
+        }
+        let still = self
+            .state
+            .native
+            .checkpoint
+            .as_ref()
+            .ok_or_else(|| "timed-out write dropped the checkpoint".to_owned())?;
+        if still.authority_digest != digest_before
+            || still.bytes != bytes_before
+            || still.record.generation != generation_before
+        {
+            return Err("timed-out write mutated the in-memory checkpoint".to_owned());
+        }
+        Ok(())
     }
 
     /// Point the in-memory checkpoint at one waiting client so the native
@@ -1330,8 +1424,11 @@ impl ChatStateActor {
                 )?,
             ),
         };
+        // Disk divergence is checked whenever a generation exists. A digest
+        // left by the previous projection commit must not skip the read:
+        // a native write can land on disk after the actor times out.
         let checkpoint =
-            if checkpoint.record.generation != 0 && checkpoint.authority_digest.is_none() {
+            if checkpoint.record.generation != 0 {
                 let read = tokio::time::timeout(
                     std::time::Duration::from_secs(5),
                     self.persistence.read_native_history(),
