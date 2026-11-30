@@ -260,7 +260,7 @@ fn test_conversation_request_with_tools_to_chat_completion() {
                 "required": ["path"]
             }),
             exposure: ToolExposure::default(),
-        
+
             namespace: None,
         },
         ToolSpec {
@@ -274,7 +274,7 @@ fn test_conversation_request_with_tools_to_chat_completion() {
                 "required": ["command"]
             }),
             exposure: ToolExposure::default(),
-        
+
             namespace: None,
         },
     ];

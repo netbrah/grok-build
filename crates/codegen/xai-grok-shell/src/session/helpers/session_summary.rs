@@ -237,7 +237,7 @@ Just generate the session_title and nothing else"#,
             "additionalProperties": false
         }),
         exposure: ToolExposure::default(),
-    
+
         namespace: None,
     }])
     .with_max_output_tokens(100)

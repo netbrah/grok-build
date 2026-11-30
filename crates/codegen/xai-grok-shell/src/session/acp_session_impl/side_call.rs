@@ -1099,7 +1099,7 @@ pub(super) mod tests {
                 description: Some(description.into()),
                 parameters: schema,
                 exposure: xai_grok_sampling_types::ToolExposure::Deferred,
-            
+
                 namespace: None,
             });
         }

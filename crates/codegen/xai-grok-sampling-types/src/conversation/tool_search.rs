@@ -7397,7 +7397,7 @@ mod tests {
                     "required": ["path"]
                 }),
                 exposure: Default::default(),
-            
+
                 namespace: None,
             }]);
         let body =

@@ -3322,7 +3322,7 @@ mod boot_search_admission_tests {
             description: Some("a tool".to_owned()),
             parameters: serde_json::json!({ "type": "object" }),
             exposure: xai_grok_sampling_types::ToolExposure::default(),
-        
+
             namespace: None,
         }]
     }

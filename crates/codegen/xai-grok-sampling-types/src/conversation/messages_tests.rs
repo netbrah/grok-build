@@ -3125,7 +3125,7 @@ fn hosted_tools_dropped_from_messages_body() {
         description: Some("read a file".into()),
         parameters: serde_json::json!({ "type": "object" }),
         exposure: ToolExposure::default(),
-    
+
         namespace: None,
     };
 
@@ -3743,7 +3743,7 @@ fn mgw_f5_u_red_4_last_tool_carries_the_breakpoint() {
             description: None,
             parameters: serde_json::json!({"type": "object"}),
             exposure: ToolExposure::default(),
-        
+
             namespace: None,
         },
         ToolSpec {
@@ -3751,7 +3751,7 @@ fn mgw_f5_u_red_4_last_tool_carries_the_breakpoint() {
             description: None,
             parameters: serde_json::json!({"type": "object"}),
             exposure: ToolExposure::default(),
-        
+
             namespace: None,
         },
         ToolSpec {
@@ -3759,7 +3759,7 @@ fn mgw_f5_u_red_4_last_tool_carries_the_breakpoint() {
             description: None,
             parameters: serde_json::json!({"type": "object"}),
             exposure: ToolExposure::default(),
-        
+
             namespace: None,
         },
     ];
@@ -4022,7 +4022,7 @@ fn mgw_f1_u_parity_1_default_row_byte_identical() {
             description: None,
             parameters: serde_json::json!({"type": "object"}),
             exposure: ToolExposure::default(),
-        
+
             namespace: None,
         },
         ToolSpec {
@@ -4030,7 +4030,7 @@ fn mgw_f1_u_parity_1_default_row_byte_identical() {
             description: Some("d1".to_owned()),
             parameters: serde_json::json!({"type": "object", "properties": {}}),
             exposure: ToolExposure::default(),
-        
+
             namespace: None,
         },
     ];
@@ -4063,7 +4063,7 @@ fn mgw_f1_u_parity_2_client_then_server_order() {
             description: None,
             parameters: serde_json::json!({"type": "object"}),
             exposure: ToolExposure::default(),
-        
+
             namespace: None,
         },
         ToolSpec {
@@ -4071,7 +4071,7 @@ fn mgw_f1_u_parity_2_client_then_server_order() {
             description: None,
             parameters: serde_json::json!({"type": "object"}),
             exposure: ToolExposure::default(),
-        
+
             namespace: None,
         },
         ToolSpec {
@@ -4079,7 +4079,7 @@ fn mgw_f1_u_parity_2_client_then_server_order() {
             description: None,
             parameters: serde_json::json!({"type": "object"}),
             exposure: ToolExposure::default(),
-        
+
             namespace: None,
         },
     ];
@@ -4133,7 +4133,7 @@ fn mgw_f1_u_parity_3_marker_budget_with_server_members() {
             description: None,
             parameters: serde_json::json!({"type": "object"}),
             exposure: ToolExposure::default(),
-        
+
             namespace: None,
         },
         ToolSpec {
@@ -4141,7 +4141,7 @@ fn mgw_f1_u_parity_3_marker_budget_with_server_members() {
             description: None,
             parameters: serde_json::json!({"type": "object"}),
             exposure: ToolExposure::default(),
-        
+
             namespace: None,
         },
         ToolSpec {
@@ -4149,7 +4149,7 @@ fn mgw_f1_u_parity_3_marker_budget_with_server_members() {
             description: None,
             parameters: serde_json::json!({"type": "object"}),
             exposure: ToolExposure::default(),
-        
+
             namespace: None,
         },
     ];
@@ -6642,7 +6642,7 @@ fn k0_no_plan_requests() -> Vec<(&'static str, k0_types::ConversationRequest)> {
                 description: Some(format!("{name} description")),
                 parameters: json!({"type": "object", "properties": {"query": {"type": "string"}}}),
                 exposure: k0_types::ToolExposure::default(),
-            
+
                 namespace: None,
             })
             .collect();
@@ -7384,7 +7384,7 @@ fn k2_messages_fixture(call: serde_json::Value, result: serde_json::Value) -> K2
         description: Some("Exact native backing".into()),
         parameters: json!({"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}),
         exposure: ToolExposure::Deferred,
-    
+
         namespace: None,
     }];
     let schema_bytes: std::sync::Arc<[u8]> =

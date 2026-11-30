@@ -1898,7 +1898,7 @@ async fn build_request_with_tool_definitions() {
         description: Some("Read a file".to_string()),
         parameters: serde_json::json!({"type": "object"}),
         exposure: ToolExposure::default(),
-    
+
         namespace: None,
     }];
 
@@ -5074,7 +5074,7 @@ async fn prefix_stable_after_tool_schema_change() {
         description: Some("Read a file".to_string()),
         parameters: serde_json::json!({"type": "object"}),
         exposure: ToolExposure::default(),
-    
+
         namespace: None,
     }];
 
@@ -5095,7 +5095,7 @@ async fn prefix_stable_after_tool_schema_change() {
             description: Some("Read a file".to_string()),
             parameters: serde_json::json!({"type": "object"}),
             exposure: ToolExposure::default(),
-        
+
             namespace: None,
         },
         ToolSpec {
@@ -5103,7 +5103,7 @@ async fn prefix_stable_after_tool_schema_change() {
             description: Some("Edit a file".to_string()),
             parameters: serde_json::json!({"type": "object"}),
             exposure: ToolExposure::default(),
-        
+
             namespace: None,
         },
     ];
@@ -6295,7 +6295,7 @@ fn one_tool(name: &str) -> Vec<xai_grok_sampling_types::ToolSpec> {
         description: Some("a tool".to_owned()),
         parameters: serde_json::json!({"type": "object"}),
         exposure: xai_grok_sampling_types::ToolExposure::default(),
-    
+
         namespace: None,
     }]
 }
@@ -7524,7 +7524,7 @@ fn bound_candidate_specs() -> (
                 "additionalProperties": false,
             }),
             exposure: ToolExposure::Immediate,
-        
+
             namespace: None,
         },
         ToolSpec {
@@ -7537,7 +7537,7 @@ fn bound_candidate_specs() -> (
                 "additionalProperties": false,
             }),
             exposure: ToolExposure::Immediate,
-        
+
             namespace: None,
         },
     ];
@@ -9458,7 +9458,7 @@ fn u3_specs_and_inputs() -> (
             description: Some(description.into()),
             parameters,
             exposure: xai_grok_sampling_types::ToolExposure::Immediate,
-        
+
             namespace: None,
         },
     )

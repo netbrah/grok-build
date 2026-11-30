@@ -4633,7 +4633,7 @@ mod binding_tests {
             description: Some("stub MCP tool".into()),
             parameters: schema,
             exposure: ToolExposure::Immediate,
-        
+
             namespace: None,
         }];
         let (prepared, _) = actor.prepare_native_tool_candidates_timed().await;

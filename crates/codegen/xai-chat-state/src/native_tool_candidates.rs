@@ -552,7 +552,7 @@ mod tests {
                     "additionalProperties": false,
                 }),
                 exposure: ToolExposure::Immediate,
-            
+
                 namespace: None,
             },
             ToolSpec {
@@ -565,7 +565,7 @@ mod tests {
                     "additionalProperties": false,
                 }),
                 exposure: ToolExposure::Deferred,
-            
+
                 namespace: None,
             },
         ];
@@ -580,7 +580,7 @@ mod tests {
                     "additionalProperties": false,
                 }),
                 exposure: ToolExposure::Immediate,
-            
+
                 namespace: None,
             },
             ToolSpec {
@@ -593,7 +593,7 @@ mod tests {
                     "additionalProperties": false,
                 }),
                 exposure: ToolExposure::Immediate,
-            
+
                 namespace: None,
             },
         ];
@@ -714,7 +714,7 @@ mod tests {
                 "additionalProperties": false,
             }),
             exposure: ToolExposure::Immediate,
-        
+
             namespace: None,
         };
         let filtered = candidates(&builtins, &mcp).map_specs(|mut specs| {
@@ -745,7 +745,7 @@ mod tests {
                 "additionalProperties": false,
             }),
             exposure: ToolExposure::Immediate,
-        
+
             namespace: None,
         };
         let reused_name = filtered.map_specs(|mut specs| {

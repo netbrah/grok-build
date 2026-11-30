@@ -1458,7 +1458,7 @@ async fn new_outer_request_uses_new_installed_row() {
                 description: Some("inherited prepared reader".into()),
                 parameters: serde_json::json!({"type": "object", "properties": {"path": {"type": "string"}}}),
                 exposure: ToolExposure::Deferred,
-            
+
                 namespace: None,
             }];
             register_native_fixture(&actor, "read_file", ToolNamespace::GrokBuild,
@@ -3022,7 +3022,7 @@ async fn rebuilt_children_retain_only_surviving_mcp_candidates() {
                     description: Some("Non-MCP append after child filtering".into()),
                     parameters: serde_json::json!({"type":"object","properties":{"accepted":{"type":"boolean"}},"required":["accepted"],"additionalProperties":false}),
                     exposure: ToolExposure::Immediate,
-                
+
                     namespace: None,
                 };
                 let replaced = projected.map_specs(|mut specs| {
@@ -4787,7 +4787,7 @@ fn parent_bridge_companion_preserves_filtered_coordinates() {
                         description: None,
                         parameters: serde_json::json!({"type":"object"}),
                         exposure: ToolExposure::Immediate,
-                    
+
                         namespace: None,
                     }]),
                     None,
@@ -5491,7 +5491,7 @@ async fn responses_fork_projection_uses_parent_provenance() {
                 name: "send_message".into(), description: Some("Negative admission control".into()),
                 parameters: serde_json::json!({"type":"object","properties":{"message":{"type":"string"}},"required":["message"]}),
                 exposure: ToolExposure::Deferred,
-            
+
                 namespace: None,
             });
             for (backend, flag) in [(ApiBackend::Responses, true), (ApiBackend::Responses, false), (ApiBackend::Messages, true), (ApiBackend::ChatCompletions, true)] {

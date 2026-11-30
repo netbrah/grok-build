@@ -57,7 +57,7 @@ fn function_call_namespace_survives_capture_storage_and_replay() {
                 description: None,
                 parameters: serde_json::json!({"type": "object"}),
                 exposure: ToolExposure::Immediate,
-            
+
                 namespace: None,
             });
         }
@@ -125,7 +125,7 @@ fn function_call_namespace_is_wire_specific_without_rewriting_switch_history() {
             description: None,
             parameters: serde_json::json!({"type": "object"}),
             exposure: ToolExposure::Immediate,
-        
+
             namespace: None,
         }]);
     let messages = serde_json::to_value(build_messages_request(&request)).unwrap();
@@ -193,7 +193,7 @@ fn function_tool_colliding_with_hosted_web_search_is_dropped() {
                 description: Some("local web search".to_string()),
                 parameters: serde_json::json!({"type": "object"}),
                 exposure: ToolExposure::default(),
-            
+
                 namespace: None,
             },
             ToolSpec {
@@ -201,7 +201,7 @@ fn function_tool_colliding_with_hosted_web_search_is_dropped() {
                 description: None,
                 parameters: serde_json::json!({"type": "object"}),
                 exposure: ToolExposure::default(),
-            
+
                 namespace: None,
             },
         ]);
@@ -247,7 +247,7 @@ fn function_tool_colliding_with_hosted_x_search_is_dropped() {
                 description: None,
                 parameters: serde_json::json!({"type": "object"}),
                 exposure: ToolExposure::default(),
-            
+
                 namespace: None,
             },
         ]);
@@ -343,7 +343,7 @@ fn function_web_search_kept_when_no_hosted_tools() {
             description: None,
             parameters: serde_json::json!({"type": "object"}),
             exposure: ToolExposure::default(),
-        
+
             namespace: None,
         },
     ]);
@@ -2038,7 +2038,7 @@ fn test_conversation_request_with_tools_to_responses_api() {
             }
         }),
         exposure: ToolExposure::default(),
-    
+
         namespace: None,
     }];
 
@@ -4718,7 +4718,7 @@ fn deferred_lowering_request(admission: Option<SearchAdmission>) -> Conversation
                 description: None,
                 parameters: serde_json::json!({"type": "object"}),
                 exposure: ToolExposure::Immediate,
-            
+
                 namespace: None,
             },
             ToolSpec {
@@ -4726,7 +4726,7 @@ fn deferred_lowering_request(admission: Option<SearchAdmission>) -> Conversation
                 description: Some("Deploy the server".to_string()),
                 parameters: serde_json::json!({"type": "object"}),
                 exposure: ToolExposure::Deferred,
-            
+
                 namespace: None,
             },
         ]);
@@ -4795,7 +4795,7 @@ fn admitted_route_without_deferred_tools_moves_no_byte() {
                 description: None,
                 parameters: serde_json::json!({"type": "object"}),
                 exposure: ToolExposure::default(),
-            
+
                 namespace: None,
             },
         ]);

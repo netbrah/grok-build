@@ -7148,7 +7148,7 @@ mod tests {
                 name: "lookup".into(), description: Some("Offline lookup".into()),
                 parameters: serde_json::json!({"type":"object","properties":{"query":{"type":"string"}}}),
                 exposure: Default::default(),
-            
+
                 namespace: None,
             }]);
             let mut prepared = k1_prepare(&client, ordinary, &endpoint, streaming);
@@ -7205,7 +7205,7 @@ mod tests {
                         description: None,
                         parameters: serde_json::json!({"type":"object","properties":{}}),
                         exposure: Default::default(),
-                    
+
                         namespace: None,
                     }),
                     "schema" => {
@@ -7576,7 +7576,7 @@ mod tests {
                     name: name.into(), description: Some(format!("{name} description")),
                     parameters: json!({"type": "object", "properties": {"query": {"type": "string"}}}),
                     exposure: k0_types::ToolExposure::default(),
-                
+
                     namespace: None,
                 }).collect();
             let mut request = ConversationRequest::from_items(items).with_tools(tools);
@@ -8434,7 +8434,7 @@ mod tests {
             description: Some("Fixed local test tool".to_owned()),
             parameters: serde_json::json!({"type":"object","properties":{"key":{"type":"string"}},"required":["key"],"additionalProperties":false}),
             exposure: xai_grok_sampling_types::ToolExposure::default(),
-        
+
             namespace: None,
         }];
         if path == V3n5Path::RemoteV2 {
@@ -9224,7 +9224,7 @@ mod tests {
                 description: None,
                 parameters: serde_json::json!({"type": "object"}),
                 exposure: xai_grok_sampling_types::ToolExposure::Deferred,
-            
+
                 namespace: None,
             }],
         );
@@ -9374,7 +9374,7 @@ mod tests {
                 description: Some("Read a file".to_owned()),
                 parameters: serde_json::json!({"type": "object"}),
                 exposure: xai_grok_sampling_types::ToolExposure::default(),
-            
+
                 namespace: None,
             }],
             hosted_tools: vec![xai_grok_sampling_types::HostedTool::WebSearch { options: None }],
@@ -9637,7 +9637,7 @@ mod tests {
             description: Some("local".to_owned()),
             parameters: serde_json::json!({"type": "object"}),
             exposure: xai_grok_sampling_types::ToolExposure::Deferred,
-        
+
             namespace: None,
         }];
         request.hosted_tools = vec![xai_grok_sampling_types::HostedTool::WebSearch { options: None }];

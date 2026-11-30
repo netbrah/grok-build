@@ -585,7 +585,7 @@ fn subagent_tool_filter_removes_ask_user_question() {
                 description: None,
                 parameters: serde_json::json!({}),
                 exposure: ToolExposure::default(),
-            
+
                 namespace: None,
             },
             xai_grok_sampling_types::ToolSpec {
@@ -593,7 +593,7 @@ fn subagent_tool_filter_removes_ask_user_question() {
                 description: None,
                 parameters: serde_json::json!({}),
                 exposure: ToolExposure::default(),
-            
+
                 namespace: None,
             },
         ];
@@ -609,7 +609,7 @@ fn inherited_child_toolset_cannot_reintroduce_workflow() {
                 description: None,
                 parameters: serde_json::json!({}),
                 exposure: ToolExposure::default(),
-            
+
                 namespace: None,
             },
             xai_grok_sampling_types::ToolSpec {
@@ -617,7 +617,7 @@ fn inherited_child_toolset_cannot_reintroduce_workflow() {
                 description: None,
                 parameters: serde_json::json!({}),
                 exposure: ToolExposure::default(),
-            
+
                 namespace: None,
             },
             xai_grok_sampling_types::ToolSpec {
@@ -625,7 +625,7 @@ fn inherited_child_toolset_cannot_reintroduce_workflow() {
                 description: None,
                 parameters: serde_json::json!({}),
                 exposure: ToolExposure::default(),
-            
+
                 namespace: None,
             },
             xai_grok_sampling_types::ToolSpec {
@@ -633,7 +633,7 @@ fn inherited_child_toolset_cannot_reintroduce_workflow() {
                 description: None,
                 parameters: serde_json::json!({}),
                 exposure: ToolExposure::default(),
-            
+
                 namespace: None,
             },
         ];
