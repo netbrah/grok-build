@@ -302,18 +302,23 @@ impl SessionActor {
             };
             let route =
                 target_route_from_row(&sampling_config, row_supports_search_tool, &declared_tools);
-            self.apply_switch_projection(
-                &sampling_config.model,
-                target_pin,
-                &route,
-                native_requirement,
-            )
-            .await;
+            let outcome = self
+                .apply_switch_projection(
+                    &sampling_config.model,
+                    target_pin,
+                    &route,
+                    native_requirement,
+                )
+                .await;
             // The idle projection already ran. Drop a marker left by an earlier
-            // mid-turn switch so the next send does not project a second time.
-            // A same-model switch (resume onto the persisted target) does not
-            // reach this arm and must leave a pending marker in place (h1 p4).
-            self.clear_pending_switch_projection();
+            // mid-turn switch when this projection settled, so the next send does
+            // not project a second time. Applied, NoMatch, and a native Ok settle.
+            // WriteFailed, ActorUnavailable, and a native Err leave the marker
+            // armed. A same-model switch (resume onto the persisted target) does
+            // not reach this arm and must leave a pending marker in place (h1 p4).
+            if outcome.clears_pending_marker() {
+                self.clear_pending_switch_projection();
+            }
         }
         Ok(model_id)
     }

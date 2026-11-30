@@ -1,6 +1,8 @@
 //! h1 (np-fix-h1-project): project stored history on the first request build
 //! after a mid-turn model switch. p1–p4 are apex `HANDOFF-apex-harness.md:416-421`;
 //! p5 is `:459-462`. p3 is the idle-switch pin (exactly one projection).
+//! p6 and p7 are addendum 10 gap A (`:1030-1033@9bdd34e`): the pending marker
+//! stays armed on `ActorUnavailable` and `WriteFailed`.
 
 use std::sync::Arc;
 
@@ -12,8 +14,9 @@ use super::support::{
     test_model_switch,
 };
 use super::switch_projection::{
-    self, forget_in_memory_pending_switch_projection, reset_switch_projection_calls_for_test,
-    set_pending_switch_projection_dir_for_test, switch_projection_calls_for_test,
+    self, clear_stubbed_chat_state_switch_outcome, forget_in_memory_pending_switch_projection,
+    reset_switch_projection_calls_for_test, set_pending_switch_projection_dir_for_test,
+    stub_next_chat_state_switch_outcome, switch_projection_calls_for_test,
 };
 
 const G1: &str = "gemini-3.5-flash";
@@ -24,12 +27,22 @@ const P1_CIPHERTEXT: &str = "h1-p1-g1-ciphertext";
 const P2_CIPHERTEXT: &str = "h1-p2-claude-encrypted-content";
 const P4_CIPHERTEXT: &str = "h1-p4-g1-ciphertext";
 const P5_CIPHERTEXT: &str = "h1-p5-ownerless-signature";
+const P6_CIPHERTEXT: &str = "h1-p6-g1-ciphertext";
+const P7_CIPHERTEXT: &str = "h1-p7-g1-ciphertext";
 
 struct MarkerDirGuard;
 
 impl Drop for MarkerDirGuard {
     fn drop(&mut self) {
         set_pending_switch_projection_dir_for_test(None);
+    }
+}
+
+struct OutcomeStubGuard;
+
+impl Drop for OutcomeStubGuard {
+    fn drop(&mut self) {
+        clear_stubbed_chat_state_switch_outcome();
     }
 }
 
@@ -356,6 +369,128 @@ async fn h1_switch_projection_p5_ownerless_signed_reasoning_drops_on_mid_turn_se
                 !messages_body(&request).contains(P5_CIPHERTEXT),
                 "the messages wire drops the owner-None signature"
             );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pending_marker_survives_actor_unavailable() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let _clear_stub = OutcomeStubGuard;
+            reset_switch_projection_calls_for_test();
+            let (manager, _tmp) = manager_for(&[G1, C1]);
+            let actor = actor_on_row(G1, manager).await;
+            seed(&actor, history_owned(P6_CIPHERTEXT, G1)).await;
+            arm_turn(&actor).await;
+            switch_to(&actor, C1, ApiBackend::Messages).await;
+            assert!(
+                has_ciphertext(&stored(&actor).await, P6_CIPHERTEXT),
+                "a mid-turn switch must not project at switch time"
+            );
+            assert!(actor.pending_switch_projection.get());
+            stub_next_chat_state_switch_outcome(xai_chat_state::StripOutcome::ActorUnavailable);
+            let leaked = next_send(&actor).await;
+            assert!(
+                has_ciphertext(&leaked.items, P6_CIPHERTEXT),
+                "ActorUnavailable projects nothing"
+            );
+            assert!(
+                has_ciphertext(&stored(&actor).await, P6_CIPHERTEXT),
+                "ActorUnavailable leaves the store unprojected"
+            );
+            assert!(
+                actor.pending_switch_projection.get(),
+                "ActorUnavailable must leave the pending marker armed"
+            );
+            assert_eq!(switch_projection_calls_for_test(), 1);
+            let request = next_send(&actor).await;
+            assert!(
+                !has_ciphertext(&request.items, P6_CIPHERTEXT),
+                "the next build projects after ActorUnavailable"
+            );
+            assert!(!has_ciphertext(&stored(&actor).await, P6_CIPHERTEXT));
+            assert!(!messages_body(&request).contains(P6_CIPHERTEXT));
+            assert!(!actor.pending_switch_projection.get());
+            assert_eq!(switch_projection_calls_for_test(), 2);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pending_marker_survives_write_failed() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let _clear_stub = OutcomeStubGuard;
+            reset_switch_projection_calls_for_test();
+            let marker_dir = tempfile::tempdir().expect("marker dir");
+            set_pending_switch_projection_dir_for_test(Some(marker_dir.path().to_path_buf()));
+            let _guard = MarkerDirGuard;
+            let marker = marker_dir
+                .path()
+                .join(switch_projection::PENDING_SWITCH_PROJECTION_FILE);
+
+            let (manager_a, _tmp_a) = manager_for(&[G1, C1]);
+            let actor_a = actor_on_row(G1, manager_a).await;
+            seed(&actor_a, history_owned(P7_CIPHERTEXT, G1)).await;
+            arm_turn(&actor_a).await;
+            switch_to(&actor_a, C1, ApiBackend::Messages).await;
+            assert!(
+                marker.is_file(),
+                "the pending marker must be on disk before the failed projection"
+            );
+            let saved = stored(&actor_a).await;
+            assert!(has_ciphertext(&saved, P7_CIPHERTEXT));
+            stub_next_chat_state_switch_outcome(xai_chat_state::StripOutcome::WriteFailed {
+                stripped: 1,
+            });
+            let failed = next_send(&actor_a).await;
+            assert!(
+                has_ciphertext(&failed.items, P7_CIPHERTEXT),
+                "WriteFailed does not project this build"
+            );
+            assert!(
+                marker.is_file(),
+                "WriteFailed must leave the pending marker on disk"
+            );
+            assert!(
+                actor_a.pending_switch_projection.get(),
+                "WriteFailed must leave the in-memory marker armed"
+            );
+            forget_in_memory_pending_switch_projection(&actor_a);
+            drop(actor_a);
+            reset_switch_projection_calls_for_test();
+
+            let (manager_b, _tmp_b) = manager_for(&[G1, C1]);
+            let actor_b = actor_on_row(C1, manager_b).await;
+            actor_b.chat_state_handle.replace_conversation(saved);
+            let resumed_model = actor_b
+                .chat_state_handle
+                .get_sampling_config()
+                .await
+                .expect("resumed row")
+                .model;
+            assert_eq!(resumed_model, C1);
+            switch_to(&actor_b, C1, ApiBackend::Messages).await;
+            assert_eq!(
+                switch_projection_calls_for_test(),
+                0,
+                "resume onto the persisted target must not project"
+            );
+            assert!(
+                marker.is_file(),
+                "resume must leave the marker WriteFailed kept"
+            );
+            assert!(has_ciphertext(&stored(&actor_b).await, P7_CIPHERTEXT));
+            let request = next_send(&actor_b).await;
+            assert_eq!(switch_projection_calls_for_test(), 1);
+            assert!(
+                !has_ciphertext(&request.items, P7_CIPHERTEXT),
+                "the resume send projects after WriteFailed"
+            );
+            assert!(!has_ciphertext(&stored(&actor_b).await, P7_CIPHERTEXT));
+            assert!(!messages_body(&request).contains(P7_CIPHERTEXT));
+            assert!(!marker.is_file(), "the settled projection clears the marker");
         })
         .await;
 }

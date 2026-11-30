@@ -15,7 +15,9 @@
 use std::path::PathBuf;
 
 use xai_chat_state::StripOutcome;
-use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
+use xai_grok_sampling_types::conversation::native_search_history::{
+    NativeHistoryRequirement, NativeUnavailable,
+};
 use xai_grok_sampling_types::conversation::projection::TargetRoute;
 
 use crate::session::acp_session::SessionActor;
@@ -35,6 +37,11 @@ pub(crate) const PENDING_SWITCH_PROJECTION_FILE: &str = "pending_switch_projecti
 thread_local! {
     static PENDING_PROJECTION_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
     static SWITCH_PROJECTION_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    // One-shot chat-state outcome. p6 and p7 install ActorUnavailable or
+    // WriteFailed so the production clear sees that result. The real projector
+    // is not called for that one attempt.
+    static NEXT_CHAT_STATE_SWITCH_OUTCOME: std::cell::RefCell<Option<StripOutcome>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -50,6 +57,43 @@ pub(crate) fn reset_switch_projection_calls_for_test() {
 #[cfg(test)]
 pub(crate) fn switch_projection_calls_for_test() -> u32 {
     SWITCH_PROJECTION_CALLS.with(|calls| calls.get())
+}
+
+/// Install the outcome the next chat-state `apply_switch_projection` returns.
+/// Consumed once. Named seam for p6 (`ActorUnavailable`) and p7 (`WriteFailed`).
+#[cfg(test)]
+pub(crate) fn stub_next_chat_state_switch_outcome(outcome: StripOutcome) {
+    NEXT_CHAT_STATE_SWITCH_OUTCOME.with(|slot| *slot.borrow_mut() = Some(outcome));
+}
+
+#[cfg(test)]
+pub(crate) fn clear_stubbed_chat_state_switch_outcome() {
+    NEXT_CHAT_STATE_SWITCH_OUTCOME.with(|slot| *slot.borrow_mut() = None);
+}
+
+#[cfg(test)]
+fn take_stubbed_chat_state_switch_outcome() -> Option<StripOutcome> {
+    NEXT_CHAT_STATE_SWITCH_OUTCOME.with(|slot| slot.borrow_mut().take())
+}
+
+/// Chat-state [`StripOutcome`], or the native arm's [`Result`].
+///
+/// A pending marker clears only when this settled: `Applied`, `NoMatch`, or a
+/// native `Ok`. `WriteFailed`, `ActorUnavailable`, and a native `Err` leave it armed.
+pub(crate) enum SwitchProjectionOutcome {
+    Stored(StripOutcome),
+    Native(Result<bool, NativeUnavailable>),
+}
+
+impl SwitchProjectionOutcome {
+    pub(crate) fn clears_pending_marker(&self) -> bool {
+        match self {
+            Self::Stored(StripOutcome::Applied { .. } | StripOutcome::NoMatch)
+            | Self::Native(Ok(_)) => true,
+            Self::Stored(StripOutcome::WriteFailed { .. } | StripOutcome::ActorUnavailable)
+            | Self::Native(Err(_)) => false,
+        }
+    }
 }
 
 /// Clear one actor's in-memory flag. p4 calls this before drop to model process
@@ -173,26 +217,42 @@ impl SessionActor {
         target_pin: Option<&str>,
         route: &TargetRoute,
         requirement: NativeHistoryRequirement,
-    ) {
+    ) -> SwitchProjectionOutcome {
         #[cfg(test)]
         SWITCH_PROJECTION_CALLS.with(|calls| calls.set(calls.get().saturating_add(1)));
         if requirement == NativeHistoryRequirement::Selected {
             let result = self
                 .apply_native_switch_projection(target_model, target_pin, route)
                 .await;
+            let outcome_label = match &result {
+                Ok(true) => "applied",
+                Ok(false) => "no_match",
+                Err(_) => "refused",
+            };
             xai_grok_telemetry::unified_log::warn(
                 "shell.turn.native_switch_projection",
                 Some(self.session_info.id.0.as_ref()),
-                Some(
-                    serde_json::json!({"model_id":target_model,"outcome":match result { Ok(true) => "applied", Ok(false) => "no_match", Err(_) => "refused" }}),
-                ),
+                Some(serde_json::json!({"model_id":target_model,"outcome":outcome_label})),
             );
-            return;
+            return SwitchProjectionOutcome::Native(result);
         }
-        let outcome = self
-            .chat_state_handle
-            .project_switch_history(target_model, target_pin, route)
-            .await;
+        let stubbed = {
+            #[cfg(test)]
+            {
+                take_stubbed_chat_state_switch_outcome()
+            }
+            #[cfg(not(test))]
+            {
+                None::<StripOutcome>
+            }
+        };
+        let outcome = if let Some(stubbed) = stubbed {
+            stubbed
+        } else {
+            self.chat_state_handle
+                .project_switch_history(target_model, target_pin, route)
+                .await
+        };
         let (outcome_label, changed) = match outcome {
             StripOutcome::Applied { stripped } => ("applied", stripped),
             StripOutcome::NoMatch => ("no_match", 0),
@@ -208,6 +268,7 @@ impl SessionActor {
                 "changed": changed,
             })),
         );
+        SwitchProjectionOutcome::Stored(outcome)
     }
 
     /// The gate at `model_switch.rs` declined a real model-id change only
@@ -250,10 +311,12 @@ impl SessionActor {
     }
 
     /// First request build after a mid-turn switch. Recomputes the projection
-    /// inputs from the installed row, projects, then clears the marker. A missing
-    /// sampling config leaves the marker armed so a later build retries. Clearing
-    /// happens after `apply_switch_projection` returns, so a crash during the
-    /// projection retries; a second apply is `NoMatch`.
+    /// inputs from the installed row, projects, then clears the marker only when
+    /// that projection settled (`Applied`, `NoMatch`, or a native `Ok`).
+    /// `WriteFailed`, `ActorUnavailable`, a native `Err`, and a missing sampling
+    /// config leave the marker armed so a later build retries. Clearing happens
+    /// after `apply_switch_projection` returns, so a crash during the projection
+    /// retries; a second apply of an already-projected store is `NoMatch`.
     pub(super) async fn project_pending_switch_if_armed(&self) {
         if !self.pending_switch_projection_armed() {
             return;
@@ -290,14 +353,22 @@ impl SessionActor {
             row_supports_search_tool,
             &declared_tools,
         );
-        self.apply_switch_projection(
-            &config.model,
-            target_pin.as_deref(),
-            &route,
-            select_native_history(),
-        )
-        .await;
-        self.clear_pending_switch_projection();
+        let outcome = self
+            .apply_switch_projection(
+                &config.model,
+                target_pin.as_deref(),
+                &route,
+                select_native_history(),
+            )
+            .await;
+        if outcome.clears_pending_marker() {
+            self.clear_pending_switch_projection();
+        } else {
+            tracing::warn!(
+                session_id = %self.session_info.id.0,
+                "pending switch projection left armed: projection did not persist"
+            );
+        }
     }
 }
 
