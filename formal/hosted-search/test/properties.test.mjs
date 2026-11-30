@@ -48,6 +48,7 @@ test('u3: replay strips created_by, keeps pairing and namespace, no client answe
 });
 const u3Mut = {
   replay_created_by: 'U3.ReplayStripsResponseOnly',
+  strip_discovery_only: 'U3.ReplayStripsResponseOnly',
   drop_namespace_ingest: 'U3.NamespaceKept',
   drop_namespace_replay: 'U3.NamespaceKept',
   drop_output_ingest: 'U3.PairingKept',

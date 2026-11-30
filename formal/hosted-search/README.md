@@ -33,15 +33,15 @@ The reference model is not the Rust code. Once a unit lands, its contracts run o
 | `U2.ServerBare`, `U2.ExactlyOneDeclaration` | Unit 2: "emit the bare `{"type":"tool_search"}`". With `description`/`parameters`, the live request returns 400 (brief :18) | `m6`, `m12`, fc `server_with_params`, `double_declaration` |
 | `U2.DeferLoadingKept` | Unit 2: "keep `defer_loading` on deferred tools" | `m7`, fc `drop_defer_loading` |
 | `U2.ByteIdentical`, `U2.OnlyDeclarationDiffers` | Unit 2: "`client` and `off` must stay byte-identical" | `m8`, fc `client_changed` |
-| `ReplayStripsResponseOnly` / `U3.ReplayStripsResponseOnly` | Unit 3: "replay them verbatim minus `created_by`" (live 400 #1, brief :20) | `replay_created_by`, `m1` |
-| `NamespaceKept` / `U3.NamespaceKept` | Unit 3: "keep `namespace` on the following `function_call`" (live 400 #2, brief :21; F7) | `drop_namespace_ingest`, `drop_namespace_replay`, `m2` |
+| `ReplayStripsResponseOnly` / `U3.ReplayStripsResponseOnly` | Unit 3: "replay them verbatim minus `created_by`" (live 400 #1, brief :20). It covers every item: `created_by` also returns 400 on `tool_search_output` and `function_call` (harness-lab `swarm/hosted-search-impl/HANDOFF-oai-harness.md:32-36@0382e12`) | `replay_created_by`, `strip_discovery_only`, `m1`, `m13` |
+| `NamespaceKept` / `U3.NamespaceKept` | Unit 3: "keep `namespace` on the following `function_call`" (live 400 #2, brief :21; F7). The provider model returns `400ns` only while the loading output is in the request (`HANDOFF-oai-harness.md:42-44@0382e12`) | `drop_namespace_ingest`, `drop_namespace_replay`, `m2` |
 | `PairingKept` / `U3.PairingKept` | Unit 3: "keep pairing intact". A null `call_id` pairs by position, call then output, from the same response. Each function_call has exactly one output after it, and the discovery that loaded it comes first | `drop_output_ingest`, `skip_server_replay`, `reorder_replay`, `m3`, `m4`, `m11` |
 | `NoClientAnswerForServer` | Unit 3: "no client answer for server items" | `client_answer`, `m5` |
 | `NoLive400` | composite: no replay hits either measured 400 | `replay_created_by` → `400cb`, `drop_namespace_*` → `400ns` |
 | `NoMixedSend` / `U4.NoMixedSend` | Unit 4: "on a wire switch, project them away … the same way other hosted items are", both directions | `project_one_direction`, `today_no_arm`, `m9`, `m10` |
 | `SurvivesCompaction` / `U4.SurvivesCompaction` | Unit 4: "hosted items must survive F10's compaction path" | `compact_drops_hosted` |
 | `PairingKept` (u4: on history and on sends) | Units 3 and 4: pairing through projection and compaction | `project_half_pair`, `project_drops_call_keeps_output`, `cut_anywhere` |
-| `NamespaceBacked` (**open, not a clause**) | after R→M→R, a namespaced `function_call` has lost the `tool_search_output` that loaded it. The brief is silent | expected violated: `MC_u4_q_NamespaceBacked` |
+| `NamespaceBacked` (**open, not a clause**) | after R→M→R, a namespaced `function_call` has lost the `tool_search_output` that loaded it. The brief is silent. Measured so far: dropping the namespace together with the search items returns 200, and a wrong namespace value returns 200 (`HANDOFF-oai-harness.md:43-44@0382e12`). Keeping the namespace with no search items is not measured | expected violated: `MC_u4_q_NamespaceBacked` |
 
 ## Modelling choices to confirm
 
