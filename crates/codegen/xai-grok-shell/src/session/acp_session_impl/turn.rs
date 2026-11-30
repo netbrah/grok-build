@@ -2798,6 +2798,35 @@ impl SessionActor {
         result
     }
 
+    /// Project a deferred mid-turn switch, then build the bound request.
+    /// The consume and `build_request_with_binding` stay in this one production
+    /// function. Send-path tests call it; they do not project on their own.
+    pub(super) async fn build_turn_request_with_binding(
+        &self,
+        tool_candidates: xai_chat_state::NativeToolCandidates,
+        memory_reminder: Option<String>,
+        persist_memory_reminder: bool,
+        trace: Option<Box<dyn crate::sampling::TraceContext>>,
+        conv_id: String,
+        req_id: String,
+    ) -> Option<(
+        xai_grok_sampling_types::ConversationRequest,
+        xai_chat_state::RequestTransportBinding,
+    )> {
+        // h1: project a mid-turn switch before this build reads history.
+        self.project_pending_switch_if_armed().await;
+        self.chat_state_handle
+            .build_request_with_binding(
+                tool_candidates,
+                memory_reminder,
+                persist_memory_reminder,
+                trace,
+                conv_id,
+                req_id,
+            )
+            .await
+    }
+
     async fn process_conversation_turn_inner_with_native_preparer(
         self: &Arc<Self>,
         req_id: &str,
@@ -3192,8 +3221,7 @@ impl SessionActor {
                     item_count = tracing::field::Empty,
                 ));
             let (request, mut binding) = self
-                .chat_state_handle
-                .build_request_with_binding(
+                .build_turn_request_with_binding(
                     effective_tools,
                     memory_reminder,
                     self.memory.is_enabled(),

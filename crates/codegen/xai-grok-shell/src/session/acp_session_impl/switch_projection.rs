@@ -12,11 +12,123 @@
 //! - Silent: no user notification — the switch is user-initiated and the TUI
 //!   already shows the model line change.
 
+use std::path::PathBuf;
+
 use xai_chat_state::StripOutcome;
-use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
+use xai_grok_sampling_types::conversation::native_search_history::{
+    NativeHistoryRequirement, NativeUnavailable,
+};
 use xai_grok_sampling_types::conversation::projection::TargetRoute;
 
 use crate::session::acp_session::SessionActor;
+
+/// Presence file for a projection deferred by a mid-turn switch (h1, p4).
+///
+/// The bytes are a presence bit (`1`). The target model, pin, route, and native
+/// requirement are recomputed from the installed sampling-config row when the
+/// marker is consumed, so a later mid-turn switch overwrites the row and this
+/// one marker still projects to the latest target only.
+pub(crate) const PENDING_SWITCH_PROJECTION_FILE: &str = "pending_switch_projection";
+
+// Tests that do not set this stay memory-only. Writing `session_dir` from a
+// test actor would create `test-actor` under the user's grok home, and every
+// parallel test shares that session id.
+#[cfg(test)]
+thread_local! {
+    static PENDING_PROJECTION_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    static SWITCH_PROJECTION_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    // One-shot chat-state outcome. p6 and p7 install ActorUnavailable or
+    // WriteFailed so the production clear sees that result. ActorUnavailable
+    // skips the projector; WriteFailed runs it first, as production does.
+    static NEXT_CHAT_STATE_SWITCH_OUTCOME: std::cell::RefCell<Option<StripOutcome>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_pending_switch_projection_dir_for_test(dir: Option<PathBuf>) {
+    PENDING_PROJECTION_DIR.with(|slot| *slot.borrow_mut() = dir);
+}
+
+#[cfg(test)]
+pub(crate) fn reset_switch_projection_calls_for_test() {
+    SWITCH_PROJECTION_CALLS.with(|calls| calls.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn switch_projection_calls_for_test() -> u32 {
+    SWITCH_PROJECTION_CALLS.with(|calls| calls.get())
+}
+
+/// Install the outcome the next chat-state `apply_switch_projection` returns.
+/// Consumed once. Named seam for p6 (`ActorUnavailable`) and p7 (`WriteFailed`).
+#[cfg(test)]
+pub(crate) fn stub_next_chat_state_switch_outcome(outcome: StripOutcome) {
+    NEXT_CHAT_STATE_SWITCH_OUTCOME.with(|slot| *slot.borrow_mut() = Some(outcome));
+}
+
+#[cfg(test)]
+pub(crate) fn clear_stubbed_chat_state_switch_outcome() {
+    NEXT_CHAT_STATE_SWITCH_OUTCOME.with(|slot| *slot.borrow_mut() = None);
+}
+
+#[cfg(test)]
+fn take_stubbed_chat_state_switch_outcome() -> Option<StripOutcome> {
+    NEXT_CHAT_STATE_SWITCH_OUTCOME.with(|slot| slot.borrow_mut().take())
+}
+
+/// Chat-state [`StripOutcome`], or the native arm's [`Result`].
+///
+/// A pending marker clears only when this settled: `Applied`, `NoMatch`, or a
+/// native `Ok`. `WriteFailed`, `ActorUnavailable`, and a native `Err` leave it armed.
+#[must_use]
+pub(crate) enum SwitchProjectionOutcome {
+    Stored(StripOutcome),
+    Native(Result<bool, NativeUnavailable>),
+}
+
+impl SwitchProjectionOutcome {
+    pub(crate) fn clears_pending_marker(&self) -> bool {
+        match self {
+            Self::Stored(StripOutcome::Applied { .. } | StripOutcome::NoMatch)
+            | Self::Native(Ok(_)) => true,
+            Self::Stored(StripOutcome::WriteFailed { .. } | StripOutcome::ActorUnavailable)
+            | Self::Native(Err(_)) => false,
+        }
+    }
+}
+
+/// Clear one actor's in-memory flag. p4 calls this before drop to model process
+/// death: the cell would die with the actor anyway, and the marker file is the
+/// only signal a new actor can see.
+#[cfg(test)]
+pub(crate) fn forget_in_memory_pending_switch_projection(actor: &SessionActor) {
+    actor.pending_switch_projection.set(false);
+}
+
+fn pending_marker_path(actor: &SessionActor) -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        let _ = actor;
+        return PENDING_PROJECTION_DIR.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .map(|dir| dir.join(PENDING_SWITCH_PROJECTION_FILE))
+        });
+    }
+    #[cfg(not(test))]
+    {
+        let dir = crate::session::persistence::session_dir(&actor.session_info);
+        if dir.is_dir() {
+            Some(dir.join(PENDING_SWITCH_PROJECTION_FILE))
+        } else {
+            tracing::warn!(
+                session_id = %actor.session_info.id.0,
+                "pending switch projection has no session directory; keeping the in-memory marker only"
+            );
+            None
+        }
+    }
+}
 
 impl SessionActor {
     async fn apply_native_switch_projection(
@@ -106,24 +218,52 @@ impl SessionActor {
         target_pin: Option<&str>,
         route: &TargetRoute,
         requirement: NativeHistoryRequirement,
-    ) {
+    ) -> SwitchProjectionOutcome {
+        #[cfg(test)]
+        SWITCH_PROJECTION_CALLS.with(|calls| calls.set(calls.get().saturating_add(1)));
         if requirement == NativeHistoryRequirement::Selected {
             let result = self
                 .apply_native_switch_projection(target_model, target_pin, route)
                 .await;
+            let outcome_label = match &result {
+                Ok(true) => "applied",
+                Ok(false) => "no_match",
+                Err(_) => "refused",
+            };
             xai_grok_telemetry::unified_log::warn(
                 "shell.turn.native_switch_projection",
                 Some(self.session_info.id.0.as_ref()),
-                Some(
-                    serde_json::json!({"model_id":target_model,"outcome":match result { Ok(true) => "applied", Ok(false) => "no_match", Err(_) => "refused" }}),
-                ),
+                Some(serde_json::json!({"model_id":target_model,"outcome":outcome_label})),
             );
-            return;
+            return SwitchProjectionOutcome::Native(result);
         }
-        let outcome = self
-            .chat_state_handle
-            .project_switch_history(target_model, target_pin, route)
-            .await;
+        let stubbed = {
+            #[cfg(test)]
+            {
+                take_stubbed_chat_state_switch_outcome()
+            }
+            #[cfg(not(test))]
+            {
+                None::<StripOutcome>
+            }
+        };
+        let outcome = if let Some(stubbed) = stubbed {
+            // Production's WriteFailed has already projected memory (`rewrite_history`
+            // mutates before the disk ack). The stub keeps that half so p7 sees the
+            // production shape; only the disk outcome is stubbed.
+            if matches!(stubbed, StripOutcome::WriteFailed { .. }) {
+                let _ = self
+                    .chat_state_handle
+                    .project_switch_history(target_model, target_pin, route)
+                    .await;
+            }
+            stubbed
+        } else {
+            self.chat_state_handle
+                .project_switch_history(target_model, target_pin, route)
+                .await
+        };
+        let outcome = self.settle_unacked_switch_projection(outcome).await;
         let (outcome_label, changed) = match outcome {
             StripOutcome::Applied { stripped } => ("applied", stripped),
             StripOutcome::NoMatch => ("no_match", 0),
@@ -139,6 +279,141 @@ impl SessionActor {
                 "changed": changed,
             })),
         );
+        SwitchProjectionOutcome::Stored(outcome)
+    }
+
+    /// h1 B1 (apex ruling 15 addendum 13). A real `WriteFailed` already rewrote
+    /// memory (`xai-chat-state` `rewrite_history` mutates before the ack and never
+    /// rolls back), so the next projection is `NoMatch` while the disk still holds
+    /// the unprojected history. After a `WriteFailed`, a `NoMatch` settles only
+    /// through a disk-acked rewrite of the current history; until that write is
+    /// acked the outcome stays `WriteFailed` and the pending marker stays armed.
+    /// A `NoMatch` with no earlier failure still settles as before.
+    async fn settle_unacked_switch_projection(&self, outcome: StripOutcome) -> StripOutcome {
+        let outcome = match outcome {
+            StripOutcome::NoMatch if self.switch_projection_unacked.get() => {
+                self.chat_state_handle.rewrite_history_acked().await
+            }
+            other => other,
+        };
+        self.note_strip_rewrite_outcome(&outcome);
+        outcome
+    }
+
+    /// h1 B1 + N4 (apex ruling 15 addenda 13 and 17): every strip-flavour rewrite
+    /// (`ImageStrip`, `ModelBoundStrip`, `SwitchProjection`) mutates memory before its
+    /// disk ack and never rolls back (`xai-chat-state` `rewrite_history`). After any
+    /// of them comes back `WriteFailed`, the disk is behind memory, so a later
+    /// switch projection that finds nothing to change must still land an acked
+    /// rewrite before it clears the pending marker. Any acked full-history rewrite
+    /// (`Applied`) catches the disk up. The bit is set whether or not a marker is
+    /// armed yet: a strip that fails before a mid-turn switch leaves the same gap.
+    pub(crate) fn note_strip_rewrite_outcome(&self, outcome: &StripOutcome) {
+        match outcome {
+            StripOutcome::WriteFailed { .. } => self.switch_projection_unacked.set(true),
+            StripOutcome::Applied { .. } => self.switch_projection_unacked.set(false),
+            StripOutcome::NoMatch | StripOutcome::ActorUnavailable => {}
+        }
+    }
+
+    /// The gate at `model_switch.rs` declined a real model-id change only
+    /// because a turn is in flight. The row is already installed.
+    pub(super) fn arm_pending_switch_projection(&self) {
+        self.pending_switch_projection.set(true);
+        if let Some(path) = pending_marker_path(self) {
+            if let Err(error) = crate::session::storage::write_bytes_atomic(&path, b"1") {
+                tracing::warn!(
+                    %error,
+                    session_id = %self.session_info.id.0,
+                    "failed to persist the pending switch projection marker"
+                );
+            }
+        }
+        tracing::info!(
+            session_id = %self.session_info.id.0,
+            "mid-turn switch deferred history projection until the next request build"
+        );
+    }
+
+    pub(super) fn clear_pending_switch_projection(&self) {
+        self.pending_switch_projection.set(false);
+        if let Some(path) = pending_marker_path(self) {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => tracing::warn!(
+                    %error,
+                    session_id = %self.session_info.id.0,
+                    "failed to clear the pending switch projection marker"
+                ),
+            }
+        }
+    }
+
+    fn pending_switch_projection_armed(&self) -> bool {
+        self.pending_switch_projection.get()
+            || pending_marker_path(self).is_some_and(|path| path.is_file())
+    }
+
+    /// First request build after a mid-turn switch. Recomputes the projection
+    /// inputs from the installed row, projects, then clears the marker only when
+    /// that projection settled (`Applied`, `NoMatch`, or a native `Ok`).
+    /// `WriteFailed`, `ActorUnavailable`, a native `Err`, and a missing sampling
+    /// config leave the marker armed so a later build retries. Clearing happens
+    /// after `apply_switch_projection` returns, so a crash during the projection
+    /// retries; a second apply of an already-projected store is `NoMatch`.
+    pub(super) async fn project_pending_switch_if_armed(&self) {
+        if !self.pending_switch_projection_armed() {
+            return;
+        }
+        let Some(config) = self.chat_state_handle.get_sampling_config().await else {
+            tracing::warn!(
+                session_id = %self.session_info.id.0,
+                "pending switch projection left armed: sampling config missing"
+            );
+            return;
+        };
+        let target_pin = config
+            .extra_headers
+            .get(xai_grok_sampling_types::ENC_AFFINITY_PIN_HEADER)
+            .map(String::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let row_supports_search_tool = self
+            .models_manager
+            .model_supports_search_tool(&config.model);
+        let declared_tools = if row_supports_search_tool {
+            let tool_bridge = self.agent.borrow().tool_bridge().clone();
+            tool_bridge.tool_definitions().await
+        } else {
+            Vec::new()
+        };
+        let row = xai_grok_sampler::SamplerConfig {
+            model: config.model.clone(),
+            api_backend: config.api_backend.clone(),
+            ..Default::default()
+        };
+        let route = super::model_switch::target_route_from_row(
+            &row,
+            row_supports_search_tool,
+            &declared_tools,
+        );
+        let outcome = self
+            .apply_switch_projection(
+                &config.model,
+                target_pin.as_deref(),
+                &route,
+                select_native_history(),
+            )
+            .await;
+        if outcome.clears_pending_marker() {
+            self.clear_pending_switch_projection();
+        } else {
+            tracing::warn!(
+                session_id = %self.session_info.id.0,
+                "pending switch projection left armed: projection did not persist"
+            );
+        }
     }
 }
 

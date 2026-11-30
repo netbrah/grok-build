@@ -265,8 +265,15 @@ impl SessionActor {
         // XW-PROJECT-1 (apex-ayl.71): proactive switch-time projection for the
         // cross-wire switch; the actor no-ops (NoMatch) when the history is
         // already in the target form. Gated: real model-id change, no turn in flight.
-        let native_requirement = super::switch_projection::select_native_history();
-        if !turn_in_flight && prev_model.as_deref() != Some(sampling_config.model.as_str()) {
+        // h1: a real model-id change declined ONLY because a turn is in flight arms
+        // a pending projection. The next request build recomputes the target from
+        // the row installed above and projects once. A later mid-turn switch leaves
+        // the marker armed, so that one projection targets the latest row.
+        let model_changed = prev_model.as_deref() != Some(sampling_config.model.as_str());
+        if model_changed && turn_in_flight {
+            self.arm_pending_switch_projection();
+        } else if model_changed {
+            let native_requirement = super::switch_projection::select_native_history();
             // XW-ENC-AFFINITY-1 (apex-mf6): the target row's affinity pin
             // (empty header = unpin → None) feeds the switch-time gate.
             let target_pin = sampling_config
@@ -295,13 +302,23 @@ impl SessionActor {
             };
             let route =
                 target_route_from_row(&sampling_config, row_supports_search_tool, &declared_tools);
-            self.apply_switch_projection(
-                &sampling_config.model,
-                target_pin,
-                &route,
-                native_requirement,
-            )
-            .await;
+            let outcome = self
+                .apply_switch_projection(
+                    &sampling_config.model,
+                    target_pin,
+                    &route,
+                    native_requirement,
+                )
+                .await;
+            // The idle projection already ran. Drop a marker left by an earlier
+            // mid-turn switch when this projection settled, so the next send does
+            // not project a second time. Applied, NoMatch, and a native Ok settle.
+            // WriteFailed, ActorUnavailable, and a native Err leave the marker
+            // armed. A same-model switch (resume onto the persisted target) does
+            // not reach this arm and must leave a pending marker in place (h1 p4).
+            if outcome.clears_pending_marker() {
+                self.clear_pending_switch_projection();
+            }
         }
         Ok(model_id)
     }
@@ -769,7 +786,7 @@ fn family_switch_compact_required(api_backend: xai_grok_sampling_types::ApiBacke
 /// reads just the persisted row flag and recomputes `has_searchable_tools` over
 /// `ConversationRequest::tools` (see `has_searchable_tools`). That is why the snapshot is taken only
 /// on a row whose `supports_search_tool` is set.
-fn target_route_from_row(
+pub(super) fn target_route_from_row(
     row: &xai_grok_sampler::SamplerConfig,
     row_supports_search_tool: bool,
     declared_tools: &[xai_grok_tools::types::definition::ToolDefinition],
