@@ -936,6 +936,50 @@ impl ChatStateHandle {
             .await.unwrap_or(Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence))
             .and_then(|mut reply| reply.lease.take().ok_or(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Indeterminate))
     }
+    pub async fn admit_qualification_receipt(
+        &self,
+        request: String,
+        lease: xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
+        receipt: String,
+    ) -> Result<
+        (),
+        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+    > {
+        self.query("AdmitQualificationReceipt", |reply| {
+            ChatStateCommand::AdmitQualificationReceipt {
+                request,
+                lease,
+                receipt,
+                reply,
+            }
+        })
+        .await
+        .unwrap_or(Err(
+            xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence,
+        ))
+    }
+    pub async fn admit_producing_origin(
+        &self,
+        request: String,
+        lease: xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
+        origin: serde_json::Value,
+    ) -> Result<
+        (),
+        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+    > {
+        self.query("AdmitProducingOrigin", |reply| {
+            ChatStateCommand::AdmitProducingOrigin {
+                request,
+                lease,
+                origin,
+                reply,
+            }
+        })
+        .await
+        .unwrap_or(Err(
+            xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence,
+        ))
+    }
     pub async fn append_native_evidence(
         &self,
         request: String,
@@ -958,6 +1002,14 @@ impl ChatStateHandle {
     > {
         self.query("ResolveNativePrimary", |reply| ChatStateCommand::ResolveNativePrimary { lease, decision, reply })
             .await.unwrap_or(Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence))
+    }
+    /// A capture lease is holding attempt evidence that is not in the checkpoint yet.
+    pub async fn native_source_unretained(&self) -> bool {
+        self.query("NativeSourceUnretained", |reply| {
+            ChatStateCommand::NativeSourceUnretained { reply }
+        })
+        .await
+        .unwrap_or(true)
     }
     pub async fn read_native_history(
         &self,

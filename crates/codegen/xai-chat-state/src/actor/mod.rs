@@ -480,6 +480,24 @@ impl ChatStateActor {
                     self.state.native.leases.remove(&lease.ordinal());
                 }
             }
+            ChatStateCommand::AdmitQualificationReceipt {
+                request,
+                lease,
+                receipt,
+                reply,
+            } => {
+                let result = self.admit_qualification_receipt(&request, &lease, receipt);
+                let _ = reply.send(result);
+            }
+            ChatStateCommand::AdmitProducingOrigin {
+                request,
+                lease,
+                origin,
+                reply,
+            } => {
+                let result = self.admit_producing_origin(&request, &lease, origin);
+                let _ = reply.send(result);
+            }
             ChatStateCommand::AppendNativeEvidence {
                 request,
                 lease,
@@ -496,6 +514,15 @@ impl ChatStateActor {
             } => {
                 let result = self.resolve_native_primary(lease, decision).await;
                 let _ = reply.send(result);
+            }
+            ChatStateCommand::NativeSourceUnretained { reply } => {
+                let blocked = self
+                    .state
+                    .native
+                    .leases
+                    .values()
+                    .any(|lease| !lease.pending.is_empty());
+                let _ = reply.send(blocked);
             }
             ChatStateCommand::ReadNativeHistory { reply } => {
                 let result = if let Some(reason) = self.state.native.unavailable {

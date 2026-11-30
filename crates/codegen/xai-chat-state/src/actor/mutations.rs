@@ -295,9 +295,65 @@ impl ChatStateActor {
                 publication,
                 primary_pending: None,
                 primary_decision: None,
+                origin: None,
+                receipt: None,
             },
         );
         Ok(lease)
+    }
+
+    pub(super) fn admit_producing_origin(
+        &mut self,
+        request: &str,
+        lease: &xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
+        origin: serde_json::Value,
+    ) -> Result<
+        (),
+        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+    > {
+        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+        crate::persistence::native::known_producing_origin(&origin)?;
+        let owner = self
+            .state
+            .native
+            .leases
+            .get_mut(&lease.ordinal())
+            .ok_or(NativeUnavailable::StaleHistory)?;
+        if request != lease.request() || !owner.capability.same_lease(lease) {
+            return Err(NativeUnavailable::StaleHistory);
+        }
+        if owner.origin.is_some() {
+            return Err(NativeUnavailable::ConflictingObservation);
+        }
+        owner.origin = Some(origin);
+        Ok(())
+    }
+
+    pub(super) fn admit_qualification_receipt(
+        &mut self,
+        request: &str,
+        lease: &xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
+        receipt: String,
+    ) -> Result<
+        (),
+        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+    > {
+        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+        crate::persistence::native::approved_receipt_id(&receipt)?;
+        let owner = self
+            .state
+            .native
+            .leases
+            .get_mut(&lease.ordinal())
+            .ok_or(NativeUnavailable::StaleHistory)?;
+        if request != lease.request() || !owner.capability.same_lease(lease) {
+            return Err(NativeUnavailable::StaleHistory);
+        }
+        if owner.receipt.is_some() {
+            return Err(NativeUnavailable::ConflictingObservation);
+        }
+        owner.receipt = Some(receipt);
+        Ok(())
     }
 
     pub(super) async fn append_native_evidence(
@@ -396,6 +452,8 @@ impl ChatStateActor {
         } else {
             owner.inputs.clone()
         };
+        let producing_origin = owner.origin.clone();
+        let producing_receipt = owner.receipt.clone();
         let candidate = match NativeCheckpoint::append_with_publication(
             self.state.native.checkpoint.as_deref(),
             &lease,
@@ -403,6 +461,8 @@ impl ChatStateActor {
             &self.state.conversation,
             inputs.as_deref(),
             owner.publication,
+            producing_origin.as_ref(),
+            producing_receipt.as_deref(),
         ) {
             Ok(candidate) => {
                 owner.admitted = true;
@@ -427,7 +487,7 @@ impl ChatStateActor {
             checkpoint: candidate.clone(),
         };
         let result = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(30),
             if self
                 .state
                 .native

@@ -103,6 +103,8 @@ pub struct NativeProducingBinding {
     pub request: String,
     pub generation: Option<u64>,
     pub origin: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<String>,
     pub origin_ref: NativeBlobRef,
 }
 
@@ -513,8 +515,10 @@ pub fn native_pending_context(
             messages: vec![serde_json::json!({"role": "user", "content": parts})],
             client_outputs: Vec::new(),
         }
-    } else {
+    } else if tail.is_empty() {
         NativeNextInput::None
+    } else {
+        NativeNextInput::Fresh
     };
     let live_binding = source
         .producing_bindings
@@ -4006,7 +4010,12 @@ impl NativeFinalizationEvidence {
             .decision
             .members
             .iter()
-            .filter(|member| member.action == NativeHistoryAction::Keep)
+            .filter(|member| {
+                matches!(
+                    member.action,
+                    NativeHistoryAction::Keep | NativeHistoryAction::ContinueOriginal
+                )
+            })
             .filter_map(|member| member.raw.as_ref())
             .collect();
         let mut marked = request.clone();
@@ -4741,7 +4750,12 @@ impl NativeHistoryPlan {
 
     fn validate_decisions(&self) -> Result<(), NativePlanRefusal> {
         let accounting = &self.core.accounting;
-        if accounting.target.as_ref() != Some(&self.context.capture.target)
+        // A plan with no native groups observes no target (native_returned_accounting).
+        let target_matches = match &accounting.target {
+            Some(target) => *target == self.context.capture.target,
+            None => accounting.qualification.is_empty() && self.core.decision.groups.is_empty(),
+        };
+        if !target_matches
             || self.qualification != accounting.qualification
             || accounting.qualification != self.core.decision.qualification
         {
@@ -4790,7 +4804,8 @@ impl NativeHistoryPlan {
                         })
                         .count() as u64
                 || (!qualification.shape.completed
-                    && group.action != NativeHistoryAction::ContinueOriginal)
+                    && group.action != NativeHistoryAction::ContinueOriginal
+                    && group.action != NativeHistoryAction::OmitSendOnly)
             {
                 return Err(NativePlanRefusal::InvalidQualification);
             }
@@ -5593,7 +5608,23 @@ impl NativeHistoryPlan {
                 }
             }
         }
-        let mut plan = Self::checked(context, input)?;
+        let keep_messages = input
+            .core
+            .decision
+            .groups
+            .iter()
+            .any(|group| group.action == NativeHistoryAction::Keep)
+            && context.capture.target.backend == crate::ApiBackend::Messages;
+        let mut plan = if keep_messages {
+            let evidence = NativeFinalizationEvidence::checked_native_messages(
+                input.lowering_request,
+                &input.core,
+                input.carrier.clone(),
+            )?;
+            Self::checked_finalized(context, input, evidence)?
+        } else {
+            Self::checked(context, input)?
+        };
         plan.readiness = NativePlanReadiness::OwningPrimary {
             preparation: Box::new(preparation),
             certificate: Arc::new(certificate),
@@ -6688,6 +6719,7 @@ mod tests {
                 request: "issued-A".into(),
                 generation: Some(17),
                 origin: json!({"status":"Unknown"}),
+                receipt: None,
                 origin_ref: origin.clone(),
             }],
             responses: vec![NativeResponseBoundary {
@@ -7627,6 +7659,180 @@ mod tests {
         );
     }
 
+
+    #[test]
+    fn native_history_plan_accepts_zero_group_plan_without_target() {
+        let digest = super::super::projection::native_content_digest;
+        let mut blobs: BTreeMap<String, Arc<[u8]>> = BTreeMap::new();
+        let mut put = |kind: &str, value: Value| {
+            let bytes = serde_json::to_vec(&value).unwrap();
+            let reference = NativeBlobRef {
+                kind: kind.into(),
+                byte_len: bytes.len() as u64,
+                digest: digest(&bytes),
+            };
+            blobs.insert(reference.digest.clone(), bytes.into());
+            reference
+        };
+        let source = NativeSource {
+            schema_version: 1,
+            lineage: "genesis-lineage".into(),
+            source_revision: 1,
+            producing_bindings: Vec::new(),
+            responses: Vec::new(),
+            ordered_blocks: Vec::new(),
+            eligible_snapshots: Vec::new(),
+            older_sources: Vec::new(),
+        };
+        let source_ref = put("source", serde_json::to_value(&source).unwrap());
+        let active_ref = put(
+            "active",
+            serde_json::to_value(NativeActive::default()).unwrap(),
+        );
+        let ledger = NativeLedger {
+            source_digest: source_ref.digest.clone(),
+            active_digest: active_ref.digest.clone(),
+            ..Default::default()
+        };
+        let ledger_ref = put("ledger", serde_json::to_value(&ledger).unwrap());
+        let original = vec![
+            ConversationItem::system("system"),
+            ConversationItem::user("user"),
+        ];
+        let history_bytes: Arc<[u8]> = serde_json::to_vec(&original).unwrap().into();
+        let history = NativeHistoryBoundary {
+            items: original.len() as u64,
+            digest: digest(&history_bytes),
+        };
+        let record = NativeSearchHistoryV1 {
+            schema_version: 1,
+            policy_revision: 1,
+            reader_floor: 1,
+            limits_revision: 1,
+            lineage: NativeLineage {
+                id: source.lineage.clone(),
+                source_revision: 1,
+                source_digest: source_ref.digest.clone(),
+            },
+            generation: 0,
+            high_water: 0,
+            source: source_ref,
+            active: active_ref,
+            ledger: ledger_ref,
+            history_boundary: history.clone(),
+            exchange_snapshot: None,
+            previous_checkpoint: None,
+            capacity: BTreeMap::new(),
+        };
+        let domain = NativeReplayDomain {
+            backend: crate::ApiBackend::Messages,
+            dialect: NativeReplayDialect::Messages,
+            model: "genesis-target".into(),
+            row: "genesis-target".into(),
+            provider: "offline".into(),
+            deployment: "loopback".into(),
+            deployment_revision: "1".into(),
+            endpoint: "https://offline.invalid/v1".into(),
+            principal: "nonsecret-fixture".into(),
+        };
+        let admission = crate::SearchAdmission {
+            supports_search_tool: false,
+            has_searchable_tools: false,
+        };
+        let target = TargetRoute::new(crate::ApiBackend::Messages, Boundary::Vertex, admission);
+        let core = prepare_native_history_core(
+            &NativePureHistory {
+                record: &record,
+                source: &source,
+                ledger: &ledger,
+                identity: &NativeIdentityExtension::Revision1Unknown,
+                blobs: &blobs,
+                authorship: &BTreeMap::new(),
+            },
+            &NativeProjectionInputs {
+                target_model_id: &domain.model,
+                target: &target,
+                tools: &[],
+                current: None,
+                selected: &[],
+                origin_domains: &Default::default(),
+                pending: &Default::default(),
+                prior_f: None,
+            },
+            |_| unreachable!("no native groups to qualify"),
+        )
+        .unwrap();
+        let context = NativeHistoryRequestContext::captured(
+            NativeHistoryRequirement::Selected,
+            NativeHistoryCapture {
+                history: history.clone(),
+                history_revision: 1,
+                lineage: record.lineage.clone(),
+                native_generation: 0,
+                high_water: 0,
+                projection_revision: 0,
+                strict_append_sequence: 0,
+                binding_generation: 1,
+                install_generation: 1,
+                issued_request: "genesis-request".into(),
+                target: domain.clone(),
+                execution: NativeHistoryExecution::Server,
+                original_admission: admission,
+                versions: NativeHistoryVersions {
+                    schema: 1,
+                    policy: 1,
+                    projection: 1,
+                    reader: 1,
+                    limits: 1,
+                },
+            },
+            NativeHistoryWriteAuthority::SendOnly,
+        );
+        let request = crate::ConversationRequest {
+            items: original,
+            model: Some(domain.model.clone()),
+            search_admission: Some(admission),
+            max_output_tokens: Some(4096),
+            ..Default::default()
+        };
+        let plan = NativeHistoryPlan {
+            context,
+            input_history_bytes: history_bytes.clone(),
+            ledger_bytes: blobs[&record.ledger.digest].clone(),
+            record,
+            post_history: history,
+            post_history_bytes: history_bytes,
+            lowered_history: NativeLoweredHistory::capture(&request, &domain.backend).unwrap(),
+            carrier: NativeFinalCarrier::capture(
+                serde_json::to_vec(&passive_lower(&request, domain.backend.clone()))
+                    .unwrap()
+                    .into(),
+            )
+            .unwrap(),
+            identities: Vec::new(),
+            qualification: core.accounting.qualification.clone(),
+            core,
+            readiness: NativePlanReadiness::Tentative,
+            finalization: None,
+        };
+        let checked = match passive_recheck(&plan) {
+            Ok(checked) => checked,
+            Err(error) => panic!("WG1_GENESIS_ACCEPTANCE: Err({error:?})"),
+        };
+        assert_eq!(
+            validate_native_history_plan(&checked.context, Some(&checked), &checked.carrier),
+            Ok(NativeHistoryReady::SendOnly)
+        );
+        let mut foreign = plan.clone();
+        let mut foreign_domain = domain;
+        foreign_domain.deployment.push_str("-foreign");
+        foreign.core.accounting.target = Some(foreign_domain);
+        assert_eq!(
+            passive_recheck(&foreign).err(),
+            Some(NativePlanRefusal::InvalidQualification)
+        );
+    }
+
     #[test]
     fn native_history_plan_accounts_duplicate_result_once_logically() {
         let result = passive_plan_fixture_for(PassiveMembers::DuplicateResult);
@@ -7727,6 +7933,83 @@ mod tests {
     }
 
     #[test]
+    fn checked_native_messages_emits_keep_and_continue_original() {
+        let (context, plan) = passive_plan_candidate_for(PassiveMembers::MessagesKeep).unwrap();
+        let continuation = json!({"type":"server_tool_use","id":"srvtoolu_continue","name":"tool_search_tool_regex","input":{"query":"continue"}});
+        let mut core = plan.core().clone();
+        let source = core.decision.members[0].source.clone();
+        core.decision.members.push(crate::conversation::projection::NativePreparedMember {
+            source,
+            action: NativeHistoryAction::ContinueOriginal,
+            raw: Some(continuation.clone()),
+            neutral: None,
+            duplicate_of: None,
+        });
+        core.proof = std::sync::Arc::new(NativeHistoryCoreProof {
+            decision: core.decision.clone(),
+            loaded: core.loaded.clone(),
+            accounting: core.accounting.clone(),
+        });
+        let mut items: Vec<ConversationItem> =
+            serde_json::from_slice(plan.post_history_bytes()).unwrap();
+        items.push(ConversationItem::Discovery {
+            item: super::super::tool_search::ToolSearchItem::from_wire(continuation).unwrap(),
+        });
+        let mut request = crate::ConversationRequest {
+            items,
+            model: Some(context.capture.target.model.clone()),
+            search_admission: Some(context.capture.original_admission),
+            max_output_tokens: Some(4096),
+            ..Default::default()
+        };
+        request.native_history = Some(crate::request_validation::NativeHistoryRequest::new(
+            context.clone(),
+            None,
+        ));
+        let carrier = NativeFinalCarrier::capture(
+            serde_json::to_vec(&passive_lower(&request, crate::ApiBackend::Messages))
+                .unwrap()
+                .into(),
+        )
+        .unwrap();
+        let emitted =
+            NativeFinalizationEvidence::checked_native_messages(&request, &core, carrier);
+        assert!(
+            emitted.is_ok(),
+            "Keep and ContinueOriginal raw members are both emitted: {emitted:?}"
+        );
+        let mut keep_only = request.clone();
+        keep_only.items.pop();
+        let keep_carrier = NativeFinalCarrier::capture(
+            serde_json::to_vec(&passive_lower(&keep_only, crate::ApiBackend::Messages))
+                .unwrap()
+                .into(),
+        )
+        .unwrap();
+        assert_eq!(
+            NativeFinalizationEvidence::checked_native_messages(&keep_only, &core, keep_carrier),
+            Err(NativePlanRefusal::InvalidHistory),
+            "dropping ContinueOriginal from the body is not a Keep-only send"
+        );
+        let await_raw = json!({"type":"server_tool_use","id":"srvtoolu_await","name":"tool_search_tool_regex","input":{"query":"await"}});
+        let mut awaiting = request.clone();
+        awaiting.items.push(ConversationItem::Discovery {
+            item: super::super::tool_search::ToolSearchItem::from_wire(await_raw).unwrap(),
+        });
+        let await_carrier = NativeFinalCarrier::capture(
+            serde_json::to_vec(&passive_lower(&awaiting, crate::ApiBackend::Messages))
+                .unwrap()
+                .into(),
+        )
+        .unwrap();
+        assert_eq!(
+            NativeFinalizationEvidence::checked_native_messages(&awaiting, &core, await_carrier),
+            Err(NativePlanRefusal::InvalidHistory),
+            "an extra discovery is not emitted"
+        );
+    }
+
+    #[test]
     fn native_history_plan_rejects_messages_keep_legacy_carrier() {
         let (_, plan) = passive_plan_candidate_for(PassiveMembers::MessagesKeep).unwrap();
         let body: Value = serde_json::from_slice(plan.carrier.bytes()).unwrap();
@@ -7819,6 +8102,7 @@ mod tests {
             request: request.into(),
             generation: Some(1),
             origin: json!({"status":"Unknown"}),
+            receipt: None,
             origin_ref: NativeBlobRef {
                 kind: "producing_binding".into(),
                 byte_len: request.len() as u64,
@@ -7914,8 +8198,8 @@ mod tests {
         let context =
             native_pending_context(&source, &ledger, &[ConversationItem::user("fresh input")]);
         assert!(
-            matches!(context.next, NativeNextInput::None),
-            "P T case 3 fresh-only input never produces Fresh"
+            matches!(context.next, NativeNextInput::Fresh),
+            "P T case 3 fresh user input is Fresh"
         );
         assert!(
             context.live_binding.is_none(),
@@ -7961,8 +8245,8 @@ mod tests {
             "P T case 6 live binding requires a results tail"
         );
         assert!(
-            matches!(context.next, NativeNextInput::None),
-            "P T case 6 no trailing results"
+            matches!(context.next, NativeNextInput::Fresh),
+            "P T case 6 a non-result tail is Fresh"
         );
         source.producing_bindings.clear();
         let context = native_pending_context(&source, &ledger, &[]);
@@ -8063,6 +8347,7 @@ mod tests {
                 request: "s3f-issued".into(),
                 generation: Some(1),
                 origin: json!({"status":"Unknown"}),
+                receipt: None,
                 origin_ref: origin.clone(),
             }],
             responses: vec![NativeResponseBoundary {
@@ -8380,10 +8665,14 @@ mod tests {
         );
         let omitted =
             s3f_pending_plan_candidate(NativeGroupState::AbandonedPending, NativeNextInput::Fresh);
+        let omitted = omitted.expect("F4 T (c) terminal OmitSendOnly is admitted");
         assert_eq!(
-            omitted.as_ref().err(),
-            Some(&NativePlanRefusal::InvalidQualification),
-            "F4 T (c) OmitSendOnly remains refused for an incomplete qualification"
+            omitted.core.decision.groups[0].action,
+            NativeHistoryAction::OmitSendOnly
+        );
+        assert_eq!(
+            validate_native_history_plan(omitted.context(), Some(&omitted), &omitted.carrier),
+            Ok(NativeHistoryReady::SendOnly)
         );
         let waiting =
             s3f_pending_plan_candidate(NativeGroupState::LivePending, NativeNextInput::None);
@@ -8409,6 +8698,7 @@ mod tests {
             request: coordinate.producing_binding.clone(),
             generation: Some(1),
             origin: json!({"status":"Unknown"}),
+            receipt: None,
             origin_ref: record.origin_ref.clone(),
         };
         let source = NativeSource {

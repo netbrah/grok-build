@@ -415,6 +415,28 @@ pub enum ChatStateCommand {
             >,
         >,
     },
+    AdmitQualificationReceipt {
+        request: String,
+        lease: xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
+        receipt: String,
+        reply: oneshot::Sender<
+            Result<
+                (),
+                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+            >,
+        >,
+    },
+    AdmitProducingOrigin {
+        request: String,
+        lease: xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
+        origin: serde_json::Value,
+        reply: oneshot::Sender<
+            Result<
+                (),
+                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+            >,
+        >,
+    },
     AppendNativeEvidence {
         request: String,
         lease: xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
@@ -444,6 +466,9 @@ pub enum ChatStateCommand {
             >,
         >,
     },
+    /// True while a capture lease still holds attempt evidence that has not been
+    /// written into the native checkpoint.
+    NativeSourceUnretained { reply: oneshot::Sender<bool> },
 
     /// Truncate conversation to a target prompt index (for rewind).
     TruncateToPromptIndex {

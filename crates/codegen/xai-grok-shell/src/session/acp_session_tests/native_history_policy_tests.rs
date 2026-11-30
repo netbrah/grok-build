@@ -1630,7 +1630,7 @@ async fn native_history_parent_pause_refusal_creates_no_record() {
             _ => None,
         }).collect();
         assert_eq!(failures.len(), 1);
-        assert_eq!(failures[0].kind, xai_grok_sampler::SamplingErrorKind::UnsupportedStopControl);
+        assert_eq!(failures[0].kind, xai_grok_sampler::SamplingErrorKind::IncompleteTurn);
         assert!(!failures[0].is_retryable);
         assert!(failures[0].message.contains("pause_turn"));
         assert!(!events.iter().any(|event| matches!(event,
@@ -14446,4 +14446,681 @@ async fn nj22e_inactive_structured_output_snapshot_retained_pin_identical() {
     tokio::task::LocalSet::new()
         .run_until(nj22e_structured_output_disk(Nj22eRoute::Inactive))
         .await;
+}
+
+fn k3q_plain_end(marker: &str) -> Vec<Value> {
+    vec![
+        json!({"type":"message_start","message":{"id":format!("msg_{marker}"),"type":"message","role":"assistant","model":"u5a","content":[],"stop_reason":null,"usage":{"input_tokens":11,"output_tokens":0}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":format!("{marker} reply")}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":11,"output_tokens":2}}),
+        json!({"type":"message_stop"}),
+    ]
+}
+
+fn k3q_server_call_frames(id: &str, with_result: bool) -> Vec<Value> {
+    let mut frames = vec![
+        json!({"type":"message_start","message":{"id":format!("msg_{id}"),"type":"message","role":"assistant","model":"u5a","content":[],"stop_reason":null,"usage":{"input_tokens":11,"output_tokens":0}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":id,"name":"tool_search_tool_regex","input":{}}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"query\":\"k3q\"}"}}),
+        json!({"type":"content_block_stop","index":0}),
+    ];
+    let text_index = if with_result {
+        frames.push(json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_search_tool_result","tool_use_id":id,"content":{"type":"tool_search_tool_search_result","tool_references":[{"type":"tool_reference","tool_name":"alpha__lookup"}]}}}));
+        frames.push(json!({"type":"content_block_stop","index":1}));
+        2
+    } else {
+        1
+    };
+    frames.push(json!({"type":"content_block_start","index":text_index,"content_block":{"type":"text","text":"kept assistant text"}}));
+    frames.push(json!({"type":"content_block_stop","index":text_index}));
+    frames.push(json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":11,"output_tokens":4}}));
+    frames.push(json!({"type":"message_stop"}));
+    frames
+}
+
+async fn k3q_seed_server_call(server: &MockInferenceServer, frames: Vec<Value>, prompt: &str) -> U5aPrimarySession {
+    server.enqueue_response("/v1/messages", native_history_script(frames));
+    let mut session = U5aPrimarySession::new(server).await;
+    session
+        .actor
+        .chat_state_handle
+        .push_user_message_and_ack(ConversationItem::user(prompt))
+        .await;
+    let actor = session.actor.clone();
+    let running = tokio::task::spawn_local(async move {
+        actor
+            .process_conversation_turn_with_recovery(
+                "k3q-seed",
+                None,
+                None,
+                None,
+                &mut length_salvage::LengthSalvage::new(None),
+                &mut Default::default(),
+            )
+            .await
+    });
+    tokio::time::timeout(NATIVE_TIMEOUT, session.source_acks.recv())
+        .await
+        .expect("k3q seed source acknowledgement")
+        .expect("k3q seed source channel");
+    session.release_decision.add_permits(1);
+    let outcome = tokio::time::timeout(NATIVE_TIMEOUT, running)
+        .await
+        .expect("k3q seed turn")
+        .expect("k3q seed task")
+        .expect("k3q seed result");
+    assert!(
+        matches!(outcome, TurnOutcome::Completed { .. }),
+        "k3q seed must accept the scripted end_turn ({})",
+        k3q_turn_label(&outcome)
+    );
+    session
+}
+
+fn k3q_turn_label(outcome: &TurnOutcome) -> &'static str {
+    match outcome {
+        TurnOutcome::Completed { .. } => "completed",
+        TurnOutcome::Cancelled { .. } => "cancelled",
+        TurnOutcome::MaxTurnsReached { .. } => "max-turns",
+        TurnOutcome::StationarityEnded => "stationarity",
+    }
+}
+
+async fn k3q_selected_next_body(
+    session: &U5aPrimarySession,
+    server: &MockInferenceServer,
+    req_id: &str,
+    user_text: &str,
+) -> Result<Value, acp::Error> {
+    let before = server.messages_request_count();
+    server.enqueue_response("/v1/messages", native_history_script(k3q_plain_end(req_id)));
+    session.release_decision.add_permits(1);
+    session
+        .actor
+        .chat_state_handle
+        .push_user_message_and_ack(ConversationItem::user(user_text))
+        .await;
+    session
+        .actor
+        .session_turn_active
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (respond_to, flushed) = tokio::sync::oneshot::channel();
+    session
+        .chat_proxy
+        .send(PersistenceMsg::FlushAndAck { respond_to })
+        .unwrap();
+    tokio::time::timeout(NATIVE_TIMEOUT, flushed)
+        .await
+        .expect("k3q flush")
+        .expect("k3q flush channel")
+        .expect("k3q flush result");
+    let domain = xai_grok_sampling_types::conversation::native_search_history::NativeReplayDomain {
+        backend: xai_grok_sampling_types::ApiBackend::Messages,
+        dialect: xai_grok_sampling_types::conversation::native_search_history::NativeReplayDialect::Messages,
+        model: "u5a".into(),
+        row: "u5a".into(),
+        provider: "offline".into(),
+        deployment: "loopback".into(),
+        deployment_revision: "1".into(),
+        endpoint: format!("{}/messages", server.url()),
+        principal: "nonsecret-fixture".into(),
+    };
+    let captured = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = captured.clone();
+    let actor = session.actor.clone();
+    let req = req_id.to_string();
+    let outcome = tokio::time::timeout(
+        NATIVE_TIMEOUT,
+        super::switch_projection::HISTORY_S3_TEST_DOMAIN.scope(
+            domain,
+            super::switch_projection::HISTORY_S3_TEST_REQUIREMENT.scope(
+                xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected,
+                async move {
+                    let mut prepare = |request: &mut xai_grok_sampling_types::ConversationRequest,
+                                       _: &xai_chat_state::RequestTransportBinding| {
+                        *slot.borrow_mut() = Some(request.clone());
+                        Ok(())
+                    };
+                    actor
+                        .process_conversation_turn_for_native_history_test(
+                            &req,
+                            None,
+                            None,
+                            None,
+                            &mut length_salvage::LengthSalvage::new(None),
+                            &mut Default::default(),
+                            &mut prepare,
+                        )
+                        .await
+                },
+            ),
+        ),
+    )
+    .await
+    .expect("k3q selected turn timed out");
+    session
+        .actor
+        .session_turn_active
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let outcome = outcome?;
+    assert!(
+        matches!(outcome, TurnOutcome::Completed { .. }),
+        "k3q selected next turn must send ({})",
+        k3q_turn_label(&outcome)
+    );
+    assert_eq!(server.messages_request_count(), before + 1);
+    let request = captured
+        .borrow()
+        .clone()
+        .expect("k3q selected send captured the finalized request");
+    let encoded = request
+        .encoded
+        .as_ref()
+        .expect("k3q selected send has the final carrier bytes");
+    let body: Value = serde_json::from_slice(encoded.as_bytes()).unwrap();
+    assert_eq!(
+        server.request_bodies().last().expect("k3q http body"),
+        &body,
+        "the mock server's last body is the checked final carrier"
+    );
+    Ok(body)
+}
+
+pub(crate) async fn k3q_leftover_pending_projected_out() {
+    let abandoned_id = "srvtoolu_k3q_abandoned";
+    let server = MockInferenceServer::start().await.unwrap();
+    let session = k3q_seed_server_call(
+        &server,
+        k3q_server_call_frames(abandoned_id, false),
+        "seed an abandoned server call",
+    )
+    .await;
+    let (_, source_before, _, ledger_before) = u5a_disk_parts(&session);
+    let groups = ledger_before["groups"].as_array().expect("k3q groups");
+    assert!(
+        groups.iter().any(|group| group["state"] == "AbandonedPending"),
+        "unmatched end_turn server call is abandoned, groups={groups:?}"
+    );
+    assert!(
+        source_before.to_string().contains(abandoned_id),
+        "abandoned source retains the server call"
+    );
+    assert!(
+        !ledger_before["lifecycle"]["terminal"]
+            .as_object()
+            .expect("k3q terminal map")
+            .is_empty(),
+        "abandoned seed records terminal metadata"
+    );
+    let abandoned = k3q_selected_next_body(
+        &session,
+        &server,
+        "k3q-abandoned-next",
+        "fresh k3q input after abandonment",
+    )
+    .await
+    .expect("abandoned next send");
+    let abandoned_text = abandoned.to_string();
+    assert!(
+        !abandoned_text.contains(abandoned_id),
+        "actual next body omits the abandoned pending member: {abandoned_text}"
+    );
+    assert!(
+        !abandoned_text.contains("Historical search"),
+        "omission does not fabricate a historical stand-in: {abandoned_text}"
+    );
+    assert!(abandoned_text.contains("kept assistant text"));
+    assert!(abandoned_text.contains("fresh k3q input after abandonment"));
+    let (_, source_after, _, ledger_after) = u5a_disk_parts(&session);
+    assert_eq!(
+        source_before["responses"][0], source_after["responses"][0],
+        "send-only omission leaves the sealed source response unchanged"
+    );
+    assert!(source_after.to_string().contains(abandoned_id));
+    assert!(
+        ledger_after["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|group| group["state"] == "AbandonedPending"),
+        "terminal abandoned state is not reopened by the next send"
+    );
+    drop(session);
+
+    let completed_id = "srvtoolu_k3q_completed";
+    let completed_server = MockInferenceServer::start().await.unwrap();
+    let completed_session = k3q_seed_server_call(
+        &completed_server,
+        k3q_server_call_frames(completed_id, true),
+        "seed a completed server call",
+    )
+    .await;
+    let (_, _, _, completed_ledger) = u5a_disk_parts(&completed_session);
+    let completed_groups = completed_ledger["groups"].as_array().expect("k3q completed groups");
+    assert!(
+        completed_groups.iter().any(|group| group["state"] == "Completed"),
+        "a matched result is no longer abandoned, groups={completed_groups:?}"
+    );
+    assert!(
+        !completed_groups.iter().any(|group| group["state"] == "AbandonedPending"),
+        "completed seed has no abandoned group"
+    );
+    let completed = k3q_selected_next_body(
+        &completed_session,
+        &completed_server,
+        "k3q-completed-next",
+        "fresh k3q input after completion",
+    )
+    .await
+    .expect("completed next send");
+    let completed_text = completed.to_string();
+    assert!(
+        completed_text.contains(completed_id) || completed_text.contains("Historical search"),
+        "once the member is no longer abandoned the next body still represents it: {completed_text}"
+    );
+    assert!(completed_text.contains("fresh k3q input after completion"));
+}
+
+fn k3q_checkpoint_raws(checkpoint: &xai_chat_state::persistence::native::NativeCheckpoint) -> Vec<String> {
+    checkpoint
+        .source
+        .ordered_blocks
+        .iter()
+        .filter_map(|block| {
+            checkpoint
+                .blobs
+                .get(&block.block.digest)
+                .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+        })
+        .collect()
+}
+
+fn k3q_overflow_error() -> xai_grok_sampler::SamplingErrorInfo {
+    xai_grok_sampler::SamplingErrorInfo {
+        kind: xai_grok_sampler::SamplingErrorKind::Api,
+        status_code: Some(400),
+        message: "prompt is too long".into(),
+        is_retryable: false,
+        retry_after_secs: None,
+        should_retry: None,
+        error_code: None,
+        model_metadata: Some(xai_grok_sampling_types::ResponseModelMetadata {
+            context_window: Some(50_000),
+            max_completion_tokens: None,
+            models_etag: None,
+        }),
+        empty_response_context: None,
+        doom_loop_triggers: None,
+        doom_loop_aborted_at_chunk: None,
+        credential: xai_grok_sampling_types::SentCredential::Sent,
+    }
+}
+
+pub(crate) async fn k3q_pre_loss_compaction_and_backing() {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let retained_id = "srvtoolu_native_history";
+    let unretained_id = "srvtoolu_k3q_unretained";
+    let server = MockInferenceServer::start().await.unwrap();
+    server.enqueue_response("/v1/messages", native_history_script(native_history_frames()));
+    let session = NativeHistorySession::new(&server).await;
+    session.sample().await;
+    let before_requests = server.messages_request_count();
+    let retained = session
+        .actor
+        .chat_state_handle
+        .read_native_history()
+        .await
+        .expect("retained native read")
+        .checkpoint
+        .expect("real capture retained a checkpoint");
+    let retained_raws = k3q_checkpoint_raws(&retained);
+    assert!(
+        retained_raws.iter().any(|raw| raw.contains(retained_id)),
+        "backed native source keeps the captured server call"
+    );
+    assert!(
+        retained_raws.iter().all(|raw| !raw.contains("cache_control")),
+        "native source blocks do not gain a cache marker"
+    );
+    let lineage = retained.record.lineage.id.clone();
+    let request_id = xai_grok_sampler::RequestId::random();
+    let lease = session
+        .actor
+        .chat_state_handle
+        .begin_native_capture(lineage, request_id.as_str().into(), 2)
+        .await
+        .expect("second capture lease");
+    let unretained_raw = json!({
+        "type":"server_tool_use","id":unretained_id,"name":"tool_search_tool_regex","input":{"query":"unretained"}
+    });
+    let parked = NativeAttemptEvidence {
+        attempt: 1,
+        admitted: false,
+        response_started: true,
+        provider_response_id: Some(json!("msg_k3q_unretained")),
+        source_stop_reason: Some("end_turn".into()),
+        stream_complete: true,
+        status: NativeResponseStatus::Accepted,
+        blocks: vec![NativeCapturedBlock {
+            wire_index: 0,
+            arrival_ordinal: 0,
+            raw: unretained_raw.to_string(),
+            partial_json: None,
+            state: NativeBlockState::ClosedFaithful,
+        }],
+        usage: std::collections::BTreeMap::new(),
+        messages_metadata: NativeMessagesCapture::CompatibilityUnrecorded,
+        latency_ms: Some(1),
+        http_dispatches: 1,
+        observed_bytes: unretained_raw.to_string().len() as u64,
+        failed_block: None,
+        view_roles: Vec::new(),
+        view_digests: Vec::new(),
+    };
+    let ack = session
+        .actor
+        .chat_state_handle
+        .append_native_evidence(
+            request_id.as_str().into(),
+            lease.clone(),
+            NativeEvidenceEvent::Attempt(std::sync::Arc::new(parked)),
+        )
+        .await
+        .expect("unadmitted evidence stays pending");
+    assert!(
+        matches!(ack, xai_chat_state::persistence::native::NativeAppendAck::Unchanged),
+        "unadmitted evidence is not a retained checkpoint write"
+    );
+    assert!(session.actor.chat_state_handle.native_source_unretained().await);
+    let item = xai_grok_sampling_types::tool_search::ToolSearchItem::from_wire(unretained_raw.clone())
+        .expect("unretained server call decodes");
+    session
+        .actor
+        .chat_state_handle
+        .push_model_output(ConversationItem::Discovery { item });
+    session.actor.chat_state_handle.record_token_usage(80_000);
+    assert!(session.actor.should_compact_on_error(&k3q_overflow_error()).await);
+    let mut binding = session
+        .actor
+        .chat_state_handle
+        .capture_transport_binding()
+        .await
+        .expect("transport binding");
+    let refused = tokio::time::timeout(
+        NATIVE_TIMEOUT,
+        session.actor.handle_sampling_failure(
+            k3q_overflow_error(),
+            &mut binding,
+            0,
+            transient_state(0, false),
+            false,
+            TurnParkState::Fresh,
+        ),
+    )
+    .await
+    .expect("pre-loss compaction decision");
+    let code = refused.as_ref().err().and_then(|error| {
+        error
+            .data
+            .as_ref()
+            .and_then(|data| data.get("code"))
+            .and_then(Value::as_str)
+    });
+    assert_eq!(
+        code,
+        Some("native_history_pre_loss_compaction"),
+        "compaction is refused while native evidence is unretained"
+    );
+    assert_eq!(server.messages_request_count(), before_requests);
+    let history = serde_json::to_string(
+        &session.actor.chat_state_handle.get_conversation().await,
+    )
+    .unwrap();
+    assert!(
+        history.contains(unretained_id),
+        "the unretained call stays in the conversation"
+    );
+    let after_refusal = session
+        .actor
+        .chat_state_handle
+        .read_native_history()
+        .await
+        .unwrap()
+        .checkpoint
+        .unwrap();
+    let after_refusal_raws = k3q_checkpoint_raws(&after_refusal);
+    assert_eq!(after_refusal_raws, retained_raws);
+    assert!(after_refusal_raws.iter().all(|raw| !raw.contains(unretained_id)));
+
+    session
+        .actor
+        .chat_state_handle
+        .append_native_evidence(
+            request_id.as_str().into(),
+            lease,
+            NativeEvidenceEvent::End,
+        )
+        .await
+        .expect("release the unretained lease");
+    assert!(!session.actor.chat_state_handle.native_source_unretained().await);
+    let mut history_items = session.actor.chat_state_handle.get_conversation().await;
+    history_items.insert(
+        0,
+        ConversationItem::system("Preserve the captured native source."),
+    );
+    session
+        .actor
+        .chat_state_handle
+        .replace_conversation(history_items);
+    server.set_response(
+        "<summary>Retain the captured native server call and its backed source.</summary>".repeat(8),
+    );
+    let source_ref = {
+        let current: Value = serde_json::from_slice(
+            &std::fs::read(session.directory.path().join("native_history/current.json")).unwrap(),
+        )
+        .unwrap();
+        current["source"].clone()
+    };
+    let source_before = native_blob(session.directory.path(), &source_ref);
+    let cleaned = tokio::time::timeout(
+        NATIVE_TIMEOUT,
+        session.actor.handle_sampling_failure(
+            k3q_overflow_error(),
+            &mut binding,
+            0,
+            transient_state(0, false),
+            false,
+            TurnParkState::Fresh,
+        ),
+    )
+    .await
+    .expect("retained compaction decision");
+    assert!(
+        matches!(cleaned, Ok(SamplerFailureRecovery::CompactAndResubmit)),
+        "retained source allows compaction, code={:?}",
+        cleaned.as_ref().err().and_then(|error| error.data.as_ref()).map(|data| data.to_string())
+    );
+    let source_after = native_blob(session.directory.path(), &source_ref);
+    assert_eq!(
+        source_after, source_before,
+        "compaction cleans the view without rewriting the retained native source"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_history_ordered_checkpoint_emits_each_block_once() {
+    tokio::task::LocalSet::new().run_until(async {
+    let server = MockInferenceServer::start().await.unwrap();
+    server.enqueue_response("/v1/messages", native_history_script(native_history_frames()));
+    let session = NativeHistorySession::new(&server).await;
+    session.sample().await;
+    let checkpoint = session
+        .actor
+        .chat_state_handle
+        .read_native_history()
+        .await
+        .expect("ordered checkpoint read")
+        .checkpoint
+        .expect("capture retained a checkpoint");
+    let raws = k3q_checkpoint_raws(&checkpoint);
+    let mut seen = std::collections::BTreeSet::new();
+    assert!(raws.len() >= 2, "the captured exchange has more than one block");
+    for raw in &raws {
+        assert!(seen.insert(raw.clone()), "each source block is stored once");
+    }
+    assert_eq!(
+        super::switch_projection::select_native_history(),
+        xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive,
+        "ordered fidelity does not switch native search on"
+    );
+    }).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_history_actual_outgoing_bytes_require_plan() {
+    use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
+    assert_eq!(
+        super::switch_projection::PRODUCTION_NATIVE_HISTORY_MODE,
+        NativeHistoryRequirement::Inactive
+    );
+    assert_eq!(
+        super::switch_projection::select_native_history(),
+        NativeHistoryRequirement::Inactive,
+        "a fresh production request does not select native search"
+    );
+    let inactive = xai_chat_state::NativeHistoryEntry::send_only(NativeHistoryRequirement::Inactive);
+    assert!(super::switch_projection::native_history_inactive_adapter(&inactive, None).is_ok());
+    let selected = xai_chat_state::NativeHistoryEntry::send_only(NativeHistoryRequirement::Selected);
+    assert!(
+        super::switch_projection::native_history_inactive_adapter(&selected, None).is_err(),
+        "Selected outgoing bytes without a plan are refused"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_history_pending_input_and_compaction_respect_lifecycle() {
+    use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
+    assert_eq!(
+        super::switch_projection::select_native_history(),
+        NativeHistoryRequirement::Inactive
+    );
+    tokio::task::LocalSet::new()
+        .run_until(k3q_pre_loss_compaction_and_backing())
+        .await;
+}
+
+#[test]
+fn native_history_paused_a_binding_and_fresh_b_policy() {
+    use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
+    super::length_salvage_tests::block_on_session(|| {
+        super::length_salvage_tests::current_thread_local(async {
+            let server = xai_grok_test_support::MockInferenceServer::start()
+                .await
+                .expect("mock server");
+            server.enqueue_response(
+                "/v1/messages",
+                super::length_salvage_tests::messages_pause_turn_sse(
+                    "partial answer before the pause",
+                ),
+            );
+            server.enqueue_response(
+                "/v1/messages",
+                super::length_salvage_tests::messages_stop_sse("resubmit must not run"),
+            );
+            let actor = super::length_salvage_tests::salvage_test_actor_on_backend(
+                &server,
+                0,
+                256_000,
+                xai_grok_sampling_types::ApiBackend::Messages,
+                true,
+            )
+            .await;
+            let outcome = super::length_salvage_tests::run_prompt(&actor, "pause-w14").await;
+            let err = outcome.expect_err("a paused turn ends as the typed incomplete result");
+            assert_eq!(
+                crate::sampling::error::error_kind_from_error(&err),
+                Some(xai_grok_sampler::SamplingErrorKind::IncompleteTurn)
+            );
+            assert!(format!("{err}").contains("pause_turn"));
+            assert_eq!(server.messages_request_count(), 1);
+            let body = server.request_bodies()[0].to_string();
+            assert!(body.contains("write out the numbers"));
+            assert_eq!(
+                super::switch_projection::select_native_history(),
+                NativeHistoryRequirement::Inactive,
+                "the pause result does not switch native search on"
+            );
+        });
+    });
+}
+
+async fn auxiliary_neutral_f_body() {
+    tokio::task::LocalSet::new().run_until(async {
+        let server = MockInferenceServer::start().await.unwrap();
+        server.enqueue_response("/v1/messages", native_history_script(native_history_frames()));
+        let session = NativeHistorySession::new(&server).await;
+        session.sample().await;
+        let before = k3q_checkpoint_raws(
+            &session
+                .actor
+                .chat_state_handle
+                .read_native_history()
+                .await
+                .unwrap()
+                .checkpoint
+                .unwrap(),
+        );
+        let discovery = ConversationItem::Discovery {
+            item: xai_grok_sampling_types::tool_search::ToolSearchItem::from_wire(serde_json::json!({
+                "type":"server_tool_use","id":"srvtoolu_aux","name":"tool_search_tool_regex","input":{"query":"secret query"}
+            })).unwrap(),
+        };
+        let call = super::side_call::AuxCall {
+            items: vec![ConversationItem::user("aux"), discovery],
+            tools: super::child_tool_projection::ToolSpecBundle::without_identity(Vec::new()),
+            hosted_tools: Vec::new(),
+            model: "offline".into(),
+            supports_search_tool: false,
+            reasoning_effort: None,
+            ultra_wire_effort: None,
+            backend: crate::sampling::ApiBackend::Messages,
+            conv_id: "aux".into(),
+            req_id: "aux-1".into(),
+        };
+        let selected = xai_chat_state::NativeHistoryEntry::send_only(
+            xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected,
+        );
+        let request = session
+            .actor
+            .parent_cached_request_with_history_entry(call, &selected)
+            .expect("a Selected auxiliary send uses the neutral body");
+        let rendered = serde_json::to_string(&request.items).unwrap();
+        assert!(rendered.contains("Historical search recorded"));
+        assert!(!rendered.contains("secret query"));
+        assert!(!rendered.contains("server_tool_use"));
+        let after = k3q_checkpoint_raws(
+            &session
+                .actor
+                .chat_state_handle
+                .read_native_history()
+                .await
+                .unwrap()
+                .checkpoint
+                .unwrap(),
+        );
+        assert_eq!(after, before, "the auxiliary body does not rewrite durable native source");
+    }).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_history_auxiliary_send_body_uses_neutral_f() {
+    auxiliary_neutral_f_body().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_history_auxiliary_requests_never_commit_disposition() {
+    auxiliary_neutral_f_body().await;
 }
