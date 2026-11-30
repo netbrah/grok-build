@@ -246,7 +246,7 @@ impl SessionActor {
         let history_entry = xai_chat_state::NativeHistoryEntry::send_only(requirement);
         // After the Selected refusal: a refused call never builds a setup.
         // `None` when the marker is not armed, so an unarmed side call keeps its bytes.
-        let pending_switch = self.pending_switch_target().await;
+        let pending_switch = Box::pin(self.pending_switch_target()).await;
         Ok(SideCallSetup {
             binding,
             client,
