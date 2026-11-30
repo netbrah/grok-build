@@ -1208,6 +1208,95 @@ impl ApiBackend {
     }
 }
 
+/// Per-row tool search mode. This is the only switch.
+///
+/// The backend picks bm25 or regex. The wire shape follows the row's
+/// [`ApiBackend`] family, so the enum does not carry an endpoint class or a
+/// search-implementation variant. `Off` advertises nothing. `Server` is
+/// Anthropic bm25 on Messages and hosted Responses search. `Client` is
+/// today's Responses `execution:"client"` declaration. Messages `client`
+/// is rejected at config load; that `tool_reference` arm is unimplemented.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolSearchMode {
+    /// Do not advertise tool search.
+    #[default]
+    Off,
+    /// Server-executed search for this row's wire family.
+    Server,
+    /// Client-executed search. Valid on Responses. Rejected on Messages.
+    Client,
+}
+
+impl ToolSearchMode {
+    /// `supports_search_tool = true` maps to the wire's current behavior.
+    /// False or absent stays [`ToolSearchMode::Off`]. An unset mode never errors.
+    pub fn from_legacy_flag(supports_search_tool: bool, backend: ApiBackend) -> Self {
+        if !supports_search_tool {
+            return Self::Off;
+        }
+        match backend {
+            ApiBackend::Messages => Self::Server,
+            ApiBackend::Responses => Self::Client,
+            // Those wires have no legacy tool_search declaration. Leave the
+            // flag's admission bit alone; the mode stays off.
+            ApiBackend::ChatCompletions | ApiBackend::GenerateContent => Self::Off,
+        }
+    }
+
+    /// Admission bit today's declaration already reads.
+    ///
+    /// Responses `server` stays closed: the hosted declaration is a later unit,
+    /// and opening the bit here would emit the client shape. Messages `client`
+    /// stays closed because config load rejects it.
+    pub fn legacy_admission_bit(self, backend: ApiBackend) -> bool {
+        matches!(
+            (self, backend),
+            (Self::Client, ApiBackend::Responses) | (Self::Server, ApiBackend::Messages)
+        )
+    }
+
+    /// Hard error for an explicit mode the wire cannot carry.
+    ///
+    /// Messages `client` is unimplemented (`tool_reference`). Chat Completions
+    /// and Gemini `generateContent` have no tool_search declaration, so any
+    /// explicit value other than `off` is a contradiction. An unset mode never
+    /// reaches this check. A Responses or Messages `server`/`client` pair that
+    /// the wire does carry is allowed here; a user row aimed at an xAI backend
+    /// is not rejected.
+    pub fn reject_unsupported(self, model_id: &str, backend: ApiBackend) -> Result<(), String> {
+        if self == Self::Client && backend == ApiBackend::Messages {
+            return Err(format!(
+                "model.{model_id}.tool_search = \"client\" is not supported on the Messages wire \
+                 (only \"server\" (Anthropic bm25) or \"off\"); the tool_reference client mode is unimplemented"
+            ));
+        }
+        if self != Self::Off
+            && matches!(
+                backend,
+                ApiBackend::ChatCompletions | ApiBackend::GenerateContent
+            )
+        {
+            let wire = match backend {
+                ApiBackend::ChatCompletions => "Chat Completions",
+                ApiBackend::GenerateContent => "Gemini generateContent",
+                _ => "this",
+            };
+            let mode = match self {
+                Self::Server => "server",
+                Self::Client => "client",
+                Self::Off => "off",
+            };
+            return Err(format!(
+                "model.{model_id}.tool_search = \"{mode}\" is not supported on the {wire} wire (only \"off\")"
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Stable identifier shared by every model request in one root conversation tree.
 #[derive(Clone, Debug, Hash, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(transparent)]

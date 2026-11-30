@@ -100,6 +100,11 @@ pub const CATALOG_REQUIRED_EXCLUDES: &[&str] = &[
     "context_window",
     "max_completion_tokens",
     "auth_scheme",
+    // Per-row tool search mode. Absent means off, or the legacy
+    // `supports_search_tool` mapping when that flag is set. Not
+    // curation-required: spelling the key on every baked row would rewrite
+    // the catalogue, and grok rows ship off through that absence.
+    "tool_search",
 ];
 
 /// Outcome of a gate run: every drift error (empty = pass) + the derived
