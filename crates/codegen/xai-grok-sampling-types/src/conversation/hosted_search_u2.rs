@@ -291,12 +291,41 @@ fn check_bodies(bodies: &Bodies, deferred: &[String], at: &str) -> Vec<String> {
     };
 
     let server_decls = declarations(&bodies.server);
-    if server_decls.len() != 1 {
+    // Declared iff an emitted tool carries defer_loading. Zero such tools:
+    // the Server body is the Off body (hs-live 400 on an empty surface).
+    let emitted_deferred = tool_array(&bodies.server).iter().any(|tool| {
+        tool.get("defer_loading") == Some(&Value::Bool(true))
+    });
+    if emitted_deferred {
+        if server_decls.len() != 1 {
+            fail(
+                &mut failures,
+                "U2.ExactlyOneDeclaration",
+                format!(
+                    "server found {} declarations with defer_loading on the wire",
+                    server_decls.len()
+                ),
+            );
+        }
+    } else if !server_decls.is_empty() {
         fail(
             &mut failures,
             "U2.ExactlyOneDeclaration",
-            format!("server found {}", server_decls.len()),
+            format!(
+                "server found {} declarations with zero defer_loading tools",
+                server_decls.len()
+            ),
         );
+    } else {
+        let server_text = serde_json::to_string(&bodies.server).unwrap_or_default();
+        let off_text = serde_json::to_string(&bodies.off).unwrap_or_default();
+        if server_text != off_text {
+            fail(
+                &mut failures,
+                "U2.ExactlyOneDeclaration",
+                "zero-deferred server body differs from the Off body".to_owned(),
+            );
+        }
     }
     let client_decls = declarations(&bodies.client);
     if client_decls.len() != 1 {

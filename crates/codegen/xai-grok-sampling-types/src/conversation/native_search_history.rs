@@ -3836,6 +3836,7 @@ impl NativeFinalizationEvidence {
                 } else {
                     crate::ToolSearchMode::Off
                 },
+                &request.tools,
             )),
         ];
         let mut digests = Vec::with_capacity(values.len());
@@ -3909,6 +3910,7 @@ impl NativeFinalizationEvidence {
                 &request.hosted_tools,
                 request.search_admission,
                 request.tool_search,
+                &request.tools,
             );
         if !extras.is_empty() {
             let (declarations, hosted): (Vec<_>, Vec<_>) = extras.into_iter().partition(|entry| {

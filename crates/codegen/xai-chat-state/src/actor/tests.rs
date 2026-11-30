@@ -6355,6 +6355,7 @@ fn declaration_channel(request: &xai_grok_sampling_types::ConversationRequest) -
         &request.hosted_tools,
         request.search_admission,
         request.tool_search,
+        &request.tools,
     ))
     .expect("entries serialize")
 }
@@ -6494,6 +6495,7 @@ async fn the_row_flag_on_the_boot_config_admits_the_first_request() {
         &request.hosted_tools,
         request.search_admission,
         request.tool_search,
+        &request.tools,
     );
     assert_eq!(
         entries
