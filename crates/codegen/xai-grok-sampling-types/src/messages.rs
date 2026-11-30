@@ -1886,7 +1886,12 @@ pub struct MessageDeltaUsage {
 pub enum StreamDelta {
     TextDelta { text: String },
     InputJsonDelta { partial_json: String },
-    ThinkingDelta { thinking: String },
+    ThinkingDelta {
+        thinking: String,
+        // Beta progress hint; usage remains authoritative.
+        #[serde(default, skip_serializing_if = "WirePresence::is_absent")]
+        estimated_tokens: WirePresence<serde_json::Number>,
+    },
     SignatureDelta { signature: String },
     CitationsDelta { citation: TextCitation },
 }
