@@ -162,6 +162,7 @@ impl SessionActor {
                 backend: sampling_client.api_backend(),
                 conv_id: btw_session_id.clone(),
                 req_id: format!("xai-btw-{}", uuid::Uuid::new_v4()),
+                responses_dialect: setup.binding.config.responses_dialect,
             },
             setup.history_entry(),
         ) {

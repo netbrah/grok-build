@@ -151,6 +151,13 @@ impl SessionActor {
             server_tools: sampling_config.server_tools.clone(),
             mcp_servers: sampling_config.mcp_servers.clone(),
             mcp_toolset_server: sampling_config.mcp_toolset_server.clone(),
+            responses_dialect: Some(
+                xai_grok_sampling_types::ResponsesReplayDialect::for_model_family(
+                    self.models_manager
+                        .model_family(&sampling_config.model)
+                        .as_deref(),
+                ),
+            ),
         };
         let existing = self.chat_state_handle.get_credentials().await;
         let session_key = self
@@ -386,6 +393,11 @@ impl SessionActor {
         cfg.supports_search_tool = self
             .models_manager
             .model_supports_search_tool(cfg.model.as_str());
+        cfg.responses_dialect = Some(
+            xai_grok_sampling_types::ResponsesReplayDialect::for_model_family(
+                self.models_manager.model_family(cfg.model.as_str()).as_deref(),
+            ),
+        );
         #[cfg(test)]
         {
             let updated = EFFORT_PAIR_PROBE.with(|probe| probe.borrow_mut().take());
@@ -441,6 +453,7 @@ impl SessionActor {
                         reasoning_effort: Some(cfg.reasoning_effort),
                         ultra_wire_effort: Some(cfg.ultra_wire_effort),
                         supports_search_tool: Some(cfg.supports_search_tool),
+                        responses_dialect: Some(cfg.responses_dialect),
                         ..Default::default()
                     },
                 )

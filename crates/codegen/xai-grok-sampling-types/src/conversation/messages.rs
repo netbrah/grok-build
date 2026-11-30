@@ -1278,7 +1278,7 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                     let input = tool_call_input(&tc.arguments, &tc.name);
                     pending_assistant.push(ContentBlock::ToolUse {
                         id: sanitize_tool_call_id(&tc.id),
-                        name: tc.name.clone(),
+                        name: crate::project_stored_tool_call_name(tc.namespace.as_deref(), &tc.name),
                         input,
                         caller: None,
                         cache_control: None,

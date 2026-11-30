@@ -47,6 +47,8 @@ pub struct ChatStateActor {
     cancellation_token: tokio_util::sync::CancellationToken,
     /// Monotonic per-build sequence for bound builds; issuance evidence only.
     native_build_sequence: u64,
+    /// One notice per `(server, tool)` per MCP catalog generation.
+    hosted_mcp_drop_ledger: crate::HostedMcpDropLedger,
     /// Per-actor-instance nonce, minted once at spawn.
     actor_nonce: u64,
 }
@@ -100,9 +102,19 @@ impl ChatStateActor {
             config: self.state.sampling_config.clone(),
             credentials: self.state.credentials.clone(),
         };
-        let (specs, native_eligible_inputs, entry) = tool_candidates
+        let (specs, native_eligible_inputs, entry, generation, drops) = tool_candidates
             .select_for_bound_build(&binding.config)
             .ok()?;
+        for notice in self
+            .hosted_mcp_drop_ledger
+            .observe(generation, &drops)
+        {
+            self.send_event(ChatStateEvent::McpToolRegistrationFailed {
+                server_name: notice.server_name,
+                tool_name: notice.tool_name,
+                error: notice.reason,
+            });
+        }
         self.native_build_sequence = self.native_build_sequence.checked_add(1)?;
         let build_sequence = self.native_build_sequence;
         // The Selected preparation is captured from the one build's own output:
@@ -292,6 +304,7 @@ impl ChatStateActor {
             event_tx,
             cancellation_token,
             native_build_sequence: 0,
+            hosted_mcp_drop_ledger: crate::HostedMcpDropLedger::default(),
             actor_nonce,
         };
 
@@ -645,6 +658,9 @@ impl ChatStateActor {
                     }
                     if let Some(value) = fields.supports_search_tool {
                         config.supports_search_tool = value;
+                    }
+                    if let Some(value) = fields.responses_dialect {
+                        config.responses_dialect = value;
                     }
                 }
                 let _ = reply.send(applied);
@@ -1307,8 +1323,15 @@ impl ChatStateActor {
         {
             return Err(NativeUnavailable::StaleHistory);
         }
-        let (tools, native_eligible_inputs, _) =
+        let (tools, native_eligible_inputs, _, generation, drops) =
             candidates.select_for_bound_build(&self.state.sampling_config)?;
+        for notice in self.hosted_mcp_drop_ledger.observe(generation, &drops) {
+            self.send_event(ChatStateEvent::McpToolRegistrationFailed {
+                server_name: notice.server_name,
+                tool_name: notice.tool_name,
+                error: notice.reason,
+            });
+        }
         let admission = xai_grok_sampling_types::SearchAdmission::for_row(
             self.state.sampling_config.supports_search_tool,
             &tools,

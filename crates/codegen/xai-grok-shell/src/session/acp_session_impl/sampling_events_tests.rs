@@ -1383,6 +1383,7 @@ async fn reasoning_only_doomloop_turn_captures_every_generation_as_segments() {
                     server_tools: None,
                     mcp_servers: None,
                     mcp_toolset_server: None,
+                    responses_dialect: None,
                 },
                 Box::new(xai_chat_state::NullChatPersistence),
                 chat_event_tx,

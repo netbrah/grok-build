@@ -8,6 +8,7 @@ fn tool(name: &str, description: Option<&str>, parameters: serde_json::Value) ->
         description: description.map(str::to_owned),
         parameters,
         exposure: ToolExposure::default(),
+        namespace: None,
     }
 }
 

@@ -50,7 +50,9 @@ pub use commands::{ModelMetadata, StrictAppendAck, StrictAppendError};
 pub use compaction_mode::CompactionMode;
 pub use events::ChatStateEvent;
 pub use handle::{ChatStateHandle, ChatStateMailboxClosed};
-pub use native_tool_candidates::NativeToolCandidates;
+pub use native_tool_candidates::{
+    HostedMcpDropLedger, HostedMcpNameDrop, NativeToolCandidates,
+};
 pub use persistence::{
     ChatPersistence, MockChatPersistence, MockPersistenceReceiver, NullChatPersistence,
     PersistenceRecord, StripOutcome,

@@ -1384,6 +1384,11 @@ pub struct SamplingConfig {
     /// and the Responses encoder emits the bare hosted declaration from that field.
     #[serde(default)]
     pub tool_search: ToolSearchMode,
+    /// Catalog `model_family` mapped through [`crate::ResponsesReplayDialect::for_model_family`].
+    /// Not persisted: a resume re-derives it. `None` (the default) is ineligible
+    /// for MCP namespace deferral, including the capture-failure fallback.
+    #[serde(skip)]
+    pub responses_dialect: Option<crate::ResponsesReplayDialect>,
     /// Config-selected server-tool union members (canonical dated type
     /// strings; the shell row key is the comma-separated STRING
     /// `server_tools`, resolved at config resolution) (MSGW F1, apex-ayl.115).
@@ -1467,6 +1472,7 @@ impl Default for SamplingConfig {
             tool_cache_breakpoint: None,
             supports_search_tool: false,
             tool_search: ToolSearchMode::Off,
+            responses_dialect: None,
             server_tools: None,
             mcp_servers: None,
             mcp_toolset_server: None,
@@ -1486,6 +1492,17 @@ impl Default for SamplingConfig {
             cache_ttl: None,
             thinking_replay: None,
         }
+    }
+}
+
+impl SamplingConfig {
+    /// Eligible rows defer MCP members as typed namespaces and withhold the bridge.
+    /// `None` dialect is ineligible. The model slug is not an input.
+    #[must_use]
+    pub fn mcp_namespace_defer_eligible(&self) -> bool {
+        self.api_backend == ApiBackend::Responses
+            && self.tool_search == ToolSearchMode::Server
+            && self.responses_dialect == Some(crate::ResponsesReplayDialect::Codex)
     }
 }
 
