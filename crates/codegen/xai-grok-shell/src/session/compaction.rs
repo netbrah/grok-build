@@ -1528,19 +1528,7 @@ impl SessionActor {
         );
         Ok(())
     }
-    // apex-ayl.89 (C1-lite): project the candidate history to its final
-    // Messages form and run the N3 per-item caps. Items + the session's
-    // CURRENT model + the session's cache_ttl (tools are uniform across
-    // every turn of the session — not a compaction-specific vector; an
-    // over-cap tool definition bricks every turn regardless of
-    // compaction — pre-existing, out of scope). model + cache_ttl come
-    // from the SAME source the turn's request uses (request_builder.rs:85
-    // — chat-state actor turn-request source; sampler_turn.rs:777 — shell
-    // client-config source; both read sampling_config.cache_ttl, and
-    // get_sampling_config() here is the same state as the actor side —
-    // fix-pass 2 R5; the compaction summarization call at :1404 is the
-    // precedent) so R8 thinking suppression and the head system block's
-    // ttl field project identically (fix-pass 1 m1/m2).
+    // Use the current model/cache tier so projection matches the next turn's request.
     async fn projected_caps_ok(
         &self,
         history: &[ConversationItem],
@@ -1558,7 +1546,7 @@ impl SessionActor {
     }
 
     /// apex-ayl.89 (C1-lite): the fail-loud contract for a pre-install
-    /// per-item cap failure — nothing is persisted, nothing replaced.
+    /// request-limit failure — nothing is persisted, nothing replaced.
     /// The ordering below is BINDING (fix-pass 1 M1): on the AUTO trigger
     /// the `AutoCompactFailed` notification goes out BEFORE the sticky
     /// suppression store — the `run_compact_only` Err arm's
@@ -1576,14 +1564,13 @@ impl SessionActor {
         tracing::error!(
             session_id = %self.session_info.id,
             error = %e,
-            "compaction: candidate history violates the wire per-item cap — \
+            "compaction: candidate history violates the wire request limits — \
              install rejected, session not compacted"
         );
         let detail = format!(
-            "compaction produced a history that violates the wire per-item cap \
-             ({e}); session not compacted — rewind to before compaction (reliable \
-             escape); retry /compact only if the overage was coalescing — an \
-             intrinsic over-cap piece re-fails deterministically"
+            "compaction produced a history that violates the wire request limits \
+             ({e}); session not compacted — rewind to before compaction; \
+             reduce the candidate size before retrying /compact"
         );
         let acp_error = acp::Error::internal_error().data(detail);
         if auto_trigger {

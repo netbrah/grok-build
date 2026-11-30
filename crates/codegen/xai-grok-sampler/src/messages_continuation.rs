@@ -1849,9 +1849,7 @@ mod tests {
 
     #[test]
     fn encoder_validates_concrete_limits_and_client_pairing() {
-        use xai_grok_sampling_types::request_validation::{
-            ItemRef, MAX_MODEL_CONTEXT_ITEM_TOKENS, RequestValidationError,
-        };
+        use xai_grok_sampling_types::request_validation::RequestValidationError;
 
         let content = [json!({"type":"text","text":"next"})];
         for count in [
@@ -1885,28 +1883,20 @@ mod tests {
         let overhead = serde_json::to_vec(&assistant_message(&[first[0].clone(), empty_second]))
             .unwrap()
             .len();
-        for bytes in [
-            MAX_MODEL_CONTEXT_ITEM_TOKENS * 4 - 1,
-            MAX_MODEL_CONTEXT_ITEM_TOKENS * 4,
-            (MAX_MODEL_CONTEXT_ITEM_TOKENS + 1) * 4,
-        ] {
+        for bytes in [100_000 * 4 - 1, 100_000 * 4, 100_001 * 4, 150_000 * 4] {
             let second = [json!({"type":"text","text":"a".repeat(bytes as usize - overhead)})];
-            let expected = (bytes / 4 > MAX_MODEL_CONTEXT_ITEM_TOKENS).then_some(
-                ContinuationError::Validation(RequestValidationError::ItemTokenLimitExceeded {
-                    item: ItemRef::MessageItem(1),
-                    estimated_tokens: bytes / 4,
-                }),
-            );
+            let appended = once
+                .append(&second)
+                .expect("a large merged assistant below the body cap must encode");
             assert_eq!(
-                once.append(&second).err(),
-                expected,
-                "N3 must price the whole merged assistant item, not separate segments"
+                body_json(&appended)["messages"][1],
+                assistant_message(&[first[0].clone(), second[0].clone()])
             );
         }
         assert_eq!(
             body_json(&once)["messages"][1],
             assistant_message(&first),
-            "failed validation must not change the authoritative body"
+            "continuation must not change the original authoritative body"
         );
 
         for bytes in [
