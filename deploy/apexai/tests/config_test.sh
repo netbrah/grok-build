@@ -98,6 +98,7 @@ assert config["hints"] == {
 }
 # Preserve the existing live fleet policy while disabling ActiveIQ.
 assert config["features"] == {
+    "remote_fetch": False,
     "web_fetch": True,
     "remote_compaction_v2": True,
     "multi_agent_v2": True,
