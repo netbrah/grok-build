@@ -16,15 +16,19 @@ use super::switch_projection::{select_native_history, HISTORY_S3_TEST_REQUIREMEN
 
 const MODEL: &str = "claude-opus-5.5";
 
-fn p0_frames() -> Vec<Value> {
+fn p0_blocks() -> Vec<Value> {
     let thinking = |text: &str, signature: &str| json!({"type":"thinking","thinking":text,"signature":signature});
-    let blocks = [
+    vec![
         thinking("first thought", "sig-t1"),
         json!({"type":"server_tool_use","id":"srvtoolu_p0","name":"tool_search_tool_bm25","input":{"query":"refprobe"}}),
         json!({"type":"tool_search_tool_result","tool_use_id":"srvtoolu_p0","content":{"type":"tool_search_tool_search_result","tool_references":[{"type":"tool_reference","tool_name":"refprobe__cluster_probe"}]}}),
         thinking("second thought", "sig-t2"),
         json!({"type":"tool_use","id":"toolu_p0","name":"refprobe__cluster_probe","input":{"cluster":"vsim","command":"version"}}),
-    ];
+    ]
+}
+
+fn p0_frames() -> Vec<Value> {
+    let blocks = p0_blocks();
     let mut wire = vec![json!({"type":"message_start","message":{
         "id":"msg_p0","type":"message","role":"assistant","model":MODEL,
         "content":[],"stop_reason":null,"container":null,"stop_details":null,
@@ -184,10 +188,31 @@ async fn native_messages_replay_wire_order_w2_selected_p0_bytes() {
     // `toolu_p0` is a suffix of `srvtoolu_p0`, so the id key is the byte anchor.
     let t1 = pos("sig-t1");
     let search = pos("\"id\":\"srvtoolu_p0\"");
+    let result = pos("\"tool_use_id\":\"srvtoolu_p0\"");
     let t2 = pos("sig-t2");
     let tool = pos("\"id\":\"toolu_p0\"");
     assert!(
-        t1 < search && search < t2 && t2 < tool,
-        "w2 HISTORY_S3_TEST_REQUIREMENT=Selected next request is not provider order t1={t1} search={search} t2={t2} tool={tool}"
+        t1 < search && search < result && result < t2 && t2 < tool,
+        "w2 HISTORY_S3_TEST_REQUIREMENT=Selected next request is not provider order t1={t1} search={search} result={result} t2={t2} tool={tool}"
+    );
+    // Full content bytes, as the sampler w2 asserts: the p0 assistant message
+    // must carry exactly `[T1, server_tool_use, result, T2, tool_use]`.
+    let body: Value = serde_json::from_slice(&bytes).expect("selected next request is json");
+    let content = body["messages"]
+        .as_array()
+        .expect("messages array")
+        .iter()
+        .find(|message| {
+            message["role"] == "assistant"
+                && message["content"]
+                    .as_array()
+                    .is_some_and(|blocks| blocks.iter().any(|block| block["signature"] == "sig-t1"))
+        })
+        .map(|message| &message["content"])
+        .expect("assistant content carrying sig-t1");
+    assert_eq!(
+        serde_json::to_vec(content).expect("actual content bytes"),
+        serde_json::to_vec(&Value::Array(p0_blocks())).expect("provider content bytes"),
+        "w2 HISTORY_S3_TEST_REQUIREMENT=Selected p0 assistant content is not byte-equal to provider order"
     );
 }

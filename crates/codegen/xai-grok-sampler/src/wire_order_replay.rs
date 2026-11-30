@@ -376,6 +376,46 @@ async fn wire_order_w4_closed_turn_keeps_turn1_order() {
     );
 }
 
+/// The Selected arm of w4 (ant lab#48, closed earlier turn). Under the
+/// bucketed decoder the turn-1 content becomes ant's `bk2_a` shape
+/// `[thinking, thinking, server_tool_use, tool_search_tool_result, tool_use]`,
+/// which Messages rejects with 400 "... cannot be modified"; the provider-order
+/// twin is accepted.
+#[tokio::test]
+async fn wire_order_w4_selected_closed_turn_keeps_turn1_bytes() {
+    let content = p0_content();
+    let mut items = history_for(&content, "turn one").await;
+    items.push(ConversationItem::user("turn two"));
+    items.push(ConversationItem::assistant("plain answer"));
+    items.push(ConversationItem::user("turn three"));
+    let (body, _) = encode(items, true);
+    let actual = assistant_content_with(&body, SIG_T1);
+    let kinds: Vec<&str> = actual
+        .as_array()
+        .expect("turn-1 content array")
+        .iter()
+        .map(|block| block.get("type").and_then(Value::as_str).unwrap_or("?"))
+        .collect();
+    assert_ne!(
+        kinds,
+        vec![
+            "thinking",
+            "thinking",
+            "server_tool_use",
+            "tool_search_tool_result",
+            "tool_use"
+        ],
+        "w4 selected turn 1 is ant's bk2_a bucketed 400 shape [{}]",
+        fingerprints(&body).join(" | ")
+    );
+    assert_eq!(
+        serde_json::to_vec(actual).expect("actual content bytes"),
+        serde_json::to_vec(&Value::Array(content)).expect("provider content bytes"),
+        "w4 selected closed turn 1 is not byte-equal to provider order in the turn-3 request [{}]",
+        fingerprints(&body).join(" | ")
+    );
+}
+
 #[tokio::test]
 async fn wire_order_w5_control_shapes_stay_in_provider_order() {
     for (label, content) in [
