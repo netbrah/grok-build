@@ -465,9 +465,21 @@ async fn order_400_strip_persists_once() {
             let (gateway_tx, _gateway_rx) =
                 tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
             let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
-            let actor =
-                Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
+            let (chat_persistence, mut persist_rx) = xai_chat_state::MockChatPersistence::new();
+            let actor = Arc::new(
+                create_test_actor_with_chat_persistence(
+                    0,
+                    256_000,
+                    85,
+                    gateway_tx,
+                    persistence_tx,
+                    Box::new(chat_persistence),
+                )
+                .await
+                .0,
+            );
             seed(&actor, order_400_store_items()).await;
+            let _ = persist_rx.drain();
 
             let server = xai_grok_test_support::MockInferenceServer::start()
                 .await
@@ -554,6 +566,35 @@ async fn order_400_strip_persists_once() {
                     .count(),
                 2,
                 "the discovery pair is kept: {stripped:?}"
+            );
+
+            let persisted_strips: Vec<_> = persist_rx
+                .drain()
+                .into_iter()
+                .filter_map(|record| match record {
+                    xai_chat_state::PersistenceRecord::ReplaceHistoryForStrip(items) => Some(items),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                persisted_strips.len(),
+                1,
+                "the strip rewrite is persisted exactly once: {persisted_strips:?}"
+            );
+            let saved = &persisted_strips[0];
+            assert!(
+                saved
+                    .iter()
+                    .all(|item| !matches!(item, ConversationItem::Reasoning(_))),
+                "the persisted conversation drops every Reasoning item: {saved:?}"
+            );
+            assert_eq!(
+                saved
+                    .iter()
+                    .filter(|item| item.discovery().is_some())
+                    .count(),
+                2,
+                "the persisted discovery pair is kept: {saved:?}"
             );
 
             let (response, _) = collected.result.expect("checked ok");
