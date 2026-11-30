@@ -26,4 +26,4 @@ Preconditions: both profile rows reachable, a completed baseline for the lighter
 - A successful RPC alone does not prove the next request selected the new row.
 - Changing HOME/GROK_HOME/cwd breaks continuation lookup. The baseline must be a real prior user turn, not seeded JSON history.
 - A two-turn ACP variant on the template must fit titles in the same cap and have an adapted upstream runner; otherwise use the completed-baseline continuation.
-- Proxy and first-party receipts are separate; the template remains unverified until target execution.
+- Proxy and first-party receipts are separate. The first-party headless marker is recorded; this switch variant remains unverified until its own target execution.

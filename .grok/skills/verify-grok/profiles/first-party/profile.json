@@ -2,8 +2,8 @@
   "schema_version": 1,
   "id": "first-party",
   "kind": "first-party",
-  "status": "UNVERIFIED-ON-THIS-MACHINE",
-  "machine": "M4-Max.local (Apple M4 Max); host paths adapted, still unverified",
+  "status": "VERIFIED",
+  "machine": "M4-Max.local (Apple M4 Max); one headless marker verified on gpt-6.1-sol",
   "seed_mode": "profile",
   "binary_flavor": "upstream grok-build grok-responses from fork-bin-f8d726aa; normal xAI grok-4.7 use is not a verification lane",
   "expected_version": "grok 1.0.45 (f8d726aafb24)",
@@ -29,13 +29,13 @@
     "rustup_home": "/Users/op/.rustup"
   },
   "roles": {
-    "smoke": "gpt-4.1-mini",
-    "openai": "gpt-4.1-mini",
+    "smoke": "gpt-6.1-sol",
+    "openai": "gpt-6.1-sol",
     "anthropic": "claude-haiku-4-5-20251001",
     "messages_search": null,
     "responses_search": null,
     "gemini": null,
-    "switch_from": "gpt-4.1-mini",
+    "switch_from": "gpt-6.1-sol",
     "switch_to": "claude-haiku-4-5-20251001",
     "baked_windows": null
   },
@@ -43,13 +43,17 @@
   "baked_allowed": false,
   "enabled_journeys": ["model-switch"],
   "rows": {
-    "gpt-4.1-mini": {"api_backend": "responses", "base_url": "https://api.openai.com/v1", "env_key": "OPENAI_API_KEY", "auth_scheme": "bearer", "context_window": 32768, "max_completion_tokens": 512, "supports_search_tool": false},
+    "gpt-6.1-sol": {"api_backend": "responses", "base_url": "https://api.openai.com/v1", "env_key": "OPENAI_API_KEY", "auth_scheme": "bearer", "context_window": 32768, "max_completion_tokens": 512, "supports_search_tool": false},
     "claude-haiku-4-5-20251001": {"api_backend": "messages", "base_url": "https://api.anthropic.com/v1", "env_key": "ANTHROPIC_API_KEY", "auth_scheme": "x_api_key", "extra_headers": {"anthropic-version": "2023-06-01"}, "context_window": 32768, "max_completion_tokens": 512, "supports_search_tool": false}
+  },
+  "evidence_runs": {
+    "headless_mini_failed": "/Users/op/grok-verify-evidence/first-party-cli-20261130T094426Z",
+    "headless_sol": "/Users/op/grok-verify-evidence/first-party-sol-20261130T094902Z"
   },
   "doctor_requests": [
     {"name": "openai_models", "url": "https://api.openai.com/v1/models", "credential": "OPENAI_API_KEY", "headers": {"Authorization": "Bearer {credential}"}},
     {"name": "anthropic_models", "url": "https://api.anthropic.com/v1/models", "credential": "ANTHROPIC_API_KEY", "headers": {"x-api-key": "{credential}", "anthropic-version": "2023-06-01"}}
   ],
   "adapt_pathspecs": ["binary pinned to fork-bin-f8d726aa grok-responses", "read-only baseline config at the operator home; runtime GROK_HOME stays the owned temp home", "code_worktree pinned to feat--verify-grok-firstparty", "evidence and temp pinned outside Git", "CARGO_HOME and RUSTUP_HOME pinned; no ACP run.py and no proxy case paths"],
-  "notes": ["No proxy and no extra CA bundle.", "Limited-credit template: at most two forwarded POSTs per feature, including title calls and retries.", "Cheap model IDs are template choices; confirm availability and upstream config/CLI support on the M4 Max before live use.", "Do not use this profile to claim proxy native-search, Gemini, compaction-trigger or nine-case parity.", "Never pass first-party keys to the normal xAI lane; private rows and disabled catalogue fallthrough keep the verification target explicit.", "Adapted on M4-Max.local. Runtime HOME and GROK_HOME are the owned temp directories from init, not the operator ~/.grok. The version pin is the private-home identity; the operator home appends a channel suffix and is not the verification home. CARGO_HOME is /Users/op/.cargo and RUSTUP_HOME is /Users/op/.rustup. Status stays UNVERIFIED-ON-THIS-MACHINE until a live target proof."]
+  "notes": ["No proxy and no extra CA bundle.", "Limited-credit template: at most two forwarded POSTs per feature, including title calls and retries.", "gpt-4.1 and gpt-4.1-mini are superseded legacy catalogue entries, not baked rows. The live mini drive rejected reasoning.summary and the use_tool schema before any tool-search call, so tool search on that model is unproven. Switch the OpenAI row to a current baked model: gpt-6.1-terra is the catalogue default and advertises supports_search_tool, and it was not driven. gpt-6.1-sol is the model this proof ran.", "Do not use this profile to claim proxy native-search, Gemini, compaction-trigger or nine-case parity.", "Never pass first-party keys to the normal xAI lane; private rows and disabled catalogue fallthrough keep the verification target explicit.", "Adapted on M4-Max.local. Runtime HOME and GROK_HOME are the owned temp directories from init, not the operator ~/.grok. The version pin is the private-home identity; the operator home appends a channel suffix and is not the verification home. CARGO_HOME is /Users/op/.cargo and RUSTUP_HOME is /Users/op/.rustup. Status VERIFIED covers one headless marker on gpt-6.1-sol only. Tool search, continuation, model switch, Anthropic, and the out-of-scope batteries are not verified."]
 }
