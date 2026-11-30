@@ -1,0 +1,87 @@
+{
+  "sampling_config": {
+    "base_url": "https://example.invalid",
+    "model": "codex-client-row",
+    "max_completion_tokens": null,
+    "temperature": null,
+    "top_p": null,
+    "supports_search_tool": false,
+    "tool_search": "client",
+    "api_backend": "responses",
+    "context_window": 128000
+  },
+  "tool_specs": [
+    {
+      "name": "read_file",
+      "description": "read_file description",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      },
+      "exposure": "immediate"
+    },
+    {
+      "name": "search_tool",
+      "description": "search_tool description",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      },
+      "exposure": "immediate"
+    },
+    {
+      "name": "use_tool",
+      "description": "use_tool description",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      },
+      "exposure": "immediate"
+    }
+  ],
+  "responses_body": {
+    "input": [
+      {
+        "type": "message",
+        "role": "user",
+        "content": "pin"
+      }
+    ],
+    "model": "codex-client-row",
+    "reasoning": {
+      "summary": "concise"
+    },
+    "tools": [
+      {
+        "type": "function",
+        "name": "read_file",
+        "parameters": {
+          "type": "object",
+          "properties": {}
+        },
+        "description": "read_file description"
+      },
+      {
+        "type": "function",
+        "name": "search_tool",
+        "parameters": {
+          "type": "object",
+          "properties": {}
+        },
+        "description": "search_tool description"
+      },
+      {
+        "type": "function",
+        "name": "use_tool",
+        "parameters": {
+          "type": "object",
+          "properties": {}
+        },
+        "description": "use_tool description"
+      },
+      {
+        "type": "web_search"
+      }
+    ]
+  }
+}
