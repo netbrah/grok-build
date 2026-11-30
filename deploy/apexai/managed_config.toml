@@ -277,6 +277,8 @@ fleet-skills = ["recall"]
 explore = false
 
 [features]
+# Keep the bundled catalogue authoritative instead of replacing it with proxy rows.
+remote_fetch = false
 web_fetch = true
 remote_compaction_v2 = true
 multi_agent_v2 = true
