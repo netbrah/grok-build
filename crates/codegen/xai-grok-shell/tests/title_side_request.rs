@@ -1206,7 +1206,7 @@ where
     Fut: std::future::Future<Output = ()> + 'static,
 {
     let _env_guard = hold_global_env();
-    xai_grok_shell::agent::remote_config::settings_get::reset_startup_settings_for_tests();
+    xai_grok_cloud_config::settings_get::reset_startup_settings_for_tests();
     xai_grok_extra_ca::ensure_default_crypto_provider();
 
     let receiver = TitleReceiver::spawn();

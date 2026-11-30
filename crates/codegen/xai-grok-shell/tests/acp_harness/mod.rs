@@ -475,7 +475,7 @@ pub fn run_agent_test_with_models<F, Fut>(
     Fut: std::future::Future<Output = ()>,
 {
     let _env_guard = hold_global_env();
-    xai_grok_shell::agent::remote_config::settings_get::reset_startup_settings_for_tests();
+    xai_grok_cloud_config::settings_get::reset_startup_settings_for_tests();
     xai_grok_extra_ca::ensure_default_crypto_provider();
 
     // Own thread: agent startup blocks on a models prefetch and would starve the mock.
@@ -652,7 +652,7 @@ where
         Some(key) if !key.to_string_lossy().trim().is_empty() => {}
         _ => panic!("CODEX_LLM_PROXY_KEY not set (live L2 requires it)"),
     }
-    xai_grok_shell::agent::remote_config::settings_get::reset_startup_settings_for_tests();
+    xai_grok_cloud_config::settings_get::reset_startup_settings_for_tests();
     xai_grok_extra_ca::ensure_default_crypto_provider();
     // Live-run observability: GROK_L2_LOG sets the tracing filter (e.g. "debug" or
     // "xai_grok_shell::agent=debug"); unset = no subscriber (hermetic default).
