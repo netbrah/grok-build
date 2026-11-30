@@ -3133,6 +3133,8 @@ impl SessionActor {
                     build_request_ms = tracing::field::Empty,
                     item_count = tracing::field::Empty,
                 ));
+            // h1: project a mid-turn switch before this build reads history.
+            self.project_pending_switch_if_armed().await;
             let (request, mut binding) = self
                 .chat_state_handle
                 .build_request_with_binding(
