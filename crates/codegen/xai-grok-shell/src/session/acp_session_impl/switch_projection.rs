@@ -12,11 +12,94 @@
 //! - Silent: no user notification — the switch is user-initiated and the TUI
 //!   already shows the model line change.
 
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+
 use xai_chat_state::StripOutcome;
 use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
 use xai_grok_sampling_types::conversation::projection::TargetRoute;
 
 use crate::session::acp_session::SessionActor;
+
+/// Presence file for a projection deferred by a mid-turn switch (h1, p4).
+///
+/// The bytes are a presence bit (`1`). The target model, pin, route, and native
+/// requirement are recomputed from the installed sampling-config row when the
+/// marker is consumed, so a later mid-turn switch overwrites the row and this
+/// one marker still projects to the latest target only.
+pub(crate) const PENDING_SWITCH_PROJECTION_FILE: &str = "pending_switch_projection";
+
+fn pending_actors() -> &'static Mutex<HashSet<usize>> {
+    static PENDING: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
+    PENDING.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn pending_lock() -> std::sync::MutexGuard<'static, HashSet<usize>> {
+    pending_actors()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn actor_key(actor: &SessionActor) -> usize {
+    actor as *const SessionActor as usize
+}
+
+// Tests that do not set this stay memory-only. Writing `session_dir` from a
+// test actor would create `test-actor` under the user's grok home, and every
+// parallel test shares that session id.
+#[cfg(test)]
+thread_local! {
+    static PENDING_PROJECTION_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    static SWITCH_PROJECTION_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_pending_switch_projection_dir_for_test(dir: Option<PathBuf>) {
+    PENDING_PROJECTION_DIR.with(|slot| *slot.borrow_mut() = dir);
+}
+
+#[cfg(test)]
+pub(crate) fn reset_switch_projection_calls_for_test() {
+    SWITCH_PROJECTION_CALLS.with(|calls| calls.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn switch_projection_calls_for_test() -> u32 {
+    SWITCH_PROJECTION_CALLS.with(|calls| calls.get())
+}
+
+/// Drop one actor's in-memory mirror. p4 calls this to model process death:
+/// the marker file is the only signal that survives.
+#[cfg(test)]
+pub(crate) fn forget_in_memory_pending_switch_projection(actor: &SessionActor) {
+    pending_lock().remove(&actor_key(actor));
+}
+
+fn pending_marker_path(actor: &SessionActor) -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        let _ = actor;
+        return PENDING_PROJECTION_DIR.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .map(|dir| dir.join(PENDING_SWITCH_PROJECTION_FILE))
+        });
+    }
+    #[cfg(not(test))]
+    {
+        let dir = crate::session::persistence::session_dir(&actor.session_info);
+        if dir.is_dir() {
+            Some(dir.join(PENDING_SWITCH_PROJECTION_FILE))
+        } else {
+            tracing::warn!(
+                session_id = %actor.session_info.id.0,
+                "pending switch projection has no session directory; keeping the in-memory marker only"
+            );
+            None
+        }
+    }
+}
 
 impl SessionActor {
     async fn apply_native_switch_projection(
@@ -107,6 +190,8 @@ impl SessionActor {
         route: &TargetRoute,
         requirement: NativeHistoryRequirement,
     ) {
+        #[cfg(test)]
+        SWITCH_PROJECTION_CALLS.with(|calls| calls.set(calls.get().saturating_add(1)));
         if requirement == NativeHistoryRequirement::Selected {
             let result = self
                 .apply_native_switch_projection(target_model, target_pin, route)
@@ -139,6 +224,96 @@ impl SessionActor {
                 "changed": changed,
             })),
         );
+    }
+
+    /// The gate at `model_switch.rs` declined a real model-id change only
+    /// because a turn is in flight. The row is already installed.
+    pub(super) fn arm_pending_switch_projection(&self) {
+        pending_lock().insert(actor_key(self));
+        if let Some(path) = pending_marker_path(self) {
+            if let Err(error) = crate::session::storage::write_bytes_atomic(&path, b"1") {
+                tracing::warn!(
+                    %error,
+                    session_id = %self.session_info.id.0,
+                    "failed to persist the pending switch projection marker"
+                );
+            }
+        }
+        tracing::info!(
+            session_id = %self.session_info.id.0,
+            "mid-turn switch deferred history projection until the next request build"
+        );
+    }
+
+    pub(super) fn clear_pending_switch_projection(&self) {
+        pending_lock().remove(&actor_key(self));
+        if let Some(path) = pending_marker_path(self) {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => tracing::warn!(
+                    %error,
+                    session_id = %self.session_info.id.0,
+                    "failed to clear the pending switch projection marker"
+                ),
+            }
+        }
+    }
+
+    fn pending_switch_projection_armed(&self) -> bool {
+        let in_memory = pending_lock().contains(&actor_key(self));
+        in_memory || pending_marker_path(self).is_some_and(|path| path.is_file())
+    }
+
+    /// First request build after a mid-turn switch. Recomputes the projection
+    /// inputs from the installed row, projects, then clears the marker. A missing
+    /// sampling config leaves the marker armed so a later build retries. Clearing
+    /// happens after `apply_switch_projection` returns, so a crash during the
+    /// projection retries; a second apply is `NoMatch`.
+    pub(super) async fn project_pending_switch_if_armed(&self) {
+        if !self.pending_switch_projection_armed() {
+            return;
+        }
+        let Some(config) = self.chat_state_handle.get_sampling_config().await else {
+            tracing::warn!(
+                session_id = %self.session_info.id.0,
+                "pending switch projection left armed: sampling config missing"
+            );
+            return;
+        };
+        let target_pin = config
+            .extra_headers
+            .get(xai_grok_sampling_types::ENC_AFFINITY_PIN_HEADER)
+            .map(String::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let row_supports_search_tool = self
+            .models_manager
+            .model_supports_search_tool(&config.model);
+        let declared_tools = if row_supports_search_tool {
+            let tool_bridge = self.agent.borrow().tool_bridge().clone();
+            tool_bridge.tool_definitions().await
+        } else {
+            Vec::new()
+        };
+        let row = xai_grok_sampler::SamplerConfig {
+            model: config.model.clone(),
+            api_backend: config.api_backend.clone(),
+            ..Default::default()
+        };
+        let route = super::model_switch::target_route_from_row(
+            &row,
+            row_supports_search_tool,
+            &declared_tools,
+        );
+        self.apply_switch_projection(
+            &config.model,
+            target_pin.as_deref(),
+            &route,
+            select_native_history(),
+        )
+        .await;
+        self.clear_pending_switch_projection();
     }
 }
 

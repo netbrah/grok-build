@@ -1402,6 +1402,10 @@ pub(crate) async fn turn_request_over(
     actor: &SessionActor,
     tools: Vec<xai_grok_sampling_types::ToolSpec>,
 ) -> xai_grok_sampling_types::ConversationRequest {
+    // The production turn consumes a pending mid-turn projection before it
+    // builds (`acp_session_impl/turn.rs`). Tests that build the next request
+    // through here take the same seam. An unset marker returns immediately.
+    actor.project_pending_switch_if_armed().await;
     actor
         .chat_state_handle
         .build_request(

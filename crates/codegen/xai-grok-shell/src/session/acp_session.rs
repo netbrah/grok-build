@@ -1508,6 +1508,9 @@ mod managed_hooks_tests;
 #[path = "acp_session_tests/model_switch_label_tests.rs"]
 mod model_switch_label_tests;
 #[cfg(test)]
+#[path = "acp_session_tests/h1_switch_projection_tests.rs"]
+mod h1_switch_projection_tests;
+#[cfg(test)]
 #[path = "acp_session_tests/replace_system_prompt_tests.rs"]
 mod replace_system_prompt_tests;
 #[cfg(test)]
