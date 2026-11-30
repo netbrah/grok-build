@@ -2091,6 +2091,9 @@ mod turn_end_reporting_tests;
 #[path = "acp_session_tests/native_messages_replay_tests.rs"]
 mod native_messages_replay_tests;
 #[cfg(test)]
+#[path = "acp_session_tests/wire_order_tests.rs"]
+mod wire_order_tests;
+#[cfg(test)]
 #[path = "acp_session_tests/turn/turn_start_anchor_tests.rs"]
 mod turn_start_anchor_tests;
 #[cfg(test)]
