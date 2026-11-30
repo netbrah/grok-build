@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
 # Runs TLC on cfg/<glob>. Usage: ./run-all.sh ['SHR_*'] ; logs in logs/, one line each in logs/summary.tsv.
-# Needs java and tla2tools.jar v1.8.0 (TLA2TOOLS=/path/to/tla2tools.jar).
+# Needs java and tla2tools.jar (run with TLC2 2026.11.19 rev bc1b506) (TLA2TOOLS=/path/to/tla2tools.jar).
 set -u
 cd "$(dirname "$0")"
 JAR=${TLA2TOOLS:-/workspace/harness-lab/tools/tla2tools.jar}
 mkdir -p logs
 pat=${1:-*}
-for cfg in cfg/$pat.cfg cfg-reuse/$pat.cfg; do
+for cfg in cfg/$pat.cfg cfg-reuse/$pat.cfg ${PENDING:+cfg-pending/$pat.cfg}; do
   [ -e "$cfg" ] || continue
   name=$(basename "$cfg" .cfg)
   case $name in
     SHR_*) tla=StaleHistoryRetry ;; SA_*) tla=SiteAgreement ;; NP_*) tla=NativePlayback ;;
     SR_f1_*) tla=StripRetry ;; SR_f2_*) tla=ReplayCutover ;; TR_*) tla=$name ;;
+    RT_*) tla=R23Turn ;; FL_*) tla=FormLatch ;;
     *) echo "unknown $name" >&2; continue ;;
   esac
   ( cd spec && timeout 600 java -XX:+UseParallelGC -cp "$JAR" tlc2.TLC -deadlock -workers 4 -noGenerateSpecTE \
