@@ -54,9 +54,10 @@
 //! `ApiBackend`, and on the TARGET row's admission gate"), not a fourth name for
 //! a family.
 //! Hosted wire-family drops live in `project_switch_history`. A Responses pair
-//! (`tool_search_call` / `tool_search_output`) leaves on a non-Responses target,
-//! and a Messages pair (`server_tool_use` / `tool_search_tool_result`) leaves on
-//! a non-Messages target. Both halves of a family share that decision, so the
+//! (`tool_search_call` / `tool_search_output`) leaves on a Messages target, and
+//! a Messages pair (`server_tool_use` / `tool_search_tool_result`) leaves on a
+//! Responses target. Chat Completions and GenerateContent keep both families
+//! and demote them to text at encode time (D3). Both halves of a family share that decision, so the
 //! drop is pair-atomic, and each removed item is `ForeignHostedToolSearch`.
 //! The native D0–D3 tier arm is still apex-waj.2: a same-wire pair is kept.
 //!
@@ -118,7 +119,8 @@ pub enum DropReason {
     VertexUnpairedToolResult,
     /// Native Gemini parts belong only to their owning GenerateContent model.
     ForeignGeminiCodeExecution,
-    /// A hosted discovery item whose wire family is not the target backend.
+    /// A hosted discovery item from the other hosted wire family: a Responses
+    /// pair on a Messages target, or a Messages pair on a Responses target.
     /// Responses kinds (`tool_search_call`, `tool_search_output`) belong on
     /// Responses. Messages kinds (`server_tool_use`, `tool_search_tool_result`)
     /// belong on Messages. Both halves of a pair share a family, so removing
@@ -349,18 +351,20 @@ pub fn project_switch_history(
 
 /// Whether a hosted discovery kind is legal on `backend`.
 ///
-/// Responses and Messages each own one pair. Chat and Gemini own neither, so
-/// both families drop there. The two halves of a pair are one family, which
-/// is what makes the drop pair-atomic without a second pass.
+/// Responses and Messages each own one pair, and each drops only the other's.
+/// Chat Completions and GenerateContent own neither and keep both: their
+/// encoders render the D3 text stub (`chat_completions.rs`, `gemini.rs`
+/// `text_summary()`), so R→CC→R stays lossless. The two halves of a pair are
+/// one family, which is what makes the drop pair-atomic without a second pass.
 fn discovery_kind_belongs_on_target(
     kind: super::tool_search::ToolSearchKind,
     backend: &ApiBackend,
 ) -> bool {
     use super::tool_search::ToolSearchKind;
     match kind {
-        ToolSearchKind::Call | ToolSearchKind::Output => *backend == ApiBackend::Responses,
+        ToolSearchKind::Call | ToolSearchKind::Output => *backend != ApiBackend::Messages,
         ToolSearchKind::ServerToolUse | ToolSearchKind::ToolSearchToolResult => {
-            *backend == ApiBackend::Messages
+            *backend != ApiBackend::Responses
         }
     }
 }
