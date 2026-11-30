@@ -2378,13 +2378,12 @@ fn block_types(blocks: &[serde_json::Value]) -> Vec<&str> {
         .collect()
 }
 
-/// f1 (harness-lead review of grok-build#8; ant probe harness-lab#45): a
-/// Reasoning item that FOLLOWS its assistant (fixture G's sibling shape) is
-/// emitted BEFORE that assistant's text/tool_use. Appending it after the
-/// tool_use sends [text, tool_use, thinking], which Messages flags as
-/// prefix_binding_mismatch (stale thinking) and documents as a possible 400.
+/// Arrival order (f1b hoist dropped, harness-lead 09:20 ET): with
+/// ef9fb87d's storage order a Reasoning after an Assistant in one buffer is
+/// a neutral-render T2 that arrived after the stand-ins, so it is appended in
+/// item order, never hoisted. A-then-R is hand-built here.
 #[test]
-fn thinking_run_f1_following_sibling_thinking_leads_its_assistant() {
+fn thinking_run_f1_following_sibling_keeps_arrival_order() {
     let req = ConversationRequest::from_items(vec![
         ConversationItem::user("q1"),
         assistant_with_tool_call("let me check", "call_f1", "claude-opus-9"),
@@ -2400,13 +2399,17 @@ fn thinking_run_f1_following_sibling_thinking_leads_its_assistant() {
     let turn = thinking_run_by_text(&assistants, "let me check");
     assert_eq!(
         block_types(turn),
-        vec!["thinking", "text", "tool_use"],
-        "the forwarded thinking leads its assistant's text/tool_use: {turn:?}"
+        vec!["text", "tool_use", "thinking"],
+        "the forwarded thinking keeps arrival order: {turn:?}"
     );
-    assert_eq!(turn[0]["signature"], "sig-sibling");
+    assert_eq!(turn[2]["signature"], "sig-sibling");
 }
 
-/// f1: two following siblings both lead the assistant and keep item order.
+/// Arrival order (f1b hoist dropped, harness-lead 09:20 ET): with
+/// ef9fb87d's storage order a Reasoning after an Assistant in one buffer is
+/// a neutral-render T2 that arrived after the stand-ins, so it is appended in
+/// item order, never hoisted. A-then-R is hand-built here.
+/// Two following siblings keep item order after the assistant.
 #[test]
 fn thinking_run_f1_following_siblings_keep_item_order() {
     let req = ConversationRequest::from_items(vec![
@@ -2425,11 +2428,11 @@ fn thinking_run_f1_following_siblings_keep_item_order() {
     let turn = thinking_run_by_text(&assistants, "let me check");
     assert_eq!(
         block_types(turn),
-        vec!["thinking", "thinking", "text", "tool_use"],
+        vec!["text", "tool_use", "thinking", "thinking"],
         "{turn:?}"
     );
-    assert_eq!(turn[0]["signature"], "sig-first");
-    assert_eq!(turn[1]["signature"], "sig-second");
+    assert_eq!(turn[2]["signature"], "sig-first");
+    assert_eq!(turn[3]["signature"], "sig-second");
 }
 
 /// f1: a Reasoning that OPENS its turn (Claude's own stream order) still
@@ -2475,14 +2478,14 @@ fn assistant_text(text: &str, model: &str) -> ConversationItem {
     })
 }
 
-/// f1b (harness-lead re-review of 8bb5947a): consecutive assistants merge
-/// into ONE wire message, so a following Reasoning must lead the whole
-/// message, not the last sub-assistant. Inserting at A2's start sends
-/// [A1 text, thinking, A2 text, tool_use] — thinking after text, the same
-/// stale/prefix_binding_mismatch shape harness-lab#45 flagged (RED at
-/// 8bb5947a).
+/// Arrival order (f1b hoist dropped, harness-lead 09:20 ET): with
+/// ef9fb87d's storage order a Reasoning after an Assistant in one buffer is
+/// a neutral-render T2 that arrived after the stand-ins, so it is appended in
+/// item order, never hoisted. A-then-R is hand-built here.
+/// Consecutive assistants merge into ONE wire message; a following
+/// Reasoning is appended after both, not hoisted to the message head.
 #[test]
-fn thinking_run_f1b_merged_assistants_thinking_leads_the_message() {
+fn thinking_run_f1b_merged_assistants_keep_arrival_order() {
     let req = ConversationRequest::from_items(vec![
         ConversationItem::user("q1"),
         assistant_text("first part", "claude-opus-9"),
@@ -2499,12 +2502,12 @@ fn thinking_run_f1b_merged_assistants_thinking_leads_the_message() {
     let turn = thinking_run_by_text(&assistants, "let me check");
     assert_eq!(
         block_types(turn),
-        vec!["thinking", "text", "text", "tool_use"],
-        "the forwarded thinking leads the merged assistant message: {turn:?}"
+        vec!["text", "text", "tool_use", "thinking"],
+        "the forwarded thinking keeps arrival order in the merged message: {turn:?}"
     );
-    assert_eq!(turn[0]["signature"], "sig-merged");
-    assert_eq!(turn[1]["text"], "first part");
-    assert_eq!(turn[2]["text"], "let me check");
+    assert_eq!(turn[0]["text"], "first part");
+    assert_eq!(turn[1]["text"], "let me check");
+    assert_eq!(turn[3]["signature"], "sig-merged");
 }
 
 // ----------------------------------------------------------------------------
@@ -2713,11 +2716,11 @@ fn thinking_run_n6_d2_flush_does_not_leak_a_stale_owner() {
     assert!(body_sigs(&req).is_empty(), "{messages:?}");
 }
 
-/// f1b flag pin (mutant C): a discovery server_tool_use buffered with NO
-/// assistant, then R — the flag is false, so the block is APPENDED after the
-/// tool_use (Claude's own interleaved stream order), not hoisted.
+/// Arrival order: a discovery server_tool_use buffered with no assistant,
+/// then R — the block is APPENDED after the tool_use (Claude's own
+/// interleaved stream order).
 #[test]
-fn thinking_run_f1b_no_assistant_buffer_appends() {
+fn thinking_run_server_block_then_reasoning_appends() {
     let req = ConversationRequest::from_items(vec![
         ConversationItem::user("q1"),
         t4pp_server_call(),
@@ -2745,17 +2748,11 @@ fn thinking_run_f1b_no_assistant_buffer_appends() {
     );
 }
 
-/// f1b guard (harness-lead, apex r15 addendum 6 @18cf7c9): no producer stores
-/// [server block, A, R] in one buffer (R..., D..., then A), so the hoist must
-/// never move thinking ahead of a server block. Debug builds trip the
-/// encoder's debug_assert on this hand-built shape; release builds keep the
-/// pinned leading-run order [thinking, tool_use, text].
+/// Arrival order with a server block (f1b hoist dropped; ant @01a3657:
+/// thinking after server_tool_use is legal): [server_tool_use, A, R] keeps
+/// item order, so the thinking never jumps the server block.
 #[test]
-#[cfg_attr(
-    debug_assertions,
-    should_panic(expected = "f1b hoist with a server block")
-)]
-fn thinking_run_f1b_discovery_then_assistant_then_reasoning_leads() {
+fn thinking_run_server_block_then_assistant_then_reasoning_keeps_arrival_order() {
     let req = ConversationRequest::from_items(vec![
         ConversationItem::user("q1"),
         t4pp_server_call(),
@@ -2771,10 +2768,10 @@ fn thinking_run_f1b_discovery_then_assistant_then_reasoning_leads() {
     let turn = thinking_run_by_text(&assistants, "answer");
     assert_eq!(
         block_types(turn),
-        vec!["thinking", "tool_use", "text"],
+        vec!["tool_use", "text", "thinking"],
         "{turn:?}"
     );
-    assert_eq!(turn[0]["signature"], "sig-after");
+    assert_eq!(turn[2]["signature"], "sig-after");
 }
 
 // ============================================================================
@@ -3814,7 +3811,7 @@ fn fixture_g() -> ConversationRequest {
             }),
             // Producer order (apex r15 addendum 5): the reasoning is stored
             // before its assistant. The A-then-R shape is guarded by
-            // thinking_run_f1b_merged_assistants_thinking_leads_the_message.
+            // thinking_run_f1b_merged_assistants_keep_arrival_order.
             reasoning_sibling("rs_g1", "weighing how to read it", Some("sig_g1")),
             ConversationItem::Assistant(AssistantItem {
                 content: "let me check".into(),

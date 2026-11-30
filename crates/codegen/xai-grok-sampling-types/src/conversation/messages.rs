@@ -1193,26 +1193,6 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
     let slug_is_claude =
         projection::model_boundary_class(model_slug) == projection::Boundary::Vertex;
     let owner_models = projection::forward_owner_models(&items);
-    // f1/f1b (grok-build#8 review; ant probe harness-lab#45): whether the
-    // current pending_assistant buffer holds an Assistant since the last
-    // flush. When it does, a Reasoning that FOLLOWS it is inserted at the end
-    // of the buffer's leading Thinking run (the first non-Thinking index), so
-    // it leads the WHOLE wire message — consecutive assistants merge into
-    // one message, so leading only the last sub-assistant would still send
-    // [A1 text, thinking, ...] — and sibling thinking keeps item order.
-    // Appending after text/tool_use sends [text, tool_use, thinking], which
-    // Messages flags prefix_binding_mismatch (the thinking reaches the model
-    // stale) and documents as a possible 400. false = no assistant in the
-    // buffer (a Reasoning that opens its turn); the block is appended.
-    let mut buffer_has_assistant = false;
-    // Whether the current buffer holds a server block (a BackendToolCall or
-    // a Discovery member, native or rendered) since the last flush. The
-    // f1b hoist must never move thinking ahead of one: every producer stores
-    // R..., D..., then A (xai-grok-sampler/src/stream/messages.rs:1186-1204;
-    // apex r15 addendum 6), so the hoist fires only on the neutral render
-    // (which replaces the server blocks with `Assistant(None)`) and on
-    // hand-built A-then-R history. Debug-asserted at the insert.
-    let mut buffer_has_server_block = false;
 
     let sanitize_tool_call_id = |id: &str| -> String {
         id.chars()
@@ -1276,8 +1256,6 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
         match item {
             ConversationItem::System(s) => {
                 flush_assistant(&mut pending_assistant, &mut messages);
-                buffer_has_assistant = false;
-                buffer_has_server_block = false;
                 // R1 edge: System flushes the pending user run (no message
                 // is produced).
                 flush_user(&mut pending_user, &mut messages);
@@ -1291,8 +1269,6 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
             }
             ConversationItem::User(u) => {
                 flush_assistant(&mut pending_assistant, &mut messages);
-                buffer_has_assistant = false;
-                buffer_has_server_block = false;
                 // R1: accumulate instead of pushing a fresh user message per
                 // item (xli append_to_role merge, wire.rs:1071) — consecutive
                 // user-role content becomes ONE user message.
@@ -1319,7 +1295,6 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                 flush_user(&mut pending_user, &mut messages);
                 pending_user_cm = false;
                 pending_user_class = None;
-                buffer_has_assistant = true;
                 if !a.content.is_empty() {
                     pending_assistant.push(ContentBlock::Text {
                         text: a.content.as_ref().to_owned(),
@@ -1341,8 +1316,6 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
             }
             ConversationItem::ToolResult(t) => {
                 flush_assistant(&mut pending_assistant, &mut messages);
-                buffer_has_assistant = false;
-                buffer_has_server_block = false;
                 let content = if t.images.is_empty() {
                     ToolResultContent::Text(t.content.as_ref().to_owned())
                 } else {
@@ -1390,7 +1363,6 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                 flush_user(&mut pending_user, &mut messages);
                 pending_user_cm = false;
                 pending_user_class = None;
-                buffer_has_server_block = true;
                 pending_assistant.push(ContentBlock::Text {
                     text: b.text_summary(),
                     citations: crate::presence::WirePresence::missing(),
@@ -1419,7 +1391,6 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                 flush_user(&mut pending_user, &mut messages);
                 pending_user_cm = false;
                 pending_user_class = None;
-                buffer_has_server_block = true;
                 if native_messages_selected
                     && matches!(
                         item.kind(),
@@ -1531,8 +1502,6 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                                 // the pair is adjacent whatever item follows
                                 // (G-20).
                                 flush_assistant(&mut pending_assistant, &mut messages);
-                                buffer_has_assistant = false;
-                                buffer_has_server_block = false;
                                 pending_user.push(ContentBlock::ToolResult {
                                     tool_use_id,
                                     content: ToolResultContent::Blocks(
@@ -1590,27 +1559,10 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                         None => !signature.is_empty(),
                     };
                 if !r8_suppressed && (!thinking.is_empty() || !signature.is_empty()) {
-                    let block = ContentBlock::Thinking {
+                    pending_assistant.push(ContentBlock::Thinking {
                         thinking,
                         signature,
-                    };
-                    // f1b: lead the whole buffered assistant message, after
-                    // any thinking already leading it.
-                    if buffer_has_assistant {
-                        debug_assert!(
-                            !buffer_has_server_block,
-                            "f1b hoist with a server block in the buffer: no producer \
-                             stores a Reasoning after its Assistant behind a \
-                             BackendToolCall/Discovery (apex r15 addendum 6)"
-                        );
-                        let at = pending_assistant
-                            .iter()
-                            .position(|b| !matches!(b, ContentBlock::Thinking { .. }))
-                            .unwrap_or(pending_assistant.len());
-                        pending_assistant.insert(at, block);
-                    } else {
-                        pending_assistant.push(block);
-                    }
+                    });
                 }
             }
         }
