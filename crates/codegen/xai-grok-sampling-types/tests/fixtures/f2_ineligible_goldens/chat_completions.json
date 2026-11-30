@@ -1,0 +1,109 @@
+{
+  "sampling_config": {
+    "base_url": "https://example.invalid",
+    "model": "chat-completions-row",
+    "max_completion_tokens": null,
+    "temperature": null,
+    "top_p": null,
+    "supports_search_tool": true,
+    "tool_search": "off",
+    "api_backend": "chat_completions",
+    "context_window": 128000
+  },
+  "tool_specs": [
+    {
+      "name": "read_file",
+      "description": "read_file description",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      },
+      "exposure": "immediate"
+    },
+    {
+      "name": "search_tool",
+      "description": "search_tool description",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      },
+      "exposure": "immediate"
+    },
+    {
+      "name": "use_tool",
+      "description": "use_tool description",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      },
+      "exposure": "immediate"
+    }
+  ],
+  "responses_body": {
+    "input": [
+      {
+        "type": "message",
+        "role": "user",
+        "content": "pin"
+      }
+    ],
+    "model": "chat-completions-row",
+    "reasoning": {
+      "summary": "concise"
+    },
+    "tools": [
+      {
+        "type": "tool_search",
+        "execution": "client",
+        "description": "# Tool discovery\n\nSearches over deferred tool metadata with BM25 and exposes matching tools for the next model call.\n\nSome of the tools may not have been provided to you upfront, and you should use this tool (`tool_search`) to search for the required tools. For MCP tool discovery, always use `tool_search` instead of `list_mcp_resources` or `list_mcp_resource_templates`.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "limit": {
+              "type": "number",
+              "description": "Maximum number of tools to return. Defaults to 8."
+            },
+            "query": {
+              "type": "string",
+              "description": "Search query for deferred tools."
+            }
+          },
+          "required": [
+            "query"
+          ],
+          "additionalProperties": false
+        }
+      },
+      {
+        "type": "function",
+        "name": "read_file",
+        "parameters": {
+          "type": "object",
+          "properties": {}
+        },
+        "description": "read_file description"
+      },
+      {
+        "type": "function",
+        "name": "search_tool",
+        "parameters": {
+          "type": "object",
+          "properties": {}
+        },
+        "description": "search_tool description"
+      },
+      {
+        "type": "function",
+        "name": "use_tool",
+        "parameters": {
+          "type": "object",
+          "properties": {}
+        },
+        "description": "use_tool description"
+      },
+      {
+        "type": "web_search"
+      }
+    ]
+  }
+}

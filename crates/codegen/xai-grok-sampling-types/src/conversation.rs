@@ -3596,6 +3596,10 @@ mod responses_tests;
 mod hosted_search_u2;
 
 #[cfg(test)]
+#[path = "conversation/f2_ineligible_goldens.rs"]
+mod f2_ineligible_goldens;
+
+#[cfg(test)]
 #[path = "conversation/hosted_search_u3.rs"]
 mod hosted_search_u3;
 
