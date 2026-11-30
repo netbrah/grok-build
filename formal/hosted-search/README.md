@@ -39,7 +39,7 @@ The TLA+ models do not read the Rust code. A run is tied to a commit only by the
 
 | invariant (TLA+ / contracts.mjs) | brief clause | broken by |
 |---|---|---|
-| `U2.ServerBare`, `U2.ExactlyOneDeclaration` | Unit 2: bare `{"type":"tool_search"}` (brief :18, :32) | `m6`, `m12`, fc `server_with_params`, `double_declaration` |
+| `U2.ServerBare`, `U2.ExactlyOneDeclaration` | Unit 2: bare `{"type":"tool_search"}` (brief :18, :32). r5 (EL 2026-11-30, hs-live P2): a Server row declares iff at least one tool has `defer_loading:true`. With zero deferred tools there is no declaration and the body equals the Off body, because the provider answers a declaration with no deferred tool with a 400 | `m6`, `m12`, `m21` (`expect ONLY`), fc `server_with_params`, `double_declaration`, `declare_without_deferred`. Positive trace: `good-u2-server-deferred-iff` |
 | `U2.DeferLoadingKept` | Unit 2: keep `defer_loading` | `m7`, fc `drop_defer_loading` |
 | `U2.ByteIdentical`, `U2.OnlyDeclarationDiffers` | Unit 2: off/client byte-identical | `m8`, fc `client_changed` |
 | `ReplayStripsResponseOnly` | Unit 3: "minus `created_by`", on every item (oai :32-36) | `replay_created_by`, `strip_discovery_only`, `m1`, `m13` |
