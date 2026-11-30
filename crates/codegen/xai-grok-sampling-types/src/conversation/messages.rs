@@ -1356,7 +1356,40 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
             // the names are G-16's reason, the split is G-20's — never a stub
             // declaration, never an invented id.
             ConversationItem::Discovery { item } => {
-                flush_user(&mut pending_user, &mut messages);
+                // Parallel search answers share the user message after their call batch.
+                let continues_d2_result_batch = !native_messages_selected
+                    && !no_current_tool_surface
+                    && matches!(
+                        item.kind(),
+                        tool_search::ToolSearchKind::Output
+                            | tool_search::ToolSearchKind::ToolSearchToolResult
+                    )
+                    && item_idx
+                        .checked_sub(1)
+                        .and_then(|previous| items.get(previous))
+                        .is_some_and(|previous| {
+                            matches!(previous, ConversationItem::Discovery { item: prior }
+                                if matches!(prior.kind(), tool_search::ToolSearchKind::Output
+                                    | tool_search::ToolSearchKind::ToolSearchToolResult))
+                        })
+                    && pending_assistant.is_empty()
+                    && !pending_user.is_empty()
+                    && item.call_id().is_some_and(|id| {
+                        pending_user.iter().all(|block| {
+                            matches!(block, ContentBlock::ToolResult { tool_use_id, .. }
+                                if tool_use_id.as_str() != id)
+                        }) && messages.last().is_some_and(|message| {
+                            matches!(message.role, MessageRole::Assistant)
+                                && matches!(&message.content, MessageContent::Blocks(blocks)
+                                if blocks.iter().any(|block| {
+                                    matches!(block, ContentBlock::ToolUse { id: emitted, .. }
+                                        if emitted.as_str() == id)
+                                }))
+                        })
+                    });
+                if !continues_d2_result_batch {
+                    flush_user(&mut pending_user, &mut messages);
+                }
                 pending_user_cm = false;
                 pending_user_class = None;
                 if native_messages_selected
@@ -1449,19 +1482,16 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                             .then(|| item.call_id().map(str::to_owned))
                             .flatten()
                             .filter(|id| {
-                                // The call half must have emitted the
-                                // matching tool_use into the CURRENT
-                                // assistant buffer — otherwise the
-                                // tool_result is an orphan the adjacency
-                                // pass strips (G-20), so degrade instead.
-                                pending_assistant.iter().any(|b| {
-                                    matches!(
-                                        b,
-                                        ContentBlock::ToolUse {
-                                            id: emitted, ..
-                                        } if emitted == id
-                                    )
-                                })
+                                // Match the open assistant buffer or its adjacent result batch.
+                                continues_d2_result_batch
+                                    || pending_assistant.iter().any(|b| {
+                                        matches!(
+                                            b,
+                                            ContentBlock::ToolUse {
+                                                id: emitted, ..
+                                            } if emitted == id
+                                        )
+                                    })
                             });
                         match paired_id {
                             Some(tool_use_id) => {
@@ -1493,6 +1523,7 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                                      400 guard — no stub declaration, no \
                                      invented id)"
                                 );
+                                flush_user(&mut pending_user, &mut messages);
                                 pending_assistant.push(ContentBlock::Text {
                                     text: item.text_summary(),
                                     citations: crate::presence::WirePresence::missing(),

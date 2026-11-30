@@ -10,6 +10,9 @@ use xai_grok_sampling_types::messages::{
 };
 use xai_grok_sampling_types::presence::WirePresence;
 
+#[path = "messages_replay_order_contract_tests.rs"]
+mod replay_order_contract;
+
 fn nth<T>(xs: &[T], i: usize) -> &T {
     let Some(x) = xs.get(i) else {
         panic!("expected item {i}, got {} items", xs.len());
