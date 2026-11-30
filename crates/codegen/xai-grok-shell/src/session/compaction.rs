@@ -342,7 +342,7 @@ impl SessionActor {
             tool_choice: self.compaction.tool_choice,
         });
         let (cancel, _cancel_scope) = self.compaction.cancel.enter();
-        match generate_session_compact(
+        match Box::pin(generate_session_compact(
             history,
             compaction_tool_tokens,
             tool_surface,
@@ -354,7 +354,7 @@ impl SessionActor {
             self.compaction.tool_choice,
             &cancel,
             None,
-        )
+        ))
         .await
         {
             Ok(out) => Some(out),
@@ -1870,30 +1870,29 @@ impl SessionActor {
         let remote_v2_cap_supported = sampling_config
             .max_completion_tokens
             .is_none_or(|cap| cap >= 20_000);
-        let pending_switch = self.pending_switch_target().await;
+        let pending_switch = Box::pin(self.pending_switch_target()).await;
         if remote_v2_selected && remote_v2_cap_supported {
-            return self
-                .run_codex_remote_compact(
-                    &codex_provider_conversation,
-                    &sampling_config,
-                    &mut binding,
-                    sampling_client,
-                    user_context.as_deref(),
-                    auto_trigger,
-                    estimated_input_tokens,
-                    context_window,
-                    tool_surface,
-                    compaction_tool_tokens,
-                    &segment_messages,
-                    tokens_before,
-                    auto_continue,
-                    compact_source,
-                    cancel,
-                    compaction,
-                    pre_compaction_ms,
-                    pending_switch.clone(),
-                )
-                .await;
+            return Box::pin(self.run_codex_remote_compact(
+                &codex_provider_conversation,
+                &sampling_config,
+                &mut binding,
+                sampling_client,
+                user_context.as_deref(),
+                auto_trigger,
+                estimated_input_tokens,
+                context_window,
+                tool_surface,
+                compaction_tool_tokens,
+                &segment_messages,
+                tokens_before,
+                auto_continue,
+                compact_source,
+                cancel,
+                compaction,
+                pre_compaction_ms,
+                pending_switch.clone(),
+            ))
+            .await;
         }
         if remote_v2_selected {
             tracing::warn!(
