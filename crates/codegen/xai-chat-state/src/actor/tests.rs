@@ -46,6 +46,7 @@ fn test_config_with_window(context_window: u64) -> SamplingConfig {
         disable_parallel_tool_use: None,
         tool_cache_breakpoint: None,
         supports_search_tool: false,
+        provably_non_xai: true,
         server_tools: None,
         mcp_servers: None,
         mcp_toolset_server: None,
@@ -1501,6 +1502,7 @@ async fn update_sampling_config_is_queryable() {
         disable_parallel_tool_use: None,
         tool_cache_breakpoint: None,
         supports_search_tool: false,
+        provably_non_xai: true,
         server_tools: None,
         mcp_servers: None,
         mcp_toolset_server: None,
@@ -1934,6 +1936,7 @@ async fn build_request_uses_sampling_config() {
         disable_parallel_tool_use: None,
         tool_cache_breakpoint: None,
         supports_search_tool: false,
+        provably_non_xai: true,
         server_tools: None,
         mcp_servers: None,
         mcp_toolset_server: None,
@@ -4484,6 +4487,7 @@ async fn sampling_config_survives_compaction_replacement() {
         disable_parallel_tool_use: None,
         tool_cache_breakpoint: None,
         supports_search_tool: false,
+        provably_non_xai: true,
         server_tools: None,
         mcp_servers: None,
         mcp_toolset_server: None,
@@ -4585,6 +4589,7 @@ async fn model_metadata_lost_after_compaction_then_recovered_on_next_turn() {
         disable_parallel_tool_use: None,
         tool_cache_breakpoint: None,
         supports_search_tool: false,
+        provably_non_xai: true,
         server_tools: None,
         mcp_servers: None,
         mcp_toolset_server: None,
@@ -4679,6 +4684,7 @@ async fn context_window_downgrade_triggers_auto_compact() {
         disable_parallel_tool_use: None,
         tool_cache_breakpoint: None,
         supports_search_tool: false,
+        provably_non_xai: true,
         server_tools: None,
         mcp_servers: None,
         mcp_toolset_server: None,
@@ -5911,6 +5917,7 @@ fn az_strict_responses_route() -> TargetRoute {
         xai_grok_sampling_types::SearchAdmission {
             supports_search_tool: false,
             has_searchable_tools: false,
+            provably_non_xai: true,
         },
     )
 }
@@ -5949,6 +5956,7 @@ async fn route_tuple_reaches_the_projector_from_the_actor() {
     let admission = xai_grok_sampling_types::SearchAdmission {
         supports_search_tool: true,
         has_searchable_tools: true,
+        provably_non_xai: true,
     };
     assert!(
         admission.admitted(),
@@ -6225,6 +6233,7 @@ fn row_config(model: &str) -> SamplingConfig {
 fn flagged_row_config(model: &str) -> SamplingConfig {
     SamplingConfig {
         supports_search_tool: true,
+        provably_non_xai: true,
         ..row_config(model)
     }
 }
@@ -6284,6 +6293,7 @@ async fn build_request_carries_the_row_flag_over_its_own_tool_surface() {
         Some(xai_grok_sampling_types::SearchAdmission {
             supports_search_tool: false,
             has_searchable_tools: true,
+            provably_non_xai: true,
         }),
         "an unflagged row still reports the surface it declares, and `admitted()` is what keeps \
          it off the wire"
@@ -6302,6 +6312,7 @@ async fn build_request_carries_the_row_flag_over_its_own_tool_surface() {
         Some(xai_grok_sampling_types::SearchAdmission {
             supports_search_tool: true,
             has_searchable_tools: true,
+            provably_non_xai: true,
         }),
         "an admitted row plus a declared tool must put an admitted admission on the request"
     );
@@ -6316,6 +6327,7 @@ async fn build_request_carries_the_row_flag_over_its_own_tool_surface() {
         Some(xai_grok_sampling_types::SearchAdmission {
             supports_search_tool: true,
             has_searchable_tools: false,
+            provably_non_xai: true,
         }),
         "the surface half is this request's own: declaring nothing closes the gate even though \
          the row's flag is still on"
@@ -6453,6 +6465,7 @@ async fn resuming_onto_an_admitting_row_keeps_the_declaration() {
         Some(xai_grok_sampling_types::SearchAdmission {
             supports_search_tool: true,
             has_searchable_tools: true,
+            provably_non_xai: true,
         }),
         "a refresh that leaves the row in place must not cost the session its declaration"
     );
@@ -6681,6 +6694,7 @@ async fn a_switch_projection_cannot_re_admit_a_row_the_installed_config_declines
         xai_grok_sampling_types::SearchAdmission {
             supports_search_tool: true,
             has_searchable_tools: true,
+            provably_non_xai: true,
         },
     );
     h.handle
@@ -7519,6 +7533,7 @@ async fn bound_build_selects_candidates_on_captured_row() {
                     Some(SearchAdmission {
                         supports_search_tool: current.config.supports_search_tool,
                         has_searchable_tools: true,
+                        provably_non_xai: true,
                     }),
                     serde_json::to_value(&current.config).unwrap(),
                     current.credentials.clone(),
@@ -7585,6 +7600,7 @@ async fn bound_build_keeps_legacy_builtin_admission_and_single_builder() {
             Some(SearchAdmission {
                 supports_search_tool: true,
                 has_searchable_tools: false,
+                provably_non_xai: true,
             }),
             "admission must use the actual selected tool surface, not the nonempty candidates",
         );
@@ -7643,6 +7659,7 @@ async fn bound_build_keeps_legacy_builtin_admission_and_single_builder() {
                 Some(SearchAdmission {
                     supports_search_tool: row.config.supports_search_tool,
                     has_searchable_tools: !tools.is_empty(),
+                    provably_non_xai: true,
                 }),
                 "builtin admission must remain the isolated legacy baseline",
             );
@@ -7915,6 +7932,7 @@ fn keep_route() -> (
     let admission = SearchAdmission {
         supports_search_tool: true,
         has_searchable_tools: true,
+        provably_non_xai: true,
     };
     let route = TargetRoute::new(ApiBackend::Messages, Boundary::Vertex, admission);
     let domain = NativeReplayDomain {

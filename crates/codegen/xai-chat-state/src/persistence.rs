@@ -620,6 +620,7 @@ pub mod native {
             let admission = xai_grok_sampling_types::SearchAdmission {
                 supports_search_tool: metadata.original_admission.supports_search_tool,
                 has_searchable_tools: metadata.original_admission.has_searchable_tools,
+                provably_non_xai: metadata.original_admission.provably_non_xai,
             };
             let domain = metadata.target.domain();
             let route = TargetRoute::new(
@@ -969,6 +970,7 @@ pub mod native {
             original_admission: NativeProjectionAdmission {
                 supports_search_tool: context.capture().original_admission.supports_search_tool,
                 has_searchable_tools: context.capture().original_admission.has_searchable_tools,
+                provably_non_xai: context.capture().original_admission.provably_non_xai,
             },
             target: NativeProjectionDomain::from(&context.capture().target),
             versions: NativeProjectionVersions {
@@ -1197,8 +1199,13 @@ pub mod native {
                 return Err(NativeUnavailable::StaleHistory);
             }
             if history_boundary(&request.items)? != *preparation.mapping().send() {
-                // The request was rewritten after the sealed mapping.
-                return Err(NativeUnavailable::StaleHistoryRace);
+                // A post-seal rewrite is a pure function of the mode, the
+                // admission, and the history. Rebuilding repeats it, so this
+                // is a defect, not a race.
+                tracing::error!(
+                    "native history defect: request items were rewritten after the sealed mapping"
+                );
+                return Err(NativeUnavailable::StaleHistory);
             }
             let mut durable_view = self.clone();
             let mut policy_input = durable.clone();
@@ -5394,6 +5401,33 @@ pub mod native {
                 &snapshot,
                 NATIVE_SNAPSHOT_BYTES,
             )?);
+            next.record.previous_checkpoint = Some(add_raw_blob(
+                &mut next.blobs,
+                &mut next.blob_kinds,
+                "checkpoint",
+                &self.bytes,
+            )?);
+            next.record.generation = self
+                .record
+                .generation
+                .checked_add(1)
+                .ok_or(NativeUnavailable::Capacity)?;
+            next.record.high_water = next.record.generation;
+            next.seal_capacity()?;
+            next.validate()?;
+            Ok(next)
+        }
+
+        /// The next generation of this checkpoint, with the same history.
+        /// The compound proof is dropped so the successor can be stored as an
+        /// ordinary checkpoint. A late-ack test persists it and leaves `self`
+        /// in memory, digest included.
+        pub fn successor_generation(&self) -> Result<Self, NativeUnavailable> {
+            self.validate()?;
+            let mut next = self.clone();
+            next.compound_proof = None;
+            next.compound_lineage = false;
+            next.authority_digest = None;
             next.record.previous_checkpoint = Some(add_raw_blob(
                 &mut next.blobs,
                 &mut next.blob_kinds,

@@ -1307,6 +1307,7 @@ async fn reasoning_only_doomloop_turn_captures_every_generation_as_segments() {
                     disable_parallel_tool_use: None,
                     tool_cache_breakpoint: None,
                     supports_search_tool: false,
+                    provably_non_xai: true,
                     server_tools: None,
                     mcp_servers: None,
                     mcp_toolset_server: None,

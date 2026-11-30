@@ -118,6 +118,9 @@ impl SessionActor {
             disable_parallel_tool_use: sampling_config.disable_parallel_tool_use,
             tool_cache_breakpoint: sampling_config.tool_cache_breakpoint,
             supports_search_tool: row_supports_search_tool,
+            provably_non_xai: self
+                .models_manager
+                .model_provably_non_xai(&sampling_config.model),
             // MGW F1 (apex-ayl.115): the config-selected server-tool
             // surface rides the sampler carrier (F2 carrier precedent).
             server_tools: sampling_config.server_tools.clone(),
@@ -262,6 +265,8 @@ impl SessionActor {
                 sampling_config.api_backend.clone(),
                 row_supports_search_tool,
                 has_searchable_tools,
+                self.models_manager
+                    .model_provably_non_xai(&sampling_config.model),
             );
             self.apply_switch_projection(
                 &sampling_config.model,
@@ -960,6 +965,7 @@ mod tests {
             SearchAdmission {
                 supports_search_tool: true,
                 has_searchable_tools: true,
+                provably_non_xai: true,
             },
             "both signals name the row fact they carry"
         );
@@ -975,6 +981,7 @@ mod tests {
             SearchAdmission {
                 supports_search_tool: false,
                 has_searchable_tools: true,
+                provably_non_xai: true,
             },
             "the row's flag must land in `supports_search_tool`, the surface in the other field — \
              a swapped pair closes this row for the wrong reason and opens an empty one"
@@ -995,6 +1002,7 @@ mod tests {
             SearchAdmission {
                 supports_search_tool: true,
                 has_searchable_tools: false,
+                provably_non_xai: true,
             },
             "the other asymmetric cell: the row's flag is unchanged by an empty surface"
         );
@@ -1051,6 +1059,7 @@ mod tests {
                     Some(xai_grok_sampling_types::SearchAdmission {
                         supports_search_tool: true,
                         has_searchable_tools: true,
+                        provably_non_xai: true,
                     }),
                     "the config the shell installs carries the flag it read off the catalog row, \
                      and that alone admits the next request"
@@ -1106,6 +1115,7 @@ mod tests {
                     Some(xai_grok_sampling_types::SearchAdmission {
                         supports_search_tool: true,
                         has_searchable_tools: true,
+                        provably_non_xai: true,
                     }),
                     "a mid-turn switch must not leave the session on a stale or missing flag: \
                      the row it moved to is flagged: {:?}",
@@ -1172,6 +1182,7 @@ mod tests {
                     Some(xai_grok_sampling_types::SearchAdmission {
                         supports_search_tool: true,
                         has_searchable_tools: true,
+                        provably_non_xai: true,
                     }),
                     "a re-route within the same catalog row must keep the declaration: the flag \
                      describes the row, and the routed id resolves back to it"

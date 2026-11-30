@@ -81,6 +81,7 @@ async fn create_test_actor(
             disable_parallel_tool_use: None,
             tool_cache_breakpoint: None,
             supports_search_tool: false,
+            provably_non_xai: true,
             server_tools: None,
             mcp_servers: None,
             mcp_toolset_server: None,
@@ -1065,6 +1066,7 @@ async fn family_switch_responses_target_preserves_reasoning_for_projection() {
                     xai_grok_sampling_types::SearchAdmission {
                         supports_search_tool: false,
                         has_searchable_tools: false,
+                        provably_non_xai: true,
                     },
                 ),
             )

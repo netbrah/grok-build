@@ -144,6 +144,7 @@ async fn create_test_actor_with_memory(
             disable_parallel_tool_use: None,
             tool_cache_breakpoint: None,
             supports_search_tool: false,
+            provably_non_xai: true,
             server_tools: None,
             mcp_servers: None,
             mcp_toolset_server: None,
@@ -1173,6 +1174,7 @@ async fn memory_flush_outgoing_request_is_text_only() {
                     xai_grok_sampling_types::ApiBackend::Messages,
                     false,
                     false,
+                    true,
                 ),
                 xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive
             );

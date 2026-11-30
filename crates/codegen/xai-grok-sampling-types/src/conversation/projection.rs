@@ -331,6 +331,7 @@ pub(crate) fn inert_route(boundary: Boundary) -> TargetRoute {
         SearchAdmission {
             supports_search_tool: false,
             has_searchable_tools: false,
+            provably_non_xai: true,
         },
     )
 }
@@ -2392,17 +2393,20 @@ mod tests {
     const ADMITTED: SearchAdmission = SearchAdmission {
         supports_search_tool: true,
         has_searchable_tools: true,
+        provably_non_xai: true,
     };
     /// Rule 3's second signal missing — nothing searchable to serve.
     const NOTHING_SEARCHABLE: SearchAdmission = SearchAdmission {
         supports_search_tool: true,
         has_searchable_tools: false,
+        provably_non_xai: true,
     };
     /// Rule 3's first signal missing — the row rejects the declaration (§5.3's
     /// XT-11 row).
     const ROW_REJECTS: SearchAdmission = SearchAdmission {
         supports_search_tool: false,
         has_searchable_tools: true,
+        provably_non_xai: true,
     };
     /// Both of rule 3's signals missing. The fourth combination, and the only
     /// one the other three rows cannot distinguish: an equality fold of the two
@@ -2413,6 +2417,7 @@ mod tests {
     const NEITHER_SIGNAL: SearchAdmission = SearchAdmission {
         supports_search_tool: false,
         has_searchable_tools: false,
+        provably_non_xai: true,
     };
 
     fn route(backend: ApiBackend, boundary: Boundary, admission: SearchAdmission) -> TargetRoute {
@@ -2488,6 +2493,7 @@ mod tests {
             !SearchAdmission {
                 supports_search_tool: true,
                 has_searchable_tools: has_searchable_tools(&no_tools),
+                provably_non_xai: true,
             }
             .admitted(),
             "a route with no declared tool surface is not searchable"

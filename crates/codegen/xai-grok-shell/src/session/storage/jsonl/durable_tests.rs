@@ -1500,6 +1500,7 @@ fn native_section7_encoder_fixture(
         original_admission: NativeProjectionAdmission {
             supports_search_tool: true,
             has_searchable_tools: true,
+            provably_non_xai: true,
         },
         target: domain,
         versions: NativeProjectionVersions {
@@ -1598,6 +1599,7 @@ fn native_section7_prepared_projection(
     let admission = xai_grok_sampling_types::SearchAdmission {
         supports_search_tool: false,
         has_searchable_tools: false,
+        provably_non_xai: true,
     };
     let domain = NativeReplayDomain {
         backend: if corrected {

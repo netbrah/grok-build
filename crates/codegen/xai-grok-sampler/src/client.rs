@@ -2148,6 +2148,19 @@ fn normalize_codex_remote_compaction_usage(usage: serde_json::Value) -> Result<r
 // SamplingClient
 // =============================================================================
 
+fn refuse_unproven_client_search(
+    entries: &[serde_json::Value],
+    admission: Option<xai_grok_sampling_types::SearchAdmission>,
+) -> Result<()> {
+    let provably = admission.is_some_and(|row| row.provably_non_xai);
+    if xai_grok_sampling_types::SearchAdmission::client_search_blocked(entries, provably) {
+        return Err(SamplingError::InvalidConfiguration(
+            "client-executed tool search is not admitted unless the row is provably non-xAI",
+        ));
+    }
+    Ok(())
+}
+
 impl SamplingClient {
     /// Uses an identity-specific client for configured mTLS; otherwise grabs the process-wide shared client.
     /// This does not perform any network I/O.
@@ -3414,6 +3427,7 @@ impl SamplingClient {
             &request.hosted_tools,
             request.search_admission,
         );
+        refuse_unproven_client_search(&extra_tool_entries, request.search_admission)?;
         let raw_input_replacements = request.raw_responses_input_replacements(
             xai_grok_sampling_types::ResponsesReplayDialect::Codex,
         );
@@ -3711,6 +3725,7 @@ impl SamplingClient {
                     original_admission: xai_grok_sampling_types::SearchAdmission {
                         supports_search_tool: false,
                         has_searchable_tools: false,
+                        provably_non_xai: true,
                     },
                     versions: NativeHistoryVersions {
                         schema: 0,
@@ -4427,6 +4442,7 @@ impl SamplingClient {
             &request.hosted_tools,
             request.search_admission,
         );
+        refuse_unproven_client_search(&extra_tools, request.search_admission)?;
 
         // Codex compaction carriers splice their opaque provider items back in
         // back in per wire dialect (apex-ayl.76): Codex restores the opaque
@@ -4525,6 +4541,7 @@ impl SamplingClient {
             &request.hosted_tools,
             request.search_admission,
         );
+        refuse_unproven_client_search(&extra_tools, request.search_admission)?;
 
         // Codex compaction carriers splice their opaque provider items back in
         // back in per wire dialect (apex-ayl.76): Codex restores the opaque
@@ -4980,6 +4997,7 @@ mod tests {
                 .unwrap_or(xai_grok_sampling_types::SearchAdmission {
                     supports_search_tool: false,
                     has_searchable_tools: false,
+                    provably_non_xai: true,
                 });
         request.search_admission = Some(admission);
         let domain = NativeReplayDomain {
@@ -8568,6 +8586,7 @@ mod tests {
         let admitted_route = xai_grok_sampling_types::SearchAdmission {
             supports_search_tool: true,
             has_searchable_tools: true,
+            provably_non_xai: true,
         };
         let entries =
             xai_grok_sampling_types::extra_tool_entries_for_route(&hosted, Some(admitted_route));
@@ -8620,14 +8639,17 @@ mod tests {
             Some(xai_grok_sampling_types::SearchAdmission {
                 supports_search_tool: false,
                 has_searchable_tools: false,
+                provably_non_xai: true,
             }),
             Some(xai_grok_sampling_types::SearchAdmission {
                 supports_search_tool: true,
                 has_searchable_tools: false,
+                provably_non_xai: true,
             }),
             Some(xai_grok_sampling_types::SearchAdmission {
                 supports_search_tool: false,
                 has_searchable_tools: true,
+                provably_non_xai: true,
             }),
         ] {
             let mut routed = typed_body();
@@ -8693,6 +8715,7 @@ mod tests {
         xai_grok_sampling_types::SearchAdmission {
             supports_search_tool: true,
             has_searchable_tools: true,
+            provably_non_xai: true,
         };
 
     /// The declaration types in the final top-level `tools` array, in wire order.
@@ -8821,10 +8844,12 @@ mod tests {
             Some(xai_grok_sampling_types::SearchAdmission {
                 supports_search_tool: false,
                 has_searchable_tools: true,
+                provably_non_xai: true,
             }),
             Some(xai_grok_sampling_types::SearchAdmission {
                 supports_search_tool: true,
                 has_searchable_tools: false,
+                provably_non_xai: true,
             }),
         ] {
             // Site 1: the Codex compaction body.

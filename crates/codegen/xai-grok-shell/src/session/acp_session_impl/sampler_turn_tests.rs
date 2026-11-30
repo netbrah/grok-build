@@ -5015,8 +5015,8 @@ async fn responses_projection_uses_bound_admission_and_typed_identity() {
             assert_eq!(request.search_admission.unwrap().supports_search_tool, flag);
             match admission {
                 "absent" => request.search_admission = None,
-                "surface-false" => request.search_admission = Some(xai_grok_sampling_types::SearchAdmission { supports_search_tool: true, has_searchable_tools: false }),
-                "manual-true" => request.search_admission = Some(xai_grok_sampling_types::SearchAdmission { supports_search_tool: true, has_searchable_tools: true }),
+                "surface-false" => request.search_admission = Some(xai_grok_sampling_types::SearchAdmission { supports_search_tool: true, has_searchable_tools: false, provably_non_xai: true }),
+                "manual-true" => request.search_admission = Some(xai_grok_sampling_types::SearchAdmission { supports_search_tool: true, has_searchable_tools: true, provably_non_xai: true }),
                 "built" => {},
                 _ => unreachable!(),
             }
@@ -9795,10 +9795,12 @@ async fn ctx_u2_check_seeded_view_edges() {
         Some(xai_grok_sampling_types::SearchAdmission {
             supports_search_tool: false,
             has_searchable_tools: true,
+            provably_non_xai: true,
         }),
         Some(xai_grok_sampling_types::SearchAdmission {
             supports_search_tool: true,
             has_searchable_tools: true,
+            provably_non_xai: true,
         }),
     ] {
         let mut seeded = original.clone();
@@ -10317,6 +10319,7 @@ async fn native_history_bridge_r11_uses_neutral_group_projection() {
         present.search_admission = Some(xai_grok_sampling_types::SearchAdmission {
             supports_search_tool: true,
             has_searchable_tools: true,
+            provably_non_xai: true,
         });
         present.items.push(ConversationItem::Discovery {
             item: xai_grok_sampling_types::tool_search::ToolSearchItem::from_wire(serde_json::json!({
@@ -10423,6 +10426,7 @@ async fn native_history_bridge_r11_uses_neutral_group_projection() {
         assert_eq!(
             crate::session::acp_session::switch_projection::select_native_history(
                 xai_grok_sampling_types::ApiBackend::Messages,
+                true,
                 true,
                 true,
             ),
