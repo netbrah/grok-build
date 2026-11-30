@@ -9,7 +9,7 @@ use xai_grok_sampling_types::{ApiBackend, ConversationItem, ConversationRequest}
 use super::SessionActor;
 use super::support::{
     actor_on_row, entry_with_search_flag, manager_with_entries, running_task_stub,
-    test_model_switch, turn_request,
+    test_model_switch,
 };
 use super::switch_projection::{
     self, forget_in_memory_pending_switch_projection, reset_switch_projection_calls_for_test,
@@ -148,6 +148,21 @@ async fn stored(actor: &SessionActor) -> Vec<ConversationItem> {
     actor.chat_state_handle.get_conversation().await
 }
 
+/// The next in-turn send, through the production function that both consumes a
+/// pending projection and calls `build_request_with_binding`.
+async fn next_send(actor: &SessionActor) -> ConversationRequest {
+    let candidates = xai_chat_state::NativeToolCandidates::builtins_only(Vec::new())
+        .with_history_entry(xai_chat_state::NativeHistoryEntry::send_only(
+            xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive,
+        ))
+        .expect("fresh candidates carry no history entry");
+    actor
+        .build_turn_request_with_binding(candidates, None, false, None, "c".into(), "r".into())
+        .await
+        .expect("the production turn build answers")
+        .0
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn h1_switch_projection_p1_mid_turn_g1_to_c1_send_drops_g1_ciphertext() {
     tokio::task::LocalSet::new()
@@ -167,7 +182,7 @@ async fn h1_switch_projection_p1_mid_turn_g1_to_c1_send_drops_g1_ciphertext() {
                 "a mid-turn switch must not project at switch time"
             );
             assert_eq!(switch_projection_calls_for_test(), 0);
-            let request = turn_request(&actor).await;
+            let request = next_send(&actor).await;
             assert!(
                 !has_ciphertext(&request.items, P1_CIPHERTEXT),
                 "the next in-turn send must build from projected history"
@@ -199,7 +214,7 @@ async fn h1_switch_projection_p2_mid_turn_c1_to_gpt_send_drops_claude_encrypted_
                 has_ciphertext(&stored(&actor).await, P2_CIPHERTEXT),
                 "a mid-turn switch must not project at switch time"
             );
-            let request = turn_request(&actor).await;
+            let request = next_send(&actor).await;
             assert!(
                 !has_ciphertext(&request.items, P2_CIPHERTEXT),
                 "the next send's request items must drop Claude encrypted_content"
@@ -234,7 +249,7 @@ async fn h1_switch_projection_p3_idle_switch_projects_once() {
                 !has_ciphertext(&stored(&actor).await, P1_CIPHERTEXT),
                 "the idle switch projection strips the stored ciphertext"
             );
-            let request = turn_request(&actor).await;
+            let request = next_send(&actor).await;
             assert_eq!(
                 switch_projection_calls_for_test(),
                 1,
@@ -301,7 +316,7 @@ async fn h1_switch_projection_p4_crash_after_mid_turn_switch_projects_on_resume_
                 marker.is_file(),
                 "resume must leave the pending marker in place"
             );
-            let request = turn_request(&actor_b).await;
+            let request = next_send(&actor_b).await;
             assert_eq!(switch_projection_calls_for_test(), 1);
             assert!(!has_ciphertext(&request.items, P4_CIPHERTEXT));
             assert!(!has_ciphertext(&stored(&actor_b).await, P4_CIPHERTEXT));
@@ -328,7 +343,7 @@ async fn h1_switch_projection_p5_ownerless_signed_reasoning_drops_on_mid_turn_se
                 has_ciphertext(&stored(&actor).await, P5_CIPHERTEXT),
                 "a mid-turn switch must not project at switch time"
             );
-            let request = turn_request(&actor).await;
+            let request = next_send(&actor).await;
             assert!(
                 !has_ciphertext(&request.items, P5_CIPHERTEXT),
                 "the next in-turn send drops owner-None ciphertext"

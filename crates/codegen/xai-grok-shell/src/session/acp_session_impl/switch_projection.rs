@@ -12,9 +12,7 @@
 //! - Silent: no user notification — the switch is user-initiated and the TUI
 //!   already shows the model line change.
 
-use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
 
 use xai_chat_state::StripOutcome;
 use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
@@ -29,21 +27,6 @@ use crate::session::acp_session::SessionActor;
 /// marker is consumed, so a later mid-turn switch overwrites the row and this
 /// one marker still projects to the latest target only.
 pub(crate) const PENDING_SWITCH_PROJECTION_FILE: &str = "pending_switch_projection";
-
-fn pending_actors() -> &'static Mutex<HashSet<usize>> {
-    static PENDING: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
-    PENDING.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-fn pending_lock() -> std::sync::MutexGuard<'static, HashSet<usize>> {
-    pending_actors()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn actor_key(actor: &SessionActor) -> usize {
-    actor as *const SessionActor as usize
-}
 
 // Tests that do not set this stay memory-only. Writing `session_dir` from a
 // test actor would create `test-actor` under the user's grok home, and every
@@ -69,11 +52,12 @@ pub(crate) fn switch_projection_calls_for_test() -> u32 {
     SWITCH_PROJECTION_CALLS.with(|calls| calls.get())
 }
 
-/// Drop one actor's in-memory mirror. p4 calls this to model process death:
-/// the marker file is the only signal that survives.
+/// Clear one actor's in-memory flag. p4 calls this before drop to model process
+/// death: the cell would die with the actor anyway, and the marker file is the
+/// only signal a new actor can see.
 #[cfg(test)]
 pub(crate) fn forget_in_memory_pending_switch_projection(actor: &SessionActor) {
-    pending_lock().remove(&actor_key(actor));
+    actor.pending_switch_projection.set(false);
 }
 
 fn pending_marker_path(actor: &SessionActor) -> Option<PathBuf> {
@@ -229,7 +213,7 @@ impl SessionActor {
     /// The gate at `model_switch.rs` declined a real model-id change only
     /// because a turn is in flight. The row is already installed.
     pub(super) fn arm_pending_switch_projection(&self) {
-        pending_lock().insert(actor_key(self));
+        self.pending_switch_projection.set(true);
         if let Some(path) = pending_marker_path(self) {
             if let Err(error) = crate::session::storage::write_bytes_atomic(&path, b"1") {
                 tracing::warn!(
@@ -246,7 +230,7 @@ impl SessionActor {
     }
 
     pub(super) fn clear_pending_switch_projection(&self) {
-        pending_lock().remove(&actor_key(self));
+        self.pending_switch_projection.set(false);
         if let Some(path) = pending_marker_path(self) {
             match std::fs::remove_file(&path) {
                 Ok(()) => {}
@@ -261,8 +245,8 @@ impl SessionActor {
     }
 
     fn pending_switch_projection_armed(&self) -> bool {
-        let in_memory = pending_lock().contains(&actor_key(self));
-        in_memory || pending_marker_path(self).is_some_and(|path| path.is_file())
+        self.pending_switch_projection.get()
+            || pending_marker_path(self).is_some_and(|path| path.is_file())
     }
 
     /// First request build after a mid-turn switch. Recomputes the projection
