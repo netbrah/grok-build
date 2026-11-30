@@ -1,0 +1,88 @@
+{
+  "schema_version": 1,
+  "id": "first-party-hosted",
+  "kind": "first-party",
+  "status": "UNVERIFIED-ON-THIS-MACHINE",
+  "machine": "hosted tool_search=server on gpt-6.1-terra; deferred builtin list_dir",
+  "seed_mode": "profile",
+  "binary_flavor": "feat/hosted-tool-search release grok-responses; headless only",
+  "expected_version": "grok 1.0.45 (c9d2cb5aecbf) [stable]",
+  "expected_binary_sha256": "f889bec5de034a5782b0db843f5108e3302b9515db518e1cd1b809883efefc8a",
+  "catalogue_origin": "https://api.openai.com",
+  "catalogue_base_url": "https://api.openai.com/v1",
+  "default_env_key": "OPENAI_API_KEY",
+  "required_credentials": [
+    "OPENAI_API_KEY"
+  ],
+  "remote_compaction_v2": true,
+  "disabled_catalogue_endpoints": {
+    "xai_api_base_url": "http://127.0.0.1:1/v1",
+    "cli_chat_proxy_base_url": "http://127.0.0.1:1/v1"
+  },
+  "paths": {
+    "binary": "${VERIFY_GROK_BINARY}",
+    "config": "${HOME}/.grok/config.toml",
+    "ca": null,
+    "code_worktree": "${VERIFY_GROK_CODE_WORKTREE}",
+    "redteam_root": null,
+    "baked_catalog": null,
+    "evidence_root": "${VERIFY_GROK_EVIDENCE_ROOT}",
+    "temp_parent": "${TMPDIR}",
+    "cargo_home": "${HOME}/.cargo",
+    "rustup_home": "${HOME}/.rustup"
+  },
+  "roles": {
+    "smoke": "gpt-6.1-terra",
+    "openai": "gpt-6.1-terra",
+    "anthropic": null,
+    "messages_search": null,
+    "responses_search": "gpt-6.1-terra",
+    "gemini": null,
+    "switch_from": "gpt-6.1-terra",
+    "switch_to": null,
+    "baked_windows": null
+  },
+  "budgets": {
+    "headless": 8,
+    "acp": 0,
+    "maximum_posts": 8,
+    "max_turns": 4,
+    "timeout": 600,
+    "regression": 0
+  },
+  "baked_allowed": false,
+  "enabled_journeys": [],
+  "rows": {
+    "gpt-6.1-terra": {
+      "api_backend": "responses",
+      "base_url": "https://api.openai.com/v1",
+      "env_key": "OPENAI_API_KEY",
+      "auth_scheme": "bearer",
+      "context_window": 128000,
+      "max_completion_tokens": 20000,
+      "model_family": "codex",
+      "reasoning_effort": "low",
+      "tool_search": "server",
+      "deferred_tools": "list_dir",
+      "supports_search_tool": false
+    }
+  },
+  "doctor_requests": [
+    {
+      "name": "openai_models",
+      "url": "https://api.openai.com/v1/models",
+      "credential": "OPENAI_API_KEY",
+      "headers": {
+        "Authorization": "Bearer {credential}"
+      }
+    }
+  ],
+  "notes": [
+    "Hosted variant of the first-party profile. tool_search is server. The deferred name is the builtin list_dir. This run is H5 mechanics, builtin, not H5.",
+    "Model id gpt-6.1-terra is the only /v1/models id matching 6.1 and terra on 2026-11-30.",
+    "remote_compaction_v2 is on, model_family is codex, and max_completion_tokens is 20000 so headless /compact uses the production remote builder: POST /responses with header x-codex-beta-features: remote_compaction_v2.",
+    "Re-run POST budget is 8, including the session-title side-call, the remote compaction, probes, and retries. The first run already spent 2 of the campaign cap of 10.",
+    "The first-prompt session title cannot be turned off from this profile. Title refresh follows features.turn_summary, which the seeder sets false.",
+    "Proxy arms are not this profile. Evidence stays outside git. Paths are environment placeholders, expanded at init."
+  ]
+}
