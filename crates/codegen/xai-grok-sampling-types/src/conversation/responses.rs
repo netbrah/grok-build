@@ -842,8 +842,8 @@ fn lowers_responses_defer(
 /// that also asks whether that list carries `defer_loading` does not warn twice.
 fn member_wire_name(spec: &ToolSpec) -> String {
     // Catalog key is `<server>__<tool>`. `qualify_mcp_tool_name` rejects a
-    // segment that contains `__`, so this first-delimiter split is unambiguous
-    // (hs-f2 name rule (a)).
+    // server segment that contains `__`, so this first-delimiter split is
+    // unambiguous even when the tool is `get__item` / `bar__baz`.
     spec.name
         .split_once(crate::FLAT_TOOL_NAME_DELIMITER)
         .map(|(_, tool)| tool.to_owned())
@@ -1539,4 +1539,21 @@ pub(super) fn extra_tool_entries_with_declaration(
         });
     }
     entries
+}
+
+#[cfg(test)]
+mod member_wire_name_tests {
+    use super::*;
+
+    #[test]
+    fn member_wire_name_round_trips_tool_segment_with_delimiter() {
+        let spec = ToolSpec {
+            name: "foo__bar__baz".into(),
+            description: None,
+            parameters: serde_json::json!({"type": "object"}),
+            exposure: ToolExposure::Immediate,
+            namespace: None,
+        };
+        assert_eq!(member_wire_name(&spec), "bar__baz");
+    }
 }

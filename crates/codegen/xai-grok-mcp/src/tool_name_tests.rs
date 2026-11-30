@@ -90,17 +90,24 @@ fn qualify_rejects_provider_invalid_segments_not_qualified_length() {
 }
 
 #[test]
-fn qualify_rejects_delimiter_in_server_or_tool_segment() {
-    // A server named `foo__bar` would otherwise become the catalog key
-    // `foo__bar__baz`, and `member_wire_name` would take `bar__baz`.
+fn qualify_rejects_delimiter_in_the_server_segment_only() {
+    // A server named `foo__bar` would otherwise become `foo__bar__baz`,
+    // and `member_wire_name` would take `bar__baz`. The error names the server.
+    let err = qualify_mcp_tool_name("foo__bar", "baz").unwrap_err();
     assert!(matches!(
-        qualify_mcp_tool_name("foo__bar", "baz"),
-        Err(McpToolAdmissionError::InvalidServerName { name }) if name == "foo__bar"
+        &err,
+        McpToolAdmissionError::InvalidServerName { name } if name == "foo__bar"
     ));
-    assert!(matches!(
-        qualify_mcp_tool_name("foo", "bar__baz"),
-        Err(McpToolAdmissionError::InvalidToolName { name }) if name == "bar__baz"
-    ));
+    assert_eq!(
+        err.to_string(),
+        "server name 'foo__bar' is invalid — must start with a letter or underscore and contain only letters, digits, underscores, and hyphens"
+    );
+    // A tool segment may contain `__` (e.g. `get__item`). With a
+    // delimiter-free server, the first `__` is the join and is unambiguous.
+    assert_eq!(
+        qualify_mcp_tool_name("foo", "bar__baz").as_deref(),
+        Ok("foo__bar__baz")
+    );
     assert_eq!(qualify_mcp_tool_name("foo", "bar").as_deref(), Ok("foo__bar"));
 }
 
