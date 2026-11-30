@@ -16467,6 +16467,10 @@ async fn u6b_l15_session(
         }
     });
     (K2ReplaySession {
+        // The order pick added `model` and filled the constructors on its
+        // parent. This helper exists only on the playback base and already
+        // binds the sampler to this id.
+        model: "k2-replay".into(),
         actor,
         persistence,
         directory,
