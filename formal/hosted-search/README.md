@@ -23,7 +23,7 @@ node checker/check-trace.mjs <trace.jsonl>          # one captured or encoded-re
 spec/gen-cfgs.sh                                    # regenerate spec/MC_*.cfg and spec/expect.tsv
 ```
 
-TLC comes from `$TLA2TOOLS`, default `/workspace/harness-lab/tools/tla2tools.jar` (TLC 1.8.0). Java options come from `$TLC_JAVA_OPTS`, default `-Xmx1500m`. Each row of `spec/expect.tsv` is either `ok` or the invariant that must be violated. A row passes only on "Model checking completed" or on the expected violation. A run that is killed or incomplete FAILs. For a violated run, the counts show how far TLC got, and the depth is the trace length.
+TLC comes from `$TLA2TOOLS`, default `/workspace/harness-lab/tools/tla2tools.jar` (TLC2 2026.11.19 rev bc1b506). Java options come from `$TLC_JAVA_OPTS`, default `-Xmx1500m`. Each row of `spec/expect.tsv` is either `ok` or the invariant that must be violated. A row passes only on "Model checking completed" or on the expected violation. A run that is killed or incomplete FAILs. For a violated run, the counts show how far TLC got, and the depth is the trace length.
 
 The TLA+ models do not read the Rust code. A run is tied to a commit only by the trace files given to `tlc-at-sha.sh` or `check-trace.mjs`: bodies from that commit's encoded-request tests, or verify-grok captures.
 
@@ -69,3 +69,24 @@ The TLA+ models do not read the Rust code. A run is tied to a commit only by the
 3. u3: turn 2 replays both server items with no `created_by` and only allow-listed top-level keys, in stored order. The loaded `function_call` keeps its `namespace`, the response is 200, and there is no client `tool_search_output` (`allow_list: true`).
 4. u4, **local compaction only**: complete hosted groups in the retained window stay verbatim, and the prefix goes to the summarizer. **Remote v2**: the hosted items are in the compaction request `input`, and the result is user tail + compaction item with no hosted item raw after it. The next turn is expected to re-search (oai-u2u4 :53, 2/2). That is not a failure.
 5. u4: R→M→R and M→R send no `tool_search_*` on Messages and no `server_tool_use`/`tool_search_tool_result` on Responses.
+
+## ThinkingCap (apex ruling 13, gates hs-fix-thinking-run)
+
+`spec/ThinkingCap.tla` is standalone. It models one request's assistant messages 1..N, each with a signed-thinking flag, a non-thinking-block flag, an over-cap flag, and the index where the open turn starts. `CAP` picks the drop rule:
+
+- `f8`: today's `strip_thinking_blocks`. `last_idx` is the last assistant (`messages.rs:319-324@f8d726aa`). An older message replays only with verbatim pairs, a non-thinking block and within the cap (`:332`, `:366`). Otherwise it drops (`:381`).
+- `fix`: ruling 13. With k = the newest pre-open message that would drop, drop thinking at every message <= k, and never at or after the open turn.
+- `fixLastIdx` and `fixPerMsg` are mutants. Each one keeps only one half of the fix.
+
+Invariants: `CapDropIsPrefix` (no kept thinking older than a dropped one), `CapNeverDropsOpenTurn`, `T1` (A, B oversize, C: drops {1,2}) and `T2` (oversize T0 in an open D2 turn: both kept). MaxN = 4 gives 40960 initial states, all checked.
+
+| cfg | CAP | expected | result |
+|---|---|---|---|
+| MC_tc_fix | fix | ok (all four) | 81920/40960/1 |
+| MC_b_cap_f8 | f8 | CapDropIsPrefix | violated, initial state: n=3, sig=<<T,T,F>>, non=<<T,F,F>>, dropped={2} (keeps 1, drops 2: middle drop) |
+| MC_b_cap_f8_open | f8 | CapNeverDropsOpenTurn | violated: n=2, open=1, sig[1], ~non[1], dropped={1} |
+| MC_b_cap_f8_t1 / _t2 / _w | f8 | T1 / T2 / W_NoKeptAfterDrop | violated |
+| MC_tc_mut_lastidx_* | fixLastIdx | prefix ok; CapNeverDropsOpenTurn, T2 violated | as expected |
+| MC_tc_mut_permsg_* | fixPerMsg | open ok; CapDropIsPrefix, T1 violated | as expected |
+
+Run with `spec/run-all.sh cap_` and `spec/run-all.sh MC_tc_`. Each run takes under 10 s.

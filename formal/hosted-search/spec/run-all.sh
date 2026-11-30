@@ -2,7 +2,7 @@
 # Runs every row of expect.tsv (cfg, module, expected) through TLC.
 # expected = "ok" (no violation) or the invariant that must be violated.
 # Usage: spec/run-all.sh [cfg-name-substring]   Logs: $LOGDIR (default /tmp/formal-hosted-search).
-# Jar: $TLA2TOOLS, default /workspace/harness-lab/tools/tla2tools.jar (TLC 1.8.0). Needs java; grep/sed only.
+# Jar: $TLA2TOOLS, default /workspace/harness-lab/tools/tla2tools.jar (TLC2 2026.11.19 rev bc1b506). Needs java; grep/sed only.
 set -u
 cd "$(dirname "$0")"
 JAR=${TLA2TOOLS:-/workspace/harness-lab/tools/tla2tools.jar}
