@@ -816,6 +816,7 @@ pub(crate) fn parse_remote_model_value(
         id,
         model,
         model_family,
+        xai_upstream: None,
         multi_agent_v2,
         strict_responses_input,
         supports_search_tool,

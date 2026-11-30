@@ -3303,6 +3303,7 @@ fn find_model_by_id_prefers_key_then_falls_back_to_slug() {
             id: None,
             variants: Vec::new(),
             model_family: None,
+            xai_upstream: None,
             strict_responses_input: false,
             normalize_content_types: false,
             model: model.to_string(),

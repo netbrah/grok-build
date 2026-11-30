@@ -13,23 +13,9 @@ pub enum LocalBlock {
     UnansweredCall,
     DanglingTool,
     ForcedMissingTool,
-    ClientExecutionOnXai,
 }
 
-pub fn local_tool_search_guard(
-    request: &ConversationRequest,
-    xai_endpoint: bool,
-) -> Result<(), LocalBlock> {
-    if xai_endpoint {
-        for tool in &request.tools {
-            let declared = serde_json::to_string(tool).unwrap_or_default();
-            if declared.contains("\"execution\":\"client\"")
-                || declared.contains("\"execution\": \"client\"")
-            {
-                return Err(LocalBlock::ClientExecutionOnXai);
-            }
-        }
-    }
+pub fn local_tool_search_guard(request: &ConversationRequest) -> Result<(), LocalBlock> {
     if let Some(ConversationToolChoice::Function(name)) = &request.tool_choice {
         if !request.tools.iter().any(|tool| tool.name == *name) {
             return Err(LocalBlock::ForcedMissingTool);

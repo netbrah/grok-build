@@ -10432,6 +10432,7 @@ async fn native_responses_finalization_matrix(
             let admission = xai_grok_sampling_types::SearchAdmission {
                 supports_search_tool: false,
                 has_searchable_tools: false,
+                provably_non_xai: true,
             };
             let domain = NativeReplayDomain {
                 backend: ApiBackend::Responses,
@@ -11033,6 +11034,7 @@ impl SessionActor {
         let admission = xai_grok_sampling_types::SearchAdmission {
             supports_search_tool: false,
             has_searchable_tools: false,
+            provably_non_xai: true,
         };
         let route = TargetRoute::new(
             config.api_backend.clone(),
@@ -11388,7 +11390,7 @@ async fn abandoned_native_call_never_rearms_after_reload() {
         assert!(checkpoint.active.view_links.is_empty());assert!(checkpoint.ledger.groups.iter().any(|group| group.state == "AbandonedPending"));
         let authorship = checkpoint.source.ordered_blocks.iter().map(|block| (block.coordinates.occurrence,NativeIdAuthorship::Provider)).collect();
         let selected:Vec<_> = checkpoint.source.ordered_blocks.iter().map(|block| block.coordinates.clone()).collect();
-        let admission = xai_grok_sampling_types::SearchAdmission {supports_search_tool:false,has_searchable_tools:false};
+        let admission = xai_grok_sampling_types::SearchAdmission {supports_search_tool:false,has_searchable_tools:false,provably_non_xai:true};
         let route = TargetRoute::new(xai_grok_sampling_types::ApiBackend::Messages,Boundary::Vertex,admission);
         let domain = NativeReplayDomain {backend:xai_grok_sampling_types::ApiBackend::Messages,dialect:NativeReplayDialect::Messages,
             model:"test".into(),row:"test".into(),provider:"offline".into(),deployment:"loopback".into(),deployment_revision:"1".into(),endpoint:server.url(),principal:"nonsecret-fixture".into()};
@@ -13496,7 +13498,7 @@ async fn split_server_result_after_results_continuation_completes_live_group() {
         let selected = disk.source.ordered_blocks.iter().map(|block| block.coordinates.clone()).collect::<Vec<_>>();
         let authorship = disk.source.ordered_blocks.iter().map(|block| (block.coordinates.occurrence, NativeIdAuthorship::Provider))
             .collect::<std::collections::BTreeMap<_, _>>();
-        let admission = xai_grok_sampling_types::SearchAdmission { supports_search_tool: true, has_searchable_tools: true };
+        let admission = xai_grok_sampling_types::SearchAdmission { supports_search_tool: true, has_searchable_tools: true, provably_non_xai: true };
         let route = TargetRoute::new(xai_grok_sampling_types::ApiBackend::Messages, Boundary::Vertex, admission);
         let domain = NativeReplayDomain { backend: xai_grok_sampling_types::ApiBackend::Messages,
             dialect: NativeReplayDialect::Messages, model: "u5a".into(), row: "u5a".into(), provider: "offline".into(),
@@ -14941,7 +14943,7 @@ async fn native_history_ordered_checkpoint_emits_each_block_once() {
         assert!(seen.insert(raw.clone()), "each source block is stored once");
     }
     assert_eq!(
-        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true, true),
         xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected,
         "ordered fidelity keeps the production selector that K5 switched on"
     );
@@ -14952,11 +14954,11 @@ async fn native_history_ordered_checkpoint_emits_each_block_once() {
 async fn native_history_actual_outgoing_bytes_require_plan() {
     use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
     assert_eq!(
-        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true, true),
         NativeHistoryRequirement::Selected
     );
     assert_eq!(
-        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true, true),
         NativeHistoryRequirement::Selected,
         "a fresh production request selects native search"
     );
@@ -14973,7 +14975,7 @@ async fn native_history_actual_outgoing_bytes_require_plan() {
 async fn native_history_pending_input_and_compaction_respect_lifecycle() {
     use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
     assert_eq!(
-        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true, true),
         NativeHistoryRequirement::Selected
     );
     tokio::task::LocalSet::new()
@@ -15024,7 +15026,7 @@ fn native_history_paused_a_binding_and_fresh_b_policy() {
             let body = server.request_bodies()[0].to_string();
             assert!(body.contains("write out the numbers"));
             assert_eq!(
-                super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
+                super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true, true),
                 NativeHistoryRequirement::Selected,
                 "the pause result keeps the production selector that K5 switched on"
             );
@@ -15152,12 +15154,12 @@ async fn native_history_auxiliary_requests_never_commit_disposition() {
 async fn native_history_u9_u10_all_send_stays_inactive() {
     use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
     assert_eq!(
-        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true, true),
         NativeHistoryRequirement::Selected,
         "K5 switches native search on"
     );
     assert_eq!(
-        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true, true),
         NativeHistoryRequirement::Selected
     );
     auxiliary_neutral_f_body().await;
@@ -15176,7 +15178,7 @@ async fn native_history_u9_u10_all_send_stays_inactive() {
         );
     }).await;
     assert_eq!(
-        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true, true),
         NativeHistoryRequirement::Selected,
         "leaving the test scope restores the selected production mode"
     );
@@ -15186,7 +15188,7 @@ async fn native_history_u9_u10_all_send_stays_inactive() {
 fn primary_rows_send_without_native_history_refusal() {
     use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
     assert_eq!(
-        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true, true),
         NativeHistoryRequirement::Selected
     );
     super::length_salvage_tests::block_on_session(|| {
@@ -15362,7 +15364,7 @@ fn primary_rows_send_without_native_history_refusal() {
 fn messages_admitted_first_turn_sends_search_declaration() {
     use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
     assert_eq!(
-        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true, true),
         NativeHistoryRequirement::Selected
     );
     super::length_salvage_tests::block_on_session(|| {
@@ -15488,7 +15490,7 @@ fn messages_admitted_first_turn_sends_search_declaration() {
 fn responses_admitted_first_turn_declares_deferred_mcp() {
     use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
     assert_eq!(
-        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true, true),
         NativeHistoryRequirement::Selected
     );
     super::length_salvage_tests::block_on_session(|| {
@@ -15653,25 +15655,30 @@ fn messages_discovery_pair_sse(text: &str) -> ScriptedResponse {
 fn messages_discovery_history_sends_without_stale_history() {
     use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
     assert_eq!(
-        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true, true),
         NativeHistoryRequirement::Selected,
-        "Selected is Messages and supports_search_tool and searchable tools. The xAI conjunct is not in this cutover."
+        "Selected is Messages, the search flag, searchable tools, and a provably non-xAI row"
     );
     assert_eq!(
-        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, false),
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true, false),
+        NativeHistoryRequirement::Inactive,
+        "an xAI row is never Selected"
+    );
+    assert_eq!(
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, false, true),
         NativeHistoryRequirement::Inactive,
         "Messages with the search flag and no searchable tools stays Inactive"
     );
     assert_eq!(
-        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Responses, true, true),
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Responses, true, true, true),
         NativeHistoryRequirement::Inactive
     );
     assert_eq!(
-        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::ChatCompletions, true, true),
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::ChatCompletions, true, true, true),
         NativeHistoryRequirement::Inactive
     );
     eprintln!(
-        "criterion 5: Selected is Messages and supports_search_tool and searchable tools. The xAI conjunct is not in this cutover."
+        "criterion 5: Selected requires Messages, the search flag, searchable tools, and provably_non_xai"
     );
     super::length_salvage_tests::block_on_session(|| {
         super::length_salvage_tests::current_thread_local(async {
@@ -16027,9 +16034,11 @@ fn stale_history_race_rebuilds_from_actor_memory() {
             );
             let session = stale_history_session(&server).await;
             let actor = session.actor.clone();
-            let slot = std::rc::Rc::new(std::cell::RefCell::new(Some(
-                NativeHistoryBeforeFinalize::AppendUser("race append after seal"),
-            )));
+            let slot = std::rc::Rc::new(std::cell::RefCell::new(
+                std::collections::VecDeque::from([NativeHistoryBeforeFinalize::AppendUser(
+                    "race append after seal",
+                )]),
+            ));
             let outcome = NATIVE_HISTORY_BEFORE_FINALIZE
                 .scope(slot, run_native_history_prompt(&actor, "race base", "stale-race"))
                 .await;
@@ -16091,9 +16100,9 @@ fn stale_history_durable_reloads_disk_before_rebuild() {
                 first.is_ok(),
                 "the turn that writes the disk checkpoint must complete: {first_err}"
             );
-            let slot = std::rc::Rc::new(std::cell::RefCell::new(Some(
-                NativeHistoryBeforeFinalize::DivergeCheckpoint,
-            )));
+            let slot = std::rc::Rc::new(std::cell::RefCell::new(
+                std::collections::VecDeque::from([NativeHistoryBeforeFinalize::DivergeCheckpoint]),
+            ));
             let second = NATIVE_HISTORY_BEFORE_FINALIZE
                 .scope(
                     slot,
@@ -16120,6 +16129,161 @@ fn stale_history_durable_reloads_disk_before_rebuild() {
             );
             eprintln!(
                 "criterion 5: StaleHistoryDurable reloads the disk checkpoint before rebuild"
+            );
+        });
+    });
+}
+
+#[test]
+fn stale_history_late_ack_with_digest_reloads() {
+    use super::switch_projection::{NativeHistoryBeforeFinalize, NATIVE_HISTORY_BEFORE_FINALIZE};
+    super::length_salvage_tests::block_on_session(|| {
+        super::length_salvage_tests::current_thread_local(async {
+            let server = xai_grok_test_support::MockInferenceServer::start()
+                .await
+                .expect("mock server");
+            server.enqueue_response(
+                "/v1/messages",
+                super::length_salvage_tests::messages_stop_sse("late ack first"),
+            );
+            server.enqueue_response(
+                "/v1/messages",
+                super::length_salvage_tests::messages_stop_sse("late ack second"),
+            );
+            let session = stale_history_session(&server).await;
+            let actor = session.actor.clone();
+            let first = run_native_history_prompt(&actor, "late ack base", "stale-late-ack-1").await;
+            let first_err = first.as_ref().err().map(|e| format!("{e}")).unwrap_or_default();
+            assert!(first.is_ok(), "the digest-bearing checkpoint turn must complete: {first_err}");
+            let slot = std::rc::Rc::new(std::cell::RefCell::new(
+                std::collections::VecDeque::from([NativeHistoryBeforeFinalize::LandTimedOutWrite]),
+            ));
+            let second = NATIVE_HISTORY_BEFORE_FINALIZE
+                .scope(slot, run_native_history_prompt(&actor, "late ack reload", "stale-late-ack-2"))
+                .await;
+            let err = second.as_ref().err().map(|e| format!("{e}")).unwrap_or_default();
+            assert!(
+                second.is_ok(),
+                "a landed timeout with the authority digest still set reloads from disk: {err}"
+            );
+            let sent = server.requests().into_iter().any(|request| {
+                serde_json::to_string(&request.body).unwrap_or_default().contains("late ack reload")
+            });
+            assert!(sent, "the reload must still send the turn");
+        });
+    });
+}
+
+#[test]
+fn stale_history_durable_after_two_races_reloads() {
+    use super::switch_projection::{NativeHistoryBeforeFinalize, NATIVE_HISTORY_BEFORE_FINALIZE};
+    super::length_salvage_tests::block_on_session(|| {
+        super::length_salvage_tests::current_thread_local(async {
+            let server = xai_grok_test_support::MockInferenceServer::start()
+                .await
+                .expect("mock server");
+            server.enqueue_response(
+                "/v1/messages",
+                super::length_salvage_tests::messages_stop_sse("race budget first"),
+            );
+            server.enqueue_response(
+                "/v1/messages",
+                super::length_salvage_tests::messages_stop_sse("race budget second"),
+            );
+            let session = stale_history_session(&server).await;
+            let actor = session.actor.clone();
+            let first = run_native_history_prompt(&actor, "race budget base", "stale-race-budget-1").await;
+            let first_err = first.as_ref().err().map(|e| format!("{e}")).unwrap_or_default();
+            assert!(first.is_ok(), "the checkpoint turn must complete: {first_err}");
+            let slot = std::rc::Rc::new(std::cell::RefCell::new(std::collections::VecDeque::from([
+                NativeHistoryBeforeFinalize::AppendUser("race one after seal"),
+                NativeHistoryBeforeFinalize::AppendUser("race two after seal"),
+                NativeHistoryBeforeFinalize::AdvanceAgreedGeneration,
+            ])));
+            let second = NATIVE_HISTORY_BEFORE_FINALIZE
+                .scope(
+                    slot,
+                    run_native_history_prompt(&actor, "durable after races", "stale-race-budget-2"),
+                )
+                .await;
+            let err = second.as_ref().err().map(|e| format!("{e}")).unwrap_or_default();
+            assert!(
+                second.is_ok(),
+                "after two race retries a durable generation advance still reloads and sends: {err}"
+            );
+            let body = server
+                .requests()
+                .into_iter()
+                .filter_map(|request| serde_json::to_string(&request.body).ok())
+                .find(|body| body.contains("durable after races"))
+                .unwrap_or_default();
+            assert!(
+                body.contains("race one after seal") && body.contains("race two after seal"),
+                "the send follows both race rebuilds: {body}"
+            );
+        });
+    });
+}
+
+#[test]
+fn selected_implies_admitted_from_the_post_strip_admission() {
+    use super::switch_projection::select_native_history;
+    use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
+    use xai_grok_sampling_types::SearchAdmission;
+    let cases = [
+        SearchAdmission { supports_search_tool: true, has_searchable_tools: true, provably_non_xai: true },
+        SearchAdmission { supports_search_tool: true, has_searchable_tools: false, provably_non_xai: true },
+        SearchAdmission { supports_search_tool: false, has_searchable_tools: true, provably_non_xai: true },
+        SearchAdmission { supports_search_tool: true, has_searchable_tools: true, provably_non_xai: false },
+    ];
+    for admission in cases {
+        let selected = select_native_history(
+            xai_grok_sampling_types::ApiBackend::Messages,
+            admission.supports_search_tool,
+            admission.has_searchable_tools,
+            admission.provably_non_xai,
+        );
+        if selected == NativeHistoryRequirement::Selected {
+            assert!(admission.admitted(), "Selected implies Admitted: {admission:?}");
+        }
+    }
+    super::length_salvage_tests::block_on_session(|| {
+        super::length_salvage_tests::current_thread_local(async {
+            let server = xai_grok_test_support::MockInferenceServer::start().await.expect("mock server");
+            let session = NativeHistorySession::new(&server).await;
+            let actor = session.actor.clone();
+            let mut request = xai_grok_sampling_types::ConversationRequest {
+                items: vec![xai_grok_sampling_types::ConversationItem::Discovery {
+                    item: xai_grok_sampling_types::tool_search::ToolSearchItem::from_wire(serde_json::json!({
+                        "type": "server_tool_use",
+                        "id": "srvtoolu_skew",
+                        "name": "tool_search_tool_regex",
+                        "input": {"query": "skew query"}
+                    })).unwrap(),
+                }],
+                tools: vec![super::support::declared_tool_spec("warehouse_lookup")],
+                search_admission: Some(SearchAdmission {
+                    supports_search_tool: false,
+                    has_searchable_tools: false,
+                    provably_non_xai: true,
+                }),
+                ..Default::default()
+            };
+            let before = request.items.clone();
+            let projection = super::BridgeDeclarationProjection::prepared(
+                super::ToolSpecBundle::default(),
+                Default::default(),
+            );
+            actor.project_bridge_declarations(
+                &mut request,
+                &xai_grok_sampling_types::ApiBackend::Messages,
+                true,
+                &projection,
+            ).expect("site 3 accepts the unadmitted surface");
+            assert_eq!(
+                serde_json::to_value(&request.items).unwrap(),
+                serde_json::to_value(&before).unwrap(),
+                "site 3 uses the request admission, so a different supports_search_tool does not rewrite"
             );
         });
     });
@@ -16361,12 +16525,12 @@ fn selected_row_uses_tools_for_checkpoint_switch_and_undeclared_handoff() {
 fn native_history_production_selected_requires_valid_plan() {
     use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
     assert_eq!(
-        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true, true),
         NativeHistoryRequirement::Selected,
         "K5 switches native search on"
     );
     assert_eq!(
-        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true, true),
         NativeHistoryRequirement::Selected
     );
     super::length_salvage_tests::block_on_session(|| {

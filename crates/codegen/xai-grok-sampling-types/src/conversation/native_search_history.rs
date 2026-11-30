@@ -5981,6 +5981,9 @@ pub struct NativeProjectionVersions {
 pub struct NativeProjectionAdmission {
     pub supports_search_tool: bool,
     pub has_searchable_tools: bool,
+    /// Fail closed when an older checkpoint has no capability bit.
+    #[serde(default)]
+    pub provably_non_xai: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -6827,6 +6830,7 @@ mod tests {
         let admission = crate::SearchAdmission {
             supports_search_tool: keep,
             has_searchable_tools: keep,
+            provably_non_xai: true,
         };
         let target = TargetRoute::new(
             backend.clone(),
@@ -7697,6 +7701,7 @@ mod tests {
         let admission = crate::SearchAdmission {
             supports_search_tool: false,
             has_searchable_tools: false,
+            provably_non_xai: true,
         };
         let target = TargetRoute::new(crate::ApiBackend::Messages, Boundary::Vertex, admission);
         let core = prepare_native_history_core(
@@ -8454,6 +8459,7 @@ mod tests {
         let admission = crate::SearchAdmission {
             supports_search_tool: false,
             has_searchable_tools: false,
+            provably_non_xai: true,
         };
         let target = TargetRoute::new(crate::ApiBackend::Messages, Boundary::Vertex, admission);
         let pending = NativePendingContext {

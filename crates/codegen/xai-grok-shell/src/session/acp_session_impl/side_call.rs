@@ -231,6 +231,7 @@ impl SessionActor {
             binding.config.api_backend.clone(),
             binding.config.supports_search_tool,
             false,
+            binding.config.provably_non_xai,
         );
         let history_entry = xai_chat_state::NativeHistoryEntry::send_only(requirement);
         Ok(SideCallSetup {
@@ -479,6 +480,7 @@ pub(super) mod tests {
                     Some(xai_grok_sampling_types::SearchAdmission {
                         supports_search_tool: true,
                         has_searchable_tools: false,
+                        provably_non_xai: true,
                     }),
                     "the row admits and the surface does not: the surface half must close the gate"
                 );
@@ -1005,7 +1007,8 @@ pub(super) mod tests {
                         a.config.ultra_wire_effort,
                         Some(SearchAdmission {
                             supports_search_tool: true,
-                            has_searchable_tools: false
+                            has_searchable_tools: false,
+                            provably_non_xai: true,
                         })
                     ),
                     "production title request must use its setup binding"
@@ -1335,7 +1338,7 @@ pub(super) mod tests {
             let request = &sends[0].1;
             assert_eq!((serde_json::to_value(&request.tools).unwrap(), &request.hosted_tools), (serde_json::json!([]), &Vec::new()),
                 "U6 actual title must stay empty despite eligible registered MCP candidates");
-            assert_eq!(request.search_admission, Some(SearchAdmission { supports_search_tool: true, has_searchable_tools: false }),
+            assert_eq!(request.search_admission, Some(SearchAdmission { supports_search_tool: true, has_searchable_tools: false, provably_non_xai: true }),
                 "U6 actual title must remain unadmitted on captured Messages-on");
             assert_eq!((request.model.as_deref(), request.reasoning_effort, request.ultra_wire_effort),
                 (Some(a.config.model.as_str()), a.config.reasoning_effort, a.config.ultra_wire_effort));
@@ -2466,6 +2469,7 @@ pub(super) mod tests {
             assert!(request.server_tools.as_ref().is_none_or(Vec::is_empty));
             assert_eq!(request.search_admission, Some(SearchAdmission {
                 supports_search_tool: true, has_searchable_tools: false,
+                provably_non_xai: true,
             }));
             assert!(fixture.live_wire.exchanges.borrow().is_empty());
             let exchanges = fixture.wire.exchanges.borrow();

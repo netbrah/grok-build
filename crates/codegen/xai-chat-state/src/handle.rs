@@ -987,12 +987,32 @@ impl ChatStateHandle {
         .await
         .unwrap_or(false)
     }
+    /// Make the in-memory checkpoint's bytes differ from disk.
+    /// The authority digest stays set. Production turns do not call this.
     pub async fn diverge_native_checkpoint_from_disk(&self) -> bool {
         self.query("DivergeNativeCheckpointFromDisk", |reply| {
             ChatStateCommand::DivergeNativeCheckpointFromDisk { reply }
         })
         .await
         .unwrap_or(false)
+    }
+    /// Land the next generation on disk without moving memory or its digest.
+    /// Production turns do not call this.
+    pub async fn land_timed_out_native_write(&self) -> Result<(), String> {
+        self.query("LandTimedOutNativeWrite", |reply| {
+            ChatStateCommand::LandTimedOutNativeWrite { reply }
+        })
+        .await
+        .unwrap_or_else(|| Err("chat-state actor mailbox is closed".to_owned()))
+    }
+    /// Land the next generation on disk and install it in memory.
+    /// Production turns do not call this.
+    pub async fn advance_agreed_native_generation(&self) -> Result<(), String> {
+        self.query("AdvanceAgreedNativeGeneration", |reply| {
+            ChatStateCommand::AdvanceAgreedNativeGeneration { reply }
+        })
+        .await
+        .unwrap_or_else(|| Err("chat-state actor mailbox is closed".to_owned()))
     }
     /// Install the on-disk checkpoint onto the actor when one exists.
     /// `Ok(false)` is a successful read with nothing to install. The caller

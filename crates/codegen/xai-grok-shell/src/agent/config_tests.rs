@@ -1068,6 +1068,7 @@ fn test_model_entry(
             user_selectable: true,
             id: None,
             model_family: None,
+            xai_upstream: None,
             strict_responses_input: false,
             normalize_content_types: false,
             model: model.to_string(),
@@ -2244,6 +2245,7 @@ fn model_info_from_config_propagates_use_concise() {
         multi_agent_v2: None,
         id: None,
         model_family: None,
+        xai_upstream: None,
         strict_responses_input: false,
         normalize_content_types: false,
         model: "test".to_string(),
@@ -2424,6 +2426,7 @@ fn model_info_from_config_propagates_agent_type() {
         multi_agent_v2: None,
         id: None,
         model_family: None,
+        xai_upstream: None,
         strict_responses_input: false,
         normalize_content_types: false,
         model: "test".to_string(),
@@ -2896,6 +2899,7 @@ fn inference_idle_timeout_propagates_to_model_info() {
         multi_agent_v2: None,
         id: None,
         model_family: None,
+        xai_upstream: None,
         strict_responses_input: false,
         normalize_content_types: false,
         model: "test".to_string(),
@@ -7602,6 +7606,7 @@ fn prefetch_model_entry(slug: &str, context_window: u64, api_backend: ApiBackend
             user_selectable: true,
             id: None,
             model_family: None,
+            xai_upstream: None,
             strict_responses_input: false,
             normalize_content_types: false,
             model: slug.to_owned(),
@@ -12311,4 +12316,20 @@ fn grok_bake_is_historical() -> bool {
         "historical replay and final retirement are the only accepted twelve-row states"
     );
     historical
+}
+
+#[test]
+fn xai_upstream_admission_matrix() {
+    let mut row = super::ModelInfo::fallback("row");
+    row.supports_search_tool = true;
+    row.base_url = "https://api.anthropic.com/v1".into();
+    assert!(!row.provably_non_xai(), "None is not provably non-xAI");
+    row.xai_upstream = Some(false);
+    row.base_url = "https://api.x.ai/v1".into();
+    assert!(!row.provably_non_xai(), "Some(false) with an xAI URL is not provably non-xAI");
+    row.base_url = "https://litellm.example/v1".into();
+    row.model_family = Some("xai".into());
+    assert!(!row.provably_non_xai(), "model_family xai with Some(false) is not provably non-xAI");
+    row.model_family = None;
+    assert!(row.provably_non_xai(), "Some(false) on a non-xAI row is provably non-xAI");
 }
