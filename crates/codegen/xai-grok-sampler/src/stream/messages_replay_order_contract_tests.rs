@@ -213,10 +213,28 @@ fn wire_events(content: &[Value], deltas: bool) -> Vec<Value> {
     frames
 }
 
-async fn replay(case: &Case) -> (Vec<Value>, Vec<Value>) {
-    let provider = provider_content(case);
+fn contract_request() -> ConversationRequest {
+    ConversationRequest {
+        model: Some(MODEL.into()),
+        tools: vec![ToolSpec {
+            name: "probe".into(),
+            description: None,
+            parameters: json!({"type":"object","properties":{"value":{"type":"string"}}}),
+            exposure: ToolExposure::Deferred,
+        }],
+        server_tools: Some(vec!["tool_search_tool_regex_20251119".into()]),
+        ..Default::default()
+    }
+}
+
+async fn encoded_replay(
+    provider: &[Value],
+    wire_frames: &[Value],
+    chunk_bytes: usize,
+    mut request: ConversationRequest,
+) -> Value {
     let mut sse = String::new();
-    for frame in wire_events(&provider, case.deltas) {
+    for frame in wire_frames {
         sse.push_str(&format!(
             "event: {}\ndata: {}\n\n",
             frame["type"].as_str().unwrap(),
@@ -225,13 +243,13 @@ async fn replay(case: &Case) -> (Vec<Value>, Vec<Value>) {
     }
     let chunks = sse
         .as_bytes()
-        .chunks(case.chunk_bytes)
+        .chunks(chunk_bytes)
         .map(|chunk| Ok::<_, std::io::Error>(chunk.to_vec()))
         .collect::<Vec<_>>();
     let frames = stream::iter(chunks)
         .eventsource()
         .map(|frame| {
-            let frame = frame.expect("generated SSE must decode");
+            let frame = frame.expect("fixture SSE must decode");
             crate::client::parse_messages_stream_event(&frame.data)
         })
         .boxed();
@@ -254,16 +272,16 @@ async fn replay(case: &Case) -> (Vec<Value>, Vec<Value>) {
         SamplingEvent::Completed { response, .. } => Some(response),
         _ => None,
     });
-    let response = completed.next().expect("generated response must complete");
+    let response = completed.next().expect("fixture response must complete");
     assert!(
         completed.next().is_none(),
-        "one generated response has one completion"
+        "one fixture response has one completion"
     );
     let stored = serde_json::to_vec(&response.items).unwrap();
     let reloaded: Vec<ConversationItem> = serde_json::from_slice(&stored).unwrap();
     let mut items = vec![ConversationItem::user("replay-order probe")];
     items.extend(reloaded);
-    for raw in &provider {
+    for raw in provider {
         if raw["type"] == "tool_use" {
             items.push(ConversationItem::tool_result(
                 raw["id"].as_str().unwrap(),
@@ -271,18 +289,7 @@ async fn replay(case: &Case) -> (Vec<Value>, Vec<Value>) {
             ));
         }
     }
-    let request = ConversationRequest {
-        items,
-        model: Some(MODEL.into()),
-        tools: vec![ToolSpec {
-            name: "probe".into(),
-            description: None,
-            parameters: json!({"type":"object","properties":{"value":{"type":"string"}}}),
-            exposure: ToolExposure::Deferred,
-        }],
-        server_tools: Some(vec!["tool_search_tool_regex_20251119".into()]),
-        ..Default::default()
-    };
+    request.items = items;
     assert!(
         request.native_history.is_none() && request.native_bound_preparation.is_none(),
         "Inactive builder must not be replaced by a Selected test plan"
@@ -291,8 +298,11 @@ async fn replay(case: &Case) -> (Vec<Value>, Vec<Value>) {
         &xai_grok_sampling_types::build_messages_request(&request),
     )
     .unwrap();
-    let body: Value = serde_json::from_slice(encoded.as_bytes()).unwrap();
-    let replayed = body["messages"]
+    serde_json::from_slice(encoded.as_bytes()).unwrap()
+}
+
+fn replayed_content(body: &Value) -> Vec<Value> {
+    body["messages"]
         .as_array()
         .unwrap()
         .iter()
@@ -315,8 +325,19 @@ async fn replay(case: &Case) -> (Vec<Value>, Vec<Value>) {
                     block
                 })
         })
-        .collect();
-    (provider, replayed)
+        .collect()
+}
+
+async fn replay(case: &Case) -> (Vec<Value>, Vec<Value>) {
+    let provider = provider_content(case);
+    let body = encoded_replay(
+        &provider,
+        &wire_events(&provider, case.deltas),
+        case.chunk_bytes,
+        contract_request(),
+    )
+    .await;
+    (provider, replayed_content(&body))
 }
 
 // The oracle translates only D2's two documented block kinds, never the assembled IR.
@@ -419,6 +440,157 @@ fn check_generated(property: Property, alphabet: Vec<Kind>, captured: bool, cano
     if let Err(counterexample) = outcome {
         panic!("PROPERTY_COUNTEREXAMPLE {property:?}: {counterexample}");
     }
+}
+
+#[test]
+fn p2_parallel_search_pairs() {
+    let rt = runtime();
+    for count in 1..=3 {
+        for thinking in [false, true] {
+            let mut kinds = Vec::new();
+            if thinking {
+                kinds.push(Kind::Thinking);
+            }
+            for _ in 0..count {
+                kinds.push(Kind::ServerToolUse);
+                if thinking {
+                    kinds.push(Kind::Thinking);
+                }
+            }
+            kinds.extend(std::iter::repeat_n(Kind::ToolSearchToolResult, count));
+            if thinking {
+                kinds.push(Kind::Thinking);
+            }
+            kinds.push(Kind::ToolUse);
+            for deltas in [false, true] {
+                let case = Case {
+                    kinds: kinds.clone(),
+                    payload: "é\n\"\\🦀".into(),
+                    deltas,
+                    chunk_bytes: 7,
+                };
+                for reverse in [false, true] {
+                    let mut provider = provider_content(&case);
+                    if reverse {
+                        let start = provider
+                            .iter()
+                            .position(|block| block["type"] == "tool_search_tool_result")
+                            .unwrap();
+                        provider[start..start + count].reverse();
+                    }
+                    let body = rt.block_on(encoded_replay(
+                        &provider,
+                        &wire_events(&provider, deltas),
+                        case.chunk_bytes,
+                        contract_request(),
+                    ));
+                    if count == 1 && !reverse {
+                        println!(
+                            "D2_SINGLE_SEARCH_CONTROL thinking={thinking} deltas={deltas} body={body}"
+                        );
+                    }
+                    let replayed = replayed_content(&body);
+                    for property in [Property::P1, Property::P2, Property::P3] {
+                        assert_eq!(
+                            project(&replayed, property),
+                            project(&d2_oracle(&provider), property),
+                            "PROPERTY_COUNTEREXAMPLE F-E {property:?}: count={count} thinking={thinking} deltas={deltas} reverse={reverse}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn captured_parallel_search_encoded_request() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../tests/fixtures/messages-order/claude-opus-5.5-parallel-search.json"
+    ))
+    .unwrap();
+    let provider = fixture["content"].as_array().unwrap();
+    let request = ConversationRequest {
+        model: Some(fixture["model"].as_str().unwrap().into()),
+        tools: fixture["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| ToolSpec {
+                name: tool["name"].as_str().unwrap().into(),
+                description: tool["description"].as_str().map(str::to_owned),
+                parameters: tool["input_schema"].clone(),
+                exposure: ToolExposure::Deferred,
+            })
+            .collect(),
+        server_tools: Some(vec!["tool_search_tool_bm25_20251119".into()]),
+        ..Default::default()
+    };
+    let body = runtime().block_on(encoded_replay(
+        provider,
+        fixture["frames"].as_array().unwrap(),
+        7,
+        request,
+    ));
+    let replayed = replayed_content(&body);
+    let expected = d2_oracle(provider);
+    for property in [Property::P1, Property::P2] {
+        assert_eq!(
+            project(&replayed, property),
+            project(&expected, property),
+            "captured F-E {property:?} must retain every search pair and protected thinking"
+        );
+    }
+    let messages = body["messages"].as_array().unwrap();
+    let call_message = messages
+        .iter()
+        .position(|message| {
+            message["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|block| block["id"] == provider[2]["id"])
+        })
+        .unwrap();
+    let blocks = |message: &Value| {
+        message["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|block| {
+                let mut block = block.clone();
+                block.as_object_mut().unwrap().remove("cache_control");
+                block
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(messages[call_message]["role"], "assistant");
+    assert_eq!(
+        blocks(&messages[call_message]),
+        vec![
+            expected[0].clone(),
+            expected[2].clone(),
+            expected[3].clone()
+        ]
+    );
+    assert_eq!(messages[call_message + 1]["role"], "user");
+    assert_eq!(
+        blocks(&messages[call_message + 1]),
+        vec![expected[4].clone(), expected[5].clone()]
+    );
+    let texts = replayed
+        .iter()
+        .filter_map(|block| block["text"].as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        texts,
+        vec![format!(
+            "{}\n{}",
+            provider[1]["text"].as_str().unwrap(),
+            provider[7]["text"].as_str().unwrap()
+        )],
+        "the existing F-B text aggregation is outside this fix"
+    );
 }
 
 #[test]
