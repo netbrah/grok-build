@@ -15,6 +15,7 @@ fn spec(name: &str) -> ToolSpec {
         description: Some(format!("Use {name}.")),
         parameters: serde_json::json!({"type": "object", "properties": {}}),
         exposure: Default::default(),
+        namespace: None,
     }
 }
 

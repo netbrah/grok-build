@@ -626,6 +626,8 @@ mod tests {
                 let expected_mcp = vec![ToolSpec {
                     name: "snapshot__lookup".into(), description: Some("stub MCP tool".into()),
                     parameters: schema, exposure: xai_grok_sampling_types::ToolExposure::Immediate,
+                
+                    namespace: None,
                 }];
                 assert_eq!(serde_json::to_value(prepared.mcp_specs).unwrap(), serde_json::to_value(expected_mcp).unwrap(),
                     "U5 context fixture has a parser-qualified typed candidate");

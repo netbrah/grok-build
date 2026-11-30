@@ -37,6 +37,7 @@ fn lookup_tool() -> ToolSpec {
             "required": ["q"]
         }),
         exposure: ToolExposure::default(),
+        namespace: None,
     }
 }
 

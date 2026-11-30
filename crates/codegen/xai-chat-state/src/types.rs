@@ -295,6 +295,8 @@ pub struct SamplingFieldPatch {
     pub reasoning_effort: Option<Option<xai_grok_sampling_types::ReasoningEffort>>,
     pub ultra_wire_effort: Option<Option<xai_grok_sampling_types::ReasoningEffort>>,
     pub supports_search_tool: Option<bool>,
+    /// Set whenever `model` is set. `None` leaves the installed dialect unchanged.
+    pub responses_dialect: Option<Option<xai_grok_sampling_types::ResponsesReplayDialect>>,
 }
 
 /// Info returned when auto-compact threshold is exceeded.

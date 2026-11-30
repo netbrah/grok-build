@@ -16,6 +16,7 @@ fn spec(name: &str, exposure: ToolExposure) -> ToolSpec {
         description: Some(format!("{name} description")),
         parameters: json!({"type": "object", "properties": {}}),
         exposure,
+        namespace: None,
     }
 }
 

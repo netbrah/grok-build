@@ -750,9 +750,13 @@ impl SessionActor {
             classify_failed_servers(&mcp_state, &connected_names)
         };
         let model_id = self.current_model_id().await;
+        // Admitted rows already drop the hint. Eligible Codex Server rows withhold
+        // the bridge once the C3 set is non-empty, so the same sentence must not
+        // point at `search_tool` / `use_tool` after those tools leave the request.
         let hint = if self
             .models_manager
             .model_supports_search_tool(model_id.as_str())
+            || self.hosted_namespace_withholds_bridge().await
         {
             None
         } else {
@@ -1515,6 +1519,27 @@ impl SessionActor {
             .search_snapshot(query, limit)
             .results
     }
+    /// True when this bound row withholds `search_tool` and `use_tool`.
+    /// That is the C3 rule: eligible Codex Server row, and selection keeps at
+    /// least one namespaced MCP member. An empty C3 set leaves the bridge.
+    pub(super) async fn hosted_namespace_withholds_bridge(&self) -> bool {
+        let config = self.capture_transport_binding_or_default().await.config;
+        if !config.mcp_namespace_defer_eligible() {
+            return false;
+        }
+        let bridge = self.agent.borrow().tool_bridge().clone();
+        let variants = bridge.tool_definition_variants();
+        let full: Vec<_> = variants
+            .iter()
+            .map(|entry| (entry.definition.clone(), entry.namespace, entry.kind))
+            .collect();
+        let prepared = self.native_tools_from_inventory(full.into());
+        self.turn_native_tool_candidates(&prepared)
+            .select_for_row(&config)
+            .iter()
+            .any(|spec| spec.namespace.is_some())
+    }
+
     /// Render the tool usage hint appended to every injected MCP reminder body, with the session's tool names substituted.
     /// Shared by the injector and the `/context` estimate.
     /// `None` when the template fails to render.
@@ -1549,7 +1574,9 @@ impl SessionActor {
         let server_summaries = self.connected_server_summaries();
         let mut text =
             xai_grok_tools::implementations::search_tool::build_server_reminder(&server_summaries)?;
-        if let Some(hint) = self.rendered_mcp_hint().await {
+        if !self.hosted_namespace_withholds_bridge().await
+            && let Some(hint) = self.rendered_mcp_hint().await
+        {
             text.push_str(&hint);
         }
         Some(McpAnnouncementSnapshot {

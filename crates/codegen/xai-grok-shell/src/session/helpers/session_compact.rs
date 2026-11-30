@@ -24,6 +24,8 @@ pub(crate) struct CompactionToolSurface {
     pub hosted_tools: Vec<HostedTool>,
     pub search_admission: Option<xai_grok_sampling_types::SearchAdmission>,
     pub tool_search: xai_grok_sampling_types::ToolSearchMode,
+    /// Copied from the same binding that selected `tools`. Not re-derived.
+    pub responses_dialect: Option<xai_grok_sampling_types::ResponsesReplayDialect>,
 }
 
 pub(crate) async fn send_compact_messages_request(
@@ -527,6 +529,38 @@ mod compact_cancel_await_tests;
 /// The split lets callers persist the exact request payload before issuing it.
 /// Omitting them would shift the entire prefix and force a full prefill on the summarizer call.
 /// The session's reasoning effort is sent for the same reason: effort changes the prompt ahead of the history.
+/// Local Responses compaction request. Dialect is the surface's copy of the
+/// binding that selected `tools`, not a fresh read of the sampler family.
+pub(crate) fn responses_compaction_conversation_request(
+    chat_history: Vec<crate::sampling::ConversationItem>,
+    tools: Vec<ToolSpec>,
+    hosted_tools: Vec<HostedTool>,
+    search_admission: Option<xai_grok_sampling_types::SearchAdmission>,
+    tool_search: xai_grok_sampling_types::ToolSearchMode,
+    responses_dialect: Option<xai_grok_sampling_types::ResponsesReplayDialect>,
+    conversation_tool_choice: ConversationToolChoice,
+    sampling_config: &SamplingConfig,
+    session_id: &acp::SessionId,
+) -> ConversationRequest {
+    ConversationRequest {
+        items: chat_history,
+        tool_choice: (!tools.is_empty()).then_some(conversation_tool_choice),
+        tools,
+        hosted_tools,
+        search_admission,
+        tool_search,
+        responses_dialect,
+        model: Some(sampling_config.model.to_owned()),
+        temperature: Some(1.0),
+        reasoning_effort: sampling_config.reasoning_effort,
+        x_grok_conv_id: Some(session_id.to_string()),
+        x_grok_req_id: Some(format!("xai-compact-{}", uuid::Uuid::new_v4())),
+        x_grok_session_id: Some(session_id.to_string()),
+        x_grok_agent_id: Some(xai_grok_telemetry::id::agent_id()),
+        ..Default::default()
+    }
+}
+
 pub(crate) async fn generate_session_compact(
     chat_history: impl Into<
         crate::session::helpers::prepared_compaction_history::CompactionHistoryInput,
@@ -564,6 +598,7 @@ pub(crate) async fn generate_session_compact(
         hosted_tools,
         search_admission,
         tool_search,
+        responses_dialect,
     } = tool_surface;
     let num_messages = chat_history.len();
     let wire_tool_choice = match tool_choice {
@@ -685,23 +720,18 @@ pub(crate) async fn generate_session_compact(
             }
         }
         ApiBackend::Responses => {
-            // Send `ConversationItem`s directly; this preserves encrypted reasoning
-            let request = ConversationRequest {
-                items: chat_history,
-                tool_choice: (!tools.is_empty()).then_some(conversation_tool_choice),
+            // Send `ConversationItem`s directly; this preserves encrypted reasoning.
+            let request = responses_compaction_conversation_request(
+                chat_history,
                 tools,
                 hosted_tools,
                 search_admission,
                 tool_search,
-                model: Some(sampling_config.model.to_owned()),
-                temperature: Some(1.0),
-                reasoning_effort: sampling_config.reasoning_effort,
-                x_grok_conv_id: Some(session_id.to_string()),
-                x_grok_req_id: Some(format!("xai-compact-{}", uuid::Uuid::new_v4())),
-                x_grok_session_id: Some(session_id.to_string()),
-                x_grok_agent_id: Some(xai_grok_telemetry::id::agent_id()),
-                ..Default::default()
-            };
+                responses_dialect,
+                conversation_tool_choice,
+                sampling_config,
+                &session_id,
+            );
             let stream_result =
                 // STABLE-REMINDER-1 (apex-ayl.110): side-call path (no
                 // per-session anchor) — `&mut None`. This request carries

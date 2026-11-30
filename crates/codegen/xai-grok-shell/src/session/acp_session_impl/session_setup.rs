@@ -707,6 +707,13 @@ impl SessionActor {
         self.chat_state_handle
             .update_sampling_config(xai_grok_sampling_types::SamplingConfig {
                 context_window: selection,
+                // `responses_dialect` is `#[serde(skip)]`, so a resumed config
+                // decodes as `None`. Re-derive from the catalog row, not the slug.
+                responses_dialect: Some(
+                    xai_grok_sampling_types::ResponsesReplayDialect::for_model_family(
+                        self.models_manager.model_family(&cfg.model).as_deref(),
+                    ),
+                ),
                 ..cfg
             });
     }

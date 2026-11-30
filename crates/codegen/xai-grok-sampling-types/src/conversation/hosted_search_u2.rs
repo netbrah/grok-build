@@ -99,6 +99,8 @@ fn gen_tools(rng: &mut Rng) -> Vec<GenTool> {
                 } else {
                     ToolExposure::Immediate
                 },
+            
+                namespace: None,
             },
             strict,
         });
@@ -157,6 +159,8 @@ fn inject_hosted_collision(
             description: Some(gen_description(rng)),
             parameters: json!({"type": "object", "properties": {}}),
             exposure: ToolExposure::Deferred,
+        
+            namespace: None,
         },
         strict: rng.bool(),
     });
@@ -235,12 +239,39 @@ fn strip_declarations(body: &Value) -> Value {
     cloned
 }
 
+/// Top-level tools, with namespace members flattened the way `checkDeferLoading` does.
+fn flattened_tools(body: &Value) -> Vec<&Value> {
+    let mut out = Vec::new();
+    for tool in tool_array(body) {
+        if tool.get("type").and_then(Value::as_str) == Some("namespace") {
+            if let Some(members) = tool.get("tools").and_then(Value::as_array) {
+                out.extend(members);
+            }
+        } else {
+            out.push(tool);
+        }
+    }
+    out
+}
+
+fn carries_defer_loading(tool: &Value) -> bool {
+    if tool.get("defer_loading") == Some(&Value::Bool(true)) {
+        return true;
+    }
+    tool.get("type").and_then(Value::as_str) == Some("namespace")
+        && tool.get("tools").and_then(Value::as_array).is_some_and(|members| {
+            members
+                .iter()
+                .any(|member| member.get("defer_loading") == Some(&Value::Bool(true)))
+        })
+}
+
 fn defer_held(body: &Value, deferred: &[String]) -> Result<(), String> {
-    let tools = tool_array(body);
+    let tools = flattened_tools(body);
     for name in deferred {
         let Some(tool) = tools
             .iter()
-            .find(|tool| tool.get("name").and_then(Value::as_str) == Some(name))
+            .find(|tool| tool.get("name").and_then(Value::as_str) == Some(name.as_str()))
         else {
             continue;
         };
@@ -251,16 +282,33 @@ fn defer_held(body: &Value, deferred: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn push_pair(lines: &mut Vec<String>, client: &Value, server: &Value, deferred: &[String]) {
-    lines.push(
-        serde_json::to_string(&json!({
-            "kind": "u2-pair",
-            "client": client,
-            "server": server,
-            "deferred": deferred,
-        }))
-        .expect("pair line"),
-    );
+fn push_pair(
+    lines: &mut Vec<String>,
+    client: &Value,
+    server: &Value,
+    deferred: &[String],
+    dialect: Option<ResponsesReplayDialect>,
+    bridge_catalog: Option<&[String]>,
+) {
+    let mut value = json!({
+        "kind": "u2-pair",
+        "client": client,
+        "server": server,
+        "deferred": deferred,
+    });
+    if let Some(dialect) = dialect {
+        value
+            .as_object_mut()
+            .expect("pair object")
+            .insert("dialect".to_owned(), json!(dialect.trace_tag()));
+    }
+    if let Some(catalog) = bridge_catalog {
+        value
+            .as_object_mut()
+            .expect("pair object")
+            .insert("bridge_catalog".to_owned(), json!(catalog));
+    }
+    lines.push(serde_json::to_string(&value).expect("pair line"));
 }
 
 fn push_identity(lines: &mut Vec<String>, body: &Value, baseline: &Value) {
@@ -280,12 +328,29 @@ fn specs_of(tools: &[GenTool]) -> Vec<ToolSpec> {
 
 /// Deferred tools that reach the wire. A tool named after a hosted tool is
 /// dropped by the encoder, so it is not deferred on the wire.
+fn deferred_wire_name(spec: &ToolSpec) -> String {
+    if spec.namespace.is_some() {
+        spec.name
+            .split_once(FLAT_TOOL_NAME_DELIMITER)
+            .map(|(_, tool)| tool.to_owned())
+            .unwrap_or_else(|| spec.name.clone())
+    } else {
+        spec.name.clone()
+    }
+}
+
+/// Deferred tools that reach the wire. A flat tool named after a hosted tool is
+/// dropped by the encoder. A namespaced member stays, and its wire name is the
+/// tool segment (what `checkDeferLoading` looks up inside the namespace).
 fn deferred_names(tools: &[GenTool], hosted: &[HostedTool]) -> Vec<String> {
     tools
         .iter()
         .filter(|tool| tool.spec.exposure == ToolExposure::Deferred)
-        .filter(|tool| !hosted.iter().any(|h| h.wire_name() == tool.spec.name))
-        .map(|tool| tool.spec.name.clone())
+        .filter(|tool| {
+            tool.spec.namespace.is_some()
+                || !hosted.iter().any(|hosted| hosted.wire_name() == tool.spec.name)
+        })
+        .map(|tool| deferred_wire_name(&tool.spec))
         .collect()
 }
 
@@ -346,9 +411,17 @@ fn check_bodies(bodies: &Bodies, deferred: &[String], at: &str) -> Vec<String> {
     let server_decls = declarations(&bodies.server);
     // Declared iff an emitted tool carries defer_loading. Zero such tools:
     // the Server body is the Off body (hs-live 400 on an empty surface).
-    let emitted_deferred = tool_array(&bodies.server)
-        .iter()
-        .any(|tool| tool.get("defer_loading") == Some(&Value::Bool(true)));
+    let emitted_deferred = tool_array(&bodies.server).iter().any(carries_defer_loading);
+    if emitted_deferred != !deferred.is_empty() {
+        fail(
+            &mut failures,
+            "U2.ExactlyOneDeclaration",
+            format!(
+                "emitted_deferred={emitted_deferred} but the generator deferred list is empty={}",
+                deferred.is_empty()
+            ),
+        );
+    }
     if emitted_deferred {
         if server_decls.len() != 1 {
             fail(
@@ -483,6 +556,8 @@ fn shipping_tools() -> Vec<GenTool> {
                 "additionalProperties": false
             }),
             exposure: ToolExposure::Deferred,
+        
+            namespace: None,
         },
         strict: true,
     }]
@@ -501,6 +576,265 @@ fn write_trace(lines: &[String]) {
     for line in lines {
         writeln!(file, "{line}").expect("trace line writes");
     }
+}
+
+fn plain_spec(name: &str, exposure: ToolExposure, namespace: Option<&str>) -> ToolSpec {
+    ToolSpec {
+        name: name.to_owned(),
+        description: Some(format!("{name} description")),
+        parameters: json!({"type": "object", "properties": {}}),
+        exposure,
+        namespace: namespace.map(str::to_owned),
+    }
+}
+
+fn assert_line_dialect(line: &Value, expected: Option<ResponsesReplayDialect>) {
+    let got = line.get("dialect").and_then(Value::as_str);
+    let want = expected.map(ResponsesReplayDialect::trace_tag);
+    assert_eq!(
+        got,
+        want,
+        "dialect tag {}, line said {}",
+        want.unwrap_or("omitted"),
+        got.unwrap_or("omitted")
+    );
+}
+
+fn push_wire(
+    lines: &mut Vec<String>,
+    mode: &str,
+    deferred: &[String],
+    dialect: Option<ResponsesReplayDialect>,
+    bridge_catalog: &[String],
+    body: &Value,
+) {
+    let mut value = json!({
+        "wire": "responses",
+        "mode": mode,
+        "deferred": deferred,
+        "bridge_catalog": bridge_catalog,
+        "body": body,
+    });
+    if let Some(dialect) = dialect {
+        value
+            .as_object_mut()
+            .expect("wire object")
+            .insert("dialect".to_owned(), json!(dialect.trace_tag()));
+    }
+    lines.push(serde_json::to_string(&value).expect("wire line"));
+}
+
+fn f2_shape(server: &Value, client: &Value) -> Vec<String> {
+    let mut failures = Vec::new();
+    let namespaces: Vec<&Value> = tool_array(server)
+        .iter()
+        .filter(|tool| tool.get("type").and_then(Value::as_str) == Some("namespace"))
+        .collect();
+    let Some(namespace) = namespaces.first().copied().filter(|_| namespaces.len() == 1) else {
+        failures.push(format!("f2 expected one namespace, found {}", namespaces.len()));
+        return failures;
+    };
+    if namespace.get("name").and_then(Value::as_str) != Some("mcp__crm") {
+        failures.push(format!("f2 namespace name {:?}", namespace.get("name")));
+    }
+    if namespace.get("description").and_then(Value::as_str)
+        != Some("Tools for working with crm.")
+    {
+        failures.push(format!("f2 description {:?}", namespace.get("description")));
+    }
+    if namespace.get("defer_loading").is_some() {
+        failures.push("f2 namespace object carries defer_loading".to_owned());
+    }
+    let members = namespace.get("tools").and_then(Value::as_array);
+    let member_ok = members.is_some_and(|members| {
+        members.len() == 1
+            && members
+                .first()
+                .and_then(|member| member.get("name"))
+                .and_then(Value::as_str)
+                == Some("list")
+            && members.first().and_then(|member| member.get("defer_loading"))
+                == Some(&Value::Bool(true))
+    });
+    if !member_ok {
+        failures.push(format!("f2 member {members:?}"));
+    }
+    let decls = declarations(server);
+    let bare = decls
+        .first()
+        .and_then(|declaration| serde_json::to_string(declaration).ok());
+    if decls.len() != 1 || bare.as_deref() != Some(BARE) {
+        failures.push(format!("f2 declaration {decls:?}"));
+    }
+    let bridge_on_server = flattened_tools(server).iter().any(|tool| {
+        matches!(
+            tool.get("name").and_then(Value::as_str),
+            Some("search_tool" | "use_tool")
+        )
+    });
+    if bridge_on_server {
+        failures.push("f2 server body still has the bridge".to_owned());
+    }
+    let client_names: Vec<&str> = flattened_tools(client)
+        .iter()
+        .filter_map(|tool| tool.get("name").and_then(Value::as_str))
+        .collect();
+    if !client_names.contains(&"search_tool") || !client_names.contains(&"use_tool") {
+        failures.push(format!("f2 client bridge missing: {client_names:?}"));
+    }
+    if tool_array(client)
+        .iter()
+        .any(|tool| tool.get("type").and_then(Value::as_str) == Some("namespace"))
+    {
+        failures.push("f2 client body has a namespace".to_owned());
+    }
+    failures
+}
+
+/// Eligible Codex Server lines, plus ineligible lines that still have MCP
+/// connected (`bridge_catalog`). Tags come from the row dialect. `None` stays omitted.
+fn append_f2_receipt(lines: &mut Vec<String>, failures: &mut Vec<String>) {
+    let catalog = vec!["crm__list".to_owned()];
+    let member = plain_spec("crm__list", ToolExposure::Deferred, Some("mcp__crm"));
+    let mut server = request_for(
+        vec![member],
+        vec![],
+        crate::ToolSearchMode::Server,
+        Some(SearchAdmission {
+            supports_search_tool: false,
+            has_searchable_tools: true,
+        }),
+        "f2",
+    );
+    server.responses_dialect = Some(ResponsesReplayDialect::Codex);
+    let mut client = request_for(
+        vec![
+            plain_spec("search_tool", ToolExposure::Immediate, None),
+            plain_spec("use_tool", ToolExposure::Immediate, None),
+        ],
+        vec![],
+        crate::ToolSearchMode::Client,
+        Some(SearchAdmission {
+            supports_search_tool: true,
+            has_searchable_tools: true,
+        }),
+        "f2",
+    );
+    client.responses_dialect = Some(ResponsesReplayDialect::Codex);
+    let server_body = responses_route_body(&server);
+    let client_body = responses_route_body(&client);
+    failures.extend(f2_shape(&server_body, &client_body));
+    let deferred = vec!["list".to_owned()];
+    let before = lines.len();
+    push_pair(
+        lines,
+        &client_body,
+        &server_body,
+        &deferred,
+        Some(ResponsesReplayDialect::Codex),
+        Some(&catalog),
+    );
+    push_wire(
+        lines,
+        "server",
+        &deferred,
+        Some(ResponsesReplayDialect::Codex),
+        &catalog,
+        &server_body,
+    );
+
+    let connected = vec![
+        GenTool {
+            spec: plain_spec("lookup_order", ToolExposure::Deferred, None),
+            strict: false,
+        },
+        GenTool {
+            spec: plain_spec("search_tool", ToolExposure::Immediate, None),
+            strict: false,
+        },
+        GenTool {
+            spec: plain_spec("use_tool", ToolExposure::Immediate, None),
+            strict: false,
+        },
+    ];
+    for dialect in [ResponsesReplayDialect::Xai, ResponsesReplayDialect::Other] {
+        let bodies = encode_case(&connected, &[], "ineligible");
+        let names = deferred_names(&connected, &[]);
+        failures.extend(check_bodies(
+            &bodies,
+            &names,
+            dialect.trace_tag(),
+        ));
+        push_pair(
+            lines,
+            &bodies.client,
+            &bodies.server,
+            &names,
+            Some(dialect),
+            Some(&catalog),
+        );
+        push_wire(
+            lines,
+            "server",
+            &names,
+            Some(dialect),
+            &catalog,
+            &bodies.server,
+        );
+    }
+    let client_row = encode_case(&connected, &[], "gpt-oss-client");
+    let client_names = deferred_names(&connected, &[]);
+    push_wire(
+        lines,
+        "client",
+        &client_names,
+        Some(ResponsesReplayDialect::Codex),
+        &catalog,
+        &client_row.client,
+    );
+
+    let expected = [
+        ResponsesReplayDialect::Codex,
+        ResponsesReplayDialect::Codex,
+        ResponsesReplayDialect::Xai,
+        ResponsesReplayDialect::Xai,
+        ResponsesReplayDialect::Other,
+        ResponsesReplayDialect::Other,
+        ResponsesReplayDialect::Codex,
+    ];
+    let added = &lines[before..];
+    if added.len() != expected.len() {
+        failures.push(format!(
+            "f2 receipt added {} lines, expected {}",
+            added.len(),
+            expected.len()
+        ));
+        return;
+    }
+    for (line, dialect) in added.iter().zip(expected) {
+        let value: Value = serde_json::from_str(line).expect("f2 trace line");
+        let got = value.get("dialect").and_then(Value::as_str);
+        if got != Some(dialect.trace_tag()) {
+            failures.push(format!(
+                "dialect tag {}, line said {}",
+                dialect.trace_tag(),
+                got.unwrap_or("omitted")
+            ));
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "dialect tag xai, line said codex")]
+fn u2_flipped_xai_server_dialect_is_rejected() {
+    let mut line = json!({
+        "kind": "u2-pair",
+        "dialect": "xai",
+    });
+    line.as_object_mut()
+        .expect("object")
+        .insert("dialect".to_owned(), json!("codex"));
+    assert_line_dialect(&line, Some(ResponsesReplayDialect::Xai));
 }
 
 #[test]
@@ -523,7 +857,7 @@ fn u2_hosted_declaration() {
         strict_seen += generated.iter().filter(|tool| tool.strict).count();
         let deferred = deferred_names(&generated, &hosted);
         let bodies = encode_case(&generated, &hosted, "hi");
-        push_pair(&mut lines, &bodies.client, &bodies.server, &deferred);
+        push_pair(&mut lines, &bodies.client, &bodies.server, &deferred, None, None);
         if index % 2 == 0 {
             push_identity(&mut lines, &bodies.off, &bodies.off_baseline);
         } else {
@@ -535,7 +869,7 @@ fn u2_hosted_declaration() {
     let shipping = shipping_tools();
     let deferred = deferred_names(&shipping, &[]);
     let bodies = encode_case(&shipping, &[], "when does order 7 ship?");
-    push_pair(&mut lines, &bodies.client, &bodies.server, &deferred);
+    push_pair(&mut lines, &bodies.client, &bodies.server, &deferred, None, None);
     push_identity(&mut lines, &bodies.client, &bodies.client_baseline);
     lines.push(
         serde_json::to_string(&json!({
@@ -555,6 +889,30 @@ fn u2_hosted_declaration() {
             "shipping U2.DeferLoadingKept: lookup_shipping_eta lost defer_loading".to_owned(),
         );
     }
+
+    const LAUNCH_BASE_LINES: usize = 603;
+    assert_eq!(
+        lines.len(),
+        LAUNCH_BASE_LINES,
+        "the launch-base prefix must stay 603 lines so the golden compare is the prefix"
+    );
+    let golden_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/f2_ineligible_goldens/u2-base.jsonl");
+    let golden = std::fs::read_to_string(&golden_path)
+        .unwrap_or_else(|error| panic!("missing u2 golden {}: {error}", golden_path.display()));
+    let golden_lines: Vec<&str> = golden.lines().filter(|line| !line.is_empty()).collect();
+    assert_eq!(golden_lines.len(), lines.len(), "golden line count");
+    for (index, (got, want)) in lines.iter().zip(golden_lines.iter()).enumerate() {
+        assert_eq!(got, want, "u2 prefix line {index} drifted from the launch-base golden");
+    }
+    for line in &lines {
+        let value: Value = serde_json::from_str(line).expect("base trace line");
+        assert!(
+            value.get("dialect").is_none(),
+            "a None dialect is omitted, never written: {line}"
+        );
+    }
+    append_f2_receipt(&mut lines, &mut failures);
 
     write_trace(&lines);
     eprintln!(

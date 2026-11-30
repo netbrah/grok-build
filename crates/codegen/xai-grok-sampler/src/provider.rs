@@ -95,12 +95,10 @@ pub(crate) enum ResponsesWireDialect {
 pub(crate) fn responses_wire_dialect_for_model_family(
     model_family: Option<&str>,
 ) -> ResponsesWireDialect {
-    match model_family {
-        Some(family) if family.eq_ignore_ascii_case("codex") => ResponsesWireDialect::Codex,
-        Some(family) if family.eq_ignore_ascii_case("xai") => ResponsesWireDialect::Xai,
-        // Existing uncatalogued/default configurations are xAI-native.
-        None => ResponsesWireDialect::Xai,
-        Some(_) => ResponsesWireDialect::Strict,
+    match xai_grok_sampling_types::ResponsesReplayDialect::for_model_family(model_family) {
+        xai_grok_sampling_types::ResponsesReplayDialect::Codex => ResponsesWireDialect::Codex,
+        xai_grok_sampling_types::ResponsesReplayDialect::Xai => ResponsesWireDialect::Xai,
+        xai_grok_sampling_types::ResponsesReplayDialect::Other => ResponsesWireDialect::Strict,
     }
 }
 

@@ -3125,6 +3125,8 @@ fn hosted_tools_dropped_from_messages_body() {
         description: Some("read a file".into()),
         parameters: serde_json::json!({ "type": "object" }),
         exposure: ToolExposure::default(),
+    
+        namespace: None,
     };
 
     // Hosted-only request: the `tools` field is absent from the body entirely.
@@ -3741,18 +3743,24 @@ fn mgw_f5_u_red_4_last_tool_carries_the_breakpoint() {
             description: None,
             parameters: serde_json::json!({"type": "object"}),
             exposure: ToolExposure::default(),
+        
+            namespace: None,
         },
         ToolSpec {
             name: "t1".to_owned(),
             description: None,
             parameters: serde_json::json!({"type": "object"}),
             exposure: ToolExposure::default(),
+        
+            namespace: None,
         },
         ToolSpec {
             name: "t2".to_owned(),
             description: None,
             parameters: serde_json::json!({"type": "object"}),
             exposure: ToolExposure::default(),
+        
+            namespace: None,
         },
     ];
     let items = vec![
@@ -4014,12 +4022,16 @@ fn mgw_f1_u_parity_1_default_row_byte_identical() {
             description: None,
             parameters: serde_json::json!({"type": "object"}),
             exposure: ToolExposure::default(),
+        
+            namespace: None,
         },
         ToolSpec {
             name: "t1".to_owned(),
             description: Some("d1".to_owned()),
             parameters: serde_json::json!({"type": "object", "properties": {}}),
             exposure: ToolExposure::default(),
+        
+            namespace: None,
         },
     ];
     let req = ConversationRequest::from_items(vec![ConversationItem::user("hi")])
@@ -4051,18 +4063,24 @@ fn mgw_f1_u_parity_2_client_then_server_order() {
             description: None,
             parameters: serde_json::json!({"type": "object"}),
             exposure: ToolExposure::default(),
+        
+            namespace: None,
         },
         ToolSpec {
             name: "c2".to_owned(),
             description: None,
             parameters: serde_json::json!({"type": "object"}),
             exposure: ToolExposure::default(),
+        
+            namespace: None,
         },
         ToolSpec {
             name: "c3".to_owned(),
             description: None,
             parameters: serde_json::json!({"type": "object"}),
             exposure: ToolExposure::default(),
+        
+            namespace: None,
         },
     ];
     let mut req = ConversationRequest::from_items(vec![ConversationItem::user("hi")])
@@ -4115,18 +4133,24 @@ fn mgw_f1_u_parity_3_marker_budget_with_server_members() {
             description: None,
             parameters: serde_json::json!({"type": "object"}),
             exposure: ToolExposure::default(),
+        
+            namespace: None,
         },
         ToolSpec {
             name: "t1".to_owned(),
             description: None,
             parameters: serde_json::json!({"type": "object"}),
             exposure: ToolExposure::default(),
+        
+            namespace: None,
         },
         ToolSpec {
             name: "t2".to_owned(),
             description: None,
             parameters: serde_json::json!({"type": "object"}),
             exposure: ToolExposure::default(),
+        
+            namespace: None,
         },
     ];
     let items = vec![
@@ -4193,6 +4217,7 @@ fn d2_tool(name: &str) -> ToolSpec {
         description: Some(format!("the {name} tool")),
         parameters: serde_json::json!({"type": "object", "properties": {}}),
         exposure: ToolExposure::default(),
+        namespace: None,
     }
 }
 
@@ -6617,6 +6642,8 @@ fn k0_no_plan_requests() -> Vec<(&'static str, k0_types::ConversationRequest)> {
                 description: Some(format!("{name} description")),
                 parameters: json!({"type": "object", "properties": {"query": {"type": "string"}}}),
                 exposure: k0_types::ToolExposure::default(),
+            
+                namespace: None,
             })
             .collect();
             let mut request = ConversationRequest::from_items(items).with_tools(tools);
@@ -7357,6 +7384,8 @@ fn k2_messages_fixture(call: serde_json::Value, result: serde_json::Value) -> K2
         description: Some("Exact native backing".into()),
         parameters: json!({"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}),
         exposure: ToolExposure::Deferred,
+    
+        namespace: None,
     }];
     let schema_bytes: std::sync::Arc<[u8]> =
         serde_json::to_vec(&tools[0].parameters).unwrap().into();
