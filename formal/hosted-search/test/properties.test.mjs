@@ -163,3 +163,45 @@ for (const [mut, rule] of Object.entries(u4Mut)) {
     assert.ok(rules.has(rule), `rules hit: ${[...rules]}`);
   });
 }
+
+// ---- U3.ReplayKeysExact: keys(replayed) == keys(stored) ∩ allow-list ----------
+const EXTRA_KEYS = ['created_by', 'tools_dropped', 'encrypted_content', 'x_unknown'];
+const storedHalf = fc.record({
+  kind: fc.constantFrom(C.TSC, C.TSO),
+  exec: fc.constantFrom('server', 'client'),
+  keep: fc.subarray([...new Set([...C.CALL_REPLAYABLE_KEYS, ...C.OUTPUT_REPLAYABLE_KEYS])]),
+  extra: fc.subarray(EXTRA_KEYS),
+}).map(({ kind, exec, keep, extra }) => {
+  const o = { type: kind, execution: exec };
+  for (const k of keep) if (!(k in o)) o[k] = k === 'tools' ? [] : k === 'arguments' ? {} : null;
+  for (const k of extra) o[k] = 'v';
+  return o;
+});
+const allowFor = (it) => (it.type === C.TSC ? C.CALL_REPLAYABLE_KEYS : C.OUTPUT_REPLAYABLE_KEYS);
+const project = (it) => Object.fromEntries(Object.entries(it).filter(([k]) => allowFor(it).includes(k)));
+const exact = (input, stored) => C.checkReplayKeysExact(input, stored).filter((x) => x.rule === 'U3.ReplayKeysExact');
+
+test('U3.ReplayKeysExact: the allow-list projection of any stored history passes', () => {
+  assert.equal(holds(fc.property(fc.array(storedHalf, { maxLength: 6 }), (stored) =>
+    exact(stored.map(project), stored).length === 0)).failed, false);
+});
+test('U3.ReplayKeysExact: dropping any kept key, or adding any other key, fails', () => {
+  assert.equal(holds(fc.property(fc.array(storedHalf, { minLength: 1, maxLength: 6 }), fc.nat(), fc.nat(), fc.boolean(),
+    (stored, pick, keyPick, drop) => {
+      const sent = stored.map(project); const i = pick % sent.length;
+      const kept = Object.keys(sent[i]).filter((k) => k !== 'type'); // type names the item; dropping it is not a replay of this half
+      if (drop && kept.length) delete sent[i][kept[keyPick % kept.length]];
+      else sent[i][EXTRA_KEYS[keyPick % EXTRA_KEYS.length]] = 'v';
+      return exact(sent, stored).length > 0;
+    })).failed, false);
+});
+test('U3.ReplayKeysExact: with no stored copy, a server half must carry the full allow-list', () => {
+  for (const kind of [C.TSC, C.TSO]) {
+    const full = Object.fromEntries((kind === C.TSC ? C.CALL_REPLAYABLE_KEYS : C.OUTPUT_REPLAYABLE_KEYS).map((k) => [k, k === 'type' ? kind : k === 'execution' ? 'server' : null]));
+    assert.deepEqual(exact([full]), []);
+    for (const k of Object.keys(full).filter((k) => k !== 'type' && k !== 'execution')) {
+      const c = { ...full }; delete c[k];
+      assert.equal(exact([c]).length, 1, `${kind} without ${k}`);
+    }
+  }
+});

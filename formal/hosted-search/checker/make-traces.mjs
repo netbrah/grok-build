@@ -9,6 +9,7 @@ import { CLIENT_DECL } from '../lib/model.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const clone = (x) => structuredClone(x);
+const omit = (o, k) => { const c = clone(o); delete c[k]; return c; };
 const fn = { type: 'function', name: 'lookup_shipping_eta', description: 'Look up the shipping ETA for an order ID.', strict: true, defer_loading: true,
   parameters: { type: 'object', properties: { order_id: { type: 'string' } }, required: ['order_id'], additionalProperties: false } };
 const user = { type: 'message', role: 'user', content: 'when does order 7 ship?' };
@@ -41,6 +42,10 @@ const eagerOut = { type: 'function_call_output', call_id: 'call_0002', output: '
 const tsoNull = { ...tso, tools: [{ ...clone(fn), output_schema: null }] };
 write('traces/good-u3-f1-injected-row.jsonl', 'F-1 history: a harness row between the halves; order pairing PASS (wire_adjacent off)',
   [{ ...turn2, body: req([user, tsc, inj, tso, fcall, fout]) }]);
+write('traces/good-u3-stored-keys-exact.jsonl', 'U3.ReplayKeysExact with stored copies: a stored call without id replays without id; response-only keys are dropped',
+  [{ ...turn2, allow_list: true,
+    stored: [{ ...omit(tsc, 'id'), created_by: 'server' }, { ...tso, created_by: 'server', tools_dropped: ['x'] }],
+    body: req([user, omit(tsc, 'id'), tso, fcall, fout]) }]);
 write('traces/good-u3-eager-after-server.jsonl', 'eager fc without namespace after a server output; scoped namespace rule PASS',
   [{ ...turn2, body: req([user, tsc, tso, fcall, fout, eager, eagerOut]) }]);
 write('traces/good-u3-allow-list-nested-null.jsonl', 'measured key sets, nested output_schema:null passes the allow-list',
@@ -63,5 +68,14 @@ m('m10-messages-hosted-on-responses', 'U4.NoMixedSend', [withInput([user, { type
 m('m11-half-pair-after-projection', 'U3.PairingKept', [withInput([user, tso, fcall, fout])]);
 m('m14-output-before-call', 'U3.StorageOrder', [withInput([user, tso, tsc, fcall, fout])]);
 m('m15-allow-list-extra-key', 'U3.AllowListKeys', [{ ...turn2, allow_list: true, body: req([user, { ...tsc, encrypted_content: 'x' }, tso, fcall, fout]) }]);
+// U3.ReplayKeysExact (keys(replayed) == keys(stored) ∩ allow-list). "expect ONLY":
+// the mutant must fail this rule and no other, so no existing rule covers it.
+const mo = (name, rule, lines) => write(`mutants/${name}.jsonl`, `expect ONLY ${rule}`, lines);
+mo('m17-replay-drops-call-id', 'U3.ReplayKeysExact', [{ ...turn2, allow_list: true, body: req([user, omit(tsc, 'call_id'), tso, fcall, fout]) }]);
+mo('m18-replay-drops-status', 'U3.ReplayKeysExact', [{ ...turn2, allow_list: true, body: req([user, tsc, omit(tso, 'status'), fcall, fout]) }]);
+// stored copy given: the stored output has status (and created_by), the replay lost status
+mo('m19-stored-status-dropped', 'U3.ReplayKeysExact', [{ ...turn2, allow_list: true,
+  stored: [{ ...tsc, created_by: 'server' }, { ...tso, created_by: 'server', tools_dropped: [] }],
+  body: req([user, tsc, omit(tso, 'status'), fcall, fout]) }]);
 m('m16-f1-history-under-wire-adjacent', 'U3.WireAdjacent', [{ ...turn2, wire_adjacent: true, body: req([user, tsc, inj, tso, fcall, fout]) }]);
 m('m12-double-declaration', 'U2.ExactlyOneDeclaration', [{ ...turn1, body: req([user], [{ type: 'tool_search' }, { type: 'tool_search' }, clone(fn)]) }]);

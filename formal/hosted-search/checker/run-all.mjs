@@ -1,5 +1,6 @@
 // Every trace in checker/traces must PASS; every mutant must FAIL with the
-// rule named on its first line ("// expect FAIL <rule>").
+// rule named on its first line ("// expect FAIL <rule>"), or with exactly that rule
+// ("// expect ONLY <rule>").
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,9 +14,10 @@ for (const f of readdirSync(join(here, 'traces')).sort()) {
 }
 for (const f of readdirSync(join(here, 'mutants')).sort()) {
   const text = readFileSync(join(here, 'mutants', f), 'utf8');
-  const want = /expect FAIL (\S+)/.exec(text)?.[1];
+  // "expect FAIL <rule>": <rule> must fire. "expect ONLY <rule>": <rule> and nothing else.
+  const [, how, want] = /expect (FAIL|ONLY) (\S+)/.exec(text) || [];
   const rules = new Set(checkTrace(text).map((x) => x.rule));
-  const ok = rules.has(want); if (!ok) bad++;
+  const ok = rules.has(want) && (how !== 'ONLY' || rules.size === 1); if (!ok) bad++;
   console.log(`${ok ? 'KILLED' : 'SURVIVED'} mutants/${f} want=${want} got=${[...rules].join(',') || 'none'}`);
 }
 process.exit(bad ? 1 : 0);
