@@ -3641,6 +3641,7 @@ impl SamplingClient {
         include_compaction_trigger: bool,
         d_anchor: &mut DAnchorState,
     ) -> Result<serde_json::Value> {
+        xai_grok_sampling_types::debug_assert_namespaced_tools_are_codex(request);
         let extra_tool_entries = xai_grok_sampling_types::extra_tool_entries_for_route(
             &request.hosted_tools,
             request.search_admission,
@@ -4680,6 +4681,7 @@ impl SamplingClient {
         }
 
         // The hosted tools travel as raw JSON, spliced in after serialization by `splice_extra_tool_entries`, whose doc explains why each one does
+        xai_grok_sampling_types::debug_assert_namespaced_tools_are_codex(&request);
         let extra_tools = xai_grok_sampling_types::extra_tool_entries_for_route(
             &request.hosted_tools,
             request.search_admission,
@@ -4781,6 +4783,7 @@ impl SamplingClient {
         }
 
         // The hosted tools travel as raw JSON, spliced in by `create_response` via `splice_extra_tool_entries`, whose doc explains why
+        xai_grok_sampling_types::debug_assert_namespaced_tools_are_codex(&request);
         let extra_tools = xai_grok_sampling_types::extra_tool_entries_for_route(
             &request.hosted_tools,
             request.search_admission,
@@ -7145,6 +7148,8 @@ mod tests {
                 name: "lookup".into(), description: Some("Offline lookup".into()),
                 parameters: serde_json::json!({"type":"object","properties":{"query":{"type":"string"}}}),
                 exposure: Default::default(),
+
+                namespace: None,
             }]);
             let mut prepared = k1_prepare(&client, ordinary, &endpoint, streaming);
             if matches!(route, K1Route::Direct | K1Route::Collect) {
@@ -7200,6 +7205,8 @@ mod tests {
                         description: None,
                         parameters: serde_json::json!({"type":"object","properties":{}}),
                         exposure: Default::default(),
+
+                        namespace: None,
                     }),
                     "schema" => {
                         request.tools[0].parameters = serde_json::json!({"type":"object","properties":{"changed":{"type":"number"}}})
@@ -7569,6 +7576,8 @@ mod tests {
                     name: name.into(), description: Some(format!("{name} description")),
                     parameters: json!({"type": "object", "properties": {"query": {"type": "string"}}}),
                     exposure: k0_types::ToolExposure::default(),
+
+                    namespace: None,
                 }).collect();
             let mut request = ConversationRequest::from_items(items).with_tools(tools);
             request.cache_ttl = Some("1h".into());
@@ -8425,6 +8434,8 @@ mod tests {
             description: Some("Fixed local test tool".to_owned()),
             parameters: serde_json::json!({"type":"object","properties":{"key":{"type":"string"}},"required":["key"],"additionalProperties":false}),
             exposure: xai_grok_sampling_types::ToolExposure::default(),
+
+            namespace: None,
         }];
         if path == V3n5Path::RemoteV2 {
             request.prompt_cache_key = Some("v3n5-cache-affinity".to_owned());
@@ -9213,6 +9224,8 @@ mod tests {
                 description: None,
                 parameters: serde_json::json!({"type": "object"}),
                 exposure: xai_grok_sampling_types::ToolExposure::Deferred,
+
+                namespace: None,
             }],
         );
         splice_extra_tool_entries(&mut body, entries);
@@ -9361,6 +9374,8 @@ mod tests {
                 description: Some("Read a file".to_owned()),
                 parameters: serde_json::json!({"type": "object"}),
                 exposure: xai_grok_sampling_types::ToolExposure::default(),
+
+                namespace: None,
             }],
             hosted_tools: vec![xai_grok_sampling_types::HostedTool::WebSearch { options: None }],
             search_admission: admission,
@@ -9476,6 +9491,40 @@ mod tests {
         assert_eq!(function["name"], serde_json::json!("read_file"));
     }
 
+    /// Eligible namespaced MCP on the Codex compaction body (test 9 / M11).
+    /// Stream and unary share this helper.
+    #[test]
+    fn eligible_namespace_members_ride_the_codex_compaction_body() {
+        let mut request = route_request(Some(xai_grok_sampling_types::SearchAdmission {
+            supports_search_tool: false,
+            has_searchable_tools: true,
+        }));
+        request.tool_search = xai_grok_sampling_types::ToolSearchMode::Server;
+        request.responses_dialect = Some(xai_grok_sampling_types::ResponsesReplayDialect::Codex);
+        request.tools = vec![xai_grok_sampling_types::ToolSpec {
+            name: "crm__list".to_owned(),
+            description: Some("list".to_owned()),
+            parameters: serde_json::json!({"type": "object"}),
+            exposure: xai_grok_sampling_types::ToolExposure::Deferred,
+            namespace: Some("mcp__crm".to_owned()),
+        }];
+        let body = compaction_body(&request);
+        let tools = body["tools"].as_array().expect("tools");
+        assert_eq!(
+            serde_json::to_string(tools.first().expect("declaration")).expect("serializes"),
+            r#"{"type":"tool_search"}"#
+        );
+        let namespace = tools
+            .iter()
+            .find(|tool| tool["type"] == "namespace")
+            .expect("namespace");
+        assert!(namespace.get("defer_loading").is_none());
+        assert_eq!(namespace["name"], "mcp__crm");
+        assert_eq!(namespace["description"], "Tools for working with crm.");
+        assert_eq!(namespace["tools"][0]["name"], "list");
+        assert_eq!(namespace["tools"][0]["defer_loading"], true);
+    }
+
     fn server_immediate_request() -> ConversationRequest {
         let mut request = route_request(Some(xai_grok_sampling_types::SearchAdmission {
             supports_search_tool: false,
@@ -9588,6 +9637,8 @@ mod tests {
             description: Some("local".to_owned()),
             parameters: serde_json::json!({"type": "object"}),
             exposure: xai_grok_sampling_types::ToolExposure::Deferred,
+
+            namespace: None,
         }];
         request.hosted_tools = vec![xai_grok_sampling_types::HostedTool::WebSearch { options: None }];
         let compact = compaction_body(&request);

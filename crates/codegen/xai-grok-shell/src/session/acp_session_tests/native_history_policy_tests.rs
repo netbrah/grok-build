@@ -8803,6 +8803,8 @@ async fn native_history_pin_and_selected_all_kinds() {
             description: Some("candidate under transform".into()),
             parameters: json!({"type":"object","properties":{},"additionalProperties":false}),
             exposure: xai_grok_sampling_types::ToolExposure::Immediate,
+
+            namespace: None,
         }];
         let captured = xai_chat_state::NativeToolCandidates::builtins_only(specs.clone())
             .with_history_entry(inactive_entry.clone())
@@ -8831,7 +8833,7 @@ async fn native_history_pin_and_selected_all_kinds() {
                 "{shape} must retain the captured entry byte-for-byte"
             );
         }
-        let (empty_specs, _identity, _entry) = captured
+        let (empty_specs, _identity, _entry, _generation, _drops) = captured
             .clone()
             .replace_specs_without_identity(Vec::new())
             .select_for_bound_build(
@@ -11577,6 +11579,8 @@ async fn owning_primary_tool_bearing_plan_derives_declaration_identities() {
             name: "S3F_UNTYPED_LATE".into(), description: None,
             parameters: json!({"type":"object","properties":{}}),
             exposure: xai_grok_sampling_types::ToolExposure::default(),
+
+            namespace: None,
         });
         late.native_eligible_inputs = Some(Arc::new(current.with_appended(&late.tools).unwrap()));
         late.invalidate_encoded();

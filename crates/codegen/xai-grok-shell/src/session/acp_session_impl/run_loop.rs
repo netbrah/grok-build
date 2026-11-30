@@ -10,6 +10,65 @@ use xai_grok_telemetry::session_end::{self, Phase, SharedSessionEndTimer};
 pub(super) fn yolo_toggle_report(was: bool, actual: bool) -> Option<bool> {
     (was != actual).then_some(actual)
 }
+
+impl SessionActor {
+    /// `SessionCommand::OverrideModelName`. Re-derives `responses_dialect` from the
+    /// new id's catalog family. Does not re-read `tool_search` (pre-existing, out of F2).
+    pub(super) async fn apply_override_model_name(
+        &self,
+        model_name: String,
+        extra_headers: indexmap::IndexMap<String, String>,
+        context_window: Option<std::num::NonZeroU64>,
+    ) {
+        let Some(mut cfg) = self.chat_state_handle.get_sampling_config().await else {
+            return;
+        };
+        tracing::info!(
+            target: SESSION_LOG,
+            session_id = %self.session_info.id,
+            old_model = %cfg.model,
+            new_model = %model_name,
+            extra_header_count = extra_headers.len(),
+            old_context_window = cfg.context_window.get(),
+            new_context_window = ?context_window.map(|cw| cw.get()),
+            "OVERRIDE_MODEL: changing model name in sampling config"
+        );
+        self.signals_handle().set_primary_model(&model_name);
+        cfg.model = model_name.clone();
+        cfg.supports_search_tool = self
+            .models_manager
+            .model_supports_search_tool(model_name.as_str());
+        cfg.responses_dialect = Some(
+            xai_grok_sampling_types::ResponsesReplayDialect::for_model_family(
+                self.models_manager
+                    .model_family(model_name.as_str())
+                    .as_deref(),
+            ),
+        );
+        cfg.extra_headers.extend(extra_headers);
+        if let Some(cw) = context_window
+            && self.compaction.context_window_override.is_none()
+        {
+            cfg.context_window = cw;
+        }
+        self.chat_state_handle.update_sampling_config(cfg);
+
+        let existing = self.chat_state_handle.get_credentials().await;
+        if let Some(r) = crate::agent::config::try_resolve_model_credentials(
+            model_name.as_str(),
+            existing.api_key.as_deref(),
+        ) {
+            self.chat_state_handle
+                .update_credentials(xai_chat_state::Credentials {
+                    api_key: r.api_key,
+                    auth_type: r.auth_type,
+                    alpha_test_key: existing.alpha_test_key,
+                    client_version: existing.client_version,
+                });
+        }
+        self.invalidate_model_auth_memo();
+    }
+}
 #[cfg(test)]
 mod yolo_toggle_report_tests {
     use super::yolo_toggle_report;
@@ -617,6 +676,19 @@ pub(super) async fn run_session(
                         Some(xai_chat_state::ChatStateEvent::TokensUpdated { .. }) => {
                             // Prompt index and token updates are informational; consumers query the actor directly when they need them
                         }
+                        Some(xai_chat_state::ChatStateEvent::McpToolRegistrationFailed {
+                            server_name,
+                            tool_name,
+                            error,
+                        }) => {
+                            session.emit_event(
+                                crate::session::events::Event::McpToolRegistrationFailed {
+                                    server_name,
+                                    tool_name,
+                                    error,
+                                },
+                            );
+                        }
                         None => {
                             // Actor shut down; no more events
                         }
@@ -973,52 +1045,9 @@ pub(super) async fn run_session(
                             let _ = responds_to.send(outcome);
                         }
                         SessionCommand::OverrideModelName { model_name, extra_headers, context_window } => {
-                            // Update the actor's SamplingConfig model, headers, and context window
-                            if let Some(mut cfg) = session.chat_state_handle.get_sampling_config().await {
-                                tracing::info!(
-                                    target: SESSION_LOG,
-                                    session_id = %session.session_info.id,
-                                    old_model = %cfg.model,
-                                    new_model = %model_name,
-                                    extra_header_count = extra_headers.len(),
-                                    old_context_window = cfg.context_window.get(),
-                                    new_context_window = ?context_window.map(|cw| cw.get()),
-                                    "OVERRIDE_MODEL: changing model name in sampling config"
-                                );
-                                // Update signals so primaryModelId and modelsUsed reflect the override, not the agent default (e.g. "grok-4.5").
-                                // set_primary_model also adds to models_used.
-                                session.signals_handle().set_primary_model(&model_name);
-                                cfg.model = model_name.clone();
-                                // apex-waj.35 (ruling `map/RULINGS-o1o5.md` §"O3, run 5"): this
-                                // is a writer that moves the row on a config it read back from
-                                // the actor, so the row's `supports_search_tool` flag is
-                                // re-read against the new id — the config is the one message
-                                // that carries both, and a stale `true` copied from the previous
-                                // row would advertise the declaration on a row the operator left
-                                // off.
-                                cfg.supports_search_tool = session
-                                    .models_manager
-                                    .model_supports_search_tool(model_name.as_str());
-                                cfg.extra_headers.extend(extra_headers);
-                                if let Some(cw) = context_window
-                                    && session.compaction.context_window_override.is_none()
-                                {
-                                    cfg.context_window = cw;
-                                }
-                                session.chat_state_handle.update_sampling_config(cfg);
-
-                                let existing = session.chat_state_handle.get_credentials().await;
-                                if let Some(r) = crate::agent::config::try_resolve_model_credentials(model_name.as_str(), existing.api_key.as_deref()) {
-                                    session.chat_state_handle.update_credentials(xai_chat_state::Credentials {
-                                        api_key: r.api_key,
-                                        auth_type: r.auth_type,
-                                        alpha_test_key: existing.alpha_test_key,
-                                        client_version: existing.client_version,
-                                    });
-                                }
-                                // Credentials changed under a possibly-unchanged model id.
-                                session.invalidate_model_auth_memo();
-                            }
+                            session
+                                .apply_override_model_name(model_name, extra_headers, context_window)
+                                .await;
                         }
                         SessionCommand::GetCurrentModel { responds_to } => {
                             let current = session.chat_state_handle.get_sampling_config().await

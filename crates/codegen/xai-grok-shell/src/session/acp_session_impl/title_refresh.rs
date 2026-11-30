@@ -143,6 +143,7 @@ impl SessionActor {
                 backend: setup.client.api_backend(),
                 conv_id: format!("title-refresh-{}", uuid::Uuid::new_v4()),
                 req_id: format!("xai-title-refresh-{}", uuid::Uuid::new_v4()),
+                responses_dialect: setup.binding.config.responses_dialect,
             },
             setup.history_entry(),
         ) {

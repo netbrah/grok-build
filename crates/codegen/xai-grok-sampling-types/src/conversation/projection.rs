@@ -2472,6 +2472,8 @@ mod tests {
             description: None,
             parameters: serde_json::json!({"type": "object"}),
             exposure: crate::conversation::ToolExposure::default(),
+
+            namespace: None,
         }];
         let owner_row = "gpt-5.6-terra";
         let from = origin(Boundary::AzStrict, Some(owner_row));
@@ -3268,6 +3270,8 @@ mod tests {
                     description: Some(descriptions[position].into()),
                     parameters: serde_json::from_slice(&blobs[&snapshot.schema.digest]).unwrap(),
                     exposure: crate::ToolExposure::Deferred,
+
+                    namespace: None,
                 };
                 entries.push(
                     NativeEligibleEntry::checked(

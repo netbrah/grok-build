@@ -77,6 +77,15 @@ pub(crate) struct AuxCall {
     pub(crate) backend: crate::sampling::ApiBackend,
     pub(crate) conv_id: String,
     pub(crate) req_id: String,
+    /// Copied from the bound row. `None` is ineligible for namespace deferral.
+    pub(crate) responses_dialect: Option<xai_grok_sampling_types::ResponsesReplayDialect>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Set when an auxiliary projection returns `Err` and the tools are kept.
+    pub(crate) static AUX_BRIDGE_PROJECTION_FAILED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 /// Shared setup for a recap-style side-call; see [`SessionActor::prepare_side_call`].
@@ -157,14 +166,27 @@ impl SessionActor {
             session_id.clone()
         };
         let bundle = call.tools.into_for_backend(&call.backend);
-        // Admission uses the captured installed flag and the selected tool surface.
+        // Admission uses the captured installed flag and the pre-selection surface.
         let search_admission = Some(xai_grok_sampling_types::SearchAdmission::for_row(
             call.supports_search_tool,
             &bundle.specs,
         ));
-        let tools = bundle.specs.clone();
-        let native_eligible_inputs = bundle.native_inputs.clone();
-        let projection = BridgeDeclarationProjection::prepared(bundle, Default::default());
+        let tool_search = self.models_manager.model_tool_search(&call.model);
+        let membership = bundle.mcp_membership.clone();
+        let (tools, native_eligible_inputs, _) =
+            xai_chat_state::NativeToolCandidates::with_mcp_membership(
+                bundle.specs.clone(),
+                membership.clone(),
+            )
+            .with_native_inputs(bundle.native_inputs.clone())
+            .select_with_drops(&xai_grok_sampling_types::SamplingConfig {
+                api_backend: call.backend.clone(),
+                supports_search_tool: call.supports_search_tool,
+                tool_search,
+                responses_dialect: call.responses_dialect,
+                ..Default::default()
+            });
+        let projection = BridgeDeclarationProjection::prepared(bundle, membership);
         let mut request = ConversationRequest {
             items: xai_chat_state::compaction_utils::ModelRequestHistory::from_raw(call.items)
                 .into_items(),
@@ -172,7 +194,8 @@ impl SessionActor {
             hosted_tools: call.hosted_tools,
             search_admission,
             native_eligible_inputs,
-            tool_search: self.models_manager.model_tool_search(&call.model),
+            tool_search,
+            responses_dialect: call.responses_dialect,
             model: Some(call.model),
             temperature: None,
             // Effort changes the prompt ahead of the conversation history, so dropping it here would share no prefix with the main turn.
@@ -194,6 +217,8 @@ impl SessionActor {
         if let Err(error) =
             self.project_bridge_declarations(&mut request, &call.backend, &projection)
         {
+            #[cfg(test)]
+            AUX_BRIDGE_PROJECTION_FAILED.with(|failed| failed.set(true));
             tracing::error!(%error, "auxiliary bridge projection failed; retaining selected tools");
         }
         request
@@ -250,33 +275,23 @@ impl SessionActor {
             None,
             child_tool_projection::ChildMessagingGrant::Ungranted,
         ) {
+            let membership = projection.mcp_membership.clone();
             return projection
                 .bundle
-                .into_for_backend(&binding.config.api_backend);
+                .into_for_backend(&binding.config.api_backend)
+                .with_mcp_membership(membership);
         }
         let (prepared, _) = self.prepare_native_tool_candidates_timed().await;
         let prepared = prepared.for_backend(&binding.config.api_backend);
-        let bundle = self.prepared_tool_bundle(prepared);
-        let (selected, inputs) = xai_chat_state::NativeToolCandidates::with_mcp_membership(
-            bundle.specs.clone(),
-            prepared
-                .mcp_specs
-                .iter()
-                .map(|spec| spec.name.clone())
-                .collect(),
-        )
-        .with_native_inputs(bundle.native_inputs.clone())
-        .select_with_identity(&binding.config);
-        // The selector retains the builtin prefix and keeps or drops the entire MCP suffix.
-        let coordinates = bundle
-            .companion
-            .expect("prepared_tool_bundle constructs its identity companion")
-            .coordinates;
-        ToolSpecBundle::from_selected(
-            prepared.inventory.clone(),
-            coordinates.into_iter().zip(selected),
-        )
-        .with_native_inputs(inputs)
+        let membership = prepared
+            .mcp_specs
+            .iter()
+            .map(|spec| spec.name.clone())
+            .collect();
+        // Selection runs in `parent_cached_request` against this membership, so a
+        // partial name-budget drop keeps the identity companion aligned.
+        self.prepared_tool_bundle(prepared)
+            .with_mcp_membership(membership)
     }
 
     /// Build the cache-aligned request for a recap-style side-call via [`Self::parent_cached_request`].
@@ -304,6 +319,7 @@ impl SessionActor {
                 backend: setup.client.api_backend(),
                 conv_id: x_grok_conv_id,
                 req_id: x_grok_req_id,
+                responses_dialect: setup.binding.config.responses_dialect,
             },
             setup.history_entry(),
         )
@@ -403,6 +419,7 @@ pub(super) mod tests {
             backend: crate::sampling::ApiBackend::Responses,
             conv_id: "aux-conv".to_owned(),
             req_id: "aux-req".to_owned(),
+            responses_dialect: None,
         }
     }
 
@@ -803,6 +820,7 @@ pub(super) mod tests {
                     backend: crate::sampling::ApiBackend::Messages,
                     conv_id: "aux-conv".into(),
                     req_id: "aux-req".into(),
+                    responses_dialect: fixture.a.config.responses_dialect,
                 };
                 let legacy = actor.parent_cached_request(call());
                 let inactive = actor
@@ -1081,6 +1099,8 @@ pub(super) mod tests {
                 description: Some(description.into()),
                 parameters: schema,
                 exposure: xai_grok_sampling_types::ToolExposure::Deferred,
+
+                namespace: None,
             });
         }
         specs.reverse();

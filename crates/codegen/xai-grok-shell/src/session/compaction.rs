@@ -280,6 +280,7 @@ impl SessionActor {
             &request.tools,
         ));
         request.tool_search = binding.config.tool_search;
+        request.responses_dialect = binding.config.responses_dialect;
         self.project_bound_bridge_declarations(&mut request, binding, &projection)
             .map_err(|error| {
                 acp::Error::internal_error().data(format!(
@@ -291,6 +292,7 @@ impl SessionActor {
             hosted_tools: self.hosted_tools_for_turn(),
             search_admission: request.search_admission,
             tool_search: request.tool_search,
+            responses_dialect: binding.config.responses_dialect,
         })
     }
 
@@ -2488,6 +2490,7 @@ impl SessionActor {
             || self
                 .models_manager
                 .model_supports_search_tool(self.current_model_id().await.as_str())
+            || self.hosted_namespace_withholds_bridge().await
         {
             None
         } else {
@@ -2902,6 +2905,7 @@ impl SessionActor {
             .toolset()
             .tool_name_for_kind(xai_grok_tools::types::tool::ToolKind::UseTool)
             .is_some()
+            && !self.hosted_namespace_withholds_bridge().await
             && let Some(hint) = self.rendered_mcp_hint().await
         {
             self.push_system_reminder_with_tag(&hint, self.reminder_wrapper_tag());
@@ -4629,6 +4633,8 @@ mod binding_tests {
             description: Some("stub MCP tool".into()),
             parameters: schema,
             exposure: ToolExposure::Immediate,
+
+            namespace: None,
         }];
         let (prepared, _) = actor.prepare_native_tool_candidates_timed().await;
         assert_eq!(

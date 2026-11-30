@@ -1458,6 +1458,8 @@ async fn new_outer_request_uses_new_installed_row() {
                 description: Some("inherited prepared reader".into()),
                 parameters: serde_json::json!({"type": "object", "properties": {"path": {"type": "string"}}}),
                 exposure: ToolExposure::Deferred,
+
+                namespace: None,
             }];
             register_native_fixture(&actor, "read_file", ToolNamespace::GrokBuild,
                 "inherited prepared reader", tools[0].parameters.clone());
@@ -2001,6 +2003,7 @@ fn register_native_fixture(
         description: Some(description.into()),
         parameters: schema,
         exposure: ToolExposure::Immediate,
+        namespace: None,
     }
 }
 
@@ -2835,6 +2838,7 @@ fn child_structured_output_spec() -> ToolSpec {
             "additionalProperties": false,
         }),
         exposure: ToolExposure::Immediate,
+        namespace: None,
     }
 }
 
@@ -3018,6 +3022,8 @@ async fn rebuilt_children_retain_only_surviving_mcp_candidates() {
                     description: Some("Non-MCP append after child filtering".into()),
                     parameters: serde_json::json!({"type":"object","properties":{"accepted":{"type":"boolean"}},"required":["accepted"],"additionalProperties":false}),
                     exposure: ToolExposure::Immediate,
+
+                    namespace: None,
                 };
                 let replaced = projected.map_specs(|mut specs| {
                     specs.push(replacement.clone());
@@ -4781,6 +4787,8 @@ fn parent_bridge_companion_preserves_filtered_coordinates() {
                         description: None,
                         parameters: serde_json::json!({"type":"object"}),
                         exposure: ToolExposure::Immediate,
+
+                        namespace: None,
                     }]),
                     None,
                 )
@@ -5483,6 +5491,8 @@ async fn responses_fork_projection_uses_parent_provenance() {
                 name: "send_message".into(), description: Some("Negative admission control".into()),
                 parameters: serde_json::json!({"type":"object","properties":{"message":{"type":"string"}},"required":["message"]}),
                 exposure: ToolExposure::Deferred,
+
+                namespace: None,
             });
             for (backend, flag) in [(ApiBackend::Responses, true), (ApiBackend::Responses, false), (ApiBackend::Messages, true), (ApiBackend::ChatCompletions, true)] {
                 let wire = ParentGoldenWire::start().await;
@@ -9314,6 +9324,7 @@ async fn u3_bridge_identity_surfaces() {
             backend: ApiBackend::Responses,
             conv_id: "u3-aux".into(),
             req_id: "u3-aux-request".into(),
+            responses_dialect: binding.config.responses_dialect,
         });
         let auxiliary_identity = auxiliary.native_eligible_inputs.as_ref().unwrap();
         assert!(
@@ -10657,4 +10668,589 @@ async fn native_history_identity_invalidates_loaded_authority() {
         assert_eq!(core.loaded.definitions.len(),2,"the matching current producer has a real KEEP control before demotion");
         u7_authority_matrix(&session,&checkpoint,&request,&schemas).await;
     }).await;
+}
+
+fn f2_tool(name: &str) -> xai_grok_sampling_types::ToolSpec {
+    xai_grok_sampling_types::ToolSpec {
+        name: name.to_owned(),
+        description: Some(format!("{name} description")),
+        parameters: serde_json::json!({"type": "object", "properties": {}}),
+        exposure: xai_grok_sampling_types::ToolExposure::Immediate,
+        namespace: None,
+    }
+}
+
+fn f2_projection(
+    specs: Vec<xai_grok_sampling_types::ToolSpec>,
+    members: &[&str],
+    kinds: &[xai_grok_tools::types::tool::ToolKind],
+) -> super::BridgeDeclarationProjection {
+    use xai_grok_tools::types::tool::ToolNamespace;
+    let inventory: super::child_tool_projection::ToolIdentityInventory = std::sync::Arc::from(
+        specs
+            .iter()
+            .zip(kinds)
+            .map(|(spec, kind)| {
+                (
+                    ToolDefinition::function(
+                        spec.name.clone(),
+                        spec.description.clone(),
+                        spec.parameters.clone(),
+                    ),
+                    ToolNamespace::MCP,
+                    *kind,
+                )
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
+    );
+    let membership: std::collections::BTreeSet<String> =
+        members.iter().map(|name| (*name).to_owned()).collect();
+    let bundle = super::ToolSpecBundle::from_selected(inventory, specs.into_iter().enumerate())
+        .with_mcp_membership(membership.clone());
+    super::BridgeDeclarationProjection::prepared(bundle, membership)
+}
+
+fn f2_request_from_projection(
+    projection: &super::BridgeDeclarationProjection,
+    dialect: Option<xai_grok_sampling_types::ResponsesReplayDialect>,
+    mode: xai_grok_sampling_types::ToolSearchMode,
+) -> xai_grok_sampling_types::ConversationRequest {
+    use xai_grok_sampling_types::{ApiBackend, SamplingConfig, SearchAdmission};
+    let config = SamplingConfig {
+        api_backend: ApiBackend::Responses,
+        supports_search_tool: false,
+        tool_search: mode,
+        responses_dialect: dialect,
+        ..Default::default()
+    };
+    xai_grok_sampling_types::ConversationRequest {
+        tools: projection.candidates().select_for_row(&config),
+        tool_search: mode,
+        responses_dialect: dialect,
+        search_admission: Some(SearchAdmission {
+            supports_search_tool: false,
+            has_searchable_tools: true,
+        }),
+        ..Default::default()
+    }
+}
+
+fn assert_turn_tools(
+    actor: &super::super::SessionActor,
+    config: &xai_grok_sampling_types::SamplingConfig,
+    namespaces: bool,
+) -> Result<(), crate::sampling::error::SamplingError> {
+    use xai_grok_tools::types::tool::ToolKind;
+    let projection = f2_projection(
+        vec![
+            f2_tool("search_tool"),
+            f2_tool("use_tool"),
+            f2_tool("crm__list"),
+        ],
+        &["crm__list"],
+        &[ToolKind::SearchTool, ToolKind::UseTool, ToolKind::Other],
+    );
+    let mut request = f2_request_from_projection(
+        &projection,
+        config.responses_dialect,
+        config.tool_search,
+    );
+    actor.project_bridge_declarations(&mut request, &config.api_backend, &projection)?;
+    let namespaced = request
+        .tools
+        .iter()
+        .any(|tool| tool.namespace.as_deref() == Some("mcp__crm"));
+    let bridge = request.tools.iter().any(|tool| tool.name == "search_tool");
+    assert_eq!(namespaced, namespaces);
+    assert_eq!(bridge, !namespaces);
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn project_bridge_withholds_on_an_eligible_namespace_row() {
+    use xai_grok_sampling_types::{ApiBackend, ResponsesReplayDialect, ToolSearchMode};
+    use xai_grok_tools::types::tool::ToolKind;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (gateway_tx, _gateway_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (persistence_tx, _persistence_rx) = tokio::sync::mpsc::unbounded_channel();
+            let actor = super::super::support::create_test_actor(
+                0,
+                256_000,
+                85,
+                gateway_tx,
+                persistence_tx,
+            )
+            .await;
+            let specs = vec![
+                f2_tool("search_tool"),
+                f2_tool("use_tool"),
+                f2_tool("read_file"),
+                f2_tool("crm__list"),
+                f2_tool("ops__ping"),
+            ];
+            let projection = f2_projection(
+                specs,
+                &["crm__list", "ops__ping"],
+                &[
+                    ToolKind::SearchTool,
+                    ToolKind::UseTool,
+                    ToolKind::Read,
+                    ToolKind::Other,
+                    ToolKind::Other,
+                ],
+            );
+            let mut request = f2_request_from_projection(
+                &projection,
+                Some(ResponsesReplayDialect::Codex),
+                ToolSearchMode::Server,
+            );
+            actor
+                .project_bridge_declarations(&mut request, &ApiBackend::Responses, &projection)
+                .expect("eligible identity holds");
+            assert!(request.tools.iter().all(|tool| tool.name != "search_tool" && tool.name != "use_tool"));
+            assert!(request.tools.iter().any(|tool| tool.name == "crm__list" && tool.namespace.as_deref() == Some("mcp__crm")));
+            assert!(request.tools.iter().any(|tool| tool.name == "read_file"));
+
+            let empty = f2_projection(
+                vec![f2_tool("search_tool"), f2_tool("use_tool"), f2_tool("read_file")],
+                &[],
+                &[ToolKind::SearchTool, ToolKind::UseTool, ToolKind::Read],
+            );
+            let mut zero = f2_request_from_projection(
+                &empty,
+                Some(ResponsesReplayDialect::Codex),
+                ToolSearchMode::Server,
+            );
+            actor
+                .project_bridge_declarations(&mut zero, &ApiBackend::Responses, &empty)
+                .expect("zero MCP stays on the early return");
+            assert!(zero.tools.iter().any(|tool| tool.name == "search_tool"));
+            assert!(zero.tools.iter().any(|tool| tool.name == "use_tool"));
+
+            let over = "c".repeat(121);
+            let over_name = format!("crm__{over}");
+            let partial_specs = vec![
+                f2_tool("search_tool"),
+                f2_tool("use_tool"),
+                f2_tool("crm__list"),
+                f2_tool(&over_name),
+            ];
+            let partial = f2_projection(
+                partial_specs,
+                &["crm__list", over_name.as_str()],
+                &[
+                    ToolKind::SearchTool,
+                    ToolKind::UseTool,
+                    ToolKind::Other,
+                    ToolKind::Other,
+                ],
+            );
+            let mut some_dropped = f2_request_from_projection(
+                &partial,
+                Some(ResponsesReplayDialect::Codex),
+                ToolSearchMode::Server,
+            );
+            actor
+                .project_bridge_declarations(&mut some_dropped, &ApiBackend::Responses, &partial)
+                .expect("a partial drop still matches selection");
+            assert!(some_dropped.tools.iter().all(|tool| tool.name != "search_tool" && tool.name != over_name));
+            assert!(some_dropped.tools.iter().any(|tool| tool.name == "crm__list"));
+
+            let mut ineligible = f2_request_from_projection(
+                &projection,
+                Some(ResponsesReplayDialect::Xai),
+                ToolSearchMode::Server,
+            );
+            actor
+                .project_bridge_declarations(&mut ineligible, &ApiBackend::Responses, &projection)
+                .expect("ineligible row keeps the bridge");
+            assert!(ineligible.tools.iter().any(|tool| tool.name == "search_tool"));
+            assert!(ineligible.tools.iter().all(|tool| tool.namespace.is_none()));
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn construction_sites_carry_the_row_dialect() {
+    use std::num::NonZeroU64;
+    use std::sync::atomic::Ordering;
+    use xai_grok_sampling_types::{ApiBackend, ResponsesReplayDialect, ToolSearchMode};
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (manager, _tmp) = super::super::support::manager_with_entries();
+            let bare = super::uncaptured_transport_sampling_config(&manager);
+            assert_eq!(bare.responses_dialect, None, "site 3 stays fail-closed");
+
+            let sampler = xai_grok_sampler::SamplerConfig {
+                model: "site-5".into(),
+                base_url: "https://example.invalid/v1".into(),
+                api_backend: ApiBackend::Responses,
+                context_window: 128_000,
+                model_family: Some("codex".into()),
+                ..Default::default()
+            };
+            let site5 = super::super::spawn::chat_state_sampling_config(
+                &sampler,
+                0,
+                NonZeroU64::new(128_000).expect("window"),
+                &manager,
+            );
+            assert_eq!(site5.responses_dialect, Some(ResponsesReplayDialect::Codex));
+            let mut xai_sampler = sampler.clone();
+            xai_sampler.model_family = Some("xai".into());
+            assert_eq!(
+                super::super::spawn::chat_state_sampling_config(
+                    &xai_sampler,
+                    0,
+                    NonZeroU64::new(128_000).expect("window"),
+                    &manager,
+                )
+                .responses_dialect,
+                Some(ResponsesReplayDialect::Xai)
+            );
+            let mut other_sampler = sampler.clone();
+            other_sampler.model_family = Some("strict".into());
+            assert_eq!(
+                super::super::spawn::chat_state_sampling_config(
+                    &other_sampler,
+                    0,
+                    NonZeroU64::new(128_000).expect("window"),
+                    &manager,
+                )
+                .responses_dialect,
+                Some(ResponsesReplayDialect::Other)
+            );
+
+            let (mut manager, _tmp) = super::super::support::manager_with_entries();
+            for (id, family) in [("f2-codex", "codex"), ("f2-xai", "xai"), ("f2-strict", "strict")] {
+                let mut entry = super::super::support::entry_with_search_flag(id, false);
+                entry.info.model_family = Some(family.to_owned());
+                entry.info.api_backend = ApiBackend::Responses;
+                entry.info.tool_search = ToolSearchMode::Server;
+                entry.info.base_url = "https://example.invalid/v1".into();
+                manager.insert_test_entry(id, entry);
+            }
+            let actor = super::super::support::actor_on_row("f2-codex", manager).await;
+            for (id, dialect) in [
+                ("f2-codex", ResponsesReplayDialect::Codex),
+                ("f2-xai", ResponsesReplayDialect::Xai),
+                ("f2-strict", ResponsesReplayDialect::Other),
+            ] {
+                actor
+                    .handle_set_session_model(super::super::support::test_model_switch(
+                        xai_grok_sampler::SamplerConfig {
+                            model: id.into(),
+                            base_url: "https://example.invalid/v1".into(),
+                            api_backend: ApiBackend::Responses,
+                            model_family: Some("ignored".into()),
+                            context_window: 128_000,
+                            api_key: None,
+                            ..Default::default()
+                        },
+                    ))
+                    .await
+                    .expect("model switch");
+                let installed = actor.chat_state_handle.get_sampling_config().await.expect("config");
+                assert_eq!(installed.responses_dialect, Some(dialect), "{id}");
+            }
+
+            let mut resumed = super::super::support::entry_with_search_flag("f2-codex", false);
+            resumed.info.model_family = Some("xai".into());
+            resumed.info.api_backend = ApiBackend::Responses;
+            resumed.info.base_url = "https://example.invalid/v1".into();
+            let window = NonZeroU64::new(64_000).expect("window");
+            resumed.info.context_windows = vec![window];
+            resumed.info.context_window = window;
+            actor.models_manager.insert_test_entry("f2-codex", resumed);
+            actor
+                .handle_set_session_model(super::super::support::test_model_switch(
+                    xai_grok_sampler::SamplerConfig {
+                        model: "f2-codex".into(),
+                        base_url: "https://example.invalid/v1".into(),
+                        api_backend: ApiBackend::Responses,
+                        context_window: 128_000,
+                        api_key: None,
+                        ..Default::default()
+                    },
+                ))
+                .await
+                .expect("reinstall codex before the family change is observed");
+            let mut after_switch = super::super::support::entry_with_search_flag("f2-codex", false);
+            after_switch.info.model_family = Some("xai".into());
+            after_switch.info.api_backend = ApiBackend::Responses;
+            after_switch.info.base_url = "https://example.invalid/v1".into();
+            after_switch.info.context_windows = vec![window];
+            after_switch.info.context_window = window;
+            actor.models_manager.insert_test_entry("f2-codex", after_switch);
+            actor
+                .compaction
+                .context_window_selection
+                .store(window.get(), Ordering::Relaxed);
+            actor.apply_supported_context_window_selection().await;
+            let resumed_cfg = actor.chat_state_handle.get_sampling_config().await.expect("config");
+            assert_eq!(resumed_cfg.context_window, window);
+            assert_eq!(resumed_cfg.responses_dialect, Some(ResponsesReplayDialect::Xai));
+
+            let mut source = super::super::support::entry_with_search_flag("f2-effort-src", false);
+            source.info.model_family = Some("codex".into());
+            source.info.api_backend = ApiBackend::Responses;
+            source.info.base_url = "https://same.invalid/v1".into();
+            source.info.supports_reasoning_effort = true;
+            source.info.tool_search = ToolSearchMode::Server;
+            source.info.variants = vec![crate::agent::config::ModelVariant {
+                effort: xai_grok_sampling_types::ReasoningEffort::High,
+                model_id: "f2-effort-dst".into(),
+            }];
+            let mut dest = super::super::support::entry_with_search_flag("f2-effort-dst", false);
+            dest.info.model_family = Some("strict".into());
+            dest.info.api_backend = ApiBackend::Responses;
+            dest.info.base_url = "https://same.invalid/v1".into();
+            dest.info.tool_search = ToolSearchMode::Server;
+            actor.models_manager.insert_test_entry("f2-effort-src", source);
+            actor.models_manager.insert_test_entry("f2-effort-dst", dest);
+            actor
+                .handle_set_session_model(super::super::support::test_model_switch(
+                    xai_grok_sampler::SamplerConfig {
+                        model: "f2-effort-src".into(),
+                        base_url: "https://same.invalid/v1".into(),
+                        api_backend: ApiBackend::Responses,
+                        context_window: 128_000,
+                        api_key: None,
+                        ..Default::default()
+                    },
+                ))
+                .await
+                .expect("effort source");
+            actor
+                .handle_set_reasoning_effort(xai_grok_sampling_types::ReasoningEffort::High)
+                .await
+                .expect("patch-path effort");
+            let patched = actor.chat_state_handle.get_sampling_config().await.expect("config");
+            assert_eq!(patched.model, "f2-effort-dst");
+            assert_eq!(patched.base_url, "https://same.invalid/v1");
+            assert_eq!(patched.responses_dialect, Some(ResponsesReplayDialect::Other));
+
+            let mut far = super::super::support::entry_with_search_flag("f2-effort-far", false);
+            far.info.model_family = Some("xai".into());
+            far.info.api_backend = ApiBackend::Responses;
+            far.info.base_url = "https://other.invalid/v1".into();
+            far.info.tool_search = ToolSearchMode::Server;
+            let mut source_far = super::super::support::entry_with_search_flag("f2-effort-src", false);
+            source_far.info.model_family = Some("codex".into());
+            source_far.info.api_backend = ApiBackend::Responses;
+            source_far.info.base_url = "https://same.invalid/v1".into();
+            source_far.info.supports_reasoning_effort = true;
+            source_far.info.tool_search = ToolSearchMode::Server;
+            source_far.info.variants = vec![crate::agent::config::ModelVariant {
+                effort: xai_grok_sampling_types::ReasoningEffort::High,
+                model_id: "f2-effort-far".into(),
+            }];
+            actor.models_manager.insert_test_entry("f2-effort-src", source_far);
+            actor.models_manager.insert_test_entry("f2-effort-far", far);
+            actor
+                .handle_set_session_model(super::super::support::test_model_switch(
+                    xai_grok_sampler::SamplerConfig {
+                        model: "f2-effort-src".into(),
+                        base_url: "https://same.invalid/v1".into(),
+                        api_backend: ApiBackend::Responses,
+                        context_window: 128_000,
+                        api_key: None,
+                        ..Default::default()
+                    },
+                ))
+                .await
+                .expect("replace source");
+            actor
+                .handle_set_reasoning_effort(xai_grok_sampling_types::ReasoningEffort::High)
+                .await
+                .expect("replace-path effort");
+            let replaced = actor.chat_state_handle.get_sampling_config().await.expect("config");
+            assert_eq!(replaced.model, "f2-effort-far");
+            assert_eq!(replaced.responses_dialect, Some(ResponsesReplayDialect::Xai));
+
+            actor
+                .apply_override_model_name("f2-strict".into(), Default::default(), None)
+                .await;
+            let overridden = actor.chat_state_handle.get_sampling_config().await.expect("config");
+            assert_eq!(overridden.model, "f2-strict");
+            assert_eq!(overridden.responses_dialect, Some(ResponsesReplayDialect::Other));
+            assert_turn_tools(&actor, &overridden, false).expect("strict body");
+            // Site 4 left `f2-codex` with family `xai`. Restore the catalog
+            // family so the override re-derives Codex from the row, not a slug.
+            let mut restored = super::super::support::entry_with_search_flag("f2-codex", false);
+            restored.info.model_family = Some("codex".into());
+            restored.info.api_backend = ApiBackend::Responses;
+            restored.info.base_url = "https://example.invalid/v1".into();
+            actor.models_manager.insert_test_entry("f2-codex", restored);
+            actor
+                .apply_override_model_name("f2-codex".into(), Default::default(), None)
+                .await;
+            let back = actor.chat_state_handle.get_sampling_config().await.expect("config");
+            assert_eq!(back.responses_dialect, Some(ResponsesReplayDialect::Codex));
+            assert_turn_tools(&actor, &back, true).expect("codex body");
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn aux_side_call_matches_the_eligible_turn_tools() {
+    use xai_grok_sampling_types::{ApiBackend, ResponsesReplayDialect, ToolSearchMode};
+    use xai_grok_tools::types::tool::ToolKind;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (mut manager, _tmp) = super::super::support::manager_with_entries();
+            let mut entry = super::super::support::entry_with_search_flag("f2-aux", false);
+            entry.info.model_family = Some("codex".into());
+            entry.info.api_backend = ApiBackend::Responses;
+            entry.info.tool_search = ToolSearchMode::Server;
+            entry.info.base_url = "https://example.invalid/v1".into();
+            manager.insert_test_entry("f2-aux", entry);
+            let actor = super::super::support::actor_on_row("f2-aux", manager).await;
+            let specs = vec![
+                f2_tool("search_tool"),
+                f2_tool("use_tool"),
+                f2_tool("crm__list"),
+            ];
+            let projection = f2_projection(
+                specs.clone(),
+                &["crm__list"],
+                &[ToolKind::SearchTool, ToolKind::UseTool, ToolKind::Other],
+            );
+            let mut turn = f2_request_from_projection(
+                &projection,
+                Some(ResponsesReplayDialect::Codex),
+                ToolSearchMode::Server,
+            );
+            actor
+                .project_bridge_declarations(&mut turn, &ApiBackend::Responses, &projection)
+                .expect("turn projection");
+            let inventory: super::child_tool_projection::ToolIdentityInventory = std::sync::Arc::from(
+                specs
+                    .iter()
+                    .zip([ToolKind::SearchTool, ToolKind::UseTool, ToolKind::Other])
+                    .map(|(spec, kind)| {
+                        (
+                            ToolDefinition::function(
+                                spec.name.clone(),
+                                spec.description.clone(),
+                                spec.parameters.clone(),
+                            ),
+                            xai_grok_tools::types::tool::ToolNamespace::MCP,
+                            kind,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            );
+            let bundle = super::ToolSpecBundle::from_selected(inventory, specs.into_iter().enumerate())
+                .with_mcp_membership(["crm__list".to_owned()].into_iter().collect());
+            super::super::side_call::AUX_BRIDGE_PROJECTION_FAILED.with(|failed| failed.set(false));
+            let aux = actor.parent_cached_request(super::super::side_call::AuxCall {
+                items: Vec::new(),
+                tools: bundle,
+                hosted_tools: Vec::new(),
+                model: "f2-aux".into(),
+                supports_search_tool: false,
+                reasoning_effort: None,
+                ultra_wire_effort: None,
+                backend: ApiBackend::Responses,
+                conv_id: "aux".into(),
+                req_id: "aux".into(),
+                responses_dialect: Some(ResponsesReplayDialect::Codex),
+            });
+            assert!(
+                !super::super::side_call::AUX_BRIDGE_PROJECTION_FAILED.with(|failed| failed.get()),
+                "aux projection must not take the swallowed-error branch"
+            );
+            assert_eq!(aux.responses_dialect, Some(ResponsesReplayDialect::Codex));
+            let aux_names: Vec<_> = aux.tools.iter().map(|tool| tool.name.as_str()).collect();
+            let turn_names: Vec<_> = turn.tools.iter().map(|tool| tool.name.as_str()).collect();
+            assert_eq!(aux_names, turn_names);
+            assert!(aux.tools.iter().any(|tool| tool.namespace.as_deref() == Some("mcp__crm")));
+            assert!(aux.tools.iter().all(|tool| tool.name != "search_tool" && tool.name != "use_tool"));
+        })
+        .await;
+}
+
+#[test]
+fn intake_execution_name_is_the_catalog_key() {
+    let qualified = super::super::turn::execution_tool_name(Some("mcp__crm"), "list");
+    assert_eq!(qualified, "crm__list");
+    assert!(xai_grok_mcp::servers::parse_mcp_qualified_name(&qualified).is_some());
+    let well_formed = super::super::turn::execution_tool_name(Some("mcp__nope"), "list");
+    assert_eq!(well_formed, "nope__list");
+    assert!(xai_grok_mcp::servers::parse_mcp_qualified_name(&well_formed).is_some());
+    let unknown = super::super::turn::execution_tool_name(Some("vendor__crm"), "list");
+    assert!(unknown.starts_with("mcp-namespace-unresolved:"));
+    assert!(xai_grok_mcp::servers::parse_mcp_qualified_name(&unknown).is_none());
+    let illegal = super::super::turn::execution_tool_name(Some("mcp__bad.server"), "list");
+    assert!(illegal.starts_with("mcp-namespace-unresolved:"));
+    assert!(xai_grok_mcp::servers::parse_mcp_qualified_name(&illegal).is_none());
+    assert_eq!(super::super::turn::execution_tool_name(None, "read_file"), "read_file");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn local_compaction_request_copies_the_bound_dialect() {
+    use xai_grok_sampling_types::{
+        ConversationToolChoice, ResponsesReplayDialect, SearchAdmission, ToolExposure, ToolSearchMode,
+        ToolSpec,
+    };
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (gateway_tx, _gateway_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (persistence_tx, _persistence_rx) = tokio::sync::mpsc::unbounded_channel();
+            let actor = super::super::support::create_test_actor(
+                0,
+                256_000,
+                85,
+                gateway_tx,
+                persistence_tx,
+            )
+            .await;
+            let sampling = xai_grok_sampler::SamplerConfig {
+                model: "gpt-oss-120b".into(),
+                base_url: "https://example.invalid/v1".into(),
+                api_backend: xai_grok_sampling_types::ApiBackend::Responses,
+                context_window: 128_000,
+                model_family: Some("xai".into()),
+                ..Default::default()
+            };
+            let tools = vec![ToolSpec {
+                name: "crm__list".into(),
+                description: Some("list".into()),
+                parameters: serde_json::json!({"type": "object"}),
+                exposure: ToolExposure::Deferred,
+                namespace: Some("mcp__crm".into()),
+            }];
+            let request = crate::session::helpers::session_compact::responses_compaction_conversation_request(
+                vec![xai_grok_sampling_types::ConversationItem::user("pin")],
+                tools,
+                Vec::new(),
+                Some(SearchAdmission {
+                    supports_search_tool: false,
+                    has_searchable_tools: true,
+                }),
+                ToolSearchMode::Server,
+                Some(ResponsesReplayDialect::Codex),
+                ConversationToolChoice::None,
+                &sampling,
+                &actor.session_info.id,
+            );
+            assert_eq!(request.responses_dialect, Some(ResponsesReplayDialect::Codex));
+            let mut body = serde_json::to_value(xai_grok_sampling_types::rs::CreateResponse::from(&request))
+                .expect("body");
+            let extras = xai_grok_sampling_types::extra_tool_entries_for_route(
+                &request.hosted_tools,
+                request.search_admission,
+                request.tool_search,
+                &request.tools,
+            );
+            xai_grok_sampling_types::splice_responses_extra_tools(&mut body, extras);
+            let tools = body.get("tools").and_then(|value| value.as_array()).expect("tools");
+            assert!(tools.iter().any(|tool| tool.get("type").and_then(|kind| kind.as_str()) == Some("namespace")));
+            assert!(tools.iter().any(|tool| tool.get("type").and_then(|kind| kind.as_str()) == Some("tool_search")));
+        })
+        .await;
 }

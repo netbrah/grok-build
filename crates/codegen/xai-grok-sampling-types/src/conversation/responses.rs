@@ -430,6 +430,7 @@ fn enforce_discovery_pair_law(
 
 impl From<&ConversationRequest> for rs::CreateResponse {
     fn from(req: &ConversationRequest) -> Self {
+        debug_assert_namespaced_tools_are_codex(req);
         let input = build_responses_input(req);
         let tools = build_responses_tools(req);
 
@@ -439,8 +440,21 @@ impl From<&ConversationRequest> for rs::CreateResponse {
             ConversationToolChoice::Required => {
                 rs::ToolChoiceParam::Option(rs::ToolChoiceOptions::Required)
             }
+            // No production caller sends Function: the turn sends None
+            // (`request_builder.rs`), titles send Required on Responses, and
+            // compaction sends Auto or None. ToolChoiceFunction carries only a
+            // name, and a forced namespace member is rejected as not found, so
+            // an emitted member is sent as `required` instead of eager-loaded.
             ConversationToolChoice::Function(name) => {
-                rs::ToolChoiceParam::Function(rs::ToolChoiceFunction { name: name.clone() })
+                if request_emits_member_catalog_key(req, name) {
+                    tracing::warn!(
+                        member = %name,
+                        "tool_choice names a deferred MCP namespace member; sending required"
+                    );
+                    rs::ToolChoiceParam::Option(rs::ToolChoiceOptions::Required)
+                } else {
+                    rs::ToolChoiceParam::Function(rs::ToolChoiceFunction { name: name.clone() })
+                }
             }
         });
 
@@ -826,6 +840,56 @@ fn lowers_responses_defer(
 /// Hosted-name collisions are dropped, then `defer_loading` is lowered.
 /// `log_collisions` is set only by [`build_responses_tools`], so a request
 /// that also asks whether that list carries `defer_loading` does not warn twice.
+fn member_wire_name(spec: &ToolSpec) -> String {
+    // Catalog key is `<server>__<tool>`. `qualify_mcp_tool_name` rejects `__`
+    // in either segment via `parse_mcp_qualified_name`, so this first-delimiter
+    // split is unambiguous on an admitted key.
+    spec.name
+        .split_once(crate::FLAT_TOOL_NAME_DELIMITER)
+        .map(|(_, tool)| tool.to_owned())
+        .unwrap_or_else(|| spec.name.clone())
+}
+
+fn namespace_member_param(spec: &ToolSpec, lowers_defer: bool) -> rs::NamespaceToolParamTool {
+    rs::NamespaceToolParamTool::Function(rs::FunctionToolParam {
+        name: member_wire_name(spec),
+        description: spec.description.clone(),
+        parameters: Some(spec.parameters.clone()),
+        strict: None,
+        defer_loading: (lowers_defer && spec.exposure == ToolExposure::Deferred).then_some(true),
+        r#async: None,
+        output_schema: None,
+        allowed_callers: None,
+    })
+}
+
+fn flat_function_tool(spec: &ToolSpec, lowers_defer: bool) -> rs::Tool {
+    rs::Tool::Function(rs::FunctionTool {
+        name: spec.name.clone(),
+        description: spec.description.clone(),
+        parameters: Some(spec.parameters.clone()),
+        strict: None,
+        defer_loading: (lowers_defer && spec.exposure == ToolExposure::Deferred).then_some(true),
+        r#async: None,
+        output_schema: None,
+        allowed_callers: None,
+    })
+}
+
+/// Namespaced specs are not judged by bare name. A catalog-key collision is a
+/// guard: selection already kept the member inside its namespace.
+fn hosted_name_collision(spec: &ToolSpec, hosted_tools: &[HostedTool]) -> bool {
+    let catalog_collision = hosted_tools.iter().any(|hosted| hosted.wire_name() == spec.name);
+    if spec.namespace.is_some() {
+        debug_assert!(
+            !catalog_collision,
+            "collision filter dropped a namespaced spec"
+        );
+        return false;
+    }
+    catalog_collision
+}
+
 fn emitted_responses_function_tools(
     tools: &[ToolSpec],
     hosted_tools: &[HostedTool],
@@ -834,40 +898,89 @@ fn emitted_responses_function_tools(
     log_collisions: bool,
 ) -> Vec<rs::Tool> {
     let lowers_defer = lowers_responses_defer(admission, tool_search);
-    tools
+    let kept: Vec<&ToolSpec> = tools
         .iter()
-        .filter(|t| {
-            let collides = hosted_tools.iter().any(|h| h.wire_name() == t.name);
+        .filter(|spec| {
+            let collides = hosted_name_collision(spec, hosted_tools);
             if collides && log_collisions {
                 tracing::warn!(
-                    tool = %t.name,
+                    tool = %spec.name,
                     "dropping function tool that collides with a backend-hosted tool"
                 );
             }
             !collides
         })
-        .map(|t| {
-            rs::Tool::Function(rs::FunctionTool {
-                name: t.name.clone(),
-                description: t.description.clone(),
-                parameters: Some(t.parameters.clone()),
-                strict: None,
-                defer_loading: (lowers_defer && t.exposure == ToolExposure::Deferred).then_some(true),
-                r#async: None,
-                output_schema: None,
-                allowed_callers: None,
-            })
-        })
-        .collect()
+        .collect();
+    let mut emitted_namespaces = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for spec in &kept {
+        if let Some(namespace) = &spec.namespace {
+            if !emitted_namespaces.insert(namespace.clone()) {
+                continue;
+            }
+            let members: Vec<&ToolSpec> = kept
+                .iter()
+                .copied()
+                .filter(|member| member.namespace.as_deref() == Some(namespace.as_str()))
+                .collect();
+            tracing::debug!(
+                namespace = %namespace,
+                members = members.len(),
+                "mcp namespace member count"
+            );
+            let server = namespace
+                .strip_prefix(crate::MCP_NAMESPACE_PREFIX)
+                .unwrap_or(namespace.as_str());
+            out.push(rs::Tool::Namespace(rs::NamespaceToolParam {
+                name: namespace.clone(),
+                description: crate::namespace_tools_description(server),
+                tools: members
+                    .iter()
+                    .map(|member| namespace_member_param(member, lowers_defer))
+                    .collect(),
+            }));
+        } else {
+            out.push(flat_function_tool(spec, lowers_defer));
+        }
+    }
+    out
 }
 
-/// True when the emitted function list, after the collision drop and the
-/// deferral lowering, contains `defer_loading: true`.
+fn namespace_member_defers(tool: &rs::NamespaceToolParamTool) -> bool {
+    match tool {
+        rs::NamespaceToolParamTool::Function(function) => function.defer_loading == Some(true),
+        rs::NamespaceToolParamTool::Custom(custom) => custom.defer_loading == Some(true),
+    }
+}
+
+/// True when the emitted list, after the collision drop and the deferral
+/// lowering, contains `defer_loading: true` on a top-level function or on a
+/// namespace member.
 pub(super) fn emitted_list_carries_defer_loading(emitted: &[rs::Tool]) -> bool {
     emitted.iter().any(|tool| match tool {
         rs::Tool::Function(function) => function.defer_loading == Some(true),
+        rs::Tool::Namespace(namespace) => namespace.tools.iter().any(namespace_member_defers),
         _ => false,
     })
+}
+
+/// A namespaced tool on a request that is not marked Codex is a bug: selection
+/// sets `ToolSpec::namespace` only for an eligible Codex row, and the request
+/// writers copy that row's dialect.
+pub fn debug_assert_namespaced_tools_are_codex(req: &ConversationRequest) {
+    if req.tools.iter().any(|tool| tool.namespace.is_some()) {
+        debug_assert!(
+            req.responses_dialect == Some(crate::ResponsesReplayDialect::Codex),
+            "namespaced MCP tools require responses_dialect Codex"
+        );
+    }
+}
+
+fn request_emits_member_catalog_key(req: &ConversationRequest, name: &str) -> bool {
+    req.mcp_namespace_defer_eligible()
+        && req.tools.iter().any(|tool| {
+            tool.namespace.is_some() && tool.name == name && !hosted_name_collision(tool, &req.hosted_tools)
+        })
 }
 
 pub(super) fn server_declares_hosted_tool_search(
@@ -882,6 +995,7 @@ pub(super) fn server_declares_hosted_tool_search(
 }
 
 fn build_responses_tools(req: &ConversationRequest) -> Vec<rs::Tool> {
+    debug_assert_namespaced_tools_are_codex(req);
     emitted_responses_function_tools(
         &req.tools,
         &req.hosted_tools,
@@ -1425,4 +1539,21 @@ pub(super) fn extra_tool_entries_with_declaration(
         });
     }
     entries
+}
+
+#[cfg(test)]
+mod member_wire_name_tests {
+    use super::*;
+
+    #[test]
+    fn member_wire_name_splits_a_valid_catalog_key() {
+        let spec = ToolSpec {
+            name: "foo__bar".into(),
+            description: None,
+            parameters: serde_json::json!({"type": "object"}),
+            exposure: ToolExposure::Immediate,
+            namespace: None,
+        };
+        assert_eq!(member_wire_name(&spec), "bar");
+    }
 }

@@ -7397,6 +7397,8 @@ mod tests {
                     "required": ["path"]
                 }),
                 exposure: Default::default(),
+
+                namespace: None,
             }]);
         let body =
             serde_json::to_value(crate::conversation::build_messages_request(&request)).unwrap();

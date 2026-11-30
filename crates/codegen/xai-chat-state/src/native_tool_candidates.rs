@@ -2,7 +2,111 @@
 
 use std::collections::BTreeSet;
 
-use xai_grok_sampling_types::{ApiBackend, SamplingConfig, ToolExposure, ToolSpec};
+use xai_grok_sampling_types::{
+    ApiBackend, SamplingConfig, ToolExposure, ToolSpec, catalog_key_from_mcp_namespace,
+    hosted_mcp_combined_len, hosted_mcp_name_within_budget, mcp_namespace_for_server,
+    split_mcp_catalog_key,
+};
+
+/// One MCP member omitted from an eligible hosted-search namespace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostedMcpNameDrop {
+    pub server_name: String,
+    pub tool_name: String,
+    pub reason: String,
+}
+
+/// Emits each `(server, tool)` once per catalog generation.
+#[derive(Debug, Default)]
+pub struct HostedMcpDropLedger {
+    generation: u64,
+    seen: BTreeSet<(String, String)>,
+}
+
+impl HostedMcpDropLedger {
+    /// A generation change clears the set, so the same over-budget tool is
+    /// named again after `tools/list_changed` even when its bytes are unchanged.
+    pub fn observe(
+        &mut self,
+        generation: u64,
+        drops: &[HostedMcpNameDrop],
+    ) -> Vec<HostedMcpNameDrop> {
+        if self.generation != generation {
+            self.generation = generation;
+            self.seen.clear();
+        }
+        let mut fresh = Vec::new();
+        for notice in drops {
+            let key = (notice.server_name.clone(), notice.tool_name.clone());
+            if self.seen.insert(key) {
+                fresh.push(notice.clone());
+            }
+        }
+        fresh
+    }
+}
+
+fn colliding_namespace_servers(
+    specs: &[ToolSpec],
+    mcp_membership: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let occupied: BTreeSet<&str> = specs
+        .iter()
+        .filter(|spec| !mcp_membership.contains(&spec.name))
+        .map(|spec| spec.name.as_str())
+        .collect();
+    let mut dropped = BTreeSet::new();
+    for spec in specs {
+        if !mcp_membership.contains(&spec.name) {
+            continue;
+        }
+        let Some((server, _)) = split_mcp_catalog_key(&spec.name) else {
+            continue;
+        };
+        let namespace = mcp_namespace_for_server(server);
+        if occupied.contains(namespace.as_str()) {
+            dropped.insert(server.to_owned());
+        }
+    }
+    dropped
+}
+
+fn admit_hosted_mcp_member(
+    catalog_key: &str,
+    dropped_servers: &BTreeSet<String>,
+) -> Result<String, HostedMcpNameDrop> {
+    let Some((server, tool)) = split_mcp_catalog_key(catalog_key) else {
+        return Err(HostedMcpNameDrop {
+            server_name: String::new(),
+            tool_name: catalog_key.to_owned(),
+            reason: "MCP catalog key is not server__tool".to_owned(),
+        });
+    };
+    if dropped_servers.contains(server) {
+        return Err(HostedMcpNameDrop {
+            server_name: server.to_owned(),
+            tool_name: tool.to_owned(),
+            reason: format!("namespace name {} collides on hosted-search rows", mcp_namespace_for_server(server)),
+        });
+    }
+    if !hosted_mcp_name_within_budget(server, tool) {
+        let len = hosted_mcp_combined_len(server, tool);
+        return Err(HostedMcpNameDrop {
+            server_name: server.to_owned(),
+            tool_name: tool.to_owned(),
+            reason: format!("combined namespace+name length {len} > 128 on hosted-search rows"),
+        });
+    }
+    let namespace = mcp_namespace_for_server(server);
+    if catalog_key_from_mcp_namespace(&namespace, tool).as_deref() != Some(catalog_key) {
+        return Err(HostedMcpNameDrop {
+            server_name: server.to_owned(),
+            tool_name: tool.to_owned(),
+            reason: "MCP catalog key failed namespace validation".to_owned(),
+        });
+    }
+    Ok(namespace)
+}
 
 #[derive(Debug, Clone)]
 pub struct NativeToolCandidates {
@@ -18,6 +122,9 @@ pub struct NativeToolCandidates {
     /// entrypoint refuses it. It lives beside, never inside, `native_inputs`.
     history_entry: Option<crate::types::NativeHistoryEntry>,
     messages_variant: Option<Box<Self>>,
+    /// Bumped on MCP connect, reconnect, `tools/list_changed`, and disconnect.
+    /// Drop notices fire once per value, not once per request.
+    catalog_generation: u64,
 }
 
 impl NativeToolCandidates {
@@ -29,6 +136,7 @@ impl NativeToolCandidates {
             native_inputs: None,
             history_entry: None,
             messages_variant: None,
+            catalog_generation: 0,
         }
     }
 
@@ -40,7 +148,23 @@ impl NativeToolCandidates {
             native_inputs: None,
             history_entry: None,
             messages_variant: None,
+            catalog_generation: 0,
         }
+    }
+
+    /// Stamp the session's MCP catalog generation onto this snapshot and its Messages variant.
+    #[must_use]
+    pub fn with_catalog_generation(mut self, generation: u64) -> Self {
+        self.catalog_generation = generation;
+        if let Some(variant) = self.messages_variant.as_mut() {
+            variant.catalog_generation = generation;
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn catalog_generation(&self) -> u64 {
+        self.catalog_generation
     }
 
     /// Attach the same snapshot's inline-only declaration form; the root keeps its captured history entry.
@@ -127,6 +251,7 @@ impl NativeToolCandidates {
             native_inputs: None,
             history_entry: self.history_entry,
             messages_variant: None,
+            catalog_generation: self.catalog_generation,
         }
     }
 
@@ -150,16 +275,19 @@ impl NativeToolCandidates {
                 >,
             >,
             crate::types::NativeHistoryEntry,
+            u64,
+            Vec<HostedMcpNameDrop>,
         ),
         xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
     >{
         let entry = self.history_entry().cloned()?;
-        let (specs, identity) = self.select_with_identity(config);
-        Ok((specs, identity, entry))
+        let generation = self.catalog_generation();
+        let (specs, identity, drops) = self.select_with_drops(config);
+        Ok((specs, identity, entry, generation, drops))
     }
 
     pub fn select_with_identity(
-        mut self,
+        self,
         config: &SamplingConfig,
     ) -> (
         Vec<ToolSpec>,
@@ -169,20 +297,59 @@ impl NativeToolCandidates {
             >,
         >,
     ) {
+        let (specs, identity, _) = self.select_with_drops(config);
+        (specs, identity)
+    }
+
+    /// Same selection as [`Self::select_with_identity`], plus the members dropped
+    /// by the hosted-search name budget or a namespace-name collision.
+    pub fn select_with_drops(
+        mut self,
+        config: &SamplingConfig,
+    ) -> (
+        Vec<ToolSpec>,
+        Option<
+            std::sync::Arc<
+                xai_grok_sampling_types::conversation::native_search_history::NativeEligibleInputs,
+            >,
+        >,
+        Vec<HostedMcpNameDrop>,
+    ) {
         if config.api_backend == ApiBackend::Messages
             && let Some(variant) = self.messages_variant.take()
         {
             self = *variant;
         }
-        let include_mcp = config.api_backend == ApiBackend::Messages && config.supports_search_tool;
+        let eligible = config.mcp_namespace_defer_eligible();
+        let include_mcp =
+            (config.api_backend == ApiBackend::Messages && config.supports_search_tool) || eligible;
+        let dropped_servers = if eligible {
+            colliding_namespace_servers(&self.specs, &self.mcp_membership)
+        } else {
+            BTreeSet::new()
+        };
         let mut positions = Vec::new();
         let mut specs = Vec::new();
+        let mut drops = Vec::new();
         for (position, mut spec) in self.specs.into_iter().enumerate() {
             if self.mcp_membership.contains(&spec.name) {
                 if !include_mcp {
                     continue;
                 }
-                spec.exposure = ToolExposure::Deferred;
+                if eligible {
+                    match admit_hosted_mcp_member(&spec.name, &dropped_servers) {
+                        Ok(namespace) => {
+                            spec.namespace = Some(namespace);
+                            spec.exposure = ToolExposure::Deferred;
+                        }
+                        Err(notice) => {
+                            drops.push(notice);
+                            continue;
+                        }
+                    }
+                } else {
+                    spec.exposure = ToolExposure::Deferred;
+                }
             }
             positions.push(position);
             specs.push(spec);
@@ -204,7 +371,7 @@ impl NativeToolCandidates {
                 }
             })
             .map(std::sync::Arc::new);
-        (specs, inputs)
+        (specs, inputs, drops)
     }
 
     pub fn filter_positions(mut self, positions: &[usize]) -> Self {
@@ -385,6 +552,8 @@ mod tests {
                     "additionalProperties": false,
                 }),
                 exposure: ToolExposure::Immediate,
+
+                namespace: None,
             },
             ToolSpec {
                 name: "operator__deferred".into(),
@@ -396,6 +565,8 @@ mod tests {
                     "additionalProperties": false,
                 }),
                 exposure: ToolExposure::Deferred,
+
+                namespace: None,
             },
         ];
         let mcp = vec![
@@ -409,6 +580,8 @@ mod tests {
                     "additionalProperties": false,
                 }),
                 exposure: ToolExposure::Immediate,
+
+                namespace: None,
             },
             ToolSpec {
                 name: "zeta__fetch".into(),
@@ -420,6 +593,8 @@ mod tests {
                     "additionalProperties": false,
                 }),
                 exposure: ToolExposure::Immediate,
+
+                namespace: None,
             },
         ];
         (builtins, mcp)
@@ -479,6 +654,7 @@ mod tests {
                 server_tools: None,
                 mcp_servers: None,
                 mcp_toolset_server: None,
+                responses_dialect: None,
             };
             let selected = candidates.clone().select_for_row(&config);
             assert_eq!(
@@ -538,6 +714,8 @@ mod tests {
                 "additionalProperties": false,
             }),
             exposure: ToolExposure::Immediate,
+
+            namespace: None,
         };
         let filtered = candidates(&builtins, &mcp).map_specs(|mut specs| {
             specs.retain(|spec| spec.name != mcp[1].name);
@@ -567,6 +745,8 @@ mod tests {
                 "additionalProperties": false,
             }),
             exposure: ToolExposure::Immediate,
+
+            namespace: None,
         };
         let reused_name = filtered.map_specs(|mut specs| {
             specs.push(replacement.clone());
@@ -580,5 +760,159 @@ mod tests {
             &excluded,
             "pruned membership stays pruned when a later non-MCP spec reuses its name",
         );
+    }
+
+    fn row(dialect: Option<xai_grok_sampling_types::ResponsesReplayDialect>, mode: xai_grok_sampling_types::ToolSearchMode, model: &str) -> SamplingConfig {
+        SamplingConfig {
+            api_backend: ApiBackend::Responses,
+            supports_search_tool: false,
+            tool_search: mode,
+            responses_dialect: dialect,
+            model: model.to_owned(),
+            base_url: "https://row.invalid/v1".into(),
+            ..Default::default()
+        }
+    }
+
+    fn mcp_spec(name: &str) -> ToolSpec {
+        ToolSpec {
+            name: name.to_owned(),
+            description: Some(format!("{name} description")),
+            parameters: json!({"type": "object", "properties": {}}),
+            exposure: ToolExposure::Immediate,
+            namespace: None,
+        }
+    }
+
+    fn bridge_specs() -> Vec<ToolSpec> {
+        vec![mcp_spec("search_tool"), mcp_spec("use_tool"), mcp_spec("read_file")]
+    }
+
+    fn select_named(
+        specs: Vec<ToolSpec>,
+        members: &[&str],
+        config: &SamplingConfig,
+    ) -> (Vec<ToolSpec>, Vec<HostedMcpNameDrop>) {
+        let membership = members.iter().map(|name| (*name).to_owned()).collect();
+        let (selected, _, drops) =
+            NativeToolCandidates::with_mcp_membership(specs, membership).select_with_drops(config);
+        (selected, drops)
+    }
+
+    #[test]
+    fn eligible_codex_server_stamps_namespaces_and_defers_members() {
+        let mut specs = bridge_specs();
+        specs.push(mcp_spec("crm__list"));
+        specs.push(mcp_spec("ops__ping"));
+        let config = row(
+            Some(xai_grok_sampling_types::ResponsesReplayDialect::Codex),
+            xai_grok_sampling_types::ToolSearchMode::Server,
+            "gpt-oss-120b",
+        );
+        assert!(config.mcp_namespace_defer_eligible());
+        let (selected, drops) = select_named(specs, &["crm__list", "ops__ping"], &config);
+        assert!(drops.is_empty());
+        let crm = selected.iter().find(|spec| spec.name == "crm__list").expect("crm");
+        assert_eq!(crm.namespace.as_deref(), Some("mcp__crm"));
+        assert_eq!(crm.exposure, ToolExposure::Deferred);
+        let ops = selected.iter().find(|spec| spec.name == "ops__ping").expect("ops");
+        assert_eq!(ops.namespace.as_deref(), Some("mcp__ops"));
+        assert!(selected.iter().any(|spec| spec.name == "search_tool" && spec.namespace.is_none()));
+    }
+
+    #[test]
+    fn ineligible_rows_leave_mcp_out_and_keep_the_bridge() {
+        let mut specs = bridge_specs();
+        specs.push(mcp_spec("crm__list"));
+        let cases = [
+            row(Some(xai_grok_sampling_types::ResponsesReplayDialect::Xai), xai_grok_sampling_types::ToolSearchMode::Server, "grok-row"),
+            row(Some(xai_grok_sampling_types::ResponsesReplayDialect::Other), xai_grok_sampling_types::ToolSearchMode::Server, "strict-row"),
+            row(None, xai_grok_sampling_types::ToolSearchMode::Server, "unset-row"),
+            row(Some(xai_grok_sampling_types::ResponsesReplayDialect::Codex), xai_grok_sampling_types::ToolSearchMode::Client, "gpt-oss-120b"),
+            row(Some(xai_grok_sampling_types::ResponsesReplayDialect::Codex), xai_grok_sampling_types::ToolSearchMode::Off, "gpt-oss-120b"),
+        ];
+        for config in cases {
+            assert!(!config.mcp_namespace_defer_eligible(), "{}", config.model);
+            let (selected, drops) = select_named(specs.clone(), &["crm__list"], &config);
+            assert!(drops.is_empty());
+            assert!(selected.iter().all(|spec| spec.namespace.is_none()));
+            assert!(selected.iter().all(|spec| spec.name != "crm__list"));
+            assert!(selected.iter().any(|spec| spec.name == "search_tool"));
+            assert!(selected.iter().any(|spec| spec.name == "use_tool"));
+        }
+    }
+
+    #[test]
+    fn namespace_name_collision_drops_the_server() {
+        let mut specs = bridge_specs();
+        specs.push(mcp_spec("mcp__crm"));
+        specs.push(mcp_spec("crm__list"));
+        specs.push(mcp_spec("crm__get"));
+        let config = row(
+            Some(xai_grok_sampling_types::ResponsesReplayDialect::Codex),
+            xai_grok_sampling_types::ToolSearchMode::Server,
+            "codex-row",
+        );
+        let (selected, drops) = select_named(specs, &["crm__list", "crm__get"], &config);
+        assert!(selected.iter().all(|spec| spec.name != "crm__list" && spec.name != "crm__get"));
+        assert!(selected.iter().any(|spec| spec.name == "mcp__crm"));
+        assert_eq!(drops.len(), 2);
+        assert!(selected.iter().all(|spec| spec.namespace.is_none()));
+    }
+
+    #[test]
+    fn hosted_name_budget_keeps_127_and_128_and_drops_129_once_per_generation() {
+        let kept_127 = "a".repeat(119);
+        let kept_128 = "b".repeat(120);
+        let dropped_129 = "c".repeat(121);
+        let overflow_server = "d".repeat(124);
+        let name_127 = format!("crm__{kept_127}");
+        let name_128 = format!("crm__{kept_128}");
+        let name_129 = format!("crm__{dropped_129}");
+        let name_overflow = format!("{overflow_server}__t");
+        let mut specs = bridge_specs();
+        specs.push(mcp_spec(&name_127));
+        specs.push(mcp_spec(&name_128));
+        specs.push(mcp_spec(&name_129));
+        specs.push(mcp_spec(&name_overflow));
+        specs.push(mcp_spec("bad.server__tool"));
+        let config = row(
+            Some(xai_grok_sampling_types::ResponsesReplayDialect::Codex),
+            xai_grok_sampling_types::ToolSearchMode::Server,
+            "codex-row",
+        );
+        let (selected, drops) = select_named(
+            specs,
+            &[
+                name_127.as_str(),
+                name_128.as_str(),
+                name_129.as_str(),
+                name_overflow.as_str(),
+                "bad.server__tool",
+            ],
+            &config,
+        );
+        assert!(selected.iter().any(|spec| spec.name == format!("crm__{kept_127}") && spec.namespace.as_deref() == Some("mcp__crm")));
+        assert!(selected.iter().any(|spec| spec.name == format!("crm__{kept_128}")));
+        assert!(selected.iter().all(|spec| !spec.name.ends_with(&dropped_129)));
+        assert!(selected.iter().all(|spec| !spec.name.starts_with(&overflow_server)));
+        assert!(selected.iter().all(|spec| spec.name != "bad.server__tool"));
+        assert!(drops.iter().any(|drop| drop.tool_name == dropped_129 && drop.reason.contains("129 > 128")));
+        assert!(drops.iter().any(|drop| drop.server_name == overflow_server));
+        assert!(drops.iter().any(|drop| drop.tool_name == "tool" && drop.reason.contains("validation")));
+
+        let only = vec![mcp_spec("search_tool"), mcp_spec("use_tool"), mcp_spec(&format!("crm__{dropped_129}"))];
+        let dropped_name = format!("crm__{dropped_129}");
+        let (only_selected, only_drops) = select_named(only, &[dropped_name.as_str()], &config);
+        assert_eq!(only_drops.len(), 1);
+        assert!(only_selected.iter().all(|spec| spec.namespace.is_none()));
+        assert!(only_selected.iter().any(|spec| spec.name == "search_tool"));
+
+        let mut ledger = HostedMcpDropLedger::default();
+        assert_eq!(ledger.observe(7, &only_drops).len(), 1);
+        assert!(ledger.observe(7, &only_drops).is_empty());
+        assert!(ledger.observe(7, &only_drops).is_empty());
+        assert_eq!(ledger.observe(8, &only_drops).len(), 1);
+        assert!(ledger.observe(8, &only_drops).is_empty());
     }
 }

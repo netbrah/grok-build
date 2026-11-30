@@ -21,9 +21,10 @@ pub use gemini::{
 };
 pub use messages::build_messages_request;
 pub use responses::{
-    DeclaredToolSurface, SearchAdmission, TOOL_SEARCH_DECLARATION_TYPE, extra_tool_entries,
-    extra_tool_entries_for_route, patch_reasoning_empty_ids, patch_reasoning_text_types,
-    response_to_conversation_items, splice_responses_extra_tools,
+    DeclaredToolSurface, SearchAdmission, TOOL_SEARCH_DECLARATION_TYPE,
+    debug_assert_namespaced_tools_are_codex, extra_tool_entries, extra_tool_entries_for_route,
+    patch_reasoning_empty_ids, patch_reasoning_text_types, response_to_conversation_items,
+    splice_responses_extra_tools,
 };
 // Not in the crate's public API: nothing outside this crate calls it (AGENTS §7, keep crate
 // API surfaces small). The surface half of an admission is meant to come from
@@ -34,7 +35,11 @@ pub use responses::{
 pub(crate) use responses::has_searchable_tools;
 pub use tool_name::{
     FLAT_TOOL_NAME_DELIMITER, MCP_NAMESPACE_PREFIX, NameResolutionError, Resolution, ToolName,
-    ToolResolutionMap, WireToolName, flat_tool_name, parse_flat_tool_name,
+    ToolResolutionMap, WireToolName, catalog_key_from_mcp_namespace, executed_catalog_key,
+    flat_tool_name,
+    hosted_mcp_combined_len, hosted_mcp_name_within_budget, mcp_namespace_for_server,
+    namespace_tools_description, parse_flat_tool_name, project_stored_tool_call_name,
+    split_mcp_catalog_key,
 };
 
 use std::sync::Arc;
@@ -1004,6 +1009,11 @@ pub struct ToolSpec {
     /// Exposure mode (additive; serde default Immediate — old JSONL unaffected).
     #[serde(default)]
     pub exposure: ToolExposure,
+    /// Eligible Codex Responses Server rows set this to `mcp__<server>` for an
+    /// admitted MCP member. Every other row leaves it `None`, which serializes
+    /// absent. `name` stays the catalog key `<server>__<tool>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1061,6 +1071,7 @@ impl From<ToolDefinition> for ToolSpec {
             description: td.function.description,
             parameters: td.function.parameters,
             exposure: ToolExposure::default(),
+            namespace: None,
         }
     }
 }
@@ -1195,6 +1206,12 @@ pub struct ConversationRequest {
     /// Responses `server` keeps [`crate::ToolSearchMode::legacy_admission_bit`]
     /// closed so the client-shaped declaration is not what this mode emits.
     pub tool_search: crate::ToolSearchMode,
+    /// Replay dialect of the row that built this request. `ConversationRequest`
+    /// does not implement `Serialize`, so this field cannot persist. `None` is
+    /// ineligible for MCP namespace deferral. Copied from
+    /// [`crate::SamplingConfig::responses_dialect`] at the request writers;
+    /// body sites read this field and never `ClientDefaults.model_family`.
+    pub responses_dialect: Option<ResponsesReplayDialect>,
     /// Host provenance only; absence grants no native identity or replay authority.
     pub native_eligible_inputs: Option<std::sync::Arc<native_search_history::NativeEligibleInputs>>,
     /// Config-selected server-tool union members (canonical dated type
@@ -1297,6 +1314,15 @@ pub struct ConversationRequest {
 }
 
 impl ConversationRequest {
+    /// Eligible when this Responses request is a Codex `server` row.
+    /// Body sites are already on the Responses wire, so the backend term of
+    /// [`crate::SamplingConfig::mcp_namespace_defer_eligible`] is the caller's.
+    #[must_use]
+    pub fn mcp_namespace_defer_eligible(&self) -> bool {
+        self.tool_search == crate::ToolSearchMode::Server
+            && self.responses_dialect == Some(ResponsesReplayDialect::Codex)
+    }
+
     /// Strip every image; returns the stripped URLs.
     pub fn strip_images(&mut self) -> Vec<Arc<str>> {
         strip_images_where(&mut self.items, |_| true)
@@ -1374,6 +1400,32 @@ pub enum ResponsesReplayDialect {
     /// Every other Responses endpoint (the Strict family and
     /// user-supplied vanilla endpoints): no provider-native restore.
     Other,
+}
+
+impl ResponsesReplayDialect {
+    /// Catalog `model_family` → replay dialect. Uncatalogued rows (`None`) are
+    /// xAI-native. Anything other than `codex` or `xai` is [`Self::Other`],
+    /// which the sampler replays as Strict. Never inspect the model slug.
+    #[must_use]
+    pub fn for_model_family(model_family: Option<&str>) -> Self {
+        match model_family {
+            Some(family) if family.eq_ignore_ascii_case("codex") => Self::Codex,
+            Some(family) if family.eq_ignore_ascii_case("xai") => Self::Xai,
+            None => Self::Xai,
+            Some(_) => Self::Other,
+        }
+    }
+
+    /// Trace tag for the formal u2 receipt. `None` on a row is omitted, never
+    /// written as a blanket `"codex"`.
+    #[must_use]
+    pub fn trace_tag(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Xai => "xai",
+            Self::Other => "other",
+        }
+    }
 }
 
 /// Reconstruct xAI's current provider-native hosted X-search item for
@@ -3594,6 +3646,14 @@ mod responses_tests;
 #[cfg(test)]
 #[path = "conversation/hosted_search_u2.rs"]
 mod hosted_search_u2;
+
+#[cfg(test)]
+#[path = "conversation/f2_ineligible_goldens.rs"]
+mod f2_ineligible_goldens;
+
+#[cfg(test)]
+#[path = "conversation/f2_mcp_deferred.rs"]
+mod f2_mcp_deferred;
 
 #[cfg(test)]
 #[path = "conversation/hosted_search_u3.rs"]

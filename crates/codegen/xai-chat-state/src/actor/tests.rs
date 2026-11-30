@@ -1898,6 +1898,8 @@ async fn build_request_with_tool_definitions() {
         description: Some("Read a file".to_string()),
         parameters: serde_json::json!({"type": "object"}),
         exposure: ToolExposure::default(),
+
+        namespace: None,
     }];
 
     let request = h
@@ -5072,6 +5074,8 @@ async fn prefix_stable_after_tool_schema_change() {
         description: Some("Read a file".to_string()),
         parameters: serde_json::json!({"type": "object"}),
         exposure: ToolExposure::default(),
+
+        namespace: None,
     }];
 
     let req1 = h
@@ -5091,12 +5095,16 @@ async fn prefix_stable_after_tool_schema_change() {
             description: Some("Read a file".to_string()),
             parameters: serde_json::json!({"type": "object"}),
             exposure: ToolExposure::default(),
+
+            namespace: None,
         },
         ToolSpec {
             name: "edit_file".to_string(),
             description: Some("Edit a file".to_string()),
             parameters: serde_json::json!({"type": "object"}),
             exposure: ToolExposure::default(),
+
+            namespace: None,
         },
     ];
 
@@ -6287,6 +6295,8 @@ fn one_tool(name: &str) -> Vec<xai_grok_sampling_types::ToolSpec> {
         description: Some("a tool".to_owned()),
         parameters: serde_json::json!({"type": "object"}),
         exposure: xai_grok_sampling_types::ToolExposure::default(),
+
+        namespace: None,
     }]
 }
 
@@ -7514,6 +7524,8 @@ fn bound_candidate_specs() -> (
                 "additionalProperties": false,
             }),
             exposure: ToolExposure::Immediate,
+
+            namespace: None,
         },
         ToolSpec {
             name: "zeta__fetch".into(),
@@ -7525,6 +7537,8 @@ fn bound_candidate_specs() -> (
                 "additionalProperties": false,
             }),
             exposure: ToolExposure::Immediate,
+
+            namespace: None,
         },
     ];
     (builtins, mcp)
@@ -9034,6 +9048,7 @@ async fn native_history_lost_reply_reclaims_in_actor_step() {
         event_tx: events,
         cancellation_token: tokio_util::sync::CancellationToken::new(),
         native_build_sequence: 0,
+        hosted_mcp_drop_ledger: crate::HostedMcpDropLedger::default(),
         actor_nonce: 1,
     };
     actor.bootstrap_native_history().await;
@@ -9443,6 +9458,8 @@ fn u3_specs_and_inputs() -> (
             description: Some(description.into()),
             parameters,
             exposure: xai_grok_sampling_types::ToolExposure::Immediate,
+
+            namespace: None,
         },
     )
     .collect();
@@ -10793,6 +10810,7 @@ async fn native_history_actor_missing_entry_refuses_before_integrity_effects() {
         event_tx,
         cancellation_token: tokio_util::sync::CancellationToken::new(),
         native_build_sequence: 0,
+        hosted_mcp_drop_ledger: crate::HostedMcpDropLedger::default(),
         actor_nonce: 1,
     };
     actor.state.conversation = vec![ConversationItem::assistant_tool_calls(vec![
@@ -12338,4 +12356,142 @@ fn native_continuation_join_preflight_matches_capture_at_last_fit() {
             );
         }
     }
+}
+
+fn f2_spec(name: &str) -> xai_grok_sampling_types::ToolSpec {
+    xai_grok_sampling_types::ToolSpec {
+        name: name.to_owned(),
+        description: Some(format!("{name} description")),
+        parameters: serde_json::json!({"type": "object", "properties": {}}),
+        exposure: xai_grok_sampling_types::ToolExposure::Immediate,
+        namespace: None,
+    }
+}
+
+fn f2_candidates(generation: u64, over_budget: &str) -> crate::NativeToolCandidates {
+    let specs = vec![
+        f2_spec("search_tool"),
+        f2_spec("use_tool"),
+        f2_spec("crm__list"),
+        f2_spec(over_budget),
+    ];
+    let membership = ["crm__list".to_owned(), over_budget.to_owned()]
+        .into_iter()
+        .collect();
+    u8_with_entry(
+        crate::NativeToolCandidates::with_mcp_membership(specs, membership)
+            .with_catalog_generation(generation),
+    )
+}
+
+fn f2_notices(events: &[ChatStateEvent]) -> Vec<&ChatStateEvent> {
+    events
+        .iter()
+        .filter(|event| {
+            matches!(event, ChatStateEvent::McpToolRegistrationFailed { .. })
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn hosted_mcp_drop_is_notified_once_per_catalog_generation() {
+    use xai_grok_sampling_types::{ApiBackend, ResponsesReplayDialect, ToolSearchMode};
+    let over_tool = "c".repeat(121);
+    let over_budget = format!("crm__{over_tool}");
+    let mut config = test_config();
+    config.api_backend = ApiBackend::Responses;
+    config.tool_search = ToolSearchMode::Server;
+    config.responses_dialect = Some(ResponsesReplayDialect::Codex);
+    config.model = "gpt-oss-120b".to_owned();
+    config.supports_search_tool = false;
+    let mut harness = TestHarness::with_config(vec![], config);
+    harness.drain_events();
+    let mut notices = Vec::new();
+    for _ in 0..3 {
+        let (request, _) = harness
+            .handle
+            .build_request_with_binding(
+                f2_candidates(4, &over_budget),
+                None,
+                false,
+                None,
+                "f2-conv".into(),
+                "f2-req".into(),
+            )
+            .await
+            .expect("eligible build");
+        assert!(request.tools.iter().any(|tool| {
+            tool.name == "crm__list" && tool.namespace.as_deref() == Some("mcp__crm")
+        }));
+        assert!(request.tools.iter().all(|tool| tool.name != over_budget));
+        assert!(request.tools.iter().any(|tool| tool.name == "search_tool"));
+        notices.extend(f2_notices(&harness.drain_events()).into_iter().cloned());
+    }
+    assert_eq!(notices.len(), 1, "one notice across an unchanged catalog");
+    match notices.first() {
+        Some(ChatStateEvent::McpToolRegistrationFailed {
+            server_name,
+            tool_name,
+            error,
+        }) => {
+            assert_eq!(server_name, "crm");
+            assert_eq!(tool_name, &over_tool);
+            assert!(error.contains("129 > 128"));
+        }
+        other => panic!("expected registration failure, got {other:?}"),
+    }
+    let _ = harness
+        .handle
+        .build_request_with_binding(
+            f2_candidates(5, &over_budget),
+            None,
+            false,
+            None,
+            "f2-conv".into(),
+            "f2-req-2".into(),
+        )
+        .await
+        .expect("generation change");
+    let changed: Vec<_> = f2_notices(&harness.drain_events())
+        .into_iter()
+        .cloned()
+        .collect();
+    assert_eq!(changed.len(), 1, "a catalog change emits one more notice");
+    let _ = harness
+        .handle
+        .build_request_with_binding(
+            f2_candidates(5, &over_budget),
+            None,
+            false,
+            None,
+            "f2-conv".into(),
+            "f2-req-3".into(),
+        )
+        .await
+        .expect("same generation after the change");
+    assert!(f2_notices(&harness.drain_events()).is_empty());
+
+    let mut ineligible = test_config();
+    ineligible.api_backend = ApiBackend::Responses;
+    ineligible.tool_search = ToolSearchMode::Client;
+    ineligible.responses_dialect = Some(ResponsesReplayDialect::Codex);
+    ineligible.model = "gpt-oss-120b".to_owned();
+    harness.handle.update_sampling_config(ineligible);
+    let (request, _) = harness
+        .handle
+        .build_request_with_binding(
+            f2_candidates(5, &over_budget),
+            None,
+            false,
+            None,
+            "f2-conv".into(),
+            "f2-req-4".into(),
+        )
+        .await
+        .expect("ineligible build");
+    assert!(request.tools.iter().all(|tool| tool.namespace.is_none()));
+    assert!(request.tools.iter().all(|tool| tool.name != over_budget && tool.name != "crm__list"));
+    assert!(request.tools.iter().any(|tool| tool.name == "search_tool"));
+    assert!(request.tools.iter().any(|tool| tool.name == "use_tool"));
+    assert!(f2_notices(&harness.drain_events()).is_empty());
 }

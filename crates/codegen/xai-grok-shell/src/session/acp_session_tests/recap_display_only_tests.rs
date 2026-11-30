@@ -1601,6 +1601,7 @@ async fn parent_cached_request_pins_fail_length_policy() {
         backend: crate::sampling::ApiBackend::Messages,
         conv_id: "conv".to_string(),
         req_id: "req".to_string(),
+        responses_dialect: None,
     });
     assert_eq!(
         request.length_policy,
@@ -1912,6 +1913,8 @@ fn register_recap_mcp(actor: &SessionActor) -> Vec<xai_grok_sampling_types::Tool
             description: Some(description.into()),
             parameters: schema,
             exposure: xai_grok_sampling_types::ToolExposure::Deferred,
+
+            namespace: None,
         });
     }
     specs.reverse();

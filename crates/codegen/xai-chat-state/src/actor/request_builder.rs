@@ -184,6 +184,7 @@ impl ChatStateActor {
             encoded: None,
             native_history: None,
             native_bound_preparation: None,
+            responses_dialect: self.state.sampling_config.responses_dialect,
         };
         // The relation is only trustworthy if what the seams predicted is what
         // the builder actually emitted, so the finished request is the check.
