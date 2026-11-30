@@ -22,6 +22,25 @@ TEST_DEFAULTS = {"catalogue_base_url": "https://example.test/v1", "default_env_k
                  "disabled_catalogue_endpoints": {"xai_api_base_url": "http://127.0.0.1:1/v1", "cli_chat_proxy_base_url": "http://127.0.0.1:1/v1"}}
 
 
+REPO_ROOT = Path(__file__).resolve().parents[4]
+BAKED_CATALOGUE = REPO_ROOT / "crates/codegen/xai-grok-models/default_models.json"
+# Catalogue ids at 586fad01ad2d8d0ca2d1e39347c4c713637e2cd6:
+# anthropic claude-opus-5.5 :8-9, claude-sonnet-5.5 :68-69 (no -1m twins on this sha)
+# openai/codex gpt-6-luna :406-407, gpt-6.1-sol :465-466, gpt-6.1-terra :525-526
+
+
+def baked_anthropic_and_openai_rows(catalogue=BAKED_CATALOGUE):
+    models = json.loads(Path(catalogue).read_text())["models"]
+    anthropic, openai = [], []
+    for row in models:
+        family = row.get("model_family") or ""
+        if family == "anthropic":
+            anthropic.append(row)
+        elif family in ("codex", "openai"):
+            openai.append(row)
+    return anthropic, openai
+
+
 class Helpers(unittest.TestCase):
     def test_path_model_and_auxiliary_roles(self):
         self.assertEqual(request_model("/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse", {}), "gemini-3.8-flash")
@@ -315,6 +334,39 @@ class Helpers(unittest.TestCase):
                 server.server_close()
             for thread in threads:
                 thread.join(timeout=2)
+
+    def test_first_party_profile_overrides_every_baked_anthropic_and_openai_row(self):
+        # Fail if default_models.json gains a baked anthropic or openai key with no [model.<key>] override.
+        self.assertTrue(BAKED_CATALOGUE.is_file(), BAKED_CATALOGUE)
+        anthropic, openai = baked_anthropic_and_openai_rows()
+        self.assertTrue(anthropic, "catalogue has no anthropic rows")
+        self.assertTrue(openai, "catalogue has no openai rows")
+        environment = load_profile("first-party")
+        rows = environment["rows"]
+        missing = [row["id"] for row in (*anthropic, *openai) if row["id"] not in rows]
+        self.assertEqual(missing, [], f"first-party profile is missing baked overrides: {missing}")
+
+        custom_sol = {
+            "api_backend": "responses", "base_url": "https://api.openai.com/v1", "env_key": "OPENAI_API_KEY",
+            "auth_scheme": "bearer", "context_window": 32768, "max_completion_tokens": 512, "supports_search_tool": False,
+        }
+        custom_haiku = {
+            "api_backend": "messages", "base_url": "https://api.anthropic.com/v1", "env_key": "ANTHROPIC_API_KEY",
+            "auth_scheme": "x_api_key", "extra_headers": {"anthropic-version": "2023-06-01"},
+            "context_window": 32768, "max_completion_tokens": 512, "supports_search_tool": False,
+        }
+        self.assertEqual(rows["gpt-6.1-sol"], custom_sol)
+        self.assertEqual(rows["claude-haiku-4-5-20251001"], custom_haiku)
+
+        for row in anthropic:
+            override = rows[row["id"]]
+            self.assertEqual(override["base_url"], "https://api.anthropic.com/v1", row["id"])
+            self.assertEqual(override["env_key"], "ANTHROPIC_API_KEY", row["id"])
+            self.assertEqual(override["model"], row["model"].replace(".", "-"), row["id"])
+        for row in openai:
+            override = rows[row["id"]]
+            self.assertEqual(override["base_url"], "https://api.openai.com/v1", row["id"])
+            self.assertEqual(override["env_key"], "OPENAI_API_KEY", row["id"])
 
 
 if __name__ == "__main__":
