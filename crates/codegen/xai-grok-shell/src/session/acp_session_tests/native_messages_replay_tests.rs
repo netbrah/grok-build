@@ -3147,6 +3147,7 @@ impl xai_tool_runtime::Tool for K2ClientTool {
 }
 
 struct K2ReplaySession {
+    model: String,
     actor: Arc<SessionActor>,
     persistence: crate::session::persistence::PersistenceHandle,
     directory: tempfile::TempDir,
@@ -3168,10 +3169,14 @@ impl Drop for K2ReplaySession {
 
 impl K2ReplaySession {
     async fn new(server: &MockInferenceServer) -> Self {
+        Self::new_for_model(server, "k2-replay").await
+    }
+
+    async fn new_for_model(server: &MockInferenceServer, model: &str) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let config = xai_grok_sampler::SamplerConfig {
             base_url: server.url(),
-            model: "k2-replay".into(),
+            model: model.into(),
             api_key: Some("nonsecret-k2-key".into()),
             api_backend: xai_grok_sampler::ApiBackend::Messages,
             max_completion_tokens: Some(4096),
@@ -3188,9 +3193,9 @@ impl K2ReplaySession {
         let persistence = crate::session::persistence::new_with_explicit_dir(
             &info,
             directory.path().to_path_buf(),
-            acp::ModelId::new("k2-replay"),
+            acp::ModelId::new(model),
             xai_grok_sampler::SamplingClient::new(config.clone()).unwrap(),
-            "k2-replay".into(),
+            model.into(),
             crate::session::persistence::ExplicitSessionOpen::New {
                 identity: None,
                 next_trace_turn: None,
@@ -3244,12 +3249,12 @@ impl K2ReplaySession {
         actor.memory.dream_config.enabled = false;
         actor.memory.save_on_end = false;
         let (manager, models) = manager_with_entries();
-        let mut entry = entry_with_search_flag("k2-replay", true);
+        let mut entry = entry_with_search_flag(model, true);
         entry.info.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
         entry.api_base_url = Some(server.url());
         entry.api_key = Some("nonsecret-k2-key".into());
-        manager.insert_test_entry("k2-replay", entry);
-        manager.set_current_model_id(acp::ModelId::new("k2-replay"));
+        manager.insert_test_entry(model, entry);
+        manager.set_current_model_id(acp::ModelId::new(model));
         actor.models_manager = manager;
         let mut binding = actor
             .chat_state_handle
@@ -3257,7 +3262,7 @@ impl K2ReplaySession {
             .await
             .unwrap();
         binding.config.base_url = server.url();
-        binding.config.model = "k2-replay".into();
+        binding.config.model = model.into();
         binding.config.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
         binding.config.supports_search_tool = true;
         binding.config.max_completion_tokens = Some(4096);
@@ -3321,6 +3326,7 @@ impl K2ReplaySession {
             }
         });
         Self {
+            model: model.to_owned(),
             actor,
             persistence,
             directory,
@@ -3337,8 +3343,8 @@ impl K2ReplaySession {
         k2_replay::NativeReplayDomain {
             backend: xai_grok_sampling_types::ApiBackend::Messages,
             dialect: k2_replay::NativeReplayDialect::Messages,
-            model: "k2-replay".into(),
-            row: "k2-replay".into(),
+            model: self.model.clone(),
+            row: self.model.clone(),
             provider: "offline".into(),
             deployment: "loopback".into(),
             deployment_revision: "1".into(),
@@ -3616,7 +3622,7 @@ fn k2_core(
             authorship: &authorship,
         },
         &NativeProjectionInputs {
-            target_model_id: "k2-replay",
+            target_model_id: &domain.model,
             target: &target,
             tools: &request.tools,
             current: request.native_eligible_inputs.as_deref(),
@@ -3660,7 +3666,7 @@ fn k2_core(
             (
                 DiscoveryOrigin {
                     boundary: Boundary::Vertex,
-                    owner_model_id: Some("k2-replay".into()),
+                    owner_model_id: Some(domain.model.clone()),
                 },
                 NativeQualification {
                     source: Some(domain.clone()),
@@ -3919,6 +3925,373 @@ fn k2_body_blocks(body: &Value) -> Vec<Value> {
         .flat_map(|message| message["content"].as_array().unwrap())
         .cloned()
         .collect()
+}
+
+#[derive(serde::Deserialize)]
+struct CapturedMessagesOrder {
+    model: String,
+    frames: Vec<Value>,
+    content: Vec<Value>,
+    tools: Vec<Value>,
+}
+
+#[derive(Clone, Debug)]
+struct CapturedOrderTool {
+    name: String,
+}
+
+impl xai_grok_tools::types::tool_metadata::ToolMetadata for CapturedOrderTool {
+    fn kind(&self) -> xai_grok_tools::types::tool::ToolKind {
+        xai_grok_tools::types::tool::ToolKind::Other
+    }
+    fn tool_namespace(&self) -> xai_grok_tools::types::tool::ToolNamespace {
+        if self.name.contains("__") {
+            xai_grok_tools::types::tool::ToolNamespace::MCP
+        } else {
+            xai_grok_tools::types::tool::ToolNamespace::GrokBuild
+        }
+    }
+    fn description_template(&self) -> &str {
+        "Offline captured-order tool"
+    }
+}
+
+impl xai_tool_runtime::Tool for CapturedOrderTool {
+    type Args = Value;
+    type Output = xai_grok_tools::types::output::ToolOutput;
+    fn id(&self) -> xai_tool_protocol::ToolId {
+        xai_tool_protocol::ToolId::new(self.name.as_str()).unwrap()
+    }
+    fn description(
+        &self,
+        _: &xai_tool_runtime::ListToolsContext,
+    ) -> xai_tool_types::ToolDescription {
+        xai_tool_types::ToolDescription::new(self.name.as_str(), "Offline captured-order tool")
+    }
+    async fn run(
+        &self,
+        _: xai_tool_runtime::ToolCallContext,
+        _: Value,
+    ) -> Result<Self::Output, xai_tool_runtime::ToolError> {
+        Ok(xai_grok_tools::types::output::ToolOutput::Text(
+            "captured-order MCP result".into(),
+        ))
+    }
+}
+
+fn assert_captured_order_links(
+    fixture: &CapturedMessagesOrder,
+    checkpoint: &K2Checkpoint,
+    history: &[ConversationItem],
+) {
+    let id = &fixture.frames[0]["message"]["id"];
+    let response = checkpoint
+        .source
+        .responses
+        .iter()
+        .find(|response| response.provider_response_id.as_ref() == Some(id))
+        .unwrap();
+    let blocks = &checkpoint.source.ordered_blocks
+        [response.block_start as usize..response.block_end as usize];
+    assert_eq!(blocks.len(), fixture.content.len());
+    for (block, expected) in blocks.iter().zip(&fixture.content) {
+        let bytes = &checkpoint.blobs[&block.block.digest];
+        assert_eq!(native_content_digest(bytes), block.block.digest);
+        let raw: Value = serde_json::from_slice(bytes).unwrap();
+        assert_eq!(&raw, expected);
+        let link = checkpoint
+            .active
+            .view_links
+            .iter()
+            .find(|link| link.source == block.coordinates)
+            .unwrap();
+        let index = link.view_item.unwrap() as usize;
+        assert_eq!(
+            link.view_digest.as_deref(),
+            Some(
+                native_content_digest(
+                    &serde_json::to_vec(&std::slice::from_ref(&history[index])).unwrap(),
+                )
+                .as_str()
+            )
+        );
+        let accounting = checkpoint
+            .ledger
+            .accounting
+            .iter()
+            .find(|link| link.source == block.coordinates)
+            .unwrap();
+        assert_eq!(
+            (accounting.view_item, &accounting.view_digest),
+            (link.view_item, &link.view_digest)
+        );
+        match raw["type"].as_str().unwrap() {
+            "thinking" => {
+                let ConversationItem::Reasoning(reasoning) = &history[index] else {
+                    panic!("thinking view kind")
+                };
+                assert_eq!(
+                    reasoning.encrypted_content.as_deref(),
+                    raw["signature"].as_str()
+                );
+                assert_eq!(
+                    serde_json::to_value(&reasoning.summary).unwrap(),
+                    json!([{"type":"summary_text","text":raw["thinking"]}])
+                );
+            }
+            "server_tool_use" | "tool_search_tool_result" => {
+                let ConversationItem::Discovery { item } = &history[index] else {
+                    panic!("discovery view kind")
+                };
+                assert_eq!(item.raw(), &raw);
+            }
+            "tool_use" => {
+                let ConversationItem::Assistant(assistant) = &history[index] else {
+                    panic!("client view kind")
+                };
+                let call = assistant
+                    .tool_calls
+                    .iter()
+                    .find(|call| Some(call.id.as_ref()) == raw["id"].as_str())
+                    .unwrap();
+                assert_eq!(Some(call.name.as_str()), raw["name"].as_str());
+                assert_eq!(
+                    serde_json::from_str::<Value>(&call.arguments).unwrap(),
+                    raw["input"]
+                );
+            }
+            _ => panic!("fixture includes a separately deferred content kind"),
+        }
+    }
+}
+
+fn assert_inactive_captured_order(fixture: &CapturedMessagesOrder, body: &Value) {
+    let flat: Vec<_> = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| {
+            message["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(move |block| (message["role"].as_str().unwrap(), block))
+        })
+        .collect();
+    let thinking_count = fixture
+        .content
+        .iter()
+        .filter(|block| block["type"] == "thinking")
+        .count();
+    assert_eq!(
+        flat.iter()
+            .filter(|(_, block)| block["type"] == "thinking")
+            .count(),
+        thinking_count
+    );
+    let mut next = 0;
+    let mut mapping = Vec::new();
+    for raw in &fixture.content {
+        let kind = raw["type"].as_str().unwrap();
+        let matched =
+            match kind {
+                "thinking" => flat
+                    .iter()
+                    .enumerate()
+                    .skip(next)
+                    .find(|(_, (role, block))| {
+                        *role == "assistant"
+                            && block["type"] == "thinking"
+                            && block["signature"] == raw["signature"]
+                    }),
+                "server_tool_use" | "tool_use" => {
+                    if kind == "server_tool_use" {
+                        let result = fixture
+                            .content
+                            .iter()
+                            .find(|result| {
+                                result["type"] == "tool_search_tool_result"
+                                    && result["tool_use_id"] == raw["id"]
+                            })
+                            .unwrap();
+                        if result["content"]["tool_references"]
+                            .as_array()
+                            .unwrap()
+                            .is_empty()
+                        {
+                            assert!(!flat.iter().any(|(_, block)| block["type"] == "tool_use"
+                                && block["id"] == raw["id"]));
+                            continue;
+                        }
+                    }
+                    flat.iter()
+                        .enumerate()
+                        .skip(next)
+                        .find(|(_, (role, block))| {
+                            *role == "assistant"
+                                && block["type"] == "tool_use"
+                                && block["id"] == raw["id"]
+                        })
+                }
+                "tool_search_tool_result" => {
+                    if raw["content"]["tool_references"]
+                        .as_array()
+                        .unwrap()
+                        .is_empty()
+                    {
+                        let item = xai_grok_sampling_types::tool_search::ToolSearchItem::from_wire(
+                            raw.clone(),
+                        )
+                        .unwrap();
+                        let summary = item.text_summary();
+                        flat.iter()
+                            .enumerate()
+                            .skip(next)
+                            .find(|(_, (role, block))| {
+                                *role == "assistant"
+                                    && block["type"] == "text"
+                                    && block["text"].as_str() == Some(summary.as_str())
+                            })
+                    } else {
+                        flat.iter()
+                            .enumerate()
+                            .skip(next)
+                            .find(|(_, (role, block))| {
+                                *role == "user"
+                                    && block["type"] == "tool_result"
+                                    && block["tool_use_id"] == raw["tool_use_id"]
+                            })
+                    }
+                }
+                _ => panic!("fixture contains a separately deferred content kind"),
+            }
+            .unwrap_or_else(|| {
+                panic!(
+                    "{}: {kind} has no monotonically ordered Inactive mapping after {next}",
+                    fixture.model
+                )
+            });
+        let (position, (_, block)) = matched;
+        match kind {
+            "thinking" => assert_eq!(*block, raw),
+            "server_tool_use" | "tool_use" => {
+                let mut expected = raw.clone();
+                expected["type"] = json!("tool_use");
+                assert_eq!(block["id"], expected["id"]);
+                assert_eq!(block["name"], expected["name"]);
+                assert_eq!(block["input"], expected["input"]);
+            }
+            "tool_search_tool_result"
+                if !raw["content"]["tool_references"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty() =>
+            {
+                assert_eq!(block["content"], raw["content"]["tool_references"]);
+            }
+            _ => {}
+        }
+        next = position + 1;
+        mapping.push(json!({"raw":kind,"lowered":block["type"],"position":position}));
+    }
+    println!(
+        "INACTIVE_ORDER_MAPPING {}",
+        json!({"model":fixture.model,"thinking_count":thinking_count,"mapping":mapping})
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn captured_messages_order_persists_reloads_and_inactive_sends() {
+    use k2_history::*;
+    tokio::task::LocalSet::new().run_until(async {
+        for payload in [
+            include_str!("../../../../xai-grok-sampler/tests/fixtures/messages-order/claude-opus-5.5.json"),
+            include_str!("../../../../xai-grok-sampler/tests/fixtures/messages-order/claude-sonnet-5.5.json"),
+            include_str!("../../../../xai-grok-sampler/tests/fixtures/messages-order/claude-haiku-4-5.json"),
+        ] {
+            let fixture: CapturedMessagesOrder = serde_json::from_str(payload).unwrap();
+            let server = MockInferenceServer::start().await.unwrap();
+            let mut session = K2ReplaySession::new_for_model(&server, &fixture.model).await;
+            let existing: std::collections::BTreeSet<_> = session.actor.agent.borrow().tool_bridge()
+                .toolset().tool_definitions().into_iter().map(|definition| definition.function.name).collect();
+            for tool in &fixture.tools {
+                let name = tool["name"].as_str().unwrap();
+                if existing.contains(name) {
+                    continue;
+                }
+                session.actor.agent.borrow().tool_bridge().register_mcp_tools(
+                    name.to_owned(), CapturedOrderTool { name: name.to_owned() },
+                    Some(tool["input_schema"].clone()),
+                ).unwrap();
+            }
+            let mut finish = k2_frames("msg_order_continuation", vec![(json!({"type":"text","text":"after MCP result"}), vec![])], "end_turn");
+            finish[0]["message"]["model"] = json!(fixture.model);
+            server.enqueue_response("/v1/messages", k2_script(fixture.frames.clone()));
+            server.enqueue_response("/v1/messages", k2_script(finish.clone()));
+            session.turn(NativeHistoryRequirement::Inactive, &server, "captured order").await.unwrap();
+            for _ in 0..2 {
+                assert_eq!(tokio::time::timeout(K0_TIMEOUT, session.source_acks.recv()).await.unwrap(), Some(NativeResponseStatus::Accepted));
+            }
+            let (before, history) = session.reload().await;
+            assert_captured_order_links(&fixture, &before, &history);
+            let (prepared, _) = session.actor.prepare_native_tool_candidates_timed().await;
+            let projection = super::sampler_turn::BridgeDeclarationProjection::prepared(
+                session.actor.prepared_tool_bundle(&prepared),
+                prepared.mcp_specs.iter().map(|spec| spec.name.clone()).collect(),
+            );
+            let candidates = projection.candidates();
+            let binding = session.actor.chat_state_handle.capture_transport_binding().await.unwrap();
+            let info = session.actor.session_info.clone();
+            let persistence_tx = session.persistence.tx.clone();
+            let directory = std::mem::replace(&mut session.directory, tempfile::tempdir().unwrap());
+            for task in session.tasks.drain(..) {
+                task.abort();
+                let _ = task.await;
+            }
+            drop(session);
+            tokio::task::yield_now().await;
+            let adapter = crate::session::storage::JsonlStorageAdapter::with_explicit_session_dir(directory.path().to_path_buf());
+            use crate::session::storage::StorageAdapter;
+            let loaded = adapter.load_session(&info).await.unwrap();
+            assert_eq!(serde_json::to_value(&loaded.chat_history).unwrap(), serde_json::to_value(&history).unwrap());
+            let (events, _received) = tokio::sync::mpsc::unbounded_channel();
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let restored = xai_chat_state::ChatStateActor::spawn(
+                loaded.chat_history, binding.config.clone(),
+                Box::new(crate::session::chat_persistence::ChannelChatPersistence::new(persistence_tx.clone())),
+                events, cancel.clone(),
+            );
+            restored.install_transport_binding(binding).await.unwrap();
+            let checkpoint = restored.read_native_history().await.unwrap().checkpoint.unwrap();
+            assert_eq!(checkpoint.source, before.source);
+            assert_eq!(checkpoint.bytes, before.bytes);
+            assert_captured_order_links(&fixture, &checkpoint, &restored.get_conversation().await);
+            let candidates = candidates.with_history_entry(xai_chat_state::NativeHistoryEntry::send_only(
+                NativeHistoryRequirement::Inactive,
+            )).unwrap();
+            let (request, _) = restored.build_request_with_binding(
+                candidates, None, false, None, info.id.to_string(), "captured-order-send".into(),
+            ).await.unwrap();
+            assert!(request.native_bound_preparation.is_none());
+            let client = xai_grok_sampler::SamplingClient::new(SamplerConfig {
+                model: fixture.model.clone(), base_url: server.url(),
+                api_key: Some("nonsecret-k2-key".into()), api_backend: ApiBackend::Messages,
+                max_completion_tokens: Some(4096), max_retries: Some(0), ..Default::default()
+            }).unwrap();
+            let (request, encoded) = client.finalize_conversation_messages(&request).unwrap();
+            let body: Value = serde_json::from_slice(encoded.as_bytes()).unwrap();
+            assert_inactive_captured_order(&fixture, &body);
+            server.enqueue_response("/v1/messages", k2_script(finish));
+            let (stream, _) = client.conversation_stream_messages(request).await.unwrap();
+            let received = stream.collect::<Vec<_>>().await;
+            assert!(!received.is_empty() && received.iter().all(Result::is_ok));
+            let sent = server.requests().last().unwrap().body.clone().unwrap();
+            assert_eq!(sent, body);
+            assert_eq!(server.messages_request_count(), 3);
+            assert_eq!(restored.read_native_history().await.unwrap().checkpoint.unwrap().source, before.source);
+            cancel.cancel();
+        }
+    }).await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -5980,6 +6353,7 @@ async fn k2lg_n_session(
         }
     });
     K2ReplaySession {
+        model: "k2-replay".into(),
         actor,
         persistence,
         directory,
@@ -8205,6 +8579,7 @@ async fn u6_session(
         }
     });
     K2ReplaySession {
+        model: "k2-replay".into(),
         actor,
         persistence,
         directory,
