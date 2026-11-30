@@ -23,7 +23,7 @@ pub use messages::build_messages_request;
 pub use responses::{
     DeclaredToolSurface, SearchAdmission, TOOL_SEARCH_DECLARATION_TYPE, extra_tool_entries,
     extra_tool_entries_for_route, patch_reasoning_empty_ids, patch_reasoning_text_types,
-    response_to_conversation_items,
+    response_to_conversation_items, splice_responses_extra_tools,
 };
 // Not in the crate's public API: nothing outside this crate calls it (AGENTS §7, keep crate
 // API surfaces small). The surface half of an admission is meant to come from
@@ -2851,13 +2851,11 @@ impl ConversationRequest {
                     _ => None,
                 },
                 // Native tool-discovery replay (apex-waj.21; U17-adjudicated form).
-                // async-openai 0.42.1 models both `tool_search_call` and
-                // `tool_search_output` (the 0.33.1 claim in `conversation/responses.rs`'s
-                // `Discovery` arm is false since seq 1), so the flattened typed item is
-                // a bounded placeholder; verbatim `raw()` bytes are spliced only where
-                // the row and the pair share a mint domain (Codex arm below). Legacy
-                // client-answer drop telemetry is omitted only from the outgoing copy.
-                // The `created_by` allow-list remains owned by T15.
+                // The flattened typed item is a bounded placeholder. The Codex arm
+                // splices [`tool_search::ToolSearchItem::responses_replay_value`],
+                // not `raw()`: storage keeps response-only keys such as
+                // `created_by`, and the wire must not. `Other` and `Xai` splice
+                // nothing.
                 ConversationItem::Discovery { item: discovery } => match dialect {
                     // U17 (coordinator ruling, ADJUDICATION round 3, 2026-10-01T19:55Z; bead apex-lkqs 2026-10-01T21:05Z): the
                     // splice as written (`Some(discovery.raw().clone())`) is REFUSED
@@ -2874,16 +2872,7 @@ impl ConversationRequest {
                     // (`fixtures/codex/CX1-toolsearch-mcp-dryrun/next-turn.json`
                     // `input[3]`/`input[4]`, `CX3-toolsearch-5.5-LIVE/next-turn.json`
                     // `input[11]`/`input[12]`).
-                    ResponsesReplayDialect::Codex => {
-                        let mut raw = discovery.raw().clone();
-                        if discovery.kind() == tool_search::ToolSearchKind::Output
-                            && discovery.is_client_executed()
-                            && let Some(fields) = raw.as_object_mut()
-                        {
-                            fields.remove("tools_dropped");
-                        }
-                        Some(raw)
-                    }
+                    ResponsesReplayDialect::Codex => Some(discovery.responses_replay_value()),
                     // No captured grok row models either item type; splicing an
                     // un-modelled input type is a hard 400 (the `compaction`
                     // precedent, `xai-grok-sampler/src/client.rs:2812-2820`), so keep
@@ -3580,6 +3569,10 @@ mod responses_tests;
 #[cfg(test)]
 #[path = "conversation/hosted_search_u2.rs"]
 mod hosted_search_u2;
+
+#[cfg(test)]
+#[path = "conversation/hosted_search_u3.rs"]
+mod hosted_search_u3;
 
 #[cfg(test)]
 #[path = "conversation/messages_tests.rs"]
@@ -6990,6 +6983,48 @@ mod tests {
             stored_raw.raw["created_by"], "server",
             "storage keeps the decoded created_by"
         );
+    }
+
+    /// A non-compaction `CodexRawInput` keeps `created_by` on Codex replay.
+    /// The compaction strip is type-gated (`type == "compaction"`). Removing
+    /// that gate would strip this key too.
+    ///
+    /// The only request splice of `CodexRawInput.raw` is
+    /// [`ConversationRequest::raw_responses_input_replacements`]. Remote
+    /// `/responses/compact` builds its body through that function
+    /// (`client.rs` `codex_compaction_request_body`). `repair_output_item`
+    /// only fills a missing compaction `id` on response items.
+    /// `install_codex_remote_compacted_history` reads `raw.raw` `type` to set
+    /// `cross_provider_fallback` and does not encode a request. No second
+    /// encode path, so the compaction strip itself is unchanged.
+    #[test]
+    fn non_compaction_codex_raw_input_keeps_created_by() {
+        let raw = serde_json::json!({
+            "type": "message",
+            "role": "user",
+            "content": "kept",
+            "created_by": "server"
+        });
+        let item = ConversationItem::BackendToolCall(BackendToolCallItem {
+            kind: BackendToolKind::CodexRawInput(CodexRawInputItem {
+                id: "raw_message_0".to_string(),
+                raw: raw.clone(),
+                cross_provider_fallback: None,
+                mint_tag: None,
+            }),
+        });
+        let request = ConversationRequest::from_items(vec![item]);
+        let replay = request.raw_responses_input_replacements(ResponsesReplayDialect::Codex);
+        assert_eq!(replay.len(), 1);
+        assert_eq!(replay[0].value, raw);
+        assert_eq!(replay[0].value["created_by"], "server");
+        let ConversationItem::BackendToolCall(stored) = &request.items[0] else {
+            panic!("stored raw item");
+        };
+        let BackendToolKind::CodexRawInput(stored_raw) = &stored.kind else {
+            panic!("stored codex raw");
+        };
+        assert_eq!(stored_raw.raw["created_by"], "server");
     }
 
     /// Provenance: open-grok@240c99c9 xai-grok-sampling-types/src/conversation.rs:14195 :: codex_raw_replacement_indexes_follow_flattened_assistant_items (verbatim)

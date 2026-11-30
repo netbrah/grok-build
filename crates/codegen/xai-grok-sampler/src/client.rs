@@ -1775,23 +1775,9 @@ fn splice_extra_tool_entries(
     request_body: &mut serde_json::Value,
     entries: Vec<serde_json::Value>,
 ) {
-    if entries.is_empty() {
-        return;
-    }
-    let (declarations, hosted): (Vec<_>, Vec<_>) = entries.into_iter().partition(|entry| {
-        entry.get("type").and_then(serde_json::Value::as_str)
-            == Some(xai_grok_sampling_types::TOOL_SEARCH_DECLARATION_TYPE)
-    });
-    match request_body.get_mut("tools").and_then(|v| v.as_array_mut()) {
-        Some(tools) => {
-            tools.splice(0..0, declarations);
-            tools.extend(hosted);
-        }
-        None => {
-            request_body["tools"] =
-                serde_json::Value::Array(declarations.into_iter().chain(hosted).collect());
-        }
-    }
+    // Same hoist as `splice_responses_extra_tools`. One implementation, so the
+    // sampler path and the sampling-types path cannot drift.
+    xai_grok_sampling_types::splice_responses_extra_tools(request_body, entries);
 }
 
 /// Parse `Retry-After` as integer seconds, capped at 120; HTTP-dates yield `None`.
@@ -9201,6 +9187,32 @@ mod tests {
             body.get("tools"),
             Some(&serde_json::json!([{ "type": "function" }]))
         );
+    }
+
+    /// The sampler's own splice, not `splice_responses_extra_tools` called
+    /// directly. Server mode is the bare `{"type":"tool_search"}` at `tools[0]`,
+    /// and a deferred function behind it keeps `defer_loading`.
+    #[test]
+    fn server_tool_search_declaration_leads_and_keeps_defer_loading() {
+        let mut body = serde_json::json!({
+            "tools": [{
+                "type": "function",
+                "name": "lookup_shipping_eta",
+                "defer_loading": true
+            }]
+        });
+        let entries = xai_grok_sampling_types::extra_tool_entries_for_route(
+            &[],
+            None,
+            xai_grok_sampling_types::ToolSearchMode::Server,
+        );
+        splice_extra_tool_entries(&mut body, entries);
+        assert_eq!(
+            body["tools"][0],
+            serde_json::json!({"type": "tool_search"})
+        );
+        assert_eq!(body["tools"][1]["name"], "lookup_shipping_eta");
+        assert_eq!(body["tools"][1]["defer_loading"], true);
     }
 
     #[test]

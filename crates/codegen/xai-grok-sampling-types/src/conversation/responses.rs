@@ -231,7 +231,8 @@ pub fn response_to_conversation_items(
 /// Those bytes are model-visible, not inert storage: all three rows the bake
 /// advertises on are `model_family: "codex"`
 /// (`xai-grok-models/default_models.json:365`, `:420`, `:528`), and the Codex replay
-/// arm splices `raw()` verbatim into every later request (`conversation.rs:2713`).
+/// arm splices [`tool_search::ToolSearchItem::responses_replay_value`] (the
+/// input-param allow-list, not `raw()`).
 /// `responses_tests::the_codex_splice_replays_the_provider_item_key_set` therefore
 /// diffs the spliced key set against the provider's own item on every pass; what a
 /// diff cannot prove is acceptance — this lane made no provider call, so replaying a
@@ -969,7 +970,7 @@ pub(super) fn responses_route_body(req: &ConversationRequest) -> serde_json::Val
 
 /// Same partition as the sampler splice: `type == tool_search` at index 0,
 /// every other extra entry appended.
-pub(super) fn splice_responses_extra_tools(
+pub fn splice_responses_extra_tools(
     request_body: &mut serde_json::Value,
     entries: Vec<serde_json::Value>,
 ) {
