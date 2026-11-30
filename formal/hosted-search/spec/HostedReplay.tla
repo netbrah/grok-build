@@ -17,9 +17,10 @@
 (* Every fc here is a deferred function loaded by the search in the same    *)
 (* response, so every fc needs its namespace (brief :19, :21).              *)
 (*                                                                          *)
-(* Provider acceptance encodes ONLY the two measured 400s (brief :20-21):   *)
+(* Provider acceptance encodes ONLY the two measured 400s (brief :20-21,   *)
+(* refined by HANDOFF-oai-harness.md:32-44, first-party):                   *)
 (*   any replayed item carrying created_by  -> "400cb"                       *)
-(*   a replayed fc without namespace         -> "400ns"                      *)
+(*   a replayed fc without namespace, its loading output present -> "400ns"  *)
 (* Pairing/order failures are NOT assumed to 400 (unmeasured); they are     *)
 (* checked as invariants on the request instead.                            *)
 EXTENDS Naturals, Sequences, FiniteSets
@@ -28,6 +29,7 @@ CONSTANTS MaxTurns, MaxResp, MUTANT
 
 Mutants == {"none",
             "replay_created_by",      \* encoder replays raw bytes unstripped
+            "strip_discovery_only",   \* strips created_by on tsc/tso, not on fc
             "drop_namespace_ingest",  \* ingest loses fc.namespace (pre-F7)
             "drop_namespace_replay",  \* encoder drops fc.namespace
             "drop_output_ingest",     \* only the call half is persisted
@@ -69,7 +71,7 @@ Init ==
 \* two rounds: positional pairing of two null-call_id pairs.
 ServerCall(t)   == Item("tsc", "server", TRUE, FALSE, 0, t)
 ServerOutput(t) == Item("tso", "server", TRUE, FALSE, 0, t)
-NsCall(c, t)    == Item("fc", "na", FALSE, TRUE, c, t)
+NsCall(c, t)    == Item("fc", "na", TRUE, TRUE, c, t)   \* created_by possible here too (oai :35)
 
 Shape(s, t) ==
   CASE s = "text"    -> << Item("msg", "na", FALSE, FALSE, 0, t) >>
@@ -91,7 +93,8 @@ Ingest(items) == FilterSeq(items)
 
 \* ---- replay encoder -------------------------------------------------------
 StripOne(it) ==
-  LET a == IF MUTANT = "replay_created_by" THEN it ELSE [it EXCEPT !.cb = FALSE]
+  LET a == IF MUTANT = "replay_created_by" \/ (MUTANT = "strip_discovery_only" /\ it.k = "fc")
+            THEN it ELSE [it EXCEPT !.cb = FALSE]
   IN  IF MUTANT = "drop_namespace_replay" /\ a.k = "fc" THEN [a EXCEPT !.ns = FALSE] ELSE a
 
 ReplayKeep(it) == ~(MUTANT = "skip_server_replay" /\ it.k = "tso" /\ it.ex = "server")
@@ -105,9 +108,16 @@ EncodeSeq(s) ==
 
 Replay(h) == EncodeSeq(h)
 
+\* 400ns fires only while the loading tool_search_output is in the request;
+\* with the search items removed, a namespace-less fc returned 200
+\* (swarm/hosted-search-impl/HANDOFF-oai-harness.md:42-44@0382e12).
+\* created_by 400s on tool_search_call, tool_search_output and function_call
+\* alike (same handoff :32-36), so any item with cb is a 400.
 Provider(s) ==
   IF \E i \in 1..Len(s) : s[i].cb THEN "400cb"
-  ELSE IF \E i \in 1..Len(s) : s[i].k = "fc" /\ ~s[i].ns THEN "400ns"
+  ELSE IF \E i \in 1..Len(s) : s[i].k = "fc" /\ ~s[i].ns /\
+          \E j \in 1..(i-1) : s[j].k = "tso" /\ s[j].ex = "server" /\ s[j].t = s[i].t
+       THEN "400ns"
   ELSE "200"
 
 \* ---- actions --------------------------------------------------------------
