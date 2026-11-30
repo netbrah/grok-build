@@ -266,6 +266,61 @@ mod session_retry_policy_tests {
         assert_eq!(session_max_retries_source(None, Some(3)), Some(3));
     }
 }
+/// Default OS-thread stack for session workers (`ses-*` threads).
+/// `RUST_MIN_STACK` does not apply: these threads are started with
+/// `thread::Builder::stack_size`.
+pub(crate) const SESSION_THREAD_STACK_SIZE_DEFAULT: usize = 8 * 1024 * 1024;
+
+/// Bytes for the `ses-*` worker OS thread.
+/// Overridable via `SESSION_THREAD_STACK_SIZE` (decimal bytes). Invalid or
+/// zero values fall back to [`SESSION_THREAD_STACK_SIZE_DEFAULT`].
+pub(crate) fn session_thread_stack_size() -> usize {
+    session_thread_stack_size_from(std::env::var("SESSION_THREAD_STACK_SIZE").ok().as_deref())
+}
+
+/// Parse a `SESSION_THREAD_STACK_SIZE` value. `None` / invalid / zero → default.
+pub(crate) fn session_thread_stack_size_from(raw: Option<&str>) -> usize {
+    raw.and_then(|s| s.parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(SESSION_THREAD_STACK_SIZE_DEFAULT)
+}
+
+#[cfg(test)]
+mod session_thread_stack_size_tests {
+    use super::{SESSION_THREAD_STACK_SIZE_DEFAULT, session_thread_stack_size_from};
+
+    #[test]
+    fn default_is_8_mib_when_unset() {
+        assert_eq!(session_thread_stack_size_from(None), 8 * 1024 * 1024);
+        assert_eq!(SESSION_THREAD_STACK_SIZE_DEFAULT, 8 * 1024 * 1024);
+    }
+
+    #[test]
+    fn honors_env_override() {
+        assert_eq!(session_thread_stack_size_from(Some("67108864")), 67108864);
+    }
+
+    #[test]
+    fn invalid_or_zero_falls_back_to_default() {
+        assert_eq!(
+            session_thread_stack_size_from(Some("")),
+            SESSION_THREAD_STACK_SIZE_DEFAULT
+        );
+        assert_eq!(
+            session_thread_stack_size_from(Some("0")),
+            SESSION_THREAD_STACK_SIZE_DEFAULT
+        );
+        assert_eq!(
+            session_thread_stack_size_from(Some("-1")),
+            SESSION_THREAD_STACK_SIZE_DEFAULT
+        );
+        assert_eq!(
+            session_thread_stack_size_from(Some("nope")),
+            SESSION_THREAD_STACK_SIZE_DEFAULT
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn spawn_session_actor(
     session_info: SessionInfo,
@@ -2734,14 +2789,13 @@ pub(crate) async fn spawn_session_on_thread(
         None => sid.as_str(),
     };
     let thread_name = format!("ses-{sid_prefix}");
-    const SESSION_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024;
     let history_load_span = match spawn_trace.as_ref() {
         Some(ctx) => tracing::info_span!(parent: &ctx.parent, "spawn.history_load"),
         None => tracing::info_span!("spawn.history_load"),
     };
     let join_handle = std::thread::Builder::new()
         .name(thread_name)
-        .stack_size(SESSION_THREAD_STACK_SIZE)
+        .stack_size(session_thread_stack_size())
         .spawn(move || {
             let (initial_last_compaction, initial_prompt_texts) = {
                 let _history_load_span = history_load_span.entered();
