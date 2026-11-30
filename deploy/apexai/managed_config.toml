@@ -279,7 +279,7 @@ explore = false
 [features]
 # Keep the bundled catalogue authoritative instead of replacing it with proxy rows.
 remote_fetch = false
-web_fetch = true
+web_fetch = false
 remote_compaction_v2 = true
 multi_agent_v2 = true
 # Start language servers from $GROK_HOME/lsp.json (linked by apexai.sh to lsp/lsp.json).
