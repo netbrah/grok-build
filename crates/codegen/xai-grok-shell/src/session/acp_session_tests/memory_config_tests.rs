@@ -158,6 +158,7 @@ pub(super) async fn create_test_actor_with_memory(
         transient_retry_enabled: true,
         transient_retries_prompt_total: std::cell::Cell::new(0),
         pending_switch_projection: std::cell::Cell::new(false),
+        switch_projection_unacked: std::cell::Cell::new(false),
         transient_episode_start: std::cell::Cell::new(None),
         status_wake: Default::default(),
         session_info: SessionInfo {

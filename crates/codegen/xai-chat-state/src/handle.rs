@@ -539,6 +539,16 @@ impl ChatStateHandle {
         .unwrap_or(crate::StripOutcome::ActorUnavailable)
     }
 
+    /// See [`ChatStateCommand::RewriteHistoryAcked`]. A dead actor is
+    /// `ActorUnavailable`, never a no-op.
+    pub async fn rewrite_history_acked(&self) -> crate::StripOutcome {
+        self.query("RewriteHistoryAcked", |reply| {
+            ChatStateCommand::RewriteHistoryAcked { reply }
+        })
+        .await
+        .unwrap_or(crate::StripOutcome::ActorUnavailable)
+    }
+
     /// Out-of-band history repair (`x.ai/session/repair`); see
     /// [`ChatStateCommand::RepairHistory`]. Returns `None` if the actor is
     /// dead, `Some(Err(_))` if a turn was in flight at processing time.

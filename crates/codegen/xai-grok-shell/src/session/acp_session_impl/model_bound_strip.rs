@@ -131,6 +131,8 @@ impl SessionActor {
             strip.applying = true;
         }
         let outcome = self.chat_state_handle.strip_model_bound_history().await;
+        // h1 N4: a failed strip write leaves the disk behind memory.
+        self.note_strip_rewrite_outcome(&outcome);
         let still_owned = self
             .pending_model_bound_strip
             .lock()

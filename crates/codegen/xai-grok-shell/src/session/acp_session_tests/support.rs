@@ -348,6 +348,7 @@ async fn create_test_actor_inner(
         transient_retry_enabled: true,
         transient_retries_prompt_total: std::cell::Cell::new(0),
         pending_switch_projection: std::cell::Cell::new(false),
+        switch_projection_unacked: std::cell::Cell::new(false),
         transient_episode_start: std::cell::Cell::new(None),
         status_wake: Default::default(),
         session_info: SessionInfo {
@@ -1431,12 +1432,34 @@ pub(crate) async fn actor_on_row(
     model: &str,
     manager: crate::agent::remote_config::ModelsManager,
 ) -> Arc<SessionActor> {
+    actor_on_row_with_chat_persistence(
+        model,
+        manager,
+        Box::new(xai_chat_state::NullChatPersistence),
+    )
+    .await
+}
+
+/// [`actor_on_row`] over a caller-supplied chat persistence (h1 p7r's failing
+/// strip disk).
+pub(crate) async fn actor_on_row_with_chat_persistence(
+    model: &str,
+    manager: crate::agent::remote_config::ModelsManager,
+    chat_persistence: Box<dyn xai_chat_state::ChatPersistence>,
+) -> Arc<SessionActor> {
     let (gateway_tx, _gateway_rx) =
         tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
     let (persistence_tx, _persistence_rx) =
         tokio::sync::mpsc::unbounded_channel::<crate::session::persistence::PersistenceMsg>();
-    let (mut actor, _event_rx) =
-        create_test_actor_ex(0, 256_000, 85, gateway_tx, persistence_tx).await;
+    let (mut actor, _event_rx) = create_test_actor_with_chat_persistence(
+        0,
+        256_000,
+        85,
+        gateway_tx,
+        persistence_tx,
+        chat_persistence,
+    )
+    .await;
     actor.models_manager = manager;
     let mut cfg = actor
         .chat_state_handle
