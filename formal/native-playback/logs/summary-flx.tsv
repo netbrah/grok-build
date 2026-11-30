@@ -1,0 +1,8 @@
+FL_mut_noClear__W_f1	No error has been found	557076/107992/16
+FL_latch_dsc__W_RawReturn	No error has been found	928366/178662/15
+FL_latch_dsc__W_f1	No error has been found	928366/178662/15
+FL_latch_dsc__W_f6	Error: Invariant W_f6 is violated.	12520/5404/7
+FL_latch_boundary__W_RawReturn	Error: Invariant W_RawReturn is violated.	6843/2935/7
+FL_item__W_RawReturn	No error has been found	623159/120916/16
+FL_latch_big__W_RawReturn	No error has been found	1990686/372388/19
+FL_latch_big__W_f1	Error: Invariant W_f1 is violated.	10191/4231/7

@@ -45,10 +45,11 @@ for site3, r22, flt in itertools.product(["own", "stored", "poststrip", "apex"],
 NPI = ["MB_NoWireStaged", "SelectedOnlyMessages", "ProdInactive", "F2Safe", "NoMixedSend", "NoD2UnderSelected",
        "NoInvalidRaw", "NoInventedId", "NoRawOnInactive", "NoCutoverRefusal",
        "W_NoDemote", "W_NoSelectedRaw", "W_NoReentry", "W_NoFlip", "W_NoCliHist"]
-def np_(tag, mode, cut, hm="split", proj="TRUE", comp="TRUE", mt=4, invs=NPI):
+def np_(tag, mode, cut, hm="split", proj="TRUE", comp="TRUE", mt=4, invs=NPI, side="off"):
     for inv in invs:
         w(f"NP_{tag}__{inv}", [("MODE", f'"{mode}"'), ("CUT", f'"{cut}"'), ("HISTMODEL", f'"{hm}"'),
-          ("INACTIVE_PROJECT", proj), ("COMPACT_DROPS_CLI", comp), ("MaxTurns", mt)], ["TypeOK", inv])
+          ("INACTIVE_PROJECT", proj), ("COMPACT_DROPS_CLI", comp), ("MaxTurns", mt), ("SIDEARM", f'"{side}"')],
+          ["TypeOK", inv])
 for cut in ["leave", "rewrite", "refuse", "demote"]:
     np_(f"perRow_{cut}", "perRow", cut)
     np_(f"perRow_{cut}_whole", "perRow", cut, hm="whole", invs=["F2Safe", "NoMixedSend", "NoD2UnderSelected", "W_NoCliHist"])
@@ -58,5 +59,59 @@ np_("constSelected_leave", "constSelected", "leave", invs=["MB_NoWireStaged", "S
 np_("constInactive_leave", "constInactive", "leave", invs=["MB_NoWireStaged", "SelectedOnlyMessages", "ProdInactive", "F2Safe", "W_NoCliHist"])
 # mutant: the Inactive projection of raw server_tool_use removed (b1c061bf pin)
 np_("perRow_demote_noproject", "perRow", "demote", proj="FALSE", invs=["NoRawOnInactive"])
+
+# side-call arm (EL gate 7b, PR #28; apex ruling 6): r2 = neutral entry, r2live/f8live = live lastMode
+SIDE = ["NoToolSearchOnSideCallWire", "NoSideCallRefusal", "MB_NoWireStaged", "F2Safe",
+        "W_NoSideCall", "W_NoSideWithDisc", "W_NoSelectedSideEntry"]
+for arm in ["r2", "r2live", "f8live", "rawMut"]:
+    np_(f"perRow_demote_side_{arm}", "perRow", "demote", side=arm, invs=SIDE)
+
+# ---- R23Turn (RT): R2-3 per prompt, FILTER as a mid-turn config event (apex ruling 3) ------
+RTI = ["MB_R23", "MB_R22", "NoNormalFlowRefusal", "BoundedRefusal", "Site3Agree", "F2Safe"]
+RTW = ["W_NoRefusal", "W_NoEvent", "W_NoRecovery", "W_NoSelectedSend", "W_NoDemote", "W_NoMultiIter"]
+def rt(tag, site3, r22, fm, dem, invs, d="cfg", mp=3):
+    for inv in invs:
+        body = [("SITE3", f'"{site3}"'), ("R22", f'"{r22}"'), ("FILTERMODE", f'"{fm}"'), ("DEMOTE", dem),
+                ("MaxPrompts", mp), ("MaxIters", 2), ("MaxEvents", 1)]
+        txt = "CONSTANTS\n" + "".join(f"  {k} = {v}\n" for k, v in body) + "INIT Init\nNEXT Next\nINVARIANTS " + inv + "\nCHECK_DEADLOCK FALSE\n"
+        open(f"{d}/RT_{tag}__{inv}.cfg", "w").write(txt)
+for site3, r22, fm in itertools.product(["own", "poststrip", "apex", "storedPost"], ["race", "defect"], ["none", "midturn", "static"]):
+    rt(f"{site3}_{r22}_{fm}", site3, r22, fm, "TRUE", RTI)
+for r22, fm in itertools.product(["race", "defect"], ["none", "midturn"]):
+    rt(f"storedPost_{r22}_{fm}_nodemote", "storedPost", r22, fm, "FALSE", RTI)
+rt("storedPost_defect_midturn", "storedPost", "defect", "midturn", "TRUE", RTW)
+rt("apex_defect_midturn", "apex", "defect", "midturn", "TRUE", ["W_NoRefusal", "W_NoEvent"])
+# kp-u3 pending (brief t4 / t5 -> SEQUENCE 5f): not run until kp-u3 sha; selected by cp into cfg/
+os.makedirs("cfg-pending", exist_ok=True)
+rt("kpu3_t4", "storedPost", "defect", "midturn", "TRUE", ["BoundedRefusal", "W_NoRefusal", "MB_R23"], d="cfg-pending")
+rt("kpu3_t5", "storedPost", "defect", "none", "TRUE", ["Site3Agree", "F2Safe", "MB_R22", "W_NoDemote"], d="cfg-pending")
+rt("kpu3_t5_mut_apex", "apex", "defect", "none", "TRUE", ["Site3Agree"], d="cfg-pending")
+
+# ---- FormLatch (FL): ruling 8 latch d2_sent_since_cut + r9/r10/r13, kp-u4 brief ----------
+FLI = ["NoRawReplayWhileLatched", "LatchClearsOnlyAtCompaction", "ResumeRestoresLatch",
+       "NoFlipExceptAfterCompaction", "NoMixedSend", "F2Safe", "MB_NoWireStaged", "NoSigBreak",
+       "ThinkingContiguous", "NoDropInOpenTurn", "NoRawSentSplit", "F2Test", "F6Test",
+       "NoFlipStrict", "ThinkingContiguousLiteral", "NoOrphanReplay"]
+FLW = ["W_f1", "W_f2", "W_f3", "W_f5", "W_f6", "W_RawReturn", "W_Continue"]
+def fl(tag, fix="latch", mut="none", src="flag", fork="TRUE", dsc="FALSE", orph="FALSE", mt=3, invs=FLI):
+    for inv in invs:
+        w(f"FL_{tag}__{inv}", [("FIX", f'"{fix}"'), ("MUT", f'"{mut}"'), ("LATCHSRC", f'"{src}"'), ("FORK", fork),
+          ("DSC", dsc), ("ORPHAN", orph), ("MaxItems", 2), ("MaxTurns", mt)], [inv])
+fl("latch"); fl("latch", invs=FLW)
+fl("latch_dsc", dsc="TRUE"); fl("latch_dsc", dsc="TRUE", invs=["W_f6"])
+fl("latch_orphan", orph="TRUE"); fl("latch_orphan", orph="TRUE", invs=["W_Orphan"])
+fl("latch_nofork", fork="FALSE")
+fl("latch_boundary", src="boundary")
+fl("demote", fix="demote"); fl("item", fix="item")
+for m in ["noClear", "noSet", "noCut", "clearOnSwitch", "resumeLoses", "freshChild", "unsticky"]:
+    fl(f"mut_{m}", mut=m)
+fl("mut_clearIgnoresPrefix_dsc", mut="clearIgnoresPrefix", dsc="TRUE")
+fl("mut_freshChild_dsc", mut="freshChild", dsc="TRUE")
+fl("latch_big", mt=4, invs=FLI[:13])
+# availability: W_f1 violated = a blocked session reaches Selected again; W_RawReturn violated = a
+# retained D2-sent item is later sent raw
+fl("mut_noClear", mut="noClear", invs=["W_f1"]); fl("latch_dsc", dsc="TRUE", invs=["W_f1", "W_RawReturn"])
+fl("latch_boundary", src="boundary", invs=["W_RawReturn"]); fl("item", fix="item", invs=["W_RawReturn"])
+fl("latch_big", mt=4, invs=["W_RawReturn", "W_f1"])
 
 print(len([f for f in os.listdir("cfg") if f.endswith(".cfg")]), "cfgs")
