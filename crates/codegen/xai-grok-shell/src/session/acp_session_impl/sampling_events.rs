@@ -19,7 +19,7 @@ impl SessionActor {
         self.turn_phases.record_first_token(generation);
     }
 
-    /// Stamp ttfm on the first assistant text; reasoning and tool calls are excluded.
+    /// Stamp ttfm on the first user-visible output (assistant text or narration); reasoning and tool calls are excluded.
     pub(crate) fn record_turn_first_meaningful_output(
         &self,
         request_id: Option<&xai_grok_sampler::RequestId>,
@@ -123,7 +123,21 @@ impl SessionActor {
         // Presence in `turn_stream_drained` means the turn still owns every FIFO event for this request.
         // `None` only means the ordering waiter timed out; queued chunks stay valid until the terminal event or a turn boundary removes the entry.
         // A pending image strip admits only its own strip and terminal events.
-        let closes_backend_tool = matches!(event, SamplingEvent::BackendToolCallCompleted { .. });
+        // `BackendToolCallCompleted` and `ToolSearchCompleted` are the two exempt variants, and they
+        // are admitted unowned UNCONDITIONALLY. The predicate is
+        // a plain `matches!` on the event shape — there is no card-registry lookup anywhere in
+        // `handle_sampling_event` — so a completion from a request this turn never owned is admitted
+        // exactly like one from a request it did own. That is inherited verbatim from the pre-existing
+        // `BackendToolCallCompleted` exemption, whose own precedent test
+        // (`unowned_backend_tool_completion_closes_visible_card`) drives a completion with no prior
+        // start at all: the pager's failure mode is asymmetric, since a dropped close leaves a visible
+        // card spinning forever while a close for a card nobody opened updates an unknown id.
+        let closes_visible_card = matches!(
+            event,
+            SamplingEvent::BackendToolCallCompleted { .. }
+                | SamplingEvent::ToolSearchCompleted { .. }
+        ) || matches!(&event, SamplingEvent::MessagesToolSearchDisplay { item, .. }
+            if item.kind() == xai_grok_sampling_types::tool_search::ToolSearchKind::ToolSearchToolResult);
         let resolves_pending_strip = match &event {
             SamplingEvent::ImagesStripped {
                 stripped_urls,
@@ -146,7 +160,8 @@ impl SessionActor {
         ) {
             self.close_stream_apply_span(event.request_id());
         }
-        if !request_owned && !closes_backend_tool && !resolves_pending_strip {
+        let native_evidence = matches!(&event, SamplingEvent::NativeAttemptEvidence { .. });
+        if !request_owned && !closes_visible_card && !resolves_pending_strip && !native_evidence {
             return;
         }
 
@@ -246,6 +261,26 @@ impl SessionActor {
                         phase: crate::session::events::Phase::StreamingReasoning,
                     });
                     self.send_thought_chunk(text, chunk_index).await;
+                }
+                SamplingChannel::Narration => {
+                    // Not appended to the capture. The capture already recorded these deltas as reasoning
+                    self.record_turn_first_meaningful_output(Some(&request_id));
+
+                    self.emit_event(crate::session::events::Event::PhaseChanged {
+                        phase: crate::session::events::Phase::StreamingText,
+                    });
+                    // A complete block, unlike streaming text deltas: paragraph breaks on both sides keep it
+                    // from gluing onto response text or a sibling narration sharing the message entry
+                    // (markdown rendering collapses the extra blank lines)
+                    self.send_update(
+                        acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                            acp::ContentBlock::Text(acp::TextContent::new(format!(
+                                "\n\n{text}\n\n"
+                            ))),
+                        )),
+                        Some(chunk_index),
+                    )
+                    .await;
                 }
             },
             SamplingEvent::ToolCallDelta {
@@ -478,6 +513,36 @@ impl SessionActor {
                 ))
                 .await;
             }
+            SamplingEvent::NativeAttemptEvidence {
+                request_id,
+                lease,
+                evidence,
+            } => {
+                use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+                if !request_owned {
+                    lease.revoke_view();
+                }
+                let result = tokio::time::timeout(
+                    std::time::Duration::from_secs(6),
+                    self.chat_state_handle.append_native_evidence(
+                        request_id.as_str().to_owned(),
+                        lease.clone(),
+                        evidence,
+                    ),
+                )
+                .await;
+                match result {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(reason)) => {
+                        lease.unavailable(reason);
+                        tracing::warn!(?reason, "passive native evidence was not acknowledged");
+                    }
+                    Err(_) => {
+                        lease.unavailable(NativeUnavailable::Indeterminate);
+                        tracing::warn!("passive native evidence acknowledgement timed out");
+                    }
+                }
+            }
             SamplingEvent::Failed { request_id, error } => {
                 // Persist before releasing the drain waiter / waking the turn.
                 self.apply_pending_image_strip(&request_id).await;
@@ -582,7 +647,130 @@ impl SessionActor {
                 )
                 .await;
             }
+            SamplingEvent::MessagesToolSearchDisplay { request_id, item } => {
+                use xai_grok_sampling_types::tool_search::ToolSearchKind;
+                let Some(call_id) = item.call_id() else {
+                    return;
+                };
+                match item.kind() {
+                    ToolSearchKind::ServerToolUse => {
+                        let Some(query) = item.query() else {
+                            return;
+                        };
+                        self.record_turn_first_token(Some(&request_id));
+                        let (title, kind, mut raw_input) =
+                            tool_search_display(query, item.limit().unwrap_or(0));
+                        if item.limit().is_none() {
+                            raw_input.as_object_mut().unwrap().remove("limit");
+                        }
+                        self.send_update(
+                            acp::SessionUpdate::ToolCall(
+                                acp::ToolCall::new(acp::ToolCallId::new(Arc::from(call_id)), title)
+                                    .kind(kind)
+                                    .status(acp::ToolCallStatus::InProgress)
+                                    .content(vec![])
+                                    .locations(vec![])
+                                    .raw_input(Some(raw_input))
+                                    .meta(
+                                        serde_json::json!({"tool_search": true})
+                                            .as_object()
+                                            .cloned(),
+                                    ),
+                            ),
+                            None,
+                        )
+                        .await;
+                    }
+                    ToolSearchKind::ToolSearchToolResult => {
+                        let snapshot = self.tool_metadata_snapshot.lock().unwrap().clone();
+                        let result = messages_search_results(&item, &snapshot);
+                        let status = if result.is_some() {
+                            acp::ToolCallStatus::Completed
+                        } else {
+                            acp::ToolCallStatus::Failed
+                        };
+                        let raw_output = result.unwrap_or_else(
+                            || serde_json::json!({"result_count": 0, "status": "error"}),
+                        );
+                        self.send_tool_search_close(call_id, status, raw_output)
+                            .await;
+                    }
+                    ToolSearchKind::Call | ToolSearchKind::Output => {}
+                }
+            }
+            // ── Client-executed tool discovery ─────────────────────
+            // The model asked for tool definitions and the client runs the search, so the call is
+            // real output on this stream; it opens a card exactly where a backend call start would.
+            SamplingEvent::ToolSearchCallReceived {
+                request_id,
+                call_id,
+                query,
+                limit,
+            } => {
+                self.record_turn_first_token(Some(&request_id));
+                let (title, kind, raw_input) = tool_search_display(&query, limit);
+                let meta = serde_json::json!({"tool_search": true})
+                    .as_object()
+                    .cloned();
+                self.send_update(
+                    acp::SessionUpdate::ToolCall(
+                        acp::ToolCall::new(
+                            acp::ToolCallId::new(Arc::from(call_id.as_str())),
+                            title,
+                        )
+                        .kind(kind)
+                        .status(acp::ToolCallStatus::InProgress)
+                        .content(vec![])
+                        .locations(vec![])
+                        .raw_input(Some(raw_input))
+                        .meta(meta),
+                    ),
+                    None,
+                )
+                .await;
+            }
+            // Closes the card the search call opened, keyed on the same `call_id`. It rides the
+            // unconditional `closes_visible_card` exemption above rather than the ownership gate,
+            // because a dropped close leaves a visible card spinning forever in the pager.
+            SamplingEvent::ToolSearchCompleted {
+                call_id,
+                result_count,
+                status: search_status,
+                ..
+            } => {
+                let status = tool_search_call_status(search_status);
+                // A terminal the IR cannot name gets no `status` key at all. The claim is scoped to
+                // the corpus the IR measured (235 parsed documents): no captured `tool_search_*` item
+                // there carries a `status` the IR cannot name, and `"status": null` measures at 0
+                // occurrences, so the key is omitted rather than nulled or invented. `result_count`
+                // rides either way; the ACP status carries the decision. See
+                // `tool_search_status_word` for the full verdict.
+                let raw_output = match tool_search_status_word(search_status) {
+                    Some(word) => serde_json::json!({"result_count": result_count, "status": word}),
+                    None => serde_json::json!({"result_count": result_count}),
+                };
+                self.send_tool_search_close(&call_id, status, raw_output)
+                    .await;
+            }
         }
+    }
+
+    pub(super) async fn send_tool_search_close(
+        &self,
+        call_id: &str,
+        status: acp::ToolCallStatus,
+        raw_output: serde_json::Value,
+    ) {
+        self.send_update(
+            acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
+                acp::ToolCallId::new(Arc::from(call_id)),
+                acp::ToolCallUpdateFields::new()
+                    .status(Some(status))
+                    .raw_output(Some(raw_output)),
+            )),
+            None,
+        )
+        .await;
     }
 }
 

@@ -34,6 +34,30 @@ fn create_test_notification() -> acp::SessionNotification {
 fn create_test_plan_state() -> TodoState {
     TodoState::default()
 }
+#[test]
+fn bounded_chat_history_read_rejects_byte_and_item_overflow() {
+    let temp_dir = TempDir::new().unwrap();
+    let path = temp_dir.path().join(crate::session::storage::CHAT_HISTORY_FILE);
+    let line = serde_json::to_string(&ConversationItem::user("bounded")).unwrap();
+    std::fs::write(&path, format!("{line}\n{line}\n")).unwrap();
+    let adapter = JsonlStorageAdapter::with_explicit_session_dir(
+        temp_dir.path().to_path_buf(),
+    );
+    assert!(
+            adapter
+                .load_chat_history_bounded_from_dir(temp_dir.path(), line.len(), 10)
+                .unwrap_err()
+                .to_string()
+                .contains("byte")
+        );
+    assert!(
+            adapter
+                .load_chat_history_bounded_from_dir(temp_dir.path(), 1_024, 1)
+                .unwrap_err()
+                .to_string()
+                .contains("item")
+        );
+}
 #[tokio::test]
 async fn write_compaction_segment_numbers_and_indexes_resume_safely() {
     use crate::extensions::notification::CompactionSegmentFile;
@@ -72,8 +96,9 @@ async fn write_compaction_segment_numbers_and_indexes_resume_safely() {
     assert_eq!(index.lines().filter(|l| l.contains("segment_")).count(), 3);
 }
 #[tokio::test]
-async fn update_current_model_persists_leaves_and_clears_reasoning_effort() {
+async fn update_current_model_persists_leaves_and_clears_effort_and_window() {
     use xai_grok_sampling_types::ReasoningEffort;
+    let window = std::num::NonZeroU64::new(500_000);
     let temp_dir = TempDir::new().unwrap();
     let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
     let info = create_test_info();
@@ -85,28 +110,66 @@ async fn update_current_model_persists_leaves_and_clears_reasoning_effort() {
             &model,
             None,
             Some(Some(ReasoningEffort::High)),
+            Some(window),
         )
         .await
         .unwrap();
-    assert_eq!(
-            adapter.read_summary_sync(&info).unwrap().reasoning_effort,
-            Some(ReasoningEffort::High),
-        );
+    let summary = adapter.read_summary_sync(&info).unwrap();
+    assert_eq!(summary.reasoning_effort, Some(ReasoningEffort::High));
+    assert_eq!(summary.context_window, window);
     adapter.update_current_model(&info, &model).await.unwrap();
+    let summary = adapter.read_summary_sync(&info).unwrap();
     assert_eq!(
-            adapter.read_summary_sync(&info).unwrap().reasoning_effort,
+            summary.reasoning_effort,
             Some(ReasoningEffort::High),
             "model-only update must not wipe the persisted effort",
         );
+    assert_eq!(
+            summary.context_window, window,
+            "model-only update must not wipe the persisted window selection",
+        );
     adapter
-        .update_current_model_and_agent(&info, &model, None, Some(None))
+        .update_current_model_and_agent(&info, &model, None, Some(None), Some(None))
         .await
         .unwrap();
-    assert_eq!(
-            adapter.read_summary_sync(&info).unwrap().reasoning_effort,
-            None,
-        );
+    let summary = adapter.read_summary_sync(&info).unwrap();
+    assert_eq!(summary.reasoning_effort, None);
+    assert_eq!(summary.context_window, None);
 }
+#[tokio::test]
+async fn function_call_namespace_survives_real_jsonl_resume_and_replay() {
+    use xai_grok_sampling_types::{ConversationRequest, response_to_conversation_items, rs};
+    let temp_dir = TempDir::new().unwrap();
+    let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
+    let info = create_test_info();
+    adapter.init_session(&info, default_model_id()).await.unwrap();
+    let function = serde_json::json!({
+        "type": "function_call", "call_id": "call_namespace", "name": "deploy",
+        "arguments": "{}", "namespace": "ops"
+    });
+    let response: rs::Response = serde_json::from_value(serde_json::json!({
+        "id": "resp_namespace", "created_at": 0, "model": "gpt-5.6-sol",
+        "object": "response", "status": "completed", "output": [function.clone()]
+    })).unwrap();
+    let mut items = response_to_conversation_items(response).unwrap();
+    items.push(ConversationItem::tool_result("call_namespace", "ok"));
+    for item in &items {
+        adapter.append_chat_message(&info, item).await.unwrap();
+    }
+    let path = adapter.session_dir(&info).join(crate::session::storage::CHAT_HISTORY_FILE);
+    let before = std::fs::read(&path).unwrap();
+    let assistant: serde_json::Value = serde_json::from_slice(before.split(|byte| *byte == b'\n').next().unwrap()).unwrap();
+    assert_eq!(assistant["tool_calls"][0]["namespace"], "ops");
+    let loaded = adapter.load_session_without_updates(&info).await.unwrap();
+    let request = ConversationRequest::from_items(loaded.chat_history);
+    let encoded: rs::CreateResponse = (&request).into();
+    let body = serde_json::to_value(encoded).unwrap();
+    let replay = body["input"].as_array().unwrap().iter()
+        .find(|item| item["type"] == "function_call").unwrap();
+    assert_eq!(replay, &function);
+    assert_eq!(std::fs::read(path).unwrap(), before);
+}
+
 #[tokio::test]
 async fn test_jsonl_round_trip() {
     let temp_dir = TempDir::new().unwrap();
@@ -164,8 +227,8 @@ async fn load_rebuilds_chat_history_from_updates() {
     assert_eq!(std::fs::metadata(&chat_path).map(|m| m.len()).unwrap_or(0), 0);
     let loaded = adapter.load_session(&info).await.unwrap();
     assert_eq!(loaded.chat_history.len(), 2, "one user + one agent conversation item");
-    assert!(matches!(loaded.chat_history[0], ConversationItem::User(_)));
-    assert!(matches!(loaded.chat_history[1], ConversationItem::Assistant(_)));
+    assert!(matches!(loaded.chat_history.first(), Some(ConversationItem::User(_))));
+    assert!(matches!(loaded.chat_history.get(1), Some(ConversationItem::Assistant(_))));
     let persisted = std::fs::read_to_string(&chat_path).unwrap();
     assert!(
             persisted.contains("ping") && persisted.contains("pong"),
@@ -204,14 +267,19 @@ async fn workflow_run_manifest_round_trips_and_clear_tombstone_wins() {
     adapter.write_workflow_run_state(&info, &manifest).await.unwrap();
     let loaded = adapter.load_session_without_updates(&info).await.unwrap();
     assert_eq!(loaded.workflow_runs.len(), 1);
-    assert_eq!(loaded.workflow_runs[0].script, "complete(\"ok\");");
-    assert_eq!(loaded.workflow_runs[0].args, serde_json::json!({"objective": "ship"}));
-    assert_eq!(loaded.workflow_runs[0].effort, None);
+    let Some(run) = loaded.workflow_runs.first() else {
+        panic!("expected a workflow run: {:?}", loaded.workflow_runs);
+    };
+    assert_eq!(run.script, "complete(\"ok\");");
+    assert_eq!(run.args, serde_json::json!({"objective": "ship"}));
+    assert_eq!(run.effort, None);
     let effort_path = run_dir.join("effort");
     std::fs::write(&effort_path, "high").unwrap();
     let loaded_with_effort = adapter.load_session_without_updates(&info).await.unwrap();
-    assert_eq!(loaded_with_effort.workflow_runs[0].effort,
-            Some(xai_grok_sampling_types::ReasoningEffort::High));
+    assert_eq!(
+            loaded_with_effort.workflow_runs.first().and_then(|r| r.effort),
+            Some(xai_grok_sampling_types::ReasoningEffort::High)
+        );
     for invalid in ["XHIGH", "turbo"] {
         std::fs::write(&effort_path, invalid).unwrap();
         assert!(
@@ -247,7 +315,10 @@ async fn workflow_run_manifest_round_trips_and_clear_tombstone_wins() {
     adapter.write_workflow_run_state(&info, &legacy).await.unwrap();
     let loaded_v2 = adapter.load_session_without_updates(&info).await.unwrap();
     assert_eq!(loaded_v2.workflow_runs.len(), 1);
-    assert_eq!(loaded_v2.workflow_runs[0].manifest.version, 2);
+    assert_eq!(
+            loaded_v2.workflow_runs.first().map(|r| r.manifest.version),
+            Some(2)
+        );
     adapter.delete_workflow_run_state(&info, "wf_restore").await.unwrap();
     adapter.write_workflow_run_state(&info, &manifest).await.unwrap();
     assert!(run_dir.join("cleared").is_file());
@@ -347,7 +418,7 @@ async fn merge_rewind_points_from_persists_merged_set() {
     adapter.merge_rewind_points_from(&info, 1).await.unwrap();
     let after = adapter.load_rewind_points(&info).await.unwrap();
     assert_eq!(after.len(), 1);
-    assert_eq!(after[0].prompt_index, 0);
+    assert_eq!(after.first().map(|p| p.prompt_index), Some(0));
 }
 /// A malformed on-disk line makes the STRICT merge read abort BEFORE writing, leaving `rewind_points.jsonl` untouched (never drop the line).
 #[tokio::test]
@@ -389,7 +460,9 @@ async fn merge_rewind_points_from_round_trips_file_snapshots() {
     adapter.merge_rewind_points_from(&info, 1).await.unwrap();
     let after = adapter.load_rewind_points(&info).await.unwrap();
     assert_eq!(after.len(), 1);
-    let m0 = &after[0];
+    let Some(m0) = after.first() else {
+        panic!("expected merged rewind point: {after:?}");
+    };
     assert_eq!(m0.prompt_index, 0);
     assert_eq!(
             m0.get_snapshot_by_rel(&RelPathBuf::new("a.rs").unwrap())
@@ -522,15 +595,18 @@ async fn test_xai_session_update_round_trip() {
             2,
             "Should have 2 updates (1 xAI + 1 ACP)"
         );
-    match &loaded.updates[0] {
+    let Some(update) = loaded.updates.first() else {
+        panic!("expected an update: {:?}", loaded.updates);
+    };
+    match update {
         SessionUpdate::Xai(notification) => {
             assert_eq!(notification.session_id.0.as_ref(), "test-session-123");
             match &notification.update {
                 XaiSessionUpdateType::DiffReview { content } => {
                     assert_eq!(content.len(), 1);
                     assert_eq!(
-                            content[0].diff.path,
-                            std::path::PathBuf::from("/test/file.rs")
+                            content.first().map(|c| c.diff.path.as_path()),
+                            Some(std::path::Path::new("/test/file.rs"))
                         );
                 }
                 _ => {
@@ -540,7 +616,10 @@ async fn test_xai_session_update_round_trip() {
         }
         _ => panic!("Expected xAI update as first item"),
     }
-    match &loaded.updates[1] {
+    let Some(update) = loaded.updates.get(1) else {
+        panic!("expected a second update: {:?}", loaded.updates);
+    };
+    match update {
         SessionUpdate::Acp(_) => {}
         _ => panic!("Expected ACP update as second item"),
     }
@@ -599,7 +678,10 @@ async fn test_subagent_notifications_round_trip() {
     adapter.append_update(&info, &SessionUpdate::Xai(Box::new(finished))).await.unwrap();
     let loaded = adapter.load_session(&info).await.unwrap();
     assert_eq!(loaded.updates.len(), 2);
-    match &loaded.updates[0] {
+    let Some(update) = loaded.updates.first() else {
+        panic!("expected an update: {:?}", loaded.updates);
+    };
+    match update {
         SessionUpdate::Xai(notification) => {
             match &notification.update {
                 XaiSessionUpdateType::SubagentSpawned {
@@ -619,7 +701,10 @@ async fn test_subagent_notifications_round_trip() {
         }
         other => panic!("Expected Xai update, got {other:?}"),
     }
-    match &loaded.updates[1] {
+    let Some(update) = loaded.updates.get(1) else {
+        panic!("expected a second update: {:?}", loaded.updates);
+    };
+    match update {
         SessionUpdate::Xai(notification) => {
             match &notification.update {
                 XaiSessionUpdateType::SubagentFinished {
@@ -655,17 +740,45 @@ async fn test_subagent_notifications_round_trip() {
             "Expected 2 JSONL lines (spawned + finished), got {}",
             lines.len()
         );
-    let spawned_json: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
-    assert_eq!(spawned_json["method"], "_x.ai/session/update");
-    let spawned_update = &spawned_json["params"]["update"];
-    assert_eq!(spawned_update["sessionUpdate"], "subagent_spawned");
-    assert_eq!(spawned_update["subagent_id"], "child-001");
-    let finished_json: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
-    assert_eq!(finished_json["method"], "_x.ai/session/update");
-    let finished_update = &finished_json["params"]["update"];
-    assert_eq!(finished_update["sessionUpdate"], "subagent_finished");
-    assert_eq!(finished_update["tool_calls"], 5);
-    assert_eq!(finished_update["duration_ms"], 12345);
+    let [spawned_line, finished_line] = lines.as_slice() else {
+        panic!("expected two JSONL lines: {lines:?}");
+    };
+    let spawned_json: serde_json::Value = serde_json::from_str(spawned_line).unwrap();
+    assert_eq!(spawned_json.get("method").and_then(|v| v.as_str()), Some("_x.ai/session/update"));
+    let spawned_update = spawned_json.get("params").and_then(|p| p.get("update"));
+    assert_eq!(
+            spawned_update
+                .and_then(|u| u.get("sessionUpdate"))
+                .and_then(|v| v.as_str()),
+            Some("subagent_spawned")
+        );
+    assert_eq!(
+            spawned_update
+                .and_then(|u| u.get("subagent_id"))
+                .and_then(|v| v.as_str()),
+            Some("child-001")
+        );
+    let finished_json: serde_json::Value = serde_json::from_str(finished_line).unwrap();
+    assert_eq!(finished_json.get("method").and_then(|v| v.as_str()), Some("_x.ai/session/update"));
+    let finished_update = finished_json.get("params").and_then(|p| p.get("update"));
+    assert_eq!(
+            finished_update
+                .and_then(|u| u.get("sessionUpdate"))
+                .and_then(|v| v.as_str()),
+            Some("subagent_finished")
+        );
+    assert_eq!(
+            finished_update
+                .and_then(|u| u.get("tool_calls"))
+                .and_then(|v| v.as_u64()),
+            Some(5)
+        );
+    assert_eq!(
+            finished_update
+                .and_then(|u| u.get("duration_ms"))
+                .and_then(|v| v.as_u64()),
+            Some(12345)
+        );
 }
 #[tokio::test]
 async fn test_subagent_spawned_resumed_roundtrip() {
@@ -702,7 +815,10 @@ async fn test_subagent_spawned_resumed_roundtrip() {
     adapter.append_update(&info, &SessionUpdate::Xai(Box::new(spawned))).await.unwrap();
     let loaded = adapter.load_session(&info).await.unwrap();
     assert_eq!(loaded.updates.len(), 1);
-    match &loaded.updates[0] {
+    let Some(update) = loaded.updates.first() else {
+        panic!("expected an update: {:?}", loaded.updates);
+    };
+    match update {
         SessionUpdate::Xai(notification) => {
             match &notification.update {
                 XaiSessionUpdateType::SubagentSpawned {
@@ -777,8 +893,8 @@ async fn test_load_prompts_only() {
         .unwrap();
     let prompts = adapter.load_prompts_only(&info).await.unwrap();
     assert_eq!(prompts.len(), 2);
-    assert_eq!(prompts[0], "First user prompt");
-    assert_eq!(prompts[1], "Second user prompt");
+    assert_eq!(prompts.first().map(String::as_str), Some("First user prompt"));
+    assert_eq!(prompts.get(1).map(String::as_str), Some("Second user prompt"));
 }
 #[tokio::test]
 async fn test_load_prompts_only_empty_session() {
@@ -846,7 +962,7 @@ async fn test_load_prompts_only_merges_multi_chunk_prompt() {
             1,
             "expected 1 merged prompt, got: {prompts:?}"
         );
-    assert_eq!(prompts[0], "Hello world");
+    assert_eq!(prompts.first().map(String::as_str), Some("Hello world"));
 }
 /// `RewindMarker` updates must truncate dead-branch prompts so only the current timeline's prompts are returned.
 #[tokio::test]
@@ -1057,10 +1173,10 @@ async fn test_load_prompts_only_large_session() {
             TURNS,
             "should extract exactly one merged prompt per turn"
         );
-    assert_eq!(prompts[0], "turn 0 part1 part2");
+    assert_eq!(prompts.first().map(String::as_str), Some("turn 0 part1 part2"));
     assert_eq!(
-            prompts[TURNS - 1],
-            format!("turn {} part1 part2", TURNS - 1)
+            prompts.get(TURNS - 1).cloned(),
+            Some(format!("turn {} part1 part2", TURNS - 1))
         );
 }
 #[tokio::test]
@@ -1106,10 +1222,12 @@ async fn test_append_feedback_creates_file_and_persists() {
     let feedback_path = adapter.feedback_file(&info);
     let content = tokio::fs::read_to_string(&feedback_path).await.unwrap();
     let lines: Vec<&str> = content.lines().collect();
-    assert_eq!(lines.len(), 2, "Expected 2 JSONL lines");
-    let parsed0: LocalFeedbackEntry = serde_json::from_str(lines[0]).unwrap();
+    let [line0, line1] = lines.as_slice() else {
+        panic!("expected 2 JSONL lines: {lines:?}");
+    };
+    let parsed0: LocalFeedbackEntry = serde_json::from_str(line0).unwrap();
     assert!(matches!(parsed0, LocalFeedbackEntry::UserFeedback(_)));
-    let parsed1: LocalFeedbackEntry = serde_json::from_str(lines[1]).unwrap();
+    let parsed1: LocalFeedbackEntry = serde_json::from_str(line1).unwrap();
     let LocalFeedbackEntry::UserFeedback(ref uf) = parsed1;
     assert!(uf.dismissed);
     assert!(uf.submission.is_none());
@@ -1222,9 +1340,10 @@ fn write_test_summary(
         generated_title: None,
         title_is_manual: false,
         worktree_label: None,
-        agent_name: None,
+        agent: Default::default(),
         sandbox_profile: None,
         reasoning_effort: None,
+        context_window: None,
         last_turn_summary: None,
         last_turn_summary_prompt_id: None,
         last_recap: None,
@@ -1266,7 +1385,7 @@ fn scan_session_dirs_filters_by_cwd() {
     let adapter = JsonlStorageAdapter::with_root(tmp.path().to_path_buf());
     let a_dirs = adapter.scan_session_dirs(Some("/home/user/project-a")).unwrap();
     assert_eq!(a_dirs.len(), 1);
-    assert!(a_dirs[0].ends_with("s1"));
+    assert!(a_dirs.first().is_some_and(|d| d.ends_with("s1")));
     let all_dirs = adapter.scan_session_dirs(None).unwrap();
     assert_eq!(all_dirs.len(), 2);
 }
@@ -1282,7 +1401,7 @@ fn scan_session_dirs_skips_non_directory_entries() {
     let adapter = JsonlStorageAdapter::with_root(tmp.path().to_path_buf());
     let dirs = adapter.scan_session_dirs(None).unwrap();
     assert_eq!(dirs.len(), 1);
-    assert!(dirs[0].ends_with("real-session"));
+    assert!(dirs.first().is_some_and(|d| d.ends_with("real-session")));
 }
 #[test]
 fn scan_session_dirs_continues_when_a_cwd_bucket_is_gone() {
@@ -1296,7 +1415,7 @@ fn scan_session_dirs_continues_when_a_cwd_bucket_is_gone() {
     let adapter = JsonlStorageAdapter::with_root(tmp.path().to_path_buf());
     let dirs = adapter.scan_session_dirs(None).unwrap();
     assert_eq!(dirs.len(), 1);
-    assert!(dirs[0].ends_with("s1"));
+    assert!(dirs.first().is_some_and(|d| d.ends_with("s1")));
 }
 #[tokio::test]
 async fn list_sessions_recent_returns_most_recent_by_mtime() {
@@ -1314,8 +1433,8 @@ async fn list_sessions_recent_returns_most_recent_by_mtime() {
     let adapter = JsonlStorageAdapter::with_root(tmp.path().to_path_buf());
     let recent = adapter.list_sessions_recent(2).await.unwrap();
     assert_eq!(recent.len(), 2, "should return at most `limit` sessions");
-    assert_eq!(recent[0].info.id, acp::SessionId::new("new"));
-    assert_eq!(recent[1].info.id, acp::SessionId::new("mid"));
+    assert_eq!(recent.first().map(|s| &s.info.id), Some(&acp::SessionId::new("new")));
+    assert_eq!(recent.get(1).map(|s| &s.info.id), Some(&acp::SessionId::new("mid")));
 }
 #[tokio::test]
 async fn list_sessions_recent_excludes_hidden_sessions() {
@@ -1336,7 +1455,7 @@ async fn list_sessions_recent_excludes_hidden_sessions() {
     let adapter = JsonlStorageAdapter::with_root(tmp.path().to_path_buf());
     let recent = adapter.list_sessions_recent(100).await.unwrap();
     assert_eq!(recent.len(), 1);
-    assert_eq!(recent[0].info.id, acp::SessionId::new("visible"));
+    assert_eq!(recent.first().map(|s| &s.info.id), Some(&acp::SessionId::new("visible")));
 }
 #[tokio::test]
 async fn list_sessions_recent_excludes_unused_optimistic_husks() {
@@ -1355,7 +1474,7 @@ async fn list_sessions_recent_excludes_unused_optimistic_husks() {
     let adapter = JsonlStorageAdapter::with_root(tmp.path().to_path_buf());
     let recent = adapter.list_sessions_recent(100).await.unwrap();
     assert_eq!(recent.len(), 1);
-    assert_eq!(recent[0].info.id, acp::SessionId::new("real"));
+    assert_eq!(recent.first().map(|s| &s.info.id), Some(&acp::SessionId::new("real")));
 }
 #[tokio::test]
 async fn list_sessions_recent_skips_headless_without_shorting_the_page() {
@@ -1372,8 +1491,11 @@ async fn list_sessions_recent_skips_headless_without_shorting_the_page() {
         .into_iter()
         .enumerate()
     {
-        let dir = write_test_summary(tmp.path(), &cwd, id, times[i], None, None, kind);
-        set_mtime(&dir.join("summary.json"), times[i]);
+        let Some(ts) = times.get(i).copied() else {
+            continue;
+        };
+        let dir = write_test_summary(tmp.path(), &cwd, id, ts, None, None, kind);
+        set_mtime(&dir.join("summary.json"), ts);
     }
     let adapter = JsonlStorageAdapter::with_root(tmp.path().to_path_buf());
     let recent = adapter.list_sessions_recent(2).await.unwrap();
@@ -1438,8 +1560,8 @@ async fn list_sessions_sorts_by_last_active_at_over_updated_at() {
     let adapter = JsonlStorageAdapter::with_root(tmp.path().to_path_buf());
     let listed = adapter.list_sessions(Some(cwd_path)).await.unwrap();
     assert_eq!(listed.len(), 2);
-    assert_eq!(listed[0].info.id, acp::SessionId::new("recent_activity"));
-    assert_eq!(listed[1].info.id, acp::SessionId::new("stale_activity"));
+    assert_eq!(listed.first().map(|s| &s.info.id), Some(&acp::SessionId::new("recent_activity")));
+    assert_eq!(listed.get(1).map(|s| &s.info.id), Some(&acp::SessionId::new("stale_activity")));
 }
 #[tokio::test]
 async fn list_sessions_recent_sorts_by_updated_at() {
@@ -1453,8 +1575,8 @@ async fn list_sessions_recent_sorts_by_updated_at() {
     let adapter = JsonlStorageAdapter::with_root(tmp.path().to_path_buf());
     let recent = adapter.list_sessions_recent(10).await.unwrap();
     assert_eq!(recent.len(), 2);
-    assert_eq!(recent[0].info.id, acp::SessionId::new("b-new"));
-    assert_eq!(recent[1].info.id, acp::SessionId::new("a-old"));
+    assert_eq!(recent.first().map(|s| &s.info.id), Some(&acp::SessionId::new("b-new")));
+    assert_eq!(recent.get(1).map(|s| &s.info.id), Some(&acp::SessionId::new("a-old")));
 }
 #[tokio::test]
 async fn list_sessions_recent_spans_multiple_workspaces() {
@@ -1475,8 +1597,8 @@ async fn list_sessions_recent_spans_multiple_workspaces() {
     let adapter = JsonlStorageAdapter::with_root(tmp.path().to_path_buf());
     let recent = adapter.list_sessions_recent(10).await.unwrap();
     assert_eq!(recent.len(), 2);
-    assert_eq!(recent[0].info.id, acp::SessionId::new("b1"));
-    assert_eq!(recent[1].info.id, acp::SessionId::new("a1"));
+    assert_eq!(recent.first().map(|s| &s.info.id), Some(&acp::SessionId::new("b1")));
+    assert_eq!(recent.get(1).map(|s| &s.info.id), Some(&acp::SessionId::new("a1")));
 }
 #[tokio::test]
 async fn list_sessions_recent_skips_corrupt_summary() {
@@ -1490,7 +1612,7 @@ async fn list_sessions_recent_skips_corrupt_summary() {
     let adapter = JsonlStorageAdapter::with_root(tmp.path().to_path_buf());
     let recent = adapter.list_sessions_recent(10).await.unwrap();
     assert_eq!(recent.len(), 1);
-    assert_eq!(recent[0].info.id, acp::SessionId::new("good"));
+    assert_eq!(recent.first().map(|s| &s.info.id), Some(&acp::SessionId::new("good")));
 }
 fn set_mtime(path: &std::path::Path, time: chrono::DateTime<chrono::Utc>) {
     use std::time::{Duration, UNIX_EPOCH};
@@ -1541,9 +1663,9 @@ fn strip_invalid_images_valid_data_uri_passes() {
             ContentPart::Image { url: url.into() },
         ])];
     assert_eq!(strip_invalid_images(&mut items), 0);
-    assert!(matches!(&items[0], ConversationItem::User(u) if u.content.len() == 2));
-    assert!(matches!(&items[0], ConversationItem::User(u)
-            if matches!(&u.content[1], ContentPart::Image { .. })));
+    assert!(matches!(items.first(), Some(ConversationItem::User(u)) if u.content.len() == 2));
+    assert!(matches!(items.first(), Some(ConversationItem::User(u))
+            if matches!(u.content.get(1), Some(ContentPart::Image { .. }))));
 }
 #[test]
 fn strip_invalid_images_corrupt_base64_stripped() {
@@ -1555,10 +1677,10 @@ fn strip_invalid_images_corrupt_base64_stripped() {
             ContentPart::Image { url: url.into() },
         ])];
     assert_eq!(strip_invalid_images(&mut items), 1);
-    if let ConversationItem::User(u) = &items[0] {
+    if let Some(ConversationItem::User(u)) = items.first() {
         assert_eq!(u.content.len(), 2);
         assert!(
-                matches!(&u.content[1], ContentPart::Text { text } if text.contains("invalid data"))
+                matches!(u.content.get(1), Some(ContentPart::Text { text }) if text.contains("invalid data"))
             );
     } else {
         panic!("expected User");
@@ -1572,8 +1694,8 @@ fn strip_invalid_images_malformed_data_uri_no_base64_marker() {
         ])];
     assert_eq!(strip_invalid_images(&mut items), 1);
     assert!(matches!(
-            &items[0],
-            ConversationItem::User(u) if matches!(&u.content[0], ContentPart::Text { .. })
+            items.first(),
+            Some(ConversationItem::User(u)) if matches!(u.content.first(), Some(ContentPart::Text { .. }))
         ));
 }
 #[test]
@@ -1594,8 +1716,8 @@ fn strip_invalid_images_http_url_untouched() {
         ])];
     assert_eq!(strip_invalid_images(&mut items), 0);
     assert!(matches!(
-            &items[0],
-            ConversationItem::User(u) if matches!(&u.content[0], ContentPart::Image { url: u } if u.as_ref() == "https://example.com/photo.jpg")
+            items.first(),
+            Some(ConversationItem::User(u)) if matches!(u.content.first(), Some(ContentPart::Image { url }) if url.as_ref() == "https://example.com/photo.jpg")
         ));
 }
 #[test]
@@ -1629,19 +1751,19 @@ fn strip_invalid_images_mixed_valid_and_invalid() {
             },
         ])];
     assert_eq!(strip_invalid_images(&mut items), 1);
-    if let ConversationItem::User(u) = &items[0] {
+    if let Some(ConversationItem::User(u)) = items.first() {
         assert_eq!(u.content.len(), 4);
         assert!(
-                matches!(&u.content[0], ContentPart::Text { text } if text.as_ref() == "check these")
+                matches!(u.content.first(), Some(ContentPart::Text { text }) if text.as_ref() == "check these")
             );
         assert!(
-                matches!(&u.content[1], ContentPart::Image { url } if url.as_ref() == valid_url.as_str())
+                matches!(u.content.get(1), Some(ContentPart::Image { url }) if url.as_ref() == valid_url.as_str())
             );
         assert!(
-                matches!(&u.content[2], ContentPart::Text { text } if text.contains("invalid data"))
+                matches!(u.content.get(2), Some(ContentPart::Text { text }) if text.contains("invalid data"))
             );
         assert!(
-                matches!(&u.content[3], ContentPart::Image { url } if url.as_ref() == "https://example.com/img.png")
+                matches!(u.content.get(3), Some(ContentPart::Image { url }) if url.as_ref() == "https://example.com/img.png")
             );
     } else {
         panic!("expected User");
@@ -1680,12 +1802,12 @@ fn strip_invalid_images_heals_tool_result_images() {
             ],
         )];
     assert_eq!(strip_invalid_images(&mut items), 1);
-    let ConversationItem::ToolResult(t) = &items[0] else {
+    let Some(ConversationItem::ToolResult(t)) = items.first() else {
         panic!("expected ToolResult");
     };
     assert_eq!(t.images.len(), 1, "only the invalid image is removed");
     assert!(
-            matches!(&t.images[0], ContentPart::Image { url } if url.as_ref() == good_url.as_str())
+            matches!(t.images.first(), Some(ContentPart::Image { url }) if url.as_ref() == good_url.as_str())
         );
 }
 #[test]
@@ -1711,8 +1833,8 @@ fn strip_invalid_images_case_insensitive_base64_marker() {
         ])];
     assert_eq!(strip_invalid_images(&mut items), 0);
     assert!(matches!(
-            &items[0],
-            ConversationItem::User(u) if matches!(&u.content[0], ContentPart::Image { .. })
+            items.first(),
+            Some(ConversationItem::User(u)) if matches!(u.content.first(), Some(ContentPart::Image { .. }))
         ));
 }
 /// Regression: a truncated JPEG persisted into history must be stripped at load so resuming recovers.
@@ -1729,9 +1851,9 @@ fn strip_invalid_images_truncated_jpeg_stripped() {
         ])];
     assert_eq!(strip_invalid_images(&mut items), 1);
     assert!(matches!(
-            &items[0],
-            ConversationItem::User(u)
-                if matches!(&u.content[1], ContentPart::Text { text } if text.contains("invalid data"))
+            items.first(),
+            Some(ConversationItem::User(u))
+                if matches!(u.content.get(1), Some(ContentPart::Text { text }) if text.contains("invalid data"))
         ));
 }
 #[test]
@@ -1799,16 +1921,23 @@ fn read_chat_history_upgrades_legacy_singular_reasoning_to_sibling() {
             5,
             "system + user + backend_tool_call + reconstructed reasoning + assistant"
         );
-    match &items[3] {
+    let Some(item) = items.get(3) else {
+        panic!("expected item 3: {items:?}");
+    };
+    match item {
         ConversationItem::Reasoning(r) => {
-            assert_eq!(r.id, "rs_legacy");
+            assert_eq!(r.id.as_deref(), Some("rs_legacy"));
             assert_eq!(r.encrypted_content.as_deref(), Some("enc-blob"));
-            let xai_grok_sampling_types::rs::SummaryPart::SummaryText(s) = &r.summary[0];
+            let Some(xai_grok_sampling_types::rs::SummaryPart::SummaryText(s)) = r
+                .summary
+                .first() else {
+                panic!("expected summary text: {:?}", r.summary);
+            };
             assert_eq!(s.text, "the results are about cats");
         }
         other => panic!("expected reconstructed Reasoning at index 3, got {other:?}"),
     }
-    assert!(matches!(items[4], ConversationItem::Assistant(_)));
+    assert!(matches!(items.get(4), Some(ConversationItem::Assistant(_))));
 }
 /// The `raw_output`-era shape: `raw_output: Vec<OutputItem>` on the assistant.
 /// N parallel `tco_*` reasoning blobs survive as N sibling items, in emission order, interleaved with backend tool calls.
@@ -1831,6 +1960,9 @@ fn read_chat_history_upgrades_raw_output_parallel_tco_reasoning() {
             ConversationItem::ToolResult(_) => "tool_result",
             ConversationItem::BackendToolCall(_) => "backend_tool_call",
             ConversationItem::Reasoning(_) => "reasoning",
+            // The seventh on-disk tag, and it must be `"discovery"` — the same string
+            // `item_kind_str` traces and the serde tag the loader resolves.
+            ConversationItem::Discovery { .. } => "discovery",
         })
         .collect();
     assert_eq!(
@@ -1849,7 +1981,7 @@ fn read_chat_history_upgrades_raw_output_parallel_tco_reasoning() {
     let reasoning_ids: Vec<&str> = items
         .iter()
         .filter_map(|i| match i {
-            ConversationItem::Reasoning(r) => Some(r.id.as_str()),
+            ConversationItem::Reasoning(r) => r.id.as_deref(),
             _ => None,
         })
         .collect();
@@ -1881,6 +2013,9 @@ fn read_chat_history_handles_hybrid_legacy_and_post_pr_lines() {
             ConversationItem::ToolResult(_) => "tool_result",
             ConversationItem::BackendToolCall(_) => "backend_tool_call",
             ConversationItem::Reasoning(_) => "reasoning",
+            // The seventh on-disk tag, and it must be `"discovery"` — the same string
+            // `item_kind_str` traces and the serde tag the loader resolves.
+            ConversationItem::Discovery { .. } => "discovery",
         })
         .collect();
     assert_eq!(
@@ -1904,7 +2039,7 @@ fn read_chat_history_handles_hybrid_legacy_and_post_pr_lines() {
     let reasoning_ids: Vec<&str> = items
         .iter()
         .filter_map(|i| match i {
-            ConversationItem::Reasoning(r) => Some(r.id.as_str()),
+            ConversationItem::Reasoning(r) => r.id.as_deref(),
             _ => None,
         })
         .collect();
@@ -1917,7 +2052,7 @@ fn read_chat_history_handles_hybrid_legacy_and_post_pr_lines() {
         })
         .collect();
     assert_eq!(btc_ids, vec!["ws_legacy_1", "ws_postpr"]);
-    let ConversationItem::Assistant(legacy_assistant) = &items[4] else {
+    let Some(ConversationItem::Assistant(legacy_assistant)) = items.get(4) else {
         panic!("expected legacy assistant at index 4");
     };
     assert_eq!(legacy_assistant.content.as_ref(), "a1");
@@ -1926,13 +2061,16 @@ fn read_chat_history_handles_hybrid_legacy_and_post_pr_lines() {
             Some("grok-build"),
             "model_id preserved across the upgrade"
         );
-    let ConversationItem::Reasoning(reconstructed) = &items[3] else {
+    let Some(ConversationItem::Reasoning(reconstructed)) = items.get(3) else {
         panic!("expected reconstructed Reasoning at index 3");
     };
-    assert_eq!(reconstructed.id, "rs_legacy");
+    assert_eq!(reconstructed.id.as_deref(), Some("rs_legacy"));
     assert_eq!(reconstructed.encrypted_content.as_deref(), Some("enc"));
-    let xai_grok_sampling_types::rs::SummaryPart::SummaryText(s) = &reconstructed
-        .summary[0];
+    let Some(xai_grok_sampling_types::rs::SummaryPart::SummaryText(s)) = reconstructed
+        .summary
+        .first() else {
+        panic!("expected summary text: {:?}", reconstructed.summary);
+    };
     assert_eq!(s.text, "legacy thinking");
 }
 /// Sessions already in the new shape are unchanged by the loader.
@@ -1955,6 +2093,9 @@ fn read_chat_history_is_idempotent_on_post_pr_sessions() {
             ConversationItem::ToolResult(_) => "tool_result",
             ConversationItem::BackendToolCall(_) => "backend_tool_call",
             ConversationItem::Reasoning(_) => "reasoning",
+            // The seventh on-disk tag, and it must be `"discovery"` — the same string
+            // `item_kind_str` traces and the serde tag the loader resolves.
+            ConversationItem::Discovery { .. } => "discovery",
         })
         .collect();
     assert_eq!(kinds, vec!["system", "user", "reasoning", "assistant"]);
@@ -2035,9 +2176,9 @@ fn read_chat_history_quarantines_original_on_image_strip() {
     let temp_dir = TempDir::new().unwrap();
     let (_, chat_path, items) = load_raw_chat(&temp_dir, raw.as_bytes());
     assert!(matches!(
-            &items[0],
-            ConversationItem::User(u)
-                if matches!(&u.content[0], ContentPart::Text { text } if text.contains("invalid data"))
+            items.first(),
+            Some(ConversationItem::User(u))
+                if matches!(u.content.first(), Some(ContentPart::Text { text }) if text.contains("invalid data"))
         ));
     let quarantine = chat_path.with_extension("jsonl.corrupt");
     assert_eq!(
@@ -2123,9 +2264,9 @@ fn read_chat_history_skips_merged_line_from_interrupted_append() {
     let temp_dir = TempDir::new().unwrap();
     let (_, _, items) = load_raw_chat(&temp_dir, raw.as_bytes());
     assert_eq!(items.len(), 2, "merged line dropped, neighbors kept");
-    assert!(matches!(&items[0], ConversationItem::User(_)));
+    assert!(matches!(items.first(), Some(ConversationItem::User(_))));
     assert!(
-            matches!(&items[1], ConversationItem::Assistant(a) if a.content.as_ref() == "after")
+            matches!(items.get(1), Some(ConversationItem::Assistant(a)) if a.content.as_ref() == "after")
         );
 }
 /// A line torn in the middle of a multi-byte UTF-8 codepoint must poison only itself, not the whole file.
@@ -2258,11 +2399,11 @@ async fn append_chat_message_terminates_torn_trailing_line() {
             3,
             "good + torn(terminated) + appended: {raw:?}"
         );
-    assert_eq!(lines[1], torn, "torn record isolated on its own line");
+    assert_eq!(lines.get(1).copied(), Some(torn), "torn record isolated on its own line");
     assert!(
-            lines[2].contains("after crash"),
+            lines.get(2).is_some_and(|l| l.contains("after crash")),
             "new record on a fresh line: {:?}",
-            lines[2]
+            lines.get(2)
         );
     let items = adapter.read_chat_history_sync(chat_path, CHAT_FORMAT_VERSION).unwrap();
     assert_eq!(user_text(&items), vec!["before crash", "after crash"]);
@@ -2284,6 +2425,56 @@ async fn append_chat_message_no_spurious_newlines_on_clean_tail() {
         .unwrap();
     assert_eq!(user_text(&items), vec!["one", "two"]);
 }
+async fn recv_with_native_history_reads(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::session::persistence::PersistenceMsg>,
+    storage: &JsonlStorageAdapter,
+    info: &Info,
+) -> Option<crate::session::persistence::PersistenceMsg> {
+    loop {
+        match rx.recv().await {
+            Some(crate::session::persistence::PersistenceMsg::ReadNativeHistory { respond_to }) => {
+                let _ = respond_to.send(storage.read_native_history(info).await);
+            }
+            message => return message,
+        }
+    }
+}
+
+#[tokio::test]
+async fn legacy_persistence_receiver_native_read_matches_storage() {
+    let temp_dir = TempDir::new().unwrap();
+    let info = create_test_info();
+    let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
+    adapter
+        .init_session(&info, default_model_id())
+        .await
+        .unwrap();
+    adapter
+        .append_chat_message(&info, &ConversationItem::user("legacy history"))
+        .await
+        .unwrap();
+    let before = std::fs::read(adapter.chat_file(&info)).unwrap();
+    let expected = adapter.read_native_history(&info).await.unwrap();
+    assert_eq!(expected.lineage, info.id.to_string());
+    assert!(expected.checkpoint.is_none());
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut persistence = crate::session::chat_persistence::ChannelChatPersistence::new(tx);
+    let pending = xai_chat_state::ChatPersistence::read_native_history(&mut persistence);
+    drop(persistence);
+    let (message, native) = tokio::join!(
+        recv_with_native_history_reads(&mut rx, &adapter, &info),
+        pending
+    );
+    assert!(message.is_none());
+    let native = native.unwrap().unwrap();
+    assert_eq!(
+        (native.lineage, native.checkpoint.is_none()),
+        (expected.lineage, expected.checkpoint.is_none())
+    );
+    assert_eq!(std::fs::read(adapter.chat_file(&info)).unwrap(), before);
+}
+
 #[tokio::test]
 async fn retry_after_lost_ack_converges_memory_and_disk_to_authoritative_item() {
     let temp_dir = TempDir::new().unwrap();
@@ -2300,7 +2491,7 @@ async fn retry_after_lost_ack_converges_memory_and_disk_to_authoritative_item() 
                 item,
                 respond_to,
             },
-        ) = rx.recv().await
+        ) = recv_with_native_history_reads(&mut rx, &storage, &actor_info).await
         {
             let result = storage
                 .append_cwd_switch_commit_aware(&actor_info, &item)
@@ -2331,32 +2522,8 @@ async fn retry_after_lost_ack_converges_memory_and_disk_to_authoritative_item() 
     let chat = xai_chat_state::ChatStateActor::spawn(
         vec![],
         xai_grok_sampling_types::SamplingConfig {
-            base_url: String::new(),
-            mtls_cert_dir: None,
-            model: String::new(),
-            max_completion_tokens: None,
-            temperature: None,
-            top_p: None,
-            max_retries: None,
-            rate_limit_retry_threshold: None,
-            api_backend: Default::default(),
-            extra_headers: Default::default(),
-            conversation_group_id: None,
-            query_params: Default::default(),
-            env_http_headers: Default::default(),
             context_window: std::num::NonZeroU64::new(128_000).unwrap(),
-            reasoning_effort: None,
-            ultra_wire_effort: None,
-            stream_tool_calls: None,
-            cache_ttl: None,
-            thinking_replay: None,
-            top_k: None,
-            stop_sequences: None,
-            disable_parallel_tool_use: None,
-            tool_cache_breakpoint: None,
-            server_tools: None,
-            mcp_servers: None,
-            mcp_toolset_server: None,
+            ..Default::default()
         },
         Box::new(persistence),
         event_tx,
@@ -2387,8 +2554,8 @@ async fn retry_after_lost_ack_converges_memory_and_disk_to_authoritative_item() 
         .unwrap();
     assert_eq!(memory.len(), 1);
     assert_eq!(disk.len(), 1);
-    assert_eq!(memory[0].text_content(), "authoritative A");
-    assert_eq!(disk[0].text_content(), "authoritative A");
+    assert_eq!(memory.first().map(|m| m.text_content()).as_deref(), Some("authoritative A"));
+    assert_eq!(disk.first().map(|m| m.text_content()).as_deref(), Some("authoritative A"));
 }
 #[tokio::test]
 async fn acknowledged_chat_append_preserves_existing_file_bytes_and_appends_once() {
@@ -2414,10 +2581,10 @@ async fn acknowledged_chat_append_preserves_existing_file_bytes_and_appends_once
     assert!(after.starts_with(&prefix));
     let mut expected_suffix = serde_json::to_vec(&switch).unwrap();
     expected_suffix.push(b'\n');
-    assert_eq!(&after[prefix.len()..], expected_suffix);
+    assert_eq!(after.get(prefix.len()..).unwrap_or(&[]), expected_suffix.as_slice());
     let loaded = adapter.read_chat_history_sync(path, CHAT_FORMAT_VERSION).unwrap();
     assert_eq!(loaded.len(), 3);
-    assert_eq!(loaded[2].working_directory_switch_generation(), Some(4));
+    assert_eq!(loaded.get(2).and_then(|x| x.working_directory_switch_generation()), Some(4));
 }
 /// Same self-healing for `updates.jsonl` appends, and the lenient reader skips the isolated torn line.
 #[tokio::test]
@@ -2607,8 +2774,8 @@ async fn usage_json_rewrites_session_and_appends_turns() {
     adapter.write_usage(&info, &loaded).await.unwrap();
     let persisted = adapter.read_usage(&info).await.unwrap().unwrap();
     assert_eq!(persisted.turns.len(), 2);
-    assert_eq!(persisted.turns[0].usage.input_tokens, 100);
-    assert_eq!(persisted.turns[1].usage.input_tokens, 40);
+    assert_eq!(persisted.turns.first().map(|t| t.usage.input_tokens), Some(100));
+    assert_eq!(persisted.turns.get(1).map(|t| t.usage.input_tokens), Some(40));
     assert_eq!(persisted.session.input_tokens, 140);
     assert_eq!(persisted.session.turn_count, 2);
     let raw = std::fs::read_to_string(adapter.session_dir(&info).join("usage.json"))
@@ -2627,4 +2794,222 @@ async fn corrupt_usage_json_does_not_read_as_missing() {
     let err = adapter.read_usage(&info).await.unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not-json");
+}
+/// The provider's loaded-tool-set pair, in the shapes the capture recorded: a
+/// completed client `tool_search_call` (no `tools` key) and a namespaced
+/// `tool_search_output` re-keyed to the same `call_id` (the captures pair across
+/// files, so the join key is set here rather than claimed from a capture).
+fn discovery_pair_raws() -> (serde_json::Value, serde_json::Value) {
+    let call = serde_json::json!({
+        "type": "tool_search_call",
+        "id": "tsc_02005a6c7856d15c016ab6aa70e9208194bc939a9b4707c556",
+        "call_id": "call_AOphypzlL1KKckJugyBS2PYn",
+        "status": "completed",
+        "execution": "client",
+        "arguments": { "query": "crm order management", "limit": 8 }
+    });
+    let output = serde_json::json!({
+        "type": "tool_search_output",
+        "id": "tso_01a0d978-6771-7420-8b21-567a1f96b61c",
+        "call_id": "call_AOphypzlL1KKckJugyBS2PYn",
+        "status": "completed",
+        "execution": "client",
+        "tools": [{
+            "type": "namespace",
+            "name": "mcp__ratchet_fixture",
+            "tools": [
+                { "type": "function", "name": "crm_fixture_tool_00" }
+            ]
+        }]
+    });
+    (call, output)
+}
+
+fn discovery_line(raw: serde_json::Value) -> ConversationItem {
+    ConversationItem::Discovery {
+        item: xai_grok_sampling_types::conversation::tool_search::ToolSearchItem::from_wire(raw)
+            .expect("fixture is a tool_search item"),
+    }
+}
+
+/// R2 (apex-waj.57): the rebuild's discovery-row count
+/// (`raw_line_is_discovery_row`, shared with `chat_rebuild::count_chat_rows`)
+/// is a byte-level type-tag check with NO pairing logic, so the in-flight
+/// client call row — the half the decode seam now admits without its answer —
+/// counts as a discovery row exactly like a pair member. A rebuild that would
+/// lose it is therefore refused exactly as one that would lose the pair is
+/// (apex-waj.75): the in-flight state is counted, not special-cased.
+#[test]
+fn an_in_flight_client_call_row_counts_as_a_discovery_row_for_the_rebuild() {
+    let row = discovery_line(serde_json::json!({
+        "type": "tool_search_call",
+        "id": "tsc_waj57_in_flight",
+        "call_id": "call_WAJ57_R2",
+        "execution": "client",
+        "status": "completed",
+        "arguments": { "query": "shipping ETA lookup by order ID", "limit": 5 }
+    }));
+    let line = serde_json::to_string(&row).expect("the row serialises");
+    assert!(
+        super::raw_line_is_discovery_row(line.as_bytes()),
+        "the in-flight call row carries the `discovery` head the rebuild counts: {line}"
+    );
+}
+
+/// A stored discovery pair must come back through the real loader as two items, in
+/// authoring order, byte-identical, with the join key intact.
+///
+/// This is the A-26 load-side witness (RULING-apex-waj-18): the pair is the only
+/// record of the tool set the provider loaded, and the loader skips a line it cannot
+/// parse, so an envelope that does not survive `to_string` → `from_value` loses one
+/// half silently. The bytes are written exactly as the production writer writes them
+/// (`serde_json::to_string(&ConversationItem)` + `\n`, see `rebuild_chat_history`).
+#[test]
+fn chat_history_discovery_pair_round_trips_both_halves_verbatim() {
+    let (call_raw, output_raw) = discovery_pair_raws();
+    let items = vec![
+        ConversationItem::user("find the crm tools"),
+        discovery_line(call_raw.clone()),
+        discovery_line(output_raw.clone()),
+        ConversationItem::assistant("found them"),
+    ];
+    let lines: Vec<String> = items
+        .iter()
+        .map(|item| serde_json::to_string(item).expect("item serialises"))
+        .collect();
+    let borrowed: Vec<&str> = lines.iter().map(String::as_str).collect();
+
+    let loaded = load_lines(&borrowed);
+    assert_eq!(
+        loaded.len(),
+        4,
+        "both discovery halves must load; a skipped `discovery` line is the A-26 drop"
+    );
+    let discovered: Vec<&str> = loaded
+        .iter()
+        .filter_map(|item| item.discovery())
+        .map(|item| item.kind().item_type())
+        .collect();
+    assert_eq!(
+        discovered,
+        vec!["tool_search_call", "tool_search_output"],
+        "the call precedes the output, as the provider authored it"
+    );
+    let keys: Vec<Option<&str>> = loaded
+        .iter()
+        .filter_map(|item| item.discovery())
+        .map(|item| item.call_id())
+        .collect();
+    assert_eq!(
+        keys[0], keys[1],
+        "the pair still shares one call_id after the round trip"
+    );
+    assert_eq!(keys[0], Some("call_AOphypzlL1KKckJugyBS2PYn"));
+    let round_tripped: Vec<serde_json::Value> = loaded
+        .iter()
+        .filter_map(|item| item.discovery())
+        .map(|item| item.raw().clone())
+        .collect();
+    assert_eq!(round_tripped[0], call_raw, "call bytes are verbatim");
+    assert_eq!(round_tripped[1], output_raw, "output bytes are verbatim");
+}
+
+/// An unparseable `discovery` line still cannot take its healthy partner with it, and
+/// the file is quarantined so the loss is recoverable rather than silent.
+/// Refusing the whole load is deliberately NOT the behaviour (it would brick resume);
+/// the loader skips, attributes (see the A-26 `tracing::error!`) and preserves the
+/// original as `chat_history.jsonl.corrupt`.
+#[test]
+fn chat_history_unparseable_discovery_line_only_loses_itself_and_quarantines() {
+    let (call_raw, output_raw) = discovery_pair_raws();
+    let call_line = serde_json::to_string(&discovery_line(call_raw)).unwrap();
+    let output_line = serde_json::to_string(&discovery_line(output_raw)).unwrap();
+    let temp_dir = TempDir::new().unwrap();
+    let adapter = JsonlStorageAdapter::with_root(temp_dir.path().to_path_buf());
+    let info = create_test_info();
+    let chat_path = adapter.chat_file(&info);
+    std::fs::create_dir_all(chat_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &chat_path,
+        // A JSON-valid discovery row whose payload does not deserialise: the tag
+        // resolves, the item does not, so only this line is skipped. A genuinely torn
+        // (non-JSON) discovery line is attributed by the other test below.
+        format!("{call_line}\n{{\"type\":\"discovery\",\"item\":42}}\n{output_line}\n"),
+    )
+    .unwrap();
+
+    let loaded = adapter
+        .read_chat_history_sync(chat_path.clone(), CHAT_FORMAT_VERSION)
+        .unwrap();
+    let discovered: Vec<&str> = loaded
+        .iter()
+        .filter_map(|item| item.discovery())
+        .map(|item| item.kind().item_type())
+        .collect();
+    assert_eq!(
+        discovered,
+        vec!["tool_search_call", "tool_search_output"],
+        "the two good halves both load; only the malformed line is dropped"
+    );
+    assert!(
+        chat_path.with_extension("jsonl.corrupt").exists(),
+        "the dropped line is preserved on disk, not lost"
+    );
+}
+
+/// W21R1-01: the discovery drop is a counted, observable outcome — not only a log line.
+///
+/// Every row here goes through the parse the real loader runs. A JSON-valid row whose
+/// payload does not deserialise is attributed by its parsed tag; a torn row is attributed
+/// byte-wise (a torn append destroys the tail of a line, never its
+/// `{"type":"discovery"` head); and a corrupt row of another kind must NOT be counted, or
+/// the counter says nothing and the mutant that deletes the attribution survives.
+#[test]
+fn chat_history_parse_counts_dropped_discovery_lines() {
+    let (call_raw, output_raw) = discovery_pair_raws();
+    let call_line = serde_json::to_string(&discovery_line(call_raw)).unwrap();
+    let output_line = serde_json::to_string(&discovery_line(output_raw)).unwrap();
+
+    // A genuinely torn discovery row: the same bytes, cut short.
+    let torn = &call_line.as_bytes()[..call_line.len() - 6];
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(torn).is_err(),
+        "fixture must not be valid JSON, or it is not a torn row"
+    );
+    assert!(
+        raw_line_is_discovery_row(torn),
+        "a torn append keeps its head, so the tag survives the damage"
+    );
+
+    let valid_tag =
+        parse_chat_history_lines(b"{\"type\":\"discovery\",\"item\":42}\n", CHAT_FORMAT_VERSION);
+    assert_eq!(valid_tag.items.len(), 0);
+    assert_eq!(valid_tag.skipped_lines, 1);
+    assert_eq!(
+        valid_tag.dropped_discovery_lines, 1,
+        "a `discovery` row that will not deserialise is a lost tool_search half"
+    );
+
+    let torn_load = parse_chat_history_lines(&[torn, b"\n"].concat(), CHAT_FORMAT_VERSION);
+    assert_eq!(torn_load.skipped_lines, 1);
+    assert_eq!(
+        torn_load.dropped_discovery_lines, 1,
+        "the torn row is still attributable: the byte-level tag check is the only one \
+         available once the parse has failed"
+    );
+
+    let other = parse_chat_history_lines(b"{not-json\n", CHAT_FORMAT_VERSION);
+    assert_eq!(other.skipped_lines, 1);
+    assert_eq!(
+        other.dropped_discovery_lines, 0,
+        "an ordinary corrupt row is a skip, not a discovery loss"
+    );
+
+    let healthy = parse_chat_history_lines(
+        format!("{call_line}\n{output_line}\n").as_bytes(),
+        CHAT_FORMAT_VERSION,
+    );
+    assert_eq!(healthy.items.len(), 2, "the pair loads whole");
+    assert_eq!(healthy.dropped_discovery_lines, 0);
+    assert_eq!(healthy.skipped_lines, 0);
 }

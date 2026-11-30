@@ -202,6 +202,176 @@ pub fn sanitize_description(s: &str) -> String {
         .join(" ")
 }
 
+fn expand_schema_references(schema: &serde_json::Value) -> serde_json::Value {
+    use serde_json::{Map, Value};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Position {
+        Root,
+        Schema,
+        Names,
+    }
+
+    fn is_data_keyword(key: &str) -> bool {
+        matches!(key, "const" | "enum" | "default" | "examples")
+    }
+
+    fn child_position(key: &str) -> Position {
+        match key {
+            "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas" => {
+                Position::Names
+            }
+            _ => Position::Schema,
+        }
+    }
+
+    fn has_scoped_identifiers(value: &Value, position: Position) -> bool {
+        match value {
+            Value::Object(object) if position == Position::Names => object
+                .values()
+                .any(|value| has_scoped_identifiers(value, Position::Schema)),
+            Value::Object(object) => {
+                (position != Position::Root
+                    && (object.contains_key("$id") || object.contains_key("$anchor")))
+                    || object.iter().any(|(key, value)| {
+                        !is_data_keyword(key) && has_scoped_identifiers(value, child_position(key))
+                    })
+            }
+            Value::Array(array) => array
+                .iter()
+                .any(|value| has_scoped_identifiers(value, Position::Schema)),
+            _ => false,
+        }
+    }
+
+    fn local_pointer(reference: &str) -> Option<String> {
+        let mut encoded = reference.strip_prefix('#')?.bytes();
+        let mut decoded = Vec::new();
+        while let Some(byte) = encoded.next() {
+            decoded.push(if byte == b'%' {
+                let high = (encoded.next()? as char).to_digit(16)?;
+                let low = (encoded.next()? as char).to_digit(16)?;
+                (high * 16 + low) as u8
+            } else {
+                byte
+            });
+        }
+        let pointer = String::from_utf8(decoded).ok()?;
+        if !pointer.is_empty() && !pointer.starts_with('/') {
+            return None;
+        }
+        let mut bytes = pointer.bytes();
+        while let Some(byte) = bytes.next() {
+            if byte == b'~' && !matches!(bytes.next(), Some(b'0' | b'1')) {
+                return None;
+            }
+        }
+        Some(pointer)
+    }
+
+    fn fallback(reference: &Value) -> Value {
+        let text = reference
+            .as_str()
+            .map_or_else(|| reference.to_string(), str::to_owned);
+        serde_json::json!({
+            "description": format!("Schema reference {text} omitted (recursive, unresolved or unsupported).")
+        })
+    }
+
+    struct Expander<'a> {
+        root: &'a Value,
+        scoped: bool,
+        active: Vec<String>,
+        expansions: usize,
+    }
+
+    impl Expander<'_> {
+        fn walk(&mut self, value: &Value, position: Position) -> Value {
+            match value {
+                Value::Object(object) if position == Position::Names => Value::Object(
+                    object
+                        .iter()
+                        .map(|(name, schema)| (name.clone(), self.walk(schema, Position::Schema)))
+                        .collect(),
+                ),
+                Value::Object(object) => {
+                    let target = object
+                        .get("$ref")
+                        .map(|reference| self.expand_reference(reference));
+                    let mut siblings = Map::new();
+                    for (key, value) in object {
+                        if key == "$ref"
+                            || (position == Position::Root
+                                && matches!(key.as_str(), "$defs" | "definitions"))
+                        {
+                            continue;
+                        }
+                        let expanded = if is_data_keyword(key) {
+                            value.clone()
+                        } else {
+                            self.walk(value, child_position(key))
+                        };
+                        siblings.insert(key.clone(), expanded);
+                    }
+                    match target {
+                        Some(target) if !siblings.is_empty() => {
+                            // Preserve validation conjunction for the supported subset, not annotation equivalence.
+                            serde_json::json!({"allOf": [target, Value::Object(siblings)]})
+                        }
+                        Some(target) => target,
+                        None => Value::Object(siblings),
+                    }
+                }
+                Value::Array(array) => Value::Array(
+                    array
+                        .iter()
+                        .map(|value| self.walk(value, Position::Schema))
+                        .collect(),
+                ),
+                _ => value.clone(),
+            }
+        }
+
+        fn expand_reference(&mut self, reference: &Value) -> Value {
+            let Some(pointer) = reference.as_str().and_then(local_pointer) else {
+                return fallback(reference);
+            };
+            if self.active.contains(&pointer) {
+                return fallback(reference);
+            }
+            if self.scoped || self.active.len() >= 32 || self.expansions >= 4096 {
+                return fallback(reference);
+            }
+            let Some(target) = self.root.pointer(&pointer) else {
+                return fallback(reference);
+            };
+            let position = if pointer.is_empty() {
+                Position::Root
+            } else {
+                Position::Schema
+            };
+            self.active.push(pointer);
+            self.expansions += 1;
+            let expanded = self.walk(target, position);
+            self.active.pop();
+            expanded
+        }
+    }
+
+    let mut expanded = Expander {
+        root: schema,
+        scoped: has_scoped_identifiers(schema, Position::Root),
+        active: Vec::new(),
+        expansions: 0,
+    }
+    .walk(schema, Position::Root);
+    if let Value::Object(object) = &mut expanded {
+        object.remove("$defs");
+        object.remove("definitions");
+    }
+    expanded
+}
+
 #[derive(Debug, Default)]
 pub struct SearchTool;
 
@@ -291,7 +461,7 @@ impl xai_tool_runtime::Tool for SearchTool {
                 "tool_name": r.tool_name,
                 "description": truncate_description(&r.description),
                 "score": r.score,
-                "input_schema": r.input_schema,
+                "input_schema": expand_schema_references(&r.input_schema),
             });
             if let Some(group) = groups
                 .iter_mut()
@@ -348,6 +518,148 @@ impl xai_tool_runtime::Tool for SearchTool {
     }
 }
 
+use crate::types::tool_index::{SearchSnapshot, ServerSummary, ToolSearchIndex, ToolSearchResult};
+use std::collections::HashSet;
+use std::sync::Arc;
+
+/// Leaf name after the last `__` separator (`grafana__search_dashboards` ->
+/// `search_dashboards`); a bare name is returned unchanged.
+fn short_name(name: &str) -> &str {
+    name.rsplit_once("__").map_or(name, |(_, leaf)| leaf)
+}
+
+/// Whether `query` names `tool_name` exactly, honouring the qualified name, the
+/// leaf (child) short name (Responses invokes the child short name), and the
+/// underscore/space normalisation forms of each.
+fn name_matches_query(query: &str, tool_name: &str) -> bool {
+    if tool_name == query {
+        return true;
+    }
+    let leaf = short_name(tool_name);
+    if leaf == query {
+        return true;
+    }
+    let q_underscore = query.replace(' ', "_");
+    let q_space = query.replace('_', " ");
+    tool_name == q_underscore || tool_name == q_space || leaf == q_underscore || leaf == q_space
+}
+
+/// The frozen set of tool names a native `tool_search` is permitted to return —
+/// the admitted/deferred catalog. The dispatcher builds one from the frozen
+/// `DiscoveryManifest` (plan T4); keeping it local to this crate means
+/// `xai-grok-tools` never depends on the IR crate. Admission identity is the
+/// canonical (qualified) tool name; the server set is derived from the `__`
+/// prefix for [`ToolSearchIndex::list_server_summaries`] filtering.
+#[derive(Debug, Clone, Default)]
+pub struct AdmittedManifest {
+    names: HashSet<String>,
+    servers: HashSet<String>,
+}
+
+impl AdmittedManifest {
+    pub fn new(names: impl IntoIterator<Item = String>) -> Self {
+        let names: HashSet<String> = names.into_iter().collect();
+        let servers = names
+            .iter()
+            .map(|name| match name.split_once("__") {
+                Some((server, _)) => server.to_owned(),
+                None => name.clone(),
+            })
+            .collect();
+        Self { names, servers }
+    }
+
+    /// Whether a canonical tool name is admitted.
+    pub fn contains(&self, name: &str) -> bool {
+        self.names.contains(name)
+    }
+
+    /// Whether any admitted tool belongs to `server`.
+    pub fn has_server(&self, server: &str) -> bool {
+        self.servers.contains(server)
+    }
+
+    pub fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+}
+
+/// A thin [`ToolSearchIndex`] wrapper that restricts an underlying index to an
+/// [`AdmittedManifest`], for the native (admitted-route) `tool_search` path
+/// (plan T10). The legacy `search_tool` function path runs against the
+/// underlying index untouched; the dispatcher constructs this wrapper only when
+/// the admission gate is open.
+///
+/// Behaviours:
+/// - Results are filtered to manifest members (canonical name).
+/// - **Exact-name bypass**: a query that names an admitted tool exactly (qualified
+///   or leaf short name, incl. underscore/space forms) returns that single entry,
+///   ignoring `limit`. On a cross-server bare-name collision the first snapshot
+///   hit wins — first-snapshot-hit-wins is the plan's tie-break but is UNPROVEN
+///   and arguably contradicted by adversarial-audit rows C8 / X6 (both UNPROVEN,
+///   "reject ambiguous same-leaf-name collisions" / map names "without guessing").
+/// - Zero matches yields an empty, still-successful snapshot (`status` is
+///   `Completed` downstream).
+pub struct AdmittedManifestIndex {
+    inner: Arc<dyn ToolSearchIndex>,
+    manifest: Arc<AdmittedManifest>,
+}
+
+impl AdmittedManifestIndex {
+    pub fn new(inner: Arc<dyn ToolSearchIndex>, manifest: Arc<AdmittedManifest>) -> Self {
+        Self { inner, manifest }
+    }
+}
+
+impl ToolSearchIndex for AdmittedManifestIndex {
+    fn search_snapshot(&self, query: &str, limit: usize) -> SearchSnapshot {
+        // Fetch a window no smaller than the admitted set so the exact-name
+        // bypass can see the named entry even when `limit` is small. The bypass
+        // assumes BM25 surfaces an exact-name match within this window — see the
+        // UNDECIDED note (a `get_by_name` on the trait would make it exact).
+        let window = limit.max(self.manifest.len()).max(1);
+        let snapshot = self.inner.search_snapshot(query, window);
+        let total_hidden_tools = snapshot.total_hidden_tools;
+        let is_ready = snapshot.is_ready;
+        let admitted: Vec<ToolSearchResult> = snapshot
+            .results
+            .into_iter()
+            .filter(|result| self.manifest.contains(&result.tool_name))
+            .collect();
+
+        if let Some(hit) = admitted
+            .iter()
+            .find(|result| name_matches_query(query, &result.tool_name))
+        {
+            return SearchSnapshot {
+                results: vec![hit.clone()],
+                total_hidden_tools,
+                is_ready,
+            };
+        }
+
+        let mut results = admitted;
+        results.truncate(limit);
+        SearchSnapshot {
+            results,
+            total_hidden_tools,
+            is_ready,
+        }
+    }
+
+    fn list_server_summaries(&self) -> Vec<ServerSummary> {
+        self.inner
+            .list_server_summaries()
+            .into_iter()
+            .filter(|summary| self.manifest.has_server(&summary.name))
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -367,6 +679,426 @@ mod tests {
 
         fn list_server_summaries(&self) -> Vec<ServerSummary> {
             Vec::new()
+        }
+    }
+
+    #[tokio::test]
+    async fn search_tool_expands_local_defs_refs_in_input_schema() {
+        let cluster = serde_json::json!({
+            "description": "Inline creds {host,username,password} or a named cluster.",
+            "oneOf": [
+                {"type": "string"},
+                {
+                    "type": "object",
+                    "properties": {
+                        "host": {"type": "string"},
+                        "username": {"type": "string"},
+                        "password": {"type": "string"}
+                    },
+                    "required": ["host", "username", "password"]
+                }
+            ]
+        });
+        let schema = serde_json::json!({
+            "$defs": {"cluster_ref": cluster},
+            "definitions": {"unused": {"$ref": "#/missing"}},
+            "type": "object",
+            "properties": {
+                "cluster": {"$ref": "#/$defs/cluster_ref"},
+                "command": {"type": "string"}
+            },
+            "required": ["cluster", "command"]
+        });
+        let resources = crate::types::resources::Resources::default().into_shared();
+        resources
+            .lock()
+            .await
+            .insert(ToolIndex(Arc::new(StaticToolIndex {
+                snapshot: SearchSnapshot {
+                    results: vec![ToolSearchResult {
+                        tool_name: "ontap__run_command".into(),
+                        server_name: "ONTAP".into(),
+                        description: "Run an ONTAP command".into(),
+                        score: 1.0,
+                        parameters: vec!["cluster".into(), "command".into()],
+                        input_schema: schema,
+                    }],
+                    total_hidden_tools: 1,
+                    is_ready: true,
+                },
+            })));
+        let mut ctx =
+            xai_tool_runtime::ToolCallContext::new(xai_tool_protocol::ToolCallId::new_v7());
+        ctx.extensions.insert(resources);
+        let output = SearchTool
+            .run(
+                ctx,
+                SearchToolInput {
+                    query: "ontap".into(),
+                    limit: Some(5),
+                },
+            )
+            .await
+            .unwrap();
+        let ToolOutput::SearchTool(output) = output else {
+            panic!("expected search tool output");
+        };
+        assert_eq!(output.result_count, 1);
+        let actual: serde_json::Value = serde_json::from_str(&output.content).unwrap();
+        assert_eq!(
+            actual,
+            serde_json::json!({
+                "results": [{
+                    "server": "ONTAP",
+                    "tools": [{
+                        "tool_name": "ontap__run_command",
+                        "description": "Run an ONTAP command",
+                        "score": 1.0,
+                        "input_schema": {
+                            "type": "object",
+                            "properties": {"cluster": cluster, "command": {"type": "string"}},
+                            "required": ["cluster", "command"]
+                        }
+                    }]
+                }],
+                "total_hidden_tools": 1,
+                "status": "ready",
+                "note": null
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn search_tool_expands_nested_composed_and_repeated_refs() {
+        let number = serde_json::json!({"type": "integer", "minimum": 0});
+        let cases = [
+            (
+                serde_json::json!({
+                    "$id": "urn:root",
+                    "definitions": {"A": {"$ref": "#/definitions/B"}, "B": number},
+                    "const": {"$id": "literal-data", "$anchor": "literal-data"},
+                    "properties": {
+                        "first": {"$ref": "#/definitions/A"},
+                        "second": {"$ref": "#/definitions/A"},
+                        "validation_conjunction": {"$ref": "#/definitions/B", "enum": [1, 2]},
+                        "const": {"$ref": "#/definitions/A"},
+                        "enum": {"$ref": "#/definitions/B"},
+                        "$id": {"$ref": "#/definitions/B"},
+                        "$anchor": {"$ref": "#/definitions/B"}
+                    },
+                    "patternProperties": {"default": {"$ref": "#/definitions/B"}},
+                    "dependentSchemas": {"examples": {"$ref": "#/definitions/B"}},
+                    "anyOf": [{"$ref": "#/definitions/A"}, {"$ref": "#/definitions/B"}],
+                    "items": {"$ref": "#/definitions/B"},
+                    "additionalProperties": {"$ref": "#/definitions/B"}
+                }),
+                serde_json::json!({
+                    "$id": "urn:root",
+                    "const": {"$id": "literal-data", "$anchor": "literal-data"},
+                    "properties": {
+                        "first": number, "second": number,
+                        "validation_conjunction": {"allOf": [number, {"enum": [1, 2]}]},
+                        "const": number, "enum": number, "$id": number, "$anchor": number
+                    },
+                    "patternProperties": {"default": number},
+                    "dependentSchemas": {"examples": number},
+                    "anyOf": [number, number], "items": number, "additionalProperties": number
+                }),
+            ),
+            (
+                serde_json::json!({
+                    "$defs": {
+                        "a/b": {"type": "string"}, "tilde~1": {"type": "boolean"},
+                        "percent%24": {"type": "null"}, "a+b": {"type": "integer"}
+                    },
+                    "properties": {
+                        "slash": {"$ref": "#/%24defs/a~1b"},
+                        "tilde": {"$ref": "#/$defs/tilde~01"},
+                        "percent": {"$ref": "#/$defs/percent%2524"},
+                        "plus": {"$ref": "#/$defs/a+b"},
+                        "source": {"type": "number"},
+                        "arbitrary_pointer": {"$ref": "#/properties/source"},
+                        "array_pointer": {"$ref": "#/allOf/0"}
+                    },
+                    "allOf": [{"type": "object"}]
+                }),
+                serde_json::json!({
+                    "properties": {
+                        "slash": {"type": "string"}, "tilde": {"type": "boolean"},
+                        "percent": {"type": "null"}, "plus": {"type": "integer"},
+                        "source": {"type": "number"}, "arbitrary_pointer": {"type": "number"},
+                        "array_pointer": {"type": "object"}
+                    },
+                    "allOf": [{"type": "object"}]
+                }),
+            ),
+            (
+                serde_json::json!({
+                    "$defs": {"flag": false},
+                    "properties": {
+                        "flag": {"$ref": "#/$defs/flag"},
+                        "nested_maps": {
+                            "$defs": {"const": {"$ref": "#/$defs/flag"}},
+                            "definitions": {"enum": {"$ref": "#/$defs/flag"}}
+                        }
+                    }
+                }),
+                serde_json::json!({"properties": {
+                    "flag": false,
+                    "nested_maps": {"$defs": {"const": false}, "definitions": {"enum": false}}
+                }}),
+            ),
+        ];
+        let resources = crate::types::resources::Resources::default().into_shared();
+        resources
+            .lock()
+            .await
+            .insert(ToolIndex(Arc::new(StaticToolIndex {
+                snapshot: SearchSnapshot {
+                    results: cases
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (schema, _))| ToolSearchResult {
+                            tool_name: format!("schema__case_{i}"),
+                            server_name: "Schemas".into(),
+                            description: "Schema fixture".into(),
+                            score: 1.0,
+                            parameters: vec![],
+                            input_schema: schema.clone(),
+                        })
+                        .collect(),
+                    total_hidden_tools: cases.len(),
+                    is_ready: true,
+                },
+            })));
+        let mut ctx =
+            xai_tool_runtime::ToolCallContext::new(xai_tool_protocol::ToolCallId::new_v7());
+        ctx.extensions.insert(resources);
+        let output = SearchTool
+            .run(
+                ctx,
+                SearchToolInput {
+                    query: "schema".into(),
+                    limit: Some(5),
+                },
+            )
+            .await
+            .unwrap();
+        let ToolOutput::SearchTool(output) = output else {
+            panic!("expected search tool output");
+        };
+        assert_eq!(output.result_count, cases.len());
+        let actual: serde_json::Value = serde_json::from_str(&output.content).unwrap();
+        let tools = actual["results"][0]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), cases.len());
+        for (i, ((_, expected), tool)) in cases.iter().zip(tools).enumerate() {
+            assert_eq!(&tool["input_schema"], expected, "schema case {i}");
+        }
+    }
+
+    #[tokio::test]
+    async fn search_tool_falls_back_for_cycles_unresolved_and_bounds() {
+        let fallback = |reference: &str| {
+            serde_json::json!({
+                "description": format!("Schema reference {reference} omitted (recursive, unresolved or unsupported).")
+            })
+        };
+        let mut cases = vec![
+            (
+                serde_json::json!({"$defs": {"loop": {"$ref": "#/$defs/loop"}}, "$ref": "#/$defs/loop"}),
+                fallback("#/$defs/loop"),
+            ),
+            (
+                serde_json::json!({"$ref": "#/missing", "type": "integer"}),
+                serde_json::json!({"allOf": [fallback("#/missing"), {"type": "integer"}]}),
+            ),
+            (serde_json::json!({"$ref": null}), fallback("null")),
+            (
+                serde_json::json!({
+                    "$defs": {"scoped": {"$id": "nested", "type": "integer"}, "plain": {"type": "string"}},
+                    "properties": {"value": {"$ref": "#/$defs/plain"}}
+                }),
+                serde_json::json!({"properties": {"value": fallback("#/$defs/plain")}}),
+            ),
+            (
+                serde_json::json!({"properties": {
+                    "scoped": {"$anchor": "nested", "type": "string"},
+                    "value": {"$ref": "#/properties/scoped"}
+                }}),
+                serde_json::json!({"properties": {
+                    "scoped": {"$anchor": "nested", "type": "string"},
+                    "value": fallback("#/properties/scoped")
+                }}),
+            ),
+        ];
+        for reference in [
+            "#/missing",
+            "https://example.invalid/schema",
+            "other.json#/value",
+            "#/~2",
+            "#/%GG",
+            "#/%FF",
+        ] {
+            cases.push((serde_json::json!({"$ref": reference}), fallback(reference)));
+        }
+        for count in [32, 33] {
+            let mut definitions = serde_json::Map::new();
+            for i in 0..count {
+                let definition = if i + 1 == count {
+                    serde_json::json!({"type": "string"})
+                } else {
+                    serde_json::json!({"$ref": format!("#/$defs/D{}", i + 1)})
+                };
+                definitions.insert(format!("D{i}"), definition);
+            }
+            let expanded = if count == 32 {
+                serde_json::json!({"type": "string"})
+            } else {
+                fallback("#/$defs/D32")
+            };
+            cases.push((
+                serde_json::json!({
+                    "$defs": definitions,
+                    "properties": {
+                        "chain": {"$ref": "#/$defs/D0"},
+                        "leaf": {"type": "integer"},
+                        "tail": {"$ref": "#/properties/leaf"}
+                    }
+                }),
+                serde_json::json!({"properties": {
+                    "chain": expanded, "leaf": {"type": "integer"}, "tail": {"type": "integer"}
+                }}),
+            ));
+        }
+        let leaf = serde_json::json!({"type": "string"});
+        let repeated = vec![serde_json::json!({"$ref": "#/$defs/leaf"}); 4097];
+        let mut expanded = vec![leaf.clone(); 4096];
+        expanded.push(fallback("#/$defs/leaf"));
+        cases.push((
+            serde_json::json!({
+                "$defs": {"leaf": leaf}, "anyOf": repeated,
+                "properties": {"tail": {"$ref": "#/$defs/leaf"}}
+            }),
+            serde_json::json!({"anyOf": expanded, "properties": {"tail": fallback("#/$defs/leaf")}}),
+        ));
+        let resources = crate::types::resources::Resources::default().into_shared();
+        resources
+            .lock()
+            .await
+            .insert(ToolIndex(Arc::new(StaticToolIndex {
+                snapshot: SearchSnapshot {
+                    results: cases
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (schema, _))| ToolSearchResult {
+                            tool_name: format!("schema__case_{i}"),
+                            server_name: "Schemas".into(),
+                            description: "Schema fixture".into(),
+                            score: 1.0,
+                            parameters: vec![],
+                            input_schema: schema.clone(),
+                        })
+                        .collect(),
+                    total_hidden_tools: cases.len(),
+                    is_ready: true,
+                },
+            })));
+        let mut ctx =
+            xai_tool_runtime::ToolCallContext::new(xai_tool_protocol::ToolCallId::new_v7());
+        ctx.extensions.insert(resources);
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            SearchTool.run(
+                ctx,
+                SearchToolInput {
+                    query: "schema".into(),
+                    limit: Some(5),
+                },
+            ),
+        )
+        .await
+        .expect("bounded schema expansion must return promptly")
+        .unwrap();
+        let ToolOutput::SearchTool(output) = output else {
+            panic!("expected search tool output");
+        };
+        assert_eq!(output.result_count, cases.len());
+        let actual: serde_json::Value = serde_json::from_str(&output.content).unwrap();
+        let tools = actual["results"][0]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), cases.len());
+        for (i, ((_, expected), tool)) in cases.iter().zip(tools).enumerate() {
+            assert_eq!(&tool["input_schema"], expected, "schema case {i}");
+        }
+    }
+
+    #[tokio::test]
+    async fn search_tool_leaves_ref_free_schemas_and_literal_data_unchanged() {
+        let mut deep = serde_json::json!({"type": "string"});
+        for _ in 0..40 {
+            deep = serde_json::json!({"type": "object", "properties": {"child": deep}});
+        }
+        let schemas = [
+            serde_json::json!({
+                "type": "object", "properties": {"query": {"type": "string"}},
+                "required": ["query"], "additionalProperties": false
+            }),
+            serde_json::json!({
+                "const": {"$ref": "x"},
+                "enum": [{"$ref": "y", "$id": "literal"}],
+                "default": {"$ref": "z"},
+                "examples": [{"$ref": "w", "$anchor": "literal"}],
+                "properties": {
+                    "$ref": {"type": "string"},
+                    "const": {"const": {"$ref": "literal"}}
+                }
+            }),
+            deep,
+            serde_json::json!(false),
+        ];
+        let resources = crate::types::resources::Resources::default().into_shared();
+        resources
+            .lock()
+            .await
+            .insert(ToolIndex(Arc::new(StaticToolIndex {
+                snapshot: SearchSnapshot {
+                    results: schemas
+                        .iter()
+                        .enumerate()
+                        .map(|(i, schema)| ToolSearchResult {
+                            tool_name: format!("schema__case_{i}"),
+                            server_name: "Schemas".into(),
+                            description: "Schema fixture".into(),
+                            score: 1.0,
+                            parameters: vec![],
+                            input_schema: schema.clone(),
+                        })
+                        .collect(),
+                    total_hidden_tools: schemas.len(),
+                    is_ready: true,
+                },
+            })));
+        let mut ctx =
+            xai_tool_runtime::ToolCallContext::new(xai_tool_protocol::ToolCallId::new_v7());
+        ctx.extensions.insert(resources);
+        let output = SearchTool
+            .run(
+                ctx,
+                SearchToolInput {
+                    query: "schema".into(),
+                    limit: Some(5),
+                },
+            )
+            .await
+            .unwrap();
+        let ToolOutput::SearchTool(output) = output else {
+            panic!("expected search tool output");
+        };
+        assert_eq!(output.result_count, schemas.len());
+        let actual: serde_json::Value = serde_json::from_str(&output.content).unwrap();
+        let tools = actual["results"][0]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), schemas.len());
+        for (i, (expected, tool)) in schemas.iter().zip(tools).enumerate() {
+            assert_eq!(&tool["input_schema"], expected, "schema case {i}");
         }
     }
 
@@ -413,14 +1145,17 @@ mod tests {
             panic!("expected search tool output");
         };
         let json: serde_json::Value = serde_json::from_str(&output.content).unwrap();
-        assert_eq!(json["results"][0]["server"], "Grafana");
         assert_eq!(
-            json["results"][0]["tools"][0]["tool_name"],
-            "grafana__search_dashboards"
+            json.pointer("/results/0/server"),
+            Some(&serde_json::json!("Grafana"))
         );
         assert_eq!(
-            json["results"][0]["tools"][0]["input_schema"]["properties"]["query"]["type"],
-            "string"
+            json.pointer("/results/0/tools/0/tool_name"),
+            Some(&serde_json::json!("grafana__search_dashboards"))
+        );
+        assert_eq!(
+            json.pointer("/results/0/tools/0/input_schema/properties/query/type"),
+            Some(&serde_json::json!("string"))
         );
     }
 
@@ -455,11 +1190,16 @@ mod tests {
             panic!("expected search tool output");
         };
         let json: serde_json::Value = serde_json::from_str(&output.content).unwrap();
-        assert_eq!(json["status"], "ready");
-        assert_eq!(json["total_hidden_tools"], 0);
-        assert!(json["results"].as_array().unwrap().is_empty());
-        let note = json["note"]
-            .as_str()
+        assert_eq!(json.get("status"), Some(&serde_json::json!("ready")));
+        assert_eq!(json.get("total_hidden_tools"), Some(&serde_json::json!(0)));
+        assert!(
+            json.get("results")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| a.is_empty())
+        );
+        let note = json
+            .get("note")
+            .and_then(|v| v.as_str())
             .expect("empty ready catalog should set note");
         assert!(
             note.contains("Connect MCP servers") && note.contains("mcpInheritance"),
@@ -753,5 +1493,235 @@ mod tests {
         // The value must not change across runs (FNV-1a is deterministic).
         // If this assertion fails, the hasher implementation was modified.
         assert_ne!(h, 0, "hash should be non-zero for non-empty input");
+    }
+}
+
+#[cfg(test)]
+mod admitted_tests {
+    use super::{AdmittedManifest, AdmittedManifestIndex, short_name};
+    use crate::types::output::{SearchStatus, SearchToolOutput};
+    use crate::types::tool_index::{
+        SearchSnapshot, ServerSummary, ToolSearchIndex, ToolSearchResult,
+    };
+    use std::sync::Arc;
+
+    fn result(name: &str, server: &str, description: &str, score: f32) -> ToolSearchResult {
+        ToolSearchResult {
+            tool_name: name.into(),
+            server_name: server.into(),
+            description: description.into(),
+            score,
+            parameters: vec![],
+            input_schema: serde_json::json!({"type": "object"}),
+        }
+    }
+
+    /// Three tools: two share the leaf name `deploy` across servers (collision
+    /// candidate) and the descriptions share the token `now` (shared-token query).
+    fn sample_results() -> Vec<ToolSearchResult> {
+        vec![
+            result("server__deploy", "server", "Deploy now app", 1.0),
+            result("server__internal", "server", "Hidden helper", 0.9),
+            result("other__deploy", "other", "Another deploy now", 0.8),
+        ]
+    }
+
+    /// Fake index. By default it recalls by case-insensitive substring of name or
+    /// description (emulating BM25 recall); `recall_all` returns the whole set
+    /// regardless of query, used to prove the exact-name bypass outranks both
+    /// `limit` and BM25 ordering.
+    struct FakeIndex {
+        results: Vec<ToolSearchResult>,
+        recall_all: bool,
+    }
+
+    impl FakeIndex {
+        fn new(results: Vec<ToolSearchResult>, recall_all: bool) -> Arc<dyn ToolSearchIndex> {
+            Arc::new(Self {
+                results,
+                recall_all,
+            })
+        }
+    }
+
+    impl ToolSearchIndex for FakeIndex {
+        fn search_snapshot(&self, query: &str, limit: usize) -> SearchSnapshot {
+            let q = query.to_lowercase();
+            let mut hits: Vec<ToolSearchResult> = self
+                .results
+                .iter()
+                .filter(|r| {
+                    self.recall_all
+                        || r.tool_name.to_lowercase().contains(&q)
+                        || r.description.to_lowercase().contains(&q)
+                })
+                .cloned()
+                .collect();
+            hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+            hits.truncate(limit);
+            SearchSnapshot {
+                results: hits,
+                total_hidden_tools: self.results.len(),
+                is_ready: true,
+            }
+        }
+
+        fn list_server_summaries(&self) -> Vec<ServerSummary> {
+            ["server", "other", "third"]
+                .into_iter()
+                .map(|name| ServerSummary {
+                    name: name.into(),
+                    description: None,
+                    tool_count: 1,
+                    tool_names: vec![],
+                })
+                .collect()
+        }
+    }
+
+    fn manifest(names: &[&str]) -> Arc<AdmittedManifest> {
+        Arc::new(AdmittedManifest::new(
+            names.iter().map(|s| (*s).to_string()),
+        ))
+    }
+
+    #[test]
+    fn restricts_results_to_manifest_members() {
+        // `server__internal` is NOT admitted.
+        let idx = AdmittedManifestIndex::new(
+            FakeIndex::new(sample_results(), false),
+            manifest(&["server__deploy", "other__deploy"]),
+        );
+        let snap = idx.search_snapshot("internal", 8);
+        assert!(
+            snap.results.iter().all(|r| r.tool_name != "server__internal"),
+            "non-admitted tool leaked: {snap:?}"
+        );
+        assert!(snap.results.is_empty(), "only the non-admitted matched");
+    }
+
+    #[test]
+    fn exact_name_bypass_ignores_limit_and_bm25_rank() {
+        // All three admitted; recall_all forces the inner index to return the whole
+        // score-desc set, so a plain truncate(limit=1) would keep the top scorer.
+        let idx = AdmittedManifestIndex::new(
+            FakeIndex::new(sample_results(), true),
+            manifest(&["server__deploy", "server__internal", "other__deploy"]),
+        );
+        let snap = idx.search_snapshot("other__deploy", 1);
+        assert_eq!(snap.results.len(), 1, "bypass returns a single entry");
+        assert_eq!(
+            snap.results[0].tool_name, "other__deploy",
+            "bypass must outrank limit and BM25 order"
+        );
+    }
+
+    #[test]
+    fn bare_leaf_collision_first_snapshot_hit_wins() {
+        // Leaf `deploy` is ambiguous across two admitted servers; the first
+        // score-desc hit wins (tie-break UNPROVEN per adversarial C8 / X6).
+        let idx = AdmittedManifestIndex::new(
+            FakeIndex::new(sample_results(), true),
+            manifest(&["server__deploy", "other__deploy"]),
+        );
+        let snap = idx.search_snapshot("deploy", 8);
+        assert_eq!(snap.results.len(), 1);
+        assert_eq!(snap.results[0].tool_name, "server__deploy");
+    }
+
+    #[test]
+    fn shared_token_query_respects_limit_after_restriction() {
+        // `now` matches both admitted deploy tools' descriptions but is not an exact
+        // name, so the normal path runs and `limit` trims to 1 (top scorer first).
+        let idx = AdmittedManifestIndex::new(
+            FakeIndex::new(sample_results(), false),
+            manifest(&["server__deploy", "other__deploy"]),
+        );
+        let snap = idx.search_snapshot("now", 1);
+        assert_eq!(snap.results.len(), 1);
+        assert_eq!(snap.results[0].tool_name, "server__deploy");
+    }
+
+    #[test]
+    fn zero_match_is_an_empty_success_snapshot() {
+        let idx = AdmittedManifestIndex::new(
+            FakeIndex::new(sample_results(), false),
+            manifest(&["server__deploy"]),
+        );
+        let snap = idx.search_snapshot("zzz-no-such", 8);
+        assert!(snap.results.is_empty());
+        assert!(snap.is_ready, "empty result is success, not an error");
+    }
+
+    #[test]
+    fn server_summaries_filtered_to_manifest_servers() {
+        let idx = AdmittedManifestIndex::new(
+            FakeIndex::new(sample_results(), false),
+            manifest(&["server__deploy"]),
+        );
+        let names: Vec<String> = idx
+            .list_server_summaries()
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(names, vec!["server".to_string()]);
+    }
+
+    #[test]
+    fn short_name_and_manifest_membership() {
+        assert_eq!(short_name("server__deploy"), "deploy");
+        assert_eq!(short_name("bare"), "bare");
+        let m = AdmittedManifest::new(["a__x".to_string(), "b__y".to_string()]);
+        assert!(m.contains("a__x"));
+        assert!(!m.contains("x"), "membership is on the canonical qualified name");
+        assert!(m.has_server("a") && m.has_server("b") && !m.has_server("c"));
+        assert_eq!(m.len(), 2);
+        assert!(!m.is_empty());
+        assert!(AdmittedManifest::default().is_empty());
+    }
+
+    #[test]
+    fn structured_view_parses_grouped_content() {
+        let content = serde_json::json!({
+            "results": [{"server": "Grafana", "tools": [{
+                "tool_name": "grafana__search_dashboards",
+                "description": "Search Grafana dashboards",
+                "score": 1.5,
+                "input_schema": {"type": "object"}
+            }]}],
+            "total_hidden_tools": 1,
+            "status": "ready"
+        })
+        .to_string();
+        let out = SearchToolOutput {
+            result_count: 1,
+            content,
+        };
+        let discovered = out.discovered();
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].name, "grafana__search_dashboards");
+        assert_eq!(discovered[0].server, "Grafana");
+        assert_eq!(discovered[0].score, 1.5);
+        // The legacy "ready" readiness maps to a completed operation.
+        assert_eq!(out.status(), SearchStatus::Completed);
+    }
+
+    #[test]
+    fn structured_view_handles_note_and_error_content() {
+        // A guidance note carries no "results" JSON — safe to call, still Completed.
+        let note = SearchToolOutput {
+            result_count: 0,
+            content: "No MCP tools are available in this session.".into(),
+        };
+        assert!(note.discovered().is_empty());
+        assert_eq!(note.status(), SearchStatus::Completed);
+
+        // content explicitly marking "error" maps to SearchStatus::Error.
+        let err = SearchToolOutput {
+            result_count: 0,
+            content: serde_json::json!({"results": [], "status": "error"}).to_string(),
+        };
+        assert_eq!(err.status(), SearchStatus::Error);
+        assert!(err.discovered().is_empty());
     }
 }

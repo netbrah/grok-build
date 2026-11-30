@@ -67,17 +67,18 @@ default = "grok-4.5"
 
 ## Supported API Backends
 
-Grok supports three API backends. Set `api_backend` in your `[model.*]` config to choose which protocol the model uses:
+Grok supports four API backends. Set `api_backend` in your `[model.*]` config to choose which protocol the model uses:
 
 | Value | API | Default |
 |-------|-----|---------|
 | `"chat_completions"` | OpenAI Chat Completions (`/v1/chat/completions`) | Yes |
 | `"responses"` | OpenAI Responses (`/v1/responses`) | |
 | `"messages"` | Anthropic Messages (`/v1/messages`) | |
+| `"generate_content"` | Google Gemini `generateContent` (`/models/{model}:streamGenerateContent`) | |
 
 When you omit `api_backend`, Grok uses `chat_completions`.
 
-To send provider-specific authentication or version headers -- for example, Anthropic's `x-api-key` -- use the `extra_headers` field described below. Grok sends those headers verbatim with every request to the endpoint.
+To send provider-specific authentication or version headers -- for example, Anthropic's `x-api-key` -- use the `extra_headers` field described below. Grok sends those headers verbatim with every request to the endpoint. Alternatively, set `auth_scheme` (`"bearer"`, `"x_api_key"`, or `"x_goog_api_key"`) to have Grok send the model's `api_key`/`env_key` on the provider's native header.
 
 ---
 
@@ -93,7 +94,8 @@ name = "Display Name"                     # Shown in the model picker
 description = "Model description"          # Optional description
 api_key = "sk-..."                        # API key for this provider (optional)
 env_key = "XAI_API_KEY"                   # Env var holding the API key (optional; string or array)
-api_backend = "chat_completions"          # "chat_completions", "responses", or "messages"
+api_backend = "chat_completions"          # "chat_completions", "responses", "messages", or "generate_content"
+reasoning_summary = "concise"             # Responses API only: "none", "auto", "concise", or "detailed"
 temperature = 0.7                         # Sampling temperature
 top_p = 0.95                              # Nucleus sampling parameter
 max_completion_tokens = 8192              # Maximum tokens per response
@@ -115,6 +117,28 @@ Grok resolves the API key in this order:
 ### Context Window
 
 The `context_window` value tells Grok when to trigger auto-compaction. When you override a known model, Grok inherits that model's context window. When you define a new model and omit `context_window`, Grok defaults to 200,000 tokens, so set it explicitly to match your provider.
+
+### Request Size Limit
+
+`max_request_bytes` is the largest request body your endpoint accepts. Grok evicts older inline images from the conversation to stay under it, so a session with many screenshots keeps working instead of being rejected. When you omit it, Grok picks the default for the `api_backend`: 30 MB for `messages`, and 50 MiB for `chat_completions` and `responses`. Set it only when your host enforces a different cap.
+
+The cap is a property of the endpoint, so it also works on a shared `[model_providers.<id>]` block, where every model pointing at that provider inherits it; a `max_request_bytes` on the model itself overrides the provider's value.
+
+```toml
+[model_providers.messages-gateway]
+base_url = "https://gateway.example/v1"
+api_backend = "messages"
+max_request_bytes = 25000000   # every model on this provider inherits it
+
+[model.claude-sonnet]
+model = "claude-sonnet"
+model_provider = "messages-gateway"   # inherits 25 MB
+
+[model.claude-opus]
+model = "claude-opus"
+model_provider = "messages-gateway"
+max_request_bytes = 20000000   # per-model override
+```
 
 ### Global Default Headers
 
@@ -179,6 +203,19 @@ Grok reads each variable when it builds the client for a session and places the 
 
 Both fields also work on a shared `[model_providers.<id>]` block. A model that points at a provider with `model_provider = "<id>"` inherits the provider's `query_params` and `env_http_headers` when it sets none of its own, matching how `extra_headers` is inherited.
 
+### Model Notice
+
+`notice` puts a message above the prompt for as long as the model is selected. The banner cannot be dismissed. It goes away when you switch to a model without a notice.
+
+```toml
+[model.legacy]
+model = "legacy-model"
+base_url = "https://gateway.example/v1"
+notice = { severity = "warning", text = "This model is deprecated on Oct 15. Switch to grok-4.6.", label = "deprecated" }
+```
+
+`severity` sets the banner color and is `info`, `warning`, or `critical`. It defaults to `info`. `text` is required, and long text wraps. `label` is an optional short tag shown before the text. A custom models endpoint can send the same object as `notice` or `_meta.notice` on a model entry. To remove a notice a built-in or remote model carries, set `notice = { text = "" }`.
+
 ---
 
 ## Overriding Built-in Models
@@ -224,6 +261,77 @@ extra_headers = { "x-api-key" = "sk-ant-...", "anthropic-version" = "2023-06-01"
 
 The `messages` backend uses the Anthropic Messages protocol. Anthropic authenticates with an `x-api-key` header rather than `Authorization: Bearer`, so pass your key through `extra_headers`, which Grok sends verbatim.
 
+### Google (Gemini)
+
+Use Gemini models directly via the native `generateContent` API:
+
+```toml
+[model.gemini-3-pro]
+model = "gemini-3-pro-preview"
+base_url = "https://generativelanguage.googleapis.com/v1beta"
+name = "Gemini 3 Pro"
+api_backend = "generate_content"
+auth_scheme = "x_goog_api_key"
+env_key = "GEMINI_API_KEY"
+context_window = 1048576
+supports_reasoning_effort = true
+```
+
+Grok posts to `{base_url}/models/{model}:streamGenerateContent?alt=sse` and sends the key on Google's `x-goog-api-key` header. The model's thought summaries stream as reasoning, and the opaque `thoughtSignature` Gemini attaches to its function calls is stored with the turn and replayed on the following requests, so multi-step tool use keeps its reasoning context. Only the signature is replayed, never the thought text: the signature is the model's full reasoning state, and resending summaries would cost input tokens and change the cached prefix. A signature minted by a different model is not replayed (`gemini-3.5-flash` and the dated `gemini-3.5-flash-001` the service reports count as the same model; `-lite` or another vendor do not). Function-call ids are echoed back on the matching `functionResponse` on Gemini 3+ — the model issues them and pairs results by them — and a string or number `const` in a tool's parameter schema is sent as a single-value `enum`, the form Gemini's schema subset honours.
+
+New turns use the requested model for replay ownership, so a latest-model or gateway alias keeps its signatures even when `modelVersion` reports a different canonical name. Native call ids are preserved verbatim; ids imported from another model are normalized without collisions, and parallel tool results are ordered by their matching ids.
+
+A native `CONTINUATION` response is resumed with the same request and its opaque `continuationToken`; only the final response completes the turn, and usage includes all continuation requests. A missing terminal, missing continuation token, or repeated token is an error, including during compaction. Arbitrary interrupted streams are not resumed from earlier checkpoints, which could duplicate already-streamed output.
+
+#### Thinking and sampling on Gemini 3+
+
+`reasoning_effort` maps to `thinkingConfig.thinkingLevel`. Thinking cannot be switched off on these models, and `minimal` exists only on the Gemini 3 Flash family:
+
+| `reasoning_effort` | Gemini 3 Flash family | Gemini 3 Pro / 3.1 Pro / Gemini 4 |
+|---|---|---|
+| unset | model default (`high` on Gemini 3, `medium` on Gemini 4) | model default |
+| `none`, `minimal` | `MINIMAL` | `LOW` (clamped) |
+| `low` | `LOW` | `LOW` |
+| `medium` | `MEDIUM` | `MEDIUM` |
+| `high` and above | `HIGH` | `HIGH` |
+
+Models that take a `thinkingBudget` instead (Gemini 2.5 and earlier) are not a target of this backend; a slug the harness cannot place (a gateway alias such as `prod-coder`) is treated as Gemini 3+.
+
+`temperature`, `top_p` and `top_k` are **ignored** on Gemini 3+: Google deprecates the sampling parameters there in favour of model-tuned defaults, and sending them degrades reasoning. `max_completion_tokens` is passed through as `maxOutputTokens` and caps thinking and output *combined*; leave it unset (the model ceiling) or keep it at 32768 or more.
+
+#### Caching
+
+Gemini caches repeated request prefixes automatically (`systemInstruction`, the tool declarations and the unchanged head of the conversation); nothing needs to be configured. Cached tokens are counted inside the prompt tokens and reported separately, so the session's cache-read figure reflects the hit rate.
+
+#### Through a LiteLLM proxy
+
+LiteLLM's Gemini pass-through keeps the native wire and accepts its virtual key on the Google header:
+
+```toml
+[model.gemini-litellm]
+model = "gemini-3.5-flash"
+base_url = "https://litellm.example.com/gemini/v1beta"
+api_backend = "generate_content"
+auth_scheme = "x_goog_api_key"
+env_key = "LITELLM_API_KEY"
+```
+
+Upstream Google errors are relayed unchanged (including the `RESOURCE_EXHAUSTED` 429 and its advised retry delay). A guardrail block, which LiteLLM returns as HTTP 200 with a JSON error body, is surfaced as a stream error rather than an empty response. Buffered JSON responses use the same per-chunk error checks as SSE, including errors inside response arrays.
+
+For Vertex AI, point `base_url` at the publisher root and give the fully qualified model resource; the default `bearer` scheme carries your OAuth access token:
+
+```toml
+[model.gemini-vertex]
+model = "projects/my-project/locations/us-central1/publishers/google/models/gemini-3-pro-preview"
+base_url = "https://us-central1-aiplatform.googleapis.com/v1"
+api_backend = "generate_content"
+env_key = "VERTEX_ACCESS_TOKEN"
+```
+
+Keep the resource-path form of `model` on Vertex: it is how the harness tells the two wires apart. Historical function calls that carry no signature (a conversation started on another backend, for instance) are sent with Google's `skip_thought_signature_validator` placeholder on the public API, which Vertex rejects, so a Vertex resource path sends them unsigned instead.
+
+`api_backend = "generate_content"` is opt-in: Gemini models reached through an OpenAI-compatible gateway keep using `chat_completions` or `responses`.
+
 ### OpenAI (Chat Completions)
 
 ```toml
@@ -247,6 +355,27 @@ base_url = "https://api.openai.com/v1"
 name = "GPT-4o (Responses)"
 api_backend = "responses"
 env_key = "OPENAI_API_KEY"
+```
+
+On the Responses API, Grok asks for a `concise` reasoning summary by default; that is what the reasoning text shown in the UI comes from. `reasoning_summary` changes the request: `detailed` or `auto` for a fuller summary, or `none` to omit the field for gateways that reject it.
+
+### AWS Bedrock (Mantle)
+
+Bedrock's OpenAI-compatible gateway rejects `reasoning.summary`, so set `reasoning_summary = "none"`. It authenticates with a Bedrock API key as a bearer token; the example below mints a short-lived one through a named auth provider:
+
+```toml
+[auth_provider.bedrock]
+command = "aws-bedrock-token"   # prints a Bedrock API key on stdout (e.g. via aws-bedrock-token-generator)
+token_ttl_secs = 3600
+
+[model."bedrock-grok-4.6"]
+model = "xai.grok-4.6"
+base_url = "https://bedrock-mantle.us-west-2.api.aws/openai/v1"
+name = "Grok 4.6 (Bedrock)"
+api_backend = "responses"
+reasoning_summary = "none"
+auth_provider = "bedrock"
+context_window = 500000
 ```
 
 ### Ollama (Local Models)
@@ -317,11 +446,11 @@ models_base_url = "https://api.acme.com/v1"
 api_key = "my-api-key"
 ```
 
-When you use `[endpoints]` with partial model overrides, Grok inherits the `base_url` from the endpoints config, so you do not need to specify it in each `[model.*]` section.
+When you use `[endpoints]` with partial model overrides, Grok inherits the `base_url` from the endpoints config. You do not need to specify it in each `[model.*]` section. `XAI_API_KEY` is still required. A per-model `api_key` or `env_key` authenticates inference requests for that model. The startup model-list fetch always uses `XAI_API_KEY`.
 
 ### Auth Behavior
 
-When you set `models_base_url`, Grok uses API key auth (`Authorization: Bearer`) instead of session auth. You do not need `grok login` -- the API key is enough.
+When you set `models_base_url`, Grok authenticates the model-list request with `XAI_API_KEY` only (`Authorization: Bearer`). That request never uses your `grok login` session. With an external auth provider (`auth_provider_command`) and no `XAI_API_KEY`, it sends the provider's token instead. Otherwise, if `XAI_API_KEY` is unset, the fetch fails with an error asking you to set it. Inference requests to the custom host authenticate separately. An `api_key` or `env_key` on each model makes those requests use an API key too.
 
 ---
 

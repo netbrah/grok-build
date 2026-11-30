@@ -1,4 +1,108 @@
 use super::*;
+use xai_grok_sampling_types::ToolExposure;
+use xai_grok_tools::implementations::grok_build::SEND_SUBAGENT_MESSAGE_TOOL_NAME;
+
+#[cfg(feature = "apex-deploy")]
+#[test]
+fn apex_gateway_bundle_preserves_registered_identity_and_backend_variants() {
+    fn bundle(entries: Vec<(ToolSpec, ToolKind)>) -> ToolSpecBundle {
+        use xai_grok_tools::types::definition::ToolDefinition;
+        use xai_grok_tools::types::tool::ToolNamespace;
+        let inventory: Vec<_> = entries
+            .iter()
+            .map(|(spec, kind)| {
+                (
+                    ToolDefinition::function(
+                        &spec.name,
+                        spec.description.clone(),
+                        spec.parameters.clone(),
+                    ),
+                    ToolNamespace::GrokBuild,
+                    *kind,
+                )
+            })
+            .collect();
+        ToolSpecBundle::from_selected(
+            inventory.into(),
+            entries
+                .into_iter()
+                .enumerate()
+                .map(|(coordinate, (spec, _))| (coordinate, spec)),
+        )
+    }
+    let ordinary = tool("read_file", Some("inherited"), serde_json::json!({}));
+    let parent = bundle(vec![
+        (ordinary.clone(), ToolKind::Read),
+        (
+            tool("denied_parent_gateway", None, serde_json::json!({})),
+            ToolKind::UseTool,
+        ),
+    ]);
+    let parent = parent
+        .clone()
+        .with_messages_variant(parent)
+        .apex_fork_snapshot();
+    assert!(parent.has_valid_identity());
+    assert_eq!(parent.specs.len(), 1);
+
+    let child_gateway = tool(
+        "child_gateway",
+        Some("allowed"),
+        serde_json::json!({"required": ["tool"]}),
+    );
+    let message_gateway = tool(
+        "child_gateway",
+        Some("inline"),
+        serde_json::json!({"required": ["inline_tool"]}),
+    );
+    let child = bundle(vec![
+        (
+            tool("run_terminal_command", None, serde_json::json!({})),
+            ToolKind::Execute,
+        ),
+        (child_gateway.clone(), ToolKind::UseTool),
+    ])
+    .with_messages_variant(bundle(vec![
+        (
+            tool("run_terminal_command", None, serde_json::json!({})),
+            ToolKind::Execute,
+        ),
+        (message_gateway.clone(), ToolKind::UseTool),
+    ]));
+    let restored = parent.restore_apex_mcp_gateways(child.clone());
+    assert!(restored.has_valid_identity());
+    assert_eq!(
+        serde_json::to_vec(&restored.specs).unwrap(),
+        serde_json::to_vec(&[ordinary, child_gateway]).unwrap()
+    );
+    let messages = restored.messages_variant.as_ref().unwrap();
+    assert!(messages.has_valid_identity());
+    assert_eq!(messages.specs[1].parameters, message_gateway.parameters);
+
+    // A valid gateways-only snapshot must restore gateways without adding ordinary child tools.
+    let empty = bundle(vec![(
+        tool("denied_parent_gateway", None, serde_json::json!({})),
+        ToolKind::UseTool,
+    )])
+    .apex_fork_snapshot();
+    assert!(empty.specs.is_empty() && empty.has_valid_identity());
+    let restored = empty.restore_apex_mcp_gateways(child.clone());
+    assert!(restored.has_valid_identity());
+    assert_eq!(
+        restored
+            .specs
+            .iter()
+            .map(|spec| spec.name.as_str())
+            .collect::<Vec<_>>(),
+        ["child_gateway"]
+    );
+    let untrusted =
+        ToolSpecBundle::without_identity(restored.specs).restore_apex_mcp_gateways(child);
+    assert!(
+        !untrusted.has_valid_identity(),
+        "missing parent identity must fail closed"
+    );
+}
 
 #[cfg(feature = "apex-deploy")]
 #[test]
@@ -111,6 +215,7 @@ fn tool(name: &str, description: Option<&str>, parameters: serde_json::Value) ->
         name: name.into(),
         description: description.map(str::to_owned),
         parameters,
+        exposure: ToolExposure::default(),
     }
 }
 
@@ -134,28 +239,59 @@ fn specs() -> Vec<ToolSpec> {
     ]
 }
 
+/// The child bridge as the projection sees it: anything it does not register (parent-only tools) is unknown.
 fn kind_for_name(name: &str) -> Option<ToolKind> {
-    (name == "relay_to_subagent").then_some(ToolKind::ActiveAgentMessage)
+    match name {
+        "read_file" => Some(ToolKind::Read),
+        "grep" => Some(ToolKind::Search),
+        "relay_to_subagent" => Some(ToolKind::ActiveAgentMessage),
+        _ => None,
+    }
 }
 
 #[test]
 fn rebuilt_projection_removes_renamed_active_message_tool() {
-    let projected = child_safe_tool_specs(specs(), ChildToolProjection::Rebuilt, kind_for_name);
+    let projected = child_safe_tool_specs(
+        specs(),
+        ChildToolProjection::Rebuilt,
+        ChildMessagingGrant::Ungranted,
+        kind_for_name,
+    );
 
-    assert_eq!(projected.len(), 2);
-    assert_eq!(projected[0].name, "read_file");
-    assert_eq!(projected[0].description.as_deref(), Some("read"));
-    assert_eq!(projected[1].name, "grep");
+    let [read, grep] = projected.as_slice() else {
+        panic!("expected two projected tools: {projected:?}");
+    };
+    assert_eq!(read.name, "read_file");
+    assert_eq!(read.description.as_deref(), Some("read"));
+    assert_eq!(grep.name, "grep");
     assert_eq!(
-        projected[1].parameters,
+        grep.parameters,
         serde_json::json!({"type": "object", "required": ["pattern"]})
+    );
+}
+
+#[test]
+fn granted_projection_keeps_only_child_resolvable_tools() {
+    let parent = specs();
+    let projected = child_safe_tool_specs(
+        parent,
+        ChildToolProjection::VerbatimMirror,
+        ChildMessagingGrant::Granted,
+        kind_for_name,
+    );
+    assert_eq!(
+        projected
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["read_file", "relay_to_subagent", "grep"]
     );
 }
 
 #[test]
 fn verbatim_mirror_projection_strips_root_only_keeps_ordinary_byte_identical() {
     // Ordinary tools pass through unchanged, so the child's specs serialize to the parent's exact bytes and the radix cache stays aligned
-    // The ActiveAgentMessage tool exists only at the root, so even the mirror drops it: by kind when renamed, by canonical name with no kind known
+    // The active-message tool exists only at the root, so even the mirror drops it: by kind when renamed, as unresolvable when the child never registered it
     let parent = vec![
         tool(
             "read_file",
@@ -182,9 +318,13 @@ fn verbatim_mirror_projection_strips_root_only_keeps_ordinary_byte_identical() {
     let projected = child_safe_tool_specs(
         parent.clone(),
         ChildToolProjection::VerbatimMirror,
+        ChildMessagingGrant::Ungranted,
         kind_for_name,
     );
-    let expected = vec![parent[0].clone(), parent[3].clone()];
+    let [first, _, _, last] = parent.as_slice() else {
+        panic!("expected four parent tools: {parent:?}");
+    };
+    let expected = vec![first.clone(), last.clone()];
 
     assert_eq!(
         projected
@@ -197,73 +337,6 @@ fn verbatim_mirror_projection_strips_root_only_keeps_ordinary_byte_identical() {
         serde_json::to_vec(&projected).unwrap(),
         serde_json::to_vec(&expected).unwrap()
     );
-
-    // With the kind lookup returning None, only the canonical-name check is left to drop the tool
-    let name_only = child_safe_tool_specs(
-        vec![
-            tool("read_file", Some("read"), serde_json::json!({})),
-            tool(
-                SEND_SUBAGENT_MESSAGE_TOOL_NAME,
-                Some("canonical"),
-                serde_json::json!({}),
-            ),
-        ],
-        ChildToolProjection::VerbatimMirror,
-        |_| None,
-    );
-    assert_eq!(
-        name_only
-            .iter()
-            .map(|t| t.name.as_str())
-            .collect::<Vec<_>>(),
-        vec!["read_file"]
-    );
-}
-
-#[test]
-fn verbatim_mirror_path_strips_ask_user_and_active_message() {
-    // Runs the same two steps as production spawn: child_safe_tool_specs, then strip_ask_user_question_tool
-    let parent = vec![
-        tool(
-            "read_file",
-            Some("read"),
-            serde_json::json!({"type": "object"}),
-        ),
-        tool(
-            "ask_user_question",
-            Some("ask"),
-            serde_json::json!({"type": "object"}),
-        ),
-        tool(
-            SEND_SUBAGENT_MESSAGE_TOOL_NAME,
-            Some("message"),
-            serde_json::json!({"type": "object"}),
-        ),
-        tool(
-            "relay_to_subagent",
-            Some("renamed"),
-            serde_json::json!({"type": "object"}),
-        ),
-        tool(
-            "grep",
-            None,
-            serde_json::json!({"type": "object", "required": ["pattern"]}),
-        ),
-    ];
-
-    let mut tools =
-        child_safe_tool_specs(parent, ChildToolProjection::VerbatimMirror, kind_for_name);
-    crate::agent::subagent::strip_ask_user_question_tool(&mut tools);
-
-    assert_eq!(
-        tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
-        vec!["read_file", "grep"]
-    );
-    assert!(tools.iter().all(|t| {
-        t.name != "ask_user_question"
-            && t.name != SEND_SUBAGENT_MESSAGE_TOOL_NAME
-            && t.name != "relay_to_subagent"
-    }));
 }
 
 #[test]
@@ -329,14 +402,23 @@ fn v2_collaboration_tools_survive_child_projection() {
             "wait_agent",
             "interrupt_agent",
         ];
-        (V2.contains(&name) || name == "relay_to_subagent").then_some(ToolKind::ActiveAgentMessage)
+        if V2.contains(&name) || name == "relay_to_subagent" {
+            Some(ToolKind::ActiveAgentMessage)
+        } else {
+            kind_for_name(name)
+        }
     };
 
     for projection in [
         ChildToolProjection::Rebuilt,
         ChildToolProjection::VerbatimMirror,
     ] {
-        let projected = child_safe_tool_specs(parent.clone(), projection, &v2_kind_for_name);
+        let projected = child_safe_tool_specs(
+            parent.clone(),
+            projection,
+            ChildMessagingGrant::Ungranted,
+            &v2_kind_for_name,
+        );
         assert_eq!(
             projected
                 .iter()
@@ -354,4 +436,39 @@ fn v2_collaboration_tools_survive_child_projection() {
             "projection {projection:?} must keep v2 collaboration tools and strip only the v1 active-message tool"
         );
     }
+}
+
+#[test]
+fn verbatim_mirror_drops_parent_only_tools_the_child_cannot_resolve() {
+    // Plan mode and ask-user exist only in the parent's bridge; the mirror must not advertise tools the child cannot run
+    let parent = vec![
+        tool("read_file", Some("read"), serde_json::json!({})),
+        tool("enter_plan_mode", Some("plan"), serde_json::json!({})),
+        tool("exit_plan_mode", Some("plan"), serde_json::json!({})),
+        tool("ask_user_question", Some("ask"), serde_json::json!({})),
+        tool("grep", None, serde_json::json!({})),
+    ];
+
+    let projected = child_safe_tool_specs(
+        parent.clone(),
+        ChildToolProjection::VerbatimMirror,
+        ChildMessagingGrant::Ungranted,
+        kind_for_name,
+    );
+
+    assert_eq!(
+        projected
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["read_file", "grep"]
+    );
+    assert_eq!(
+        serde_json::to_vec(&projected).unwrap(),
+        serde_json::to_vec(&[
+            parent.first().expect("parent tool 0").clone(),
+            parent.get(4).expect("parent tool 4").clone(),
+        ])
+        .unwrap()
+    );
 }

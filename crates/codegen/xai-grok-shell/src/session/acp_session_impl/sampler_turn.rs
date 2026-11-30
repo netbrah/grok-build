@@ -2,6 +2,7 @@
 //! It also covers sampling-failure recovery and per-response usage recording.
 
 use super::*;
+use crate::session::persistence::{PersistedAgent, PersistenceMsg};
 use xai_grok_login::backend::{ActiveAuthBackend, AuthBackend};
 use xai_grok_telemetry::region;
 use xai_grok_telemetry::region::Parent;
@@ -23,10 +24,14 @@ pub(super) const MAX_TRANSIENT_TURN_RETRIES: u32 = 3;
 /// Auto-recovery, stop-hook continuations, and the goal loop re-enter `process_conversation_turn` within one prompt and would reset a local.
 pub(super) const MAX_TRANSIENT_RETRIES_PER_PROMPT: u32 = 10;
 
-/// Wall-clock budget per recovery episode (first transient failure after a success until the next success).
-/// This bounds how many idle stalls can stack up: each stalled attempt burns a full idle-detector cycle before it even fails.
-pub(super) const MAX_TRANSIENT_RETRY_WINDOW: std::time::Duration =
+/// Floor of the per-episode wall clock; `transient_retry_window` is the effective bound.
+pub(super) const TRANSIENT_RETRY_WINDOW_FLOOR: std::time::Duration =
     std::time::Duration::from_secs(10 * 60);
+
+/// Checked at each failure; a stalled retry burns a detector cycle, so `2 * idle_timeout` keeps at least two admissible.
+pub(super) fn transient_retry_window(idle_timeout: std::time::Duration) -> std::time::Duration {
+    TRANSIENT_RETRY_WINDOW_FLOOR.max(idle_timeout.saturating_mul(2))
+}
 
 /// Turn-loop retry state for the transient arm.
 /// The window is evaluated at failure time (`tokio::time::Instant` so paused-clock tests can drive it).
@@ -38,7 +43,6 @@ pub(crate) struct TransientRetryState {
     pub(crate) prompt_attempts: u32,
     /// First transient failure of the current recovery episode (`None` until one happens; cleared on success).
     pub(crate) episode_start: Option<tokio::time::Instant>,
-    /// Spawn-resolved kill switch (foreground root sessions only).
     pub(crate) enabled: bool,
 }
 
@@ -51,12 +55,10 @@ pub(super) fn transient_display_ceiling(step_attempts: u32, prompt_attempts: u32
 }
 
 impl TransientRetryState {
-    fn budget_remaining(&self) -> bool {
+    fn budget_remaining(&self, window: std::time::Duration) -> bool {
         self.step_attempts < MAX_TRANSIENT_TURN_RETRIES
             && self.prompt_attempts < MAX_TRANSIENT_RETRIES_PER_PROMPT
-            && self
-                .episode_start
-                .is_none_or(|s| s.elapsed() < MAX_TRANSIENT_RETRY_WINDOW)
+            && self.episode_start.is_none_or(|s| s.elapsed() < window)
     }
 }
 
@@ -72,10 +74,11 @@ const _: () = assert!(MAX_TRANSIENT_TURN_RETRIES as usize == TRANSIENT_TURN_RETR
 
 /// Delay before resubmit `attempts_used + 1`, clamped to the last rung.
 pub(super) fn transient_backoff_delay(attempts_used: u32) -> std::time::Duration {
-    TRANSIENT_TURN_RETRY_BACKOFF[usize::min(
-        attempts_used as usize,
-        TRANSIENT_TURN_RETRY_BACKOFF.len() - 1,
-    )]
+    TRANSIENT_TURN_RETRY_BACKOFF
+        .get(attempts_used as usize)
+        .or(TRANSIENT_TURN_RETRY_BACKOFF.last())
+        .copied()
+        .unwrap_or(std::time::Duration::from_secs(30))
 }
 
 /// Stream stalls (never retried internally), transport errors, retryable 5xx.
@@ -109,7 +112,8 @@ pub(super) fn transient_retry_eligible(error: &xai_grok_sampler::SamplingErrorIn
         | SamplingErrorKind::DoomLoopDetected
         // pause_turn is a dedicated typed terminal (apex-ayl.49 N1): deterministic,
         // never transient-retry-eligible (re-sending cannot change the control)
-        | SamplingErrorKind::UnsupportedStopControl => false,
+        | SamplingErrorKind::UnsupportedStopControl
+        | SamplingErrorKind::IncompleteTurn => false,
     }
 }
 
@@ -303,14 +307,296 @@ fn revoked_sampling_info() -> xai_grok_sampler::SamplingErrorInfo {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static BYOK_WRITE_PROBE: std::cell::RefCell<Option<xai_chat_state::RequestTransportBinding>> = const { std::cell::RefCell::new(None) };
+}
+pub(super) struct PreparedTurnTools {
+    pub(super) builtin_defs: Vec<ToolDefinition>,
+    pub(super) mcp_specs: Vec<ToolSpec>,
+    pub(super) inventory: child_tool_projection::ToolIdentityInventory,
+    pub(super) builtin_coordinates: Vec<usize>,
+    pub(super) mcp_coordinates: Vec<usize>,
+    native_inputs: Option<
+        std::sync::Arc<
+            xai_grok_sampling_types::conversation::native_search_history::NativeEligibleInputs,
+        >,
+    >,
+    messages_variant: Option<Box<Self>>,
+}
+
+impl PreparedTurnTools {
+    pub(super) fn for_backend(&self, backend: &xai_grok_sampling_types::ApiBackend) -> &Self {
+        if *backend == xai_grok_sampling_types::ApiBackend::Messages {
+            self.messages_variant.as_deref().unwrap_or(self)
+        } else {
+            self
+        }
+    }
+}
+
+pub(super) struct PrimaryNativeReceipt {
+    lease: xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
+    phase: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BridgeDeclarationSource {
+    Prepared,
+    Fork,
+}
+
+#[derive(Clone)]
+pub(super) struct BridgeDeclarationProjection {
+    pub(super) bundle: ToolSpecBundle,
+    mcp_membership: std::collections::BTreeSet<String>,
+    appended: Vec<ToolSpec>,
+    appended_native_entries: Vec<
+        Option<xai_grok_sampling_types::conversation::native_search_history::NativeEligibleEntry>,
+    >,
+    source: BridgeDeclarationSource,
+}
+
+impl BridgeDeclarationProjection {
+    pub(super) fn prepared(
+        bundle: ToolSpecBundle,
+        mcp_membership: std::collections::BTreeSet<String>,
+    ) -> Self {
+        Self {
+            bundle,
+            mcp_membership,
+            appended: Vec::new(),
+            appended_native_entries: Vec::new(),
+            source: BridgeDeclarationSource::Prepared,
+        }
+    }
+
+    pub(super) fn fork(bundle: ToolSpecBundle) -> Self {
+        Self {
+            bundle,
+            mcp_membership: std::collections::BTreeSet::new(),
+            appended: Vec::new(),
+            appended_native_entries: Vec::new(),
+            source: BridgeDeclarationSource::Fork,
+        }
+    }
+
+    pub(super) fn append_structured_output(&mut self, schema: serde_json::Value) {
+        let declaration = ToolSpec {
+            name: "StructuredOutput".to_string(),
+            description: Some(
+                "Return your final answer as JSON matching the required schema. \
+                 Call this exactly once, at the end."
+                    .to_string(),
+            ),
+            parameters: schema,
+            exposure: xai_grok_sampling_types::ToolExposure::default(),
+        };
+        let entry = Self::checked_native_entry(
+            self.bundle.specs.len() + self.appended.len(),
+            xai_grok_sampling_types::conversation::native_search_history::NativeNamespaceKind::GrokBuild,
+            "grok_build".to_string(),
+            "StructuredOutput".to_string(),
+            declaration.clone(),
+        );
+        self.appended.push(declaration);
+        self.appended_native_entries.push(entry.ok());
+    }
+
+    fn checked_native_entry(
+        position: usize,
+        kind: xai_grok_sampling_types::conversation::native_search_history::NativeNamespaceKind,
+        qualified_namespace: String,
+        child_name: String,
+        declaration: ToolSpec,
+    ) -> Result<
+        xai_grok_sampling_types::conversation::native_search_history::NativeEligibleEntry,
+        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+    > {
+        use sha2::{Digest, Sha256};
+        use xai_grok_sampling_types::conversation::native_search_history::{
+            NATIVE_SOURCE_BYTES, NativeEligibleEntry, encode_native,
+        };
+        let schema = encode_native(&declaration.parameters, NATIVE_SOURCE_BYTES)?;
+        let schema_digest = format!("{:x}", Sha256::digest(&schema));
+        NativeEligibleEntry::checked(
+            position,
+            kind,
+            qualified_namespace,
+            child_name,
+            declaration,
+            schema.into(),
+            schema_digest,
+        )
+    }
+
+    pub(super) fn candidates(&self) -> xai_chat_state::NativeToolCandidates {
+        let candidates = self.candidates_for_bundle(&self.bundle);
+        if let Some(variant) = &self.bundle.messages_variant {
+            candidates.with_messages_variant(self.candidates_for_bundle(variant))
+        } else {
+            candidates
+        }
+    }
+
+    fn candidates_for_bundle(
+        &self,
+        bundle: &ToolSpecBundle,
+    ) -> xai_chat_state::NativeToolCandidates {
+        let specs: Vec<_> = bundle.specs.iter().chain(&self.appended).cloned().collect();
+        let native_inputs = if self.appended_native_entries.is_empty() {
+            bundle.native_inputs.clone()
+        } else {
+            (|| {
+                let mut entries = match &bundle.native_inputs {
+                    Some(inputs) if inputs.matches_specs(&bundle.specs) => {
+                        inputs.entries().to_vec()
+                    }
+                    None if bundle.specs.is_empty() && bundle.has_valid_identity() => Vec::new(),
+                    _ => return None,
+                };
+                for entry in &self.appended_native_entries {
+                    entries.push(entry.clone()?);
+                }
+                xai_grok_sampling_types::conversation::native_search_history::NativeEligibleInputs::checked(entries, specs.len())
+                    .ok()
+                    .map(std::sync::Arc::new)
+            })()
+        };
+        xai_chat_state::NativeToolCandidates::with_mcp_membership(
+            specs,
+            self.mcp_membership.clone(),
+        )
+        .with_native_inputs(native_inputs)
+    }
+}
+
 impl SessionActor {
-    pub(super) async fn prepare_tool_definitions_timed(&self) -> (Vec<ToolDefinition>, u64) {
-        let prep_span = region::Region::from_span(tracing::info_span!(
-            "turn.tool_prep",
-            mcp_wait_ms = tracing::field::Empty,
-            total_prep_ms = tracing::field::Empty,
-            tool_count = tracing::field::Empty,
-        ));
+    pub(super) fn project_bound_bridge_declarations(
+        &self,
+        request: &mut ConversationRequest,
+        binding: &xai_chat_state::RequestTransportBinding,
+        projection: &BridgeDeclarationProjection,
+    ) -> Result<(), crate::sampling::error::SamplingError> {
+        self.project_bridge_declarations(request, &binding.config.api_backend, projection)
+    }
+
+    pub(super) fn project_bridge_declarations(
+        &self,
+        request: &mut ConversationRequest,
+        backend: &xai_grok_sampling_types::ApiBackend,
+        projection: &BridgeDeclarationProjection,
+    ) -> Result<(), crate::sampling::error::SamplingError> {
+        let admitted = request
+            .search_admission
+            .is_some_and(xai_grok_sampling_types::SearchAdmission::admitted);
+        if *backend == xai_grok_sampling_types::ApiBackend::ChatCompletions && admitted {
+            tracing::debug!(
+                "Chat Completions native admission is unsupported; bridge declarations retained"
+            );
+        }
+        if !admitted
+            || !matches!(
+                backend,
+                xai_grok_sampling_types::ApiBackend::Responses
+                    | xai_grok_sampling_types::ApiBackend::Messages
+            )
+            || (*backend == xai_grok_sampling_types::ApiBackend::Messages
+                && !request
+                    .tools
+                    .iter()
+                    .any(|tool| tool.exposure == xai_grok_sampling_types::ToolExposure::Deferred))
+        {
+            return Ok(());
+        }
+        let invalid_identity = || {
+            crate::sampling::error::SamplingError::InvalidConfiguration(match projection.source {
+                BridgeDeclarationSource::Prepared => {
+                    "prepared bridge identity is unavailable or mismatched"
+                }
+                BridgeDeclarationSource::Fork => {
+                    "fork bridge identity is unavailable or mismatched"
+                }
+            })
+        };
+        let bundle = projection.bundle.for_backend(backend);
+        if !bundle.has_valid_identity() {
+            return Err(invalid_identity());
+        }
+        let companion = bundle.companion.as_ref().ok_or_else(invalid_identity)?;
+        let selected: Vec<_> = bundle
+            .specs
+            .iter()
+            .zip(&companion.coordinates)
+            .filter(|(spec, _)| {
+                *backend == xai_grok_sampling_types::ApiBackend::Messages
+                    || !projection.mcp_membership.contains(&spec.name)
+            })
+            .map(|(_, coordinate)| Some(companion.inventory[*coordinate].2))
+            .chain(projection.appended.iter().map(|_| None))
+            .collect();
+        // Selection reads only these captured row fields; preparation owns all schemas and identities.
+        let expected =
+            projection
+                .candidates()
+                .select_for_row(&xai_grok_sampling_types::SamplingConfig {
+                    api_backend: backend.clone(),
+                    supports_search_tool: admitted,
+                    ..Default::default()
+                });
+        if request.tools.len() != selected.len()
+            || request.tools.len() != expected.len()
+            || request
+                .tools
+                .iter()
+                .zip(&expected)
+                .any(|(actual, expected)| {
+                    actual.name != expected.name
+                        || actual.description != expected.description
+                        || actual.parameters != expected.parameters
+                        || actual.exposure != expected.exposure
+                })
+        {
+            return Err(invalid_identity());
+        }
+        let is_bridge = |kind| {
+            matches!(
+                kind,
+                Some(
+                    xai_grok_tools::types::tool::ToolKind::SearchTool
+                        | xai_grok_tools::types::tool::ToolKind::UseTool
+                )
+            )
+        };
+        if *backend == xai_grok_sampling_types::ApiBackend::Messages
+            && !request.tools.iter().zip(&selected).any(|(tool, kind)| {
+                tool.exposure == xai_grok_sampling_types::ToolExposure::Deferred
+                    && !is_bridge(*kind)
+            })
+        {
+            return Ok(());
+        }
+        let mut position = 0;
+        let mut positions = Vec::new();
+        request.tools.retain(|_| {
+            let bridge = is_bridge(selected[position]);
+            position += 1;
+            if !bridge {
+                positions.push(position - 1);
+            }
+            !bridge
+        });
+        request.native_eligible_inputs = request
+            .native_eligible_inputs
+            .take()
+            .and_then(|inputs| inputs.select(&positions, &request.tools).ok())
+            .map(std::sync::Arc::new);
+        Ok(())
+    }
+}
+
+impl SessionActor {
+    async fn wait_for_tool_preparation(&self) -> u64 {
         let mcp_wait_start = tokio::time::Instant::now();
         let full_wait = self.requires_full_mcp_wait();
         if (full_wait || matches!(self.mcp_strategy.get(), McpInitStrategy::Blocking))
@@ -325,7 +611,217 @@ impl SessionActor {
                 self.wait_for_mcp_startup_grace().await;
             }
         }
-        let mcp_wait_ms = mcp_wait_start.elapsed().as_millis() as u64;
+        mcp_wait_start.elapsed().as_millis() as u64
+    }
+
+    pub(super) async fn prepare_native_tool_candidates_timed(&self) -> (PreparedTurnTools, u64) {
+        let prep_span = region::Region::from_span(tracing::info_span!(
+            "turn.tool_prep",
+            mcp_wait_ms = tracing::field::Empty,
+            total_prep_ms = tracing::field::Empty,
+            tool_count = tracing::field::Empty,
+        ));
+        let prep_start = tokio::time::Instant::now();
+        let mcp_wait_ms = self.wait_for_tool_preparation().await;
+        let bridge = self.agent.borrow().tool_bridge().clone();
+        let variants = bridge.tool_definition_variants();
+        let snapshot: Vec<_> = variants
+            .iter()
+            .map(|entry| (entry.definition.clone(), entry.namespace, entry.kind))
+            .collect();
+        let messages_snapshot: Vec<_> = variants
+            .into_iter()
+            .map(|entry| (entry.inline_mcp_definition, entry.namespace, entry.kind))
+            .collect();
+        #[cfg(test)]
+        {
+            let config = self.chat_state_handle.get_sampling_config().await;
+            let traced = if config.is_some_and(|config| {
+                config.api_backend == xai_grok_sampling_types::ApiBackend::Messages
+            }) {
+                &messages_snapshot
+            } else {
+                &snapshot
+            };
+            tests::after_native_candidate_snapshot(
+                &traced
+                    .iter()
+                    .map(|(definition, namespace, _)| (definition.clone(), *namespace))
+                    .collect::<Vec<_>>(),
+            )
+            .await;
+        }
+        let mut prepared = self.native_tools_from_inventory(snapshot.into());
+        prepared.messages_variant = Some(Box::new(
+            self.native_tools_from_inventory(messages_snapshot.into()),
+        ));
+        let tool_count =
+            self.turn_base_tool_specs(&prepared.builtin_defs).len() + prepared.mcp_specs.len();
+        prep_span.span().record("mcp_wait_ms", mcp_wait_ms as i64);
+        prep_span
+            .span()
+            .record("total_prep_ms", prep_start.elapsed().as_millis() as i64);
+        prep_span.span().record("tool_count", tool_count as i64);
+        prep_span.close();
+        (prepared, mcp_wait_ms)
+    }
+
+    fn native_tools_from_inventory(
+        &self,
+        inventory: child_tool_projection::ToolIdentityInventory,
+    ) -> PreparedTurnTools {
+        use xai_grok_tools::types::tool::ToolNamespace;
+        let native_inputs = if inventory.is_empty() {
+            None
+        } else {
+            (|| {
+                use xai_grok_sampling_types::conversation::native_search_history::{
+                    NativeEligibleInputs, NativeNamespaceKind,
+                };
+                let mut entries = Vec::new();
+                for (position, (definition, namespace, _)) in inventory.iter().enumerate() {
+                    let kind = match namespace {
+                        ToolNamespace::GrokBuild => NativeNamespaceKind::GrokBuild,
+                        ToolNamespace::GrokBuildConcise => NativeNamespaceKind::GrokBuildConcise,
+                        ToolNamespace::GrokBuildHashline => NativeNamespaceKind::GrokBuildHashline,
+                        ToolNamespace::Codex => NativeNamespaceKind::Codex,
+                        ToolNamespace::OpenCode => NativeNamespaceKind::OpenCode,
+                        ToolNamespace::MCP => NativeNamespaceKind::Mcp,
+                    };
+                    let (qualified_namespace, child_name) = if *namespace == ToolNamespace::MCP {
+                        let Some((_, server, child)) =
+                            xai_grok_mcp::servers::parse_mcp_qualified_name(
+                                &definition.function.name
+                            )
+                        else {
+                            continue;
+                        };
+                        (server.to_owned(), child.to_owned())
+                    } else {
+                        let name = match namespace {
+                            ToolNamespace::GrokBuild => "grok_build",
+                            ToolNamespace::GrokBuildConcise => "grok_build_concise",
+                            ToolNamespace::GrokBuildHashline => "grok_build_hashline",
+                            ToolNamespace::Codex => "codex",
+                            ToolNamespace::OpenCode => "opencode",
+                            ToolNamespace::MCP => unreachable!(),
+                        };
+                        (name.to_owned(), definition.function.name.clone())
+                    };
+                    entries.push(BridgeDeclarationProjection::checked_native_entry(
+                        position,
+                        kind,
+                        qualified_namespace,
+                        child_name,
+                        ToolSpec::from(definition.clone()),
+                    )?);
+                }
+                NativeEligibleInputs::checked(entries, inventory.len()).map(std::sync::Arc::new)
+            })()
+            .map_err(
+                |reason:
+                    xai_grok_sampling_types::conversation::native_search_history::
+                        NativeUnavailable| {
+                    tracing::debug!(?reason, "native eligible snapshot unavailable");
+                }
+            )
+            .ok()
+        };
+
+        let plan_active = self.plan_mode.lock().is_active();
+        let (builtin_entries, mcp_entries): (Vec<_>, Vec<_>) = inventory
+            .iter()
+            .cloned()
+            .enumerate()
+            .partition(|(_, (_, namespace, _))| *namespace != ToolNamespace::MCP);
+        let (builtin_coordinates, builtin_defs): (Vec<_>, Vec<_>) = builtin_entries
+            .into_iter()
+            .flat_map(|(coordinate, (definition, _, _))| {
+                filter_cursor_tools_by_plan_mode(vec![definition], plan_active)
+                    .into_iter()
+                    .map(move |definition| (coordinate, definition))
+            })
+            .unzip();
+        let mut mcp_entries: Vec<_> = mcp_entries
+            .into_iter()
+            .filter(|(_, (definition, _, _))| {
+                xai_grok_mcp::servers::parse_mcp_qualified_name(&definition.function.name).is_some()
+            })
+            .flat_map(|(coordinate, (definition, _, _))| {
+                filter_cursor_tools_by_plan_mode(vec![definition], plan_active)
+                    .into_iter()
+                    .map(move |definition| (coordinate, ToolSpec::from(definition)))
+            })
+            .collect();
+        mcp_entries.sort_by(|a, b| a.1.name.cmp(&b.1.name));
+        let (mcp_coordinates, mcp_specs): (Vec<_>, Vec<_>) = mcp_entries.into_iter().unzip();
+        PreparedTurnTools {
+            builtin_defs,
+            mcp_specs,
+            inventory,
+            builtin_coordinates,
+            mcp_coordinates,
+            native_inputs,
+            messages_variant: None,
+        }
+    }
+
+    pub(super) fn prepared_tool_bundle(&self, prepared: &PreparedTurnTools) -> ToolSpecBundle {
+        let builtins = prepared
+            .builtin_coordinates
+            .iter()
+            .zip(&prepared.builtin_defs)
+            .flat_map(|(coordinate, definition)| {
+                self.turn_base_tool_specs(std::slice::from_ref(definition))
+                    .into_iter()
+                    .map(move |spec| (*coordinate, spec))
+            });
+        let mcp = prepared
+            .mcp_coordinates
+            .iter()
+            .copied()
+            .zip(prepared.mcp_specs.iter().cloned());
+        let selected: Vec<_> = builtins.chain(mcp).collect();
+        let positions: Vec<_> = selected.iter().map(|(position, _)| *position).collect();
+        let specs: Vec<_> = selected.iter().map(|(_, spec)| spec.clone()).collect();
+        let inputs = prepared
+            .native_inputs
+            .as_ref()
+            .and_then(|inputs| inputs.select_exposure(&positions, &specs).ok())
+            .map(std::sync::Arc::new);
+        let bundle = ToolSpecBundle::from_selected(prepared.inventory.clone(), selected)
+            .with_native_inputs(inputs);
+        if let Some(variant) = &prepared.messages_variant {
+            bundle.with_messages_variant(self.prepared_tool_bundle(variant))
+        } else {
+            bundle
+        }
+    }
+
+    pub(super) fn turn_native_tool_candidates(
+        &self,
+        prepared: &PreparedTurnTools,
+    ) -> xai_chat_state::NativeToolCandidates {
+        BridgeDeclarationProjection::prepared(
+            self.prepared_tool_bundle(prepared),
+            prepared
+                .mcp_specs
+                .iter()
+                .map(|spec| spec.name.clone())
+                .collect(),
+        )
+        .candidates()
+    }
+
+    pub(super) async fn prepare_tool_definitions_timed(&self) -> (Vec<ToolDefinition>, u64) {
+        let prep_span = region::Region::from_span(tracing::info_span!(
+            "turn.tool_prep",
+            mcp_wait_ms = tracing::field::Empty,
+            total_prep_ms = tracing::field::Empty,
+            tool_count = tracing::field::Empty,
+        ));
+        let mcp_wait_start = tokio::time::Instant::now();
+        let mcp_wait_ms = self.wait_for_tool_preparation().await;
 
         let defs = self.prepare_tool_definitions_inner().await;
         prep_span.span().record("mcp_wait_ms", mcp_wait_ms as i64);
@@ -345,10 +841,23 @@ impl SessionActor {
     /// Shared with `SnapshotToolDefinitions` so verbatim mirrors preserve the parent schema.
     pub(crate) fn turn_base_tool_specs(&self, defs: &[ToolDefinition]) -> Vec<ToolSpec> {
         let backend_search_active = self.backend_search_active();
+        // apex-waj.86: the operator's per-row withheld names, resolved off the
+        // current row. Route-neutral by construction: the admitted-route
+        // lowering (responses.rs) is the only consumer of `exposure`, so an
+        // un-admitted route stays byte-identical and an unmarked row withholds
+        // nothing.
+        let deferred = self
+            .models_manager
+            .model_deferred_tools(self.models_manager.current_model_id().0.as_ref());
         defs.iter()
             .filter(|td| !backend_search_active || td.function.name != "web_search")
-            .cloned()
-            .map(ToolSpec::from)
+            .map(|td| {
+                let mut spec = ToolSpec::from(td.clone());
+                if deferred.contains(&td.function.name) {
+                    spec.exposure = xai_grok_sampling_types::ToolExposure::Deferred;
+                }
+                spec
+            })
             .collect()
     }
 
@@ -430,10 +939,61 @@ impl SessionActor {
         let bridge = self.agent.borrow().tool_bridge().clone();
 
         // Local mode: tool search is always enabled
-        let defs = bridge.tool_definitions_builtins_only().await;
+        let defs = if self.mcp_file_forms_hidden().await {
+            bridge.tool_definitions_builtins_only_inline_mcp().await
+        } else {
+            bridge.tool_definitions_builtins_only().await
+        };
 
         let plan_active = self.plan_mode.lock().is_active();
         filter_cursor_tools_by_plan_mode(defs, plan_active)
+    }
+
+    pub(super) fn prepare_parent_tool_bundle(&self) -> ToolSpecBundle {
+        let bridge = self.agent.borrow().tool_bridge().clone();
+        let variants = bridge.tool_definition_variants();
+        let full: Vec<_> = variants
+            .iter()
+            .map(|entry| (entry.definition.clone(), entry.namespace, entry.kind))
+            .collect();
+        let messages: Vec<_> = variants
+            .into_iter()
+            .map(|entry| (entry.inline_mcp_definition, entry.namespace, entry.kind))
+            .collect();
+        self.parent_tool_bundle_from_inventory(full.into())
+            .with_messages_variant(self.parent_tool_bundle_from_inventory(messages.into()))
+    }
+
+    fn parent_tool_bundle_from_inventory(
+        &self,
+        inventory: child_tool_projection::ToolIdentityInventory,
+    ) -> ToolSpecBundle {
+        let prepared = self.native_tools_from_inventory(inventory.clone());
+        let selected: Vec<_> = prepared
+            .builtin_coordinates
+            .iter()
+            .copied()
+            .zip(&prepared.builtin_defs)
+            .flat_map(|(coordinate, definition)| {
+                self.turn_base_tool_specs(std::slice::from_ref(definition))
+                    .into_iter()
+                    .map(move |spec| (coordinate, spec))
+            })
+            .collect();
+        ToolSpecBundle::from_selected(inventory, selected)
+            .child_safe(child_tool_projection::ChildToolProjection::VerbatimMirror)
+    }
+
+    /// Messages-backed models never see `use_tool`'s file forms: the Anthropic Messages API rejects the schema's
+    /// root-level union (`oneOf`) with HTTP 400, which fails every turn. Checked per request because a model switch
+    /// mid-session keeps the finalized toolset.
+    pub(crate) async fn mcp_file_forms_hidden(&self) -> bool {
+        self.chat_state_handle
+            .get_sampling_config()
+            .await
+            .is_some_and(|config| {
+                config.api_backend == xai_grok_sampling_types::ApiBackend::Messages
+            })
     }
 
     pub(super) fn model_auth_facts(&self, model_id: &str) -> crate::agent::config::ModelAuthFacts {
@@ -487,10 +1047,14 @@ impl SessionActor {
     }
 
     /// The single writer of a provider mint/rotation into chat-state credentials.
-    async fn set_chat_api_key(&self, new_key: String) {
-        let mut creds = self.chat_state_handle.get_credentials().await;
-        creds.api_key = Some(new_key);
-        self.chat_state_handle.update_credentials(creds);
+    async fn set_chat_api_key(
+        &self,
+        new_key: String,
+        captured: &xai_chat_state::RequestTransportBinding,
+    ) {
+        self.chat_state_handle
+            .patch_api_key(captured.clone(), Some(new_key))
+            .await;
     }
 
     /// Pre-turn arm for a provider-backed model: mint on a cold cache, re-mint near expiry, and adopt a rotation that chat state missed.
@@ -500,7 +1064,8 @@ impl SessionActor {
         provider: &xai_grok_login::AuthProviderRef,
         current_key: Option<&str>,
         model_id: &str,
-    ) {
+        captured: &xai_chat_state::RequestTransportBinding,
+    ) -> Option<String> {
         match provider.ensure_fresh_token(current_key).await {
             xai_grok_login::ProviderRefreshOutcome::Rotated(new_key) => {
                 tracing::info!(
@@ -509,9 +1074,10 @@ impl SessionActor {
                     cold = current_key.is_none(),
                     "auth provider token rotated pre-turn"
                 );
-                self.set_chat_api_key(new_key).await;
+                self.set_chat_api_key(new_key.clone(), captured).await;
+                Some(new_key)
             }
-            xai_grok_login::ProviderRefreshOutcome::Unchanged => {}
+            xai_grok_login::ProviderRefreshOutcome::Unchanged => None,
             // A genuine mint failure; the 401 arm handles the rejection.
             xai_grok_login::ProviderRefreshOutcome::MintFailed => {
                 tracing::warn!(
@@ -529,17 +1095,22 @@ impl SessionActor {
                         "cold": current_key.is_none(),
                     })),
                 );
+                None
             }
             // Unusable provider: already warned once, no per-turn breadcrumb.
-            xai_grok_login::ProviderRefreshOutcome::Unusable => {}
+            xai_grok_login::ProviderRefreshOutcome::Unusable => None,
         }
     }
 
-    /// 401 arm for a provider-backed model: re-run the helper once and resubmit.
+    /// Rotate the failed binding and conditionally update its actor source after a provider 401.
     /// A missing key means the cold mint failed and the request went out unauthenticated, so mint instead.
     /// Returns `false` when the fresh-mint guard blocked the re-run or the helper failed; the 401 then becomes a terminal error.
-    async fn try_provider_401_recovery(&self, provider: &xai_grok_login::AuthProviderRef) -> bool {
-        let rejected_key = self.chat_state_handle.get_credentials().await.api_key;
+    async fn try_provider_401_recovery(
+        &self,
+        provider: &xai_grok_login::AuthProviderRef,
+        captured: &mut xai_chat_state::RequestTransportBinding,
+    ) -> bool {
+        let rejected_key = captured.credentials.api_key.clone();
         let recovered = match rejected_key {
             Some(ref rejected_key) => provider.recover_rejected_token(rejected_key).await,
             None => provider.ensure_fresh_token(None).await.rotated(),
@@ -567,7 +1138,8 @@ impl SessionActor {
             Some(self.session_info.id.0.as_ref()),
             None,
         );
-        self.set_chat_api_key(new_key).await;
+        self.set_chat_api_key(new_key.clone(), captured).await;
+        captured.credentials.api_key = Some(new_key);
         true
     }
 
@@ -613,9 +1185,130 @@ impl SessionActor {
         }
     }
 
-    /// Reconstruct a full `SamplerConfig` (with credentials) by combining the actor's `SamplingConfig` and `Credentials`.
-    /// Folds in the URL-derived headers (cli-chat-proxy auth, the staging auth header) so the sampler crate stays URL-agnostic.
+    pub(super) async fn capture_transport_binding_or_default(
+        &self,
+    ) -> xai_chat_state::RequestTransportBinding {
+        self.chat_state_handle
+            .capture_transport_binding()
+            .await
+            .unwrap_or_else(|| xai_chat_state::RequestTransportBinding {
+                config: xai_grok_sampling_types::SamplingConfig {
+                    base_url: String::new(),
+                    mtls_cert_dir: None,
+                    model: String::new(),
+                    max_completion_tokens: None,
+                    temperature: None,
+                    top_p: None,
+                    max_retries: None,
+                    rate_limit_retry_threshold: None,
+                    api_backend: Default::default(),
+                    extra_headers: Default::default(),
+                    conversation_group_id: None,
+                    query_params: Default::default(),
+                    env_http_headers: Default::default(),
+                    context_window: std::num::NonZeroU64::new(256_000).unwrap(),
+                    max_request_bytes: None,
+                    reasoning_effort: None,
+                    reasoning_summary: None,
+                    ultra_wire_effort: None,
+                    stream_tool_calls: None,
+                    cache_ttl: None,
+                    thinking_replay: None,
+                    top_k: None,
+                    stop_sequences: None,
+                    disable_parallel_tool_use: None,
+                    tool_cache_breakpoint: None,
+                    // apex-waj.35: the row this fallback names is the empty id above, so the flag is
+                    // read for that id — `model_supports_search_tool` answers false for any id that
+                    // is not a catalog row (the un-admitted route), and it stays a derivation rather
+                    // than a literal if a row is ever keyed on an empty model.
+                    supports_search_tool: self.models_manager.model_supports_search_tool(""),
+                    server_tools: None,
+                    mcp_servers: None,
+                    mcp_toolset_server: None,
+                },
+                credentials: Default::default(),
+            })
+    }
+
+    /// Reconstruct from one atomic pair, retaining the legacy unavailable-actor fallback.
     pub(super) async fn reconstruct_full_config(&self) -> SamplingConfig {
+        let binding = self.capture_transport_binding_or_default().await;
+        #[cfg(test)]
+        tests::install_after_legacy_capture(self).await;
+        self.reconstruct_full_config_from_binding(&binding).await
+    }
+
+    async fn refresh_session_auth_from_binding(
+        &self,
+        binding: &xai_chat_state::RequestTransportBinding,
+    ) {
+        let cfg = &binding.config;
+        let gate = self.auth_gate(&cfg.model, &cfg.base_url);
+        self.log_auth_gate_unknown("reconstruct_full_config", gate, &cfg.base_url);
+        if gate.active()
+            && let Some(am) = self.auth_manager.as_ref()
+        {
+            #[cfg(test)]
+            tests::record_binding_refresh("gated_auth", &cfg.model, &cfg.base_url);
+            let _ = am.auth().await;
+        }
+    }
+
+    pub(super) async fn reconstruct_full_config_from_binding(
+        &self,
+        binding: &xai_chat_state::RequestTransportBinding,
+    ) -> SamplingConfig {
+        self.refresh_session_auth_from_binding(binding).await;
+        self.assemble_sampler_config_without_refresh(binding).await
+    }
+
+    /// Refresh-free turn overrides, including the child and session-local fields.
+    pub(super) async fn turn_sampler_config_from_binding(
+        &self,
+        binding: &xai_chat_state::RequestTransportBinding,
+    ) -> SamplingConfig {
+        let mut sampler_config = self.assemble_sampler_config_without_refresh(binding).await;
+        if self.tool_context.task_output_token_budget.is_some()
+            || self.tool_context.sampler_retry_only_before_output
+        {
+            sampler_config.doom_loop_recovery = None;
+        }
+        sampler_config.idle_timeout_secs = Some(self.inference_idle_timeout.as_secs());
+        sampler_config
+    }
+
+    pub(super) async fn prepare_bound_sampler_for_turn(
+        &self,
+        binding: &mut xai_chat_state::RequestTransportBinding,
+    ) -> SamplingConfig {
+        self.refresh_token_if_expired_from_binding(binding).await;
+        self.refresh_session_auth_from_binding(binding).await;
+        let sampler_config = self.turn_sampler_config_from_binding(binding).await;
+        #[cfg(test)]
+        tests::record_binding_config("default", &sampler_config);
+        self.sampler_handle.update_config(sampler_config.clone());
+        sampler_config
+    }
+
+    pub(super) async fn prepare_chat_completion_from_binding(
+        &self,
+        binding: &mut xai_chat_state::RequestTransportBinding,
+        force_http1: bool,
+    ) -> Result<xai_grok_sampler::SamplingClient, acp::Error> {
+        self.refresh_token_if_expired_from_binding(binding).await;
+        let mut full_config = self.reconstruct_full_config_from_binding(binding).await;
+        full_config.force_http1 = force_http1;
+        #[cfg(test)]
+        tests::record_binding_config("chat", &full_config);
+        xai_grok_sampler::SamplingClient::new(full_config).map_err(|e| self.to_acp_error(e))
+    }
+
+    /// Assemble captured transport fields with dynamic headers and a live bearer resolver.
+    pub(super) async fn assemble_sampler_config_without_refresh(
+        &self,
+        binding: &xai_chat_state::RequestTransportBinding,
+    ) -> SamplingConfig {
         #[allow(clippy::items_after_statements)]
         #[derive(Debug)]
         struct TraceContextInjector;
@@ -627,40 +1320,19 @@ impl SessionActor {
                     headers.insert("traceparent", v);
                 }
             }
+
+            fn set_span_parent(&self, span: &tracing::Span, traceparent: &str) {
+                if !xai_grok_otel::set_parent_from_traceparent(span, traceparent) {
+                    tracing::debug!(
+                        traceparent = %traceparent,
+                        "HTTP span did not adopt its trace parent"
+                    );
+                }
+            }
         }
 
-        let cfg = self
-            .chat_state_handle
-            .get_sampling_config()
-            .await
-            .unwrap_or_else(|| xai_grok_sampling_types::SamplingConfig {
-                base_url: String::new(),
-                mtls_cert_dir: None,
-                model: String::new(),
-                max_completion_tokens: None,
-                temperature: None,
-                top_p: None,
-                max_retries: None,
-                rate_limit_retry_threshold: None,
-                api_backend: Default::default(),
-                extra_headers: Default::default(),
-                conversation_group_id: None,
-                query_params: Default::default(),
-                env_http_headers: Default::default(),
-                context_window: std::num::NonZeroU64::new(256_000).unwrap(),
-                reasoning_effort: None,
-                ultra_wire_effort: None,
-                stream_tool_calls: None,
-                cache_ttl: None,
-                thinking_replay: None,
-                top_k: None,
-                stop_sequences: None,
-                disable_parallel_tool_use: None,
-                tool_cache_breakpoint: None,
-                server_tools: None,
-                mcp_servers: None,
-                mcp_toolset_server: None,
-            });
+        let cfg = binding.config.clone();
+        let creds = binding.credentials.clone();
         let model_family = {
             let models = self.models_manager.models();
             crate::agent::remote_config::resolve_catalog_key(
@@ -702,7 +1374,6 @@ impl SessionActor {
             })
             .unwrap_or(false)
         };
-        let creds = self.chat_state_handle.get_credentials().await;
         let model_facts = self.model_auth_facts(cfg.model.as_str());
         // Gate on the stable session classifier, not `creds.auth_type`; see `crate::agent::auth_method::session_token_auth_gate`
         // `cfg.base_url` keeps an `Unknown` BYOK status refreshable against first-party xAI hosts
@@ -711,11 +1382,6 @@ impl SessionActor {
         let gate =
             SessionTokenAuthGate::new(auth_method.as_deref(), model_facts.byok, &cfg.base_url);
         let use_bearer_resolver = gate.active();
-        self.log_auth_gate_unknown("reconstruct_full_config", gate, &cfg.base_url);
-        // Refresh the session token before the sampler reads it; gated to sessions that use it.
-        if use_bearer_resolver && let Some(am) = self.auth_manager.as_ref() {
-            let _ = am.auth().await;
-        }
         // Session path: only seed a wire-valid AT
         // Hard-expired keys must not land in default headers when the resolver has nothing to stamp
         let api_key = if use_bearer_resolver {
@@ -765,7 +1431,8 @@ impl SessionActor {
             &cfg.api_backend,
             &cfg.base_url,
         );
-        SamplingConfig {
+        let request_compression = crate::util::config::request_compression_for_url(&cfg.base_url);
+        let sampler_config = SamplingConfig {
             api_key,
             base_url: cfg.base_url,
             mtls_cert_dir: cfg.mtls_cert_dir,
@@ -775,15 +1442,18 @@ impl SessionActor {
             top_p: cfg.top_p,
             api_backend: cfg.api_backend,
             auth_scheme,
+            request_compression,
             extra_headers,
             conversation_group_id: cfg.conversation_group_id,
             extra_response_includes,
             query_params: cfg.query_params.clone(),
             env_http_headers: cfg.env_http_headers.clone(),
             context_window: cfg.context_window.get(),
+            max_request_bytes: cfg.max_request_bytes,
             client_version: creds.client_version,
             reasoning_effort: cfg.reasoning_effort,
             ultra_wire_effort: cfg.ultra_wire_effort,
+            reasoning_summary: cfg.reasoning_summary,
             force_http1: false,
             max_retries: cfg.max_retries.or(Some(self.max_retries)),
             rate_limit_retry_threshold: cfg.rate_limit_retry_threshold,
@@ -799,8 +1469,8 @@ impl SessionActor {
             stream_tool_calls: cfg.stream_tool_calls.unwrap_or(false),
             idle_timeout_secs: None,
             client_identifier: self.client_identifier.clone(),
-            deployment_id: crate::managed_config::resolve_deployment_id(
-                crate::managed_config::resolve_deployment_key().as_deref(),
+            deployment_id: xai_grok_cloud_config::managed_config::resolve_deployment_id(
+                xai_grok_cloud_config::managed_config::resolve_deployment_key().as_deref(),
             ),
             user_id: self
                 .auth_manager
@@ -830,7 +1500,10 @@ impl SessionActor {
             model_family,
             strict_responses_input,
             normalize_content_types,
-        }
+        };
+        #[cfg(test)]
+        tests::record_binding_config("assembled", &sampler_config);
+        sampler_config
     }
 
     /// Install the auto-mode permission classifier with a live LLM side-query.
@@ -1047,15 +1720,9 @@ impl SessionActor {
         &self,
         force_http1: bool,
     ) -> Result<xai_grok_sampler::SamplingClient, acp::Error> {
-        // Check if the JWT token is expired/near-expiration and refresh from config if needed
-        self.refresh_token_if_expired().await;
-
-        let mut full_config = self.reconstruct_full_config().await;
-        full_config.force_http1 = force_http1;
-        let sampling_client =
-            xai_grok_sampler::SamplingClient::new(full_config).map_err(|e| self.to_acp_error(e))?;
-
-        Ok(sampling_client)
+        let mut binding = self.capture_transport_binding_or_default().await;
+        self.prepare_chat_completion_from_binding(&mut binding, force_http1)
+            .await
     }
 
     // -----------------------------------------------------------------
@@ -1066,16 +1733,8 @@ impl SessionActor {
 
     /// Refresh auth and push a fresh `SamplerConfig` before each turn.
     pub(crate) async fn prepare_sampler_for_turn(&self) {
-        self.refresh_token_if_expired().await;
-        let mut sampler_config = self.reconstruct_full_config().await;
-        if self.tool_context.task_output_token_budget.is_some()
-            || self.tool_context.sampler_retry_only_before_output
-        {
-            sampler_config.doom_loop_recovery = None;
-        }
-        // Carry over the session's per-chunk idle timeout via `SamplerConfig.idle_timeout_secs`
-        sampler_config.idle_timeout_secs = Some(self.inference_idle_timeout.as_secs());
-        self.sampler_handle.update_config(sampler_config);
+        let mut binding = self.capture_transport_binding_or_default().await;
+        self.prepare_bound_sampler_for_turn(&mut binding).await;
     }
 
     /// Fold an auth remedy into a turn failure: its advice becomes the tail of the message.
@@ -1219,15 +1878,50 @@ impl SessionActor {
     /// Classify a terminal sampler failure and decide recovery.
     /// `transient`: turn-loop retry state (the loop owns the counters).
     /// `park`: already parked — a still-credential-less 401 re-parks without a recovery dispatch.
+    async fn apply_failure_context(
+        &self,
+        captured: &xai_chat_state::RequestTransportBinding,
+        window: Option<std::num::NonZeroU64>,
+    ) {
+        if self.compaction.context_window_override.is_none() {
+            self.chat_state_handle
+                .patch_sampling_fields(
+                    captured.clone(),
+                    xai_chat_state::SamplingFieldPatch {
+                        context_window: window,
+                        ..Default::default()
+                    },
+                )
+                .await;
+        }
+    }
     pub(crate) async fn handle_sampling_failure(
         self: &Arc<Self>,
         error: xai_grok_sampler::SamplingErrorInfo,
+        request_binding: &mut xai_chat_state::RequestTransportBinding,
         rate_limit_waits: u32,
         transient: TransientRetryState,
         mid_salvage_continuation: bool,
         park: TurnParkState,
     ) -> Result<SamplerFailureRecovery, acp::Error> {
         use xai_grok_sampler::SamplingErrorKind;
+
+        // Diagnostic cause text must not trigger salvage, compaction or credential recovery.
+        if error.kind == SamplingErrorKind::IncompleteTurn {
+            let terminal = crate::sampling::error::SamplingError::incomplete_turn_from_rendered(
+                &error.message,
+            );
+            let message = terminal.to_string();
+            self.log_terminal_failure(error.kind.as_ref(), None, &message);
+            self.send_xai_notification(XaiSessionUpdate::RetryState(
+                crate::extensions::notification::RetryState::Failed {
+                    error_type: error.kind.as_ref().to_owned(),
+                    message,
+                },
+            ))
+            .await;
+            return Err(crate::sampling::error::map_sampling_err_to_acp(terminal));
+        }
 
         // On an in-flight salvage continuation, a max-tokens failure or a probable context overflow is not terminal.
         // Return before the budgeted-child rewrites so the marker survives for workflow children.
@@ -1305,18 +1999,21 @@ impl SessionActor {
                 let percentage = xai_token_estimation::usage_percentage_u8(total_tokens, cw);
 
                 // Update the in-memory sampling config's `context_window` if the model reported a different value (mirror the legacy path's bookkeeping)
-                if let Some(mut cfg) = self.chat_state_handle.get_sampling_config().await
+                // merge: overflow-adjust the window, then patch the captured binding
+                if self.compaction.context_window_override.is_none()
                     && let Some(new_cw) = std::num::NonZeroU64::new(cw)
-                    && self.compaction.context_window_override.is_none()
                 {
-                    cfg.context_window = new_cw;
-                    self.chat_state_handle.update_sampling_config(cfg);
+                    let adjusted =
+                        self.context_window_after_overflow(&request_binding.config, new_cw);
+                    self.apply_failure_context(request_binding, Some(adjusted))
+                        .await;
                 }
 
                 let trigger_info = compaction::AutoCompactTriggerInfo {
                     tokens_used: total_tokens,
                     context_window: cw,
                     percentage,
+                    reason_override: None,
                 };
                 if let Err(e) = self.run_compact_only(trigger_info, false).await {
                     if Self::is_auth_compact_error(&e) {
@@ -1331,7 +2028,11 @@ impl SessionActor {
         // Telemetry and notification for terminal failures
         // The drainer already recorded `record_error_typed` from the `SamplingEvent::Failed` event
         // Here we send the `RetryState::Failed` notification, which the drainer intentionally skips because it would fire mid-retry
-        let detailed_message = error.message.clone();
+        let detailed_message = if error.kind == SamplingErrorKind::IdleTimeout {
+            crate::sampling::error::idle_timeout_user_message(self.inference_idle_timeout.as_secs())
+        } else {
+            error.message.clone()
+        };
 
         // 2. Encrypted-content mismatch: friendly error, no retry.
         //    Detect via the BadRequest and "encrypted_content" message pattern
@@ -1377,13 +2078,11 @@ impl SessionActor {
 
         // Auth-401 recovery only applies to refreshable session-token auth (the stable gate, not `creds.auth_type`).
         // A static api-key isn't refreshable, so retrying re-sends the same rejected bearer and 401-loops the turn See `crate::agent::auth_method::session_token_auth_gate`.
-        // One sampling-config snapshot drives every arm-4 decision, so the provider resolution and the gate can't disagree mid-model-switch.
-        let (failed_model_id, failed_base_url) = self
-            .chat_state_handle
-            .get_sampling_config()
-            .await
-            .map(|c| (c.model, c.base_url))
-            .unwrap_or_default();
+        // Recovery authority belongs to the failed request, even after a model switch.
+        let (failed_model_id, failed_base_url) = (
+            request_binding.config.model.clone(),
+            request_binding.config.base_url.clone(),
+        );
 
         // Provider-backed models recover via arm 4c below
         // The provider is resolved before the eligibility check so its warnings stay quiet for a 401 that 4c handles
@@ -1464,7 +2163,7 @@ impl SessionActor {
                     Some(self.session_info.id.0.as_ref()),
                     None,
                 );
-                self.prepare_sampler_for_turn().await;
+                self.prepare_bound_sampler_for_turn(request_binding).await;
                 return Ok(SamplerFailureRecovery::RefreshAuthAndResubmit {
                     credential: error.credential,
                     store: RecoveredStore::SessionToken,
@@ -1490,9 +2189,11 @@ impl SessionActor {
 
         // 4c. Auth failure or bare 401 on a provider-backed model (gateway 401s can classify under other error kinds).
         if let Some(ref provider) = auth_provider
-            && self.try_provider_401_recovery(provider).await
+            && self
+                .try_provider_401_recovery(provider, request_binding)
+                .await
         {
-            self.prepare_sampler_for_turn().await;
+            self.prepare_bound_sampler_for_turn(request_binding).await;
             return Ok(SamplerFailureRecovery::RefreshAuthAndResubmit {
                 credential: error.credential,
                 store: RecoveredStore::AuthProvider,
@@ -1502,7 +2203,7 @@ impl SessionActor {
         // 4d. Bounded resubmit, after the auth arms, before the terminal paths.
         //     Budgeted workflow children stay terminal (guards above)
         if transient_retry_eligible(&error) && transient.enabled {
-            if transient.budget_remaining() {
+            if transient.budget_remaining(transient_retry_window(self.inference_idle_timeout)) {
                 // Count intercepted attempts; section 5 sees only the final one.
                 if matches!(error.kind, SamplingErrorKind::IdleTimeout) {
                     self.signals_handle().record_idle_timeout();
@@ -1686,6 +2387,50 @@ impl SessionActor {
         )
     }
 
+    /// The window after a server overflow at `server_window`: a selection that fits stays, a larger one is cleared.
+    pub(in crate::session) fn context_window_after_overflow(
+        &self,
+        cfg: &xai_grok_sampling_types::SamplingConfig,
+        server_window: std::num::NonZeroU64,
+    ) -> std::num::NonZeroU64 {
+        let selection = crate::session::handle::load_context_window_selection(
+            &self.compaction.context_window_selection,
+        );
+        let Some(selection) = selection.filter(|selection| *selection == cfg.context_window) else {
+            return server_window;
+        };
+        if selection <= server_window {
+            return selection;
+        }
+
+        self.compaction
+            .context_window_selection
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+
+        // The summary and clients key models by catalog id, not by the routing slug `cfg.model` may hold
+        let model_id = self
+            .models_manager
+            .catalog_key(&cfg.model)
+            .unwrap_or_else(|| acp::ModelId::new(cfg.model.clone()));
+        let agent_name = self.agent.borrow().definition().name.clone();
+        let _ = self
+            .notifications
+            .persistence_tx
+            .send(PersistenceMsg::CurrentModel {
+                model_id: model_id.clone(),
+                agent: PersistedAgent::Named(agent_name),
+                reasoning_effort: None,
+                context_window: Some(None),
+            });
+
+        self.send_xai_notification_transient(XaiSessionUpdate::model_changed(
+            model_id.0.to_string(),
+            cfg.reasoning_effort.map(|effort| effort.to_string()),
+            None,
+        ));
+        server_window
+    }
+
     async fn wait_for_stream_drain(
         &self,
         request_id: &xai_grok_sampler::RequestId,
@@ -1700,42 +2445,110 @@ impl SessionActor {
         outcome
     }
 
+    #[cfg(test)]
+    pub(super) async fn observe_outer_bound_build(
+        &self,
+        request: &ConversationRequest,
+        binding: &xai_chat_state::RequestTransportBinding,
+    ) {
+        tests::observe_outer_bound_build(self, request, binding).await;
+    }
+
     /// Drive one turn through the sampler, pacing a subagent's 429s via `budget`.
     /// `Parked` resubmits skip every refresh-driving prepare (see the re-park arm);
     /// the wire bearer comes from the live resolver at send time.
     pub(crate) async fn run_turn_via_sampler(
         self: &Arc<Self>,
         request: ConversationRequest,
+        binding: xai_chat_state::RequestTransportBinding,
         budget: &mut RateLimitWaitBudget,
         transient: TransientRetryState,
         mid_salvage_continuation: bool,
         park: TurnParkState,
     ) -> Result<SamplerTurnOutcome, acp::Error> {
+        self.run_turn_via_sampler_core(
+            request,
+            binding,
+            budget,
+            transient,
+            mid_salvage_continuation,
+            park,
+            false,
+        )
+        .await
+        .map(|(outcome, _)| outcome)
+    }
+
+    pub(super) async fn run_primary_turn_via_sampler(
+        self: &Arc<Self>,
+        request: ConversationRequest,
+        binding: xai_chat_state::RequestTransportBinding,
+        budget: &mut RateLimitWaitBudget,
+        transient: TransientRetryState,
+        mid_salvage_continuation: bool,
+        park: TurnParkState,
+    ) -> Result<(SamplerTurnOutcome, Option<PrimaryNativeReceipt>), acp::Error> {
+        self.run_turn_via_sampler_core(
+            request,
+            binding,
+            budget,
+            transient,
+            mid_salvage_continuation,
+            park,
+            true,
+        )
+        .await
+    }
+
+    async fn run_turn_via_sampler_core(
+        self: &Arc<Self>,
+        request: ConversationRequest,
+        mut binding: xai_chat_state::RequestTransportBinding,
+        budget: &mut RateLimitWaitBudget,
+        transient: TransientRetryState,
+        mid_salvage_continuation: bool,
+        park: TurnParkState,
+        primary: bool,
+    ) -> Result<(SamplerTurnOutcome, Option<PrimaryNativeReceipt>), acp::Error> {
         // Per-turn auth refresh + sampler config push. Mirrors
         // `prepare_chat_completion(false)` from the legacy path.
-        if !park.is_parked() {
-            self.prepare_sampler_for_turn().await;
-        }
+        let mut prepared_config = if park.is_parked() {
+            None
+        } else {
+            Some(self.prepare_bound_sampler_for_turn(&mut binding).await)
+        };
 
         if !budget.can_wait() {
             // Nothing will send this request a second time, so move it into the sampler instead of deep-cloning the whole message history on every main-session turn
-            return match self.submit_turn_request(request).await {
+            return match self
+                .submit_turn_request_core(request, &binding, prepared_config, primary)
+                .await
+            {
                 Ok(outcome) => Ok(outcome),
-                Err(info) => {
-                    self.recover_from_sampling_failure(
+                Err(info) => self
+                    .recover_from_sampling_failure(
                         info,
+                        &mut binding,
                         budget,
                         transient,
                         mid_salvage_continuation,
                         park,
                     )
                     .await
-                }
+                    .map(|outcome| (outcome, None)),
             };
         }
 
         loop {
-            match self.submit_turn_request(request.clone()).await {
+            match self
+                .submit_turn_request_core(
+                    request.clone(),
+                    &binding,
+                    prepared_config.take(),
+                    primary,
+                )
+                .await
+            {
                 Ok(outcome) => {
                     budget.record_submission_accepted();
                     return Ok(outcome);
@@ -1747,12 +2560,14 @@ impl SessionActor {
                         return self
                             .recover_from_sampling_failure(
                                 info,
+                                &mut binding,
                                 budget,
                                 transient,
                                 mid_salvage_continuation,
                                 park,
                             )
-                            .await;
+                            .await
+                            .map(|outcome| (outcome, None));
                     };
                     self.notify_rate_limit_wait(attempt, budget, backoff).await;
                     // Esc cancels a turn by aborting its task, so this await point is itself the cancellation point; no select needed
@@ -1760,7 +2575,8 @@ impl SessionActor {
                     // A token can expire across minutes of accumulated waits
                     // (parked turns skip it — see `run_turn_via_sampler`).
                     if !park.is_parked() {
-                        self.prepare_sampler_for_turn().await;
+                        prepared_config =
+                            Some(self.prepare_bound_sampler_for_turn(&mut binding).await);
                     }
                     self.turn_phases.record_sampling_retries(1);
                 }
@@ -1771,8 +2587,28 @@ impl SessionActor {
     async fn submit_turn_request(
         self: &Arc<Self>,
         request: ConversationRequest,
+        binding: &xai_chat_state::RequestTransportBinding,
+        prepared_config: Option<SamplingConfig>,
     ) -> Result<SamplerTurnOutcome, xai_grok_sampler::SamplingErrorInfo> {
+        self.submit_turn_request_core(request, binding, prepared_config, false)
+            .await
+            .map(|(outcome, _)| outcome)
+    }
+
+    async fn submit_turn_request_core(
+        self: &Arc<Self>,
+        mut request: ConversationRequest,
+        binding: &xai_chat_state::RequestTransportBinding,
+        prepared_config: Option<SamplingConfig>,
+        primary: bool,
+    ) -> Result<
+        (SamplerTurnOutcome, Option<PrimaryNativeReceipt>),
+        xai_grok_sampler::SamplingErrorInfo,
+    > {
+        let mut primary_receipt = None;
+        let phase = self.turn_phases.current_generation();
         let request_id = xai_grok_sampler::RequestId::random();
+        let native_turn = self.current_turn_number.get();
         self.turn_phases.record_sampling_request();
         let _sampling_phase = self.turn_phases.begin_sampling();
         let stream_drained_rx = {
@@ -1792,10 +2628,74 @@ impl SessionActor {
             let gate_span = region!("turn.sampling_gate", Parent::Inherit);
             let _permit = acquire_subagent_sampling_permit(&self.sampling_gate).await;
             gate_span.close();
-            let _sampling_span = region!("turn.sampling", Parent::Inherit);
-            self.sampler_handle
-                .submit_and_collect_with_metadata(request_id.clone(), request)
+            let sampling_span = region!("turn.sampling", Parent::Inherit);
+            // The sampler task has no tracing ancestor; this parents its HTTP span under the region
+            // without holding it open.
+            request.traceparent = xai_grok_otel::span_traceparent(sampling_span.span());
+            let sampler_config = match prepared_config {
+                Some(config) => config,
+                None => self.turn_sampler_config_from_binding(binding).await,
+            };
+            let native = if sampler_config.api_backend == xai_grok_sampler::ApiBackend::Messages {
+                match tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    if primary {
+                        self.chat_state_handle
+                            .begin_native_primary_capture(
+                                self.session_id_string(),
+                                request_id.as_str().to_owned(),
+                                native_turn,
+                                request.native_eligible_inputs.clone(),
+                            )
+                            .await
+                    } else {
+                        self.chat_state_handle
+                            .begin_native_capture_with_identity(
+                                self.session_id_string(),
+                                request_id.as_str().to_owned(),
+                                native_turn,
+                                request.native_eligible_inputs.clone(),
+                            )
+                            .await
+                    }
+                })
                 .await
+                {
+                    Ok(Ok(lease)) => Some(lease),
+                    Ok(Err(reason)) => {
+                        tracing::debug!(?reason, "passive native capture unavailable");
+                        None
+                    }
+                    Err(_) => {
+                        tracing::warn!("passive native capture lease timed out");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            match native {
+                Some(lease) => {
+                    if primary {
+                        primary_receipt = Some(PrimaryNativeReceipt {
+                            lease: lease.clone(),
+                            phase,
+                        });
+                    }
+                    self.sampler_handle
+                        .submit_and_collect_with_native_capture(
+                            request_id.clone(),
+                            request,
+                            sampler_config,
+                            lease,
+                        )
+                        .await
+                }
+                None => {
+                    self.sampler_handle
+                        .submit_and_collect_with_config(request_id.clone(), request, sampler_config)
+                        .await
+                }
+            }
         };
         let terminal_event_queued = collected.terminal_event_queued;
         let recovery_attempts = collected.doom_loop_recovery_attempts;
@@ -1881,9 +2781,9 @@ impl SessionActor {
                 if !terminal_event_queued {
                     self.turn_stream_drained.lock().remove(&request_id);
                 }
-                Ok(SamplerTurnOutcome::Response(
-                    Box::new(response),
-                    Box::new(metrics),
+                Ok((
+                    SamplerTurnOutcome::Response(Box::new(response), Box::new(metrics)),
+                    primary_receipt,
                 ))
             }
             Err(rich_err) => {
@@ -1915,6 +2815,7 @@ impl SessionActor {
     async fn recover_from_sampling_failure(
         self: &Arc<Self>,
         info: xai_grok_sampler::SamplingErrorInfo,
+        binding: &mut xai_chat_state::RequestTransportBinding,
         budget: &RateLimitWaitBudget,
         transient: TransientRetryState,
         mid_salvage_continuation: bool,
@@ -1925,6 +2826,7 @@ impl SessionActor {
         match self
             .handle_sampling_failure(
                 info,
+                binding,
                 budget.attempts_used(),
                 transient,
                 mid_salvage_continuation,
@@ -2014,16 +2916,31 @@ impl SessionActor {
     /// Session-token path is best-effort: on success, update credentials and return.
     /// On failure, do not fall through to the JWT/config.toml branch when the session gate was active; that path is for BYOK JWTs only.
     pub(crate) async fn refresh_token_if_expired(&self) {
+        let Some(mut captured) = self.chat_state_handle.capture_transport_binding().await else {
+            return;
+        };
+        self.refresh_token_if_expired_from_binding(&mut captured)
+            .await;
+    }
+
+    pub(super) async fn refresh_token_if_expired_from_binding(
+        &self,
+        captured: &mut xai_chat_state::RequestTransportBinding,
+    ) {
+        #[cfg(test)]
+        tests::record_binding_refresh(
+            "preflight",
+            &captured.config.model,
+            &captured.config.base_url,
+        );
         if let Some(ref am) = self.auth_manager {
-            let creds = self.chat_state_handle.get_credentials().await;
+            let creds = captured.credentials.clone();
             // Gate on the stable classifier, not `creds.auth_type`; this also heals a transient `ApiKey` flip by writing the refreshed token into `creds.api_key` below
             // See `crate::agent::auth_method::session_token_auth_gate`
-            let (model_id, base_url) = self
-                .chat_state_handle
-                .get_sampling_config()
-                .await
-                .map(|c| (c.model, c.base_url))
-                .unwrap_or_default();
+            let (model_id, base_url) = (
+                captured.config.model.clone(),
+                captured.config.base_url.clone(),
+            );
             // Same condition as the seed guard above, so without this the re-seed puts the key back.
             if self.auth_gate(&model_id, &base_url).active()
                 && ActiveAuthBackend::default().is_xai_authority()
@@ -2031,10 +2948,11 @@ impl SessionActor {
                 match am.get_valid_token().await {
                     Ok(key) => {
                         if creds.api_key.as_deref() != Some(&key) {
-                            let mut creds = creds;
-                            creds.api_key = Some(key);
-                            self.chat_state_handle.update_credentials(creds);
+                            self.chat_state_handle
+                                .patch_api_key(captured.clone(), Some(key.clone()))
+                                .await;
                         }
+                        captured.credentials.api_key = Some(key);
                         // Re-enable auth-suppressed compact; waiting for a 200 deadlocks over-window
                         self.clear_auth_compact_suppression();
                         return;
@@ -2045,9 +2963,10 @@ impl SessionActor {
                         // Hard-expired: strip the chat-state seed so default headers cannot carry a dead AT (resolver is wire-valid only)
                         let hard_expired = !am.has_usable_token();
                         if hard_expired && creds.api_key.is_some() {
-                            let mut cleared = creds;
-                            cleared.api_key = None;
-                            self.chat_state_handle.update_credentials(cleared);
+                            self.chat_state_handle
+                                .patch_api_key(captured.clone(), None)
+                                .await;
+                            captured.credentials.api_key = None;
                         }
                         tracing::warn!(
                             error = %e,
@@ -2081,23 +3000,22 @@ impl SessionActor {
 
         const REFRESH_THRESHOLD: chrono::Duration = chrono::Duration::minutes(5);
 
-        let creds = self.chat_state_handle.get_credentials().await;
-        let current_key = creds.api_key;
-        let current_model_id = self
-            .chat_state_handle
-            .get_sampling_config()
-            .await
-            .map(|c| c.model)
-            .unwrap_or_default();
+        let current_key = captured.credentials.api_key.clone();
+        let current_model_id = captured.config.model.clone();
 
         // Provider-backed models mint and refresh here so `resolve_credentials` stays cache-only
         if let Some(provider) = self.model_auth_provider(&current_model_id) {
-            self.refresh_provider_token_pre_turn(
-                &provider,
-                current_key.as_deref(),
-                &current_model_id,
-            )
-            .await;
+            if let Some(new_key) = self
+                .refresh_provider_token_pre_turn(
+                    &provider,
+                    current_key.as_deref(),
+                    &current_model_id,
+                    captured,
+                )
+                .await
+            {
+                captured.credentials.api_key = Some(new_key);
+            }
             // Provider models carry no session JWT, so skip the JWT refresh below.
             return;
         }
@@ -2152,9 +3070,32 @@ impl SessionActor {
             "Refreshed API token from config.toml"
         );
 
-        let mut creds = self.chat_state_handle.get_credentials().await;
-        creds.api_key = Some(new_key);
-        self.chat_state_handle.update_credentials(creds);
+        self.apply_reloaded_api_key(captured, new_key.clone()).await;
+        captured.credentials.api_key = Some(new_key);
+    }
+
+    async fn apply_reloaded_api_key(
+        &self,
+        captured: &xai_chat_state::RequestTransportBinding,
+        new_key: String,
+    ) {
+        #[cfg(test)]
+        {
+            let probe = BYOK_WRITE_PROBE.with(|probe| probe.borrow_mut().take());
+            if let Some(binding) = probe {
+                self.chat_state_handle
+                    .install_transport_binding(binding)
+                    .await;
+            }
+        }
+        self.set_chat_api_key(new_key, captured).await;
+    }
+
+    async fn reload_captured_api_key(&self, captured: &xai_chat_state::RequestTransportBinding) {
+        let Some(new_key) = self.reload_api_key_from_config(&captured.config.model) else {
+            return;
+        };
+        self.apply_reloaded_api_key(captured, new_key).await;
     }
 
     fn reload_api_key_from_config(&self, current_model_id: &str) -> Option<String> {
@@ -2271,6 +3212,37 @@ impl SessionActor {
         } else {
             self.chat_state_handle
                 .push_unreported_model_output(assistant_item);
+        }
+    }
+    pub(super) async fn resolve_primary_native(
+        &self,
+        receipt: Option<PrimaryNativeReceipt>,
+        decision: xai_chat_state::persistence::native::NativePrimaryDecision,
+    ) {
+        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+        let Some(receipt) = receipt else {
+            return;
+        };
+        if receipt.phase != self.turn_phases.current_generation() {
+            receipt.lease.unavailable(NativeUnavailable::Cancelled);
+            return;
+        }
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(6),
+            self.chat_state_handle
+                .resolve_native_primary(receipt.lease.clone(), decision),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(reason)) => {
+                receipt.lease.unavailable(reason);
+                tracing::warn!(?reason, "native primary resolution unavailable");
+            }
+            Err(_) => {
+                receipt.lease.unavailable(NativeUnavailable::Indeterminate);
+                tracing::warn!("native primary resolution acknowledgement timed out");
+            }
         }
     }
 }

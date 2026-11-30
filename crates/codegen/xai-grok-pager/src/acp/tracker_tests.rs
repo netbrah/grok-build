@@ -316,13 +316,6 @@ fn finish_turn_clears_state() {
     );
 }
 #[test]
-fn user_message_replay() {
-    let mut sb = ScrollbackState::new();
-    let mut tracker = AcpUpdateTracker::new();
-    tracker.handle_update(user_message("What is Rust?"), &meta(), &mut sb);
-    assert_eq!(sb.len(), 1);
-}
-#[test]
 fn empty_chunks_ignored() {
     let mut sb = ScrollbackState::new();
     let mut tracker = AcpUpdateTracker::new();
@@ -1264,17 +1257,15 @@ fn test_search_tool_call_flow() {
     if let RenderBlock::ToolCall(ToolCallBlock::Search(search)) = &entry.block {
         assert_eq!(search.pattern, "fn main");
         assert_eq!(search.match_count, 1);
-        assert_eq!(search.file_matches.len(), 1);
-        assert_eq!(
-            search.file_matches[0].path,
-            "/Users/alice/dev/rust/foo/src/main.rs"
-        );
-        assert_eq!(search.file_matches[0].matches.len(), 1);
-        assert_eq!(search.file_matches[0].matches[0].line_number, 54);
-        assert_eq!(
-            search.file_matches[0].matches[0].content,
-            "fn main() -> Result<()> {"
-        );
+        let [file_match] = search.file_matches.as_slice() else {
+            panic!("expected 1 file match: {:?}", search.file_matches);
+        };
+        assert_eq!(file_match.path, "/Users/alice/dev/rust/foo/src/main.rs");
+        let [m] = file_match.matches.as_slice() else {
+            panic!("expected 1 match: {:?}", file_match.matches);
+        };
+        assert_eq!(m.line_number, 54);
+        assert_eq!(m.content, "fn main() -> Result<()> {");
     } else {
         panic!(
             "Expected Search block after completion, got: {:?}",
@@ -1282,7 +1273,7 @@ fn test_search_tool_call_flow() {
         );
     }
 }
-/// ScrollbackState with an explicit `expanded_by_default` shape override (flag-independent: the `Some` beats the `collapsed_edit_blocks` cache).
+/// Scrollback with pager.toml `expanded_by_default` set. Does not touch the flag cache.
 fn edit_config_scrollback(expanded_by_default: bool) -> ScrollbackState {
     use crate::appearance::AppearanceConfig;
     let mut sb = ScrollbackState::new();
@@ -1309,6 +1300,11 @@ fn pending_other_tool_call(tc_id: &Arc<str>) -> acp::SessionUpdate {
 /// leave a stale mode in place.
 #[test]
 fn edit_tool_upgrade_resets_display_mode_to_default() {
+    std::thread::spawn(edit_tool_upgrade_resets_display_mode_to_default_body)
+        .join()
+        .unwrap();
+}
+fn edit_tool_upgrade_resets_display_mode_to_default_body() {
     use crate::scrollback::types::DisplayMode;
     /// Drive Pending(Other) through InProgress(Edit) to Completed.
     /// Returns the display mode observed after the InProgress upgrade and after completion.
@@ -1359,6 +1355,7 @@ fn edit_tool_upgrade_resets_display_mode_to_default() {
         );
         entry.display_mode
     }
+    crate::appearance::cache::set_collapsed_edit_blocks(false);
     let (upgraded, completed) = upgrade_path("toolu_edit_001", false);
     assert_eq!(
         upgraded,
@@ -1688,8 +1685,10 @@ fn overlapping_adjacent_edits_stitch_into_single_hunk() {
             edit.edit_count, 5,
             "the (N edits) fallback counts merged calls, not stitched hunks"
         );
-        let rows: Vec<(similar::ChangeTag, usize)> =
-            edit.hunks[0].iter().map(|l| (l.tag, l.ln)).collect();
+        let Some(hunk) = edit.hunks.first() else {
+            panic!("expected a hunk");
+        };
+        let rows: Vec<(similar::ChangeTag, usize)> = hunk.iter().map(|l| (l.tag, l.ln)).collect();
         let expected: Vec<(similar::ChangeTag, usize)> = (5..=9)
             .flat_map(|ln| {
                 [
@@ -2068,10 +2067,10 @@ fn stream_start_breaks_agent_msg_across_streams() {
         2,
         "Should have 2 separate agent message entries"
     );
-    assert_ne!(
-        sb.get(agent_indices[0]).unwrap().id,
-        sb.get(agent_indices[1]).unwrap().id,
-    );
+    let [i0, i1] = agent_indices.as_slice() else {
+        panic!("expected 2 agent indices: {agent_indices:?}");
+    };
+    assert_ne!(sb.get(*i0).unwrap().id, sb.get(*i1).unwrap().id,);
 }
 /// Same stream_start_ms should NOT break messages: chunks append normally.
 #[test]
@@ -2316,7 +2315,11 @@ fn execute_block_keeps_full_command_sets_header_display_when_peeled() {
             serde_json::json!({ "command": "cd /proj && echo hi" }),
         ))
         .locations(vec![]);
-    let block = tool_call_to_block(&tc, Some(Path::new("/proj")));
+    let block = tool_call_to_block(
+        &tc,
+        Some(Path::new("/proj")),
+        &SubagentLabelRegistry::default(),
+    );
     match &block {
         RenderBlock::ToolCall(ToolCallBlock::Execute(exec)) => {
             assert_eq!(exec.command, "cd /proj && echo hi");
@@ -2330,6 +2333,46 @@ fn execute_block_keeps_full_command_sets_header_display_when_peeled() {
         searchable.contains("cd /proj && echo hi"),
         "searchable_text must retain full command: {searchable}"
     );
+}
+#[test]
+fn read_text_content_becomes_numbered_lines_with_the_sent_range() {
+    const TEXT: &str = "fn main() {}\nfn run() {}\n";
+    let range = || Some(LineRange::new(10, 11));
+    let counts = serde_json::json!({ "totalLines": 40, "range": { "start": 10, "end": 11 } });
+    let read = |raw_output: Option<serde_json::Value>, content: Vec<acp::ToolCallContent>| {
+        let call = acp::ToolCall::new(
+            acp::ToolCallId::new(Arc::from("read-1")),
+            "src/main.rs".to_string(),
+        )
+        .kind(acp::ToolKind::Read)
+        .status(acp::ToolCallStatus::Completed)
+        .raw_input(Some(serde_json::json!({ "path": "src/main.rs" })))
+        .raw_output(raw_output)
+        .content(content)
+        .locations(vec![]);
+        match tool_call_to_block(&call, None, &SubagentLabelRegistry::default()) {
+            RenderBlock::ToolCall(ToolCallBlock::Read(block)) => {
+                (block.content, block.total_lines, block.line_range)
+            }
+            other => panic!("expected read block, got {other:?}"),
+        }
+    };
+    assert_eq!(
+        read(Some(counts.clone()), vec![TEXT.into()]),
+        (Some(TEXT.to_owned()), Some(40), range())
+    );
+    assert_eq!(
+        read(None, vec![TEXT.into()]),
+        (Some(TEXT.to_owned()), Some(2), None)
+    );
+    assert_eq!(
+        read(
+            Some(serde_json::json!({ "type": "Text", "text": "**File:** rust.md\n1 | # Rust\n" })),
+            vec![TEXT.into()],
+        ),
+        (None, None, None)
+    );
+    assert_eq!(read(Some(counts), vec![]), (None, Some(40), range()));
 }
 #[test]
 fn memory_v2_metadata_groups_ordinary_file_activity_without_losing_details() {
@@ -2354,7 +2397,9 @@ fn memory_v2_metadata_groups_ordinary_file_activity_without_losing_details() {
         "Read memory",
         serde_json::json!({ "path": "/memory-v2/global/topics/rust.md" }),
     );
-    let RenderBlock::ToolCall(ToolCallBlock::Read(read)) = tool_call_to_block(&read, None) else {
+    let RenderBlock::ToolCall(ToolCallBlock::Read(read)) =
+        tool_call_to_block(&read, None, &SubagentLabelRegistry::default())
+    else {
         panic!("expected read block");
     };
     assert_eq!(read.path, "/memory-v2/global/topics/rust.md");
@@ -2372,7 +2417,9 @@ fn memory_v2_metadata_groups_ordinary_file_activity_without_losing_details() {
             "new_string": "new"
         }),
     );
-    let RenderBlock::ToolCall(ToolCallBlock::Edit(edit)) = tool_call_to_block(&edit, None) else {
+    let RenderBlock::ToolCall(ToolCallBlock::Edit(edit)) =
+        tool_call_to_block(&edit, None, &SubagentLabelRegistry::default())
+    else {
         panic!("expected edit block");
     };
     assert_eq!(edit.path, "/memory-v2/global/topics/rust.md");
@@ -2389,7 +2436,8 @@ fn memory_v2_metadata_groups_ordinary_file_activity_without_losing_details() {
             "path": "/memory-v2/global/topics"
         }),
     );
-    let RenderBlock::ToolCall(ToolCallBlock::Search(search)) = tool_call_to_block(&search, None)
+    let RenderBlock::ToolCall(ToolCallBlock::Search(search)) =
+        tool_call_to_block(&search, None, &SubagentLabelRegistry::default())
     else {
         panic!("expected search block");
     };
@@ -2404,7 +2452,8 @@ fn memory_v2_metadata_groups_ordinary_file_activity_without_losing_details() {
         "List memory",
         serde_json::json!({ "target_directory": "/memory-v2/global/topics" }),
     );
-    let RenderBlock::ToolCall(ToolCallBlock::ListDir(list)) = tool_call_to_block(&list, None)
+    let RenderBlock::ToolCall(ToolCallBlock::ListDir(list)) =
+        tool_call_to_block(&list, None, &SubagentLabelRegistry::default())
     else {
         panic!("expected list block");
     };
@@ -2698,12 +2747,12 @@ fn waiting_payload_and_writing_churn_are_not_phase_transitions() {
         }))
     };
     assert!(!is_phase_transition(
-        wait(Some("scan src/: Thinking")).as_ref(),
-        wait(Some("scan src/: Running: cargo test")).as_ref(),
+        wait(Some("Waiting for subagent")).as_ref(),
+        wait(Some("Waiting for 2 subagents")).as_ref(),
     ));
     assert!(!is_phase_transition(
         wait(None).as_ref(),
-        wait(Some("scan src/: Thinking")).as_ref(),
+        wait(Some("Waiting for subagent")).as_ref(),
     ));
     let task_wait = |task_ids: &[&str], subject: Option<&str>| {
         Some(TurnActivity::Waiting(WaitingReason::TaskOutput {
@@ -2726,7 +2775,7 @@ fn waiting_payload_and_writing_churn_are_not_phase_transitions() {
     ));
     assert!(is_phase_transition(None, wait(None).as_ref()));
     assert!(is_phase_transition(
-        wait(Some("scan src/: Thinking")).as_ref(),
+        wait(Some("Waiting for subagent")).as_ref(),
         Some(&TurnActivity::Responding),
     ));
     let tool = |title: &str| {
@@ -3342,9 +3391,11 @@ fn tracker_captures_available_commands_update() {
     let cmds = tracker
         .take_pending_acp_commands()
         .expect("should have pending");
-    assert_eq!(cmds.len(), 2);
-    assert_eq!(cmds[0].name, "flush");
-    assert_eq!(cmds[1].name, "compact");
+    let [flush, compact] = cmds.as_slice() else {
+        panic!("expected 2 commands: {cmds:?}");
+    };
+    assert_eq!(flush.name, "flush");
+    assert_eq!(compact.name, "compact");
 }
 #[test]
 fn tracker_single_drain_clears_pending() {
@@ -3367,9 +3418,11 @@ fn tracker_latest_update_replaces_pending() {
     let cmds = tracker
         .take_pending_acp_commands()
         .expect("should have pending");
-    assert_eq!(cmds.len(), 2);
-    assert_eq!(cmds[0].name, "new_a");
-    assert_eq!(cmds[1].name, "new_b");
+    let [a, b] = cmds.as_slice() else {
+        panic!("expected 2 commands: {cmds:?}");
+    };
+    assert_eq!(a.name, "new_a");
+    assert_eq!(b.name, "new_b");
 }
 #[test]
 fn parse_search_tool_results_grouped_format() {
@@ -3411,15 +3464,17 @@ fn parse_search_tool_results_grouped_format() {
     });
     let content = serde_json::to_string_pretty(&json).unwrap();
     let results = parse_search_tool_results(&content);
-    assert_eq!(results.len(), 3);
-    assert_eq!(results[0].name, "linear__save_issue");
-    assert_eq!(results[0].server, "linear");
-    assert_eq!(results[0].description, "Create an issue");
-    assert!((results[0].score - 0.8).abs() < f64::EPSILON);
-    assert_eq!(results[1].name, "linear__list_issues");
-    assert_eq!(results[1].server, "linear");
-    assert_eq!(results[2].name, "slack__send_message");
-    assert_eq!(results[2].server, "slack");
+    let [linear_save, linear_list, slack] = results.as_slice() else {
+        panic!("expected 3 results: {results:?}");
+    };
+    assert_eq!(linear_save.name, "linear__save_issue");
+    assert_eq!(linear_save.server, "linear");
+    assert_eq!(linear_save.description, "Create an issue");
+    assert!((linear_save.score - 0.8).abs() < f64::EPSILON);
+    assert_eq!(linear_list.name, "linear__list_issues");
+    assert_eq!(linear_list.server, "linear");
+    assert_eq!(slack.name, "slack__send_message");
+    assert_eq!(slack.server, "slack");
 }
 #[test]
 fn parse_search_tool_results_old_flat_format_returns_empty() {
@@ -3937,6 +3992,75 @@ fn tool_update_in_progress_bg(id: &str, output_bytes: &[u8]) -> acp::SessionUpda
             }))),
     ))
 }
+/// Helper: returns whether the tracker defers an Execute tool as background when its first InProgress update carries `input` as raw_input.
+fn bg_deferred_for_input(id: &str, input: serde_json::Value) -> bool {
+    let update = acp::SessionUpdate::ToolCallUpdate(acp::ToolCallUpdate::new(
+        acp::ToolCallId::new(Arc::from(id)),
+        acp::ToolCallUpdateFields::new()
+            .status(Some(acp::ToolCallStatus::InProgress))
+            .raw_input(Some(input)),
+    ));
+    let mut sb = ScrollbackState::new();
+    let mut tracker = AcpUpdateTracker::new();
+    tracker.handle_update(
+        tool_call(id, acp::ToolKind::Execute, "Execute `sleep 9999`"),
+        &meta(),
+        &mut sb,
+    );
+    tracker.handle_update(update, &meta(), &mut sb);
+    tracker.bg_deferred_tools.contains_key(id)
+}
+/// The tracker defers `block_until_ms: 0` the same way as `is_background: true`.
+/// A positive `block_until_ms` stays a foreground call.
+#[test]
+fn bg_tool_detected_from_block_until_ms_zero() {
+    assert!(
+        bg_deferred_for_input(
+            "tc-zero",
+            serde_json::json!({"command": "sleep 9999", "block_until_ms": 0})
+        ),
+        "block_until_ms: 0 must defer like is_background: true"
+    );
+    assert!(
+        !bg_deferred_for_input(
+            "tc-wait",
+            serde_json::json!({"command": "sleep 9999", "block_until_ms": 30_000})
+        ),
+        "a positive block is a foreground call"
+    );
+}
+/// The tracker reads the input the same way as `BashTool::resolve_block_until_ms`.
+#[test]
+fn bg_tool_follows_bash_block_precedence() {
+    assert!(
+        bg_deferred_for_input(
+            "tc-str",
+            serde_json::json!({"command": "sleep 9999", "block_until_ms": "0"})
+        ),
+        "a string-encoded zero block backgrounds"
+    );
+    assert!(
+        !bg_deferred_for_input(
+            "tc-mixed",
+            serde_json::json!({"command": "sleep 9999", "block_until_ms": 30_000, "is_background": true})
+        ),
+        "an explicit positive block wins over a leftover is_background flag"
+    );
+    assert!(
+        bg_deferred_for_input(
+            "tc-timeout",
+            serde_json::json!({"command": "sleep 9999", "timeout": 0})
+        ),
+        "a legacy timeout: 0 backgrounds under the single-knob contract"
+    );
+    assert!(
+        !bg_deferred_for_input(
+            "tc-timeout-pos",
+            serde_json::json!({"command": "sleep 9999", "timeout": 5000})
+        ),
+        "a positive legacy timeout is a foreground call"
+    );
+}
 /// Regression: is_bg_tool() detected on first InProgress defers the tool before any scrollback entry is created.
 #[test]
 fn bg_tool_detected_at_first_update_defers_to_bg() {
@@ -4129,7 +4253,7 @@ fn completed_other_function_name_preserves_bash_output() {
     .raw_input(Some(serde_json::json!({ "command": "echo hi" })))
     .raw_output(serde_json::to_value(ToolOutput::Bash(bash)).ok())
     .locations(vec![]);
-    match tool_call_to_block(&tc, None) {
+    match tool_call_to_block(&tc, None, &SubagentLabelRegistry::default()) {
         RenderBlock::ToolCall(ToolCallBlock::Execute(ex)) => {
             assert_eq!(ex.command, "echo hi");
             assert_eq!(ex.output.as_deref(), Some("hello from bg\n"));
@@ -4456,6 +4580,24 @@ fn meta_with_prompt_id(prompt_id: &str) -> NotificationMeta {
     m.prompt_id = Some(prompt_id.to_string());
     m
 }
+#[test]
+fn hidden_user_message_keeps_the_pending_echo_skip() {
+    let mut sb = ScrollbackState::new();
+    let mut tracker = AcpUpdateTracker::new();
+    tracker.expect_user_echo();
+    let mut hide_meta = acp::Meta::new();
+    hide_meta.insert("hideFromScrollback".into(), serde_json::json!(true));
+    assert!(!tracker.handle_update(
+        user_message_with_chunk_meta(
+            "<timestamp>Wed</timestamp>\n<system_notification>done</system_notification>",
+            hide_meta,
+        ),
+        &meta(),
+        &mut sb,
+    ));
+    assert!(!tracker.handle_update(user_message("Reply with SECOND"), &meta(), &mut sb));
+    assert!(!tracker.expects_user_echo());
+}
 /// Scrollback hide is type-driven.
 /// Chunk meta `hideFromScrollback` or notification `promptId` routes to [`PromptOrigin::hide_user_echo_from_scrollback`].
 #[test]
@@ -4623,16 +4765,14 @@ fn replay_malformed_skill_token_ranges_degrade_to_plain() {
     }
 }
 /// A persisted interjection chunk as the shell writes it: the model-facing frame as text,
-/// the typed text in `displayText`, and the `interjection` chunk flag (wire literals pinned here).
+/// the typed text in `displayText`, and the `interjection` chunk flag.
 fn interjection_user_message(typed: &str) -> acp::SessionUpdate {
     let mut chunk_meta = serde_json::Map::new();
     chunk_meta.insert("modelId".into(), serde_json::json!("test-model"));
     chunk_meta.insert("interjection".into(), serde_json::Value::Bool(true));
     let mut text_meta = serde_json::Map::new();
     text_meta.insert("displayText".into(), serde_json::json!(typed));
-    let framed = format!(
-        "The user sent a message while you were working:\n<user_query>\n{typed}\n</user_query>\nMake sure to complete any unfinished tasks from previous turns."
-    );
+    let framed = xai_interjection_core::format_interjection(typed.to_string());
     acp::SessionUpdate::UserMessageChunk(
         acp::ContentChunk::new(acp::ContentBlock::Text(
             acp::TextContent::new(framed).meta(Some(text_meta)),
@@ -4696,11 +4836,94 @@ fn call_mcp_tool_coerced_to_use_tool_renders_block() {
             "tool_input" : { "query" : "alerts" } }
         )))
         .locations(vec![]);
-    let block = tool_call_to_block(&tc, None);
+    let block = tool_call_to_block(&tc, None, &SubagentLabelRegistry::default());
     let RenderBlock::ToolCall(ToolCallBlock::UseTool(ut)) = block else {
         panic!("expected UseTool block, got {block:?}");
     };
     assert_eq!(ut.tool_name, "grafana__search");
+}
+#[test]
+fn a_failed_tool_search_shows_its_output_text_as_the_error() {
+    let tc = acp::ToolCall::new(
+        acp::ToolCallId::new(Arc::from("mcp2")),
+        "Search tools slack",
+    )
+    .kind(acp::ToolKind::Other)
+    .status(acp::ToolCallStatus::Failed)
+    .content(vec![])
+    .raw_input(Some(
+        serde_json::json!({ "variant": "SearchTool", "query": "slack" }),
+    ))
+    .raw_output(Some(serde_json::json!({
+        "type": "SearchTool",
+        "result_count": 0,
+        "content": "no such server: slack"
+    })))
+    .locations(vec![]);
+    let block = tool_call_to_block(&tc, None, &SubagentLabelRegistry::default());
+    let RenderBlock::ToolCall(ToolCallBlock::IntegrationSearch(st)) = block else {
+        panic!("expected IntegrationSearch block, got {block:?}");
+    };
+    assert_eq!(st.error.as_deref(), Some("no such server: slack"));
+}
+#[test]
+fn directly_listed_mcp_tool_renders_like_a_use_tool_call() {
+    let mcp = xai_grok_tools::types::output::MCPOutput::errored(
+        "computer_check_permissions".into(),
+        "computer_use".into(),
+        "Failed to call computer_check_permissions: the helper did not answer within 15s".into(),
+    );
+    let input = xai_grok_tools::types::tool_io::ToolInput::MCPTool(
+        xai_grok_tools::types::tool_io::MCPToolInput {
+            tool_name: "computer_use__computer_check_permissions".into(),
+            tool_input: serde_json::json!({"x": 1}),
+        },
+    );
+    let tc = acp::ToolCall::new(
+        acp::ToolCallId::new(Arc::from("mcp2")),
+        "computer_use__computer_check_permissions",
+    )
+    .kind(acp::ToolKind::Other)
+    .status(acp::ToolCallStatus::Failed)
+    .content(vec![])
+    .raw_input(serde_json::to_value(input).ok())
+    .raw_output(serde_json::to_value(ToolOutput::MCP(mcp)).ok())
+    .locations(vec![]);
+    let block = tool_call_to_block(&tc, None, &SubagentLabelRegistry::default());
+    let RenderBlock::ToolCall(ToolCallBlock::UseTool(ut)) = block else {
+        panic!("expected UseTool block, got {block:?}");
+    };
+    assert_eq!("computer_use__computer_check_permissions", ut.tool_name);
+    assert_eq!(vec![("x".to_owned(), "1".to_owned())], ut.input_args);
+    assert_eq!(
+        Some("Failed to call computer_check_permissions: the helper did not answer within 15s"),
+        ut.error.as_deref()
+    );
+}
+#[test]
+fn generic_failed_tool_call_takes_its_error_from_raw_output() {
+    let output = ToolOutput::Text(xai_grok_tools::types::output::TextOutput::from(
+        "no task with id t1",
+    ));
+    let tc = acp::ToolCall::new(acp::ToolCallId::new(Arc::from("kill1")), "kill_task")
+        .kind(acp::ToolKind::Other)
+        .status(acp::ToolCallStatus::Failed)
+        .content(vec![])
+        .raw_input(Some(serde_json::json!({
+            "variant": "KillTask",
+            "task_id": "t1"
+        })))
+        .raw_output(serde_json::to_value(output).ok())
+        .locations(vec![]);
+    let block = tool_call_to_block(&tc, None, &SubagentLabelRegistry::default());
+    let RenderBlock::ToolCall(ToolCallBlock::Other(other)) = block else {
+        panic!("expected Other block, got {block:?}");
+    };
+    assert_eq!(Some("no task with id t1"), other.error.as_deref());
+    assert_eq!(
+        None, other.output,
+        "a failure carries its text as the error only"
+    );
 }
 #[test]
 fn send_feedback_update_renders_feedback_drafted() {
@@ -4758,7 +4981,7 @@ fn call_mcp_tool_no_raw_input_does_not_panic() {
     .status(acp::ToolCallStatus::Pending)
     .content(vec![])
     .locations(vec![]);
-    let _block = tool_call_to_block(&tc, None);
+    let _block = tool_call_to_block(&tc, None, &SubagentLabelRegistry::default());
 }
 #[test]
 fn cursor_todo_write_suppressed_by_title() {
@@ -4823,7 +5046,7 @@ fn video_tool_variants_use_typed_path_not_generic_scrape() {
         .raw_input(Some(serde_json::json!({ "variant" : variant })))
         .raw_output(serde_json::to_value(output).ok())
         .locations(vec![]);
-        let block = tool_call_to_block(&tc, None);
+        let block = tool_call_to_block(&tc, None, &SubagentLabelRegistry::default());
         let open_path = block
             .inline_open_button()
             .map(|(p, is_video)| {
@@ -4878,7 +5101,9 @@ fn tier_restricted_media_shows_upsell_text_not_error() {
     .raw_input(Some(serde_json::json!({ "variant": "ImageGen" })))
     .raw_output(serde_json::to_value(output).ok())
     .locations(vec![]);
-    let RenderBlock::ToolCall(ToolCallBlock::Other(block)) = tool_call_to_block(&tc, None) else {
+    let RenderBlock::ToolCall(ToolCallBlock::Other(block)) =
+        tool_call_to_block(&tc, None, &SubagentLabelRegistry::default())
+    else {
         panic!("expected an Other tool-call block");
     };
     assert!(
@@ -4894,6 +5119,81 @@ fn tier_restricted_media_shows_upsell_text_not_error() {
         "upsell text must be shown in the card body, got: {:?}",
         block.output
     );
+}
+/// The daemon client hand-builds the media card's JSON (it cannot depend on `MediaGenOutput`); this pins that the
+/// exact shape it sends — `type` + `path` only — renders as a media ref for both spellings, and that the fuller
+/// shape the built-in tools send does too.
+#[test]
+fn daemon_generate_image_output_shape_renders_as_a_media_ref() {
+    let outputs = [
+        (
+            "ImageGen",
+            serde_json::json!({ "type": "ImageGen", "path": "/work/proj/assets/cat.png" }),
+        ),
+        (
+            "ImageEdit",
+            serde_json::json!({ "type": "ImageEdit", "path": "/work/proj/assets/cat.png" }),
+        ),
+        (
+            "ImageGen",
+            serde_json::json!({
+                "type": "ImageGen",
+                "path": "/work/proj/assets/cat.png",
+                "filename": "cat.png",
+                "session_folder": "assets",
+            }),
+        ),
+    ];
+    for (variant, output) in outputs {
+        let tc = acp::ToolCall::new(
+            acp::ToolCallId::new(Arc::from("daemon-image")),
+            "Generate image: \"a cat\"",
+        )
+        .kind(acp::ToolKind::Other)
+        .status(acp::ToolCallStatus::Completed)
+        .raw_input(Some(serde_json::json!({
+            "variant": variant, "prompt": "a cat", "aspect_ratio": "16:9",
+        })))
+        .raw_output(Some(output.clone()))
+        .locations(vec![]);
+        assert_eq!(
+            media_gen_ref(&tc),
+            Some((std::path::PathBuf::from("/work/proj/assets/cat.png"), false)),
+            "{output}"
+        );
+        let RenderBlock::ToolCall(ToolCallBlock::Other(block)) =
+            tool_call_to_block(&tc, None, &SubagentLabelRegistry::default())
+        else {
+            panic!("expected an Other tool-call block for {output}");
+        };
+        assert!(block.is_success(), "{output}");
+    }
+}
+/// A refused generation (the server's access error) fails the card with the reason, and draws no image.
+#[test]
+fn daemon_generate_image_refusal_is_a_failed_card_with_the_reason() {
+    let reason = "Developer, Sand, or training access required";
+    let tc = acp::ToolCall::new(
+        acp::ToolCallId::new(Arc::from("daemon-image")),
+        "Generate image: \"a cat\"",
+    )
+    .kind(acp::ToolKind::Other)
+    .status(acp::ToolCallStatus::Failed)
+    .raw_input(Some(serde_json::json!({
+        "variant": "ImageGen", "prompt": "a cat", "aspect_ratio": "auto",
+    })))
+    .content(vec![acp::ToolCallContent::from(acp::ContentBlock::Text(
+        acp::TextContent::new(reason.to_string()),
+    ))])
+    .locations(vec![]);
+    assert_eq!(media_gen_ref(&tc), None);
+    let RenderBlock::ToolCall(ToolCallBlock::Other(block)) =
+        tool_call_to_block(&tc, None, &SubagentLabelRegistry::default())
+    else {
+        panic!("expected an Other tool-call block");
+    };
+    assert!(!block.is_success());
+    assert_eq!(block.error.as_deref(), Some(reason));
 }
 /// A hook batch younger than the reveal delay is invisible; once it outlives the delay it outranks the phase it blocks.
 #[test]
@@ -5069,4 +5369,567 @@ fn hook_gate_survives_a_text_chunk_stamped_before_the_batch() {
         tracker.activity(),
         Some(TurnActivity::Waiting(WaitingReason::Hooks { .. }))
     ));
+}
+
+#[test]
+fn native_direct_mcp_recorded_updates_use_use_tool_block() {
+    use crate::scrollback::block::BlockContent;
+    use crate::scrollback::types::{BlockContext, DisplayMode};
+    let recordings: &[&str] = &[
+        r####"[{"sessionId":"01a136b9-169a-7cc0-b0fc-d6fb16bc1cfe","update":{"sessionUpdate":"tool_call","toolCallId":"call_tJTZaAfkT4R0IJLNs39Qf7Y1","title":"pty__pty_list","rawInput":{},"_meta":{"x.ai/tool":{"version":1,"name":"pty__pty_list","kind":"other","namespace":"mcp","label":"Tool","read_only":false}}},"_meta":{"totalTokens":33278,"eventId":"01a136b9-169a-7cc0-b0fc-d6fb16bc1cfe-47","agentTimestampMs":1791919529928,"promptId":"6f351c83-9e50-4657-b935-47a9f0abf510","streamStartMs":1791919519478,"turnStartMs":1791919506134,"updateType":"ToolCall","updateParams":{"toolCallId":"call_tJTZaAfkT4R0IJLNs39Qf7Y1","title":"pty__pty_list","kind":"Other","status":"Pending"}}},{"sessionId":"01a136b9-169a-7cc0-b0fc-d6fb16bc1cfe","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_tJTZaAfkT4R0IJLNs39Qf7Y1","kind":"other","title":"pty__pty_list","locations":[],"rawInput":{"variant":"MCPTool","tool_name":"pty__pty_list","tool_input":{}},"_meta":{"x.ai/tool":{"version":1,"name":"pty__pty_list","kind":"other","namespace":"mcp","label":"Tool","read_only":false}}},"_meta":{"totalTokens":33278,"eventId":"01a136b9-169a-7cc0-b0fc-d6fb16bc1cfe-48","agentTimestampMs":1791919529928,"promptId":"6f351c83-9e50-4657-b935-47a9f0abf510","streamStartMs":1791919519478,"turnStartMs":1791919506134,"updateType":"ToolCallUpdate","updateParams":{"toolCallId":"call_tJTZaAfkT4R0IJLNs39Qf7Y1","status":null}}},{"sessionId":"01a136b9-169a-7cc0-b0fc-d6fb16bc1cfe","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_tJTZaAfkT4R0IJLNs39Qf7Y1","status":"completed","rawOutput":{"type":"MCP","tool_name":"pty_list","server_name":"pty","output":{"OkayOutput":"{\"sessions\":[]}"}}},"_meta":{"totalTokens":33278,"eventId":"01a136b9-169a-7cc0-b0fc-d6fb16bc1cfe-49","agentTimestampMs":1791919529963,"promptId":"6f351c83-9e50-4657-b935-47a9f0abf510","streamStartMs":1791919519478,"turnStartMs":1791919506134,"updateType":"ToolCallUpdate","updateParams":{"toolCallId":"call_tJTZaAfkT4R0IJLNs39Qf7Y1","status":"Completed"}}}]"####,
+        r####"[{"sessionId":"01a136b9-169a-7cc0-b0fc-d6fb16bc1cfe","update":{"sessionUpdate":"tool_call","toolCallId":"call_WsJnwT73vXlDPC29MWzlGhFI","title":"pty__pty_spawn","rawInput":{"args":["-u","-c","import os,sys,time; print('PTY_SMOKE_READY tty='+str(sys.stdin.isatty())+' env='+os.environ.get('PTY_SMOKE_TOKEN','missing'),flush=True); line=input(); print('PTY_SMOKE_ECHO='+line,flush=True); print('\\x1b[32mPTY_SMOKE_COLOR\\x1b[0m',flush=True); print('PTY_SMOKE_DONE',flush=True); sys.exit(7)"],"capture_limit":10,"capture_wait_ms":1000,"command":"python3","cwd":"/Users/palanisd","description":"Direct MCP smoke test: interactive input, TTY, environment, ANSI output, exit code","env":[{"name":"PTY_SMOKE_TOKEN","value":"direct-mcp"}],"line_number_mode":"none","output_view":"plain","title":"pty-direct-smoke"},"_meta":{"x.ai/tool":{"version":1,"name":"pty__pty_spawn","kind":"other","namespace":"mcp","label":"Tool","read_only":false}}},"_meta":{"totalTokens":33478,"eventId":"01a136b9-169a-7cc0-b0fc-d6fb16bc1cfe-53","agentTimestampMs":1791919537966,"promptId":"6f351c83-9e50-4657-b935-47a9f0abf510","streamStartMs":1791919536248,"turnStartMs":1791919506134,"updateType":"ToolCall","updateParams":{"toolCallId":"call_WsJnwT73vXlDPC29MWzlGhFI","title":"pty__pty_spawn","kind":"Other","status":"Pending"}}},{"sessionId":"01a136b9-169a-7cc0-b0fc-d6fb16bc1cfe","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_WsJnwT73vXlDPC29MWzlGhFI","kind":"other","title":"pty__pty_spawn","locations":[],"rawInput":{"variant":"MCPTool","tool_name":"pty__pty_spawn","tool_input":{"args":["-u","-c","import os,sys,time; print('PTY_SMOKE_READY tty='+str(sys.stdin.isatty())+' env='+os.environ.get('PTY_SMOKE_TOKEN','missing'),flush=True); line=input(); print('PTY_SMOKE_ECHO='+line,flush=True); print('\\x1b[32mPTY_SMOKE_COLOR\\x1b[0m',flush=True); print('PTY_SMOKE_DONE',flush=True); sys.exit(7)"],"capture_limit":10,"capture_wait_ms":1000,"command":"python3","cwd":"/Users/palanisd","description":"Direct MCP smoke test: interactive input, TTY, environment, ANSI output, exit code","env":[{"name":"PTY_SMOKE_TOKEN","value":"direct-mcp"}],"line_number_mode":"none","output_view":"plain","title":"pty-direct-smoke"}},"_meta":{"x.ai/tool":{"version":1,"name":"pty__pty_spawn","kind":"other","namespace":"mcp","label":"Tool","read_only":false}}},"_meta":{"totalTokens":33478,"eventId":"01a136b9-169a-7cc0-b0fc-d6fb16bc1cfe-54","agentTimestampMs":1791919537967,"promptId":"6f351c83-9e50-4657-b935-47a9f0abf510","streamStartMs":1791919536248,"turnStartMs":1791919506134,"updateType":"ToolCallUpdate","updateParams":{"toolCallId":"call_WsJnwT73vXlDPC29MWzlGhFI","status":null}}},{"sessionId":"01a136b9-169a-7cc0-b0fc-d6fb16bc1cfe","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_WsJnwT73vXlDPC29MWzlGhFI","status":"completed","rawOutput":{"type":"MCP","tool_name":"pty_spawn","server_name":"pty","output":{"OkayOutput":"{\"cwd\":\"/Users/palanisd\",\"initial_output\":{\"has_more\":false,\"offset\":0,\"returned\":1,\"text\":\"PTY_SMOKE_READY tty=True env=direct-mcp\",\"total_lines\":1},\"pid\":20326,\"session_id\":\"pty_19bf9975e5f14ccb82c2b883c390ad1e\",\"started_at\":\"2026-10-13T19:25:37.969597Z\",\"status\":\"running\",\"title\":\"pty-direct-smoke\"}"}}},"_meta":{"totalTokens":33478,"eventId":"01a136b9-169a-7cc0-b0fc-d6fb16bc1cfe-55","agentTimestampMs":1791919538080,"promptId":"6f351c83-9e50-4657-b935-47a9f0abf510","streamStartMs":1791919536248,"turnStartMs":1791919506134,"updateType":"ToolCallUpdate","updateParams":{"toolCallId":"call_WsJnwT73vXlDPC29MWzlGhFI","status":"Completed"}}}]"####,
+    ];
+    for recording in recordings {
+        let rows: Vec<serde_json::Value> = serde_json::from_str(recording).unwrap();
+        let mut tracker = AcpUpdateTracker::new();
+        let mut sb = ScrollbackState::new();
+        let opening = &rows[0]["update"];
+        let name = opening["title"].as_str().unwrap();
+        let args = opening["rawInput"].clone();
+        for (index, row) in rows.iter().enumerate() {
+            let update: acp::SessionUpdate = serde_json::from_value(row["update"].clone()).unwrap();
+            let notification_meta = NotificationMeta::from_json(row["_meta"].as_object());
+            tracker.handle_update(update, &notification_meta, &mut sb);
+            assert_eq!(sb.len(), 1);
+            let entry = sb.get(0).unwrap();
+            let RenderBlock::ToolCall(ToolCallBlock::UseTool(native)) = &entry.block else {
+                panic!(
+                    "direct MCP must use UseTool at recorded update {index}: {:?}",
+                    entry.block
+                );
+            };
+            let bridge =
+                acp::ToolCall::new(acp::ToolCallId::new(Arc::from("bridge-control")), name)
+                    .status(if index == 2 {
+                        acp::ToolCallStatus::Completed
+                    } else {
+                        acp::ToolCallStatus::Pending
+                    })
+                    .raw_input(Some(
+                        serde_json::json!({"variant":"UseTool","tool_name":name,"tool_input":args}),
+                    ))
+                    .raw_output(if index == 2 {
+                        Some(row["update"]["rawOutput"].clone())
+                    } else {
+                        None
+                    });
+            let RenderBlock::ToolCall(ToolCallBlock::UseTool(control)) =
+                tool_call_to_block(&bridge, None)
+            else {
+                panic!("bridge control must use UseTool");
+            };
+            assert_eq!(native.tool_name, name);
+            assert_eq!(native.input_args, control.input_args);
+            assert_eq!(native.output, control.output);
+            if index == 2 {
+                let expected_output = if name == "pty__pty_list" {
+                    r###"{
+  "sessions": []
+}"###
+                } else {
+                    r###"{
+  "cwd": "/Users/palanisd",
+  "initial_output": {
+    "has_more": false,
+    "offset": 0,
+    "returned": 1,
+    "text": "PTY_SMOKE_READY tty=True env=direct-mcp",
+    "total_lines": 1
+  },
+  "pid": 20326,
+  "session_id": "pty_19bf9975e5f14ccb82c2b883c390ad1e",
+  "started_at": "2026-10-13T19:25:37.969597Z",
+  "status": "running",
+  "title": "pty-direct-smoke"
+}"###
+                };
+                assert_eq!(native.output.as_deref(), Some(expected_output));
+            }
+            assert_eq!(native.error, control.error);
+            assert_eq!(native.copy_text(), control.copy_text());
+            assert_eq!(native.is_foldable(), control.is_foldable());
+            assert_eq!(
+                native.default_display_mode(),
+                control.default_display_mode()
+            );
+            for mode in [
+                DisplayMode::Collapsed,
+                DisplayMode::Truncated,
+                DisplayMode::Expanded,
+            ] {
+                let ctx = BlockContext {
+                    width: 80,
+                    mode,
+                    is_running: index != 2,
+                    raw: false,
+                    max_lines: None,
+                    appearance: Default::default(),
+                    is_selected: false,
+                    cwd: None,
+                };
+                let native_lines: Vec<_> = native
+                    .output(&ctx)
+                    .lines
+                    .into_iter()
+                    .map(|line| line.content)
+                    .collect();
+                let control_lines: Vec<_> = control
+                    .output(&ctx)
+                    .lines
+                    .into_iter()
+                    .map(|line| line.content)
+                    .collect();
+                assert_eq!(native_lines, control_lines);
+                if index == 2 && mode == DisplayMode::Expanded {
+                    let rendered = native_lines
+                        .iter()
+                        .map(|line| {
+                            line.spans
+                                .iter()
+                                .map(|span| span.content.as_ref())
+                                .collect::<String>()
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let expected = if name == "pty__pty_list" {
+                        "\"sessions\": []"
+                    } else {
+                        "PTY_SMOKE_READY tty=True env=direct-mcp"
+                    };
+                    assert!(
+                        rendered.contains(expected),
+                        "recorded output must survive rendering: {rendered}"
+                    );
+                }
+                assert_eq!(
+                    format!("{:?}", native.accent(&ctx)),
+                    format!("{:?}", control.accent(&ctx))
+                );
+                assert_eq!(
+                    format!("{:?}", native.bullet(&ctx)),
+                    format!("{:?}", control.bullet(&ctx))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn native_direct_mcp_identity_arguments_and_failures_match_bridge() {
+    use crate::scrollback::block::BlockContent;
+    let args = serde_json::json!({"target_directory":"/tmp","tool_input":{"actual":"argument"},"nested":[true,null,{"n":3}],"text":"scalar","number":7});
+    let output = serde_json::json!({"type":"MCP","tool_name":"run","server_name":"server","output":{"OkayOutput":"{\"exit_code\":7}"}});
+    let identity = serde_json::json!({"x.ai/tool":{"version":1,"name":"server__run","kind":"other","namespace":"mcp","label":"Tool","read_only":false}});
+    for args in [
+        args,
+        serde_json::json!({"variant":"UseTool","tool_input":{"actual":"argument"},"x":1}),
+        serde_json::json!({"variant":"MCPTool","tool_input":{"actual":"argument"},"x":1}),
+    ] {
+        for route in 0..4 {
+            for failed in [false, true] {
+                let raw_input = if route == 1 {
+                    serde_json::json!({"variant":"MCPTool","tool_name":"server__run","tool_input":args})
+                } else {
+                    args.clone()
+                };
+                let raw_output = if failed {
+                    serde_json::json!({"type":"MCP","tool_name":"run","server_name":"server","output":{"Error":"failure"},"is_error":true})
+                } else {
+                    output.clone()
+                };
+                let mut tc = acp::ToolCall::new(
+                    acp::ToolCallId::new(Arc::from("native-matrix")),
+                    if route == 2 { "opaque" } else { "server__run" },
+                )
+                .kind(if route == 0 {
+                    acp::ToolKind::Search
+                } else {
+                    acp::ToolKind::Other
+                })
+                .status(if failed {
+                    acp::ToolCallStatus::Failed
+                } else {
+                    acp::ToolCallStatus::Completed
+                })
+                .raw_input(Some(raw_input))
+                .raw_output(if route == 3 {
+                    None
+                } else {
+                    Some(raw_output.clone())
+                });
+                if route == 0 || route == 3 {
+                    tc.meta = identity.as_object().cloned();
+                }
+                let bridge = acp::ToolCall::new(acp::ToolCallId::new(Arc::from("bridge-matrix")), "server__run")
+                .status(tc.status)
+                .raw_input(Some(serde_json::json!({"variant":"UseTool","tool_name":"server__run","tool_input":args})))
+                .raw_output(tc.raw_output.clone());
+                let RenderBlock::ToolCall(ToolCallBlock::UseTool(native)) =
+                    tool_call_to_block(&tc, None)
+                else {
+                    panic!("native matrix route {route} must use UseTool");
+                };
+                let RenderBlock::ToolCall(ToolCallBlock::UseTool(control)) =
+                    tool_call_to_block(&bridge, None)
+                else {
+                    panic!("bridge control");
+                };
+                assert_eq!(native.tool_name, control.tool_name);
+                assert_eq!(native.input_args, control.input_args);
+                assert_eq!(native.output, control.output);
+                assert_eq!(native.error, control.error);
+                assert_eq!(native.copy_text(), control.copy_text());
+                assert_eq!(native.is_success(), !failed);
+            }
+        }
+    }
+    for variant in ["MCPTool", "UseTool"] {
+        for tool_name in ["server__run", "argument-name"] {
+            let raw = serde_json::json!({"variant":variant,"tool_name":tool_name,"tool_input":{"actual":"argument"},"x":1});
+            let eager = acp::ToolCall::new(
+                acp::ToolCallId::new(Arc::from("eager-envelope-collision")),
+                "server__run",
+            )
+            .meta(identity.as_object().cloned())
+            .raw_input(Some(raw));
+            let RenderBlock::ToolCall(ToolCallBlock::UseTool(block)) =
+                tool_call_to_block(&eager, None)
+            else {
+                panic!("trusted eager metadata must use UseTool");
+            };
+            assert_eq!(block.tool_name, "server__run");
+            assert_eq!(
+                block.input_args,
+                if tool_name == "server__run" {
+                    vec![("actual".into(), "argument".into())]
+                } else {
+                    vec![
+                        ("variant".into(), variant.into()),
+                        ("tool_name".into(), tool_name.into()),
+                        ("tool_input".into(), r#"{"actual":"argument"}"#.into()),
+                        ("x".into(), "1".into()),
+                    ]
+                },
+                "trusted eager metadata unwraps only an envelope with the same tool name",
+            );
+        }
+    }
+    let tc = acp::ToolCall::new(
+        acp::ToolCallId::new(Arc::from("content-first")),
+        "server__run",
+    )
+    .meta(identity.as_object().cloned())
+    .raw_output(Some(output))
+    .content(vec![acp::ToolCallContent::Content(acp::Content::new(
+        acp::ContentBlock::Text(acp::TextContent::new("authoritative content")),
+    ))]);
+    let RenderBlock::ToolCall(ToolCallBlock::UseTool(native)) = tool_call_to_block(&tc, None)
+    else {
+        panic!("metadata-only content route");
+    };
+    assert_eq!(native.output.as_deref(), Some("authoritative content"));
+    assert!(native.error.is_none());
+}
+
+#[test]
+fn native_display_preserves_non_mcp_and_bridge_routes() {
+    let ordinary = acp::ToolCall::new(acp::ToolCallId::new(Arc::from("ordinary")), "server__tool");
+    assert!(matches!(
+        tool_call_to_block(&ordinary, None),
+        RenderBlock::ToolCall(ToolCallBlock::Other(_))
+    ));
+    let grep = ordinary
+        .clone()
+        .kind(acp::ToolKind::Search)
+        .raw_input(Some(serde_json::json!({"pattern":"needle"})));
+    assert!(matches!(
+        tool_call_to_block(&grep, None),
+        RenderBlock::ToolCall(ToolCallBlock::Search(_))
+    ));
+    for variant in ["WebSearch", "XSearch"] {
+        let web = ordinary.clone().kind(acp::ToolKind::Search).raw_input(Some(
+            serde_json::json!({"variant":variant,"query":"needle"}),
+        ));
+        assert!(matches!(
+            tool_call_to_block(&web, None),
+            RenderBlock::ToolCall(ToolCallBlock::WebSearch(_))
+        ));
+    }
+    let list = ordinary
+        .clone()
+        .raw_input(Some(serde_json::json!({"target_directory":"/tmp"})));
+    assert!(matches!(
+        tool_call_to_block(&list, None),
+        RenderBlock::ToolCall(ToolCallBlock::ListDir(_))
+    ));
+    let search = ordinary.clone().raw_input(Some(
+        serde_json::json!({"variant":"SearchTool","query":"needle"}),
+    ));
+    assert!(matches!(
+        tool_call_to_block(&search, None),
+        RenderBlock::ToolCall(ToolCallBlock::IntegrationSearch(_))
+    ));
+    let bridge = ordinary.clone().raw_input(Some(serde_json::json!({"variant":"UseTool","tool_name":"server__tool","tool_input":{"query":"needle"}})));
+    assert!(matches!(
+        tool_call_to_block(&bridge, None),
+        RenderBlock::ToolCall(ToolCallBlock::UseTool(_))
+    ));
+    for output in [
+        serde_json::json!({"type":"Text","text":"ordinary"}),
+        serde_json::json!({"type":"Dynamic","value":{"key":1}}),
+    ] {
+        assert!(matches!(
+            tool_call_to_block(&ordinary.clone().raw_output(Some(output)), None),
+            RenderBlock::ToolCall(ToolCallBlock::Other(_))
+        ));
+    }
+    let unsupported = ordinary.meta(serde_json::json!({"x.ai/tool":{"version":2,"name":"server__tool","kind":"other","namespace":"mcp","label":"Tool","read_only":false}}).as_object().cloned());
+    assert!(matches!(
+        tool_call_to_block(&unsupported, None),
+        RenderBlock::ToolCall(ToolCallBlock::Other(_))
+    ));
+}
+
+#[test]
+fn native_search_recorded_count_only_routes_to_integration_search() {
+    let rows: Vec<serde_json::Value> = serde_json::from_str(r####"[{"sessionId":"01a136b9-169a-7cc0-b0fc-d6fb16bc1cfe","update":{"sessionUpdate":"tool_call","toolCallId":"call_LkRJptMRHsgpsSlR7jelBihM","title":"Tool search: \"+pty pty_spawn pty_write pty_read pty_list pty_kill pty_wait\"","kind":"search","status":"in_progress","rawInput":{"query":"+pty pty_spawn pty_write pty_read pty_list pty_kill pty_wait","limit":6},"_meta":{"tool_search":true}},"_meta":{"totalTokens":32283,"eventId":"01a136b9-169a-7cc0-b0fc-d6fb16bc1cfe-15","agentTimestampMs":1791919517041,"promptId":"6f351c83-9e50-4657-b935-47a9f0abf510","streamStartMs":1791919513988,"turnStartMs":1791919506134,"updateType":"ToolCall","updateParams":{"toolCallId":"call_LkRJptMRHsgpsSlR7jelBihM","title":"Tool search: \"+pty pty_spawn pty_write pty_read pty_list pty_kill pty_wait\"","kind":"Search","status":"InProgress"}}},{"sessionId":"01a136b9-169a-7cc0-b0fc-d6fb16bc1cfe","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_LkRJptMRHsgpsSlR7jelBihM","status":"completed","rawOutput":{"result_count":6,"status":"completed"}},"_meta":{"totalTokens":33613,"eventId":"01a136b9-169a-7cc0-b0fc-d6fb16bc1cfe-17","agentTimestampMs":1791919517394,"promptId":"6f351c83-9e50-4657-b935-47a9f0abf510","streamStartMs":1791919513988,"turnStartMs":1791919506134,"updateType":"ToolCallUpdate","updateParams":{"toolCallId":"call_LkRJptMRHsgpsSlR7jelBihM","status":"Completed"}}}]"####).unwrap();
+    let mut tracker = AcpUpdateTracker::new();
+    let mut sb = ScrollbackState::new();
+    for (index, row) in rows.iter().enumerate() {
+        let update: acp::SessionUpdate = serde_json::from_value(row["update"].clone()).unwrap();
+        tracker.handle_update(
+            update,
+            &NotificationMeta::from_json(row["_meta"].as_object()),
+            &mut sb,
+        );
+        assert_eq!(sb.len(), 1);
+        let entry = sb.get(0).unwrap();
+        assert_eq!(entry.is_running, index == 0);
+        let RenderBlock::ToolCall(ToolCallBlock::IntegrationSearch(block)) = &entry.block else {
+            panic!("recorded native search must use IntegrationSearch at update {index}");
+        };
+        assert_eq!(
+            block.query,
+            "+pty pty_spawn pty_write pty_read pty_list pty_kill pty_wait"
+        );
+        assert_eq!(block.limit, Some(6));
+        assert_eq!(block.result_count, if index == 0 { 0 } else { 6 });
+        assert!(
+            block.results.is_empty(),
+            "old count-only recording has no names"
+        );
+        assert!(block.error.is_none());
+    }
+}
+
+#[test]
+fn native_search_grouped_results_preserve_bridge_render_and_copy() {
+    use crate::scrollback::block::BlockContent;
+    use crate::scrollback::types::{BlockContext, DisplayMode};
+    use xai_grok_tools::types::output::{SearchToolOutput, ToolOutput};
+    // Derived from recorded definitions, not a recorded post-fix ACP update.
+    let definitions: Vec<serde_json::Value> = serde_json::from_str(r####"[{"tool_name":"pty__pty_kill","description":"Stop a PTY session and optionally clean up its metadata and buffered output."},{"tool_name":"pty__pty_spawn","description":"Create a new PTY session without waiting for the process to finish."},{"tool_name":"pty__pty_list","description":"List known PTY sessions without returning large log payloads."},{"tool_name":"pty__pty_write","description":"Send input into a running PTY session."},{"tool_name":"pty__pty_wait","description":"Wait for a PTY session to exit without requiring host task support."},{"tool_name":"pty__pty_read","description":"Read PTY output with pagination, optional filtering, and view selection."}]"####).unwrap();
+    let names = [
+        "pty__pty_kill",
+        "pty__pty_spawn",
+        "pty__pty_list",
+        "pty__pty_write",
+        "pty__pty_wait",
+        "pty__pty_read",
+    ];
+    let recorded_groups = serde_json::json!([{"server":"pty","tools":definitions}]);
+    let interleaved = serde_json::json!([
+        {"server":"z","tools":[{"tool_name":"z__first","description":"first"},{"tool_name":"z__second"}]},
+        {"server":"a","tools":[{"tool_name":"a__third","description":"third"}]},
+        {"server":"z","tools":[{"tool_name":"z__fourth","description":"fourth"}]},
+        {"server":"","tools":[{"tool_name":"unresolved"}]}
+    ]);
+    for (groups, expected_names) in [
+        (recorded_groups, names.to_vec()),
+        (
+            interleaved,
+            vec![
+                "z__first",
+                "z__second",
+                "a__third",
+                "z__fourth",
+                "unresolved",
+            ],
+        ),
+        (serde_json::json!([]), vec![]),
+    ] {
+        let content = serde_json::json!({"results":groups}).to_string();
+        let expected: Vec<_> = groups
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|group| {
+                group["tools"].as_array().unwrap().iter().map(|tool| {
+                    (
+                        tool["tool_name"].as_str().unwrap().to_owned(),
+                        group["server"].as_str().unwrap().to_owned(),
+                        tool["description"].as_str().unwrap_or("").to_owned(),
+                        0.0,
+                    )
+                })
+            })
+            .collect();
+        for status in [
+            acp::ToolCallStatus::InProgress,
+            acp::ToolCallStatus::Completed,
+            acp::ToolCallStatus::Failed,
+        ] {
+            for limit in [None, Some(6)] {
+                let mut input = serde_json::json!({"query":"needle","pattern":"grep collision","target_directory":"/tmp"});
+                if let Some(limit) = limit {
+                    input["limit"] = serde_json::json!(limit);
+                }
+                let native = acp::ToolCall::new(acp::ToolCallId::new(Arc::from("native-grouped")), "Tool search")
+                    .kind(acp::ToolKind::Search).status(status)
+                    .raw_input(Some(input.clone()))
+                    .meta(serde_json::json!({"tool_search":true}).as_object().cloned())
+                    .raw_output(Some(serde_json::json!({"result_count":expected.len(),"results":groups,"status":"failed"})));
+                input.as_object_mut().unwrap().remove("target_directory");
+                input["variant"] = serde_json::json!("SearchTool");
+                let bridge = acp::ToolCall::new(
+                    acp::ToolCallId::new(Arc::from("bridge-grouped")),
+                    "search_tool",
+                )
+                .status(status)
+                .raw_input(Some(input))
+                .raw_output(Some(
+                    serde_json::to_value(ToolOutput::SearchTool(SearchToolOutput {
+                        result_count: expected.len(),
+                        content: content.clone(),
+                    }))
+                    .unwrap(),
+                ));
+                let RenderBlock::ToolCall(ToolCallBlock::IntegrationSearch(native)) =
+                    tool_call_to_block(&native, None)
+                else {
+                    panic!("native grouped search route");
+                };
+                let RenderBlock::ToolCall(ToolCallBlock::IntegrationSearch(bridge)) =
+                    tool_call_to_block(&bridge, None)
+                else {
+                    panic!("bridge grouped search route");
+                };
+                assert_eq!(native.query, "needle");
+                assert_eq!(
+                    native.limit, limit,
+                    "missing native limit must remain absent"
+                );
+                assert_eq!(native.result_count, expected.len());
+                let fields = |block: &IntegrationSearchToolCallBlock| {
+                    block
+                        .results
+                        .iter()
+                        .map(|t| {
+                            (
+                                t.name.clone(),
+                                t.server.clone(),
+                                t.description.clone(),
+                                t.score,
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(
+                    fields(&native),
+                    expected,
+                    "native names, descriptions and order must survive"
+                );
+                assert_eq!(fields(&native), fields(&bridge));
+                assert_eq!(
+                    native
+                        .results
+                        .iter()
+                        .map(|t| t.name.as_str())
+                        .collect::<Vec<_>>(),
+                    expected_names
+                );
+                assert_eq!(
+                    native.error.as_deref(),
+                    if status == acp::ToolCallStatus::Failed {
+                        Some("Search failed")
+                    } else {
+                        None
+                    },
+                    "ACP status is authoritative, not raw output status"
+                );
+                assert_eq!(native.error, bridge.error);
+                assert_eq!(native.copy_text(), bridge.copy_text());
+                for (_, _, description, _) in &expected {
+                    if !description.is_empty() {
+                        assert!(native.copy_text().contains(description));
+                    }
+                }
+                assert_eq!(native.is_foldable(), bridge.is_foldable());
+                assert_eq!(native.default_display_mode(), bridge.default_display_mode());
+                for mode in [
+                    DisplayMode::Collapsed,
+                    DisplayMode::Truncated,
+                    DisplayMode::Expanded,
+                ] {
+                    let ctx = BlockContext {
+                        width: 80,
+                        mode,
+                        is_running: status == acp::ToolCallStatus::InProgress,
+                        raw: false,
+                        max_lines: None,
+                        appearance: Default::default(),
+                        is_selected: false,
+                        cwd: None,
+                    };
+                    let native_output = native.output(&ctx);
+                    let bridge_output = bridge.output(&ctx);
+                    assert_eq!(
+                        native_output
+                            .lines
+                            .iter()
+                            .map(|l| (&l.content, &l.selection_text, &l.selection_range, &l.joiner))
+                            .collect::<Vec<_>>(),
+                        bridge_output
+                            .lines
+                            .iter()
+                            .map(|l| (&l.content, &l.selection_text, &l.selection_range, &l.joiner))
+                            .collect::<Vec<_>>()
+                    );
+                    assert_eq!(
+                        format!("{:?}", native.accent(&ctx)),
+                        format!("{:?}", bridge.accent(&ctx))
+                    );
+                    assert_eq!(
+                        format!("{:?}", native.bullet(&ctx)),
+                        format!("{:?}", bridge.bullet(&ctx))
+                    );
+                }
+            }
+        }
+    }
+    for marker in [
+        None,
+        Some(serde_json::json!(false)),
+        Some(serde_json::json!("true")),
+    ] {
+        let mut ordinary = acp::ToolCall::new(
+            acp::ToolCallId::new(Arc::from("generic-search")),
+            "Tool search: not identity",
+        )
+        .kind(acp::ToolKind::Search)
+        .raw_input(Some(
+            serde_json::json!({"query":"needle","pattern":"grep collision"}),
+        ));
+        if let Some(marker) = marker {
+            ordinary.meta = serde_json::json!({"tool_search":marker})
+                .as_object()
+                .cloned();
+        }
+        let RenderBlock::ToolCall(ToolCallBlock::Search(block)) =
+            tool_call_to_block(&ordinary, None)
+        else {
+            panic!("generic Search collision must remain grep");
+        };
+        assert_eq!(block.pattern, "grep collision");
+    }
 }

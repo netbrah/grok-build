@@ -98,9 +98,16 @@ assert config["hints"] == {
 }
 # Preserve the existing live fleet policy while disabling ActiveIQ.
 assert config["features"] == {
+    "web_fetch": True,
     "remote_compaction_v2": True,
     "multi_agent_v2": True,
     "lsp_tools": True,
+}
+assert config["compat"] == {
+    "claude": {
+        "web_fetch_permissions": False,
+        "web_search_permissions": False,
+    },
 }
 assert config["subagents"]["toggle"] == {"explore": False}
 assert config["disabled_mcp_servers"] == [

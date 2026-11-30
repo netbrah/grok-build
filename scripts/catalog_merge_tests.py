@@ -414,228 +414,74 @@ def test_c_role_pins():
 
 
 def test_d_committed_artifacts():
-    """(d) committed artifacts: D1 shape, v4 subset contract, seed
-    migration invariants (operator curation, byte-for-value), and the
-    drift report committed with the bake."""
+    """Committed inputs produce the complete eleven-row catalogue flip."""
     print("d) committed artifacts")
     gen = json.load(open(os.path.join(MODELS_DIR, "catalog_generated.json")))
     ov = json.load(open(os.path.join(MODELS_DIR, "catalog_overlay.json")))
     merged = json.load(open(os.path.join(MODELS_DIR, "default_models.json")))
-    check("generated: 85 models (2026-10-12 proxy capture)",
-          gen["model_count"] == 85 and len(gen["models"]) == 85)
-    # D1 upstream shape: four role pins + a models array.
-    check("merged carries the four role pins",
-          all(merged.get(p) == "gpt-5.6-terra" for p in
-              ("default", "web_search", "image_description", "session_summary")))
-    rows = merged.get("models")
-    check("merged models is an array", isinstance(rows, list))
-    by_id = {r["id"]: r for r in rows}
-    # apex-ayl.136 (CTXWIN-1M-1M): the menu is now 8 base rows + 4
-    # 1M-twin rows; the 2026-10-12 refresh adds Flash-Lite and upgrades
-    # Sol to 6.1: nine base models plus four twins = 13 merged rows.
-    check("13 merged rows (nine base models and four 1M twins)",
-          len(rows) == 13, f"got {len(rows)}")
-    check("row set = bake_row_ids (F1 product ruling ∪ twin rows: the "
-          "curated menu rides; unlisted/skipped on-proxy models do not)",
-          set(by_id) == gate.bake_row_ids(gen["models"], ov["models"],
-                                          ov.get("bake", [])))
-    check("twin rows ride: id = row key, model = base wire slug",
-          by_id["claude-opus-5.5-1m"]["model"] == "claude-opus-5.5"
-          and by_id["claude-sonnet-5.5-1m"]["model"] == "claude-sonnet-5.5"
-          and by_id["gpt-6.1-sol-1m"]["model"] == "gpt-6.1-sol"
-          and by_id["gpt-5.6-terra-1m"]["model"] == "gpt-5.6-terra")
-    check("twin rows carry the curated fleet window (v6 / apex-1k7: "
-          "1048576; the 1M pair is only meaningful if the windows "
-          "differ; mct stays the generated proxy truth 128000)",
-          by_id["claude-opus-5.5-1m"]["context_window"] == 1048576
-          and by_id["claude-sonnet-5.5-1m"]["context_window"] == 1048576
-          and by_id["gpt-6.1-sol-1m"]["context_window"] == 1048576
-          and by_id["gpt-5.6-terra-1m"]["context_window"] == 1048576
-          and all(by_id[t]["max_completion_tokens"] == 128000
-                  for t in ("claude-opus-5.5-1m", "claude-sonnet-5.5-1m",
-                            "gpt-6.1-sol-1m", "gpt-5.6-terra-1m")))
-    check("rows sorted by id", [r["id"] for r in rows] == sorted(by_id))
-    check("gemma-4-31b absent from the menu (its overlay row was cut "
-          "with the 8-row curation)",
-          "gemma-4-31b" not in by_id)
-    # v4: the committed overlay carries the top-level skip key (a list of
-    # {model, reason}; populated by apex-ayl.129 — every on-proxy model
-    # outside the 8-row curated menu, per-class reasons).
-    check("overlay carries a top-level 'skip' list",
-          isinstance(ov.get("skip"), list), str(list(ov)))
-    for e in ov["skip"]:
-        check(f"skip entry {e.get('model')!r} has model + reason",
-              isinstance(e, dict) and isinstance(e.get("model"), str) and e["model"]
-              and isinstance(e.get("reason"), str) and e["reason"],
-              json.dumps(e))
-    check("v4: committed overlay passes the subset completeness contract",
-          gate.collect_missing(ov["models"], ov.get("bake", []), EFFORTS) == [])
-    check("no overlay entry for a generated (on-proxy) model carries a "
-          "forbidden cap (C-class as amended / apex-1k7: "
-          "max_completion_tokens only)",
+    _check_catalogue_flip_artifact()
+    check("generated: 85 models", gen["model_count"] == 85 and len(gen["models"]) == 85)
+    rows = merged["models"]
+    by_id = {row["id"]: row for row in rows}
+    check("eleven current rows replace the retired twin identities", len(rows) == 11)
+    check("row set = curated and explicitly bake-listed rows",
+          set(by_id) == gate.bake_row_ids(gen["models"], ov["models"], ov.get("bake", [])))
+    check("rows sorted by id", [row["id"] for row in rows] == sorted(by_id))
+    check("retired rows are absent", not (set(by_id) & {
+        "grok-4.6", "gpt-5.6-terra", "gemini-3.5-flash-lite",
+        "claude-opus-5.5-1m", "claude-sonnet-5.5-1m", "gpt-6.1-sol-1m", "gpt-5.6-terra-1m"}))
+    check("overlay carries a top-level skip list", isinstance(ov.get("skip"), list))
+    for entry in ov["skip"]:
+        check(f"skip entry {entry.get('model')!r} has model and reason",
+              isinstance(entry, dict) and isinstance(entry.get("model"), str)
+              and entry["model"] and isinstance(entry.get("reason"), str) and entry["reason"])
+    check("curation is complete", gate.collect_missing(ov["models"], ov.get("bake", []), EFFORTS) == [])
+    check("generated output caps remain authoritative",
           gate.find_forbidden_caps(gen["models"], ov["models"]) == [])
-    # Seed migration invariants (the pre-bake rows, byte-for-value).
-    g46 = by_id["grok-4.6"]
-    check("grok-4.6: overlay backend_search=false beats the seed's true",
-          g46["supports_backend_search"] is False)
-    check("grok-4.6: seed name/label survive the migration",
-          g46["name"] == "Grok 4.6" and g46["system_prompt_label"] == "Grok 4.6")
-    check("grok-4.6: caps (generated cw + generated max_output — the "
-          "overlay no longer carries them, C-class; the 2026-09-22 "
-          "recapture moved the proxy truth 500000 -> 524288)",
-          g46["context_window"] == 524288 and g46["max_completion_tokens"] == 524288)
-    # kb6 (A5' OPTION 1): the seed menu survives and gains ultra
-    # immediately after the top tier (xhigh) — 5 items, high default.
-    check("grok-4.6: seed menu survives (5 items incl. ultra, high default)",
-          [m["value"] for m in g46["reasoning_efforts"]] == ["xhigh", "ultra", "high", "medium", "low"]
-          and g46["reasoning_efforts"][2]["default"] is True)
-    check("grok-4.5: cut from the zero-config menu (apex-ayl.129 — the "
-          "overlay row and the bake-list entry are gone)",
-          "grok-4.5" not in by_id
-          and "grok-4.5" not in set(ov["models"]) | set(ov.get("bake", [])))
-    sol = by_id["gpt-6.1-sol"]
-    check("sol: cw 262144 from the curated overlay (v6 / apex-1k7: the "
-          "fleet runtime window beats the generated 922000 — the baked "
-          "no-endpoint tier is the fleet's only config surface)",
-          sol["context_window"] == 262144)
-    check("v6: paired base rows carry the config-tier fleet windows "
-          "(apex-1k7: sol/opus 262144, terra/sonnet 500000)",
-          by_id["gpt-5.6-terra"]["context_window"] == 500000
-          and by_id["claude-sonnet-5.5"]["context_window"] == 500000
-          and by_id["claude-opus-5.5"]["context_window"] == 262144)
-    check("sol: generated mct 128000 survives",
-          sol["max_completion_tokens"] == 128000)
-    check("sol: overlay menu wins (5 items, no xhigh)",
-          [m["value"] for m in sol["reasoning_efforts"]] == ["low", "medium", "high", "max", "ultra"])
-    check("sol: curated wire pins (ZC-EAST2-UNPIN-1 / apex-ayl.126.6: the "
-          "x-litellm-tags 'East US 2' pin is gone — the row rides untagged)",
-          sol["strict_responses_input"] is True and sol["multi_agent_v2"] is True
-          and sol["supports_backend_search"] is False
-          and sol["extra_headers"].get("x-litellm-tags") is None)
-    check("sol: seed single-effort survives (low)", sol["reasoning_effort"] == "low")
-    # Curation spot-checks (the D3 ruling table).
-    check("claude pinned messages + anthropic + 1h cache",
-          by_id["claude-sonnet-5.5"]["api_backend"] == "messages"
-          and by_id["claude-sonnet-5.5"]["model_family"] == "anthropic"
-          and by_id["claude-sonnet-5.5"]["cache_ttl"] == "1h")
-    check("Sonnet 5.5 labels and wire alias match for base and 1M rows",
-          by_id["claude-sonnet-5.5"]["name"] == "Claude Sonnet 5.5"
-          and by_id["claude-sonnet-5.5-1m"]["name"] == "Claude Sonnet 5.5 (1M)"
-          and all(by_id[key]["model"] == "claude-sonnet-5.5"
-                  and by_id[key]["system_prompt_label"] == "Claude Sonnet 5.5"
-                  for key in ("claude-sonnet-5.5", "claude-sonnet-5.5-1m"))
-          and "claude-sonnet-5" not in by_id
-          and "claude-sonnet-5-1m" not in by_id)
-    check("frontier gpt-5.6-terra: responses + codex",
-          by_id["gpt-5.6-terra"]["api_backend"] == "responses"
-          and by_id["gpt-5.6-terra"]["model_family"] == "codex")
-    check("gemini 3.8-flash: responses + google",
-          by_id["gemini-3.8-flash"]["api_backend"] == "responses"
-          and by_id["gemini-3.8-flash"]["model_family"] == "google")
-    check("Flash-Lite: google Responses, proxy caps, medium default, full effort menu",
-          by_id["gemini-3.5-flash-lite"]["api_backend"] == "responses"
-          and by_id["gemini-3.5-flash-lite"]["model_family"] == "google"
-          and by_id["gemini-3.5-flash-lite"]["context_window"] == 1048576
-          and by_id["gemini-3.5-flash-lite"]["max_completion_tokens"] == 65536
-          and by_id["gemini-3.5-flash-lite"]["reasoning_effort"] == "medium"
-          and [m["value"] for m in by_id["gemini-3.5-flash-lite"]["reasoning_efforts"]]
-              == ["low", "medium", "high", "ultra"])
-    check("old Sol rows retired and existing Luna preserved",
-          "gpt-6-sol" not in by_id and "gpt-6-sol-1m" not in by_id
-          and "gpt-6-luna" in by_id)
-    check("xai frontier grok-4.6: responses + xai",
-          by_id["grok-4.6"]["api_backend"] == "responses"
-          and by_id["grok-4.6"]["model_family"] == "xai")
-    check("menu rows carry a context_window + max_completion_tokens "
-          "(v6 / apex-1k7: the curated overlay cw rides where present, "
-          "generated truth otherwise; the embedding rows left the menu)",
-          all(r.get("context_window") for r in rows)
-          and all(r.get("max_completion_tokens") for r in rows)
-          and "text-embedding-ada-002" not in by_id)
-    check("no raw C fields ride any merged row",
-          all(not (set(r) & {"mode", "providers", "input_cost_per_token",
-                             "output_cost_per_token", "supported_reasoning_efforts"})
-              for r in rows))
-    # Determinism + committed artifact == merge of committed inputs.
-    m1, w1 = gate.merge_rows(gen["models"], ov["models"], ov.get("bake", []))
-    m2, w2 = gate.merge_rows(gen["models"], ov["models"], ov.get("bake", []))
-    check("merge is deterministic", (m1, w1) == (m2, w2))
-    check("committed artifact == merge of committed inputs",
-          [by_id[r["id"]] for r in rows] == [m1[i] for i in sorted(m1)]
-          and {k: v for k, v in merged.items() if k != "models"} == gate.extract_role_pins(ov))
-    # F1 (CRITICAL INVARIANT — the product ruling): on the CURRENT
-    # overlay the merge output must be deterministic and
-    # BYTE-IDENTICAL to the freshly baked in-tree artifact (merged=12,
-    # the 8-row curated zero-config menu + the four 1M twin rows,
-    # apex-ayl.136; drift=curated:8/skipped:68/
-    # unlisted:0/removed:0/skip_stale:0 — apex-ayl.129 curation cut,
-    # 2026-09-22; the old invariant pinned the 77-row .128 pre-cut
-    # baseline against git HEAD). Re-bake to a temp out and cmp
-    # against the committed default_models.json.
+    check("no raw generated fields ride merged rows",
+          all(not (set(row) & {"mode", "providers", "input_cost_per_token", "output_cost_per_token",
+                               "supported_reasoning_efforts"}) for row in rows))
+    first = gate.merge_rows(gen["models"], ov["models"], ov.get("bake", []))
+    second = gate.merge_rows(gen["models"], ov["models"], ov.get("bake", []))
+    check("merge is deterministic", first == second)
+    check("committed artifact equals merge of committed inputs",
+          rows == [first[0][key] for key in sorted(first[0])]
+          and {key: value for key, value in merged.items() if key != "models"} == gate.extract_role_pins(ov))
     with tempfile.TemporaryDirectory() as td:
-        base_out = os.path.join(td, "default_models.json")
+        output = os.path.join(td, "default_models.json")
         proc = run_gate(os.path.join(MODELS_DIR, "catalog_generated.json"),
-                        os.path.join(MODELS_DIR, "catalog_overlay.json"),
-                        base_out)
-        check("F1 baseline invariant: in-place re-bake exits 0",
-              proc.returncode == 0, f"rc={proc.returncode} err={proc.stderr}")
+                        os.path.join(MODELS_DIR, "catalog_overlay.json"), output)
+        check("in-place re-bake exits zero", proc.returncode == 0, proc.stderr)
         last = proc.stderr.splitlines()[-1] if proc.stderr else ""
-        check("F1 baseline invariant: the exact baseline OK line",
-              last.startswith(
-                  "OK merged=13 overlay_entries=13 schema_errors=0 warns=0 "
-                  "drift=curated:9/skipped:76/unlisted:0/removed:0/"
-                  "skip_stale:0 out="),
-              last)
-        with open(os.path.join(MODELS_DIR, "default_models.json"), "rb") as f:
-            committed = f.read()
-        with open(base_out, "rb") as f:
-            baked = f.read()
-        check("F1 baseline invariant: baked artifact BYTE-IDENTICAL to the "
-              "committed default_models.json (cmp)",
-              baked == committed,
-              f"baked={len(baked)}B committed={len(committed)}B")
-        check("F1 baseline invariant: merged row count is 13 (nine base + four twins)",
-              len(json.load(open(base_out))["models"]) == 13)
-    # v4: the drift report bakes with every bake (committed alongside).
-    drift_p = os.path.join(MODELS_DIR, "catalog_drift_report.json")
-    check("drift report committed with the bake", os.path.isfile(drift_p))
-    report = json.load(open(drift_p))
-    check("drift report: schema_version + inputs + counts",
-          report.get("schema_version") == 1 and "inputs" in report
-          and "counts" in report, json.dumps(report)[:300])
+        check("exact catalogue baseline OK line",
+              last.startswith("OK merged=11 overlay_entries=11 schema_errors=0 warns=0 "
+                              "drift=curated:7/skipped:73/unlisted:5/removed:0/skip_stale:0 out="), last)
+        check("fresh bake is byte-identical to committed artifact",
+              open(output, "rb").read() == open(os.path.join(MODELS_DIR, "default_models.json"), "rb").read())
+    report = json.load(open(os.path.join(MODELS_DIR, "catalog_drift_report.json")))
+    check("drift report carries schema, inputs, counts",
+          report.get("schema_version") == 1 and "inputs" in report and "counts" in report)
     cls = report["classification"]
-    check("drift report: classification recomputes from the committed inputs",
-          # apex-ayl.136: per WIRE SLUG — a twin row counts its base
-          # slug (effective_model), so the twin row keys never leak into
-          # curated / removed_but_curated.
-          cls["curated"] == sorted(
-              set(gen["models"])
-              & {gate.effective_model(ov["models"], m) for m in ov["models"]})
-          and cls["removed_but_curated"] == sorted(
-              {gate.effective_model(ov["models"], m) for m in ov["models"]}
-              - set(gen["models"]) - set(ov.get("bake", [])))
-          and cls["bake_listed_off_proxy"] == sorted(
-              set(ov.get("bake", [])) - set(gen["models"])),
-          json.dumps(cls)[:400])
-    check("drift report: counts consistent with the classification",
+    curated = {gate.effective_model(ov["models"], key) for key in ov["models"]}
+    check("drift classification recomputes from committed inputs",
+          cls["curated"] == sorted(set(gen["models"]) & curated)
+          and cls["removed_but_curated"] == sorted(curated - set(gen["models"]) - set(ov.get("bake", [])))
+          and cls["bake_listed_off_proxy"] == sorted(set(ov.get("bake", [])) - set(gen["models"])))
+    check("drift counts match classification",
           report["counts"]["curated"] == len(cls["curated"])
           and report["counts"]["new_unlisted"] == len(cls["new_unlisted"])
-          and report["counts"]["removed_but_curated"]
-          == len(cls["removed_but_curated"])
+          and report["counts"]["removed_but_curated"] == len(cls["removed_but_curated"])
           and report["counts"]["on_proxy"] == len(gen["models"]))
-    check("drift report: effort advisory source noted (path or skip reason)",
+    check("effort advisory records its source or skip reason",
           report["effort_advisory"].get("status") in ("ok", "skipped")
           and (report["effort_advisory"].get("source") is not None
-               or report["effort_advisory"].get("skip_reason")),
-          json.dumps(report["effort_advisory"])[:300])
-    check("drift report: zero unlisted at this cut -> no scaffolds",
-          cls["new_unlisted"] == [] and report["scaffolds"] == [])
-    # Redaction: no key material in any artifact.
-    for name, doc in [("generated", gen), ("overlay", ov), ("merged", merged),
-                      ("drift report", report)]:
+               or report["effort_advisory"].get("skip_reason")))
+    unlisted = ["claude-opus-5-5", "claude-sonnet-5-5", "gpt-5.6-terra", "gpt-6-sol", "qwen3.8-flash-next"]
+    check("unlisted aliases and power-user rows remain alerted",
+          cls["new_unlisted"] == unlisted and [entry["model"] for entry in report["scaffolds"]] == unlisted)
+    for name, doc in [("generated", gen), ("overlay", ov), ("merged", merged), ("drift report", report)]:
         check(f"{name}: no key-like strings",
-              not re.search(r"sk-[A-Za-z0-9]{20,}|xai-[a-z0-9]{24,}|"
-                            r"ghp_[A-Za-z0-9]{16,}|AKIA[A-Z0-9]{12,}", json.dumps(doc)))
+              not re.search(r"sk-[A-Za-z0-9]{20,}|xai-[a-z0-9]{24,}|ghp_[A-Za-z0-9]{16,}|AKIA[A-Z0-9]{12,}", json.dumps(doc)))
 
 
 def test_e_schema_validation():
@@ -1194,9 +1040,9 @@ def test_m_effort_advisory():
         os.path.isfile = real_isfile
     check("discover_digest -> (None, searched) when nothing is found",
           found is None and len(searched) >= 3, str(searched))
-    check("searched order: current checkout first, ~/.grok last",
+    check("searched order starts with this checkout and ends with the user cache",
           searched[0] == os.path.join(ROOT, "grok", "plans", "model", "data", "catalog-digest.json")
-          and searched[-1].startswith(os.path.expanduser("~/.grok/")),
+          and searched[-1] == os.path.expanduser("~/.grok/catalog-digest.json"),
           str(searched))
     # unit: the report builder records the graceful skip
     cls = {"curated": ["m1"], "skipped": [], "new_unlisted": [],
@@ -1705,6 +1551,186 @@ def test_r_twin_rows():
               and "max_completion_tokens" in proc.stderr, proc.stderr)
 
 
+# Qualified generated capture remains immutable; current menus live in the overlay.
+_ROW_SWAP_BETA = (
+    "claude-code-20250219", "interleaved-thinking-2025-05-14",
+    "thinking-token-count-2026-05-13", "context-management-2025-06-27",
+    "prompt-caching-scope-2026-01-05", "mid-conversation-system-2026-04-07",
+    "mid-conversation-tool-changes-2026-07-01", "advisor-tool-2026-03-01",
+    "effort-2025-11-24", "fallback-credit-2026-06-01",
+)
+
+
+def _row_swap_menu(values, default):
+    return [{"id": v, "value": v, "label": v.capitalize() + " Effort",
+             "default": v == default} for v in values.split()]
+
+
+def _catalogue_flip_expected_rows():
+    """Independent complete-row oracle for the approved catalogue flip."""
+    rows = {}
+    for model, label, multi_agent in (
+        ("claude-opus-5.5", "Claude Opus 5.5", False),
+        ("claude-sonnet-5.5", "Claude Sonnet 5.5", True),
+    ):
+        rows[model] = full_entry(
+            model, "messages", "anthropic", _row_swap_menu("low medium high xhigh max", "medium"),
+            id=model, model=model, name=label, system_prompt_label=label,
+            context_window=1000000, context_windows=[262144, 500000, 1000000],
+            max_completion_tokens=128000, cache_ttl="1h", multi_agent_v2=multi_agent,
+            supports_search_tool=True, extra_headers={"anthropic-beta": ",".join(_ROW_SWAP_BETA)})
+    for model, label, default in (
+        ("gpt-6.1-sol", "GPT-6.1 Sol", "low"),
+        ("gpt-6-luna", "GPT-6 Luna", "low"),
+        ("gpt-6.1-terra", "GPT-6.1 Terra", "high"),
+    ):
+        row = full_entry(
+            model, "responses", "codex", _row_swap_menu("low medium high max ultra", default),
+            id=model, model=model, name=label,
+            system_prompt_label="GPT-5.6 Terra" if model == "gpt-6.1-terra" else label,
+            context_window=922000, context_windows=[262144, 500000, 922000],
+            max_completion_tokens=128000, multi_agent_v2=True, strict_responses_input=True,
+            use_responses_lite=True, supports_search_tool=True)
+        if model == "gpt-6.1-sol":
+            row["description"] = "Latest frontier agentic coding model"
+        elif model == "gpt-6.1-terra":
+            row["description"] = "OpenAI Terra 6.1; strict-input Codex Responses; proxy input cap 922K."
+        rows[model] = row
+    for model, label, values, description in (
+        ("gemini-3.1-pro-preview", "Gemini 3.1 Pro Preview", "high ultra medium low", None),
+        ("gemini-3.8-flash", "Gemini 3.8 Flash", "low medium high ultra", None),
+        ("gemini-3.8-flash-cyber", "Gemini 3.8 Flash Cyber", "low medium high ultra",
+         "Google Gemini 3.8 Flash cyber variant; native generateContent; 1M context, 65K output."),
+        ("gemini-4-argon", "Gemini 4 Argon", "low medium high ultra",
+         "Google Gemini 4 Argon; native generateContent; 1M context, 65K output."),
+        ("gemini-4-carbon", "Gemini 4 Carbon", "low medium high ultra",
+         "Google Gemini 4 Carbon; native generateContent; 1M context, 65K output."),
+    ):
+        row = full_entry(
+            model, "generate_content", "google", _row_swap_menu(values, "medium"),
+            id=model, model=model, name=label,
+            system_prompt_label=label if model == "gemini-3.1-pro-preview" else "Gemini 3.8 Flash",
+            context_window=1048576, context_windows=[262144, 500000, 1048576],
+            max_completion_tokens=65536, supports_search_tool=False, auth_scheme="x_goog_api_key",
+            base_url="https://llm-proxy-api.ai.eng.netapp.com/v1beta", server_tools="code_execution")
+        if description is not None:
+            row["description"] = description
+        rows[model] = row
+    rows["grok-4.7"] = _grok_47_expected_row()
+    return rows
+
+
+def _check_catalogue_flip_artifact(candidate_path=None):
+    """Read the candidate so independently regenerated mutants are scored."""
+    with open(candidate_path or os.path.join(MODELS_DIR, "default_models.json")) as stream:
+        candidate = json.load(stream)
+    expected = _catalogue_flip_expected_rows()
+    rows = candidate.get("models")
+    check("catalogue flip: models array", isinstance(rows, list))
+    check("catalogue flip: exact eleven-row identities",
+          [row.get("id") for row in rows] == sorted(expected), repr([row.get("id") for row in rows]))
+    by_id = {row["id"]: row for row in rows}
+    for mid, row in expected.items():
+        check(f"catalogue flip: {mid} complete approved row", by_id[mid] == row,
+              repr(sorted(key for key in set(row) | set(by_id[mid])
+                          if key not in row or key not in by_id[mid] or row[key] != by_id[mid][key])))
+    expected_doc = {"default": "gpt-6.1-terra", "web_search": "gemini-3.8-flash",
+                    "image_description": "gpt-6.1-terra", "session_summary": "gpt-6.1-terra",
+                    "models": [expected[mid] for mid in sorted(expected)]}
+    check("catalogue flip: complete artifact and role pins", candidate == expected_doc)
+
+
+def test_s_catalogue_flip_artifact_contract(candidate_path=None):
+    """Current rows, wire policy, menus and role pins form one artifact."""
+    print("s) catalogue flip artifact contract")
+    _check_catalogue_flip_artifact(candidate_path)
+
+
+# Grok 4.7 caps independently read from the qualified U0 capture named above.
+_GROK_47_CAPS = (524288, 524288)
+_GROK_47_IDS = (
+    "claude-opus-5.5", "claude-sonnet-5.5", "gemini-3.1-pro-preview", "gemini-3.8-flash",
+    "gemini-3.8-flash-cyber", "gemini-4-argon", "gemini-4-carbon", "gpt-6-luna",
+    "gpt-6.1-sol", "gpt-6.1-terra", "grok-4.7",
+)
+
+
+def _grok_47_expected_row():
+    menu = _row_swap_menu("xhigh ultra high medium low", "high")
+    menu[0]["label"] = "Extra High Effort"
+    descriptions = {
+        "xhigh": "Highest effort and reasoning level",
+        "high": "Higher implementation quality with extensive reasoning",
+        "medium": "Balanced effort with standard implementation and testing",
+        "low": "Quick, fast implementations",
+    }
+    for effort in menu:
+        if effort["value"] in descriptions:
+            effort["description"] = descriptions[effort["value"]]
+    return full_entry(
+        "grok-4.7", "responses", "xai", menu,
+        id="grok-4.7", model="grok-4.7", name="Grok 4.7",
+        system_prompt_label="Grok 4.7", description="SpaceXAI's latest frontier model",
+        context_window=_GROK_47_CAPS[0], max_completion_tokens=_GROK_47_CAPS[1],
+        supports_search_tool=False)
+
+
+def test_t_grok_47_artifact_contract(candidate_path=None, overlay_path=None,
+                                    generated_path=None):
+    """The current Grok row preserves its captured caps without an old alias."""
+    print("t) Grok 4.7 artifact contract")
+    source_overlay = overlay_path or os.path.join(MODELS_DIR, "catalog_overlay.json")
+    source_generated = generated_path or os.path.join(MODELS_DIR, "catalog_generated.json")
+    with tempfile.TemporaryDirectory() as td:
+        output = os.path.join(td, "default_models.json")
+        proc = run_gate(source_generated, source_overlay, output, schema=SCHEMA_PATH)
+        check("grok 4.7: gate accepts candidate inputs", proc.returncode == 0,
+              f"rc={proc.returncode} err={proc.stderr}")
+        check("grok 4.7: gate wrote fresh output", os.path.isfile(output))
+        with open(candidate_path or output) as stream:
+            candidate = json.load(stream)
+        check("grok 4.7: candidate is the actual gate output",
+              candidate == json.load(open(output)))
+        if candidate_path is None and overlay_path is None and generated_path is None:
+            check("grok 4.7: embedded bytes equal regenerated bytes",
+                  open(output, "rb").read()
+                  == open(os.path.join(MODELS_DIR, "default_models.json"), "rb").read())
+        rows = candidate.get("models")
+        check("grok 4.7: models array", isinstance(rows, list))
+        check("grok 4.7: exact final identities without old alias",
+              [row.get("id") for row in rows] == list(_GROK_47_IDS),
+              repr([row.get("id") for row in rows]))
+        by_id = {row["id"]: row for row in rows}
+        check("grok 4.7: search policy is explicit",
+              by_id["grok-4.7"].get("supports_search_tool") is False)
+        grok = by_id["grok-4.7"]
+        check("grok 4.7: immutable captured caps",
+              (grok.get("context_window"), grok.get("max_completion_tokens")) == _GROK_47_CAPS)
+        check("grok 4.7: complete carried class policy",
+              grok == _grok_47_expected_row())
+        other_rows = {key: row for key, row in _catalogue_flip_expected_rows().items()
+                      if key not in ("grok-4.6", "grok-4.7")}
+        check("grok 4.7: other ten approved current rows unchanged",
+              len(other_rows) == 10
+              and {key: row for key, row in by_id.items() if key != "grok-4.7"} == other_rows)
+        check("grok 4.7: current auxiliary and default role pins",
+              {key: value for key, value in candidate.items() if key != "models"}
+              == {"default": "gpt-6.1-terra", "web_search": "gemini-3.8-flash",
+                  "image_description": "gpt-6.1-terra", "session_summary": "gpt-6.1-terra"})
+        overlay = json.load(open(source_overlay))
+        check("grok 4.7: no forced bake or explicit base model alias",
+              "grok-4.7" not in overlay.get("bake", [])
+              and "grok-4.6" not in overlay["models"]
+              and "model" not in overlay["models"]["grok-4.7"])
+        skip = [entry for entry in overlay["skip"]
+                if entry["model"] in ("grok-4.6", "grok-4.7")]
+        check("grok 4.7: predecessor skipped with exact reason",
+              skip == [{"model": "grok-4.6", "reason": "superseded by grok-4.7"}])
+        generated = json.load(open(source_generated))
+        check("grok 4.7: distinct old and new proxy records remain",
+              all(key in generated["models"] for key in ("grok-4.6", "grok-4.7")))
+
+
 if __name__ == "__main__":
     test_a_merge_precedence_and_row_shape()
     test_b_subset_drift_coverage()
@@ -1724,4 +1750,6 @@ if __name__ == "__main__":
     test_p_exit_code_contract()
     test_q_round2_microfixes()
     test_r_twin_rows()
+    test_s_catalogue_flip_artifact_contract()
+    test_t_grok_47_artifact_contract()
     print(f"ALL PASS ({PASS} checks)")

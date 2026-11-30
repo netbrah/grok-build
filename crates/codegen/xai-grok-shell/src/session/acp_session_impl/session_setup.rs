@@ -67,7 +67,7 @@ impl SessionActor {
                 item,
                 ConversationItem::User(u)
                     if u.synthetic_reason
-                        == Some(xai_grok_sampling_types::SyntheticReason::SystemReminder)
+                        == xai_grok_sampling_types::SyntheticReason::SystemReminder
             )
         });
         let effects = bridge.apply_pending_skill_update().await;
@@ -178,7 +178,7 @@ impl SessionActor {
                     conversation
                         .iter()
                         .position(|item| {
-                            matches!(item, ConversationItem::User(u) if u.synthetic_reason.is_none())
+                            matches!(item, ConversationItem::User(u) if u.synthetic_reason.is_human())
                         })
                         .unwrap_or(conversation.len()),
                 );
@@ -340,23 +340,97 @@ impl SessionActor {
             self.persist_announcement_state().await;
         }
     }
-    /// Flush buffered native (v2) agent messages into chat state as tool
-    /// results. Provenance: open-grok@240c99c9 session_setup.rs
-    /// `flush_native_agent_messages`. Returns whether anything was flushed.
-    pub(super) fn flush_native_agent_messages(&self) -> bool {
-        let items = match self.pending_native_agent_messages.lock() {
-            Ok(mut buffered) => std::mem::take(&mut *buffered),
-            Err(_) => Vec::new(),
-        };
-        let has_items = !items.is_empty();
-        for item in items {
-            self.chat_state_handle.push_tool_result(item);
+    /// Flush buffered native (v2) agent messages into chat state. Provenance:
+    /// open-grok@240c99c9 session_setup.rs `flush_native_agent_messages`.
+    /// Returns whether anything was submitted.
+    ///
+    /// Inactive keeps the plain flush. Under Selected the resident prefix stays
+    /// put while this session's turn is in flight, still heads its queue and
+    /// K2's continuation is owed; otherwise it is copied, submitted as one
+    /// fallible batch, and only the submitted prefix is removed. An unreadable
+    /// native history never retains.
+    pub(super) async fn flush_native_agent_messages(&self) -> bool {
+        use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
+        if super::switch_projection::select_native_history() != NativeHistoryRequirement::Selected {
+            let items = match self.pending_native_agent_messages.lock() {
+                Ok(mut buffered) => std::mem::take(&mut *buffered),
+                Err(_) => Vec::new(),
+            };
+            let has_items = !items.is_empty();
+            for item in items {
+                self.chat_state_handle.push_tool_result(item);
+            }
+            return has_items;
         }
-        has_items
+        match self.pending_native_agent_messages.lock() {
+            Ok(buffered) if !buffered.is_empty() => {}
+            _ => return false,
+        }
+        let turn_heads_queue = self
+            .session_turn_active
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && {
+                let state = self.state.lock().await;
+                state.running_prompt_id().is_some_and(|running| {
+                    state
+                        .pending_inputs
+                        .front()
+                        .is_some_and(|front| front.prompt_id == running)
+                })
+            };
+        if turn_heads_queue
+            && self
+                .chat_state_handle
+                .read_native_history()
+                .await
+                .is_ok_and(|read| {
+                    read.checkpoint.is_some_and(|checkpoint| {
+                        checkpoint
+                            .source
+                            .producing_bindings
+                            .last()
+                            .is_some_and(|origin| {
+                                checkpoint
+                                    .ledger
+                                    .lifecycle
+                                    .exchanges
+                                    .get(&origin.request)
+                                    .map(String::as_str)
+                                    == Some("LiveBound")
+                                    && checkpoint.ledger.groups.iter().any(|group| {
+                                        group.state == "LivePending"
+                                            && group.origin_ref == origin.origin_ref
+                                    })
+                            })
+                    })
+                })
+        {
+            return false;
+        }
+        let Ok(prefix) = self
+            .pending_native_agent_messages
+            .lock()
+            .map(|buffered| buffered.clone())
+        else {
+            return false;
+        };
+        let submitted = prefix.len();
+        if self
+            .chat_state_handle
+            .try_push_user_messages_batch(prefix)
+            .is_err()
+        {
+            return false;
+        }
+        if let Ok(mut buffered) = self.pending_native_agent_messages.lock() {
+            let submitted = submitted.min(buffered.len());
+            buffered.drain(..submitted);
+        }
+        true
     }
     #[tracing::instrument(level = "debug", skip_all)]
     pub(super) async fn flush_pending_skill_reminders(&self) {
-        self.flush_native_agent_messages();
+        self.flush_native_agent_messages().await;
         let activation = self.plan_mode.lock().take_pending_activation();
         if let Some(text) = activation {
             self.chat_state_handle
@@ -401,9 +475,10 @@ impl SessionActor {
         if idle_secs < Self::IDLE_REFRESH_THRESHOLD_SECS {
             return;
         }
-        let Some(current_config) = self.chat_state_handle.get_sampling_config().await else {
+        let Some(captured) = self.chat_state_handle.capture_transport_binding().await else {
             return;
         };
+        let current_config = &captured.config;
         let current_model = &current_config.model;
         let base_url = &current_config.base_url;
         if !crate::util::is_cli_chat_proxy_url(base_url) {
@@ -495,7 +570,7 @@ impl SessionActor {
         let mut config_changed = false;
         let mut updated_config = current_config.clone();
         if current_config.context_window != new_context_window
-            && self.compaction.context_window_override.is_none()
+            && !self.is_context_window_fixed(current_config.context_window)
         {
             tracing::info!(
                 old_context_window = current_config.context_window.get(),
@@ -517,9 +592,38 @@ impl SessionActor {
             config_changed = true;
         }
         if config_changed {
-            self.chat_state_handle
-                .update_sampling_config(updated_config);
+            self.apply_expected_model_metadata(
+                &captured,
+                (updated_config.context_window != current_config.context_window)
+                    .then_some(updated_config.context_window),
+                if updated_config.max_completion_tokens != current_config.max_completion_tokens {
+                    updated_config.max_completion_tokens
+                } else {
+                    None
+                },
+            )
+            .await;
         }
+    }
+    async fn apply_expected_model_metadata(
+        &self,
+        captured: &xai_chat_state::RequestTransportBinding,
+        context_window: Option<std::num::NonZeroU64>,
+        completion: Option<u32>,
+    ) {
+        if context_window.is_none() && completion.is_none() {
+            return;
+        }
+        self.chat_state_handle
+            .patch_sampling_fields(
+                captured.clone(),
+                xai_chat_state::SamplingFieldPatch {
+                    context_window,
+                    max_completion_tokens: completion.map(Some),
+                    ..Default::default()
+                },
+            )
+            .await;
     }
     /// Update cached sampling config if model metadata changed (from response headers).
     #[tracing::instrument(level = "debug", skip_all)]
@@ -527,19 +631,19 @@ impl SessionActor {
         &self,
         metadata: crate::sampling::ResponseModelMetadata,
     ) {
+        let Some(captured) = self.chat_state_handle.capture_transport_binding().await else {
+            return;
+        };
         if let Some(ref etag) = metadata.models_etag {
             self.models_manager.refresh_if_new_etag(etag.clone()).await;
         }
-        let current_config = match self.chat_state_handle.get_sampling_config().await {
-            Some(cfg) => cfg,
-            None => return,
-        };
+        let current_config = &captured.config;
         let mut config_changed = false;
         let mut new_context_window = current_config.context_window;
         let mut new_max_completion_tokens = current_config.max_completion_tokens;
         if let Some(new_cw) = metadata.context_window.and_then(std::num::NonZeroU64::new)
             && current_config.context_window != new_cw
-            && self.compaction.context_window_override.is_none()
+            && !self.is_context_window_fixed(current_config.context_window)
         {
             if new_cw < current_config.context_window {
                 tracing::warn!(
@@ -571,13 +675,47 @@ impl SessionActor {
         if !config_changed {
             return;
         }
-        let updated_config = xai_grok_sampling_types::SamplingConfig {
-            context_window: new_context_window,
-            max_completion_tokens: new_max_completion_tokens,
-            ..current_config
+        self.apply_expected_model_metadata(
+            &captured,
+            (new_context_window != current_config.context_window).then_some(new_context_window),
+            if new_max_completion_tokens != current_config.max_completion_tokens {
+                new_max_completion_tokens
+            } else {
+                None
+            },
+        )
+        .await;
+    }
+    /// Uses a kept selection once the catalog lists it, as after a resume without a catalog.
+    pub(super) async fn apply_supported_context_window_selection(&self) {
+        let Some(selection) = crate::session::handle::load_context_window_selection(
+            &self.compaction.context_window_selection,
+        ) else {
+            return;
         };
+        let Some(cfg) = self.chat_state_handle.get_sampling_config().await else {
+            return;
+        };
+        if cfg.context_window == selection
+            || self.compaction.context_window_override.is_some()
+            || !self
+                .models_manager
+                .model_supports_context_window(&cfg.model, selection)
+        {
+            return;
+        }
         self.chat_state_handle
-            .update_sampling_config(updated_config);
+            .update_sampling_config(xai_grok_sampling_types::SamplingConfig {
+                context_window: selection,
+                ..cfg
+            });
+    }
+    /// True when the debug override or the selection in use set `current`.
+    pub(super) fn is_context_window_fixed(&self, current: std::num::NonZeroU64) -> bool {
+        self.compaction.context_window_override.is_some()
+            || crate::session::handle::load_context_window_selection(
+                &self.compaction.context_window_selection,
+            ) == Some(current)
     }
     /// Inject the actor's managed Read-deny globs into the current ToolBridge so the Grep tool excludes policy-forbidden paths.
     /// No-op when empty.
@@ -643,6 +781,78 @@ impl SessionActor {
         let api_backend = config.as_ref().map(|c| format!("{:?}", c.api_backend));
         let agent_name = self.agent.borrow().definition().name.clone();
         let conversation_id = None;
+        use super::context_snapshot::BoundProjectionSurface;
+        use crate::session::{
+            LAST_BOUND_SCHEMA_VERSION, LastBoundCounts, LastBoundOrigin, LastBoundProjectionReport,
+            LastBoundState, LastBoundView,
+        };
+        let slot = self.last_bound_projection_slot().await;
+        let captured = { slot.0.lock().clone() };
+        let last_bound = match captured {
+            None => Some(LastBoundProjectionReport {
+                schema_version: LAST_BOUND_SCHEMA_VERSION,
+                state: LastBoundState::NotCaptured,
+                ..Default::default()
+            }),
+            Some(summary) => {
+                let report = (|| {
+                    let counts = LastBoundCounts {
+                        selected: u32::try_from(summary.selected_functions).ok()?,
+                        removed: u32::try_from(summary.removed_functions).ok()?,
+                        retained: u32::try_from(summary.retained_functions).ok()?,
+                    };
+                    let vendor_entries =
+                        summary.vendor_entries.map(u32::try_from).transpose().ok()?;
+                    let names = if summary.declaration_view_truncated {
+                        None
+                    } else if summary.declaration_view.is_empty() && summary.retained_functions == 0
+                    {
+                        Some(Vec::new())
+                    } else {
+                        summary
+                            .declaration_view
+                            .strip_suffix('\n')
+                            .map(|text| text.split('\n').map(str::to_owned).collect::<Vec<_>>())
+                            .filter(|names| names.len() == summary.retained_functions)
+                    };
+                    let view = match names {
+                        Some(names) => LastBoundView { names, omitted: 0 },
+                        None => LastBoundView {
+                            names: Vec::new(),
+                            omitted: counts.retained,
+                        },
+                    };
+                    let state = if config.as_ref().is_some_and(|current| {
+                        current.model == summary.model && current.api_backend == summary.backend
+                    }) {
+                        LastBoundState::LastBound
+                    } else {
+                        LastBoundState::StaleCapturedRow
+                    };
+                    Some(LastBoundProjectionReport {
+                        schema_version: LAST_BOUND_SCHEMA_VERSION,
+                        state,
+                        origin: match summary.surface {
+                            BoundProjectionSurface::Main => LastBoundOrigin::Main,
+                            BoundProjectionSurface::RebuiltChild => LastBoundOrigin::Rebuilt,
+                            BoundProjectionSurface::Fork => LastBoundOrigin::Fork,
+                        },
+                        bound_model: Some(summary.model),
+                        bound_backend: Some(format!("{:?}", summary.backend)),
+                        admitted: summary
+                            .admission
+                            .map(xai_grok_sampling_types::SearchAdmission::admitted),
+                        counts,
+                        view,
+                        vendor_entries,
+                    })
+                })();
+                if report.is_none() {
+                    tracing::warn!("context_report_unrepresentable");
+                }
+                report
+            }
+        };
         SessionInfoData {
             model,
             model_display_name: None,
@@ -670,6 +880,7 @@ impl SessionActor {
                 auto_compact_threshold_percent: self.compaction.threshold_percent.get(),
                 usage_categories,
             },
+            last_bound,
         }
     }
     /// Build the `/context` usage rows for the skills listing, the workflow listing, the MCP server listing, and AGENTS.md.
@@ -710,5 +921,110 @@ impl SessionActor {
             &agent.agents_md_section()?,
             file_count,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::support::{actor_on_row, manager_with_entries};
+    use super::*;
+    async fn metadata_actor() -> (Arc<SessionActor>, xai_chat_state::RequestTransportBinding) {
+        let (manager, _tmp) = manager_with_entries();
+        let actor = actor_on_row("metadata-a", manager).await;
+        let mut a = actor
+            .chat_state_handle
+            .capture_transport_binding()
+            .await
+            .unwrap();
+        a.config.base_url = "https://metadata-a.example/v1".into();
+        a.credentials.api_key = Some("metadata-a-key".into());
+        actor
+            .chat_state_handle
+            .install_transport_binding(a.clone())
+            .await
+            .unwrap();
+        (actor, a)
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn resume_metadata_patch_refuses_stale_row() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (actor, a) = metadata_actor().await;
+                let mut b = a.clone();
+                b.config.model = "metadata-b".into();
+                b.config.base_url = "https://metadata-b.example/v1".into();
+                b.credentials.api_key = Some("metadata-b-key".into());
+                actor
+                    .chat_state_handle
+                    .install_transport_binding(b.clone())
+                    .await
+                    .unwrap();
+                actor
+                    .apply_expected_model_metadata(
+                        &a,
+                        Some(std::num::NonZeroU64::new(400000).unwrap()),
+                        Some(42),
+                    )
+                    .await;
+                let after = actor
+                    .chat_state_handle
+                    .capture_transport_binding()
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    serde_json::to_value(after.config).unwrap(),
+                    serde_json::to_value(b.config).unwrap(),
+                    "resume metadata patch must refuse stale A after B publication"
+                );
+                assert_eq!(after.credentials, b.credentials);
+            })
+            .await;
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn response_metadata_patch_preserves_unrelated_fields() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (actor, a) = metadata_actor().await;
+                let mut updated = a.clone();
+                updated.config.temperature = Some(0.9);
+                updated
+                    .config
+                    .extra_headers
+                    .insert("unrelated-new".into(), "preserve-me".into());
+                actor
+                    .chat_state_handle
+                    .install_transport_binding(updated.clone())
+                    .await
+                    .unwrap();
+                actor
+                    .apply_expected_model_metadata(&a, None, Some(42))
+                    .await;
+                let after = actor
+                    .chat_state_handle
+                    .capture_transport_binding()
+                    .await
+                    .unwrap();
+                assert_eq!(after.config.max_completion_tokens, Some(42));
+                assert_eq!(
+                    after.config.temperature, updated.config.temperature,
+                    "response metadata must not replace unrelated same-row updates"
+                );
+                assert_eq!(after.config.extra_headers, updated.config.extra_headers);
+                assert_eq!(after.credentials, updated.credentials);
+                actor
+                    .apply_expected_model_metadata(&after, None, None)
+                    .await;
+                assert_eq!(
+                    actor
+                        .chat_state_handle
+                        .capture_transport_binding()
+                        .await
+                        .unwrap()
+                        .config
+                        .temperature,
+                    Some(0.9)
+                );
+            })
+            .await;
     }
 }

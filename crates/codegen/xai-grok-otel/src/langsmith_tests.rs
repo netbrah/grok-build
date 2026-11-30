@@ -2,10 +2,25 @@ use super::*;
 use bytes::Bytes;
 use opentelemetry::trace::{Span as _, Tracer as _, TracerProvider as _};
 use opentelemetry_http::HttpClient as _;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 const URL: &str = "https://langsmith.ai.eng.netapp.com/api/v1/otel/v1/traces";
 const KEY: &str = "fixture-langsmith-key";
+
+// The product allowlist lives in telemetry. Foundation tests inject a policy
+// using the shared secret scrubber to check export ordering without owning it.
+fn redact_fixture_span_attributes(batch: &mut [opentelemetry_sdk::trace::SpanData]) {
+    for span in batch {
+        for attribute in &mut span.attributes {
+            if let opentelemetry::Value::String(value) = &mut attribute.value
+                && let Some(redacted) = crate::redact_common::redact_owned(value.as_str())
+            {
+                *value = redacted.into();
+            }
+        }
+    }
+}
 
 fn selected(url: &str, key: &str, enabled: &str) -> Selection {
     select(url, &[], |name| match name {
@@ -167,12 +182,23 @@ fn private_client_rejects_unapproved_programmatic_headers() {
 }
 
 #[test]
-fn actual_sdk_export_uses_only_private_auth_and_redacts_span_data() {
+fn actual_sdk_export_uses_only_private_auth_and_injected_redaction() {
     let client = RecordingClient::default();
     let Selection::Export(headers) = selected(URL, KEY, "true") else {
         panic!("selection")
     };
-    let exporter = build_exporter(URL, headers, client.clone()).expect("exporter");
+    let redactions = Arc::new(AtomicUsize::new(0));
+    let observed_redactions = redactions.clone();
+    let exporter = build_exporter(
+        URL,
+        headers,
+        client.clone(),
+        Arc::new(move |batch| {
+            observed_redactions.fetch_add(1, Ordering::SeqCst);
+            redact_fixture_span_attributes(batch);
+        }),
+    )
+    .expect("exporter");
     assert!(!format!("{exporter:?}").contains(KEY));
     let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
         .with_simple_exporter(exporter)
@@ -180,6 +206,7 @@ fn actual_sdk_export_uses_only_private_auth_and_redacts_span_data() {
     let secret = format!("sk-{}", "a".repeat(48));
     let mut span = provider.tracer("private-test").start("synthetic");
     span.set_attribute(opentelemetry::KeyValue::new("test.value", secret.clone()));
+    span.set_attribute(opentelemetry::KeyValue::new("tool_use_id", secret.clone()));
     span.set_attribute(opentelemetry::KeyValue::new(
         "session_id",
         "c60591ca-0691-47bf-a383-b24f7de250d5",
@@ -198,6 +225,7 @@ fn actual_sdk_export_uses_only_private_auth_and_redacts_span_data() {
     ));
     span.end();
     provider.force_flush().expect("flush");
+    assert_eq!(redactions.load(Ordering::SeqCst), 1);
     let requests = client.0.lock().expect("requests lock");
     assert_eq!(requests.len(), 1);
     assert!(
@@ -226,6 +254,7 @@ fn actual_sdk_export_uses_only_private_auth_and_redacts_span_data() {
     assert!(attributes.iter().all(|attribute| {
         attribute["key"] != "langsmith.metadata.thread_id"
             && attribute["key"] != "langsmith.trace.session_id"
+            && attribute["key"] != "langsmith.metadata.tool_use_id"
     }));
 }
 
@@ -262,7 +291,7 @@ fn identity_metadata_preserves_only_existing_valid_ids() {
         .map(|key| opentelemetry::KeyValue::new(*key, "at1.Valid_123-456:789.0"))
         .collect();
     let mut batch = vec![identity_span(attributes.clone())];
-    crate::redact::redact_batch(&mut batch);
+    redact_fixture_span_attributes(&mut batch);
     add_identity_metadata(&mut batch);
     assert_eq!(&batch[0].attributes[..attributes.len()], &attributes);
     let metadata = aliases(&batch[0].attributes);
@@ -303,7 +332,7 @@ fn identity_metadata_rejects_content_redacted_values_and_non_strings() {
             "session_id",
             value,
         )])];
-        crate::redact::redact_batch(&mut batch);
+        redact_fixture_span_attributes(&mut batch);
         add_identity_metadata(&mut batch);
         assert!(aliases(&batch[0].attributes).is_empty());
     }
@@ -311,7 +340,7 @@ fn identity_metadata_rejects_content_redacted_values_and_non_strings() {
         "tool_use_id",
         "a".repeat(256),
     )])];
-    crate::redact::redact_batch(&mut batch);
+    redact_fixture_span_attributes(&mut batch);
     add_identity_metadata(&mut batch);
     assert_eq!(aliases(&batch[0].attributes).len(), 1);
 }
@@ -327,7 +356,7 @@ fn identity_metadata_rejects_conflicts_and_replaces_forged_aliases() {
             opentelemetry::KeyValue::new("session_id", second),
             opentelemetry::KeyValue::new("langsmith.metadata.session_id", 99_i64),
         ])];
-        crate::redact::redact_batch(&mut batch);
+        redact_fixture_span_attributes(&mut batch);
         add_identity_metadata(&mut batch);
         assert!(aliases(&batch[0].attributes).is_empty());
     }
@@ -338,7 +367,7 @@ fn identity_metadata_rejects_conflicts_and_replaces_forged_aliases() {
         opentelemetry::KeyValue::new("langsmith.metadata.session_id", "forged-id"),
         opentelemetry::KeyValue::new("langsmith.metadata.prompt_id", true),
     ])];
-    crate::redact::redact_batch(&mut batch);
+    redact_fixture_span_attributes(&mut batch);
     add_identity_metadata(&mut batch);
     let metadata = aliases(&batch[0].attributes);
     assert_eq!(metadata.len(), 1);
@@ -446,6 +475,7 @@ fn status_exporter(client: RecordingClient, include_success: bool) -> LangSmithS
         URL,
         HashMap::from([("x-api-key".into(), KEY.into())]),
         client,
+        Arc::new(redact_fixture_span_attributes),
     )
     .unwrap();
     exporter.include_successful_status_commands = include_success;

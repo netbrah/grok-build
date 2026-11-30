@@ -1,10 +1,16 @@
 //! ConversationRequest assembly — image compaction, pruning, repair, memory injection.
 
+use xai_grok_sampling_types::conversation::native_search_history::{
+    NativeHistoryBoundary, NativeHistoryMappingEntry, NativeHistoryTransform,
+    NativeHistoryTransformMapping, NativeUnavailable,
+};
 use xai_grok_sampling_types::{ConversationItem, ConversationRequest, ToolSpec, TraceContext};
 
 use super::ChatStateActor;
 use crate::events::ChatStateEvent;
-use crate::image_budget::{ImageBudgetOutcome, apply_image_budget};
+use crate::image_budget::{
+    ImageBudgetOutcome, apply_image_budget_with_limits, image_budget_limits,
+};
 use crate::types::PruningConfig;
 
 /// Placeholder inserted when a tool result is hard-cleared.
@@ -26,7 +32,9 @@ impl ChatStateActor {
         trace: Option<Box<dyn TraceContext>>,
         conv_id: String,
         req_id: String,
-    ) -> ConversationRequest {
+        native_capture: NativeBuildCapture,
+    ) -> BuiltRequest {
+        let capturing = matches!(native_capture, NativeBuildCapture::Selected);
         let needs_prune = should_prune(
             self.state.total_tokens,
             self.state.sampling_config.context_window,
@@ -45,7 +53,22 @@ impl ChatStateActor {
             }
             self.rebase_turn_capture_offset();
         }
-        let budgeted = apply_image_budget(self.state.conversation.clone());
+        // `D_pre` (design r4 §4.1): the retained history is frozen here — after
+        // this build's durable repairs and reminder effects and before any
+        // request-only transform. Nothing below mutates `self.state.conversation`.
+        let durable = capturing
+            .then(|| crate::persistence::native::history_boundary(&self.state.conversation).ok())
+            .flatten();
+        let mut ledger = capturing
+            .then(|| NativeMappingLedger::new(&self.state.conversation))
+            .flatten();
+        let (trigger_bytes, reclaim_target_bytes) =
+            image_budget_limits(self.state.sampling_config.max_request_bytes);
+        let budgeted = apply_image_budget_with_limits(
+            self.state.conversation.clone(),
+            trigger_bytes,
+            reclaim_target_bytes,
+        );
         let ImageBudgetOutcome {
             body_bytes,
             body_bytes_after,
@@ -54,11 +77,14 @@ impl ChatStateActor {
             evicted,
         } = budgeted.outcome;
         let mut items = budgeted.items;
+        if let Some(ledger) = ledger.as_mut() {
+            ledger.apply_in_place(NativeHistoryTransform::ImageBudgetCompacted, None, &items);
+        }
         if inline_images > 0 {
             self.send_event(ChatStateEvent::ImageBudget {
                 body_bytes,
-                trigger_bytes: crate::image_budget::IMAGE_COMPACT_TRIGGER_BYTES,
-                reclaim_target_bytes: crate::image_budget::IMAGE_COMPACT_RECLAIM_TARGET_BYTES,
+                trigger_bytes,
+                reclaim_target_bytes,
                 inline_images,
                 needs_image_compaction,
                 evicted,
@@ -66,18 +92,52 @@ impl ChatStateActor {
             });
         }
         if needs_prune {
-            prune_conversation(&mut items, &self.pruning_config);
+            items = self.prune_items_for_turn_request(items);
+            if let Some(ledger) = ledger.as_mut() {
+                ledger.apply_in_place(
+                    NativeHistoryTransform::PrunedSoftTrim,
+                    Some(HARD_CLEAR_PLACEHOLDER),
+                    &items,
+                );
+            }
         }
         if let Some(reminder) = memory_reminder {
             inject_memory_reminder(&mut items, &reminder);
+            if let Some(ledger) = ledger.as_mut() {
+                ledger.apply_memory_reminder(&reminder, &items);
+            }
         }
         items = crate::compaction_utils::ModelRequestHistory::from_raw(items).into_items();
+        if let Some(ledger) = ledger.as_mut() {
+            ledger.apply_in_place(
+                NativeHistoryTransform::AgentMessageLabelRepaired,
+                None,
+                &items,
+            );
+        }
 
         // Step 4: Assemble request
-        ConversationRequest {
+        // apex-waj.35 requirement 4: the admission rides the REQUEST. The row half is
+        // `sampling_config.supports_search_tool` — the flag of the config that names this request's
+        // row, read off that config instead of a copy of it, because the config is what boot, resume
+        // and switch all move in one message (ruling `map/RULINGS-o1o5.md` §"O3, run 5"): a session
+        // that BOOTS on a flagged row is therefore admitted on its very first request, with no
+        // `SetSessionModel` and no second, racy admission message behind it. The surface half is
+        // computed here over the tools this request actually declares, because a tool-bridge
+        // snapshot taken at any earlier point goes stale against an MCP connect/disconnect or
+        // a preset change. That is also what makes a tool-less auxiliary request un-admitted
+        // on its own: the producer, not a hand-set literal, closes the surface half. Rebuilding
+        // through `for_row` keeps `has_searchable_tools` the single producer ruling D1 requires.
+        let search_admission = Some(xai_grok_sampling_types::SearchAdmission::for_row(
+            self.state.sampling_config.supports_search_tool,
+            &tool_definitions,
+        ));
+        let request = ConversationRequest {
             items,
             tools: tool_definitions,
             hosted_tools: vec![],
+            search_admission,
+            native_eligible_inputs: None,
             tool_choice: None,
             // MGW F5 (apex-ayl.114): row-resolved tool control threads onto
             // the request; the producer nests dptu into tool_choice and
@@ -110,6 +170,7 @@ impl ChatStateActor {
             x_grok_deployment_id: None,
             x_grok_user_id: None,
             trace,
+            traceparent: None,
             prompt_cache_key: None,
             reasoning_effort: self.state.sampling_config.reasoning_effort,
             ultra_wire_effort: self.state.sampling_config.ultra_wire_effort,
@@ -120,7 +181,33 @@ impl ChatStateActor {
             // The retry actor (sampler) owns the cached messages-wire carrier
             // (REQVALID-1 47b D-5); chat-state always starts a request fresh.
             encoded: None,
+            native_history: None,
+            native_bound_preparation: None,
+        };
+        // The relation is only trustworthy if what the seams predicted is what
+        // the builder actually emitted, so the finished request is the check.
+        let mapping = match (ledger, durable.clone()) {
+            (Some(ledger), Some(durable)) => ledger.finish(durable, &request.items).ok(),
+            _ => None,
+        };
+        BuiltRequest {
+            request,
+            mapping,
+            durable,
         }
+    }
+
+    pub(super) fn prune_items_for_turn_request(
+        &self,
+        mut items: Vec<ConversationItem>,
+    ) -> Vec<ConversationItem> {
+        if should_prune(
+            self.state.total_tokens,
+            self.state.sampling_config.context_window,
+        ) {
+            prune_conversation(&mut items, &self.pruning_config);
+        }
+        items
     }
 }
 
@@ -205,8 +292,8 @@ pub(crate) fn prune_conversation(conversation: &mut [ConversationItem], config: 
     let mut turn_from_end: usize = 0;
     let mut seen_first_user = false;
 
-    for i in (0..conversation.len()).rev() {
-        if matches!(&conversation[i], ConversationItem::User(_)) {
+    for item in conversation.iter_mut().rev() {
+        if matches!(item, ConversationItem::User(_)) {
             if seen_first_user {
                 turn_from_end += 1;
             }
@@ -214,7 +301,7 @@ pub(crate) fn prune_conversation(conversation: &mut [ConversationItem], config: 
             continue;
         }
 
-        let ConversationItem::ToolResult(tool_result) = &mut conversation[i] else {
+        let ConversationItem::ToolResult(tool_result) = item else {
             continue;
         };
 
@@ -266,12 +353,19 @@ pub(super) fn inject_memory_reminder(items: &mut Vec<ConversationItem>, reminder
 }
 
 fn upsert_memory_reminder_text(system_prompt: &mut std::sync::Arc<str>, reminder: &str) -> bool {
-    let existing_start = system_prompt
-        .find(MEMORY_CONTEXT_OPEN_TAG)
-        .map(|idx| system_prompt[..idx].trim_end_matches('\n').len());
+    let existing_start = system_prompt.find(MEMORY_CONTEXT_OPEN_TAG).map(|idx| {
+        system_prompt
+            .get(..idx)
+            .unwrap_or("")
+            .trim_end_matches('\n')
+            .len()
+    });
 
     let updated: String = if let Some(prefix_len) = existing_start {
-        let prefix = system_prompt[..prefix_len].trim_end_matches('\n');
+        let prefix = system_prompt
+            .get(..prefix_len)
+            .unwrap_or("")
+            .trim_end_matches('\n');
         if prefix.is_empty() {
             reminder.to_string()
         } else {
@@ -309,6 +403,211 @@ fn safe_char_slice_tail(s: &str, count: usize) -> String {
     s.chars().skip(total - count).collect()
 }
 
+// ============================================================================
+// Bound-build durable→send mapping (design r4 §4.1; waj2-U8)
+// ============================================================================
+
+/// Whether this builder run must also produce the durable→send relation a
+/// Selected bound preparation carries.
+pub(super) enum NativeBuildCapture {
+    /// The ordinary route: the pipeline runs exactly as before and derives no
+    /// relation.
+    Legacy,
+    /// A Selected bound build: freeze `D_pre`, follow every request-only seam,
+    /// and verify the resulting relation against the items actually sent.
+    Selected,
+}
+
+/// What one builder run produced for its caller.
+pub(super) struct BuiltRequest {
+    pub request: ConversationRequest,
+    /// `Some` only for a [`NativeBuildCapture::Selected`] build whose relation
+    /// verified; `None` means the caller must refuse a Selected preparation.
+    pub mapping: Option<NativeHistoryTransformMapping>,
+    /// The frozen `D_pre`: retained history after this build's durable repairs
+    /// and reminder effects, before any request-only transform.
+    pub durable: Option<NativeHistoryBoundary>,
+}
+
+/// The per-item half of the digest pair a mapping entry carries.
+///
+/// Same byte recipe as
+/// [`crate::persistence::native::history_boundary`] (canonical JSON through
+/// `serde_json`) applied to one item instead of the whole slice.
+fn native_item_digest(item: &ConversationItem) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let encoded = serde_json::to_vec(item).ok()?;
+    Some(format!("{:x}", Sha256::digest(encoded)))
+}
+
+fn tool_result_content_equals(item: &ConversationItem, marker: &str) -> bool {
+    matches!(item, ConversationItem::ToolResult(result) if result.content.as_ref() == marker)
+}
+
+/// One `D_pre` occurrence tracked through the request-only transforms.
+struct NativeMappingSlot {
+    durable_index: Option<u32>,
+    before_digest: String,
+    digest: String,
+    transforms: Vec<NativeHistoryTransform>,
+    reminder_input: Option<String>,
+}
+
+impl NativeMappingSlot {
+    fn record(&mut self, observed: NativeHistoryTransform) {
+        if self.transforms == [NativeHistoryTransform::Kept] {
+            self.transforms = vec![observed];
+        } else if !self.transforms.contains(&observed) {
+            self.transforms.push(observed);
+        }
+    }
+}
+
+/// The occurrence-indexed ledger between `D_pre` and `S_pre`.
+///
+/// Every request-only step below is index-preserving: the image budget evicts
+/// image parts in place, pruning rewrites `ToolResult.content` in place, and
+/// `ModelRequestHistory::from_raw` is a length-preserving repair. Only the
+/// request-only memory reminder may insert one item at the front. Any other
+/// shape is a relation this code cannot derive, so the ledger marks itself
+/// ambiguous and [`Self::finish`] refuses instead of guessing a mapping.
+struct NativeMappingLedger {
+    slots: Vec<NativeMappingSlot>,
+    ambiguous: bool,
+}
+
+impl NativeMappingLedger {
+    fn new(items: &[ConversationItem]) -> Option<Self> {
+        let mut slots = Vec::with_capacity(items.len());
+        for (index, item) in items.iter().enumerate() {
+            let digest = native_item_digest(item)?;
+            slots.push(NativeMappingSlot {
+                durable_index: Some(u32::try_from(index).ok()?),
+                before_digest: digest.clone(),
+                digest,
+                transforms: vec![NativeHistoryTransform::Kept],
+                reminder_input: None,
+            });
+        }
+        Some(Self {
+            slots,
+            ambiguous: false,
+        })
+    }
+
+    /// Records an index-preserving transform stage. `hard_clear_marker` names
+    /// the placeholder that distinguishes a prune hard clear from a soft trim.
+    fn apply_in_place(
+        &mut self,
+        transform: NativeHistoryTransform,
+        hard_clear_marker: Option<&str>,
+        after: &[ConversationItem],
+    ) {
+        if self.ambiguous || self.slots.len() != after.len() {
+            self.ambiguous = true;
+            return;
+        }
+        for (slot, item) in self.slots.iter_mut().zip(after) {
+            let Some(digest) = native_item_digest(item) else {
+                self.ambiguous = true;
+                return;
+            };
+            if digest == slot.digest {
+                continue;
+            }
+            let observed = match (transform, hard_clear_marker) {
+                (NativeHistoryTransform::PrunedSoftTrim, Some(marker))
+                    if tool_result_content_equals(item, marker) =>
+                {
+                    NativeHistoryTransform::PrunedHardClear
+                }
+                (transform, _) => transform,
+            };
+            slot.record(observed);
+            slot.digest = digest;
+        }
+    }
+
+    /// Records the request-only memory-reminder step, which upserts into a
+    /// leading `System` item or inserts a new leading item.
+    fn apply_memory_reminder(&mut self, reminder: &str, after: &[ConversationItem]) {
+        if self.ambiguous {
+            return;
+        }
+        let Some(first) = after.first() else {
+            self.ambiguous = true;
+            return;
+        };
+        let Some(digest) = native_item_digest(first) else {
+            self.ambiguous = true;
+            return;
+        };
+        if after.len() == self.slots.len() + 1 {
+            self.slots.insert(
+                0,
+                NativeMappingSlot {
+                    durable_index: None,
+                    before_digest: digest.clone(),
+                    digest,
+                    transforms: vec![NativeHistoryTransform::RequestOnlyReminder],
+                    reminder_input: Some(reminder.to_string()),
+                },
+            );
+            return;
+        }
+        if after.len() != self.slots.len() {
+            self.ambiguous = true;
+            return;
+        }
+        if digest == self.slots[0].digest {
+            // The reminder text was already present: no effect to map.
+            return;
+        }
+        let slot = &mut self.slots[0];
+        slot.record(NativeHistoryTransform::RequestOnlyReminderUpsert);
+        slot.digest = digest;
+        slot.reminder_input = Some(reminder.to_string());
+    }
+
+    /// Verifies the predicted digests against the items the builder actually
+    /// produced and returns the checked relation.
+    fn finish(
+        self,
+        durable: NativeHistoryBoundary,
+        sent: &[ConversationItem],
+    ) -> Result<NativeHistoryTransformMapping, NativeUnavailable> {
+        if self.ambiguous || self.slots.len() != sent.len() {
+            return Err(NativeUnavailable::Incomplete);
+        }
+        let mut entries = Vec::with_capacity(self.slots.len());
+        for (slot, item) in self.slots.into_iter().zip(sent) {
+            let after_digest = native_item_digest(item).ok_or(NativeUnavailable::Fidelity)?;
+            if after_digest != slot.digest {
+                // The builder emitted bytes the seams did not predict; the
+                // relation would be a guess.
+                return Err(NativeUnavailable::Fidelity);
+            }
+            let send_transforms = slot.transforms.clone();
+            entries.push(match slot.durable_index {
+                Some(durable_index) => NativeHistoryMappingEntry::durable(
+                    durable_index,
+                    slot.before_digest,
+                    after_digest,
+                    send_transforms,
+                    slot.reminder_input,
+                ),
+                None => NativeHistoryMappingEntry::request_only_insertion(
+                    after_digest,
+                    send_transforms,
+                    slot.reminder_input,
+                ),
+            });
+        }
+        let send = crate::persistence::native::history_boundary(sent)?;
+        NativeHistoryTransformMapping::checked(durable, send, entries)
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -330,9 +629,10 @@ pub(crate) mod tests {
             ..Default::default()
         };
         prune_conversation(&mut conv, &config);
-        if let ConversationItem::ToolResult(ref tr) = conv[0] {
-            assert_eq!(tr.content.len(), 10_000);
-        }
+        let [ConversationItem::ToolResult(tr)] = conv.as_slice() else {
+            panic!("expected one tool result: {conv:?}")
+        };
+        assert_eq!(tr.content.len(), 10_000);
     }
 
     #[test]
@@ -342,7 +642,7 @@ pub(crate) mod tests {
             ConversationItem::user("hi"),
         ];
         inject_memory_reminder(&mut items, "Remember: user likes rust");
-        if let ConversationItem::System(ref sys) = items[0] {
+        if let Some(ConversationItem::System(sys)) = items.first() {
             assert!(sys.content.contains("Remember: user likes rust"));
             assert!(sys.content.starts_with("You are helpful."));
         }
@@ -354,7 +654,7 @@ pub(crate) mod tests {
         let mut items = vec![ConversationItem::user("hi")];
         inject_memory_reminder(&mut items, "Remember: user likes rust");
         assert_eq!(items.len(), 2);
-        assert!(matches!(&items[0], ConversationItem::System(_)));
+        assert!(matches!(items.first(), Some(ConversationItem::System(_))));
     }
 
     // MGW F2 (apex-ayl.113, FIX-PASS 4): the expected `metadata.user_id`

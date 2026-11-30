@@ -329,6 +329,10 @@ impl MessagesRequestBuilder {
             description,
             input_schema: input_schema.into_value(),
             cache_control: None,
+            // N-4: the static-tool build site emits no `defer_loading` key
+            // (the encoder, apex-waj.36, sets Some(true) on materialised
+            // entries later).
+            defer_loading: None,
         }));
         this
     }
@@ -509,7 +513,11 @@ fn check_block_list(
     let mut list_marker: Option<usize> = None;
     for (block_index, block) in blocks.iter().enumerate() {
         match block {
-            ContentBlock::Text { text, cache_control } => {
+            ContentBlock::Text {
+                text,
+                citations: _,
+                cache_control,
+            } => {
                 let _ = text;
                 last_markable = Some(block_index);
                 if cache_control.is_some() {
@@ -529,6 +537,7 @@ fn check_block_list(
                 id,
                 name,
                 input,
+                caller: _,
                 cache_control,
             } => {
                 let _ = (name, input);
@@ -594,6 +603,35 @@ fn check_block_list(
             }
             ContentBlock::Unknown { kind } => {
                 let _ = kind;
+            }
+            // apex-xk51 (D27): a discovery block is a KNOWN FUTURE OUTBOUND
+            // path — O1 pause-turn continuation ECHOES the paused assistant
+            // turn back outbound, and the req-003 live capture shows the
+            // provider accepted our own server blocks replayed UNCHANGED and
+            // ended end_turn. So `check_block_list` PERMITS it (inert no-op),
+            // not rejects it. No `cache_control` field by construction (same
+            // as Unknown/Thinking), so no marker; no pairing; no `last_markable`.
+            ContentBlock::ServerToolUse {
+                id,
+                name,
+                input,
+                caller,
+            } => {
+                let _ = (id, name, input, caller);
+            }
+            ContentBlock::ToolSearchToolResult {
+                tool_use_id,
+                content,
+            } => {
+                let _ = (tool_use_id, content);
+            }
+            // N-4: `ToolReference` is harness-SENT transcript data (a
+            // materialised client-tool name inside a `tool_result` content
+            // array), not model generation — inert like `Unknown`: no
+            // `cache_control` field by construction, so no marker; no pairing;
+            // no `last_markable`.
+            ContentBlock::ToolReference { tool_name } => {
+                let _ = tool_name;
             }
         }
     }
@@ -844,6 +882,7 @@ mod tests {
     fn text_block(text: &str, marker: Option<CacheControl>) -> ContentBlock {
         ContentBlock::Text {
             text: text.to_string(),
+            citations: crate::presence::WirePresence::missing(),
             cache_control: marker,
         }
     }
@@ -864,6 +903,7 @@ mod tests {
                 id: "call_1".to_string(),
                 name: "lookup".to_string(),
                 input: serde_json::json!({ "key": 1 }),
+                caller: None,
                 cache_control: None,
             },
         ]))
@@ -930,6 +970,7 @@ mod tests {
                 ConversationItem::Assistant(AssistantItem {
                     content: "assistant reply one".into(),
                     tool_calls: vec![ToolCall {
+                        namespace: None,
                         id: "call_f1".into(),
                         name: "read_file".into(),
                         arguments: r#"{"path":"x"}"#.into(),
@@ -988,12 +1029,11 @@ mod tests {
     // ------------------------------------------------------------------
 
     fn deps_dir() -> std::path::PathBuf {
-        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        // `cfg!(release)` is never set by cargo (hence the unexpected-cfg
-        // warning); the profile is observable via debug_assertions — release
-        // builds disable it, so map to the matching target/<profile>/deps.
-        let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
-        manifest.join(format!("../../../target/{profile}/deps"))
+        let exe =
+            std::env::current_exe().unwrap_or_else(|e| panic!("D-6 harness: current_exe: {e}"));
+        exe.parent()
+            .unwrap_or_else(|| panic!("D-6 harness: no deps dir for {}", exe.display()))
+            .to_path_buf()
     }
 
     fn newest_rlib(stem: &str) -> std::path::PathBuf {
@@ -1059,6 +1099,38 @@ mod tests {
         assert!(
             stderr.contains(expected_code),
             "D-6 harness ({name}): expected {expected_code}; rustc stderr:\n{stderr}"
+        );
+    }
+
+    /// The D-6 harness must use this build, even with stale in-tree artifacts.
+    #[test]
+    fn harness_deps_dir_holds_the_running_test_binary() {
+        let exe =
+            std::env::current_exe().unwrap_or_else(|e| panic!("D-6 harness: current_exe: {e}"));
+        let own_dir = exe
+            .parent()
+            .unwrap_or_else(|| panic!("D-6 harness: no parent for {}", exe.display()))
+            .to_path_buf();
+        // Check identity before rlib lookup so a missing directory fails here.
+        let dir = deps_dir();
+        assert_eq!(
+            dir,
+            own_dir,
+            "D-6 harness: deps dir {} is not the directory of the running test binary {}",
+            dir.display(),
+            exe.display()
+        );
+        // Keep the --extern input tied to this build if rlib lookup changes.
+        let rlib = newest_rlib("xai_grok_sampling_types");
+        let rlib_dir = rlib
+            .parent()
+            .unwrap_or_else(|| panic!("D-6 harness: no parent for {}", rlib.display()));
+        assert_eq!(
+            rlib_dir,
+            own_dir.as_path(),
+            "D-6 harness: --extern rlib {} is not in the running build's deps dir {}",
+            rlib.display(),
+            own_dir.display()
         );
     }
 
@@ -1391,6 +1463,7 @@ pub fn f() {
                 id: "c1".to_string(),
                 name: "lookup".to_string(),
                 input: serde_json::json!({}),
+                caller: None,
                 cache_control: None,
             },
         ]))
@@ -1740,6 +1813,7 @@ pub fn f() {
         seq.push_message(assistant_blocks(vec![
             ContentBlock::Text {
                 text: "t".to_string(),
+                citations: crate::presence::WirePresence::missing(),
                 cache_control: None,
             },
             ContentBlock::Image {
@@ -1753,6 +1827,7 @@ pub fn f() {
                 id: "c1".to_string(),
                 name: "probe".to_string(),
                 input: serde_json::json!({}),
+                caller: None,
                 cache_control: None,
             },
             ContentBlock::Thinking {
@@ -1767,17 +1842,16 @@ pub fn f() {
             },
         ]))
         .expect("assistant push");
-        seq.push_message(user_blocks(vec![
-            ContentBlock::ToolResult {
-                tool_use_id: "c1".to_string(),
-                content: ToolResultContent::Blocks(vec![ContentBlock::Text {
-                    text: "ok".to_string(),
-                    cache_control: None,
-                }]),
-                is_error: false,
+        seq.push_message(user_blocks(vec![ContentBlock::ToolResult {
+            tool_use_id: "c1".to_string(),
+            content: ToolResultContent::Blocks(vec![ContentBlock::Text {
+                text: "ok".to_string(),
+                citations: crate::presence::WirePresence::missing(),
                 cache_control: None,
-            },
-        ]))
+            }]),
+            is_error: false,
+            cache_control: None,
+        }]))
         .expect("tool_result push");
         let request = MessagesRequestBuilder::new()
             .model("m".to_string())

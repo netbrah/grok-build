@@ -1,5 +1,5 @@
 use super::*;
-use crate::sampling::{Client, ContentPart, ConversationItem, SamplerConfig, ToolCall, rs};
+use crate::sampling::{Client, ContentPart, ConversationItem, SamplerConfig, ToolCall, ToolExposure, rs};
 use crate::session::helpers::prepared_compaction_history::build_compaction_chat_history;
 use axum::Router;
 use axum::body::Bytes;
@@ -96,6 +96,7 @@ async fn responses_large_tool_result_images_fit_transport_limit() {
         name: "read_file".into(),
         description: Some("Reads a file".into()),
         parameters: json!({"type":"object","properties":{}}),
+        exposure: ToolExposure::default(),
     }];
     let mut source = vec![
         ConversationItem::system("You are a helpful assistant."),
@@ -104,6 +105,7 @@ async fn responses_large_tool_result_images_fit_transport_limit() {
     for (index, marker) in MARKERS.iter().enumerate() {
         let call_id = format!("call-{index}");
         source.push(ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: call_id.as_str().into(),
             name: "read_file".into(),
             arguments: format!(r#"{{"target_file":"image-{index}.png"}}"#).into(),
@@ -141,8 +143,10 @@ async fn responses_large_tool_result_images_fit_transport_limit() {
     assert!(unbudgeted_bytes.0 > TRANSPORT_LIMIT_BYTES);
     drop(unbudgeted_request);
 
-    let prepared = build_compaction_chat_history(source.clone(), Some(LARGE_CONTEXT), true, 0);
-    let repeated = build_compaction_chat_history(source.clone(), Some(LARGE_CONTEXT), true, 0);
+    let prepared =
+        build_compaction_chat_history(source.clone(), Some(LARGE_CONTEXT), true, None, 0);
+    let repeated =
+        build_compaction_chat_history(source.clone(), Some(LARGE_CONTEXT), true, None, 0);
     assert!(prepared.image_budget.body_bytes >= IMAGE_COMPACT_TRIGGER_BYTES);
     assert!(prepared.image_budget.body_bytes_after <= IMAGE_COMPACT_RECLAIM_TARGET_BYTES);
     assert_eq!(prepared.image_budget.evicted, EVICTED_MARKERS.len());
@@ -198,8 +202,10 @@ async fn responses_large_tool_result_images_fit_transport_limit() {
     let output = generate_session_compact(
         prepared,
         0,
-        tools,
-        vec![],
+        CompactionToolSurface {
+            tools,
+            ..Default::default()
+        },
         client,
         acp::SessionId::new("large-body-test"),
         &config,
@@ -227,8 +233,15 @@ async fn responses_large_tool_result_images_fit_transport_limit() {
     assert!(wire.contains("call-0"));
     assert!(wire.contains("call-5"));
     assert!(wire.contains(LARGE_CONTEXT));
-    let tools = body["tools"].as_array().expect("tools must be attached");
-    assert!(tools.iter().any(|tool| tool["name"] == "read_file"));
+    let tools = body
+        .get("tools")
+        .and_then(|t| t.as_array())
+        .expect("tools must be attached");
+    assert!(
+        tools
+            .iter()
+            .any(|tool| tool.get("name") == Some(&json!("read_file")))
+    );
     assert_eq!(
         source
             .iter()

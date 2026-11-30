@@ -3,6 +3,22 @@ use super::*;
 use xai_grok_tools::implementations::grok_build::task::types::{
     SubagentCompletionSummary, SubagentSnapshot, SubagentSnapshotStatus,
 };
+pub(crate) fn at<T>(xs: &[T], i: usize) -> &T {
+    let Some(x) = xs.get(i) else {
+        panic!("expected index {i}, len {}", xs.len());
+    };
+    x
+}
+pub(crate) fn dq_at<T>(xs: &std::collections::VecDeque<T>, i: usize) -> &T {
+    let Some(x) = xs.get(i) else {
+        panic!("expected index {i}, len {}", xs.len());
+    };
+    x
+}
+const JSON_NULL: serde_json::Value = serde_json::Value::Null;
+pub(crate) fn j<'a>(v: &'a serde_json::Value, k: &str) -> &'a serde_json::Value {
+    v.get(k).unwrap_or(&JSON_NULL)
+}
 pub(crate) fn completion_identity(actor: &SessionActor) -> std::rc::Rc<()> {
     actor
         .state
@@ -15,6 +31,19 @@ pub(crate) fn completion_identity(actor: &SessionActor) -> std::rc::Rc<()> {
 }
 pub(crate) fn test_auth_method_id(id: &str) -> crate::agent::auth_method::SharedAuthMethodId {
     crate::agent::auth_method::new_shared_auth_method_id(Some(acp::AuthMethodId::new(id)))
+}
+/// True when `events.jsonl` text `log` has a line of `type == ty` whose parsed JSON satisfies `predicate`.
+pub(crate) fn has_event_with(
+    log: &str,
+    ty: &str,
+    predicate: impl Fn(&serde_json::Value) -> bool,
+) -> bool {
+    log.lines().any(|line| {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            return false;
+        };
+        v.get("type").and_then(|t| t.as_str()) == Some(ty) && predicate(&v)
+    })
 }
 #[cfg(test)]
 pub(crate) fn noop_observability_bridge() -> xai_computer_hub_sdk::ObservabilityBridge {
@@ -117,7 +146,7 @@ async fn test_agent_from_config(
     use xai_grok_tools::computer::types::AsyncFileSystem;
     use xai_grok_tools::notification::ToolNotificationHandle;
     use xai_grok_tools::registry::types::SessionContext;
-    let builder = crate::tools::bridge::ToolBridge::get_builder();
+    let builder = crate::tools::bridge::ToolBridge::get_builder().with_mcp_file_input_preparation();
     let fs: std::sync::Arc<dyn AsyncFileSystem> = std::sync::Arc::new(LocalFs);
     let ctx = SessionContext {
         backend,
@@ -292,32 +321,21 @@ async fn create_test_actor_inner(
         vec![],
         xai_grok_sampling_types::SamplingConfig {
             base_url: "http://localhost".to_string(),
-            mtls_cert_dir: None,
             model: "test".to_string(),
-            max_completion_tokens: None,
-            temperature: None,
-            top_p: None,
-            max_retries: None,
-            rate_limit_retry_threshold: None,
-            api_backend: Default::default(),
-            extra_headers: Default::default(),
-            conversation_group_id: None,
-            query_params: Default::default(),
-            env_http_headers: Default::default(),
             context_window: std::num::NonZeroU64::new(context_window)
                 .expect("test context_window must be non-zero"),
-            reasoning_effort: None,
             ultra_wire_effort: None,
-            stream_tool_calls: None,
             cache_ttl: None,
             thinking_replay: None,
             top_k: None,
             stop_sequences: None,
             disable_parallel_tool_use: None,
             tool_cache_breakpoint: None,
+            supports_search_tool: false,
             server_tools: None,
             mcp_servers: None,
             mcp_toolset_server: None,
+            ..Default::default()
         },
         chat_persistence,
         chat_event_tx,
@@ -326,8 +344,7 @@ async fn create_test_actor_inner(
     chat_state_handle.record_token_usage(total_tokens);
     let actor = SessionActor {
         pending_native_agent_messages: Default::default(),
-        repo_status_prefetch: crate::session::repo_status_prefix::RepoStatusPrefetchState::default(
-        ),
+        vcs_root: None,
         transient_retry_enabled: true,
         transient_retries_prompt_total: std::cell::Cell::new(0),
         transient_episode_start: std::cell::Cell::new(None),
@@ -372,25 +389,26 @@ async fn create_test_actor_inner(
         rewind_pending_prompt: std::sync::Mutex::new(None),
         startup_hints: StartupHints::default(),
         forked_tool_override: None,
-        compaction: crate::session::compaction_config::CompactionConfig {
-            threshold_percent: std::cell::Cell::new(threshold_percent),
-            force_compact: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            context_window_override: None,
-            count: std::sync::atomic::AtomicU64::new(0),
-            auto_compact_suppressed: std::sync::atomic::AtomicU8::new(0),
-            previous_model: std::cell::Cell::new(None),
-            compaction_mode: xai_chat_state::CompactionMode::Transcript,
-            verbatim_input: true,
-            tool_choice: crate::util::config::CompactionToolChoice::Auto,
-            prefire: crate::session::compaction_config::PrefireState::default(),
-            prefix_released: std::sync::atomic::AtomicBool::new(false),
-            cancel: Default::default(),
+        compaction: test_compaction_config(threshold_percent),
+        long_reasoning_reminder: crate::session::long_reasoning_reminder::LongReasoningReminder {
+            enabled: false,
+            tokens: crate::session::long_reasoning_reminder::DEFAULT_TOKENS,
+            delay: crate::session::long_reasoning_reminder::DEFAULT_DELAY,
         },
+        long_reasoning_turn_state: Default::default(),
         memory: crate::session::memory_state::SessionMemory {
             configured_mode: None,
+            v2_config: Default::default(),
             configured_storage: None,
+            process_disabled: false,
+            config_opt_out: false,
+            v2_legacy_carryover: false,
+            prompt_sync_pending: std::sync::atomic::AtomicBool::new(false),
             flush_config: crate::config::MemoryFlushConfig::default(),
-            is_flushing: std::sync::atomic::AtomicBool::new(false),
+            is_flushing: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            capture_worker: std::cell::RefCell::new(None),
+            dream_workers: crate::session::memory_state::V2DreamWorkers::default(),
+            last_capture_failure: std::cell::RefCell::new(None),
             last_flush_compaction: std::sync::atomic::AtomicU64::new(0),
             storage: std::cell::RefCell::new(None),
             save_on_end: true,
@@ -410,6 +428,7 @@ async fn create_test_actor_inner(
             dream_count: std::sync::atomic::AtomicU64::new(0),
             dream_success_count: std::sync::atomic::AtomicU64::new(0),
             dream_error_count: std::sync::atomic::AtomicU64::new(0),
+            token_totals: Default::default(),
         },
         session_start: std::time::Instant::now(),
         inference_idle_timeout: Duration::from_secs(300),
@@ -477,7 +496,7 @@ async fn create_test_actor_inner(
         pending_classifier_completions: parking_lot::Mutex::new(std::collections::VecDeque::new()),
         goal_classifier_in_flight: std::sync::atomic::AtomicBool::new(false),
         managed_mcp_handle: Default::default(),
-        initial_client_mcp_servers: vec![],
+        initial_client_mcp_servers: Default::default(),
         tool_metadata_snapshot: Arc::new(std::sync::Mutex::new(Default::default())),
         mcp_announcements: Default::default(),
         mcp_reminder_mode: McpReminderMode::Delta,
@@ -504,7 +523,6 @@ async fn create_test_actor_inner(
         turn_end_tx: Default::default(),
         client_hooks: Default::default(),
         hook_resolved_workspace_root: String::new(),
-        vcs_kind: xai_grok_workspace::session::git::VcsKind::Git,
         hook_load_errors: std::cell::RefCell::new(Vec::new()),
         plugin_registry: std::cell::RefCell::new(None),
         plugin_registry_handle: None,
@@ -727,7 +745,7 @@ pub(crate) async fn prepare_call(
     let mut deferred = Vec::new();
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        actor.prepare_tool_call(call, &mut deferred),
+        actor.prepare_tool_call(call, &mut deferred, None),
     )
     .await
     .expect("prepare_tool_call must not hang")
@@ -937,12 +955,19 @@ pub(crate) fn spawn_gateway_loop_counting_prompt_hooks(
                         serde_json::from_str(args.request.params.get()).unwrap_or_default();
                     match args.request.method.as_ref() {
                         "x.ai/hooks/event" => {
-                            if params["notificationType"] == "permission_prompt" {
+                            if params.get("notificationType")
+                                == Some(&serde_json::json!("permission_prompt"))
+                            {
                                 permission_prompt_hooks.fetch_add(1, Ordering::SeqCst);
                             }
                         }
                         "x.ai/session_notification" => {
-                            captured.lock().unwrap().push(params["update"].clone());
+                            captured.lock().unwrap().push(
+                                params
+                                    .get("update")
+                                    .cloned()
+                                    .unwrap_or(serde_json::Value::Null),
+                            );
                         }
                         _ => {}
                     }
@@ -1107,7 +1132,12 @@ pub(crate) fn spawn_capturing_gateway_loop(
                     if args.request.method.as_ref() == "x.ai/session_notification" {
                         let params: serde_json::Value =
                             serde_json::from_str(args.request.params.get()).unwrap_or_default();
-                        xai_captured.lock().unwrap().push(params["update"].clone());
+                        xai_captured.lock().unwrap().push(
+                            params
+                                .get("update")
+                                .cloned()
+                                .unwrap_or(serde_json::Value::Null),
+                        );
                     }
                 }
                 _ => {}
@@ -1118,6 +1148,12 @@ pub(crate) fn spawn_capturing_gateway_loop(
 }
 #[cfg(test)]
 pub(crate) async fn actor_with_persistence_drain() -> std::sync::Arc<SessionActor> {
+    actor_with_persistence_drain_and_sampler(xai_grok_sampler::SamplerHandle::noop()).await
+}
+#[cfg(test)]
+pub(crate) async fn actor_with_persistence_drain_and_sampler(
+    sampler: xai_grok_sampler::SamplerHandle,
+) -> std::sync::Arc<SessionActor> {
     let (gateway_tx, mut gateway_rx) =
         tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
     tokio::task::spawn_local(async move { while gateway_rx.recv().await.is_some() {} });
@@ -1130,7 +1166,7 @@ pub(crate) async fn actor_with_persistence_drain() -> std::sync::Arc<SessionActo
             }
         }
     });
-    let (actor, _) = create_test_actor_with_terminal(
+    let (mut actor, _) = create_test_actor_with_terminal(
         0,
         256_000,
         85,
@@ -1139,6 +1175,7 @@ pub(crate) async fn actor_with_persistence_drain() -> std::sync::Arc<SessionActo
         Arc::new(DummyTerminal),
     )
     .await;
+    actor.sampler_handle = sampler;
     std::sync::Arc::new(actor)
 }
 /// Fresh per-step transient-retry state for direct `handle_sampling_failure` calls: `step_attempts` used, full turn budget, no open episode.
@@ -1250,4 +1287,165 @@ pub(crate) fn with_run_loop(mut actor: SessionActor) -> (Arc<SessionActor>, Star
         actor
     });
     (actor, startup_tasks)
+}
+/// A `ModelsManager` carrying no rows, plus the tempdir handed to its `AuthManager` as `grok_home`
+/// (`xai-grok-login/src/manager.rs:258`). The caller binds the dir for as long as it uses the
+/// manager — `acp_session_impl/model_switch.rs` and `acp_session_impl/side_call.rs` both do.
+pub(crate) fn manager_with_entries() -> (
+    crate::agent::remote_config::ModelsManager,
+    tempfile::TempDir,
+) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let auth = std::sync::Arc::new(xai_grok_login::AuthManager::new(
+        tmp.path(),
+        xai_grok_login::GrokComConfig::default(),
+    ));
+    let manager = crate::agent::remote_config::ModelsManager::new(
+        None,
+        indexmap::IndexMap::new(),
+        acp::ModelId::new("default"),
+        auth,
+        crate::agent::config::Config::default(),
+    );
+    (manager, tmp)
+}
+/// A catalog row carrying the operator's `supports_search_tool` flag — the tri-state
+/// `agent/config.rs` resolves into `ModelInfo`, which is what
+/// `ModelsManager::model_supports_search_tool` (`agent/remote_config/manager/mod.rs:559`) reads back
+/// through the catalog key.
+pub(crate) fn entry_with_search_flag(
+    id: &str,
+    supports_search_tool: bool,
+) -> crate::agent::config::ModelEntry {
+    let mut info = crate::agent::config::ModelInfo::fallback(id);
+    info.supports_search_tool = supports_search_tool;
+    crate::agent::config::ModelEntry {
+        info,
+        mtls_cert_dir: None,
+        api_key: None,
+        env_key: None,
+        auth_provider: None,
+        api_base_url: None,
+    }
+}
+/// A catalog row carrying the operator's `supports_search_tool` flag AND the
+/// `deferred_tools` withheld list (apex-waj.86) — both are what
+/// `agent/config.rs` resolves into `ModelInfo`, which `ModelsManager` reads back
+/// through the catalog key (`model_supports_search_tool` / `model_deferred_tools`).
+pub(crate) fn entry_with_deferred_tools(
+    id: &str,
+    supports_search_tool: bool,
+    deferred_tools: &[&str],
+) -> crate::agent::config::ModelEntry {
+    let mut info = crate::agent::config::ModelInfo::fallback(id);
+    info.supports_search_tool = supports_search_tool;
+    info.deferred_tools = deferred_tools.iter().map(|s| (*s).to_string()).collect();
+    crate::agent::config::ModelEntry {
+        info,
+        mtls_cert_dir: None,
+        api_key: None,
+        env_key: None,
+        auth_provider: None,
+        api_base_url: None,
+    }
+}
+/// One declared client tool — the minimal surface that makes ruling D1's `has_searchable_tools`
+/// half true.
+pub(crate) fn declared_tool_spec(name: &str) -> xai_grok_sampling_types::ToolSpec {
+    xai_grok_sampling_types::ToolSpec {
+        name: name.to_owned(),
+        description: Some("a tool".to_owned()),
+        parameters: serde_json::json!({ "type": "object" }),
+        exposure: xai_grok_sampling_types::ToolExposure::default(),
+    }
+}
+pub(crate) fn test_model_switch(
+    sampling_config: xai_grok_sampler::SamplerConfig,
+) -> crate::session::SessionModelSwitch {
+    crate::session::SessionModelSwitch {
+        sampling_config,
+        use_concise: false,
+        is_family_switch: false,
+        apply_prompt_override: false,
+        skip_prompt_rewrite: false,
+        auto_compact_threshold_percent: 85,
+        system_prompt_label: xai_grok_agent::DEFAULT_SYSTEM_PROMPT_LABEL.to_owned(),
+        context_window_selection: crate::session::SwitchContextWindow::Preserve,
+        supported_context_windows: Vec::new(),
+    }
+}
+
+/// Default compaction config for test actors; only the trigger threshold varies per test.
+pub(crate) fn test_compaction_config(
+    threshold_percent: u8,
+) -> crate::session::compaction_config::CompactionConfig {
+    crate::session::compaction_config::CompactionConfig {
+        threshold_percent: std::cell::Cell::new(threshold_percent),
+        force_compact: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        context_window_override: None,
+        context_window_selection: Default::default(),
+        count: std::sync::atomic::AtomicU64::new(0),
+        auto_compact_suppressed: std::sync::atomic::AtomicU8::new(0),
+        previous_model: std::cell::Cell::new(None),
+        compaction_mode: xai_chat_state::CompactionMode::Transcript,
+        verbatim_input: true,
+        tool_choice: crate::util::config::CompactionToolChoice::Auto,
+        prefire: crate::session::compaction_config::PrefireState::default(),
+        prefix_released: std::sync::atomic::AtomicBool::new(false),
+        cancel: Default::default(),
+    }
+}
+/// The next turn's request over `tools` — the object `build_conversation_request` stamps the
+/// admission onto (`xai-chat-state/src/actor/request_builder.rs:88`), which is what the sampler's
+/// three `extra_tool_entries_for_route` call sites then read.
+pub(crate) async fn turn_request_over(
+    actor: &SessionActor,
+    tools: Vec<xai_grok_sampling_types::ToolSpec>,
+) -> xai_grok_sampling_types::ConversationRequest {
+    actor
+        .chat_state_handle
+        .build_request(
+            tools,
+            /* memory_reminder */ None,
+            /* persist_memory_reminder */ false,
+            /* trace */ None,
+            /* conv_id */ "c".into(),
+            /* req_id */ "r".into(),
+        )
+        .await
+        .expect("the actor answers BuildConversationRequest")
+}
+/// [`turn_request_over`] over the one declared tool that makes the surface half true.
+pub(crate) async fn turn_request(
+    actor: &SessionActor,
+) -> xai_grok_sampling_types::ConversationRequest {
+    turn_request_over(actor, vec![declared_tool_spec("read_file")]).await
+}
+/// Boot a test actor already holding `model` in its sampling config and hand back the Arc the
+/// handler needs. The row's `supports_search_tool` flag is read off the catalog exactly the way
+/// bring-up reads it (`acp_session_impl/spawn.rs:114`, inside `chat_state_sampling_config` at
+/// `spawn.rs:84`), because a config that names a row without carrying that row's flag is not a
+/// config production can build.
+pub(crate) async fn actor_on_row(
+    model: &str,
+    manager: crate::agent::remote_config::ModelsManager,
+) -> Arc<SessionActor> {
+    let (gateway_tx, _gateway_rx) =
+        tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
+    let (persistence_tx, _persistence_rx) =
+        tokio::sync::mpsc::unbounded_channel::<crate::session::persistence::PersistenceMsg>();
+    let (mut actor, _event_rx) =
+        create_test_actor_ex(0, 256_000, 85, gateway_tx, persistence_tx).await;
+    actor.models_manager = manager;
+    let mut cfg = actor
+        .chat_state_handle
+        .get_sampling_config()
+        .await
+        .expect("the test actor carries a sampling config");
+    cfg.model = model.to_owned();
+    cfg.supports_search_tool = actor
+        .models_manager
+        .model_supports_search_tool(cfg.model.as_str());
+    actor.chat_state_handle.update_sampling_config(cfg);
+    Arc::new(actor)
 }

@@ -23,6 +23,25 @@ use crate::types::output::{ToolOutput, ToolRunResult};
 use crate::types::resources::{OwnerSessionId, State, Terminal};
 use crate::types::template_renderer::TemplateRenderer;
 use crate::types::tool::ToolKind;
+use xai_tool_types::BackgroundNoticeNaming;
+
+#[derive(Debug, Clone)]
+pub struct BackgroundNoticeNames {
+    pub task_output_tool: String,
+    pub task_ids_param: String,
+    pub timeout_ms_param: String,
+    pub notified_on_completion: bool,
+}
+
+impl BackgroundNoticeNames {
+    pub fn naming(&self) -> BackgroundNoticeNaming<'_> {
+        BackgroundNoticeNaming {
+            task_output_tool: &self.task_output_tool,
+            task_ids_param: &self.task_ids_param,
+            timeout_ms_param: &self.timeout_ms_param,
+        }
+    }
+}
 
 /// Result of executing a tool through the bridge. Send ACP notifications (from `output`) Build the
 /// model prompt (from `prompt_text`)
@@ -100,6 +119,20 @@ impl ToolBridge {
             .and_then(|r| r.tool_for_kind(kind).map(str::to_string))
     }
 
+    pub async fn background_notice_naming(&self) -> BackgroundNoticeNames {
+        use crate::implementations::grok_build::task;
+        let resources = &self.registry.resources;
+        let (task_output_tool, task_ids_param, timeout_ms_param) =
+            task::resolve_background_notice_names(resources).await;
+        let notified_on_completion = task::notified_on_completion(resources).await;
+        BackgroundNoticeNames {
+            task_output_tool,
+            task_ids_param,
+            timeout_ms_param,
+            notified_on_completion,
+        }
+    }
+
     /// Resolve a canonical registry ID to its enabled client-facing name.
     pub fn tool_for_registry_id(&self, registry_id: &str) -> Option<String> {
         self.registry.tool_name_for_registry_id(registry_id)
@@ -112,9 +145,26 @@ impl ToolBridge {
         self.registry.get_tool_metadata(tool_name).map(|m| m.kind())
     }
 
+    /// Clone one registered definition/namespace/kind inventory.
+    pub fn tools_with_identity(
+        &self,
+    ) -> Vec<(ToolDefinition, crate::types::tool::ToolNamespace, ToolKind)> {
+        self.registry.tools_with_identity()
+    }
+
+    /// Capture full and inline-only forms with one registered identity snapshot.
+    pub fn tool_definition_variants(&self) -> Vec<crate::registry::types::ToolDefinitionVariants> {
+        self.registry.tool_definition_variants()
+    }
+
     /// Get only built-in tool definitions (exclude MCP tools).
     pub async fn tool_definitions_builtins_only(&self) -> Vec<ToolDefinition> {
         self.registry.tool_definitions_builtins_only()
+    }
+
+    /// Built-in tool definitions with `use_tool` advertised inline-only (no MCP file forms).
+    pub async fn tool_definitions_builtins_only_inline_mcp(&self) -> Vec<ToolDefinition> {
+        self.registry.tool_definitions_builtins_only_inline_mcp()
     }
 
     /// Render a prompt template through [`TemplateRenderer`] with extra agent-specific context fields. The template can use
@@ -988,6 +1038,64 @@ mod tests {
                 .map(|task| task.task_id)
                 .collect::<Vec<_>>(),
             vec!["reserved".to_string()]
+        );
+    }
+    #[test]
+    fn runtime_memory_tools_retain_declared_namespace() {
+        use crate::implementations::memory::{MemoryGetImpl, MemorySearchImpl};
+        use crate::types::tool::ToolNamespace;
+        use crate::types::tool_metadata::ToolMetadata;
+        let bridge = ToolBridge::for_test();
+        let toolset = bridge.toolset();
+        let search = MemorySearchImpl;
+        let get = MemoryGetImpl;
+        let expected = vec![
+            ToolDefinition::function(
+                "memory_search",
+                Some(search.description_template()),
+                crate::registry::types::generate_schema_cached::<
+                    <MemorySearchImpl as xai_tool_runtime::Tool>::Args,
+                >(),
+            ),
+            ToolDefinition::function(
+                "memory_get",
+                Some(get.description_template()),
+                crate::registry::types::generate_schema_cached::<
+                    <MemoryGetImpl as xai_tool_runtime::Tool>::Args,
+                >(),
+            ),
+        ];
+        bridge
+            .register_mcp_tools("memory_search".into(), search, None)
+            .unwrap();
+        bridge
+            .register_mcp_tools("memory_get".into(), get, None)
+            .unwrap();
+        for (name, kind) in [
+            ("memory_search", ToolKind::MemorySearch),
+            ("memory_get", ToolKind::MemoryGet),
+        ] {
+            let metadata = toolset.get_tool_metadata(name).unwrap();
+            assert_eq!(
+                metadata.tool_namespace(),
+                ToolNamespace::GrokBuild,
+                "runtime memory metadata must retain its declared built-in namespace"
+            );
+            assert_eq!(metadata.kind(), kind);
+            assert!(metadata.is_read_only());
+            let identity = toolset.tool_identity(name).unwrap();
+            assert_eq!(
+                (identity.tool_kind, identity.namespace, identity.read_only),
+                (kind, ToolNamespace::GrokBuild, true)
+            );
+            assert_eq!(
+                toolset.tool_name_for_registry_id(name).as_deref(),
+                Some(name)
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(toolset.tool_definitions()).unwrap(),
+            serde_json::to_value(expected).unwrap()
         );
     }
 }

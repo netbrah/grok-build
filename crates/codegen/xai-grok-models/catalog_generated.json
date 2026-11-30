@@ -6,7 +6,7 @@
   "/v1/models",
   "/v1/model/info"
  ],
- "generated_at": "2026-10-12T18:43:29.686931+00:00",
+ "generated_at": "2026-10-19T21:00:21.116268+00:00",
  "groups_missing": [],
  "model_count": 85,
  "models": {
@@ -508,6 +508,12 @@
    "output_cost_per_token": 3.75e-06,
    "providers": [
     "vertex_ai"
+   ],
+   "supported_reasoning_efforts": [
+    "none",
+    "low",
+    "medium",
+    "high"
    ]
   },
   "gemini-3.7-flash": {
@@ -782,10 +788,11 @@
     "azure"
    ],
    "supported_reasoning_efforts": [
-    "minimal",
+    "none",
     "low",
     "medium",
-    "high"
+    "high",
+    "xhigh"
    ]
   },
   "gpt-5-mini": {
@@ -865,10 +872,11 @@
     "azure"
    ],
    "supported_reasoning_efforts": [
-    "minimal",
+    "none",
     "low",
     "medium",
-    "high"
+    "high",
+    "xhigh"
    ]
   },
   "gpt-5.1-codex-max": {
@@ -882,10 +890,11 @@
     "azure"
    ],
    "supported_reasoning_efforts": [
-    "minimal",
+    "none",
     "low",
     "medium",
-    "high"
+    "high",
+    "xhigh"
    ]
   },
   "gpt-5.1-codex-mini": {
@@ -899,10 +908,11 @@
     "azure"
    ],
    "supported_reasoning_efforts": [
-    "minimal",
+    "none",
     "low",
     "medium",
-    "high"
+    "high",
+    "xhigh"
    ]
   },
   "gpt-5.2": {
@@ -946,10 +956,11 @@
     "azure"
    ],
    "supported_reasoning_efforts": [
-    "minimal",
+    "none",
     "low",
     "medium",
-    "high"
+    "high",
+    "xhigh"
    ]
   },
   "gpt-5.3-chat": {
@@ -975,10 +986,11 @@
     "azure"
    ],
    "supported_reasoning_efforts": [
-    "minimal",
+    "none",
     "low",
     "medium",
-    "high"
+    "high",
+    "xhigh"
    ]
   },
   "gpt-5.4": {
@@ -1157,7 +1169,6 @@
     "azure"
    ],
    "supported_reasoning_efforts": [
-    "none",
     "low",
     "medium",
     "high",
@@ -1322,7 +1333,7 @@
   },
   "text-embedding-3-large": {
    "id": "text-embedding-3-large",
-   "input_cost_per_token": 1.3e-07,
+   "input_cost_per_token": 1.43e-07,
    "max_input_tokens": 8192,
    "mode": "embedding",
    "output_cost_per_token": 0,
@@ -1333,7 +1344,7 @@
   },
   "text-embedding-3-small": {
    "id": "text-embedding-3-small",
-   "input_cost_per_token": 2e-08,
+   "input_cost_per_token": 2.2e-08,
    "max_input_tokens": 8192,
    "mode": "embedding",
    "output_cost_per_token": 0,
@@ -1344,7 +1355,7 @@
   },
   "text-embedding-ada-002": {
    "id": "text-embedding-ada-002",
-   "input_cost_per_token": 2e-08,
+   "input_cost_per_token": 2.2e-08,
    "max_input_tokens": 8192,
    "mode": "embedding",
    "output_cost_per_token": 0,
@@ -1354,6 +1365,6 @@
    "supported_reasoning_efforts": []
   }
  },
- "origin": "https://llm-proxy-api.ai.eng.netapp.com",
+ "origin": "http://127.0.0.1:62480",
  "schema_version": 1
 }

@@ -333,6 +333,7 @@ pub fn format_sampling_error(err: &SamplingError, retry_count: Option<u32>) -> S
         SamplingError::RequestValidation(e) => {
             format!("{}Request validation failed: {e}", retry_prefix)
         }
+        SamplingError::IncompleteTurn { .. } => format!("{retry_prefix}{err}"),
         // Unsupported stop control (pause_turn) is a terminal error — it is never retried, so
         // this notice arm is defensive (exhaustiveness); the message names the control.
         SamplingError::UnsupportedStopControl { wire_reason } => {
@@ -397,6 +398,9 @@ pub(crate) fn clone_error(err: &SamplingError) -> SamplingError {
             aborted_at_chunk: *aborted_at_chunk,
         },
         SamplingError::RequestValidation(e) => SamplingError::RequestValidation(e.clone()),
+        SamplingError::IncompleteTurn { cause } => SamplingError::IncompleteTurn {
+            cause: cause.clone(),
+        },
         SamplingError::UnsupportedStopControl { wire_reason } => {
             SamplingError::UnsupportedStopControl {
                 wire_reason: wire_reason.clone(),
@@ -1264,10 +1268,6 @@ mod tests {
         use xai_grok_sampling_types::request_validation::{ItemRef, RequestValidationError};
         let variants = [
             RequestValidationError::TooManyMessages { count: 100_001 },
-            RequestValidationError::ItemTokenLimitExceeded {
-                item: ItemRef::MessageItem(0),
-                estimated_tokens: 10_001,
-            },
             RequestValidationError::EncodedBodyTooLarge { bytes: 32_000_001 },
             RequestValidationError::CounterOverflow,
             RequestValidationError::AllocationFailed { bytes: 4 },
@@ -1292,8 +1292,7 @@ mod tests {
         }
     }
 
-    /// T24 (REQVALID-1 47b): ALL 16 `RequestValidationError` variants —
-    /// the 7 47a caps variants plus the 9 V1 invariant variants — must be
+    /// T24 (REQVALID-1 47b): all request caps and invariant variants must be
     /// terminal in the retry actor's ACTUAL classifier, and none may match
     /// a retryable classifier family (STOP-2 phrasing sweep, classifier
     /// half). GREEN in RED-2 by construction: the V1 variants exist since
@@ -1306,10 +1305,6 @@ mod tests {
         use xai_grok_sampling_types::request_validation::{ItemRef, RequestValidationError};
         let variants = [
             RequestValidationError::TooManyMessages { count: 100_001 },
-            RequestValidationError::ItemTokenLimitExceeded {
-                item: ItemRef::MessageItem(0),
-                estimated_tokens: 10_001,
-            },
             RequestValidationError::EncodedBodyTooLarge { bytes: 32_000_001 },
             RequestValidationError::CounterOverflow,
             RequestValidationError::AllocationFailed { bytes: 4 },

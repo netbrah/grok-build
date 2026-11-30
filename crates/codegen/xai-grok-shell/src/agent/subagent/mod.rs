@@ -51,9 +51,8 @@ pub(crate) use spawn::{
 
 mod worktree_guard;
 pub(crate) use worktree_guard::{
-    ensure_real_dir, is_safe_task_id, recheck_worktree_identity,
-    subagent_temp_worktree_base, validate_subagent_worktree_path,
-    validate_unix_parent_chain, WorktreeIdentity,
+    WorktreeIdentity, ensure_real_dir, is_safe_task_id, recheck_worktree_identity,
+    subagent_temp_worktree_base, validate_subagent_worktree_path, validate_unix_parent_chain,
 };
 #[cfg(unix)]
 pub(crate) use worktree_guard::{
@@ -66,9 +65,12 @@ pub(crate) use xai_grok_tools::implementations::grok_build::task::coordinator::{
 mod attempt_store;
 mod child_runtime;
 mod handle_request;
+mod mod_adapter;
 mod prompt_turn_receipt;
 mod prompt_turn_result;
 mod resume_window;
+#[cfg(test)]
+pub(crate) use child_runtime::NativeShellChildRuntime;
 pub(crate) use child_runtime::{
     ShellChildRuntime, UNPROMOTED_SESSION_THREAD_EXIT_TIMEOUT, UnpromotedResourceFate,
     await_session_thread_exit,
@@ -266,6 +268,7 @@ pub(crate) struct SubagentSpawnContext {
     pub app_builder_deployer_config:
         xai_grok_tools::implementations::grok_build::app_builder::AppBuilderDeployerConfig,
     pub write_file_enabled: bool,
+    pub active_agent_messages_enabled: bool,
     /// Whether goal mode (`/goal`) is enabled.
     pub goal_enabled: bool,
     pub background_workflows_enabled: bool,
@@ -365,14 +368,16 @@ pub(crate) struct SubagentSpawnContext {
     pub managed_mcp_state: crate::session::managed_mcp::ManagedMcpStateHandle,
     /// Snapshot of the parent session's MCP client pool at spawn time.
     pub parent_mcp_pool: Option<crate::session::mcp_servers::SharedMcpPool>,
-    /// Exact parent tool schema for verbatim non-workflow forks.
-    pub parent_tool_definitions: Option<Vec<xai_grok_sampling_types::ToolSpec>>,
+    /// Exact parent tool schema, paired with its selection mode, for verbatim non-workflow forks.
+    pub parent_tool_definitions: Option<crate::session::commands::ForkedToolSnapshot>,
     /// Pre-discovered skills from the parent session, captured at spawn time.
     pub parent_skills: Option<Vec<xai_grok_tools::implementations::skills::types::SkillInfo>>,
     /// Parent's skills config for the child's SkillManager.
     pub parent_skills_config: xai_grok_agent::prompt::skills::SkillsConfig,
     /// Parent's resolved vendor-compat config, inherited by the child so its skills / rules / AGENTS.md discovery honors the same vendor toggles.
     pub parent_compat: xai_grok_tools::types::compat::CompatConfig,
+    /// Parent's `[paths]` config, inherited for the same reason as `parent_compat`.
+    pub parent_paths_config: xai_grok_agent::prompt::paths::PathsConfig,
     /// Channel for requesting trace uploads for synthetic auto-wake turns.
     pub synthetic_trace_tx:
         Option<tokio::sync::mpsc::UnboundedSender<crate::upload::turn::SyntheticTurnTraceRequest>>,
@@ -450,17 +455,37 @@ impl SubagentSpawnContext {
         }
     }
     /// Not `Config::feature`: the parent's tiers resolve against the subagent's own remote settings snapshot.
-    pub(crate) fn resolve_feature(&self, feature: crate::agent::config::Feature) -> bool {
+    pub(crate) fn feature(
+        &self,
+        feature: crate::agent::config::Feature,
+    ) -> crate::agent::config::Resolved<bool> {
         use crate::agent::config::FeatureSources;
         let mut sources = self.agent_config.as_ref().map_or_else(
             || FeatureSources::from_process_env(feature),
             |parent| parent.feature_sources(feature),
         );
         sources.remote = feature.remote_value(self.remote_settings.as_ref());
-        feature.resolve(sources).value
+        feature.resolve(sources)
+    }
+    pub(crate) fn resolve_feature(&self, feature: crate::agent::config::Feature) -> bool {
+        self.feature(feature).value
     }
     pub(crate) fn resolve_compaction_verbatim_input(&self) -> bool {
         self.resolve_feature(crate::agent::config::Feature::CompactionVerbatimInput)
+    }
+    pub(crate) fn resolve_long_reasoning_reminder(
+        &self,
+    ) -> crate::session::long_reasoning_reminder::LongReasoningReminder {
+        let local = self
+            .agent_config
+            .as_ref()
+            .map(|c| &c.long_reasoning_reminder);
+        crate::session::long_reasoning_reminder::LongReasoningReminder::resolve(
+            local.unwrap_or(&crate::util::config::LongReasoningReminderSettings::default()),
+            self.remote_settings
+                .as_ref()
+                .and_then(|s| s.long_reasoning_reminder.as_ref()),
+        )
     }
     pub(crate) fn resolve_compaction_tool_choice(
         &self,
@@ -758,13 +783,27 @@ fn parent_catalog_model_id(ctx: &SubagentSpawnContext, routing_model: &str) -> a
 }
 /// Read the parent session's actual current sampling config. Prefers the live state from `ChatStateHandle` (authoritative). Falls back to the baseline on `SubagentSpawnContext` if the actor is unavailable.
 /// The returned [`acp::ModelId`] is the parent session catalog id (`ctx.model_id`), not the process-global default or chat-state routing slug.
+#[cfg(test)]
+thread_local! {
+    static PARENT_PAIR_PROBE: std::cell::RefCell<Option<(xai_chat_state::ChatStateHandle, xai_chat_state::RequestTransportBinding)>> = const { std::cell::RefCell::new(None) };
+}
+#[cfg(test)]
+async fn parent_pair_probe() {
+    let probe = PARENT_PAIR_PROBE.with(|probe| probe.borrow_mut().take());
+    if let Some((handle, binding)) = probe {
+        handle.install_transport_binding(binding).await;
+    }
+}
 #[tracing::instrument(level = "debug", skip_all)]
 async fn read_parent_sampling_config(
     ctx: &SubagentSpawnContext,
 ) -> (xai_grok_sampler::SamplerConfig, acp::ModelId) {
     if let Some(ref chat_state) = ctx.parent_chat_state {
-        if let Some(cfg) = chat_state.get_sampling_config().await {
-            let creds = chat_state.get_credentials().await;
+        if let Some(binding) = chat_state.capture_transport_binding().await {
+            let cfg = binding.config;
+            let creds = binding.credentials;
+            #[cfg(test)]
+            parent_pair_probe().await;
             let mut extra_headers = cfg.extra_headers;
             crate::agent::config::inject_url_derived_headers(
                 &mut extra_headers,
@@ -815,14 +854,19 @@ async fn read_parent_sampling_config(
                 top_p: cfg.top_p,
                 api_backend: cfg.api_backend,
                 auth_scheme,
+                request_compression: crate::util::config::request_compression_for_url(
+                    &inherited_base_url,
+                ),
                 extra_headers,
                 extra_response_includes,
                 conversation_group_id: cfg.conversation_group_id,
                 query_params: cfg.query_params.clone(),
                 env_http_headers: cfg.env_http_headers.clone(),
                 context_window: cfg.context_window.get(),
+                max_request_bytes: cfg.max_request_bytes,
                 client_version: creds.client_version,
                 reasoning_effort: cfg.reasoning_effort,
+                reasoning_summary: cfg.reasoning_summary,
                 force_http1: false,
                 max_retries: cfg.max_retries.or(ctx.sampling_config.max_retries),
                 rate_limit_retry_threshold: cfg.rate_limit_retry_threshold,
@@ -832,7 +876,7 @@ async fn read_parent_sampling_config(
                 stop_sequences: cfg.stop_sequences.clone(),
                 disable_parallel_tool_use: cfg.disable_parallel_tool_use,
                 tool_cache_breakpoint: cfg.tool_cache_breakpoint,
-                server_tools: None,
+                server_tools: cfg.server_tools,
                 mcp_servers: None,
                 mcp_toolset_server: None,
                 stream_tool_calls: cfg.stream_tool_calls.unwrap_or(false),
@@ -1138,8 +1182,30 @@ fn clean_fork_prefix_len(
                 | ConversationItem::Assistant(_)
                 | ConversationItem::ToolResult(_),
             ) => {}
-            // Reasoning / backend-call / system tails are mid-turn artifacts.
-            _ => return false,
+            // Reasoning / backend-call / system tails are mid-turn artifacts, and
+            // `None` (empty prefix) is trivially not a clean prefix either.
+            //
+            // A discovery tail is judged by its PAIR, not by its variant (cut review
+            // R2L2-02). The shape that makes a fork prefix incoherent is an unanswered
+            // `tool_search_call` — a lone half the child's first request would carry to a
+            // strict backend. An ANSWERED `[call, output]` tail is the opposite: it is the
+            // provider's own record of which tools are loaded, and rejecting the variant
+            // wholesale dropped that record from every native fork whose parent history
+            // happened to end on a completed search, so the child re-ran the search and
+            // re-paid for a set it had already been given.
+            Some(ConversationItem::Discovery { .. }) => {
+                if xai_grok_sampling_types::conversation::tool_search::trailing_discovery_is_unpaired(
+                    prefix,
+                ) {
+                    return false;
+                }
+            }
+            Some(
+                ConversationItem::System(_)
+                | ConversationItem::BackendToolCall(_)
+                | ConversationItem::Reasoning(_),
+            )
+            | None => return false,
         }
         let mut dangling: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for item in prefix {
@@ -1150,7 +1216,15 @@ fn clean_fork_prefix_len(
                 ConversationItem::ToolResult(result) => {
                     dangling.remove(result.tool_call_id.as_str());
                 }
-                _ => {}
+                // Neither side of a client tool pair. A discovery pair is deliberately
+                // absent from `dangling`: a `tool_search_call` is answered by the
+                // provider's own `tool_search_output`, never by a `function_call_output`,
+                // so counting it would make every forked history look dangling.
+                ConversationItem::Discovery { .. }
+                | ConversationItem::System(_)
+                | ConversationItem::User(_)
+                | ConversationItem::BackendToolCall(_)
+                | ConversationItem::Reasoning(_) => {}
             }
         }
         dangling.is_empty()
@@ -1177,18 +1251,35 @@ fn select_native_fork_turns(
     count: Option<usize>,
 ) -> Vec<ConversationItem> {
     let Some(count) = count else { return items };
+    // Cut-site gate F-4/R2L2-01: this is a raw cut on a derived length, so it is listed
+    // in the inventory. It needs no snap of its own — `clean_fork_prefix_len` now judges
+    // a discovery tail by its pair (R2L2-02), so a boundary that would strand half a pair
+    // is rejected and the walk moves below it instead.
     items.truncate(clean_fork_prefix_len(&items));
     let start = items
         .iter()
         .enumerate()
         .rev()
         .filter(|(_, item)| {
-            matches!(item, ConversationItem::User(user) if user.synthetic_reason.is_none())
+            matches!(item, ConversationItem::User(user) if user.synthetic_reason.is_human())
         })
         .take(count)
         .last()
         .map(|(index, _)| index)
         .unwrap_or(0);
+    if start == 0 {
+        return items;
+    }
+    // The turn window is a conversation cut like any other: the Nth-from-last `User` row
+    // can land BETWEEN a search and its answer (a provider echo, or the harness's own
+    // interjection, can drop a `User` row between the halves), and `split_off` then hands
+    // the child a lone `tool_search_output` whose call stayed in the discarded head —
+    // an answer referencing a call the provider never saw (cut review R2L2-01, found by
+    // making the cut-site inventory mechanical). Snapping DOWN keeps the whole pair with
+    // the child; the discarded head is the summarised path's problem, not the child's.
+    let start = xai_grok_sampling_types::conversation::tool_search::snap_index_over_discovery_pairs(
+        &items, start,
+    );
     if start == 0 {
         return items;
     }
@@ -1346,12 +1437,13 @@ async fn digest_fork_initial_context(
     let budget_chars = ((child_context_window * DIGEST_BUDGET_PERCENT / 100) as usize)
         .saturating_mul(4)
         .max(DIGEST_MIN_BUDGET_CHARS);
-    let plan = xai_grok_subagent_resolution::digest::plan_forked_context_digest(
-        &items, budget_chars,
-    );
+    let plan =
+        xai_grok_subagent_resolution::digest::plan_forked_context_digest(&items, budget_chars);
     let earlier_summary = if !plan.fits && plan.earlier_items > 0 {
         let source = xai_grok_subagent_resolution::digest::digest_earlier_source_text(
-            &items, plan.earlier_items, DIGEST_LLM_SOURCE_CAP_CHARS,
+            &items,
+            plan.earlier_items,
+            DIGEST_LLM_SOURCE_CAP_CHARS,
         );
         llm_digest_summary(ctx, &source).await
     } else {
@@ -1409,25 +1501,25 @@ async fn llm_digest_summary(ctx: &SubagentSpawnContext, source: &str) -> Option<
     ])
     .with_model(&ctx.sampling_config.model)
     .with_max_output_tokens(4_000);
-    let response =
-        match tokio::time::timeout(DIGEST_LLM_TIMEOUT, client.conversation_collect(request))
-            .await
-        {
-            Ok(Ok(response)) => response,
-            Ok(Err(e)) => {
-                tracing::warn!(
-                    error = %e,
-                    "digest fork: LLM compaction failed; using deterministic summary"
-                );
-                return None;
-            }
-            Err(_) => {
-                tracing::warn!(
-                    "digest fork: LLM compaction timed out; using deterministic summary"
-                );
-                return None;
-            }
-        };
+    let response = match tokio::time::timeout(
+        DIGEST_LLM_TIMEOUT,
+        client.conversation_collect(request),
+    )
+    .await
+    {
+        Ok(Ok(response)) => response,
+        Ok(Err(e)) => {
+            tracing::warn!(
+                error = %e,
+                "digest fork: LLM compaction failed; using deterministic summary"
+            );
+            return None;
+        }
+        Err(_) => {
+            tracing::warn!("digest fork: LLM compaction timed out; using deterministic summary");
+            return None;
+        }
+    };
     let text = response
         .assistant()
         .map(|a| a.content.trim().to_string())
@@ -1576,7 +1668,10 @@ async fn bootstrap_initial_context(
             effective_model_id,
             &ctx.model_id.0,
         );
-        if matches!(directive, xai_grok_subagent_resolution::fork::ForkDirective::None) {
+        if matches!(
+            directive,
+            xai_grok_subagent_resolution::fork::ForkDirective::None
+        ) {
             return BootstrapInitialContext::Ready(InitialContext {
                 source: InitialContextSource::New,
                 copy_error: None,
@@ -1600,24 +1695,25 @@ async fn bootstrap_initial_context(
             // open-grok@240c99c9 mod.rs).
             None => match ctx.parent_session_info.as_ref() {
                 Some(parent_info) => {
-                    let storage =
-                        crate::session::storage::jsonl::JsonlStorageAdapter::with_root(
-                            crate::util::grok_home::grok_home(),
-                        );
+                    let storage = crate::session::storage::jsonl::JsonlStorageAdapter::with_root(
+                        crate::util::grok_home::grok_home(),
+                    );
                     storage
-                        .load_chat_history_from_dir(
-                            &crate::session::persistence::session_dir(parent_info),
-                        )
+                        .load_chat_history_from_dir(&crate::session::persistence::session_dir(
+                            parent_info,
+                        ))
                         .unwrap_or_default()
                 }
-                None => return BootstrapInitialContext::Ready(InitialContext {
-                    source: InitialContextSource::New,
-                    copy_error: None,
-                    prefix_len: None,
-                    conversation: vec![],
-                    force_compact: false,
-                    verbatim_fork: false,
-                }),
+                None => {
+                    return BootstrapInitialContext::Ready(InitialContext {
+                        source: InitialContextSource::New,
+                        copy_error: None,
+                        prefix_len: None,
+                        conversation: vec![],
+                        force_compact: false,
+                        verbatim_fork: false,
+                    });
+                }
             },
         };
         let items = select_native_fork_turns(items, native.fork_turns);
@@ -1721,14 +1817,13 @@ async fn bootstrap_initial_context(
             "Forked context from live parent_chat_state"
         );
         if matches!(ctx_out.source, InitialContextSource::Forked) {
-            let marker =
-                if directive == xai_grok_subagent_resolution::fork::ForkDirective::Digest {
-                    "forked_digest"
-                } else if ctx_out.verbatim_fork {
-                    "forked_verbatim"
-                } else {
-                    "forked_summarized"
-                };
+            let marker = if directive == xai_grok_subagent_resolution::fork::ForkDirective::Digest {
+                "forked_digest"
+            } else if ctx_out.verbatim_fork {
+                "forked_verbatim"
+            } else {
+                "forked_summarized"
+            };
             stamp_live_fork_session_metadata(
                 child_session_info,
                 &ctx.parent_session_id,
@@ -2990,7 +3085,7 @@ fn completed_finish_from_inspection(
     })
 }
 /// Heal subagents stuck "Running" after a dead process: emit exactly one `SubagentFinished` per id. Two id-keyed sources are unioned, so a crash orphan present in both heals once.
-/// They are `unfinished` (replayed spawns whose finish a rewind dropped, or a forked-in subagent with no meta) and on-disk `running` metas. Ids still active or pending are skipped.
+/// They are `unfinished` (replayed spawns whose finish a rewind dropped, or a forked-in subagent with no meta) and on-disk `running` metas. Ids still live under `parent_session_id` are skipped; a fork source's live children are not.
 /// A `running` meta becomes `cancelled`, unless the coordinator still holds its terminal result, which is then re-emitted. Runs after replay so the finish orders after the spawn. Pre-existing recovery entry point: args are independent handles/sources from two call sites, not one groupable object
 #[allow(clippy::too_many_arguments)]
 #[tracing::instrument(skip_all)]
@@ -3005,6 +3100,7 @@ pub(crate) async fn reconcile_orphaned_subagents_with_backend(
     heal_lock: Arc<tokio::sync::Mutex<()>>,
 ) {
     let _heal_guard = heal_lock.lock().await;
+    let backend = backend.scoped_to_session(parent_session_id);
     let subagents_dir = session_dir.join("subagents");
     let mut candidates: std::collections::BTreeMap<
         String,
@@ -3149,4 +3245,56 @@ pub(crate) async fn reconcile_live_orphaned_subagents(
     .await;
 }
 #[cfg(test)]
+mod fork_prefix_tests;
+#[cfg(feature = "test-support")]
+pub(crate) mod isolated_spawn_e2e;
+#[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod pair_capture_tests {
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn parent_sampling_config_is_all_a_or_all_b() {
+        tokio::task::LocalSet::new().run_until(async {
+            let config: xai_grok_sampling_types::SamplingConfig = serde_json::from_value(serde_json::json!({
+                "base_url": "https://inherit-a.example/v1", "model": "inherit-a", "context_window": 256000,
+                "api_backend": "responses", "extra_headers": {}, "query_params": {}, "env_http_headers": {},
+                "supports_search_tool": false
+            })).unwrap();
+            let (persistence, _persistence_rx) = xai_chat_state::MockChatPersistence::new();
+            let (events, _events_rx) = tokio::sync::mpsc::unbounded_channel();
+            let handle = xai_chat_state::ChatStateActor::spawn(vec![], config, Box::new(persistence), events, tokio_util::sync::CancellationToken::new());
+            let mut a = handle.capture_transport_binding().await.unwrap();
+            a.config.model = "inherit-a".into(); a.config.base_url = "https://inherit-a.example/v1".into(); a.config.api_backend = xai_grok_sampling_types::ApiBackend::Responses; a.credentials.api_key = Some("inherit-a-key".into());
+            handle.install_transport_binding(a.clone()).await.unwrap();
+            let mut b = a.clone(); b.config.model = "inherit-b".into(); b.config.base_url = "https://inherit-b.example/v1".into(); b.config.api_backend = xai_grok_sampling_types::ApiBackend::Messages; b.credentials.api_key = Some("inherit-b-key".into());
+            let mut ctx = crate::test_support::lsp_runtime::ctx_with_toggle(Default::default());
+            ctx.parent_chat_state = Some(handle.clone());
+            ctx.model_id = acp::ModelId::new("parent-catalog");
+            PARENT_PAIR_PROBE.with(|probe| *probe.borrow_mut() = Some((handle.clone(), b.clone())));
+            let (inherited, catalog) = read_parent_sampling_config(&ctx).await;
+            let tuple = (inherited.model, inherited.base_url, inherited.api_backend, inherited.api_key);
+            let all_a = (a.config.model, a.config.base_url, a.config.api_backend, a.credentials.api_key);
+            let all_b = (b.config.model, b.config.base_url, b.config.api_backend, b.credentials.api_key);
+            assert!(tuple == all_a || tuple == all_b, "subagent capture must return a complete A or B config/credential pair");
+            assert_eq!(catalog.0.as_ref(), "parent-catalog");
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn absent_or_closed_parent_uses_original_fallback() {
+        let mut ctx = crate::test_support::lsp_runtime::ctx_with_toggle(Default::default());
+        ctx.sampling_config.model = "fallback-row".into();
+        ctx.sampling_config.base_url = "https://fallback.example/v1".into();
+        ctx.sampling_config.api_key = Some("fallback-key".into());
+        let (absent, _) = read_parent_sampling_config(&ctx).await;
+        ctx.parent_chat_state = Some(xai_chat_state::ChatStateHandle::noop());
+        let (closed, _) = read_parent_sampling_config(&ctx).await;
+        assert_eq!(
+            (absent.model, absent.base_url, absent.api_key),
+            (closed.model, closed.base_url, closed.api_key)
+        );
+    }
+}

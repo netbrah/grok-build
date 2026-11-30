@@ -15,6 +15,9 @@ use crate::types::RequestId;
 pub enum SamplingChannel {
     Text,
     Reasoning,
+    /// A progress update the model wrote for the user between tool calls.
+    /// The deltas stream on `Reasoning`. The finished block is re-emitted whole on this channel.
+    Narration,
 }
 
 /// Why the in-flight request was stripped.
@@ -29,6 +32,21 @@ pub enum StripReason {
     /// The failure may be transient and blames no particular image.
     PayloadHeuristic,
 }
+
+/// Terminal state of the client's answer to a hosted `tool_search_call`, and the source of the word
+/// the shell writes into `raw_output.status` for the three modelled terminals (`in_progress`,
+/// `completed`, `error`); an unmodelled one gets no word and the key is omitted. The IR's own type
+/// rather than a sampler-local duplicate: the discovery item's status vocabulary lives in
+/// `xai-grok-sampling-types`. An earlier, SUPERSEDED revision of this cut did declare a second enum
+/// here, and that design would have handed the card a terminal word (`"failed"`) no captured
+/// `tool_search_*` item carries; no such enum exists anywhere in this tree now, so do not go looking
+/// for it. The count is the IR's own — 235 parsed documents from 76 JSON-bearing files of `captures/`
+/// + `ratchet-capture/fixtures/`, per the no-`Serialize` corpus measurement block in
+/// `ToolSearchStatus`'s doc, at
+/// `xai-grok-sampling-types/src/conversation/tool_search.rs` — and `"failed"` is a word this build has
+/// no evidence for, so it is not the card's to write.
+pub use xai_grok_sampling_types::conversation::tool_search::ToolSearchStatus;
+
 /// Events emitted by the sampler for a single in-flight request.
 /// Events are sent on the shared event channel that callers subscribe to.
 /// The session translates these into ACP notifications.
@@ -131,6 +149,11 @@ pub enum SamplingEvent {
         doom_loop_aborted_at_chunk: Option<u64>,
     },
 
+    NativeAttemptEvidence {
+        request_id: RequestId,
+        lease: xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
+        evidence: xai_grok_sampling_types::conversation::native_search_history::NativeEvidenceEvent,
+    },
     /// Request failed (after exhausting retries or non-retryable error).
     Failed {
         request_id: RequestId,
@@ -160,6 +183,42 @@ pub enum SamplingEvent {
         /// For web search: `{"query": "...", "sources": [{"url": "..."}, ...]}`
         result: Option<serde_json::Value>,
     },
+
+    /// The model asked for tool discovery and the CLIENT executes it.
+    /// Emitted by the `rs::OutputItem::ToolSearchCall` arm of the `ResponseOutputItemDone`
+    /// match at `xai-grok-sampler/src/stream/responses.rs:686` (apex-waj.5), for a done copy
+    /// whose `execution` is `client`, whose `call_id` is non-null, and whose `status` is
+    /// `completed`. A server-executed discovery item has no client to run the search, and a
+    /// discovery item with no `call_id` has no key to pair against, so both stay event-silent.
+    /// `call_id` is the pairing key this variant shares with [`Self::ToolSearchCompleted`].
+    ToolSearchCallReceived {
+        request_id: RequestId,
+        call_id: String,
+        query: String,
+        limit: u64,
+    },
+
+    /// Display-only Messages search item; execution and Discovery history are unchanged.
+    MessagesToolSearchDisplay {
+        request_id: RequestId,
+        item: xai_grok_sampling_types::tool_search::ToolSearchItem,
+    },
+
+    /// Emitted by the `rs::OutputItem::ToolSearchOutput` arm of the same match. Its guards are
+    /// the call event's minus the status gate: `execution` is `client` and `call_id` is
+    /// non-null. `call_id` is the key the two variants share; a close may arrive with no open
+    /// card, and the shell admits it unowned
+    /// (`xai-grok-shell/src/session/acp_session_impl/sampling_events.rs:135-139`).
+    /// `result_count` is how many tool definitions the search loaded — the definitions
+    /// themselves are not in this payload. `status` is the item's own state, so a stream that
+    /// only ever delivered the skeleton leaves the card in progress rather than claiming a
+    /// terminal the wire never sent.
+    ToolSearchCompleted {
+        request_id: RequestId,
+        call_id: String,
+        result_count: usize,
+        status: ToolSearchStatus,
+    },
 }
 
 impl SamplingEvent {
@@ -178,9 +237,13 @@ impl SamplingEvent {
             | Self::ModelBoundStateStripped { request_id, .. }
             | Self::Retrying { request_id, .. }
             | Self::Failed { request_id, .. }
+            | Self::NativeAttemptEvidence { request_id, .. }
             | Self::ModelMetadata { request_id, .. }
             | Self::BackendToolCallStarted { request_id, .. }
-            | Self::BackendToolCallCompleted { request_id, .. } => request_id,
+            | Self::BackendToolCallCompleted { request_id, .. }
+            | Self::ToolSearchCallReceived { request_id, .. }
+            | Self::MessagesToolSearchDisplay { request_id, .. }
+            | Self::ToolSearchCompleted { request_id, .. } => request_id,
         }
     }
 }
@@ -248,6 +311,8 @@ pub enum SamplingErrorKind {
     /// (apex-ayl.49 N1; the SDD F1 `Api`-kind mapping was proven unable to
     /// deliver N1 — deviation recorded in the driver report).
     UnsupportedStopControl,
+    /// A server-tool turn ended without a safe completion; never retry.
+    IncompleteTurn,
 }
 /// [`SamplingErrorKind::from_str`] error: the wire string matched no known kind (a newer peer's kind); callers degrade to untyped via `.ok()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -269,6 +334,7 @@ impl std::str::FromStr for SamplingErrorKind {
             "max_tokens_truncation" => Self::MaxTokensTruncation,
             "doom_loop_detected" => Self::DoomLoopDetected,
             "unsupported_stop_control" => Self::UnsupportedStopControl,
+            "incomplete_turn" => Self::IncompleteTurn,
             _ => return Err(UnknownSamplingErrorKind),
         })
     }
@@ -319,6 +385,9 @@ impl From<&SamplingError> for SamplingErrorInfo {
             // Local pre-HTTP cap violation: no wire status — same house
             // pattern as the other local configuration errors.
             SamplingError::RequestValidation(_) => (SamplingErrorKind::Api, None, None, None),
+            SamplingError::IncompleteTurn { .. } => {
+                (SamplingErrorKind::IncompleteTurn, None, None, None)
+            }
             // Unsupported stop control (pause_turn): a DEDICATED kind (no wire
             // status). The dedicated kind is what keeps `synthesize_from_info`
             // (request_task.rs) from collapsing this L2-synthesized terminal
@@ -568,6 +637,7 @@ mod tests {
             MaxTokensTruncation,
             DoomLoopDetected,
             UnsupportedStopControl,
+            IncompleteTurn,
         ];
         for kind in all {
             // Exhaustive match, no `_` arm: a new variant refuses to compile this test until an arm is added
@@ -577,7 +647,8 @@ mod tests {
                 Auth | Http | Api | Serialization | IdleTimeout | RateLimited | EmptyResponse
                 | MaxTokensTruncation
                 | DoomLoopDetected
-                | UnsupportedStopControl => {}
+                | UnsupportedStopControl
+                | IncompleteTurn => {}
             }
             assert_eq!(kind.as_ref().parse(), Ok(kind));
         }
@@ -585,5 +656,28 @@ mod tests {
             "nope".parse::<SamplingErrorKind>(),
             Err(UnknownSamplingErrorKind)
         );
+    }
+
+    /// The shell's ownership gate admits or drops an event purely by `request_id()`; a search
+    /// event carrying the wrong id would open or close a card on the wrong turn. The two events
+    /// carry different ids so neither arm can borrow the other's.
+    #[test]
+    fn tool_search_events_report_their_own_request_id() {
+        let call_request = RequestId::from("search-call-request");
+        let completion_request = RequestId::from("search-completion-request");
+        let call = SamplingEvent::ToolSearchCallReceived {
+            request_id: call_request.clone(),
+            call_id: "call_1".to_string(),
+            query: "deploy the canary".to_string(),
+            limit: 5,
+        };
+        let completion = SamplingEvent::ToolSearchCompleted {
+            request_id: completion_request.clone(),
+            call_id: "call_1".to_string(),
+            result_count: 2,
+            status: ToolSearchStatus::Completed,
+        };
+        assert_eq!(call.request_id(), &call_request);
+        assert_eq!(completion.request_id(), &completion_request);
     }
 }

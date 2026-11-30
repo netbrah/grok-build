@@ -1,6 +1,7 @@
 //! Rewind concern for `SessionActor`: rewind points, cross-compaction replay detection, and `handle_rewind`.
 
 use super::*;
+use crate::session::helpers::rewind_preview::rewind_prompt_preview;
 
 impl SessionActor {
     pub(super) async fn close_rewind_window(&self) {
@@ -42,22 +43,10 @@ impl SessionActor {
         // Generate a rewind point for every prompt 0..current_prompt_index.
         let rewind_points = (0..current_prompt_index)
             .map(|idx| {
-                let prompt_preview = prompts.get(idx).and_then(|text| {
-                    let clean_text = extract_user_query(text);
-                    let first_line = clean_text
-                        .lines()
-                        .map(|l| l.trim())
-                        .find(|l| !l.is_empty())
-                        .unwrap_or("");
-
-                    if first_line.is_empty() {
-                        None
-                    } else if first_line.chars().count() > 60 {
-                        Some(format!("{}...", crate::util::truncate(first_line, 57)))
-                    } else {
-                        Some(first_line.to_string())
-                    }
-                });
+                let prompt_preview = prompts
+                    .get(idx)
+                    .map(String::as_str)
+                    .and_then(rewind_prompt_preview);
 
                 let file_meta = file_meta_map.get(&idx);
                 let num_file_snapshots = file_meta.map_or(0, |m| m.num_file_snapshots);
@@ -341,6 +330,14 @@ impl SessionActor {
                         } else {
                             // Keep System (index 0)
                             // Replace User(user_info) at index 1 with the original from the checkpoint if available, otherwise keep the current one
+                            //
+                            // These are the only raw-index conversation cuts in the shell, and
+                            // `sampling::conversation::tests` pins that count: they keep the
+                            // session PREAMBLE (`System` at 0, `User(user_info)` at 1), so index 1
+                            // cannot be a discovery half, and everything from the cut onward is
+                            // replaced wholesale by the replayed conversation — which the replay
+                            // path itself cut pair-atomically. A pair therefore cannot straddle
+                            // either trim (apex-waj.21 review F-4).
                             if let Some(ui0) = replay_result.original_user_info {
                                 conversation.truncate(1); // keep System only
                                 conversation.push(ConversationItem::user(ui0));
@@ -356,9 +353,7 @@ impl SessionActor {
                             target_index,
                             "Cross-compaction replay failed — rewind aborted"
                         );
-                        // Do NOT fall back to truncation: the post-compaction conversation has wrong user-message counts
-                        // Raw replay without a checkpoint produces an oversized conversation that will exceed the context window
-                        // Return a clear error so the user can rewind to a different (post-compaction) prompt instead
+                        // No fallback to truncation: post-compaction conversations have wrong user-message counts
                         return Ok(RewindResponse {
                             success: false,
                             target_prompt_index: target_index,
@@ -367,20 +362,17 @@ impl SessionActor {
                             clean_files: vec![],
                             conflicts: vec![],
                             prompt_text: None,
-                            error: Some(format!(
-                                "Cannot rewind to prompt #{} — compaction checkpoint data is \
-                                 unavailable ({e}). Try rewinding to a prompt after the \
-                                 compaction point instead.",
-                                target_index,
-                            )),
+                            error: Some(format!("Cannot rewind to prompt #{target_index}: {e}")),
                         });
                     }
                 }
             } else {
                 // Standard rewind: truncate the in-memory conversation
                 // "Rewind to N" means restoring the state from before prompt N ran, keeping prompts 0..N-1; target 0 keeps only the session preamble
-                let keep_count = conversation_truncate_for_prompt(&conversation, target_index);
-                conversation.truncate(keep_count);
+                crate::sampling::conversation::truncate_conversation_for_prompt(
+                    &mut conversation,
+                    target_index,
+                );
             }
 
             self.cancel_active_sampling_requests();

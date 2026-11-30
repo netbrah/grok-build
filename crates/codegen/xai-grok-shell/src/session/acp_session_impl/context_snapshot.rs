@@ -5,6 +5,41 @@
 
 use super::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BoundProjectionSurface {
+    Main,
+    RebuiltChild,
+    Fork,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct LastBoundProjectionSummary {
+    pub(super) model: String,
+    pub(super) backend: xai_grok_sampling_types::ApiBackend,
+    pub(super) admission: Option<xai_grok_sampling_types::SearchAdmission>,
+    pub(super) surface: BoundProjectionSurface,
+    pub(super) selected_functions: usize,
+    pub(super) removed_functions: usize,
+    pub(super) retained_functions: usize,
+    pub(super) declaration_view: String,
+    pub(super) declaration_view_truncated: bool,
+    pub(super) vendor_entries: Option<usize>,
+    pub(super) system_bytes: usize,
+    pub(super) history_bytes: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum LastBoundProjectionState {
+    NotCaptured,
+    LastBound(LastBoundProjectionSummary),
+    StaleCapturedRow(LastBoundProjectionSummary),
+}
+
+#[derive(Clone, Default)]
+pub(super) struct LastBoundProjectionSlot(
+    pub(super) std::sync::Arc<parking_lot::Mutex<Option<LastBoundProjectionSummary>>>,
+);
+
 impl SessionActor {
     /// Record itemized context occupancy for this session.
     /// No-op when session metrics are disabled or there is no credential for the tokenizer endpoint.
@@ -64,6 +99,90 @@ impl SessionActor {
             .await
             .api_key
             .filter(|key| !key.is_empty())
+    }
+
+    pub(super) async fn last_bound_projection_slot(&self) -> LastBoundProjectionSlot {
+        let resources = self
+            .agent
+            .borrow()
+            .tool_bridge()
+            .toolset()
+            .resources
+            .clone();
+        let slot = resources
+            .lock()
+            .await
+            .get_or_default::<LastBoundProjectionSlot>()
+            .clone();
+        slot
+    }
+
+    pub(super) async fn last_bound_projection(&self) -> LastBoundProjectionState {
+        let slot = self.last_bound_projection_slot().await;
+        let Some(summary) = slot.0.lock().clone() else {
+            return LastBoundProjectionState::NotCaptured;
+        };
+        let current = self.chat_state_handle.get_sampling_config().await;
+        if current.is_some_and(|current| {
+            current.model == summary.model && current.api_backend == summary.backend
+        }) {
+            LastBoundProjectionState::LastBound(summary)
+        } else {
+            LastBoundProjectionState::StaleCapturedRow(summary)
+        }
+    }
+
+    pub(super) async fn publish_bound_projection(
+        &self,
+        request: &ConversationRequest,
+        binding: &xai_chat_state::RequestTransportBinding,
+        selected_functions: usize,
+    ) {
+        let surface = if self.forked_tool_override.is_some() {
+            BoundProjectionSurface::Fork
+        } else if self.startup_hints.is_subagent {
+            BoundProjectionSurface::RebuiltChild
+        } else {
+            BoundProjectionSurface::Main
+        };
+        let mut declaration_view = String::new();
+        let mut declaration_view_truncated = false;
+        let limit = xai_grok_telemetry::external::truncate::MAX_TOOL_INPUT_JSON_BYTES;
+        for spec in &request.tools {
+            let bytes = spec.name.len() + 1;
+            if declaration_view.len().saturating_add(bytes) > limit {
+                declaration_view_truncated = true;
+                break;
+            }
+            declaration_view.push_str(&spec.name);
+            declaration_view.push('\n');
+        }
+        let mut system_bytes = 0;
+        let mut history_bytes = 0;
+        for item in &request.items {
+            let bytes = item.text_content().len();
+            if matches!(item, ConversationItem::System(_)) {
+                system_bytes += bytes;
+            } else {
+                history_bytes += bytes;
+            }
+        }
+        let summary = LastBoundProjectionSummary {
+            model: binding.config.model.clone(),
+            backend: binding.config.api_backend.clone(),
+            admission: request.search_admission,
+            surface,
+            selected_functions,
+            removed_functions: selected_functions.saturating_sub(request.tools.len()),
+            retained_functions: request.tools.len(),
+            declaration_view,
+            declaration_view_truncated,
+            vendor_entries: None,
+            system_bytes,
+            history_bytes,
+        };
+        let slot = self.last_bound_projection_slot().await;
+        *slot.0.lock() = Some(summary);
     }
 
     async fn snapshot_texts(&self) -> SnapshotTexts {
@@ -368,6 +487,7 @@ mod tests {
                 auto_compact_threshold_percent: 85,
                 usage_categories: vec![],
             },
+            last_bound: None,
         }
     }
 
@@ -423,8 +543,10 @@ mod tests {
             workflows_count: 0,
         };
         let jobs = texts.jobs();
-        assert_eq!(jobs.len(), 1);
-        assert!(matches!(jobs[0].field, TokenizeField::Tools));
+        let [job] = jobs.as_slice() else {
+            panic!("expected one tokenize job");
+        };
+        assert!(matches!(job.field, TokenizeField::Tools));
     }
 
     #[test]
@@ -460,5 +582,72 @@ mod tests {
         assert_eq!(ev.agents_md_tokens, 444);
         assert_eq!(ev.workflows_tokens, 55);
         assert_ne!(ev.system_prompt_tokens, 8_000);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn context_snapshot_candidates_do_not_change_builtin_text() {
+        use super::super::support;
+        use xai_grok_sampling_types::{ApiBackend, HostedTool, ToolSpec};
+        use xai_grok_tools::implementations::grok_build::{
+            update_goal::UpdateGoalTool, web_search::WebSearchTool,
+        };
+        use xai_grok_tools::registry::types::ToolConfig;
+
+        tokio::task::LocalSet::new().run_until(async {
+            for (backend, flag) in [
+                (ApiBackend::Messages, true),
+                (ApiBackend::Messages, false),
+                (ApiBackend::Responses, true),
+                (ApiBackend::Responses, false),
+            ] {
+                let baseline = support::plain_actor().await;
+                let candidate = support::plain_actor().await;
+                for actor in [&baseline, &candidate] {
+                    let agent = support::test_agent_with_tools(vec![
+                        ToolConfig::for_tool::<UpdateGoalTool>(),
+                        ToolConfig::for_tool::<WebSearchTool>(),
+                    ]).await;
+                    actor.agent.replace(xai_grok_agent::Agent::new(
+                        agent.definition().clone(), agent.prompt_context().clone(),
+                        agent.system_prompt().to_string(), agent.tool_bridge().clone(),
+                        agent.reminder_policy().clone(), agent.compaction_policy().clone(),
+                        vec![HostedTool::WebSearch { options: None }], true,
+                    ));
+                    let mut binding = actor.chat_state_handle.capture_transport_binding().await.unwrap();
+                    binding.config.api_backend = backend.clone();
+                    binding.config.supports_search_tool = flag;
+                    actor.chat_state_handle.install_transport_binding(binding).await.unwrap();
+                }
+                let schema = serde_json::json!({"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false});
+                candidate.agent.borrow().tool_bridge().register_mcp_tools(
+                    "snapshot__lookup".into(), support::StubMcpTool("snapshot__lookup"), Some(schema.clone()),
+                ).unwrap();
+                let (prepared, _) = candidate.prepare_native_tool_candidates_timed().await;
+                let expected_mcp = vec![ToolSpec {
+                    name: "snapshot__lookup".into(), description: Some("stub MCP tool".into()),
+                    parameters: schema, exposure: xai_grok_sampling_types::ToolExposure::Immediate,
+                }];
+                assert_eq!(serde_json::to_value(prepared.mcp_specs).unwrap(), serde_json::to_value(expected_mcp).unwrap(),
+                    "U5 context fixture has a parser-qualified typed candidate");
+                for backend_search in [false, true] {
+                    for actor in [&baseline, &candidate] {
+                        actor.supports_backend_search.set(backend_search);
+                    }
+                    let defs: Vec<_> = baseline.prepare_tool_definitions_inner().await.into_iter()
+                        .filter(|definition| !backend_search || definition.function.name != "web_search")
+                        .collect();
+                    assert_eq!(defs.iter().any(|definition| definition.function.name == "web_search"), !backend_search);
+                    let expected_text = tool_definitions_text(&defs);
+                    let baseline_texts = baseline.snapshot_texts().await;
+                    let candidate_texts = candidate.snapshot_texts().await;
+                    assert_eq!((&baseline_texts.tools, baseline_texts.tool_definitions_count), (&expected_text, defs.len() as u64));
+                    assert_eq!((&candidate_texts.tools, candidate_texts.tool_definitions_count), (&expected_text, defs.len() as u64),
+                        "U5 context snapshot formats only the complete builtin definitions");
+                    let jobs: Vec<_> = candidate_texts.jobs().into_iter()
+                        .filter(|job| matches!(job.field, TokenizeField::Tools)).map(|job| job.text).collect();
+                    assert_eq!(jobs, vec![expected_text], "U5 tokenizer tool input is the builtin-only formatted text");
+                }
+            }
+        }).await;
     }
 }

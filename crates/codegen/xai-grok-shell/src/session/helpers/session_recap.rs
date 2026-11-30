@@ -1,9 +1,11 @@
 //! A *recap* is a short "where was I" summary of the session so far, modelled on common coding-agent `/recap` and automatic session-recap features.
 //! Unlike compaction, a recap never mutates the conversation: it is generated from a read-only snapshot and sent to the client for display only.
 //!
-//! Generation reuses the parent session's conversation prefix verbatim, so the provider prompt cache stays warm.
-//! It appends a single instruction turn that asks for the recap.
+//! Generation sends a compact transcript of recent user messages and agent replies, so its cost does not grow with the session.
 //! The pure helpers here build that request and tidy the model's output; the actual model call lives on the `SessionActor` (`handle_recap`).
+//! The budgeting helpers below are shared by the side calls that still replay the full conversation (title refresh).
+
+use std::time::Duration;
 
 use crate::sampling::ConversationItem;
 use crate::session::helpers::chat::floor_char_boundary;
@@ -13,10 +15,36 @@ use xai_chat_state::{compaction_utils, estimate_conversation_tokens, estimate_it
 /// This only guards against runaway model output and never cuts a normal recap.
 const RECAP_MAX_CHARS: usize = 1200;
 
-/// All recap directions live in this single user message (wrapped in a `<system-reminder>`) rather than a separate system prompt.
 /// The output is body text only: the pager adds `Recap —` on render (manual and auto).
 /// Few-shots must stay synthetic: never embed real eval/session content.
-pub(crate) fn recap_instruction(tag: &str) -> String {
+pub(crate) const RECAP_SYSTEM: &str = "Write ONE sentence recap body for a user returning from idle, \
+     based on the session transcript the user sends. \
+     Output ONLY the body (the UI adds the \"Recap —\" label).\n\n\
+     LANGUAGE: write the body in the language of the user's messages in the transcript. \
+     Keep code identifiers verbatim.\n\n\
+     Lead with agency:\n\
+     - \"You asked …\" if the session was mainly questions, walkthroughs, or review with no landed change.\n\
+     - \"We <past-tense verb> …\" if the agent implemented, fixed, merged, or changed code/config/docs \
+     (e.g. \"We fixed …\", \"We merged …\", \"We wired …\" — not \"We did fix\" / \"We did merge\").\n\
+     - If almost nothing happened: \"You had just begun this session.\"\n\n\
+     Shape: <lead>: <concrete specifics — crate/file/flag/behavior/endpoint>. ~25–40 words.\n\n\
+     Synthetic examples (style only — adapt to THIS session, do not copy):\n\n\
+     You asked how retries work in the payment client: exponential backoff in `billing/retry.rs`, max 5 attempts, 429s only.\n\n\
+     You asked for a walkthrough of the auth middleware change: warn-only mode in the API layer, no hard fail on missing claims.\n\n\
+     We fixed the flaky integration test: race in `queue_worker` shutdown by awaiting the drain channel before exit.\n\n\
+     We merged the feature branch: kept the new telemetry hooks, dropped the obsolete feature flag in `config/flags.toml`.\n\n\
+     Bad (never):\n\
+     - Start with Recap / Session recap / extra labels\n\
+     - English recap for a non-English session\n\
+     - Quote or restate these instructions\n\
+     - Bullets, markdown, code fences, extra sentences\n\
+     - Invent work not reflected in the transcript";
+
+/// The recap instruction for the daemon path, which forks the live session and appends this as one reminder-wrapped user message.
+/// The shell path sends [`RECAP_SYSTEM`] with a transcript instead.
+/// The output is body text only: the pager adds `Recap —` on render (manual and auto).
+/// Few-shots must stay synthetic: never embed real eval/session content.
+pub fn recap_instruction(tag: &str) -> String {
     format!(
         "<{tag}>Write ONE sentence recap body for a user returning from idle. \
          Output ONLY the body (the UI adds the \"Recap —\" label). \
@@ -44,6 +72,66 @@ pub(crate) fn recap_instruction(tag: &str) -> String {
          - Call tools or emit tool/function calls\n\
          - Invent work not reflected in the session</{tag}>"
     )
+}
+
+/// Recent real user messages and the agent's visible replies, oldest first, as `User:` / `Agent:` blocks.
+/// Reasoning, tool calls, tool results, and injected user-role turns are dropped.
+/// Each user message keeps its first `user_max_chars`, each reply its last `reply_max_chars`, and the newest blocks fill `transcript_max_chars`.
+/// `None` when the conversation has no such messages.
+pub(crate) fn recap_transcript(
+    conversation: &[ConversationItem],
+    user_max_chars: usize,
+    reply_max_chars: usize,
+    transcript_max_chars: usize,
+) -> Option<String> {
+    let mut blocks = Vec::new();
+    let mut used = 0usize;
+    for item in conversation.iter().rev() {
+        let block = match item {
+            ConversationItem::User(u) if u.synthetic_reason.is_human() => {
+                let text = item.text_content();
+                let text = text.trim();
+                if text.is_empty() {
+                    continue;
+                }
+                format!("User: {}", keep_head(text, user_max_chars))
+            }
+            ConversationItem::Assistant(a) if !a.content.trim().is_empty() => {
+                format!("Agent: {}", keep_tail(a.content.trim(), reply_max_chars))
+            }
+            _ => continue,
+        };
+        if used + block.len() > transcript_max_chars && !blocks.is_empty() {
+            break;
+        }
+        used += block.len();
+        blocks.push(block);
+    }
+    if blocks.is_empty() {
+        return None;
+    }
+    blocks.reverse();
+    Some(blocks.join("\n\n"))
+}
+
+fn keep_head(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let head = text
+        .get(..floor_char_boundary(text, max))
+        .unwrap_or_default();
+    format!("{head}\u{2026}")
+}
+
+fn keep_tail(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let tail = (text.len() - max..=text.len())
+        .find_map(|start| text.get(start..))
+        .unwrap_or_default();
+    format!("\u{2026}{tail}")
 }
 
 /// Optionally strips reasoning/thinking blocks (`strip_reasoning`).
@@ -81,22 +169,8 @@ const RECAP_BUDGET_HEADROOM_TOKENS: u64 = 4_000;
 
 /// The budget uses the same bytes/4 estimator that compaction triggers on, preventing `ic_400_prompt_too_long` on long sessions.
 /// Over budget: strips reasoning (the prefix cache is lost once we trim) and normalizes the trailing boundary ([`pop_trailing_tool_run`]).
-/// `context_window` MUST be the window of the model the recap is actually sent to (today the session model).
-pub(crate) fn budget_recap_items(
-    conversation: Vec<ConversationItem>,
-    tag: &str,
-    strip_reasoning: bool,
-    context_window: u64,
-) -> Vec<ConversationItem> {
-    budget_instruction_items(
-        conversation,
-        recap_instruction(tag),
-        strip_reasoning,
-        context_window,
-    )
-}
-
-/// Instruction-generic core of [`budget_recap_items`], shared with the turn-summary side-call.
+/// `context_window` MUST be the window of the model the request is actually sent to.
+/// Shared by the side calls that replay the full conversation (title refresh, turn summary).
 pub(crate) fn budget_instruction_items(
     conversation: Vec<ConversationItem>,
     instruction: String,
@@ -137,7 +211,7 @@ pub(crate) fn budget_instruction_items(
 
 /// Pops a trailing tool run so the appended `User` instruction never follows a `tool_use`/`tool_result`.
 /// Trailing `Reasoning` goes too: it precedes its owner, which the pop just removed.
-/// Shared by [`build_instruction_items`] and [`budget_recap_items`].
+/// Shared by [`build_instruction_items`] and [`budget_instruction_items`].
 pub(crate) fn pop_trailing_tool_run(items: &mut Vec<ConversationItem>) {
     while let Some(last) = items.last() {
         match last {
@@ -147,7 +221,42 @@ pub(crate) fn pop_trailing_tool_run(items: &mut Vec<ConversationItem>) {
             ConversationItem::ToolResult(_) | ConversationItem::Reasoning(_) => {
                 items.pop();
             }
-            _ => break,
+            // A trailing discovery item goes with the run ONLY when the pair is
+            // incomplete (cut review F-6 / W21R1-02). The guard is the same
+            // `trailing_discovery_is_unpaired` the summariser/recap prep guard uses (it
+            // is NOT a pre-send guard — see tool_search.rs): a
+            // completed `[call, output]` tail BREAKS the loop and rides the recap
+            // request, because the result of this function IS the request that goes
+            // out (`build_instruction_items` / `budget_recap_items` push the
+            // instruction and send it), and dropping the provider's loaded-tool-set
+            // record from a request is the A-26 strip itself — "the caller handed me
+            // a private clone" is not a licence for it.
+            //
+            // When the tail IS incomplete it goes pair-ATOMIC: the partner is
+            // removed wherever it sits, so the summariser never sees half a pair
+            // (ruling apex-waj.18).
+            ConversationItem::Discovery { item } => {
+                if !xai_grok_sampling_types::conversation::tool_search::trailing_discovery_is_unpaired(
+                    items,
+                ) {
+                    break;
+                }
+                let key = item.call_id().map(str::to_owned);
+                items.pop();
+                if let Some(key) = key {
+                    items.retain(|other| {
+                        other
+                            .discovery()
+                            .is_none_or(|discovery| discovery.call_id() != Some(key.as_str()))
+                    });
+                }
+            }
+            // A plain assistant turn, a user turn, a system prompt or a backend tool
+            // call is a complete boundary — the instruction can follow it directly.
+            ConversationItem::Assistant(_)
+            | ConversationItem::User(_)
+            | ConversationItem::System(_)
+            | ConversationItem::BackendToolCall(_) => break,
         }
     }
 }
@@ -155,18 +264,22 @@ pub(crate) fn pop_trailing_tool_run(items: &mut Vec<ConversationItem>) {
 /// Minimum main turns before an automatic return-from-away recap (manual exempt).
 pub(crate) const MIN_TURNS_FOR_AUTO_RECAP: usize = 3;
 
+/// Minimum idle time before an automatic recap (manual exempt).
+/// The shell counts it from its last model request; a daemon route counts it from the last turn's end.
+pub const RECAP_MIN_IDLE: Duration = Duration::from_secs(3 * 60);
+
 /// Durable auto-recap watermark under `{session_dir}/`.
 /// It is written only when a recap commits (success, or an over-long auto recap suppressed from display), never on failure/cancel.
 pub(crate) const RECAP_WATERMARK_FILE: &str = "last_recap_main_turn";
 
-/// Counts real user prompts (`synthetic_reason.is_none()`), not assistant/tool items.
+/// Counts real user prompts (`synthetic_reason.is_human()`), not assistant/tool items.
 pub(crate) fn main_turn_count(conversation: &[ConversationItem]) -> usize {
     conversation
         .iter()
         .filter(|item| {
             matches!(
                 item,
-                ConversationItem::User(u) if u.synthetic_reason.is_none()
+                ConversationItem::User(u) if u.synthetic_reason.is_human()
             )
         })
         .count()
@@ -197,7 +310,7 @@ pub(crate) fn save_recap_watermark(session_dir: &std::path::Path, main_turns: us
 }
 
 /// Manual recaps pass with any `main_turns > 0`; auto recaps also require a new turn since `last`, the minimum turn count, and `idle_ok`.
-pub(crate) fn recap_gate(
+pub fn recap_gate(
     main_turns: usize,
     last: usize,
     auto: bool,
@@ -224,7 +337,7 @@ pub(crate) fn recap_gate(
 pub(crate) const RECAP_AUTO_RAW_DISPLAY_MAX: usize = 500;
 
 /// Auto only: over-long output is saved as an artifact but not displayed.
-pub(crate) fn should_suppress_auto_recap_display(raw: &str, summary: &str) -> bool {
+pub fn should_suppress_auto_recap_display(raw: &str, summary: &str) -> bool {
     if raw.len() > RECAP_AUTO_RAW_DISPLAY_MAX {
         return true;
     }
@@ -234,7 +347,7 @@ pub(crate) fn should_suppress_auto_recap_display(raw: &str, summary: &str) -> bo
 /// Clean the model's raw recap output into a readable one-liner body.
 /// Caps length at [`RECAP_MAX_CHARS`] as a safety net against runaway output (the cap is generous, so a normal recap is never cut).
 /// Does not prepend `Recap —`; the pager always prefixes with that label on render.
-pub(crate) fn clean_recap_text(raw: &str) -> String {
+pub fn clean_recap_text(raw: &str) -> String {
     // Collapse runs of whitespace/newlines into single spaces (one scrollback line).
     let mut out: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
 
@@ -257,10 +370,11 @@ pub(crate) fn clean_recap_text(raw: &str) -> String {
     // Strip symmetric wrapping quotes around the whole string.
     if out.len() >= 2 {
         let bytes = out.as_bytes();
-        let first = bytes[0];
-        let last = bytes[bytes.len() - 1];
-        if (first == b'"' && last == b'"') || (first == b'\'' && last == b'\'') {
-            out = out[1..out.len() - 1].trim().to_string();
+        if let (Some(&first), Some(&last)) = (bytes.first(), bytes.last())
+            && ((first == b'"' && last == b'"') || (first == b'\'' && last == b'\''))
+            && let Some(inner) = out.get(1..out.len() - 1)
+        {
+            out = inner.trim().to_string();
         }
     }
 
@@ -277,6 +391,20 @@ pub(crate) fn clean_recap_text(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn budget_recap_items(
+        conversation: Vec<ConversationItem>,
+        tag: &str,
+        strip_reasoning: bool,
+        context_window: u64,
+    ) -> Vec<ConversationItem> {
+        budget_instruction_items(
+            conversation,
+            recap_instruction(tag),
+            strip_reasoning,
+            context_window,
+        )
+    }
     use crate::sampling::ConversationItem;
 
     #[test]
@@ -378,7 +506,7 @@ mod tests {
                 content: vec![ContentPart::Text {
                     text: Arc::from("injected"),
                 }],
-                synthetic_reason: Some(SyntheticReason::SystemReminder),
+                synthetic_reason: SyntheticReason::SystemReminder,
                 ..Default::default()
             }),
         ];
@@ -389,6 +517,7 @@ mod tests {
         let tool_loop = vec![
             ConversationItem::user("fix it".to_string()),
             ConversationItem::assistant_tool_calls(vec![ToolCall {
+                namespace: None,
                 id: Arc::from("c1"),
                 name: "read_file".into(),
                 arguments: Arc::from("{}"),
@@ -514,20 +643,38 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn instruction_uses_provided_tag() {
-        assert!(recap_instruction("system_reminder").contains("<system_reminder>"));
-        assert!(recap_instruction("system-reminder").contains("</system-reminder>"));
-    }
+    const USER_MAX: usize = 2_000;
+    const REPLY_MAX: usize = 4_000;
+    const TRANSCRIPT_MAX: usize = 48_000;
 
     #[test]
-    fn instruction_asks_for_one_sentence_body() {
-        let text = recap_instruction("system-reminder");
-        assert!(text.contains("billing/retry.rs"));
-        assert!(text.contains("queue_worker"));
-        assert!(text.contains("We fixed the flaky"));
-        assert!(text.contains("We merged the feature"));
-        assert!(!text.contains("217584"));
+    fn recap_transcript_keeps_recent_messages_and_visible_text() {
+        let conv = vec![
+            ConversationItem::system("sys"),
+            ConversationItem::user("o".repeat(USER_MAX + 1)),
+            ConversationItem::assistant("old answer"),
+            ConversationItem::user("fix the parser"),
+            ConversationItem::assistant("Looking at the parser."),
+            ConversationItem::tool_result("call-1", "tool output"),
+            ConversationItem::system_reminder("injected"),
+            ConversationItem::assistant(format!("{}Fixed the parser.", "x".repeat(REPLY_MAX))),
+        ];
+        let transcript = recap_transcript(&conv, USER_MAX, REPLY_MAX, TRANSCRIPT_MAX).unwrap();
+        assert!(transcript.starts_with("User: ooo"));
+        assert!(transcript.contains("o\u{2026}\n\nAgent: old answer\n\nUser: fix the parser"));
+        assert!(transcript.ends_with("Fixed the parser."));
+        assert!(transcript.contains("Agent: \u{2026}x"));
+        assert!(!transcript.contains("tool output") && !transcript.contains("injected"));
+
+        assert_eq!(
+            recap_transcript(
+                &[ConversationItem::system_reminder("injected")],
+                USER_MAX,
+                REPLY_MAX,
+                TRANSCRIPT_MAX
+            ),
+            None
+        );
     }
 
     #[test]
@@ -553,7 +700,7 @@ mod tests {
     fn mk_reasoning(id: &str) -> ConversationItem {
         use crate::sampling::rs;
         ConversationItem::Reasoning(rs::ReasoningItem {
-            id: id.to_string(),
+            id: Some(id.to_string()),
             summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
                 text: format!("secret thinking {id}"),
             })],
@@ -566,6 +713,7 @@ mod tests {
     fn mk_tool_call(id: &str, args: &str) -> xai_grok_sampling_types::ToolCall {
         use std::sync::Arc;
         xai_grok_sampling_types::ToolCall {
+            namespace: None,
             id: Arc::from(id),
             name: "read_file".into(),
             arguments: Arc::from(args),
@@ -660,7 +808,9 @@ mod tests {
 
         // (b) No trailing tool run before the appended instruction.
         assert!(matches!(out.last(), Some(ConversationItem::User(_))));
-        let before = &out[out.len() - 2];
+        let Some(before) = out.len().checked_sub(2).and_then(|i| out.get(i)) else {
+            panic!("expected at least two recap items: {out:?}");
+        };
         assert!(
             !matches!(before, ConversationItem::ToolResult(_)),
             "no tool_result immediately before the appended instruction"
@@ -772,7 +922,7 @@ mod tests {
         ];
         pop_trailing_tool_run(&mut items);
         assert_eq!(items.len(), 1);
-        assert!(matches!(items[0], ConversationItem::User(_)));
+        assert!(matches!(items.first(), Some(ConversationItem::User(_))));
 
         let mut clean = vec![
             ConversationItem::user("hi"),
@@ -780,6 +930,93 @@ mod tests {
         ];
         pop_trailing_tool_run(&mut clean);
         assert_eq!(clean.len(), 2, "a clean (non-tool) tail is left untouched");
+    }
+
+    /// The provider-minted pair, in the shape the shell stores it: one join key on
+    /// both halves.
+    fn mk_discovery(kind: &str, call_id: &str) -> ConversationItem {
+        let raw = if kind == "call" {
+            serde_json::json!({
+                "type": "tool_search_call",
+                "id": format!("tsc_{call_id}"),
+                "call_id": call_id,
+                "status": "completed",
+                "execution": "client",
+                "arguments": { "query": "crm", "limit": 1 }
+            })
+        } else {
+            serde_json::json!({
+                "type": "tool_search_output",
+                "id": format!("tso_{call_id}"),
+                "call_id": call_id,
+                "status": "completed",
+                "execution": "client",
+                "tools": [{ "type": "function", "name": "crm_fixture_tool_00" }]
+            })
+        };
+        ConversationItem::Discovery {
+            item: xai_grok_sampling_types::conversation::tool_search::ToolSearchItem::from_wire(raw)
+                .expect("fixture is a tool_search item"),
+        }
+    }
+
+    fn discovery_count(items: &[ConversationItem]) -> usize {
+        items.iter().filter(|item| item.discovery().is_some()).count()
+    }
+
+    /// apex-waj.21 review F-6: the recap result IS the request that goes to the
+    /// summariser, so popping an ANSWERED pair here is the A-26 strip, not a private
+    /// clone detail. A completed `[call, output]` tail is kept, exactly as the chat-state
+    /// summariser-prep guard keeps it.
+    #[test]
+    fn pop_trailing_keeps_an_answered_discovery_pair() {
+        let mut items = vec![
+            ConversationItem::user("find the crm tools"),
+            mk_discovery("call", "call_recap_1"),
+            mk_discovery("output", "call_recap_1"),
+        ];
+        pop_trailing_tool_run(&mut items);
+        assert_eq!(
+            discovery_count(&items),
+            2,
+            "an answered pair rides the recap request (A-26): {items:?}"
+        );
+        assert_eq!(items.len(), 3);
+    }
+
+    /// W21R1-02: an unanswered trailing `tool_search_call` is the incomplete shape this
+    /// function exists to remove, and the pop is pair-atomic — the same-key partner goes
+    /// with it wherever it sits.
+    #[test]
+    fn pop_trailing_removes_an_unanswered_discovery_call_and_its_partner() {
+        let mut items = vec![
+            ConversationItem::user("find the crm tools"),
+            mk_discovery("output", "call_recap_2"),
+            mk_discovery("call", "call_recap_2"),
+        ];
+        pop_trailing_tool_run(&mut items);
+        assert_eq!(
+            discovery_count(&items),
+            0,
+            "the call goes, and the output whose owner just left goes with it: {items:?}"
+        );
+        assert_eq!(items.len(), 1);
+
+        // The partner need not be adjacent: the removal is by join key, not by position.
+        let mut spread = vec![
+            ConversationItem::user("q"),
+            mk_discovery("output", "call_recap_3"),
+            ConversationItem::assistant("a first answer"),
+            mk_discovery("call", "call_recap_3"),
+        ];
+        pop_trailing_tool_run(&mut spread);
+        assert_eq!(
+            discovery_count(&spread),
+            0,
+            "a non-adjacent partner is removed too, or the request carries half a pair: \
+             {spread:?}"
+        );
+        assert_eq!(spread.len(), 2, "the user turn and the assistant text survive");
     }
 
     #[test]

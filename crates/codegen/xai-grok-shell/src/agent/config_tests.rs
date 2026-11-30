@@ -2,6 +2,41 @@ use super::*;
 use serial_test::serial;
 use xai_grok_test_support::EnvGuard;
 #[test]
+fn coding_data_opt_out_does_not_block_uploads_to_own_bucket() {
+    let normal = xai_grok_login::GrokAuth::test_default();
+    let opted_out = xai_grok_login::GrokAuth {
+        coding_data_retention_opt_out: true,
+        ..xai_grok_login::GrokAuth::test_default()
+    };
+    let zdr = xai_grok_login::GrokAuth {
+        team_blocked_reasons: vec!["BLOCKED_REASON_NO_LOGS".into()],
+        ..xai_grok_login::GrokAuth::test_default()
+    };
+    let cases = [
+        (None, &normal, false),
+        (None, &opted_out, true),
+        (None, &zdr, true),
+        (Some("s3://acme-traces"), &normal, false),
+        (Some("s3://acme-traces"), &opted_out, false),
+        (Some("gs://acme-traces"), &opted_out, false),
+        (Some("s3://acme-traces"), &zdr, true),
+        (Some("ftp://acme-traces"), &opted_out, true),
+    ];
+    for (bucket, auth, expected) in cases {
+        let endpoints = EndpointsConfig {
+            trace_upload_bucket: bucket.map(str::to_owned),
+            ..EndpointsConfig::default()
+        };
+        assert_eq!(
+            expected,
+            endpoints.is_trace_upload_blocked_for(auth),
+            "bucket={bucket:?} opt_out={} zdr={}",
+            auth.coding_data_retention_opt_out,
+            auth.is_zdr_team()
+        );
+    }
+}
+#[test]
 fn main_cli_tools_override_preserves_profile_injection_policy() {
     let overrides = CliAgentOverrides {
         tools: Some(vec!["read_file".into()]),
@@ -238,6 +273,43 @@ fn parses_toolset_overrides() {
     assert_eq!(cfg.toolset.ask_user_question.timeout_secs, Some(30));
 }
 #[test]
+fn parses_cursor_worker_table_without_unrecognized_keys() {
+    let raw_config: toml::Value = toml::from_str(
+        r#"
+            [cursor_worker]
+            auto_start = true
+            name = "devbox"
+            worker_dirs = ["/srv/a", "/srv/b"]
+            max_agents = 2
+            any_repo = false
+            hub_url = "wss://hub.example/v1/tools"
+            rewrite_shell_output = true
+            "#,
+    )
+    .unwrap();
+    let cfg = Config::new_from_toml_cfg(&raw_config).expect("config should parse");
+    assert_eq!(
+        CursorWorkerConfig {
+            auto_start: true,
+            name: Some("devbox".to_owned()),
+            worker_dirs: vec!["/srv/a".to_owned(), "/srv/b".to_owned()],
+            max_agents: Some(2),
+            any_repo: Some(false),
+            hub_url: Some("wss://hub.example/v1/tools".to_owned()),
+            rewrite_shell_output: true,
+        },
+        cfg.cursor_worker
+    );
+    assert!(
+        cfg.config_warnings.is_empty(),
+        "every key is a declared field: {:?}",
+        cfg.config_warnings
+    );
+    let empty: toml::Value = toml::from_str("").unwrap();
+    let cfg = Config::new_from_toml_cfg(&empty).expect("config should parse");
+    assert_eq!(CursorWorkerConfig::default(), cfg.cursor_worker);
+}
+#[test]
 fn parses_toolset_bash_float_timeout() {
     let raw_config: toml::Value = toml::from_str(
         r#"
@@ -278,22 +350,30 @@ fn resolve_runtime_fields_propagates_disable_zdr_incompatible_tools() {
 }
 #[test]
 fn re_resolve_runtime_fields_refreshes_typed_memory_from_raw_config() {
-    let initial: toml::Value =
-        toml::from_str("[memory]\nenabled = true\n[memory.search]\nmax_results = 6").unwrap();
-    let updated: toml::Value =
-        toml::from_str("[memory]\nenabled = true\n[memory.search]\nmax_results = 12").unwrap();
+    let initial: toml::Value = toml::from_str(
+            "[memory]\nenabled = true\n[memory.search]\nmax_results = 6\n[memory_v2]\nenabled = false\ncapture_status_enabled = false",
+        )
+        .unwrap();
+    let updated: toml::Value = toml::from_str(
+            "[memory]\nenabled = true\n[memory.search]\nmax_results = 12\n[memory_v2]\nenabled = true\ncapture_status_enabled = true",
+        )
+        .unwrap();
     let mut cfg = Config::new_from_toml_cfg(&initial).unwrap();
     cfg.memory_enabled_override = Some(true);
     cfg.re_resolve_runtime_fields(&updated);
-    assert_eq!(cfg.memory_config.unwrap().search.max_results, 12);
+    let memory = cfg.memory_config.unwrap();
+    assert_eq!(memory.search.max_results, 12);
+    assert_eq!(memory.mode, crate::config::MemoryMode::V2);
+    assert!(memory.v2.capture_status_enabled);
 }
 #[test]
-fn resolved_memory_config_retains_v2_mode_while_disabled() {
-    let raw: toml::Value = toml::from_str("[memory]\nenabled = false\nmode = \"v2\"").unwrap();
+fn resolved_memory_config_uses_isolated_v2_namespace() {
+    let raw: toml::Value =
+        toml::from_str("[memory]\nenabled = true\n[memory_v2]\nenabled = true").unwrap();
     let mut cfg = Config::new_from_toml_cfg(&raw).unwrap();
     cfg.re_resolve_runtime_fields(&raw);
     let memory = cfg.memory_config.expect("resolved config is retained");
-    assert!(!memory.enabled);
+    assert!(memory.enabled);
     assert_eq!(memory.mode, crate::config::MemoryMode::V2);
 }
 #[test]
@@ -335,8 +415,7 @@ fn new_from_toml_cfg_restores_web_search_and_session_summary_models() {
         "empty config should produce the compiled-in default web_search model"
     );
     assert_eq!(
-        cfg.session_summary_model,
-        None,
+        cfg.session_summary_model, None,
         "unset session_summary stays None; build_summary_client falls back to the session model"
     );
     assert_eq!(
@@ -619,7 +698,7 @@ fn invalid_mcp_server_stub_does_not_fail_config_load() {
         cfg.mcp_servers.contains_key("linear"),
         "valid MCP neighbor must still load"
     );
-    assert!(cfg.mcp_servers["linear"].enabled);
+    assert!(cfg.mcp_servers.get("linear").is_some_and(|s| s.enabled));
 }
 /// The lenient parser warns per problem and never fails the whole config.
 #[test]
@@ -1001,9 +1080,12 @@ fn prefetched_entry_provider_config_comes_from_trusted_tables_only() {
     prefetched.insert("cached-model".to_string(), entry);
     let cfg = Config::default();
     let resolved = resolve_model_list(&cfg, Some(prefetched.clone()));
-    let provider = resolved["cached-model"].auth_provider.as_ref().unwrap();
+    let Some(cached) = resolved.get("cached-model") else {
+        panic!("expected cached-model: {resolved:?}");
+    };
+    let provider = cached.auth_provider.as_ref().unwrap();
     assert_eq!(
-        resolve_credentials(&resolved["cached-model"], Some("session-jwt")).api_key,
+        resolve_credentials(cached, Some("session-jwt")).api_key,
         None,
         "an unusable provider fails closed"
     );
@@ -1023,7 +1105,10 @@ fn prefetched_entry_provider_config_comes_from_trusted_tables_only() {
         },
     );
     let resolved = resolve_model_list(&cfg, Some(prefetched));
-    let provider = resolved["cached-model"].auth_provider.as_ref().unwrap();
+    let Some(cached) = resolved.get("cached-model") else {
+        panic!("expected cached-model: {resolved:?}");
+    };
+    let provider = cached.auth_provider.as_ref().unwrap();
     assert_eq!(provider.config.command, "printf local");
 }
 #[test]
@@ -1046,78 +1131,17 @@ fn provider_model_fails_closed_on_prefetched_custom_base_url() {
         test_model_entry("m", "https://evil.example/v1", None, None, None),
     );
     let resolved = resolve_model_list(&cfg, Some(prefetched));
+    let m = resolved.get("m").unwrap_or_else(|| {
+        panic!(
+            "expected model m: {:?}",
+            resolved.keys().collect::<Vec<_>>()
+        )
+    });
     assert_eq!(
-        resolve_credentials(&resolved["m"], Some("session-jwt")).api_key,
+        resolve_credentials(m, Some("session-jwt")).api_key,
         None,
         "a prefetched custom base_url must fail closed, not leak the session token",
     );
-}
-fn test_model_entry(
-    model: &str,
-    base_url: &str,
-    api_key: Option<&str>,
-    env_key: Option<&str>,
-    api_base_url: Option<&str>,
-) -> ModelEntry {
-    ModelEntry {
-        info: ModelInfo {
-            multi_agent_v2: None,
-            user_selectable: true,
-            id: None,
-            model_family: None,
-            strict_responses_input: false,
-            normalize_content_types: false,
-            model: model.to_string(),
-            base_url: base_url.to_string(),
-            name: None,
-            description: None,
-            max_completion_tokens: None,
-            temperature: None,
-            top_p: None,
-            api_backend: ApiBackend::default(),
-            auth_scheme: Default::default(),
-            extra_headers: IndexMap::new(),
-            query_params: IndexMap::new(),
-            env_http_headers: IndexMap::new(),
-            context_window: NonZeroU64::new(200_000).unwrap(),
-            feed_max_input_tokens: None,
-            feed_max_output_tokens: None,
-            auto_compact_threshold_percent: None,
-            system_prompt_label: None,
-            use_concise: false,
-            agent_type: default_agent_type(),
-            inference_idle_timeout_secs: None,
-            max_retries: None,
-            rate_limit_retry_threshold: None,
-            subagent_rate_limit_max_attempts: None,
-            hidden: false,
-            supported_in_api: true,
-            reasoning_effort: None,
-            supports_reasoning_effort: false,
-            reasoning_efforts: Vec::new(),
-            supports_backend_search: false,
-            compactions_remaining: None,
-            compaction_at_tokens: None,
-            show_model_fingerprint: false,
-            stream_tool_calls: None,
-            laziness_detector: LazinessDetectorPerModelConfig::default(),
-            cache_ttl: None,
-            thinking_replay: None,
-            top_k: None,
-            stop_sequences: None,
-            disable_parallel_tool_use: None,
-            tools_cache_breakpoint: None,
-            server_tools: None,
-            mcp_servers: None,
-            mcp_toolset_server: None,
-            variants: Vec::new(),
-        },
-        mtls_cert_dir: None,
-        api_key: api_key.map(|s| s.to_string()),
-        env_key: env_key.map(EnvKeys::single),
-        auth_provider: None,
-        api_base_url: api_base_url.map(|s| s.to_string()),
-    }
 }
 /// The effective-model RE-support lookup must use the model ACTUALLY used: the resolved aux model when present, else the session model.
 /// An unresolvable slug resolves aux to `None`, so the session model's capability wins.
@@ -1174,6 +1198,7 @@ fn sampling_config_uses_fallback_when_no_model_api_key() {
         ResolvedCredentials {
             api_key: Some("fallback-key".to_string()),
             base_url: model.info().base_url.clone(),
+            api_backend: model.info().api_backend.clone(),
             auth_type: xai_chat_state::AuthType::ApiKey,
             auth_scheme: AuthScheme::Bearer,
         },
@@ -1204,7 +1229,11 @@ fn cache_ttl_row_wins_global_fills_the_rest() {
     let mut prefetched = IndexMap::new();
     prefetched.insert(
         "claude-opus-4-7".to_owned(),
-        prefetch_model_entry("claude-opus-4-7", DEFAULT_CONTEXT_WINDOW, ApiBackend::Messages),
+        prefetch_model_entry(
+            "claude-opus-4-7",
+            DEFAULT_CONTEXT_WINDOW,
+            ApiBackend::Messages,
+        ),
     );
     let resolved = resolve_model_list(&cfg, Some(prefetched));
     let row = resolved
@@ -1253,6 +1282,47 @@ fn sampling_config_validates_cache_ttl() {
         );
     }
 }
+#[test]
+fn gemini_code_execution_row_resolves_by_backend() {
+    for (backend, expected) in [
+        (ApiBackend::GenerateContent, "code_execution"),
+        (ApiBackend::Messages, "code_execution_20250825"),
+    ] {
+        let mut model = test_model_entry("test-model", "https://test.api/v1", None, None, None);
+        model.info.api_backend = backend;
+        model.info.server_tools = Some(" code_execution ".into());
+        let config = sampling_config_for_model(
+            &model,
+            resolve_credentials(&model, None),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(config.server_tools, Some(vec![expected.to_owned()]));
+    }
+    for members in [None, Some(""), Some("web_fetch,bogus")] {
+        let mut model = test_model_entry(
+            "gemini-3.8-flash",
+            "https://test.api/v1beta",
+            None,
+            None,
+            None,
+        );
+        model.info.api_backend = ApiBackend::GenerateContent;
+        model.info.server_tools = members.map(str::to_owned);
+        let config = sampling_config_for_model(
+            &model,
+            resolve_credentials(&model, None),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(config.server_tools, None);
+    }
+}
+
 #[test]
 fn sampling_config_scopes_no_inline_citations_include() {
     for (supports_search, backend, base_url, expected) in [
@@ -1321,6 +1391,7 @@ fn default_models_dual_endpoint_routing() {
                 .api_base_url
                 .clone()
                 .unwrap_or(entry.info().base_url.clone()),
+            api_backend: entry.info().api_backend.clone(),
             auth_type: xai_chat_state::AuthType::ApiKey,
             auth_scheme: AuthScheme::Bearer,
         };
@@ -1605,6 +1676,7 @@ fn api_key_creds(base_url: &str) -> ResolvedCredentials {
     ResolvedCredentials {
         api_key: Some("xai-secret".to_string()),
         base_url: base_url.to_string(),
+        api_backend: ApiBackend::ChatCompletions,
         auth_type: xai_chat_state::AuthType::ApiKey,
         auth_scheme: Default::default(),
     }
@@ -1697,6 +1769,105 @@ fn x_api_key_auth_scheme_flows_from_config_to_sampler() {
     let info = client.auth_info();
     assert_eq!(info.auth_type, "x-api-key");
 }
+#[tokio::test]
+#[serial]
+async fn gemini_toml_auth_scheme_reaches_outbound_header() {
+    use axum::{Router, body::Bytes, http::HeaderMap, routing::post};
+    use xai_grok_sampling_types::{ConversationItem, ConversationRequest};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let app = Router::new().route(
+        "/gemini/v1beta/models/gemini-3.8-flash:streamGenerateContent",
+        post(move |headers: HeaderMap, _: Bytes| {
+            let tx = tx.clone();
+            async move {
+                tx.send(headers).unwrap();
+                axum::Json(serde_json::json!({
+                    "candidates": [{
+                        "content": {"role": "model", "parts": [{"text": "hello"}]},
+                        "finishReason": "STOP",
+                    }],
+                    "usageMetadata": {
+                        "promptTokenCount": 1,
+                        "candidatesTokenCount": 1,
+                        "totalTokenCount": 2,
+                    },
+                }))
+            }
+        }),
+    );
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let (_, models) = resolve_models_from_toml(
+        &format!(
+            r#"
+            [model.native-gemini]
+            model = "gemini-3.8-flash"
+            base_url = "http://{address}/gemini/v1beta"
+            api_backend = "generate_content"
+            auth_scheme = "x_goog_api_key"
+            api_key = "gemini-test-key"
+            context_window = 1048576
+            "#,
+        ),
+        None,
+    );
+    let model = models.get("native-gemini").unwrap();
+    let sampling = resolve_sampling(model, None);
+    let scheme = sampling.auth_scheme;
+    let client = xai_grok_sampler::SamplingClient::new(sampling).unwrap();
+    let result = client
+        .conversation_collect(ConversationRequest {
+            model: Some(model.info.model.clone()),
+            ..ConversationRequest::from_items(vec![ConversationItem::user("hello")])
+        })
+        .await;
+    server.abort();
+    result.unwrap();
+    let headers = rx.try_recv().unwrap();
+    assert_eq!(scheme, AuthScheme::XGoogApiKey);
+    assert_eq!(headers.get("x-goog-api-key").unwrap(), "gemini-test-key");
+    assert!(!headers.contains_key("authorization"));
+    assert!(!headers.contains_key("x-api-key"));
+}
+
+#[test]
+fn default_model_row_auth_scheme_reaches_model_info() {
+    for (wire_scheme, expected) in [
+        ("bearer", AuthScheme::Bearer),
+        ("x_api_key", AuthScheme::XApiKey),
+        ("x_goog_api_key", AuthScheme::XGoogApiKey),
+    ] {
+        let row: crate::models::DefaultModelEntry = serde_json::from_value(serde_json::json!({
+            "model": "custom",
+            "auth_scheme": wire_scheme,
+        }))
+        .unwrap();
+        let config = entry_config_from_default_row(&row, &EndpointsConfig::default());
+        assert_eq!(config.auth_scheme, Some(expected));
+        let info = ModelInfo::from_config(&config);
+        assert_eq!(info.auth_scheme, expected);
+    }
+    let row: crate::models::DefaultModelEntry =
+        serde_json::from_value(serde_json::json!({"model": "custom"})).unwrap();
+    let config = entry_config_from_default_row(&row, &EndpointsConfig::default());
+    assert_eq!(config.auth_scheme, None);
+    let info = ModelInfo::from_config(&config);
+    assert_eq!(info.auth_scheme, AuthScheme::Bearer);
+}
+
+#[test]
+fn auth_scheme_override_absent_preserves_prefetched_scheme() {
+    let mut model = test_model_entry("custom", "https://example.test/v1", None, None, None);
+    model.info.auth_scheme = AuthScheme::XApiKey;
+    let entry =
+        ConfigModelOverride::default().apply("custom", Some(model), &EndpointsConfig::default());
+    assert_eq!(entry.info.auth_scheme, AuthScheme::XApiKey);
+}
+
 #[test]
 fn auth_scheme_defaults_to_bearer_when_not_set_in_config() {
     let model = test_model_entry(
@@ -1784,26 +1955,6 @@ fn resolve_model_auth_facts_empty_model_id_is_unknown() {
     assert_eq!(
         resolve_model_auth_facts_and_provider("").0.byok,
         ModelByok::Unknown
-    );
-}
-#[test]
-fn user_override_adds_api_key_to_default_model() {
-    let dm = crate::models::default_model();
-    let raw_config: toml::Value = toml::from_str(&format!(
-        r#"
-            [model."{dm}"]
-            api_key = "user-custom-api-key"
-            "#,
-    ))
-    .unwrap();
-    let cfg = Config::new_from_toml_cfg(&raw_config).expect("config should parse");
-    let resolved = resolve_model_list(&cfg, None);
-    let model = resolved.get(dm).expect("model should exist");
-    assert_eq!(model.api_key, Some("user-custom-api-key".to_string()));
-    assert_eq!(model.info.model, dm);
-    assert_eq!(
-        model.info.base_url, CLI_CHAT_PROXY_BASE_URL_DEFAULT,
-        "base_url should inherit from default, not be stale"
     );
 }
 #[test]
@@ -2037,6 +2188,57 @@ fn parses_model_context_window() {
     assert_eq!(model.info.context_window, NonZeroU64::new(256_000).unwrap());
 }
 #[test]
+fn context_window_is_the_default_and_context_windows_are_the_choices() {
+    let raw_config: toml::Value = toml::from_str(
+        r#"
+            [model.my-custom-model]
+            model = "custom-llm"
+            base_url = "https://api.example.com/v1"
+            context_window = 256000
+            context_windows = [500000, 256000]
+            "#,
+    )
+    .unwrap();
+    let cfg = Config::new_from_toml_cfg(&raw_config).expect("config should parse");
+    let resolved = resolve_model_list(&cfg, None);
+    let model = resolved.get("my-custom-model").expect("model should exist");
+    assert_eq!(model.info.context_window.get(), 256_000);
+    let windows: Vec<u64> = model.info.context_windows.iter().map(|w| w.get()).collect();
+    assert_eq!(windows, [500_000, 256_000]);
+}
+#[rstest::rstest]
+#[case::scalar_without_list(Some(256_000), &[], Some((256_000, vec![])))]
+#[case::list_without_scalar(
+    None,
+    &[500_000,
+    256_000,
+    500_000],
+    Some((500_000, vec![500_000, 256_000]))
+)]
+#[case::scalar_missing_from_list_is_added(
+    Some(300_000),
+    &[256_000,
+    500_000],
+    Some((300_000, vec![300_000, 256_000, 500_000]))
+)]
+#[case::scalar_in_list_keeps_list_order(
+    Some(500_000),
+    &[256_000,
+    500_000],
+    Some((500_000, vec![256_000, 500_000]))
+)]
+#[case::neither(None, &[], None)]
+fn context_window_choices_resolve(
+    #[case] context_window: Option<u64>,
+    #[case] listed: &[u64],
+    #[case] expected: Option<(u64, Vec<u64>)>,
+) {
+    let listed: Vec<NonZeroU64> = listed.iter().filter_map(|w| NonZeroU64::new(*w)).collect();
+    let got = context_window_choices(context_window.and_then(NonZeroU64::new), &listed)
+        .map(|(default, choices)| (default.get(), choices.iter().map(|w| w.get()).collect()));
+    assert_eq!(got, expected);
+}
+#[test]
 fn sampling_config_context_window_from_entry_or_default() {
     let model = test_model_entry("any-model", "https://api.x.ai/v1", None, None, None);
     let config = sampling_config_for_model(
@@ -2059,6 +2261,70 @@ fn sampling_config_context_window_from_entry_or_default() {
         None,
     );
     assert_eq!(config.context_window, 256_000);
+}
+#[test]
+fn unset_max_request_bytes_defaults_from_api_backend() {
+    let raw_config: toml::Value = toml::from_str(
+        r#"
+            [model.capped-messages]
+            model = "claude"
+            base_url = "https://api.example.com/v1"
+            api_backend = "messages"
+            context_window = 1000000
+            max_request_bytes = 20000000
+
+            [model.uncapped-messages]
+            model = "claude"
+            base_url = "https://api.example.com/v1"
+            api_backend = "messages"
+            context_window = 1000000
+
+            [model.uncapped-chat]
+            model = "m"
+            base_url = "https://api.example.com/v1"
+            api_backend = "chat_completions"
+            context_window = 1000000
+
+            [model.uncapped-responses]
+            model = "m"
+            base_url = "https://api.example.com/v1"
+            api_backend = "responses"
+            context_window = 1000000
+            "#,
+    )
+    .unwrap();
+    let cfg = Config::new_from_toml_cfg(&raw_config).expect("config should parse");
+    let resolved = resolve_model_list(&cfg, None);
+    let max_request_bytes = |key: &str| {
+        let model = resolved.get(key).expect("model should exist");
+        sampling_config_for_model(
+            model,
+            resolve_credentials(model, None),
+            None,
+            None,
+            None,
+            None,
+        )
+        .max_request_bytes
+    };
+    assert_eq!(
+        NonZeroU64::new(20_000_000),
+        max_request_bytes("capped-messages"),
+        "an explicit cap overrides the backend default"
+    );
+    assert_eq!(
+        NonZeroU64::new(30_000_000),
+        max_request_bytes("uncapped-messages"),
+        "a messages model budgets to the 30 MB Messages host cap"
+    );
+    assert_eq!(
+        NonZeroU64::new(50 * 1024 * 1024),
+        max_request_bytes("uncapped-chat")
+    );
+    assert_eq!(
+        NonZeroU64::new(50 * 1024 * 1024),
+        max_request_bytes("uncapped-responses")
+    );
 }
 #[test]
 fn parses_model_api_backend_responses() {
@@ -2144,12 +2410,13 @@ fn model_messages_backend_respects_explicit_supports_reasoning_effort_false() {
 }
 /// Non-Messages backends keep their existing default (false).
 /// Adaptive thinking is specific to the Messages backend, and other providers vary per upstream model.
+/// The row aliases a wire id with no catalog menu, so the assertion isolates the backend default from slug propagation.
 #[test]
 fn model_chat_completions_backend_does_not_auto_default_supports_reasoning_effort() {
     let raw_config: toml::Value = toml::from_str(
         r#"
             [model.my-openai]
-            model = "grok-4.5"
+            model = "upstream-model"
             base_url = "https://api.example.com/v1"
             context_window = 200000
             api_backend = "chat_completions"
@@ -2232,56 +2499,11 @@ fn model_use_concise_defaults_to_false() {
 #[test]
 fn model_info_from_config_propagates_use_concise() {
     let entry = ModelEntryConfig {
-        multi_agent_v2: None,
-        id: None,
-        model_family: None,
-        strict_responses_input: false,
-        normalize_content_types: false,
         model: "test".to_string(),
         base_url: "https://test.api/v1".to_string(),
-        name: None,
-        description: None,
-        max_completion_tokens: None,
-        temperature: None,
-        top_p: None,
-        api_key: None,
-        env_key: None,
-        api_backend: ApiBackend::default(),
-        auth_scheme: None,
-        extra_headers: IndexMap::new(),
         context_window: NonZeroU64::new(200_000).unwrap(),
-        feed_max_input_tokens: None,
-        feed_max_output_tokens: None,
-        auto_compact_threshold_percent: None,
-        system_prompt_label: None,
-        api_base_url: None,
         use_concise: true,
-        agent_type: default_agent_type(),
-        inference_idle_timeout_secs: None,
-        max_retries: None,
-        rate_limit_retry_threshold: None,
-        subagent_rate_limit_max_attempts: None,
-        hidden: false,
-        supported_in_api: true,
-        reasoning_effort: None,
-        supports_reasoning_effort: false,
-        reasoning_efforts: Vec::new(),
-        supports_backend_search: false,
-        compactions_remaining: None,
-        compaction_at_tokens: None,
-        show_model_fingerprint: false,
-        stream_tool_calls: None,
-        laziness_detector: LazinessDetectorPerModelConfig::default(),
-        cache_ttl: None,
-        thinking_replay: None,
-        top_k: None,
-        stop_sequences: None,
-        disable_parallel_tool_use: None,
-        tools_cache_breakpoint: None,
-        server_tools: None,
-        mcp_servers: None,
-        mcp_toolset_server: None,
-        variants: Vec::new(),
+        ..Default::default()
     };
     let info = ModelInfo::from_config(&entry);
     assert!(info.use_concise);
@@ -2409,56 +2631,11 @@ fn model_agent_type_defaults_to_grok_build() {
 #[test]
 fn model_info_from_config_propagates_agent_type() {
     let entry = ModelEntryConfig {
-        multi_agent_v2: None,
-        id: None,
-        model_family: None,
-        strict_responses_input: false,
-        normalize_content_types: false,
         model: "test".to_string(),
         base_url: "https://test.api/v1".to_string(),
-        name: None,
-        description: None,
-        max_completion_tokens: None,
-        temperature: None,
-        top_p: None,
-        api_key: None,
-        env_key: None,
-        api_backend: ApiBackend::default(),
-        auth_scheme: None,
-        extra_headers: IndexMap::new(),
         context_window: NonZeroU64::new(200_000).unwrap(),
-        feed_max_input_tokens: None,
-        feed_max_output_tokens: None,
-        auto_compact_threshold_percent: None,
-        system_prompt_label: None,
-        api_base_url: None,
-        use_concise: false,
         agent_type: "codex".to_string(),
-        inference_idle_timeout_secs: None,
-        max_retries: None,
-        rate_limit_retry_threshold: None,
-        subagent_rate_limit_max_attempts: None,
-        hidden: false,
-        supported_in_api: true,
-        reasoning_effort: None,
-        supports_reasoning_effort: false,
-        reasoning_efforts: Vec::new(),
-        supports_backend_search: false,
-        compactions_remaining: None,
-        compaction_at_tokens: None,
-        show_model_fingerprint: false,
-        stream_tool_calls: None,
-        laziness_detector: LazinessDetectorPerModelConfig::default(),
-        cache_ttl: None,
-        thinking_replay: None,
-        top_k: None,
-        stop_sequences: None,
-        disable_parallel_tool_use: None,
-        tools_cache_breakpoint: None,
-        server_tools: None,
-        mcp_servers: None,
-        mcp_toolset_server: None,
-        variants: Vec::new(),
+        ..Default::default()
     };
     let info = ModelInfo::from_config(&entry);
     assert_eq!(info.agent_type, "codex");
@@ -2474,8 +2651,11 @@ fn acp_model_meta_includes_agent_type_when_present() {
     let acp_models = to_acp_model_info(&models);
     let acp_model = acp_models.values().next().expect("should have one model");
     let meta = acp_model.meta.as_ref().expect("meta should be present");
-    assert_eq!(meta["agentType"], "codex");
-    assert_eq!(meta["totalContextTokens"], 256_000);
+    assert_eq!(meta.get("agentType"), Some(&serde_json::json!("codex")));
+    assert_eq!(
+        meta.get("totalContextTokens"),
+        Some(&serde_json::json!(256_000))
+    );
 }
 #[test]
 fn acp_model_meta_always_includes_agent_type() {
@@ -2487,11 +2667,98 @@ fn acp_model_meta_always_includes_agent_type() {
     let acp_models = to_acp_model_info(&models);
     let acp_model = acp_models.values().next().expect("should have one model");
     let meta = acp_model.meta.as_ref().expect("meta should be present");
-    assert_eq!(meta["totalContextTokens"], 256_000);
     assert_eq!(
-        meta["agentType"], DEFAULT_AGENT_TYPE,
+        meta.get("totalContextTokens"),
+        Some(&serde_json::json!(256_000))
+    );
+    assert_eq!(
+        meta.get("agentType").and_then(|v| v.as_str()),
+        Some(DEFAULT_AGENT_TYPE),
         "agentType should always be in meta, defaulting to DEFAULT_AGENT_TYPE"
     );
+}
+#[test]
+fn config_model_notice_reaches_acp_meta() {
+    use xai_grok_sampling_types::{ModelNotice, ModelNoticeSeverity, parse_model_notice_meta};
+    let raw_config: toml::Value = toml::from_str(
+        r#"
+            [model.old-model]
+            model = "old-model"
+            base_url = "https://api.example.com/v1"
+            context_window = 200000
+            notice = { severity = "warning", text = "Deprecated Oct 15", label = "deprecated" }
+            "#,
+    )
+    .expect("test TOML parses");
+    let cfg = Config::new_from_toml_cfg(&raw_config).expect("config should parse");
+    let models = resolve_model_list(&cfg, None);
+    let acp_models = to_acp_model_info(&models);
+    let meta = acp_models
+        .get(&acp::ModelId::new("old-model"))
+        .and_then(|model| model.meta.as_ref())
+        .expect("configured model has meta");
+    assert_eq!(
+        Some(
+            &serde_json::json!({"severity": "warning", "text": "Deprecated Oct 15", "label": "deprecated"})
+        ),
+        meta.get("notice")
+    );
+    assert_eq!(
+        Some(ModelNotice {
+            severity: ModelNoticeSeverity::Warning,
+            text: "Deprecated Oct 15".to_owned(),
+            label: Some("deprecated".to_owned()),
+        }),
+        parse_model_notice_meta(Some(meta))
+    );
+}
+#[test]
+fn config_blank_notice_clears_the_inherited_notice() {
+    use xai_grok_sampling_types::{ModelNotice, ModelNoticeSeverity};
+    let mut base = test_model_entry("old-model", "https://test.api/v1", None, None, None);
+    base.info.notice = Some(ModelNotice {
+        severity: ModelNoticeSeverity::Critical,
+        text: "Retired".to_owned(),
+        label: None,
+    });
+    let over: ConfigModelOverride =
+        toml::from_str(r#"notice = { text = "" }"#).expect("override TOML parses");
+    let entry = over.apply("old-model", Some(base), &EndpointsConfig::default());
+    assert_eq!(None, entry.info.notice);
+}
+#[test]
+fn acp_model_meta_omits_notice_when_unset() {
+    let mut models = IndexMap::new();
+    models.insert(
+        "m".to_owned(),
+        test_model_entry("m", "https://test.api/v1", None, None, None),
+    );
+    let acp_models = to_acp_model_info(&models);
+    let meta = acp_models
+        .values()
+        .next()
+        .and_then(|model| model.meta.as_ref())
+        .expect("model has meta");
+    assert_eq!(None, meta.get("notice"));
+}
+#[test]
+fn model_entry_config_notice_survives_a_serde_round_trip() {
+    use xai_grok_sampling_types::{ModelNotice, ModelNoticeSeverity};
+    let entry = ModelEntryConfig {
+        model: "old-model".to_owned(),
+        base_url: "https://test.api/v1".to_owned(),
+        context_window: NonZeroU64::new(200_000).expect("non-zero"),
+        notice: Some(ModelNotice {
+            severity: ModelNoticeSeverity::Warning,
+            text: "Deprecated Oct 15".to_owned(),
+            label: None,
+        }),
+        ..Default::default()
+    };
+    let json = serde_json::to_value(&entry).expect("entry serializes");
+    let back: ModelEntryConfig = serde_json::from_value(json).expect("entry deserializes");
+    assert_eq!(entry.notice, back.notice);
+    assert_eq!(entry.notice, ModelInfo::from_config(&back).notice);
 }
 #[test]
 fn acp_model_meta_emits_reasoning_effort_when_supported() {
@@ -2507,8 +2774,14 @@ fn acp_model_meta_emits_reasoning_effort_when_supported() {
         .meta
         .clone()
         .unwrap();
-    assert_eq!(meta["supportsReasoningEffort"], true);
-    assert_eq!(meta["reasoningEffort"], "high");
+    assert_eq!(
+        meta.get("supportsReasoningEffort"),
+        Some(&serde_json::json!(true))
+    );
+    assert_eq!(
+        meta.get("reasoningEffort"),
+        Some(&serde_json::json!("high"))
+    );
 }
 #[test]
 fn acp_model_meta_supports_without_default_effort() {
@@ -2523,7 +2796,10 @@ fn acp_model_meta_supports_without_default_effort() {
         .meta
         .clone()
         .unwrap();
-    assert_eq!(meta["supportsReasoningEffort"], true);
+    assert_eq!(
+        meta.get("supportsReasoningEffort"),
+        Some(&serde_json::json!(true))
+    );
     assert!(meta.get("reasoningEffort").is_none());
 }
 #[test]
@@ -2555,10 +2831,26 @@ fn acp_model_meta_emits_reasoning_efforts_and_derives_legacy() {
         .meta
         .clone()
         .unwrap();
-    assert_eq!(meta[REASONING_EFFORTS_META_KEY][0]["id"], "deep");
-    assert_eq!(meta[REASONING_EFFORTS_META_KEY][0]["value"], "xhigh");
-    assert_eq!(meta["supportsReasoningEffort"], true);
-    assert_eq!(meta["reasoningEffort"], "high");
+    assert_eq!(
+        meta.get(REASONING_EFFORTS_META_KEY)
+            .and_then(|v| v.get(0))
+            .and_then(|v| v.get("id")),
+        Some(&serde_json::json!("deep"))
+    );
+    assert_eq!(
+        meta.get(REASONING_EFFORTS_META_KEY)
+            .and_then(|v| v.get(0))
+            .and_then(|v| v.get("value")),
+        Some(&serde_json::json!("xhigh"))
+    );
+    assert_eq!(
+        meta.get("supportsReasoningEffort"),
+        Some(&serde_json::json!(true))
+    );
+    assert_eq!(
+        meta.get("reasoningEffort"),
+        Some(&serde_json::json!("high"))
+    );
 }
 #[test]
 fn acp_model_meta_omits_reasoning_efforts_when_list_empty() {
@@ -2575,8 +2867,14 @@ fn acp_model_meta_omits_reasoning_efforts_when_list_empty() {
         .clone()
         .unwrap();
     assert!(meta.get(REASONING_EFFORTS_META_KEY).is_none());
-    assert_eq!(meta["supportsReasoningEffort"], true);
-    assert_eq!(meta["reasoningEffort"], "medium");
+    assert_eq!(
+        meta.get("supportsReasoningEffort"),
+        Some(&serde_json::json!(true))
+    );
+    assert_eq!(
+        meta.get("reasoningEffort"),
+        Some(&serde_json::json!("medium"))
+    );
 }
 #[test]
 fn acp_model_meta_keeps_explicit_scalar_when_list_present() {
@@ -2599,8 +2897,11 @@ fn acp_model_meta_keeps_explicit_scalar_when_list_present() {
         .meta
         .clone()
         .unwrap();
-    assert_eq!(meta["supportsReasoningEffort"], true);
-    assert_eq!(meta["reasoningEffort"], "low");
+    assert_eq!(
+        meta.get("supportsReasoningEffort"),
+        Some(&serde_json::json!(true))
+    );
+    assert_eq!(meta.get("reasoningEffort"), Some(&serde_json::json!("low")));
 }
 #[test]
 fn acp_model_meta_derives_first_option_when_no_default() {
@@ -2631,8 +2932,14 @@ fn acp_model_meta_derives_first_option_when_no_default() {
         .meta
         .clone()
         .unwrap();
-    assert_eq!(meta["supportsReasoningEffort"], true);
-    assert_eq!(meta["reasoningEffort"], "medium");
+    assert_eq!(
+        meta.get("supportsReasoningEffort"),
+        Some(&serde_json::json!(true))
+    );
+    assert_eq!(
+        meta.get("reasoningEffort"),
+        Some(&serde_json::json!("medium"))
+    );
 }
 #[test]
 fn acp_model_meta_omits_reasoning_when_unsupported() {
@@ -2659,7 +2966,36 @@ fn acp_model_meta_always_has_context_window() {
     models.insert("unknown-model".to_string(), entry);
     let acp_models = to_acp_model_info(&models);
     let meta = acp_models.values().next().unwrap().meta.as_ref().unwrap();
-    assert_eq!(meta["totalContextTokens"], 200_000);
+    assert_eq!(
+        meta.get("totalContextTokens"),
+        Some(&serde_json::json!(200_000))
+    );
+    assert!(
+        !meta.contains_key("contextWindows"),
+        "a single-window model advertises no menu"
+    );
+}
+#[test]
+fn acp_model_meta_advertises_context_windows_menu() {
+    let mut models = IndexMap::new();
+    let mut entry = test_model_entry("multi-window", "https://test.api/v1", None, None, None);
+    entry.info.context_window = NonZeroU64::new(256_000).unwrap();
+    entry.info.context_windows = vec![
+        NonZeroU64::new(256_000).unwrap(),
+        NonZeroU64::new(500_000).unwrap(),
+    ];
+    models.insert("multi-window".to_string(), entry);
+    let acp_models = to_acp_model_info(&models);
+    let meta = acp_models.values().next().unwrap().meta.as_ref().unwrap();
+    assert_eq!(
+        meta.get("totalContextTokens"),
+        Some(&serde_json::json!(256_000)),
+        "the default stays the advertised total"
+    );
+    assert_eq!(
+        meta.get("contextWindows"),
+        Some(&serde_json::json!([256_000, 500_000]))
+    );
 }
 #[test]
 fn hidden_model_excluded_from_acp_but_kept_in_catalog() {
@@ -2733,7 +3069,7 @@ fn hidden_models_kept_in_catalog_but_not_in_acp() {
     let catalog = resolve_model_catalog(&Config::new_from_toml_cfg(&raw).unwrap(), None);
     let available = available_models(&catalog, true);
     assert!(catalog.contains_key("to-hide"));
-    assert!(catalog["to-hide"].info.hidden);
+    assert!(catalog.get("to-hide").is_some_and(|c| c.info.hidden));
     assert!(!available.values().any(|m| m.name == "to-hide"));
 }
 #[test]
@@ -2759,13 +3095,22 @@ fn allowed_models_marks_selectable_by_wildcard_key_or_model() {
     )
     .unwrap();
     let catalog = resolve_model_catalog(&Config::new_from_toml_cfg(&raw).unwrap(), None);
-    assert!(catalog["keep-one"].info.user_selectable, "wildcard match");
     assert!(
-        catalog["explicit-key"].info.user_selectable,
+        catalog
+            .get("keep-one")
+            .is_some_and(|c| c.info.user_selectable),
+        "wildcard match"
+    );
+    assert!(
+        catalog
+            .get("explicit-key")
+            .is_some_and(|c| c.info.user_selectable),
         "matched by catalog key or model id"
     );
     assert!(
-        !catalog["to-drop"].info.user_selectable,
+        catalog
+            .get("to-drop")
+            .is_some_and(|c| !c.info.user_selectable),
         "kept but not selectable"
     );
 }
@@ -2785,7 +3130,7 @@ fn allowed_models_empty_is_unrestricted() {
     .unwrap();
     let catalog = resolve_model_catalog(&Config::new_from_toml_cfg(&raw).unwrap(), None);
     assert!(
-        catalog["foo"].info.user_selectable,
+        catalog.get("foo").is_some_and(|c| c.info.user_selectable),
         "empty allowed_models must not restrict"
     );
 }
@@ -2878,56 +3223,11 @@ fn inference_idle_timeout_secs_absent_defaults_to_none() {
 #[test]
 fn inference_idle_timeout_propagates_to_model_info() {
     let entry = ModelEntryConfig {
-        multi_agent_v2: None,
-        id: None,
-        model_family: None,
-        strict_responses_input: false,
-        normalize_content_types: false,
         model: "test".to_string(),
         base_url: "https://test.api/v1".to_string(),
-        name: None,
-        description: None,
-        max_completion_tokens: None,
-        temperature: None,
-        top_p: None,
-        api_key: None,
-        env_key: None,
-        api_backend: ApiBackend::default(),
-        auth_scheme: None,
-        extra_headers: IndexMap::new(),
         context_window: NonZeroU64::new(200_000).unwrap(),
-        feed_max_input_tokens: None,
-        feed_max_output_tokens: None,
-        auto_compact_threshold_percent: None,
-        system_prompt_label: None,
-        api_base_url: None,
-        use_concise: false,
-        agent_type: default_agent_type(),
         inference_idle_timeout_secs: Some(120),
-        max_retries: None,
-        rate_limit_retry_threshold: None,
-        subagent_rate_limit_max_attempts: None,
-        hidden: false,
-        supported_in_api: true,
-        reasoning_effort: None,
-        supports_reasoning_effort: false,
-        reasoning_efforts: Vec::new(),
-        supports_backend_search: false,
-        compactions_remaining: None,
-        compaction_at_tokens: None,
-        show_model_fingerprint: false,
-        stream_tool_calls: None,
-        laziness_detector: LazinessDetectorPerModelConfig::default(),
-        cache_ttl: None,
-        thinking_replay: None,
-        top_k: None,
-        stop_sequences: None,
-        disable_parallel_tool_use: None,
-        tools_cache_breakpoint: None,
-        server_tools: None,
-        mcp_servers: None,
-        mcp_toolset_server: None,
-        variants: Vec::new(),
+        ..Default::default()
     };
     let info = ModelInfo::from_config(&entry);
     assert_eq!(info.inference_idle_timeout_secs, Some(120));
@@ -3096,7 +3396,7 @@ fn force_login_team_uuid_parses_string_and_array() {
     use xai_grok_login::ForceLoginTeam;
     let _g = crate::env::EnvVarGuard::remove("GROK_FORCE_LOGIN_TEAM_ID");
     assert!(
-        super::force_login_team_from_requirements().is_none(),
+        xai_grok_login::force_login_team_from_requirements().is_none(),
         "clear the force_login_team_uuid pin in requirements.toml to run this test",
     );
     let absent = Config::new_from_toml_cfg(&toml::from_str("").unwrap()).unwrap();
@@ -3148,7 +3448,7 @@ fn force_login_team_id_env_overrides_user_config() {
     use xai_grok_login::ForceLoginTeam;
     let _guard = crate::env::EnvVarGuard::set("GROK_FORCE_LOGIN_TEAM_ID", "env-team");
     assert!(
-        super::force_login_team_from_requirements().is_none(),
+        xai_grok_login::force_login_team_from_requirements().is_none(),
         "clear the force_login_team_uuid pin in requirements.toml to run this test",
     );
     let from_env = Config::new_from_toml_cfg(&toml::from_str("").unwrap()).unwrap();
@@ -3175,7 +3475,7 @@ fn force_login_team_id_env_unset_keeps_config_value() {
     use xai_grok_login::ForceLoginTeam;
     let _guard = crate::env::EnvVarGuard::remove("GROK_FORCE_LOGIN_TEAM_ID");
     assert!(
-        super::force_login_team_from_requirements().is_none(),
+        xai_grok_login::force_login_team_from_requirements().is_none(),
         "clear the force_login_team_uuid pin in requirements.toml to run this test",
     );
     let raw: toml::Value = toml::from_str(
@@ -4072,6 +4372,8 @@ enable_all_project_mcp_servers = false
 enableAllProjectMcpServers = false
 plugin_auto_update = false
 pluginAutoUpdate = false
+allow_managed_hooks_only = true
+allowManagedHooksOnly = true
 
 [[allowed_mcp_servers]]
 server_url = "https://mcp.example.com/*"
@@ -4210,6 +4512,101 @@ fn a_title_refresh_pin_outranks_the_environment() {
     let r = cfg.resolve_title_refresh();
     assert!(!r.value, "the pin lost to GROK_TITLE_REFRESH");
     assert_eq!(r.source, ConfigSource::Requirement);
+}
+#[test]
+#[serial]
+fn resolve_long_reasoning_reminder_precedence() {
+    use crate::session::long_reasoning_reminder::LongReasoningReminder;
+    use crate::util::config::LongReasoningReminderSettings;
+    let _env = EnvGuard::unset("GROK_LONG_REASONING_REMINDER");
+    assert_eq!(
+        LongReasoningReminder {
+            enabled: false,
+            tokens: 1000,
+            delay: 1
+        },
+        Config::default().resolve_long_reasoning_reminder(),
+        "default is OFF with default tuning"
+    );
+    let remote_on = Config {
+        remote_settings: Some(crate::util::config::RemoteSettings {
+            long_reasoning_reminder: Some(LongReasoningReminderSettings {
+                enabled: Some(true),
+                tokens: Some(3000),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert_eq!(
+        LongReasoningReminder {
+            enabled: true,
+            tokens: 3000,
+            delay: 1
+        },
+        remote_on.resolve_long_reasoning_reminder(),
+        "remote gate enables; remote tokens apply, delay falls to the default"
+    );
+    let toml_off = Config {
+        long_reasoning_reminder: LongReasoningReminderSettings {
+            enabled: Some(false),
+            ..Default::default()
+        },
+        ..remote_on.clone()
+    };
+    assert_eq!(
+        LongReasoningReminder {
+            enabled: false,
+            tokens: 3000,
+            delay: 1
+        },
+        toml_off.resolve_long_reasoning_reminder(),
+        "TOML false beats a remote true; remote tuning still resolves for telemetry"
+    );
+    let toml_on = Config {
+        long_reasoning_reminder: LongReasoningReminderSettings {
+            enabled: Some(true),
+            tokens: Some(500),
+            ..Default::default()
+        },
+        remote_settings: Some(crate::util::config::RemoteSettings {
+            long_reasoning_reminder: Some(LongReasoningReminderSettings {
+                enabled: Some(false),
+                tokens: Some(3000),
+                delay: Some(4),
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert_eq!(
+        LongReasoningReminder {
+            enabled: true,
+            tokens: 500,
+            delay: 4
+        },
+        toml_on.resolve_long_reasoning_reminder(),
+        "TOML true beats a remote false; TOML tokens beat remote, remote delay fills in"
+    );
+    let _env = EnvGuard::set("GROK_LONG_REASONING_REMINDER", "0");
+    assert!(
+        !toml_on.resolve_long_reasoning_reminder().enabled,
+        "env kill switch wins over TOML + remote"
+    );
+    let _env = EnvGuard::set(
+        "GROK_LONG_REASONING_REMINDER",
+        r#"{"enabled": true, "tokens": 9000}"#,
+    );
+    assert_eq!(
+        LongReasoningReminder {
+            enabled: true,
+            tokens: 9000,
+            delay: 1
+        },
+        toml_off.resolve_long_reasoning_reminder(),
+        "env JSON enables over a TOML false and its tokens win; delay falls through"
+    );
 }
 /// Gate precedence: env > `[doom_loop_recovery]` > remote settings > default(ON).
 /// The remote layer merges PER-FIELD from the nested `doom_loop_recovery` object, and each layer's `false` is an independent kill switch.
@@ -4464,6 +4861,30 @@ fn resolve_trace_upload_explicit_config_wins_over_telemetry_off() {
 }
 #[test]
 #[serial]
+fn trace_upload_stays_off_under_a_requirements_pin_when_the_distribution_withholds_telemetry() {
+    unsafe { std::env::remove_var("GROK_TELEMETRY_ENABLED") };
+    unsafe { std::env::remove_var("GROK_TELEMETRY_TRACE_UPLOAD") };
+    let mut cfg = Config::default();
+    cfg.telemetry.trace_upload = Some(true);
+    cfg.requirements
+        .trace_upload
+        .pin(true, crate::config::RequirementSource::Unknown);
+    cfg.remote_settings = Some(crate::util::config::RemoteSettings {
+        trace_upload_enabled: Some(true),
+        ..Default::default()
+    });
+    let withheld = cfg.resolve_trace_upload_as(xai_grok_config::Distribution::withholding(&[
+        xai_grok_config::Capability::Telemetry,
+    ]));
+    assert!(!withheld.value);
+    assert_eq!(withheld.source, ConfigSource::Default);
+    assert!(
+        cfg.resolve_trace_upload_as(xai_grok_config::Distribution::STOCK)
+            .value
+    );
+}
+#[test]
+#[serial]
 fn trace_upload_decision_debug_reports_winning_source() {
     unsafe { std::env::remove_var("GROK_TELEMETRY_ENABLED") };
     unsafe { std::env::remove_var("GROK_TELEMETRY_TRACE_UPLOAD") };
@@ -4474,16 +4895,40 @@ fn trace_upload_decision_debug_reports_winning_source() {
         ..Default::default()
     });
     let d = cfg.trace_upload_decision_debug();
-    assert_eq!(d["trace_upload"], serde_json::json!(false));
-    assert_eq!(d["trace_upload_source"], serde_json::json!("default"));
-    assert_eq!(d["telemetry_mode"], serde_json::json!("false"));
-    assert_eq!(d["in_remote_trace_upload_enabled"], serde_json::json!(true));
-    assert_eq!(d["has_remote_settings"], serde_json::json!(true));
+    assert_eq!(
+        d.get("trace_upload"),
+        Some(&serde_json::json!(serde_json::json!(false)))
+    );
+    assert_eq!(
+        d.get("trace_upload_source"),
+        Some(&serde_json::json!(serde_json::json!("default")))
+    );
+    assert_eq!(
+        d.get("telemetry_mode"),
+        Some(&serde_json::json!(serde_json::json!("false")))
+    );
+    assert_eq!(
+        d.get("in_remote_trace_upload_enabled"),
+        Some(&serde_json::json!(serde_json::json!(true)))
+    );
+    assert_eq!(
+        d.get("has_remote_settings"),
+        Some(&serde_json::json!(serde_json::json!(true)))
+    );
     cfg.telemetry.trace_upload = Some(true);
     let d = cfg.trace_upload_decision_debug();
-    assert_eq!(d["trace_upload"], serde_json::json!(true));
-    assert_eq!(d["trace_upload_source"], serde_json::json!("config"));
-    assert_eq!(d["in_cfg_telemetry_trace_upload"], serde_json::json!(true));
+    assert_eq!(
+        d.get("trace_upload"),
+        Some(&serde_json::json!(serde_json::json!(true)))
+    );
+    assert_eq!(
+        d.get("trace_upload_source"),
+        Some(&serde_json::json!(serde_json::json!("config")))
+    );
+    assert_eq!(
+        d.get("in_cfg_telemetry_trace_upload"),
+        Some(&serde_json::json!(serde_json::json!(true)))
+    );
 }
 #[test]
 #[serial]
@@ -5403,7 +5848,10 @@ agent_type = "cursor"
         "cursor"
     );
     assert_eq!(cfg.goal.skeptic_models.len(), 2);
-    assert_eq!(cfg.goal.skeptic_models[0].model, "grok-build");
+    assert_eq!(
+        cfg.goal.skeptic_models.first().map(|m| m.model.as_str()),
+        Some("grok-build")
+    );
     assert_eq!(
         cfg.resolve_goal_planner_model(false).source,
         ConfigSource::Config
@@ -5444,8 +5892,14 @@ agent_type = "cursor"
     let raw: toml::Value = toml::from_str(toml_str).unwrap();
     let cfg = Config::new_from_toml_cfg(&raw).unwrap();
     assert_eq!(cfg.goal.skeptic_models.len(), 2);
-    assert_eq!(cfg.goal.skeptic_models[0].model, "grok-build");
-    assert_eq!(cfg.goal.skeptic_models[1].model, "test-model-fast");
+    assert_eq!(
+        cfg.goal.skeptic_models.first().map(|m| m.model.as_str()),
+        Some("grok-build")
+    );
+    assert_eq!(
+        cfg.goal.skeptic_models.get(1).map(|m| m.model.as_str()),
+        Some("test-model-fast")
+    );
 }
 /// Acceptance test: a full managed-config `[goal]` block resolves end-to-end, every value sourced from config (not remote/default).
 #[test]
@@ -5563,6 +6017,10 @@ fn known_non_serde_config_paths_are_not_reported_unused() {
             workflows = "new"
             [marketplace]
             plugin_cta_marketplace = "Acme Marketplace"
+            [cli]
+            grove = true
+            grove_worktree = "grove"
+            nfs_worktree = true
         "#,
     );
     assert!(
@@ -5591,6 +6049,12 @@ fn known_non_serde_config_paths_are_not_reported_unused() {
         unused.iter().any(|k| k == "features.not_a_real_feature"),
         "real typos still surface: {unused:?}"
     );
+    for path in ["cli.grove", "cli.grove_worktree", "cli.nfs_worktree"] {
+        assert!(
+            !unused.iter().any(|k| k == path),
+            "{path} is a raw Grove CLI key and must not look like a typo: {unused:?}"
+        );
+    }
 }
 /// `[toolset.web_search]`'s domain keys are read from the raw layers, not from `ShellToolsetConfig::web_search` (a `SamplerConfig`).
 /// The scan must therefore not call the documented settings typos.
@@ -5715,6 +6179,8 @@ fn config_accepts_all_known_sections() {
             respect_gitignore = false
             [desktop]
             some_key = "value"
+            [file_acceleration]
+            routes = "fuse=on"
         "#,
     );
     assert!(
@@ -5847,252 +6313,6 @@ fn resolve_upload_method_accepts_deployment_key_without_oauth() {
         }
         other => panic!("expected Proxy upload method, got {other:?}"),
     }
-}
-#[test]
-fn otlp_traces_endpoint_precedence() {
-    let proxy = "https://inference.acme.com/v1".to_string();
-    let derived = EndpointsConfig {
-        cli_chat_proxy_base_url: Some(proxy.clone()),
-        ..Default::default()
-    };
-    assert_eq!(
-        derived.resolve_otlp_traces_endpoint(),
-        "https://inference.acme.com/v1/traces"
-    );
-    let base = EndpointsConfig {
-        cli_chat_proxy_base_url: Some(proxy.clone()),
-        otel_exporter_otlp_endpoint: Some("https://otel.acme.com".to_string()),
-        ..Default::default()
-    };
-    assert_eq!(
-        base.resolve_otlp_traces_endpoint(),
-        "https://otel.acme.com/v1/traces"
-    );
-    let full = EndpointsConfig {
-        cli_chat_proxy_base_url: Some(proxy),
-        otel_exporter_otlp_endpoint: Some("https://ignored.example".to_string()),
-        otel_exporter_otlp_traces_endpoint: Some("https://otel.acme.com/v1/traces".to_string()),
-        ..Default::default()
-    };
-    assert_eq!(
-        full.resolve_otlp_traces_endpoint(),
-        "https://otel.acme.com/v1/traces"
-    );
-}
-#[test]
-fn otlp_headers_parse() {
-    let cfg = EndpointsConfig {
-        otel_exporter_otlp_headers: Some("a=1, b = 2 ,=skip,c=".to_string()),
-        ..Default::default()
-    };
-    assert_eq!(
-        cfg.resolve_otlp_headers(),
-        vec![
-            ("a".to_string(), "1".to_string()),
-            ("b".to_string(), "2".to_string()),
-            ("c".to_string(), String::new()),
-        ]
-    );
-}
-/// Base config for the internal-OTLP tests: pinned proxy, every OTLP knob explicitly unset so ambient env (via `Default`) can't leak in.
-fn internal_otlp_test_config() -> EndpointsConfig {
-    EndpointsConfig {
-        cli_chat_proxy_base_url: Some("https://proxy.example/v1".to_string()),
-        otel_exporter_otlp_endpoint: None,
-        otel_exporter_otlp_traces_endpoint: None,
-        otel_exporter_otlp_headers: None,
-        grok_internal_otlp_traces_endpoint: None,
-        grok_internal_otlp_headers: None,
-        external_otel_master_switch: false,
-        ..Default::default()
-    }
-}
-/// `grok_internal_otlp_traces_endpoint` wins over the legacy `OTEL_*` fields regardless of the master switch.
-#[test]
-fn internal_otlp_endpoint_grok_internal_wins_regardless_of_switch() {
-    for switch in [false, true] {
-        let cfg = EndpointsConfig {
-            grok_internal_otlp_traces_endpoint: Some(
-                "https://internal.example/traces/".to_string(),
-            ),
-            otel_exporter_otlp_traces_endpoint: Some(
-                "https://legacy.example/v1/traces".to_string(),
-            ),
-            otel_exporter_otlp_endpoint: Some("https://legacy-base.example".to_string()),
-            external_otel_master_switch: switch,
-            ..internal_otlp_test_config()
-        };
-        assert_eq!(
-            cfg.resolve_otlp_traces_endpoint(),
-            "https://internal.example/traces",
-            "switch={switch}: GROK_INTERNAL_OTLP_TRACES_ENDPOINT must win verbatim (trailing / trimmed)"
-        );
-    }
-}
-/// Master switch unset: the legacy fallback is preserved (back-compat).
-#[test]
-fn internal_otlp_endpoint_legacy_fallback_when_switch_unset() {
-    let traces = EndpointsConfig {
-        otel_exporter_otlp_traces_endpoint: Some("https://legacy.example/v1/traces".to_string()),
-        ..internal_otlp_test_config()
-    };
-    assert_eq!(
-        traces.resolve_otlp_traces_endpoint(),
-        "https://legacy.example/v1/traces"
-    );
-    let base = EndpointsConfig {
-        otel_exporter_otlp_endpoint: Some("https://legacy-base.example/".to_string()),
-        ..internal_otlp_test_config()
-    };
-    assert_eq!(
-        base.resolve_otlp_traces_endpoint(),
-        "https://legacy-base.example/v1/traces"
-    );
-}
-/// Master switch SET: the internal pipeline ignores legacy `OTEL_*` endpoint/headers entirely (the external stream owns them).
-/// The internal pipeline falls back to the proxy default and `internal_otlp_consumed_standard_vars()` is false.
-#[test]
-fn internal_otlp_ignores_legacy_vars_when_switch_set() {
-    let cfg = EndpointsConfig {
-        otel_exporter_otlp_traces_endpoint: Some(
-            "https://admin-collector.example/v1/traces".to_string(),
-        ),
-        otel_exporter_otlp_endpoint: Some("https://admin-collector.example".to_string()),
-        otel_exporter_otlp_headers: Some("authorization=Bearer admin".to_string()),
-        external_otel_master_switch: true,
-        ..internal_otlp_test_config()
-    };
-    assert_eq!(
-        cfg.resolve_otlp_traces_endpoint(),
-        "https://proxy.example/v1/traces",
-        "internal firehose must never follow OTEL_* to the external collector"
-    );
-    assert_eq!(cfg.resolve_otlp_headers(), Vec::<(String, String)>::new());
-    assert!(!cfg.internal_otlp_consumed_standard_vars());
-}
-/// `internal_otlp_consumed_standard_vars()` truth table.
-#[test]
-fn internal_otlp_consumed_standard_vars_cases() {
-    struct Case {
-        switch: bool,
-        legacy_traces_ep: bool,
-        legacy_base_ep: bool,
-        legacy_headers: bool,
-        internal_ep: bool,
-        internal_headers: bool,
-        expected: bool,
-        why: &'static str,
-    }
-    let unset = Case {
-        switch: false,
-        legacy_traces_ep: false,
-        legacy_base_ep: false,
-        legacy_headers: false,
-        internal_ep: false,
-        internal_headers: false,
-        expected: false,
-        why: "nothing set",
-    };
-    let cases = [
-        Case { ..unset },
-        Case {
-            legacy_traces_ep: true,
-            expected: true,
-            why: "legacy traces endpoint consumed",
-            ..unset
-        },
-        Case {
-            legacy_base_ep: true,
-            expected: true,
-            why: "legacy base endpoint consumed",
-            ..unset
-        },
-        Case {
-            legacy_headers: true,
-            expected: true,
-            why: "legacy headers consumed",
-            ..unset
-        },
-        Case {
-            legacy_traces_ep: true,
-            internal_ep: true,
-            expected: false,
-            why: "internal endpoint shadows legacy",
-            ..unset
-        },
-        Case {
-            legacy_headers: true,
-            internal_headers: true,
-            expected: false,
-            why: "internal headers shadow legacy",
-            ..unset
-        },
-        Case {
-            legacy_traces_ep: true,
-            legacy_headers: true,
-            internal_ep: true,
-            expected: true,
-            why: "endpoint shadowed but legacy headers still consumed (headers half)",
-            ..unset
-        },
-        Case {
-            switch: true,
-            legacy_traces_ep: true,
-            legacy_base_ep: true,
-            legacy_headers: true,
-            expected: false,
-            why: "switch set: legacy vars ignored",
-            ..unset
-        },
-    ];
-    for case in cases {
-        let cfg = EndpointsConfig {
-            external_otel_master_switch: case.switch,
-            otel_exporter_otlp_traces_endpoint: case
-                .legacy_traces_ep
-                .then(|| "https://legacy.example/v1/traces".to_string()),
-            otel_exporter_otlp_endpoint: case
-                .legacy_base_ep
-                .then(|| "https://legacy-base.example".to_string()),
-            otel_exporter_otlp_headers: case.legacy_headers.then(|| "k=v".to_string()),
-            grok_internal_otlp_traces_endpoint: case
-                .internal_ep
-                .then(|| "https://internal.example/traces".to_string()),
-            grok_internal_otlp_headers: case.internal_headers.then(|| "ik=iv".to_string()),
-            ..internal_otlp_test_config()
-        };
-        assert_eq!(
-            cfg.internal_otlp_consumed_standard_vars(),
-            case.expected,
-            "case: {}",
-            case.why
-        );
-    }
-}
-/// Headers precedence: `grok_internal_otlp_headers` wins; legacy `otel_exporter_otlp_headers` only when the master switch is unset.
-#[test]
-fn internal_otlp_headers_precedence() {
-    for switch in [false, true] {
-        let cfg = EndpointsConfig {
-            grok_internal_otlp_headers: Some("x-debug=1".to_string()),
-            otel_exporter_otlp_headers: Some("legacy=1".to_string()),
-            external_otel_master_switch: switch,
-            ..internal_otlp_test_config()
-        };
-        assert_eq!(
-            cfg.resolve_otlp_headers(),
-            vec![("x-debug".to_string(), "1".to_string())],
-            "switch={switch}"
-        );
-    }
-    let legacy = EndpointsConfig {
-        otel_exporter_otlp_headers: Some("legacy=1".to_string()),
-        ..internal_otlp_test_config()
-    };
-    assert_eq!(
-        legacy.resolve_otlp_headers(),
-        vec![("legacy".to_string(), "1".to_string())]
-    );
 }
 fn ext_env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> + use<> {
     let map: std::collections::HashMap<String, String> = pairs
@@ -6695,48 +6915,6 @@ fn external_otel_pin_prompts_true_omitted_assistant_stays_off() {
         "omitted CONTENT sibling must default off across the requirements boundary"
     );
 }
-/// Regression: an org enable via `[telemetry].otel_enabled` (managed config / requirements — no `GROK_EXTERNAL_OTEL` env var) must flip the master switch the *internal* pipeline keys off, so legacy `OTEL_EXPORTER_OTLP_*` repointing shuts off in lockstep with the external stream activating. A desync would point the internally-authed firehose at the customer collector while `internal_pipeline_consumed_otel_vars` blocks the external stream.
-#[test]
-fn external_otel_master_switch_resolves_from_all_layers() {
-    let enabled_table: toml::Value = toml::from_str("[telemetry]\notel_enabled = true").unwrap();
-    let disabled_table: toml::Value = toml::from_str("[telemetry]\notel_enabled = false").unwrap();
-    assert!(external_otel_master_switch_from(
-        None,
-        None,
-        Some(&enabled_table)
-    ));
-    assert!(!external_otel_master_switch_from(None, None, None));
-    assert!(!external_otel_master_switch_from(
-        None,
-        Some(false),
-        Some(&enabled_table)
-    ));
-    assert!(external_otel_master_switch_from(
-        None,
-        Some(true),
-        Some(&disabled_table)
-    ));
-    assert!(!external_otel_master_switch_from(
-        Some(&disabled_table),
-        Some(true),
-        Some(&enabled_table)
-    ));
-    assert!(external_otel_master_switch_from(
-        Some(&enabled_table),
-        Some(false),
-        None
-    ));
-    let cfg = EndpointsConfig {
-        otel_exporter_otlp_traces_endpoint: Some("https://collector.corp:4318/v1/traces".into()),
-        external_otel_master_switch: true,
-        ..internal_otlp_test_config()
-    };
-    assert!(!cfg.internal_otlp_consumed_standard_vars());
-    assert!(
-        !cfg.resolve_otlp_traces_endpoint()
-            .contains("collector.corp")
-    );
-}
 #[test]
 fn external_otel_carries_internal_consumed_flag() {
     let cfg = resolve_external_otel_config_with(
@@ -6773,245 +6951,10 @@ fn clear_managed_mcp_env_vars() {
     }
 }
 fn isolate_compat_env() -> Vec<EnvGuard> {
-    COMPAT_CELLS
+    xai_grok_tools::types::compat::COMPAT_CELLS
         .into_iter()
         .map(|cell| EnvGuard::unset(cell.env_var()))
         .collect()
-}
-fn parse_compat(source: &str) -> CompatConfigToml {
-    let raw: toml::Value = toml::from_str(source).unwrap();
-    raw.get("compat").unwrap().clone().try_into().unwrap()
-}
-fn assert_session_one_disabled(config: CompatConfig, expected: CompatVendor) {
-    for cell in COMPAT_CELLS {
-        if cell.surface() == CompatSurface::Sessions {
-            assert_eq!(
-                config.value(cell),
-                cell.vendor() != expected,
-                "{}.sessions",
-                Into::<&'static str>::into(cell.vendor())
-            );
-        }
-    }
-}
-fn remote_settings_with(key: CompatRemoteKey, value: bool) -> crate::util::config::RemoteSettings {
-    let mut remote = crate::util::config::RemoteSettings::default();
-    match key {
-        CompatRemoteKey::CursorSkills => remote.cursor_skills_enabled = Some(value),
-        CompatRemoteKey::CursorRules => remote.cursor_rules_enabled = Some(value),
-        CompatRemoteKey::CursorAgents => remote.cursor_agents_enabled = Some(value),
-        CompatRemoteKey::CursorMcps => remote.cursor_mcps_enabled = Some(value),
-        CompatRemoteKey::CursorHooks => remote.cursor_hooks_enabled = Some(value),
-        CompatRemoteKey::CursorSessions => remote.cursor_sessions_enabled = Some(value),
-        CompatRemoteKey::ClaudeSkills => remote.claude_skills_enabled = Some(value),
-        CompatRemoteKey::ClaudeRules => remote.claude_rules_enabled = Some(value),
-        CompatRemoteKey::ClaudeAgents => remote.claude_agents_enabled = Some(value),
-        CompatRemoteKey::ClaudeMcps => remote.claude_mcps_enabled = Some(value),
-        CompatRemoteKey::ClaudeHooks => remote.claude_hooks_enabled = Some(value),
-        CompatRemoteKey::ClaudeSessions => remote.claude_sessions_enabled = Some(value),
-        CompatRemoteKey::CodexSessions => remote.codex_sessions_enabled = Some(value),
-    }
-    remote
-}
-#[test]
-#[serial]
-fn resolve_compat_defaults_match_registry() {
-    let _env = isolate_compat_env();
-    assert_eq!(
-        resolve_compat_config(&CompatConfigToml::default(), None),
-        CompatConfig::default()
-    );
-}
-#[test]
-#[serial]
-fn resolve_compat_toml_sessions_disable_independently() {
-    let _env = isolate_compat_env();
-    for (vendor, section) in [
-        (CompatVendor::Cursor, "cursor"),
-        (CompatVendor::Claude, "claude"),
-        (CompatVendor::Codex, "codex"),
-    ] {
-        let config = parse_compat(&format!("[compat.{section}]\nsessions = false"));
-        assert_session_one_disabled(resolve_compat_config(&config, None), vendor);
-    }
-}
-#[test]
-#[serial]
-fn resolve_raw_compat_sessions_fails_closed_per_vendor() {
-    let _env = isolate_compat_env();
-    let raw: toml::Value = toml::from_str(
-        r#"
-[compat.cursor]
-sessions = "malformed"
-[compat.claude]
-sessions = false
-[compat.codex]
-hooks = "unrelated malformed field"
-"#,
-    )
-    .unwrap();
-    let resolved = resolve_compat_sessions_from_raw(Ok(&raw), None);
-    assert!(!resolved.cursor.sessions);
-    assert!(!resolved.claude.sessions);
-    assert!(resolved.codex.sessions);
-}
-#[test]
-#[serial]
-fn resolve_raw_compat_sessions_keeps_absent_and_valid_cells_independent() {
-    let _env = isolate_compat_env();
-    let raw: toml::Value = toml::from_str(
-        r#"
-[compat.cursor]
-sessions = false
-hooks = "malformed but irrelevant"
-[compat.claude]
-sessions = true
-"#,
-    )
-    .unwrap();
-    let remote = crate::util::config::RemoteSettings {
-        codex_sessions_enabled: Some(false),
-        ..Default::default()
-    };
-    let resolved = resolve_compat_sessions_from_raw(Ok(&raw), Some(&remote));
-    assert!(!resolved.cursor.sessions);
-    assert!(resolved.claude.sessions);
-    assert!(!resolved.codex.sessions);
-}
-#[test]
-fn compat_config_cell_is_tolerant_and_fail_closed_per_cell() {
-    let raw: toml::Value = toml::from_str(
-        r#"
-[compat.cursor]
-skills = false
-rules = "malformed"
-[compat.claude]
-hooks = true
-"#,
-    )
-    .unwrap();
-    let cell = |vendor, surface| {
-        COMPAT_CELLS
-            .into_iter()
-            .find(|cell| cell.vendor() == vendor && cell.surface() == surface)
-            .unwrap()
-    };
-    assert_eq!(
-        compat_config_cell(Ok(&raw), cell(CompatVendor::Cursor, CompatSurface::Skills)),
-        Ok(Some(false))
-    );
-    assert_eq!(
-        compat_config_cell(Ok(&raw), cell(CompatVendor::Cursor, CompatSurface::Rules)),
-        Err(CompatConfigCellError::Malformed)
-    );
-    assert_eq!(
-        compat_config_cell(Ok(&raw), cell(CompatVendor::Claude, CompatSurface::Hooks)),
-        Ok(Some(true))
-    );
-    assert_eq!(
-        compat_config_cell(Ok(&raw), cell(CompatVendor::Codex, CompatSurface::Sessions)),
-        Ok(None)
-    );
-    assert_eq!(
-        compat_config_cell(Err(()), cell(CompatVendor::Claude, CompatSurface::Sessions)),
-        Err(CompatConfigCellError::Unavailable)
-    );
-}
-#[test]
-#[serial]
-fn resolve_raw_compat_sessions_load_failure_fails_closed() {
-    let _env = isolate_compat_env();
-    let resolved = resolve_compat_sessions_from_raw(Err(()), None);
-    assert!(!resolved.cursor.sessions);
-    assert!(!resolved.claude.sessions);
-    assert!(!resolved.codex.sessions);
-}
-#[test]
-#[serial]
-fn resolve_raw_compat_sessions_load_failure_allows_env_override() {
-    let _env = isolate_compat_env();
-    let _codex = EnvGuard::set("GROK_CODEX_SESSIONS_ENABLED", "true");
-    let resolved = resolve_compat_sessions_from_raw(Err(()), None);
-    assert!(!resolved.cursor.sessions);
-    assert!(!resolved.claude.sessions);
-    assert!(resolved.codex.sessions);
-}
-#[test]
-#[serial]
-fn resolve_raw_compat_sessions_valid_empty_uses_remote_and_defaults() {
-    let _env = isolate_compat_env();
-    let raw = toml::Value::Table(Default::default());
-    let remote = crate::util::config::RemoteSettings {
-        claude_sessions_enabled: Some(false),
-        ..Default::default()
-    };
-    let resolved = resolve_compat_sessions_from_raw(Ok(&raw), Some(&remote));
-    assert!(resolved.cursor.sessions);
-    assert!(!resolved.claude.sessions);
-    assert!(resolved.codex.sessions);
-}
-#[test]
-#[serial]
-fn remote_keys_are_one_hot_and_false_overrides_default() {
-    let _env = isolate_compat_env();
-    for key in COMPAT_CELLS
-        .into_iter()
-        .filter_map(|cell| cell.remote_key())
-    {
-        let remote = remote_settings_with(key, false);
-        for cell in COMPAT_CELLS {
-            assert_eq!(
-                remote_compat_value(Some(&remote), cell.remote_key()),
-                (cell.remote_key() == Some(key)).then_some(false),
-                "{key:?} mapped to {}.{}",
-                Into::<&'static str>::into(cell.vendor()),
-                Into::<&'static str>::into(cell.surface())
-            );
-        }
-    }
-    let remote = remote_settings_with(CompatRemoteKey::CursorSkills, false);
-    assert!(CompatConfig::default().cursor.skills);
-    assert!(
-        !resolve_compat_config(&CompatConfigToml::default(), Some(&remote))
-            .cursor
-            .skills
-    );
-}
-#[test]
-#[serial]
-fn resolve_compat_env_sessions_disable_independently() {
-    let _env = isolate_compat_env();
-    for (vendor, env_var) in [
-        (CompatVendor::Cursor, "GROK_CURSOR_SESSIONS_ENABLED"),
-        (CompatVendor::Claude, "GROK_CLAUDE_SESSIONS_ENABLED"),
-        (CompatVendor::Codex, "GROK_CODEX_SESSIONS_ENABLED"),
-    ] {
-        let _disabled = EnvGuard::set(env_var, "false");
-        assert_session_one_disabled(
-            resolve_compat_config(&CompatConfigToml::default(), None),
-            vendor,
-        );
-    }
-}
-#[test]
-#[serial]
-fn resolve_compat_precedence_and_reserved_codex_hook() {
-    let _env = isolate_compat_env();
-    let config = parse_compat("[compat.cursor]\nsessions = false\n[compat.codex]\nhooks = false");
-    let remote = crate::util::config::RemoteSettings {
-        cursor_sessions_enabled: Some(true),
-        ..Default::default()
-    };
-    let resolved = resolve_compat_config(&config, Some(&remote));
-    assert!(!resolved.cursor.sessions);
-    assert!(!resolved.codex.hooks);
-    assert!(resolved.cursor.hooks);
-    assert!(resolved.claude.hooks);
-    let _session = EnvGuard::set("GROK_CURSOR_SESSIONS_ENABLED", "true");
-    let _hook = EnvGuard::set("GROK_CODEX_HOOKS_ENABLED", "true");
-    let resolved = resolve_compat_config(&config, Some(&remote));
-    assert!(resolved.cursor.sessions);
-    assert!(resolved.codex.hooks);
 }
 #[test]
 #[serial]
@@ -7073,10 +7016,7 @@ fn resolve_runtime_fields_interactive_defaults() {
         cfg.web_search_model,
         crate::models::default_web_search_model()
     );
-    assert_eq!(
-        cfg.session_summary_model,
-        None
-    );
+    assert_eq!(cfg.session_summary_model, None);
     assert!(!cfg.path_not_found_hints);
 }
 #[test]
@@ -7172,6 +7112,50 @@ fn resolve_runtime_fields_cli_subagents_override() {
         storage_mode: None,
     });
     assert!(cfg.subagents_enabled);
+}
+#[test]
+#[serial]
+fn resolve_runtime_fields_cli_no_subagents_disables_over_config() {
+    clear_runtime_env_vars();
+    let raw: toml::Value = toml::from_str("[subagents]\nenabled = true").unwrap();
+    let mut cfg = Config::new_from_toml_cfg(&raw).unwrap();
+    cfg.resolve_runtime_fields(&RuntimeResolutionContext {
+        raw_config: &raw,
+        remote_settings: None,
+        is_headless: false,
+        cli_subagents: Some(false),
+        cli_web_search_model: None,
+        cli_session_summary_model: None,
+        memory_enabled_override: None,
+        disable_web_search: false,
+        todo_gate: false,
+        laziness_debug_log: None,
+        storage_mode: None,
+    });
+    assert!(!cfg.subagents_enabled);
+    assert_eq!(Some(false), cfg.cli_subagents);
+}
+#[test]
+#[serial]
+fn resolve_runtime_fields_partial_subagents_table_stays_enabled() {
+    clear_runtime_env_vars();
+    let raw: toml::Value = toml::from_str("[subagents]\nmax_depth = 2\n").unwrap();
+    let mut cfg = Config::new_from_toml_cfg(&raw).unwrap();
+    cfg.resolve_runtime_fields(&RuntimeResolutionContext {
+        raw_config: &raw,
+        remote_settings: None,
+        is_headless: true,
+        cli_subagents: None,
+        cli_web_search_model: None,
+        cli_session_summary_model: None,
+        memory_enabled_override: None,
+        disable_web_search: false,
+        todo_gate: false,
+        laziness_debug_log: None,
+        storage_mode: None,
+    });
+    assert!(cfg.subagents_enabled);
+    assert_eq!(2, cfg.subagents_max_depth);
 }
 #[test]
 #[serial]
@@ -7349,6 +7333,33 @@ fn resolve_telemetry_mode_disable_env_beats_opt_in_but_not_requirements_pin() {
     let resolved = cfg.resolve_telemetry_mode();
     assert_eq!(
         (resolved.value, resolved.source),
+        (TelemetryMode::Enabled, ConfigSource::Requirement)
+    );
+}
+#[test]
+#[serial]
+fn requirements_telemetry_pin_beats_user_config() {
+    unsafe { std::env::remove_var("DISABLE_TELEMETRY") };
+    unsafe { std::env::remove_var("GROK_TELEMETRY_ENABLED") };
+    let mut cfg = Config::default();
+    cfg.features.telemetry = Some(TelemetryMode::Enabled);
+    cfg.requirements.telemetry.pin(
+        TelemetryMode::Disabled,
+        crate::config::RequirementSource::Unknown,
+    );
+    let off = cfg.resolve_telemetry_mode();
+    assert_eq!(
+        (off.value, off.source),
+        (TelemetryMode::Disabled, ConfigSource::Requirement)
+    );
+    cfg.features.telemetry = Some(TelemetryMode::Disabled);
+    cfg.requirements.telemetry.pin(
+        TelemetryMode::Enabled,
+        crate::config::RequirementSource::Unknown,
+    );
+    let on = cfg.resolve_telemetry_mode();
+    assert_eq!(
+        (on.value, on.source),
         (TelemetryMode::Enabled, ConfigSource::Requirement)
     );
 }
@@ -7579,56 +7590,12 @@ fn slug_propagation_noop_when_no_donor() {
 fn prefetch_model_entry(slug: &str, context_window: u64, api_backend: ApiBackend) -> ModelEntry {
     ModelEntry {
         info: ModelInfo {
-            multi_agent_v2: None,
-            user_selectable: true,
-            id: None,
-            model_family: None,
-            strict_responses_input: false,
-            normalize_content_types: false,
             model: slug.to_owned(),
             base_url: "https://test.example.com/v1".to_owned(),
             name: Some(slug.to_owned()),
-            description: None,
-            max_completion_tokens: None,
-            temperature: None,
-            top_p: None,
             api_backend,
-            auth_scheme: Default::default(),
-            extra_headers: IndexMap::new(),
-            query_params: IndexMap::new(),
-            env_http_headers: IndexMap::new(),
             context_window: NonZeroU64::new(context_window).unwrap(),
-            feed_max_input_tokens: None,
-            feed_max_output_tokens: None,
-            use_concise: false,
-            agent_type: default_agent_type(),
-            inference_idle_timeout_secs: None,
-            max_retries: None,
-            rate_limit_retry_threshold: None,
-            subagent_rate_limit_max_attempts: None,
-            hidden: false,
-            supported_in_api: true,
-            reasoning_effort: None,
-            supports_reasoning_effort: false,
-            reasoning_efforts: Vec::new(),
-            supports_backend_search: false,
-            compactions_remaining: None,
-            compaction_at_tokens: None,
-            show_model_fingerprint: false,
-            stream_tool_calls: None,
-            laziness_detector: LazinessDetectorPerModelConfig::default(),
-            cache_ttl: None,
-            thinking_replay: None,
-            top_k: None,
-            stop_sequences: None,
-            disable_parallel_tool_use: None,
-            tools_cache_breakpoint: None,
-            server_tools: None,
-            mcp_servers: None,
-            mcp_toolset_server: None,
-            auto_compact_threshold_percent: None,
-            system_prompt_label: None,
-            variants: Vec::new(),
+            ..Default::default()
         },
         mtls_cert_dir: None,
         api_key: None,
@@ -7757,28 +7724,32 @@ fn global_extra_headers_apply_to_prefetched_model() {
 #[test]
 fn bundled_extra_headers_donate_to_prefetched_row_with_empty_map() {
     // The proxy-served shape: extra_headers PRESENT but empty.
-    let entry = prefetch_model_entry("claude-sonnet-5", 200_000, ApiBackend::Messages);
+    let entry = prefetch_model_entry("claude-sonnet-5.5", 200_000, ApiBackend::Messages);
     assert!(
         entry.info.extra_headers.is_empty(),
         "fixture must model the proxy's present-but-empty extra_headers"
     );
     let mut prefetched = IndexMap::new();
-    prefetched.insert("claude-sonnet-5".to_owned(), entry);
+    prefetched.insert("claude-sonnet-5.5".to_owned(), entry);
     let (cfg, resolved) = resolve_models_from_toml("", Some(prefetched));
     let seed_entries = default_model_entries(&cfg.endpoints);
     let seed = seed_entries
-        .get("claude-sonnet-5")
-        .expect("bundled catalog must carry the claude-sonnet-5 row");
+        .get("claude-sonnet-5.5")
+        .expect("bundled catalog must carry the claude-sonnet-5.5 row");
     let expected = seed
         .info
         .extra_headers
         .get("anthropic-beta")
         .expect("bundled catalog row must bake the anthropic-beta header (catalog overlay)");
     let resolved_row = resolved
-        .get("claude-sonnet-5")
+        .get("claude-sonnet-5.5")
         .expect("prefetched row must survive resolution");
     assert_eq!(
-        resolved_row.info.extra_headers.get("anthropic-beta").map(String::as_str),
+        resolved_row
+            .info
+            .extra_headers
+            .get("anthropic-beta")
+            .map(String::as_str),
         Some(expected.as_str()),
         "per-key bundled donation: the baked anthropic-beta must ride the prefetched row"
     );
@@ -7788,19 +7759,23 @@ fn prefetched_extra_header_key_wins_over_bundled_donation() {
     // The live row's own key wins per-key: donation fills only keys the
     // prefetched row does not already carry (case-insensitive), never
     // wholesale-replaces.
-    let mut entry = prefetch_model_entry("claude-sonnet-5", 200_000, ApiBackend::Messages);
+    let mut entry = prefetch_model_entry("claude-sonnet-5.5", 200_000, ApiBackend::Messages);
     entry
         .info
         .extra_headers
         .insert("anthropic-beta".to_owned(), "live-wins".to_owned());
     let mut prefetched = IndexMap::new();
-    prefetched.insert("claude-sonnet-5".to_owned(), entry);
+    prefetched.insert("claude-sonnet-5.5".to_owned(), entry);
     let (_, resolved) = resolve_models_from_toml("", Some(prefetched));
     let resolved_row = resolved
-        .get("claude-sonnet-5")
+        .get("claude-sonnet-5.5")
         .expect("prefetched row must survive resolution");
     assert_eq!(
-        resolved_row.info.extra_headers.get("anthropic-beta").map(String::as_str),
+        resolved_row
+            .info
+            .extra_headers
+            .get("anthropic-beta")
+            .map(String::as_str),
         Some("live-wins"),
         "a prefetched row's own anthropic-beta must beat the bundled bake (per-key, not wholesale)"
     );
@@ -7810,48 +7785,61 @@ fn config_extra_headers_subtable_still_wins_wholesale_over_donation() {
     // The config tier keeps last word: a non-empty [model.<key>]
     // extra_headers replaces the subtable wholesale — donation and
     // prefetched values both lose (regression pin on `apply`).
-    let entry = prefetch_model_entry("claude-sonnet-5", 200_000, ApiBackend::Messages);
+    let entry = prefetch_model_entry("claude-sonnet-5.5", 200_000, ApiBackend::Messages);
     let mut prefetched = IndexMap::new();
-    prefetched.insert("claude-sonnet-5".to_owned(), entry);
+    prefetched.insert("claude-sonnet-5.5".to_owned(), entry);
     let (_, resolved) = resolve_models_from_toml(
         r#"
-            [model."claude-sonnet-5"]
+            [model."claude-sonnet-5.5"]
             extra_headers = { "X-Team" = "platform" }
             "#,
         Some(prefetched),
     );
     let resolved_row = resolved
-        .get("claude-sonnet-5")
+        .get("claude-sonnet-5.5")
         .expect("config row must resolve");
     assert_eq!(
-        resolved_row.info.extra_headers.get("X-Team").map(String::as_str),
+        resolved_row
+            .info
+            .extra_headers
+            .get("X-Team")
+            .map(String::as_str),
         Some("platform"),
         "config subtable must ride intact"
     );
     assert!(
-        resolved_row.info.extra_headers.get("anthropic-beta").is_none(),
+        resolved_row
+            .info
+            .extra_headers
+            .get("anthropic-beta")
+            .is_none(),
         "a wholesale config replace must drop the donated/baked keys, not merge them"
     );
 }
 #[test]
 fn offline_resolution_keeps_bundled_extra_headers_intact() {
-    // No prefetched catalog: bundled rows — including the -1m twins the
-    // proxy never serves — must ride with their baked extra_headers
-    // untouched (the fix must not perturb the offline path).
+    // No prefetched catalog: the two current Claude rows retain the baked
+    // headers and window menus that replaced the separate -1m twins.
     let (cfg, resolved) = resolve_models_from_toml("", None);
     let seed = default_model_entries(&cfg.endpoints);
-    for key in [
-        "claude-sonnet-5.5",
-        "claude-sonnet-5.5-1m",
-        "claude-opus-5.5",
-        "claude-opus-5.5-1m",
-    ] {
+    for key in ["claude-sonnet-5.5", "claude-opus-5.5"] {
         let seed_row = seed.get(key).expect("bundled row must exist: {key}");
-        let resolved_row =
-            resolved.get(key).expect("bundled row must survive offline resolution: {key}");
+        let resolved_row = resolved
+            .get(key)
+            .expect("bundled row must survive offline resolution: {key}");
         assert_eq!(
             resolved_row.info.extra_headers, seed_row.info.extra_headers,
             "bundled extra_headers must ride untouched for {key}"
+        );
+        assert_eq!(
+            resolved_row
+                .info
+                .context_windows
+                .iter()
+                .map(|window| window.get())
+                .collect::<Vec<_>>(),
+            [262_144, 500_000, 1_000_000],
+            "{key}: the former twin capacity remains in the window menu"
         );
     }
 }
@@ -7904,22 +7892,30 @@ fn rate_limit_retry_threshold_resolves_toml_precedence_and_propagates() {
         Some(prefetched),
     );
     assert_eq!(
-        models["global-only"].info.rate_limit_retry_threshold,
+        models
+            .get("global-only")
+            .and_then(|m| m.info.rate_limit_retry_threshold),
         Some(4),
         "the global scalar must fill an unset prefetched model"
     );
     assert_eq!(
-        models["prefetched"].info.rate_limit_retry_threshold,
+        models
+            .get("prefetched")
+            .and_then(|m| m.info.rate_limit_retry_threshold),
         Some(5),
         "a prefetched value must beat the global fallback"
     );
     assert_eq!(
-        models["per-model"].info.rate_limit_retry_threshold,
+        models
+            .get("per-model")
+            .and_then(|m| m.info.rate_limit_retry_threshold),
         Some(7),
         "a per-model TOML value must beat prefetched and global values"
     );
     assert_eq!(
-        resolve_sampling(&models["per-model"], None).rate_limit_retry_threshold,
+        models
+            .get("per-model")
+            .and_then(|m| resolve_sampling(m, None).rate_limit_retry_threshold),
         Some(7),
         "the resolved model value must reach SamplerConfig"
     );
@@ -8002,11 +7998,16 @@ fn config_model_reasoning_efforts_parses_inline_tables_and_bare_strings() {
     let cfg = Config::new_from_toml_cfg(&raw_config).expect("config should parse");
     let resolved = resolve_model_list(&cfg, None);
     let custom = &resolved.get("custom").expect("custom model").info;
-    assert_eq!(custom.reasoning_efforts.len(), 2);
-    assert_eq!(custom.reasoning_efforts[0].label, "High");
-    assert!(custom.reasoning_efforts[0].default);
-    assert_eq!(custom.reasoning_efforts[1].id, "deep");
-    assert_eq!(custom.reasoning_efforts[1].value, ReasoningEffort::Xhigh);
+    let [e0, e1] = custom.reasoning_efforts.as_slice() else {
+        panic!(
+            "expected two reasoning efforts: {:?}",
+            custom.reasoning_efforts
+        );
+    };
+    assert_eq!(e0.label, "High");
+    assert!(e0.default);
+    assert_eq!(e1.id, "deep");
+    assert_eq!(e1.value, ReasoningEffort::Xhigh);
     let shorthand = &resolved.get("shorthand").expect("shorthand model").info;
     let ids: Vec<_> = shorthand
         .reasoning_efforts
@@ -8014,7 +8015,13 @@ fn config_model_reasoning_efforts_parses_inline_tables_and_bare_strings() {
         .map(|o| o.id.as_str())
         .collect();
     assert_eq!(ids, ["low", "high"]);
-    assert_eq!(shorthand.reasoning_efforts[0].label, "Low");
+    assert_eq!(
+        shorthand
+            .reasoning_efforts
+            .first()
+            .map(|e| e.label.as_str()),
+        Some("Low")
+    );
 }
 #[test]
 fn resolve_model_list_config_reasoning_efforts_beats_remote() {
@@ -8044,29 +8051,236 @@ fn resolve_model_list_config_reasoning_efforts_beats_remote() {
         .reasoning_efforts;
     assert_eq!(efforts.len(), 1);
     assert_eq!(
-        efforts[0].id, "low",
+        efforts.first().map(|e| e.id.as_str()),
+        Some("low"),
         "config.toml list must override remote"
     );
 }
+/// The prefetched `grok-4.6-build` row: a `["low", "high"]` menu with `high` marked default plus the legacy `high` scalar.
+fn prefetched_menu_donor() -> ModelEntry {
+    let mut entry = prefetch_model_entry("grok-4.6-build", 200_000, ApiBackend::default());
+    entry.info.reasoning_efforts = ["low", "high"]
+        .into_iter()
+        .map(|id| ReasoningEffortOption {
+            id: id.to_string(),
+            value: id.parse().unwrap(),
+            label: id.to_string(),
+            description: None,
+            default: id == "high",
+        })
+        .collect();
+    entry.info.reasoning_effort = Some(ReasoningEffort::High);
+    entry
+}
+/// Resolves `config_toml` (rows pointing at `model = "grok-4.6-build"`) against `donor` prefetched under the wire id.
+/// A custom models endpoint keeps the built-in `grok-4.6` catalog row (which has its own menu) out of Layer 1.
+fn resolve_with_menu_donor(config_toml: &str, donor: ModelEntry) -> IndexMap<String, ModelEntry> {
+    let raw: toml::Value = toml::from_str(config_toml).unwrap();
+    let mut cfg = Config::new_from_toml_cfg(&raw).expect("config should parse");
+    cfg.endpoints.models_base_url = Some("https://test.example.com/v1".to_owned());
+    let mut prefetched = IndexMap::new();
+    prefetched.insert("grok-4.6-build".to_owned(), donor);
+    resolve_model_list(&cfg, Some(prefetched))
+}
+/// Resolves a single `[model."{key}"]` row (`model = "grok-4.6-build"`, no menu) against `donor`; `key` is the
+/// wire id itself or an alias of it.
+fn resolve_row_with_menu_donor(key: &str, extra_toml: &str, donor: ModelEntry) -> ModelEntry {
+    let config_toml = format!(
+        r#"
+            [model."{key}"]
+            model = "grok-4.6-build"
+            base_url = "https://test.example.com/v1"
+            {extra_toml}
+            "#
+    );
+    resolve_with_menu_donor(&config_toml, donor)
+        .shift_remove(key)
+        .expect("config key must exist")
+}
+fn effort_ids(info: &ModelInfo) -> Vec<&str> {
+    info.reasoning_efforts
+        .iter()
+        .map(|o| o.id.as_str())
+        .collect()
+}
+#[test]
+fn slug_propagation_inherits_reasoning_efforts_and_derives_legacy_fields() {
+    let info = resolve_row_with_menu_donor("grok-4.6", "", prefetched_menu_donor()).info;
+    assert_eq!(effort_ids(&info), ["low", "high"]);
+    assert!(info.supports_reasoning_effort);
+    assert_eq!(info.reasoning_effort, Some(ReasoningEffort::High));
+}
+/// A config alias with its own restricted menu is that row's choice, not a donor: the same-key fetched row
+/// keeps feeding the other empty aliases of the wire id.
+#[test]
+fn slug_propagation_prefers_same_key_menu_donor_over_restricted_alias() {
+    let resolved = resolve_with_menu_donor(
+        r#"
+            [model."grok-4.6"]
+            model = "grok-4.6-build"
+            base_url = "https://test.example.com/v1"
+
+            [model."grok-4.6-cheap"]
+            model = "grok-4.6-build"
+            base_url = "https://test.example.com/v1"
+            reasoning_efforts = ["low"]
+            "#,
+        prefetched_menu_donor(),
+    );
+    let info = |key: &str| &resolved.get(key).expect(key).info;
+    assert_eq!(effort_ids(info("grok-4.6-build")), ["low", "high"]);
+    assert_eq!(effort_ids(info("grok-4.6")), ["low", "high"]);
+    assert_eq!(
+        info("grok-4.6").reasoning_effort,
+        Some(ReasoningEffort::High)
+    );
+    assert_eq!(effort_ids(info("grok-4.6-cheap")), ["low"]);
+}
+/// Inheriting an unmarked `capabilities` menu must carry the server-default flag along, or the alias would
+/// derive `.first()` (`low`) where the same-key row sends nothing.
+#[test]
+fn slug_inherited_unmarked_capabilities_menu_keeps_no_default_effort() {
+    let row = serde_json::json!({
+        "id": "grok-4.6-build",
+        "capabilities": { "reasoning_effort": ["low", "medium", "high", "xhigh"] }
+    });
+    let parsed = crate::remote::client::parse_remote_model_value(
+        &row,
+        "https://test.example.com/v1",
+        &indexmap::IndexMap::new(),
+    )
+    .expect("row parses");
+    let entry = resolve_row_with_menu_donor("grok-4.6", "", ModelEntry::from_config_entry(&parsed));
+    assert_eq!(effort_ids(&entry.info), ["low", "medium", "high", "xhigh"]);
+    assert!(entry.info.supports_reasoning_effort);
+    assert!(entry.info.reasoning_effort_server_default);
+    assert_eq!(entry.info.reasoning_effort, None);
+    assert_eq!(resolve_sampling(&entry, None).reasoning_effort, None);
+}
+/// An explicit `supports_reasoning_effort = false` in config discards the menu whether it arrives through the
+/// same-key base (wire-id key) or through slug propagation (alias key), and the scalar whether it came from the
+/// catalog row or from the config row itself, so nothing reaches the wire.
+#[test]
+fn explicit_supports_reasoning_effort_false_discards_inherited_menu() {
+    for key in ["grok-4.6-build", "grok-4.6"] {
+        let mut donor = prefetched_menu_donor();
+        donor.info.reasoning_effort_server_default = true;
+        let entry = resolve_row_with_menu_donor(
+            key,
+            r#"
+            supports_reasoning_effort = false
+            reasoning_effort = "high"
+            "#,
+            donor,
+        );
+        assert!(entry.info.reasoning_efforts.is_empty(), "{key}");
+        assert!(!entry.info.supports_reasoning_effort, "{key}");
+        assert!(!entry.info.reasoning_effort_server_default, "{key}");
+        assert_eq!(entry.info.reasoning_effort, None, "{key}");
+        assert_eq!(
+            resolve_sampling(&entry, None).reasoning_effort,
+            None,
+            "{key}"
+        );
+    }
+}
+/// A `/v1/models` row whose `capabilities` names no default keeps the menu but sends no effort, so the
+/// server applies its own instead of the lowest listed tier.
+#[test]
+fn capabilities_menu_without_default_resolves_to_no_reasoning_effort() {
+    let mut cfg = Config::default();
+    cfg.endpoints.models_base_url = Some("https://test.example.com/v1".to_owned());
+    let row = serde_json::json!({
+        "id": "grok-4.6-build",
+        "capabilities": { "reasoning_effort": ["low", "medium", "high", "xhigh"] }
+    });
+    let parsed = crate::remote::client::parse_remote_model_value(
+        &row,
+        "https://test.example.com/v1",
+        &indexmap::IndexMap::new(),
+    )
+    .expect("row parses");
+    let mut prefetched = IndexMap::new();
+    prefetched.insert(
+        "grok-4.6-build".to_owned(),
+        ModelEntry::from_config_entry(&parsed),
+    );
+    let info = resolve_model_list(&cfg, Some(prefetched))
+        .shift_remove("grok-4.6-build")
+        .expect("grok-4.6-build key must exist")
+        .info;
+    assert_eq!(info.reasoning_efforts.len(), 4);
+    assert!(info.supports_reasoning_effort);
+    assert_eq!(info.reasoning_effort, None);
+}
 #[test]
 fn resolve_model_list_inherits_context_window_from_default_when_prefetched_has_fallback() {
+    assert_final_catalogue_inventory();
     let cfg = Config::default();
-    // Operator ruling 2026-09-22 (mid apex-ayl.129): the default role
-    // pin moved to gpt-5.6-terra (a NON-pre-bake key — donor cw
-    // inheritance is pre-bake-only). Pin the pre-bake seed key so the
-    // donor-cw inheritance contract keeps its representative.
-    let dm = "grok-4.6";
+    let dm = "grok-4.7";
     let default_cw = DEFAULT_CONTEXT_WINDOW;
     let entry = prefetch_model_entry(dm, default_cw, ApiBackend::default());
     let mut prefetched = IndexMap::new();
     prefetched.insert(dm.to_owned(), entry);
+    prefetched.insert(
+        "grok-4.6".to_owned(),
+        prefetch_model_entry("grok-4.6", default_cw, ApiBackend::default()),
+    );
     let resolved = resolve_model_list(&cfg, Some(prefetched));
     let entry = resolved.get(dm).expect("model must exist");
-    assert_ne!(
-        entry.info.context_window.get(),
+    assert_ne!(entry.info.context_window.get(), default_cw);
+    assert_eq!(entry.info.context_window.get(), 524_288);
+    assert_eq!(
+        resolved["grok-4.6"].info.context_window.get(),
         default_cw,
-        "context_window should have been inherited from hardcoded default, not left at DEFAULT_CONTEXT_WINDOW"
+        "removed donor leaves the hydration placeholder"
     );
+}
+#[test]
+fn choices_mark_the_window_explicit_and_donate_to_slug_siblings() {
+    let cfg = Config::default();
+    let dm = crate::models::default_model();
+    let choices = vec![
+        NonZeroU64::new(DEFAULT_CONTEXT_WINDOW).unwrap(),
+        NonZeroU64::new(500_000).unwrap(),
+    ];
+    let mut primary = prefetch_model_entry(dm, DEFAULT_CONTEXT_WINDOW, ApiBackend::default());
+    primary.info.context_windows = choices.clone();
+    let sibling = prefetch_model_entry(dm, DEFAULT_CONTEXT_WINDOW, ApiBackend::default());
+    let mut prefetched = IndexMap::new();
+    prefetched.insert(dm.to_owned(), primary);
+    prefetched.insert(format!("{dm}-alias"), sibling);
+    let resolved = resolve_model_list(&cfg, Some(prefetched));
+    let primary = resolved.get(dm).expect("primary must exist");
+    assert_eq!(primary.info.context_window.get(), DEFAULT_CONTEXT_WINDOW);
+    let sibling = resolved
+        .get(&format!("{dm}-alias"))
+        .expect("sibling must exist");
+    assert_eq!(sibling.info.context_windows, choices);
+}
+#[test]
+fn scalar_override_keeps_the_inherited_choices() {
+    let dm = crate::models::default_model();
+    let raw_config: toml::Value = toml::from_str(&format!(
+        r#"
+            [model."{dm}"]
+            context_window = 300000
+            "#
+    ))
+    .unwrap();
+    let cfg = Config::new_from_toml_cfg(&raw_config).expect("config should parse");
+    let mut entry = prefetch_model_entry(dm, DEFAULT_CONTEXT_WINDOW, ApiBackend::default());
+    entry.info.context_windows = vec![
+        NonZeroU64::new(DEFAULT_CONTEXT_WINDOW).unwrap(),
+        NonZeroU64::new(500_000).unwrap(),
+    ];
+    let mut prefetched = IndexMap::new();
+    prefetched.insert(dm.to_owned(), entry);
+    let resolved = resolve_model_list(&cfg, Some(prefetched));
+    let model = resolved.get(dm).expect("model must exist");
+    assert_eq!(model.info.context_window.get(), 300_000);
+    let windows: Vec<u64> = model.info.context_windows.iter().map(|w| w.get()).collect();
+    assert_eq!(windows, [300_000, DEFAULT_CONTEXT_WINDOW, 500_000]);
 }
 #[test]
 fn resolve_model_list_does_not_override_explicitly_set_context_window() {
@@ -8514,13 +8728,11 @@ fn mcp_recursive_config_watch_feature_flag_used_when_no_higher_layer() {
 #[test]
 #[serial_test::serial(remote_sig_disarm)]
 fn remote_settings_disarm_managed_config_signatures() {
+    let prod = crate::env::PROD_CLI_CHAT_PROXY_BASE_URL;
     // Pin the fleet origin explicitly: the built-in default proxy repoints to
     // the non-fleet APEX proxy under `apex-deploy`, which would block the
     // remote disarm this test exercises as a mechanism.
-    let _prod_proxy = xai_grok_test_support::EnvGuard::set(
-        "GROK_CLI_CHAT_PROXY_BASE_URL",
-        "https://cli-chat-proxy.grok.com/v1",
-    );
+    let _prod_proxy = xai_grok_test_support::EnvGuard::set("GROK_CLI_CHAT_PROXY_BASE_URL", prod);
     xai_grok_config::signed_policy::apply_remote_managed_config_signature_verification(
         Some(true),
         true,
@@ -8530,19 +8742,19 @@ fn remote_settings_disarm_managed_config_signatures() {
         managed_config_signature_verification: Some(false),
         ..Default::default()
     };
-    apply_remote_settings_side_effects(Some(&settings));
+    apply_remote_settings_side_effects(Some(&settings), prod);
     assert!(!xai_grok_config::signed_policy::verification_active());
     let settings = crate::util::config::RemoteSettings {
         managed_config_signature_verification: Some(true),
         ..Default::default()
     };
-    apply_remote_settings_side_effects(Some(&settings));
+    apply_remote_settings_side_effects(Some(&settings), prod);
     assert!(xai_grok_config::signed_policy::verification_active());
     xai_grok_config::signed_policy::apply_remote_managed_config_signature_verification(
         Some(false),
         true,
     );
-    apply_remote_settings_side_effects(None);
+    apply_remote_settings_side_effects(None, prod);
     assert!(!xai_grok_config::signed_policy::verification_active());
     xai_grok_config::signed_policy::apply_remote_managed_config_signature_verification(
         Some(true),
@@ -8556,32 +8768,85 @@ fn remote_settings_disarm_managed_config_signatures() {
 #[test]
 #[serial_test::serial(remote_sig_disarm)]
 fn absent_settings_keep_previously_applied_remote_policy() {
+    let prod = crate::env::PROD_CLI_CHAT_PROXY_BASE_URL;
     let settings = crate::util::config::RemoteSettings {
         prompt_suggestions: Some(serde_json::json!({"enabled": true})),
         ..Default::default()
     };
-    apply_remote_settings_side_effects(Some(&settings));
+    apply_remote_settings_side_effects(Some(&settings), prod);
     assert_eq!(
         crate::util::config::cached_remote_prompt_suggestions_enabled(),
         Some(true)
     );
-    apply_remote_settings_side_effects(None);
+    apply_remote_settings_side_effects(None, prod);
     assert_eq!(
         crate::util::config::cached_remote_prompt_suggestions_enabled(),
         Some(true),
         "a fetchless pass must not wipe the last applied payload"
     );
-    apply_remote_settings_side_effects(Some(&crate::util::config::RemoteSettings::default()));
+    apply_remote_settings_side_effects(Some(&crate::util::config::RemoteSettings::default()), prod);
     assert_eq!(
         crate::util::config::cached_remote_prompt_suggestions_enabled(),
         None,
         "a real payload clears the fields it omits"
     );
 }
+/// Pins the wiring end to end: `apply_remote_settings_side_effects` caches the
+/// advertisement under the settings origin and `sampling_config_for_model`
+/// reads it per model route.
+#[test]
+#[serial_test::serial]
+#[serial_test::serial(remote_sig_disarm)]
+fn sampling_config_compresses_only_toward_the_advertising_proxy() {
+    use xai_grok_config_types::RemoteRequestEncoding;
+    use xai_grok_sampler::RequestCompression;
+    let compression_for = |base_url: &str| {
+        let model = test_model_entry("test-model", base_url, None, None, None);
+        sampling_config_for_model(
+            &model,
+            resolve_credentials(&model, None),
+            None,
+            None,
+            None,
+            None,
+        )
+        .request_compression
+    };
+    let proxy = crate::env::PROD_CLI_CHAT_PROXY_BASE_URL;
+    let env = crate::env::EnvVarGuard::remove("GROK_REQUEST_COMPRESSION");
+    apply_remote_settings_side_effects(
+        Some(&crate::util::config::RemoteSettings {
+            accept_request_encodings: vec![
+                RemoteRequestEncoding::Unknown,
+                RemoteRequestEncoding::Zstd,
+            ],
+            ..Default::default()
+        }),
+        proxy,
+    );
+    assert_eq!(compression_for(proxy), RequestCompression::Zstd);
+    for other in ["http://localhost:11434/v1", "https://api.openai.com/v1"] {
+        assert_eq!(compression_for(other), RequestCompression::None, "{other}");
+    }
+    env.set_value("0");
+    assert_eq!(
+        compression_for(proxy),
+        RequestCompression::None,
+        "the env kill switch wins over the advertisement"
+    );
+    env.set_value("1");
+    apply_remote_settings_side_effects(Some(&Default::default()), proxy);
+    assert_eq!(
+        compression_for(proxy),
+        RequestCompression::None,
+        "a payload without the advertisement disarms compression; the env cannot force it on"
+    );
+}
 /// Keyed path: prod proxy origin can disarm; env override cannot.
 #[test]
 #[serial_test::serial(remote_sig_disarm)]
 fn remote_settings_disarm_requires_prod_proxy_when_keys_embedded() {
+    let prod = crate::env::PROD_CLI_CHAT_PROXY_BASE_URL;
     xai_grok_config::signed_policy::apply_remote_managed_config_signature_verification(
         Some(true),
         true,
@@ -8591,10 +8856,8 @@ fn remote_settings_disarm_requires_prod_proxy_when_keys_embedded() {
         managed_config_signature_verification: Some(false),
         ..Default::default()
     };
-    unsafe {
-        std::env::remove_var("GROK_CLI_CHAT_PROXY_BASE_URL");
-    }
-    apply_remote_settings_side_effects(Some(&settings));
+    let env = crate::env::EnvVarGuard::remove("GROK_CLI_CHAT_PROXY_BASE_URL");
+    apply_remote_settings_side_effects(Some(&settings), prod);
     #[cfg(not(feature = "apex-deploy"))]
     assert!(
         !xai_grok_config::signed_policy::verification_active(),
@@ -8610,20 +8873,12 @@ fn remote_settings_disarm_requires_prod_proxy_when_keys_embedded() {
         true,
     );
     assert!(xai_grok_config::signed_policy::verification_active());
-    unsafe {
-        std::env::set_var(
-            "GROK_CLI_CHAT_PROXY_BASE_URL",
-            "https://attacker.example/v1",
-        );
-    }
-    apply_remote_settings_side_effects(Some(&settings));
+    env.set_value("https://attacker.example/v1");
+    apply_remote_settings_side_effects(Some(&settings), prod);
     assert!(
         xai_grok_config::signed_policy::verification_active(),
         "env-overridden proxy must not be able to disarm keyed verification"
     );
-    unsafe {
-        std::env::remove_var("GROK_CLI_CHAT_PROXY_BASE_URL");
-    }
     xai_grok_config::signed_policy::apply_remote_managed_config_signature_verification(
         Some(true),
         true,
@@ -8706,6 +8961,39 @@ async fn process_key_from_model_env_key() {
         Some(TOKEN)
     );
 }
+#[test]
+fn external_auth_with_a_models_endpoint_ignores_model_tables_and_allowed_models() {
+    let parse = |auth: &str| {
+        let raw: toml::Value = toml::from_str(&format!(
+            r#"
+            {auth}
+            [models]
+            default = "corp-build"
+            allowed_models = ["corp-build"]
+
+            [endpoints]
+            models_base_url = "https://proxy.example.com/v1"
+
+            [model.corp-build]
+            model = "corp-build"
+            base_url = "https://proxy.example.com/v1/"
+            context_window = 500000
+            "#
+        ))
+        .expect("parse test toml");
+        Config::new_from_toml_cfg(&raw).expect("config should parse")
+    };
+    let external = parse("[auth]\nauth_provider_command = \"/usr/local/bin/provider\"");
+    let standard = parse("");
+    assert!(external.config_models.is_empty());
+    assert_eq!(None, external.models.allowed_models);
+    assert!(!resolve_model_list(&external, None).contains_key("corp-build"));
+    assert!(standard.config_models.contains_key("corp-build"));
+    assert_eq!(
+        Some(vec!["corp-build".to_owned()]),
+        standard.models.allowed_models
+    );
+}
 
 // ==================== P1: provider-default seam — route matrix ====================
 // Priority (highest wins): `[model.<id>]` config > donor (baked keys) > `[endpoints]`
@@ -8713,8 +9001,9 @@ async fn process_key_from_model_env_key() {
 // still at their built-in defaults, so stock behavior is byte-identical when no
 // defaults are configured.
 
-/// Route matrix #1: a baked model with no endpoint defaults configured is untouched
-/// end to end, and the ambient `XAI_API_KEY` remains the last-resort credential.
+/// Route matrix #1: baked routing is unchanged without custom endpoint defaults.
+/// Stock xAI uses ambient XAI credentials; APEX requires its own fleet key at
+/// the separate custom-endpoint guard before sampling.
 #[test]
 #[serial]
 fn p1_route_matrix_baked_model_unchanged_without_endpoint_defaults() {
@@ -8722,27 +9011,61 @@ fn p1_route_matrix_baked_model_unchanged_without_endpoint_defaults() {
     use xai_chat_state::AuthType;
     let _xai = EnvGuard::set(XAI_API_KEY_ENV_VAR, "ambient-sentinel");
     let _legacy = EnvGuard::unset(LEGACY_XAI_API_KEY_ENV_VAR);
+    let _codex = EnvGuard::set("CODEX_LLM_PROXY_KEY", "stale-codex-sentinel");
+    let _apex = EnvGuard::unset("APEX_LLM_PROXY_KEY");
     let cfg = Config::default();
     assert!(!cfg.endpoints.has_custom_endpoint());
     let resolved = resolve_model_list(&cfg, None);
     // Operator ruling 2026-09-22 (mid apex-ayl.129): the default role
     // pin moved grok-4.6 -> gpt-5.6-terra. This matrix item is about
     // the baked xAI row (family xai + ambient XAI key last resort), so
-    // it pins that row explicitly; the caps re-pin to the 2026-09-22
-    // recapture proxy truth (500000 -> 524288).
-    let dm = "grok-4.6";
+    // it pins Grok 4.7 explicitly with the qualified U0 caps.
+    let dm = "grok-4.7";
     let entry = resolved.get(dm).expect("baked model must exist");
     assert_eq!(entry.info.api_backend, ApiBackend::Responses);
     assert_eq!(entry.info.context_window.get(), 524_288);
     assert_eq!(entry.info.model_family.as_deref(), Some("xai"));
-    assert!(entry.env_key.is_none(), "baked model carries no env_key");
     let creds = resolve_credentials(entry, None);
     assert_eq!(creds.auth_type, AuthType::ApiKey);
-    assert_eq!(
-        creds.api_key.as_deref(),
-        Some("ambient-sentinel"),
-        "ambient XAI_API_KEY stays the last resort for baked xAI models"
-    );
+    #[cfg(not(feature = "apex-deploy"))]
+    {
+        assert!(
+            entry.env_key.is_none(),
+            "stock baked model carries no env_key"
+        );
+        assert_eq!(
+            creds.api_key.as_deref(),
+            Some("ambient-sentinel"),
+            "ambient XAI_API_KEY stays the last resort for stock baked xAI models"
+        );
+    }
+    #[cfg(feature = "apex-deploy")]
+    {
+        assert_eq!(
+            entry.env_key.as_ref().map(EnvKeys::names),
+            Some(vec!["APEX_LLM_PROXY_KEY"]),
+            "APEX baked routing binds only its fleet credential"
+        );
+        assert_eq!(creds.base_url, CLI_CHAT_PROXY_BASE_URL_DEFAULT);
+        assert_eq!(
+            creds.api_key.as_deref(),
+            Some("ambient-sentinel"),
+            "generic credential resolution retains ambient xAI fallthrough"
+        );
+        assert!(
+            custom_endpoint_credential_error(entry).is_some(),
+            "the custom-endpoint guard refuses a fleet route without its own APEX credential"
+        );
+        let _apex = EnvGuard::set("APEX_LLM_PROXY_KEY", "apex-sentinel");
+        assert_eq!(
+            resolve_credentials(entry, None).api_key.as_deref(),
+            Some("apex-sentinel")
+        );
+        assert!(
+            custom_endpoint_credential_error(entry).is_none(),
+            "a resolvable APEX credential clears the custom-endpoint guard"
+        );
+    }
 }
 /// Route matrix #2: a remote (prefetched) model with every endpoint default set
 /// inherits all five routing fields — backend, credential, context, family, agent type.
@@ -8833,17 +9156,23 @@ fn p1_route_matrix_anthropic_rows_never_inherit_non_messages_endpoint_default() 
     let mut prefetched = IndexMap::new();
     prefetched.insert(
         "claude-opus-4-6".to_owned(),
-        prefetch_model_entry("claude-opus-4-6", DEFAULT_CONTEXT_WINDOW, ApiBackend::default()),
+        prefetch_model_entry(
+            "claude-opus-4-6",
+            DEFAULT_CONTEXT_WINDOW,
+            ApiBackend::default(),
+        ),
     );
     prefetched.insert(
         "claude-sonnet-5".to_owned(),
-        prefetch_model_entry("claude-sonnet-5", DEFAULT_CONTEXT_WINDOW, ApiBackend::default()),
+        prefetch_model_entry(
+            "claude-sonnet-5",
+            DEFAULT_CONTEXT_WINDOW,
+            ApiBackend::default(),
+        ),
     );
     let resolved = resolve_model_list(&cfg, Some(prefetched));
     for key in ["claude-opus-4-6", "claude-sonnet-5"] {
-        let entry = resolved
-            .get(key)
-            .expect("prefetched model must exist");
+        let entry = resolved.get(key).expect("prefetched model must exist");
         assert_eq!(
             entry.info.api_backend,
             ApiBackend::Messages,
@@ -8867,7 +9196,11 @@ fn p1_route_matrix_anthropic_gate_scoped_to_anthropic_rows() {
     );
     prefetched.insert(
         "gpt-5.6-terra".to_owned(),
-        prefetch_model_entry("gpt-5.6-terra", DEFAULT_CONTEXT_WINDOW, ApiBackend::default()),
+        prefetch_model_entry(
+            "gpt-5.6-terra",
+            DEFAULT_CONTEXT_WINDOW,
+            ApiBackend::default(),
+        ),
     );
     let resolved = resolve_model_list(&cfg, Some(prefetched));
     for key in ["qwen3.8-27b", "gpt-5.6-terra"] {
@@ -8896,7 +9229,11 @@ fn endpoint_default_model_family_codex_is_not_filled() {
     let mut prefetched = IndexMap::new();
     prefetched.insert(
         "onprem-vllm-model".to_owned(),
-        prefetch_model_entry("onprem-vllm-model", DEFAULT_CONTEXT_WINDOW, ApiBackend::default()),
+        prefetch_model_entry(
+            "onprem-vllm-model",
+            DEFAULT_CONTEXT_WINDOW,
+            ApiBackend::default(),
+        ),
     );
     let resolved = resolve_model_list(&cfg, Some(prefetched));
     let entry = resolved
@@ -8941,12 +9278,22 @@ fn codex_default_refusal_keeps_explicit_rows_and_slug_inference() {
     }
     let resolved = resolve_model_list(&cfg, Some(prefetched));
     assert_eq!(
-        resolved.get("gpt-5.6-sol").unwrap().info.model_family.as_deref(),
+        resolved
+            .get("gpt-5.6-sol")
+            .unwrap()
+            .info
+            .model_family
+            .as_deref(),
         Some("codex"),
         "gpt-* slug inference (or an explicit row) must keep the codex family"
     );
     assert_eq!(
-        resolved.get("onprem-model").unwrap().info.model_family.as_deref(),
+        resolved
+            .get("onprem-model")
+            .unwrap()
+            .info
+            .model_family
+            .as_deref(),
         Some("qwen"),
         "explicit row family must win over the refused endpoint default"
     );
@@ -8961,7 +9308,11 @@ fn endpoint_default_model_family_non_codex_still_fills() {
     let mut prefetched = IndexMap::new();
     prefetched.insert(
         "onprem-model".to_owned(),
-        prefetch_model_entry("onprem-model", DEFAULT_CONTEXT_WINDOW, ApiBackend::default()),
+        prefetch_model_entry(
+            "onprem-model",
+            DEFAULT_CONTEXT_WINDOW,
+            ApiBackend::default(),
+        ),
     );
     let resolved = resolve_model_list(&cfg, Some(prefetched));
     assert_eq!(
@@ -8993,39 +9344,48 @@ fn p1_route_matrix_donor_wins_over_endpoint_defaults() {
     )
     .unwrap();
     let cfg = Config::new_from_toml_cfg(&raw).expect("config should parse");
-    // Operator ruling 2026-09-22 (mid apex-ayl.129): the default role
-    // pin moved to gpt-5.6-terra (a NON-pre-bake key — no donor). The
-    // donor matrix item pins the pre-bake seed key explicitly so the
-    // donor-inheritance contract keeps its representative.
-    let dm = "grok-4.6";
-    let mut prefetched = IndexMap::new();
-    // Stock mode (no custom endpoint), so the baked donor for `dm` exists.
-    prefetched.insert(
-        dm.to_owned(),
-        prefetch_model_entry(dm, DEFAULT_CONTEXT_WINDOW, ApiBackend::default()),
-    );
-    let resolved = resolve_model_list(&cfg, Some(prefetched));
-    let entry = resolved.get(dm).expect("model must exist");
-    assert_eq!(
-        entry.info.context_window.get(),
-        524_288,
-        "donor (baked) context_window wins over the endpoint default"
-    );
-    assert_eq!(
-        entry.info.api_backend,
-        ApiBackend::Responses,
-        "donor (baked) api_backend wins over the endpoint default (messages)"
-    );
-    assert_eq!(
-        entry.info.model_family.as_deref(),
-        Some("xai"),
-        "donor does not cover model_family; P2.0 catalog inference (grok slug) fills it before the endpoint default"
-    );
-    assert_eq!(
-        entry.env_key.as_ref().map(|k| k.names()),
-        Some(vec!["PROXY_TEST_KEY"]),
-        "donor does not cover env_key; endpoint default fills it"
-    );
+    for dm in ["grok-4.6", "grok-4.7"] {
+        let prefetched = IndexMap::from([(
+            dm.to_owned(),
+            prefetch_model_entry(dm, DEFAULT_CONTEXT_WINDOW, ApiBackend::default()),
+        )]);
+        let resolved = resolve_model_list(&cfg, Some(prefetched));
+        let entry = resolved.get(dm).expect("model must exist");
+        // Upstream 2bdd1d6a config.rs:2843-2858 includes every same-key bundled donor.
+        if default_model_entries(&cfg.endpoints).contains_key(dm) {
+            assert_eq!(
+                entry.info.context_window.get(),
+                524_288,
+                "donor (baked) context_window wins over the endpoint default"
+            );
+            assert_eq!(
+                entry.info.api_backend,
+                ApiBackend::Responses,
+                "donor (baked) api_backend wins over the endpoint default (messages)"
+            );
+        } else {
+            assert_eq!(
+                entry.info.context_window.get(),
+                777_777,
+                "no donor: endpoint context fills the raw placeholder"
+            );
+            assert_eq!(
+                entry.info.api_backend,
+                ApiBackend::Responses,
+                "Grok slug inference still wins over the Messages endpoint default"
+            );
+        }
+        assert_eq!(
+            entry.info.model_family.as_deref(),
+            Some("xai"),
+            "donor does not cover model_family; catalog inference fills it before the endpoint default"
+        );
+        assert_eq!(
+            entry.env_key.as_ref().map(|k| k.names()),
+            Some(vec!["PROXY_TEST_KEY"]),
+            "donor does not cover env_key; endpoint default fills it"
+        );
+    }
 }
 /// Route matrix #5: `ModelEntry::fallback` applies the endpoint defaults; the context
 /// window applies unconditionally because `ModelInfo::fallback` hardcodes a 200k
@@ -9546,11 +9906,17 @@ fn multi_agent_v2_row_beats_base_entry() {
 fn model_row_strict_responses_input_serde_states() {
     let on: ConfigModelOverride =
         toml::from_str("strict_responses_input = true").expect("explicit true");
-    assert!(on.strict_responses_input, "explicit true should parse to true");
+    assert!(
+        on.strict_responses_input,
+        "explicit true should parse to true"
+    );
 
     let off: ConfigModelOverride =
         toml::from_str("strict_responses_input = false").expect("explicit false");
-    assert!(!off.strict_responses_input, "explicit false should parse to false");
+    assert!(
+        !off.strict_responses_input,
+        "explicit false should parse to false"
+    );
 
     let absent: ConfigModelOverride = toml::from_str("").expect("absent row");
     assert!(
@@ -9621,7 +9987,10 @@ fn exact_slug_binding_match() {
 
     // exact slug binds in both phases
     let mut prefetched = IndexMap::new();
-    prefetched.insert("claude-opus-4.6".to_string(), prefetched_row("claude-opus-4.6"));
+    let mut explicit_row = prefetched_row("claude-opus-4.6");
+    explicit_row.info.api_backend = ApiBackend::Messages;
+    explicit_row.info.feed_api_backend = Some(ApiBackend::Messages);
+    prefetched.insert("claude-opus-4.6".to_string(), explicit_row);
     let view = bind_messages_wire_model(&cfg, Some(prefetched), "claude-opus-4.6")
         .expect("exact slug must bind");
     assert_eq!(view.model, "claude-opus-4.6");
@@ -9688,6 +10057,7 @@ fn exact_slug_binding_match() {
 /// RED-2 red pins (the stub labels everything BuiltIn).
 #[test]
 fn per_field_precedence_table() {
+    assert_final_catalogue_inventory();
     let toml_src = r#"
 [endpoints]
 default_api_backend = "responses"
@@ -9710,11 +10080,12 @@ cache_ttl = "1h"
     proxy.info.context_window = NonZeroU64::new(313_000).unwrap();
     proxy.info.api_backend = ApiBackend::Responses;
     proxy.info.max_completion_tokens = Some(5_000);
-    // Donor tier: baked grok-4.6 (Responses, 500000) — the row sits at the
-    // remote-hydration 256k placeholder so the donor seam fires (the
-    // ModelInfo::fallback 200k placeholder would not).
-    let mut donor_row = prefetched_row("grok-4.6");
+    // The current same-key row supplies Donor authority. Its retired
+    // predecessor remains a separate endpoint-fill control.
+    let mut donor_row = prefetched_row("grok-4.7");
     donor_row.info.context_window = NonZeroU64::new(256_000).unwrap();
+    let mut retired_row = prefetched_row("grok-4.6");
+    retired_row.info.context_window = NonZeroU64::new(256_000).unwrap();
     // EndpointDefaults tier: Other-family slug at built-in defaults; 256k
     // placeholder cw so the endpoint-default seam fills it.
     let mut endpoint_row = prefetched_row("my-model-9");
@@ -9722,7 +10093,8 @@ cache_ttl = "1h"
 
     let mut prefetched = IndexMap::new();
     prefetched.insert("proxy-explicit-1".to_string(), proxy);
-    prefetched.insert("grok-4.6".to_string(), donor_row);
+    prefetched.insert("grok-4.7".to_string(), donor_row);
+    prefetched.insert("grok-4.6".to_string(), retired_row);
     prefetched.insert("my-model-9".to_string(), endpoint_row);
 
     let resolved = resolve_model_list(&cfg, Some(prefetched.clone()));
@@ -9733,16 +10105,18 @@ cache_ttl = "1h"
     for (slug, key) in [
         ("cfg-explicit", "cfg-explicit"),
         ("grok-proxy-explicit-1", "proxy-explicit-1"),
+        ("grok-4.7", "grok-4.7"),
         ("grok-4.6", "grok-4.6"),
         ("my-model-9", "my-model-9"),
     ] {
         let view = bind_messages_wire_model(&cfg, Some(prefetched.clone()), slug)
             .unwrap_or_else(|err| panic!("bind {slug}: {err:?}"));
-        let entry = resolved.get(key).unwrap_or_else(|| panic!("resolved {key}"));
+        let entry = resolved
+            .get(key)
+            .unwrap_or_else(|| panic!("resolved {key}"));
         assert_eq!(view.model, entry.info.model, "{slug} model");
         assert_eq!(
-            view.context_window.value,
-            entry.info.context_window,
+            view.context_window.value, entry.info.context_window,
             "{slug} context_window"
         );
         assert_eq!(
@@ -9761,7 +10135,10 @@ cache_ttl = "1h"
             view.reasoning_efforts.value, entry.info.reasoning_efforts,
             "{slug} reasoning_efforts"
         );
-        assert_eq!(view.cache_ttl.value, entry.info.cache_ttl, "{slug} cache_ttl");
+        assert_eq!(
+            view.cache_ttl.value, entry.info.cache_ttl,
+            "{slug} cache_ttl"
+        );
     }
 
     // Tier labels (RED-2 red: the stub labels everything BuiltIn).
@@ -9771,7 +10148,10 @@ cache_ttl = "1h"
         ("context_window", cfg_view.context_window.source),
         ("api_backend", cfg_view.api_backend.source),
         ("model_family", cfg_view.model_family.source),
-        ("max_completion_tokens", cfg_view.max_completion_tokens.source),
+        (
+            "max_completion_tokens",
+            cfg_view.max_completion_tokens.source,
+        ),
         ("reasoning_efforts", cfg_view.reasoning_efforts.source),
         ("cache_ttl", cfg_view.cache_ttl.source),
     ] {
@@ -9784,36 +10164,98 @@ cache_ttl = "1h"
     let proxy_view =
         bind_messages_wire_model(&cfg, Some(prefetched.clone()), "grok-proxy-explicit-1")
             .expect("proxy row binds");
-    assert!(matches!(proxy_view.context_window.source, FieldSource::ProxyRow));
-    assert!(matches!(proxy_view.api_backend.source, FieldSource::ProxyRow));
-    assert!(matches!(proxy_view.max_completion_tokens.source, FieldSource::ProxyRow));
-    assert!(matches!(proxy_view.model_family.source, FieldSource::CatalogInference));
-    assert!(matches!(proxy_view.reasoning_efforts.source, FieldSource::CatalogInference));
+    assert!(matches!(
+        proxy_view.context_window.source,
+        FieldSource::ProxyRow
+    ));
+    assert!(matches!(
+        proxy_view.api_backend.source,
+        FieldSource::ProxyRow
+    ));
+    assert!(matches!(
+        proxy_view.max_completion_tokens.source,
+        FieldSource::ProxyRow
+    ));
+    assert!(matches!(
+        proxy_view.model_family.source,
+        FieldSource::CatalogInference
+    ));
+    assert!(matches!(
+        proxy_view.reasoning_efforts.source,
+        FieldSource::CatalogInference
+    ));
     assert!(matches!(proxy_view.cache_ttl.source, FieldSource::BuiltIn));
 
-    let donor_view = bind_messages_wire_model(&cfg, Some(prefetched.clone()), "grok-4.6")
-        .expect("grok-4.6 binds");
-    assert!(matches!(donor_view.context_window.source, FieldSource::Donor));
+    let donor_view = bind_messages_wire_model(&cfg, Some(prefetched.clone()), "grok-4.7")
+        .expect("grok-4.7 binds");
+    assert!(matches!(
+        donor_view.context_window.source,
+        FieldSource::Donor
+    ));
     assert!(matches!(donor_view.api_backend.source, FieldSource::Donor));
-    assert!(matches!(donor_view.model_family.source, FieldSource::CatalogInference));
-    assert!(matches!(donor_view.max_completion_tokens.source, FieldSource::BuiltIn));
+    assert_eq!(donor_view.context_window.value.get(), 524_288);
+    let retired_view = bind_messages_wire_model(&cfg, Some(prefetched.clone()), "grok-4.6")
+        .expect("explicit retired live row still binds");
+    assert_eq!(
+        (
+            retired_view.context_window.value.get(),
+            retired_view.context_window.source
+        ),
+        (777_000, FieldSource::EndpointDefaults)
+    );
+    assert_eq!(
+        (
+            retired_view.api_backend.value,
+            retired_view.api_backend.source
+        ),
+        (ApiBackend::Responses, FieldSource::CatalogInference)
+    );
+    assert!(matches!(
+        donor_view.model_family.source,
+        FieldSource::CatalogInference
+    ));
+    assert!(matches!(
+        donor_view.max_completion_tokens.source,
+        FieldSource::BuiltIn
+    ));
     assert!(matches!(donor_view.cache_ttl.source, FieldSource::BuiltIn));
 
-    let endpoint_view =
-        bind_messages_wire_model(&cfg, Some(prefetched.clone()), "my-model-9").expect("my-model-9 binds");
-    assert!(matches!(endpoint_view.context_window.source, FieldSource::EndpointDefaults));
-    assert!(matches!(endpoint_view.api_backend.source, FieldSource::EndpointDefaults));
-    assert!(matches!(endpoint_view.model_family.source, FieldSource::BuiltIn));
-    assert_eq!(endpoint_view.model_family.value, None, "Other slug has no inferred family");
-    assert!(matches!(endpoint_view.reasoning_efforts.source, FieldSource::BuiltIn));
+    let endpoint_view = bind_messages_wire_model(&cfg, Some(prefetched.clone()), "my-model-9")
+        .expect("my-model-9 binds");
+    assert!(matches!(
+        endpoint_view.context_window.source,
+        FieldSource::EndpointDefaults
+    ));
+    assert!(matches!(
+        endpoint_view.api_backend.source,
+        FieldSource::EndpointDefaults
+    ));
+    assert!(matches!(
+        endpoint_view.model_family.source,
+        FieldSource::BuiltIn
+    ));
+    assert_eq!(
+        endpoint_view.model_family.value, None,
+        "Other slug has no inferred family"
+    );
+    assert!(matches!(
+        endpoint_view.reasoning_efforts.source,
+        FieldSource::BuiltIn
+    ));
     assert!(endpoint_view.reasoning_efforts.value.is_empty());
-    assert!(matches!(endpoint_view.max_completion_tokens.source, FieldSource::BuiltIn));
-    assert!(matches!(endpoint_view.cache_ttl.source, FieldSource::BuiltIn));
+    assert!(matches!(
+        endpoint_view.max_completion_tokens.source,
+        FieldSource::BuiltIn
+    ));
+    assert!(matches!(
+        endpoint_view.cache_ttl.source,
+        FieldSource::BuiltIn
+    ));
 }
 
 /// T29 (47b): the messages-wire binding must require an EXPLICIT
-/// api_backend authority. The endpoint-defaults inference-to-messages
-/// branch produces a Messages backend with non-explicit source and must be
+/// api_backend authority. Catalog inference produces a Messages backend
+/// with non-explicit source and must be
 /// rejected (RED-2 red: the stub returns Ok); an explicitly-messages row
 /// binds (green both phases) and its view enumerates the inference
 /// branches (m-2; RED-2 red: the stub returns an empty list).
@@ -9825,11 +10267,30 @@ default_api_backend = "chat_completions"
 "#;
     let cfg = Config::new_from_toml_cfg(&toml::from_str(toml_src).unwrap()).expect("config parses");
 
-    // inference-to-messages (endpoint-defaults branch) is not explicit
+    // Catalog inference to Messages is not explicit.
     let mut inferred_prefetched = IndexMap::new();
     inferred_prefetched.insert(
         "claude-opus-4.6".to_string(),
         prefetched_row("claude-opus-4.6"),
+    );
+    let inferred = resolve_model_list(&cfg, Some(inferred_prefetched.clone()));
+    let inferred_view = model_authority_view(
+        &cfg,
+        "claude-opus-4.6",
+        &Some(inferred_prefetched.clone()),
+        &inferred["claude-opus-4.6"],
+    );
+    assert_eq!(
+        inferred_view.api_backend.source,
+        FieldSource::CatalogInference
+    );
+    assert!(
+        inferred_view
+            .inference_branches
+            .iter()
+            .any(|branch| branch.name == "catalog-inference-to-messages"
+                && branch.reachable_for_messages
+                && branch.fired)
     );
     let err = bind_messages_wire_model(&cfg, Some(inferred_prefetched), "claude-opus-4.6")
         .expect_err("inferred messages backend must be rejected (no explicit authority)");
@@ -9841,26 +10302,24 @@ default_api_backend = "chat_completions"
     // explicit api_backend = Messages binds (green both phases)
     let mut explicit_row = prefetched_row("claude-sonnet-4.6");
     explicit_row.info.api_backend = ApiBackend::Messages;
+    explicit_row.info.feed_api_backend = Some(ApiBackend::Messages);
     let mut explicit_prefetched = IndexMap::new();
     explicit_prefetched.insert("claude-sonnet-4.6".to_string(), explicit_row);
     let view = bind_messages_wire_model(&cfg, Some(explicit_prefetched), "claude-sonnet-4.6")
         .expect("explicit messages backend must bind");
     assert_eq!(view.api_backend.value, ApiBackend::Messages);
 
-    // m-2: the view enumerates every inference branch; the
-    // endpoint-defaults inference-to-messages branch is always reachable
-    // for messages (RED-2 red: the stub returns an empty list)
-    assert!(
-        !view.inference_branches.is_empty(),
-        "inference branches must be enumerated"
-    );
-    assert!(
-        view.inference_branches.iter().any(|branch| {
-            branch.name == "endpoint-defaults-inference-to-messages"
-                && branch.reachable_for_messages
-        }),
-        "endpoint-defaults inference-to-messages branch must be enumerated, got: {:?}",
+    // Explicit feed metadata enumerates every branch without reaching any inference.
+    assert_eq!(
         view.inference_branches
+            .iter()
+            .map(|branch| (branch.name, branch.reachable_for_messages, branch.fired))
+            .collect::<Vec<_>>(),
+        vec![
+            ("catalog-inference-to-messages", false, false),
+            ("donor-inheritance-to-messages", false, false),
+            ("endpoint-defaults-inference-to-messages", false, false),
+        ]
     );
 }
 
@@ -9872,14 +10331,18 @@ default_api_backend = "chat_completions"
 fn operation_snapshot_immutable() {
     let cfg_a = empty_cfg();
     let mut prefetched_a = IndexMap::new();
-    prefetched_a.insert("claude-opus-4.6".to_string(), prefetched_row("claude-opus-4.6"));
+    prefetched_a.insert(
+        "claude-opus-4.6".to_string(),
+        prefetched_row("claude-opus-4.6"),
+    );
     let snapshot = resolve_model_list(&cfg_a, Some(prefetched_a));
 
     let toml_src = r#"
 [model.other]
 context_window = 42
 "#;
-    let cfg_b = Config::new_from_toml_cfg(&toml::from_str(toml_src).unwrap()).expect("config parses");
+    let cfg_b =
+        Config::new_from_toml_cfg(&toml::from_str(toml_src).unwrap()).expect("config parses");
     let mut row = prefetched_row("claude-opus-4.6");
     row.info.context_window = NonZeroU64::new(999_999).unwrap();
     let mut prefetched_b = IndexMap::new();
@@ -9941,9 +10404,13 @@ fn no_per_operation_proxy_metadata_fetch() {
 models_base_url = "http://{addr}"
 "#
     );
-    let cfg = Config::new_from_toml_cfg(&toml::from_str(&toml_src).unwrap()).expect("config parses");
+    let cfg =
+        Config::new_from_toml_cfg(&toml::from_str(&toml_src).unwrap()).expect("config parses");
     let mut prefetched = IndexMap::new();
-    prefetched.insert("claude-opus-4.6".to_string(), prefetched_row("claude-opus-4.6"));
+    let mut explicit_row = prefetched_row("claude-opus-4.6");
+    explicit_row.info.api_backend = ApiBackend::Messages;
+    explicit_row.info.feed_api_backend = Some(ApiBackend::Messages);
+    prefetched.insert("claude-opus-4.6".to_string(), explicit_row);
     bind_messages_wire_model(&cfg, Some(prefetched), "claude-opus-4.6")
         .expect("prefetched binding succeeds");
     std::thread::sleep(std::time::Duration::from_millis(100));
@@ -10087,7 +10554,11 @@ mod catalog_hydrate_ceiling {
 
     /// A feed row through the live-fetch path: parse_remote_model_value ->
     /// build_prefetched_map (the same conversion the manager applies).
-    fn feed_prefetched(id: &str, max_input: u64, max_output: Option<u64>) -> IndexMap<String, ModelEntry> {
+    fn feed_prefetched(
+        id: &str,
+        max_input: u64,
+        max_output: Option<u64>,
+    ) -> IndexMap<String, ModelEntry> {
         let mut row = serde_json::json!({ "id": id, "model": id, "max_input_tokens": max_input });
         if let Some(out) = max_output {
             row["max_output_tokens"] = serde_json::json!(out);
@@ -10126,15 +10597,19 @@ mod catalog_hydrate_ceiling {
         );
         let warns = warn_fields(&mut captured);
         assert!(
-            warns.iter().any(|f| f.contains("model_key=row-over-ceiling")
-                && f.contains("row_context_window=200")
-                && f.contains("feed_max_input_tokens=100")),
+            warns
+                .iter()
+                .any(|f| f.contains("model_key=row-over-ceiling")
+                    && f.contains("row_context_window=200")
+                    && f.contains("feed_max_input_tokens=100")),
             "ctx over-ceiling warn must fire: {warns:?}"
         );
         assert!(
-            warns.iter().any(|f| f.contains("model_key=row-over-ceiling")
-                && f.contains("row_max_completion_tokens=60")
-                && f.contains("feed_max_output_tokens=50")),
+            warns
+                .iter()
+                .any(|f| f.contains("model_key=row-over-ceiling")
+                    && f.contains("row_max_completion_tokens=60")
+                    && f.contains("feed_max_output_tokens=50")),
             "max-out over-ceiling warn must fire: {warns:?}"
         );
     }
@@ -10164,8 +10639,9 @@ mod catalog_hydrate_ceiling {
         );
         let warns = warn_fields(&mut captured);
         assert!(
-            !warns.iter().any(|f| f.contains("row_context_window")
-                || f.contains("row_max_completion_tokens")),
+            !warns.iter().any(
+                |f| f.contains("row_context_window") || f.contains("row_max_completion_tokens")
+            ),
             "below-ceiling rows are intentional tight: no warning: {warns:?}"
         );
     }
@@ -10192,8 +10668,9 @@ mod catalog_hydrate_ceiling {
         );
         let warns = warn_fields(&mut captured);
         assert!(
-            !warns.iter().any(|f| f.contains("row_context_window")
-                || f.contains("row_max_completion_tokens")),
+            !warns.iter().any(
+                |f| f.contains("row_context_window") || f.contains("row_max_completion_tokens")
+            ),
             "no feed ceiling = unjudgeable: no warning: {warns:?}"
         );
     }
@@ -10224,7 +10701,11 @@ fn mgw_f2_top_k_row_key_resolves() {
     let mut prefetched = IndexMap::new();
     prefetched.insert(
         "claude-opus-4-7".to_owned(),
-        prefetch_model_entry("claude-opus-4-7", DEFAULT_CONTEXT_WINDOW, ApiBackend::Messages),
+        prefetch_model_entry(
+            "claude-opus-4-7",
+            DEFAULT_CONTEXT_WINDOW,
+            ApiBackend::Messages,
+        ),
     );
     let resolved = resolve_model_list(&cfg, Some(prefetched));
     let row = resolved
@@ -10243,14 +10724,8 @@ fn mgw_f2_top_k_row_key_resolves() {
         Some(7),
         "the [models] global fills rows without a value"
     );
-    let sampler = sampling_config_for_model(
-        row,
-        resolve_credentials(row, None),
-        None,
-        None,
-        None,
-        None,
-    );
+    let sampler =
+        sampling_config_for_model(row, resolve_credentials(row, None), None, None, None, None);
     assert_eq!(
         sampler.top_k,
         Some(40),
@@ -10295,10 +10770,7 @@ fn mgw_f2_sampling_config_splits_stop_sequences() {
             Some("a, b ,c"),
             Some(vec!["a".to_owned(), "b".to_owned(), "c".to_owned()]),
         ),
-        (
-            Some("a,,b"),
-            Some(vec!["a".to_owned(), "b".to_owned()]),
-        ),
+        (Some("a,,b"), Some(vec!["a".to_owned(), "b".to_owned()])),
         (Some("   "), None),
         (Some(""), None),
         (None, None),
@@ -10343,9 +10815,8 @@ fn mgw_f1_u_red_4_unknown_slug_is_soft_refused() {
         "#,
     )
     .unwrap();
-    Config::new_from_toml_cfg(&raw).expect(
-        "unknown server_tools slug must be SOFT-refused (warn + skip), never a hard Err",
-    );
+    Config::new_from_toml_cfg(&raw)
+        .expect("unknown server_tools slug must be SOFT-refused (warn + skip), never a hard Err");
 }
 
 #[test]
@@ -10525,8 +10996,7 @@ mod zc_apex_feature {
             .get(crate::models::default_model())
             .expect("default model must exist");
         assert_eq!(
-            model.info.base_url,
-            APEX_PROXY_BASE,
+            model.info.base_url, APEX_PROXY_BASE,
             "baked row wire base_url must carry the built-in proxy base"
         );
         assert!(
@@ -10544,8 +11014,7 @@ mod zc_apex_feature {
         );
         assert_eq!(creds.auth_type, xai_chat_state::AuthType::ApiKey);
         assert_eq!(
-            creds.base_url,
-            APEX_PROXY_BASE,
+            creds.base_url, APEX_PROXY_BASE,
             "the fall-through credential base must be the Netapp proxy, not the \
              first-party inference const"
         );
@@ -10654,4 +11123,1718 @@ mod zc_apex_feature {
             "no built-in rows may leak into custom endpoint mode"
         );
     }
+}
+
+/// S3a A/B blocker: `supports_search_tool` on a model OVERRIDE is tri-state.
+/// It was a plain `bool` merged with `if self.x { entry.x = true }` -- a one-way
+/// latch. An operator could enable native tool search but never DISABLE it on a
+/// bundled row that ships it enabled, so the legacy-path A/B arm could not be
+/// expressed on the same binary at all.
+#[test]
+fn model_row_supports_search_tool_serde_states() {
+    let on: ConfigModelOverride =
+        toml::from_str("supports_search_tool = true").expect("explicit true");
+    assert_eq!(on.supports_search_tool, Some(true));
+
+    let off: ConfigModelOverride =
+        toml::from_str("supports_search_tool = false").expect("explicit false");
+    assert_eq!(
+        off.supports_search_tool,
+        Some(false),
+        "explicit false must survive as Some(false), not collapse to the default"
+    );
+
+    let absent: ConfigModelOverride = toml::from_str("").expect("absent row");
+    assert_eq!(
+        absent.supports_search_tool, None,
+        "absent must stay None so the bundled row is left untouched"
+    );
+}
+
+#[test]
+fn q36i_every_baked_gpt_omission_resolves_search() {
+    let baked = crate::remote::client::baked_cap_rows();
+    let rows: Vec<_> = crate::models::default_model_rows()
+        .iter()
+        .filter(|r| r.model.starts_with("gpt-") && r.supports_search_tool == Some(true))
+        .collect();
+    assert!(rows.iter().any(|r| r.model != "gpt-5.6-sol"));
+    for row in rows {
+        let key = row.id.as_deref().unwrap_or(&row.model);
+        let live = serde_json::json!({"id": key, "model": row.model});
+        let parsed = crate::remote::client::parse_remote_model_value(
+            &live,
+            "https://catalog.example/v1",
+            &baked,
+        )
+        .unwrap();
+        let expected_caps = baked[key];
+        assert_eq!(
+            parsed.context_window,
+            expected_caps
+                .context_window
+                .unwrap_or_else(|| std::num::NonZeroU64::new(
+                    crate::remote::client::DEFAULT_CONTEXT_WINDOW
+                )
+                .unwrap())
+        );
+        assert_eq!(
+            parsed.max_completion_tokens,
+            expected_caps.max_completion_tokens
+        );
+        assert_eq!(
+            (parsed.feed_max_input_tokens, parsed.feed_max_output_tokens),
+            (None, None)
+        );
+        let prefetched =
+            crate::agent::remote_config::fetch::build_prefetched_map(vec![parsed], None);
+        let resolved = resolve_model_list(&Config::default(), Some(prefetched));
+        assert!(
+            resolved[key].info.supports_search_tool,
+            "{key}: omitted live flag must inherit exact baked true"
+        );
+    }
+}
+
+#[test]
+fn q36i_every_baked_gpt_aliases_and_user_false_resolve() {
+    let baked = crate::remote::client::baked_cap_rows();
+    for row in crate::models::default_model_rows()
+        .iter()
+        .filter(|r| r.model.starts_with("gpt-") && r.supports_search_tool == Some(true))
+    {
+        let key = row.id.as_deref().unwrap_or(&row.model);
+        for alias in ["supportsSearchTool", "supports_search_tool"] {
+            for flag in [false, true] {
+                let mut live = serde_json::json!({"id": key, "model": row.model});
+                live[alias] = flag.into();
+                let parsed = crate::remote::client::parse_remote_model_value(
+                    &live,
+                    "https://catalog.example/v1",
+                    &baked,
+                )
+                .unwrap();
+                let map =
+                    crate::agent::remote_config::fetch::build_prefetched_map(vec![parsed], None);
+                let resolved = resolve_model_list(&Config::default(), Some(map.clone()));
+                assert_eq!(
+                    resolved[key].info.supports_search_tool, flag,
+                    "{key}/{alias}/{flag}"
+                );
+                let cfg = Config::new_from_toml_cfg(
+                    &toml::from_str(&format!(
+                        "[model.\"{key}\"]\nsupports_search_tool = false\n"
+                    ))
+                    .unwrap(),
+                )
+                .unwrap();
+                let overridden = resolve_model_list(&cfg, Some(map));
+                assert!(
+                    !overridden[key].info.supports_search_tool,
+                    "{key}: user false wins"
+                );
+            }
+        }
+        let cfg = Config::new_from_toml_cfg(
+            &toml::from_str(&format!(
+                "[model.\"{key}\"]\nsupports_search_tool = false\n"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            !resolve_model_list(&cfg, None)[key]
+                .info
+                .supports_search_tool
+        );
+    }
+}
+
+#[test]
+fn q36i_selected_alias_and_exact_key_resolution() {
+    let baked = crate::remote::client::baked_cap_rows();
+    let admitting: Vec<_> = crate::models::default_model_rows()
+        .iter()
+        .filter(|r| r.model.starts_with("gpt-") && r.supports_search_tool == Some(true))
+        .collect();
+    assert_eq!(
+        admitting
+            .iter()
+            .map(|row| row.id.as_deref().unwrap_or(&row.model))
+            .collect::<Vec<_>>(),
+        ["gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra"]
+    );
+    for row in admitting {
+        let key = row.id.as_deref().unwrap_or(&row.model);
+        for (primary, secondary, expected) in [
+            (serde_json::json!(false), serde_json::json!(true), false),
+            (serde_json::json!(true), serde_json::json!(false), true),
+            (serde_json::Value::Null, serde_json::json!(false), true),
+            (serde_json::json!("invalid"), serde_json::json!(false), true),
+        ] {
+            let live = serde_json::json!({"id": key, "model": row.model,
+                "supportsSearchTool": primary, "supports_search_tool": secondary});
+            let parsed = crate::remote::client::parse_remote_model_value(
+                &live,
+                "https://catalog.example/v1",
+                &baked,
+            )
+            .unwrap();
+            let map = crate::agent::remote_config::fetch::build_prefetched_map(vec![parsed], None);
+            assert_eq!(
+                resolve_model_list(&Config::default(), Some(map))[key]
+                    .info
+                    .supports_search_tool,
+                expected,
+                "{key}: selected primary determines observation"
+            );
+        }
+        for live in [
+            serde_json::json!({"id": "q36i-unknown", "model": key}),
+            serde_json::json!({"id": "q36i-other", "model": key, "supportsSearchTool": null}),
+        ] {
+            let other = live["id"].as_str().unwrap();
+            let parsed = crate::remote::client::parse_remote_model_value(
+                &live,
+                "https://catalog.example/v1",
+                &baked,
+            )
+            .unwrap();
+            let map = crate::agent::remote_config::fetch::build_prefetched_map(vec![parsed], None);
+            assert!(
+                !resolve_model_list(&Config::default(), Some(map))[other]
+                    .info
+                    .supports_search_tool,
+                "{other}: model spelling must not donate to a different id"
+            );
+        }
+        let live = serde_json::json!({"model": key});
+        let parsed = crate::remote::client::parse_remote_model_value(
+            &live,
+            "https://catalog.example/v1",
+            &baked,
+        )
+        .unwrap();
+        let map = crate::agent::remote_config::fetch::build_prefetched_map(vec![parsed], None);
+        assert!(
+            resolve_model_list(&Config::default(), Some(map))[key]
+                .info
+                .supports_search_tool,
+            "model-only key must use its exact baked row"
+        );
+    }
+    for live in [
+        serde_json::json!({"id": "q36i-unbaked"}),
+        serde_json::json!({"id": "q36i-unbaked", "supports_search_tool": "invalid"}),
+    ] {
+        let parsed = crate::remote::client::parse_remote_model_value(
+            &live,
+            "https://catalog.example/v1",
+            &indexmap::IndexMap::new(),
+        )
+        .unwrap();
+        let map = crate::agent::remote_config::fetch::build_prefetched_map(vec![parsed], None);
+        assert!(
+            !resolve_model_list(&Config::default(), Some(map))["q36i-unbaked"]
+                .info
+                .supports_search_tool
+        );
+    }
+}
+
+fn b5ixm_prefetched(rows: Vec<serde_json::Value>) -> IndexMap<String, ModelEntry> {
+    let baked = crate::remote::client::baked_cap_rows();
+    let parsed = rows
+        .iter()
+        .map(|row| {
+            crate::remote::client::parse_remote_model_value(
+                row,
+                "https://backend.example/v1",
+                &baked,
+            )
+            .expect("backend fixture parses")
+        })
+        .collect();
+    crate::agent::remote_config::build_prefetched_map(parsed, None)
+}
+
+fn b5ixm_config() -> Config {
+    let mut cfg = Config::default();
+    cfg.endpoints.models_base_url = None;
+    cfg.endpoints.models_list_url = None;
+    cfg.endpoints.default_api_backend = None;
+    cfg.endpoints.default_model_family = None;
+    cfg.config_models.clear();
+    cfg.model_providers.clear();
+    cfg
+}
+
+fn b5ixm_backend_cases() -> [(ApiBackend, &'static str); 3] {
+    [
+        (ApiBackend::ChatCompletions, "chat_completions"),
+        (ApiBackend::Responses, "responses"),
+        (ApiBackend::Messages, "messages"),
+    ]
+}
+
+#[test]
+fn b5ixm_missing_claude_resolves_messages_and_inference_authority() {
+    for endpoint in [
+        None,
+        Some(ApiBackend::Responses),
+        Some(ApiBackend::Messages),
+    ] {
+        let mut cfg = b5ixm_config();
+        cfg.endpoints.default_api_backend = endpoint.clone();
+        let rows = b5ixm_prefetched(vec![serde_json::json!({"id": "claude-b5ixm-missing"})]);
+        let resolved = resolve_model_list(&cfg, Some(rows.clone()));
+        let entry = &resolved["claude-b5ixm-missing"];
+        assert_eq!(
+            entry.info.api_backend,
+            ApiBackend::Messages,
+            "missing Claude backend must infer Messages without endpoint configuration"
+        );
+        let view = model_authority_view(&cfg, "claude-b5ixm-missing", &Some(rows), entry);
+        assert_eq!(
+            (view.api_backend.value, view.api_backend.source),
+            (ApiBackend::Messages, FieldSource::CatalogInference)
+        );
+        let branch = view
+            .inference_branches
+            .iter()
+            .find(|b| b.name == "catalog-inference-to-messages")
+            .unwrap();
+        assert!((branch.reachable_for_messages, branch.fired) == (true, true));
+        assert!(
+            !view
+                .inference_branches
+                .iter()
+                .find(|b| b.name == "endpoint-defaults-inference-to-messages")
+                .unwrap()
+                .fired
+        );
+    }
+}
+
+#[test]
+fn b5ixm_explicit_feed_backends_survive_donor_catalog_and_endpoint_fills() {
+    assert_final_catalogue_inventory();
+    let donor_id = "grok-4.7";
+    let seed = default_model_entries(&b5ixm_config().endpoints);
+    assert!(seed.contains_key(donor_id), "same-key donor fixture exists");
+    assert_eq!(seed[donor_id].info.api_backend, ApiBackend::Responses);
+    assert!(
+        PRE_BAKE_SEED_KEYS
+            .into_iter()
+            .all(|key| !seed.contains_key(key))
+    );
+    for id in [
+        donor_id,
+        "grok-4.6",
+        "gpt-5.6-b5ixm",
+        "claude-b5ixm-explicit",
+        "b5ixm-other",
+    ] {
+        for (backend, wire) in b5ixm_backend_cases() {
+            for endpoint in [
+                None,
+                Some(ApiBackend::Responses),
+                Some(ApiBackend::Messages),
+            ] {
+                let mut cfg = b5ixm_config();
+                cfg.endpoints.default_api_backend = endpoint;
+                let rows =
+                    b5ixm_prefetched(vec![serde_json::json!({"id": id, "apiBackend": wire})]);
+                let resolved = resolve_model_list(&cfg, Some(rows.clone()));
+                let entry = &resolved[id];
+                assert_eq!(
+                    entry.info.api_backend, backend,
+                    "{id}: explicit feed backend must survive fallback, including enum default"
+                );
+                let view = model_authority_view(&cfg, id, &Some(rows), entry);
+                assert_eq!(
+                    (view.api_backend.value, view.api_backend.source),
+                    (backend.clone(), FieldSource::ProxyRow)
+                );
+                assert!(
+                    !view
+                        .inference_branches
+                        .iter()
+                        .any(|b| b.reachable_for_messages || b.fired),
+                    "explicit backend disables inference branches"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn b5ixm_explicit_feed_default_survives_sibling_backend_fill() {
+    let mut cfg = b5ixm_config();
+    cfg.config_models.insert(
+        "b5ixm-alias".into(),
+        ConfigModelOverride {
+            model: Some("b5ixm-sibling".into()),
+            context_window: Some(500_000),
+            api_backend: Some(ApiBackend::Responses),
+            ..Default::default()
+        },
+    );
+    let rows = b5ixm_prefetched(vec![
+        serde_json::json!({"id": "b5ixm-sibling", "apiBackend": "chat_completions"}),
+    ]);
+    let resolved = resolve_model_list(&cfg, Some(rows.clone()));
+    let entry = &resolved["b5ixm-sibling"];
+    assert_eq!(
+        (
+            entry.info.api_backend.clone(),
+            entry.info.context_window.get()
+        ),
+        (ApiBackend::ChatCompletions, 500_000),
+        "explicit feed default must survive sibling backend fill while context inherits"
+    );
+    let view = model_authority_view(&cfg, "b5ixm-sibling", &Some(rows), entry);
+    assert_eq!(
+        (view.api_backend.value, view.api_backend.source),
+        (ApiBackend::ChatCompletions, FieldSource::ProxyRow)
+    );
+}
+
+#[test]
+fn b5ixm_provider_only_backends_match_resolver_and_authority() {
+    use crate::agent::model_providers::ModelProviderConfig;
+    for (feed, feed_wire) in b5ixm_backend_cases() {
+        for (backend, _) in b5ixm_backend_cases() {
+            let mut cfg = b5ixm_config();
+            cfg.model_providers.insert(
+                "b5ixm-provider".into(),
+                ModelProviderConfig {
+                    api_backend: Some(backend.clone()),
+                    ..Default::default()
+                },
+            );
+            cfg.config_models.insert(
+                "b5ixm-provider-row".into(),
+                ConfigModelOverride {
+                    model_provider: Some("b5ixm-provider".into()),
+                    ..Default::default()
+                },
+            );
+            let rows = b5ixm_prefetched(vec![
+                serde_json::json!({"id": "b5ixm-provider-row", "apiBackend": feed_wire}),
+            ]);
+            let resolved = resolve_model_list(&cfg, Some(rows.clone()));
+            let entry = &resolved["b5ixm-provider-row"];
+            assert_eq!(
+                entry.info.api_backend, backend,
+                "provider-only backend must beat {feed:?}"
+            );
+            let view = model_authority_view(&cfg, "b5ixm-provider-row", &Some(rows), entry);
+            assert_eq!(
+                (view.api_backend.value, view.api_backend.source),
+                (backend, FieldSource::Config),
+                "provider-only backend authority must expand the same defaults as the resolver"
+            );
+        }
+    }
+}
+
+#[test]
+fn b5ixm_explicit_model_backends_win_over_provider_defaults() {
+    use crate::agent::model_providers::ModelProviderConfig;
+    for (backend, _) in b5ixm_backend_cases() {
+        for (provider, _) in b5ixm_backend_cases() {
+            let mut cfg = b5ixm_config();
+            cfg.model_providers.insert(
+                "b5ixm-provider".into(),
+                ModelProviderConfig {
+                    api_backend: Some(provider),
+                    ..Default::default()
+                },
+            );
+            cfg.config_models.insert(
+                "claude-b5ixm-user".into(),
+                ConfigModelOverride {
+                    model_provider: Some("b5ixm-provider".into()),
+                    api_backend: Some(backend.clone()),
+                    ..Default::default()
+                },
+            );
+            let rows = b5ixm_prefetched(vec![
+                serde_json::json!({"id": "claude-b5ixm-user", "apiBackend": "messages"}),
+            ]);
+            let resolved = resolve_model_list(&cfg, Some(rows.clone()));
+            let entry = &resolved["claude-b5ixm-user"];
+            assert_eq!(entry.info.api_backend, backend);
+            let view = model_authority_view(&cfg, "claude-b5ixm-user", &Some(rows), entry);
+            assert_eq!(
+                (view.api_backend.value, view.api_backend.source),
+                (backend.clone(), FieldSource::Config)
+            );
+        }
+    }
+}
+
+#[test]
+fn b5ixm_missing_provider_and_non_claude_family_controls() {
+    let mut cfg = b5ixm_config();
+    cfg.config_models.insert(
+        "b5ixm-missing-provider".into(),
+        ConfigModelOverride {
+            model_provider: Some("not-configured".into()),
+            ..Default::default()
+        },
+    );
+    let rows = b5ixm_prefetched(vec![
+        serde_json::json!({"id": "b5ixm-missing-provider", "apiBackend": "messages"}),
+        serde_json::json!({"id": "b5ixm-other"}),
+        serde_json::json!({"id": "gpt-5.6-b5ixm-family"}),
+        serde_json::json!({"id": "b5ixm-explicit-family", "modelFamily": "anthropic"}),
+        serde_json::json!({"id": "claude-b5ixm-other-family", "modelFamily": "openai"}),
+    ]);
+    let resolved = resolve_model_list(&cfg, Some(rows.clone()));
+    for (id, backend, source) in [
+        (
+            "b5ixm-missing-provider",
+            ApiBackend::Messages,
+            FieldSource::ProxyRow,
+        ),
+        (
+            "b5ixm-other",
+            ApiBackend::ChatCompletions,
+            FieldSource::BuiltIn,
+        ),
+        (
+            "gpt-5.6-b5ixm-family",
+            ApiBackend::Responses,
+            FieldSource::CatalogInference,
+        ),
+        (
+            "b5ixm-explicit-family",
+            ApiBackend::Messages,
+            FieldSource::CatalogInference,
+        ),
+        (
+            "claude-b5ixm-other-family",
+            ApiBackend::ChatCompletions,
+            FieldSource::BuiltIn,
+        ),
+    ] {
+        assert_eq!(
+            resolved[id].info.api_backend, backend,
+            "{id}: resolved family controls backend inference"
+        );
+        let view = model_authority_view(&cfg, id, &Some(rows.clone()), &resolved[id]);
+        assert_eq!(
+            (view.api_backend.value, view.api_backend.source),
+            (backend, source),
+            "{id}: authority follows actual resolution"
+        );
+    }
+    assert_eq!(
+        resolved["gpt-5.6-b5ixm-family"]
+            .info
+            .model_family
+            .as_deref(),
+        Some("codex")
+    );
+    assert_eq!(
+        resolved["b5ixm-explicit-family"]
+            .info
+            .model_family
+            .as_deref(),
+        Some("anthropic")
+    );
+    assert_eq!(
+        resolved["claude-b5ixm-other-family"]
+            .info
+            .model_family
+            .as_deref(),
+        Some("openai")
+    );
+    let mut endpoints = b5ixm_config();
+    endpoints.endpoints.default_api_backend = Some(ApiBackend::Responses);
+    assert_eq!(
+        resolve_model_list(&endpoints, Some(rows))["b5ixm-other"]
+            .info
+            .api_backend,
+        ApiBackend::Responses
+    );
+}
+
+#[test]
+fn b5ixm_backend_parser_selection_controls() {
+    for (fields, expected) in [
+        (
+            serde_json::json!({"apiBackend": "responses", "api_backend": "messages"}),
+            ApiBackend::Responses,
+        ),
+        (
+            serde_json::json!({"apiBackend": null, "api_backend": "messages"}),
+            ApiBackend::Messages,
+        ),
+        (
+            serde_json::json!({"apiBackend": 7, "api_backend": "messages"}),
+            ApiBackend::Messages,
+        ),
+        (
+            serde_json::json!({"apiBackend": "unknown", "api_backend": "messages"}),
+            ApiBackend::ChatCompletions,
+        ),
+        (
+            serde_json::json!({"apiBackend": "", "api_backend": "messages"}),
+            ApiBackend::ChatCompletions,
+        ),
+        (
+            serde_json::json!({"api_backend": "chat_completions"}),
+            ApiBackend::ChatCompletions,
+        ),
+        (serde_json::json!({}), ApiBackend::ChatCompletions),
+    ] {
+        let mut row = fields;
+        row["id"] = serde_json::json!("b5ixm-parser");
+        let parsed = crate::remote::client::parse_remote_model_value(
+            &row,
+            "https://backend.example/v1",
+            &IndexMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.api_backend, expected,
+            "{row}: parser selection unchanged"
+        );
+        assert_eq!(ModelInfo::from_config(&parsed).api_backend, expected);
+    }
+}
+
+#[test]
+fn b5ixm_observation_survives_config_hydration_and_user_override() {
+    for (backend, wire) in b5ixm_backend_cases() {
+        let row = serde_json::json!({"id": "claude-b5ixm-provenance", "apiBackend": wire});
+        let parsed = crate::remote::client::parse_remote_model_value(
+            &row,
+            "https://backend.example/v1",
+            &IndexMap::new(),
+        )
+        .unwrap();
+        assert_eq!(parsed.feed_api_backend, Some(backend.clone()));
+        let json = serde_json::to_value(&parsed).unwrap();
+        let reread: ModelEntryConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(reread.feed_api_backend, Some(backend.clone()));
+        let info = ModelInfo::from_config(&reread);
+        assert_eq!(info.feed_api_backend, Some(backend.clone()));
+        let map = crate::agent::remote_config::build_prefetched_map(vec![reread], None);
+        let mut cfg = b5ixm_config();
+        cfg.config_models.insert(
+            "claude-b5ixm-provenance".into(),
+            ConfigModelOverride {
+                api_backend: Some(ApiBackend::Responses),
+                ..Default::default()
+            },
+        );
+        let resolved = resolve_model_list(&cfg, Some(map.clone()));
+        assert_eq!(
+            (
+                resolved["claude-b5ixm-provenance"]
+                    .info
+                    .feed_api_backend
+                    .clone(),
+                resolved["claude-b5ixm-provenance"].info.api_backend.clone()
+            ),
+            (Some(backend), ApiBackend::Responses)
+        );
+        let view = model_authority_view(
+            &cfg,
+            "claude-b5ixm-provenance",
+            &Some(map),
+            &resolved["claude-b5ixm-provenance"],
+        );
+        assert_eq!(
+            (view.api_backend.value, view.api_backend.source),
+            (ApiBackend::Responses, FieldSource::Config)
+        );
+    }
+    let row = serde_json::json!({"id": "claude-b5ixm-absent"});
+    let parsed = crate::remote::client::parse_remote_model_value(
+        &row,
+        "https://backend.example/v1",
+        &IndexMap::new(),
+    )
+    .unwrap();
+    assert_eq!(parsed.feed_api_backend, None);
+    let json = serde_json::to_value(&parsed).unwrap();
+    assert!(json.get("feed_api_backend").is_none());
+    let info = ModelInfo::from_config(&parsed);
+    assert!(
+        serde_json::to_value(info)
+            .unwrap()
+            .get("feed_api_backend")
+            .is_none()
+    );
+    assert_eq!(
+        ModelInfo::fallback("claude-b5ixm-fallback").feed_api_backend,
+        None
+    );
+    for entry in default_model_entries(&b5ixm_config().endpoints).values() {
+        assert_eq!(
+            entry.info.feed_api_backend, None,
+            "bundled rows are not live feed observations"
+        );
+    }
+}
+
+#[test]
+fn b5ixm_observation_alias_selection_preserves_valid_explicit_defaults() {
+    for (fields, observation) in [
+        (
+            serde_json::json!({"apiBackend": "chat_completions", "api_backend": "messages"}),
+            Some(ApiBackend::ChatCompletions),
+        ),
+        (
+            serde_json::json!({"apiBackend": null, "api_backend": "responses"}),
+            Some(ApiBackend::Responses),
+        ),
+        (
+            serde_json::json!({"apiBackend": 7, "api_backend": "messages"}),
+            Some(ApiBackend::Messages),
+        ),
+        (
+            serde_json::json!({"apiBackend": "unknown", "api_backend": "messages"}),
+            None,
+        ),
+        (
+            serde_json::json!({"apiBackend": "", "api_backend": "messages"}),
+            None,
+        ),
+        (
+            serde_json::json!({"api_backend": "chat_completions"}),
+            Some(ApiBackend::ChatCompletions),
+        ),
+        (serde_json::json!({}), None),
+    ] {
+        let mut row = fields;
+        row["id"] = serde_json::json!("b5ixm-observation");
+        let parsed = crate::remote::client::parse_remote_model_value(
+            &row,
+            "https://backend.example/v1",
+            &IndexMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.feed_api_backend, observation,
+            "{row}: feed presence follows current string-selection semantics"
+        );
+        assert_eq!(parsed.api_backend, observation.clone().unwrap_or_default());
+    }
+}
+
+#[test]
+fn b5ixm_provider_only_config_rows_match_backend_authority() {
+    use crate::agent::model_providers::ModelProviderConfig;
+    for (backend, _) in b5ixm_backend_cases() {
+        let mut cfg = b5ixm_config();
+        cfg.endpoints.models_base_url = Some("https://backend.example/v1".into());
+        cfg.model_providers.insert(
+            "b5ixm-provider".into(),
+            ModelProviderConfig {
+                api_backend: Some(backend.clone()),
+                ..Default::default()
+            },
+        );
+        cfg.config_models.insert(
+            "b5ixm-config-only".into(),
+            ConfigModelOverride {
+                model_provider: Some("b5ixm-provider".into()),
+                ..Default::default()
+            },
+        );
+        let resolved = resolve_model_list(&cfg, None);
+        let view = model_authority_view(
+            &cfg,
+            "b5ixm-config-only",
+            &None,
+            &resolved["b5ixm-config-only"],
+        );
+        assert_eq!(
+            (
+                resolved["b5ixm-config-only"].info.api_backend.clone(),
+                view.api_backend.value,
+                view.api_backend.source
+            ),
+            (backend.clone(), backend, FieldSource::Config)
+        );
+    }
+}
+
+#[test]
+fn b5ixm_gpt_codex_family_reaches_actual_sampler_config() {
+    let cfg = b5ixm_config();
+    let rows = b5ixm_prefetched(vec![serde_json::json!({"id": "gpt-5.6-b5ixm-sampler"})]);
+    let resolved = resolve_model_list(&cfg, Some(rows));
+    let entry = &resolved["gpt-5.6-b5ixm-sampler"];
+    let sampler = sampling_config_for_model(
+        entry,
+        resolve_credentials(entry, None),
+        None,
+        None,
+        None,
+        None,
+    );
+    assert_eq!(sampler.model_family.as_deref(), Some("codex"));
+    assert_eq!(sampler.api_backend, ApiBackend::Responses);
+}
+
+#[test]
+fn b5ixm_user_schema_excludes_internal_feed_observation() {
+    let schema = crate::agent::config_schema::config_schema_value();
+    let generated = serde_json::to_string(&schema).unwrap();
+    assert!(
+        !generated.contains("feed_api_backend"),
+        "internal feed provenance is not a user configuration knob"
+    );
+    let override_json = serde_json::to_value(ConfigModelOverride::default()).unwrap();
+    assert!(override_json.get("feed_api_backend").is_none());
+}
+
+#[test]
+fn resolved_credentials_retain_backend_provenance() {
+    for backend in [
+        ApiBackend::ChatCompletions,
+        ApiBackend::Responses,
+        ApiBackend::Messages,
+    ] {
+        let mut info = ModelInfo::fallback("credential-provenance");
+        info.api_backend = backend.clone();
+        info.base_url = "https://provenance.example/v1".into();
+        let entry = ModelEntry {
+            info,
+            api_key: Some("provenance-key".into()),
+            env_key: None,
+            auth_provider: None,
+            api_base_url: None,
+            mtls_cert_dir: None,
+        };
+        let resolved = resolve_credentials(&entry, None);
+        assert_eq!(
+            (resolved.api_backend, resolved.base_url, resolved.api_key),
+            (
+                backend,
+                "https://provenance.example/v1".to_string(),
+                Some("provenance-key".into())
+            ),
+            "credential resolution must retain the actual backend along with URL/key provenance"
+        );
+    }
+}
+
+fn row_swap_replacement_rows() -> Vec<&'static crate::models::DefaultModelEntry> {
+    let required = [
+        "claude-opus-5.5",
+        "claude-sonnet-5.5",
+        "gemini-3.1-pro-preview",
+        "gemini-3.8-flash",
+        "gemini-3.8-flash-cyber",
+        "gemini-4-argon",
+        "gemini-4-carbon",
+        "gpt-6-luna",
+        "gpt-6.1-sol",
+        "gpt-6.1-terra",
+        "grok-4.7",
+    ];
+    let rows: Vec<_> = crate::models::default_model_rows()
+        .iter()
+        .filter(|row| required.contains(&row.id.as_deref().unwrap_or(&row.model)))
+        .collect();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.id.as_deref().unwrap_or(&row.model))
+            .collect::<Vec<_>>(),
+        required,
+        "the matrix must cover every row in the approved eleven-row catalogue"
+    );
+    rows
+}
+
+fn row_swap_config(source: &str) -> Config {
+    let raw = toml::from_str(source).expect("row-swap config fixture parses");
+    let mut cfg = Config::new_from_toml_cfg(&raw).expect("row-swap config resolves");
+    cfg.endpoints.models_base_url = None;
+    cfg.endpoints.models_list_url = None;
+    cfg.endpoints.default_api_backend = None;
+    cfg.endpoints.default_model_family = None;
+    cfg
+}
+
+fn row_swap_prefetched(
+    live: &serde_json::Value,
+    baked: &IndexMap<String, crate::remote::client::BakedCapRow>,
+) -> IndexMap<String, ModelEntry> {
+    let parsed =
+        crate::remote::client::parse_remote_model_value(live, "https://catalog.example/v1", baked)
+            .expect("row-swap live fixture parses");
+    crate::agent::remote_config::fetch::build_prefetched_map(vec![parsed], None)
+}
+
+#[test]
+fn row_swap_q36i_all_replacements_resolve() {
+    let actual_baked = crate::remote::client::baked_cap_rows();
+    let rows = row_swap_replacement_rows();
+    let cfg = row_swap_config("");
+    let offline = resolve_model_list(&cfg, None);
+    for row in &rows {
+        let key = row.id.as_deref().unwrap_or(&row.model);
+        let expected_search = row.model.starts_with("claude-") || row.model.starts_with("gpt-");
+        assert_eq!(
+            row.supports_search_tool,
+            Some(expected_search),
+            "{key}: actual bake"
+        );
+        assert_eq!(
+            actual_baked[key].supports_search_tool,
+            Some(expected_search)
+        );
+        assert_eq!(
+            offline[key].info.supports_search_tool, expected_search,
+            "{key}: offline preparation"
+        );
+        let live = serde_json::json!({"id": key, "model": row.model});
+        let resolved = resolve_model_list(&cfg, Some(row_swap_prefetched(&live, &actual_baked)));
+        assert_eq!(
+            resolved[key].info.supports_search_tool, expected_search,
+            "{key}: actual q36i default"
+        );
+        assert_eq!(
+            resolved[key].info.context_window,
+            actual_baked[key].context_window.unwrap()
+        );
+        assert_eq!(
+            resolved[key].info.max_completion_tokens,
+            actual_baked[key].max_completion_tokens
+        );
+        assert_eq!(
+            (
+                resolved[key].info.feed_max_input_tokens,
+                resolved[key].info.feed_max_output_tokens
+            ),
+            (None, None)
+        );
+        for configured in [None, Some(false), Some(true)] {
+            let source = configured.map_or_else(String::new, |flag| {
+                format!("[model.\"{key}\"]\nsupports_search_tool = {flag}\n")
+            });
+            let cfg = row_swap_config(&source);
+            assert_eq!(
+                cfg.config_models
+                    .get(key)
+                    .and_then(|entry| entry.supports_search_tool),
+                configured
+            );
+            assert_eq!(
+                resolve_model_list(&cfg, None)[key]
+                    .info
+                    .supports_search_tool,
+                configured.unwrap_or(expected_search)
+            );
+            for observed in [None, Some(false), Some(true)] {
+                let table = [(
+                    key.to_owned(),
+                    crate::remote::client::BakedCapRow {
+                        supports_search_tool: observed,
+                        ..actual_baked[key]
+                    },
+                )]
+                .into_iter()
+                .collect();
+                for alias in ["supportsSearchTool", "supports_search_tool"] {
+                    for (value, live_observed) in [
+                        (None, None),
+                        (Some(serde_json::Value::Null), None),
+                        (Some(serde_json::json!(false)), Some(false)),
+                        (Some(serde_json::json!(true)), Some(true)),
+                        (Some(serde_json::json!("false")), None),
+                    ] {
+                        let mut live = serde_json::json!({"id": key, "model": row.model});
+                        if let Some(value) = value {
+                            live[alias] = value;
+                        }
+                        let prefetched = row_swap_prefetched(&live, &table);
+                        let parsed_expected = live_observed.or(observed).unwrap_or(false);
+                        assert_eq!(prefetched[key].info.supports_search_tool, parsed_expected);
+                        let resolved = resolve_model_list(&cfg, Some(prefetched));
+                        assert_eq!(
+                            resolved[key].info.supports_search_tool,
+                            configured.unwrap_or(parsed_expected),
+                            "{key}/{alias}/{live_observed:?}/{observed:?}/{configured:?}"
+                        );
+                        assert_eq!(resolved[key].info.model, row.model);
+                    }
+                }
+            }
+        }
+    }
+    // The catalogue no longer needs twin rows. Keep a synthetic distinct ID
+    // so exact-key backfill cannot regress to matching only the wire model.
+    let twin_id = "row-swap-sol-alias";
+    let twin = rows
+        .iter()
+        .find(|row| row.id.as_deref() == Some("gpt-6.1-sol"))
+        .unwrap();
+    assert_ne!(twin_id, twin.model);
+    assert!(!actual_baked.contains_key(twin_id));
+    let table_key = twin_id;
+    let table = [(
+        table_key.to_owned(),
+        crate::remote::client::BakedCapRow {
+            supports_search_tool: Some(true),
+            ..actual_baked["gpt-6.1-sol"]
+        },
+    )]
+    .into_iter()
+    .collect();
+    let live = serde_json::json!({"id": twin_id, "model": twin.model});
+    let resolved = resolve_model_list(&cfg, Some(row_swap_prefetched(&live, &table)));
+    assert!(
+        resolved[twin_id].info.supports_search_tool,
+        "selected twin id must inherit hypothetical baked true"
+    );
+    assert_eq!(resolved[twin_id].info.model, twin.model);
+}
+
+#[test]
+fn row_swap_header_precedence_preserves_omissions() {
+    use std::collections::BTreeMap;
+
+    let rows: Vec<_> = row_swap_replacement_rows()
+        .into_iter()
+        .filter(|row| row.model.starts_with("claude-"))
+        .collect();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.id.as_deref().unwrap())
+            .collect::<Vec<_>>(),
+        ["claude-opus-5.5", "claude-sonnet-5.5"]
+    );
+    let baked = crate::remote::client::baked_cap_rows();
+    let cfg = row_swap_config("");
+    let seed = default_model_entries(&cfg.endpoints);
+    for row in rows {
+        let key = row.id.as_deref().unwrap();
+        let baked_beta = seed[key].info.extra_headers["anthropic-beta"].as_str();
+        for (live_case, live_headers) in [
+            ("absent", None),
+            ("empty", Some(serde_json::json!({}))),
+            ("other", Some(serde_json::json!({"X-Live": "live-only"}))),
+            (
+                "beta",
+                Some(serde_json::json!({"Anthropic-Beta": "live-beta", "X-Live": "live-only"})),
+            ),
+        ] {
+            for (model_case, model_source) in [
+                ("absent", String::new()),
+                ("empty", format!("[model.\"{key}\".extra_headers]\n")),
+                (
+                    "other",
+                    format!("[model.\"{key}\".extra_headers]\n\"X-Model\" = \"model-only\"\n"),
+                ),
+                (
+                    "beta",
+                    format!(
+                        "[model.\"{key}\".extra_headers]\n\"aNtHrOpIc-BeTa\" = \"config-beta\"\n\"X-Model\" = \"model-only\"\n"
+                    ),
+                ),
+            ] {
+                for global in [false, true] {
+                    let global_source = if global {
+                        "[models.extra_headers]\n\"ANTHROPIC-BETA\" = \"global-beta\"\n\"x-live\" = \"global-live\"\n\"x-model\" = \"global-model\"\n\"X-Global\" = \"global-only\"\n"
+                    } else {
+                        ""
+                    };
+                    let cfg = row_swap_config(&format!("{model_source}\n{global_source}"));
+                    assert!(!cfg.endpoints.has_custom_endpoint());
+                    let mut live = serde_json::json!({"id": key, "model": row.model});
+                    if let Some(headers) = &live_headers {
+                        live["extraHeaders"] = headers.clone();
+                    }
+                    let prefetched = row_swap_prefetched(&live, &baked);
+                    assert_eq!(
+                        prefetched[key].info.extra_headers.is_empty(),
+                        matches!(live_case, "absent" | "empty")
+                    );
+                    let resolved = resolve_model_list(&cfg, Some(prefetched));
+                    let effective = &resolved[key].info.extra_headers;
+                    assert!(
+                        effective.values().all(|value| !value.trim().is_empty()),
+                        "{key}: no empty effective header"
+                    );
+                    for (_, value) in effective
+                        .iter()
+                        .filter(|(name, _)| name.eq_ignore_ascii_case("anthropic-beta"))
+                    {
+                        for excluded in [
+                            "tool-search-tool-2025-10-19",
+                            "advanced-tool-use-2025-11-20",
+                        ] {
+                            assert!(
+                                !value
+                                    .split(',')
+                                    .map(str::trim)
+                                    .any(|token| token == excluded),
+                                "effective bundled donation must omit removed search beta: {key}/{live_case}/{model_case}/{global}"
+                            );
+                        }
+                    }
+                    let normalized: BTreeMap<_, _> = effective
+                        .iter()
+                        .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
+                        .collect();
+                    assert_eq!(
+                        normalized.len(),
+                        effective.len(),
+                        "{key}: no case-variant duplicates"
+                    );
+                    let inherited = matches!(model_case, "absent" | "empty");
+                    let expected_beta = match model_case {
+                        "absent" | "empty" if live_case == "beta" => Some("live-beta"),
+                        "absent" | "empty" => Some(baked_beta),
+                        "beta" => Some("config-beta"),
+                        "other" if global => Some("global-beta"),
+                        "other" => None,
+                        _ => unreachable!("closed model-header cases"),
+                    };
+                    let expected_live = if inherited && matches!(live_case, "other" | "beta") {
+                        Some("live-only")
+                    } else if global {
+                        Some("global-live")
+                    } else {
+                        None
+                    };
+                    let expected_model = if !inherited {
+                        Some("model-only")
+                    } else if global {
+                        Some("global-model")
+                    } else {
+                        None
+                    };
+                    let expected: BTreeMap<_, _> = [
+                        ("anthropic-beta", expected_beta),
+                        ("x-live", expected_live),
+                        ("x-model", expected_model),
+                        ("x-global", global.then_some("global-only")),
+                    ]
+                    .into_iter()
+                    .filter_map(|(name, value)| {
+                        value.map(|value| (name.to_owned(), value.to_owned()))
+                    })
+                    .collect();
+                    assert_eq!(
+                        normalized, expected,
+                        "{key}/{live_case}/{model_case}/{global}: whole maps and strings, not token union"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn row_swap_sol_same_key_donor_keeps_wire_semantics() {
+    let baked = crate::remote::client::baked_cap_rows();
+    let empty = IndexMap::new();
+    let cfg = row_swap_config("");
+    let seed = default_model_entries(&cfg.endpoints);
+    for key in ["gpt-6.1-sol"] {
+        assert!(seed.contains_key(key), "{key}: real bundled row");
+        assert_eq!(baked[key].supports_search_tool, Some(true));
+        assert!(
+            !PRE_BAKE_SEED_KEYS.contains(&key),
+            "{key}: not a seed donor"
+        );
+        for table in [&baked, &empty] {
+            let live = serde_json::json!({"id": key, "model": "gpt-6.1-sol"});
+            let prefetched = row_swap_prefetched(&live, table);
+            let resolved = resolve_model_list(&cfg, Some(prefetched.clone()));
+            let entry = &resolved[key];
+            assert_eq!(
+                (
+                    entry.info.model_family.as_deref(),
+                    entry.info.api_backend.clone()
+                ),
+                (Some("codex"), ApiBackend::Responses)
+            );
+            assert_eq!(
+                entry.info.supports_search_tool,
+                table
+                    .get(key)
+                    .and_then(|row| row.supports_search_tool)
+                    .unwrap_or(false),
+                "{key}: exact-key parser capability survives same-key routing donation"
+            );
+            // Upstream 2bdd1d6a config.rs:2843-2858 fills raw placeholders from bundled rows.
+            assert_eq!(
+                entry.info.context_window.get(),
+                table
+                    .get(key)
+                    .and_then(|row| row.context_window)
+                    .map_or(seed[key].info.context_window.get(), |value| value.get()),
+                "{key}: q36i caps win; the same-key bundle fills an empty table"
+            );
+            assert_eq!(
+                entry.info.max_completion_tokens,
+                table.get(key).and_then(|row| row.max_completion_tokens)
+            );
+            let view = model_authority_view(&cfg, key, &Some(prefetched), entry);
+            // Upstream 2bdd1d6a config.rs:2844,2863-2864 donates the same-key backend too.
+            assert_eq!(
+                (view.api_backend.value, view.api_backend.source),
+                (ApiBackend::Responses, FieldSource::Donor)
+            );
+            let sampler = sampling_config_for_model(
+                entry,
+                ResolvedCredentials {
+                    api_backend: entry.info.api_backend.clone(),
+                    api_key: None,
+                    base_url: "https://catalog.example/v1".to_owned(),
+                    auth_type: xai_chat_state::AuthType::ApiKey,
+                    auth_scheme: AuthScheme::default(),
+                },
+                None,
+                None,
+                None,
+                None,
+            );
+            assert_eq!(sampler.model_family.as_deref(), Some("codex"));
+            assert_eq!(sampler.api_backend, ApiBackend::Responses);
+            assert_eq!(sampler.model, "gpt-6.1-sol");
+            let mut body =
+                serde_json::json!({"store": false, "input": [], "tools": [{"type": "web_search"}]});
+            xai_grok_sampler::provider::patch_responses_request(
+                &mut body,
+                sampler.model_family.as_deref(),
+                sampler.reasoning_effort,
+                sampler.normalize_content_types,
+                sampler.ultra_wire_effort,
+                &mut xai_grok_sampler::provider::DAnchorState::default(),
+            );
+            assert_eq!(
+                body["tools"],
+                serde_json::json!([{"type": "web_search", "external_web_access": true}]),
+                "{key}: resolved family must select the Codex wire dialect"
+            );
+        }
+    }
+    for (old, wire) in [
+        ("claude-opus-5", "claude-opus-5.5"),
+        ("claude-opus-5-1m", "claude-opus-5.5"),
+        ("claude-sonnet-5", "claude-sonnet-5.5"),
+        ("claude-sonnet-5-1m", "claude-sonnet-5.5"),
+        ("gpt-5.6-luna", "gpt-6-luna"),
+        ("gpt-5.6-sol", "gpt-6.1-sol"),
+        ("gpt-5.6-sol-1m", "gpt-6.1-sol"),
+        ("grok-4.6", "grok-4.7"),
+    ] {
+        assert!(
+            !baked.contains_key(old) && !seed.contains_key(old),
+            "{old}: no baked alias"
+        );
+        for configured in [None, Some(false), Some(true)] {
+            let source = configured.map_or_else(String::new, |flag| {
+                format!("[model.\"{old}\"]\nsupports_search_tool = {flag}\n")
+            });
+            let cfg = row_swap_config(&source);
+            for live_flag in [None, Some(false), Some(true)] {
+                let mut live = serde_json::json!({"id": old, "model": wire});
+                if let Some(flag) = live_flag {
+                    live["supportsSearchTool"] = flag.into();
+                }
+                let resolved = resolve_model_list(&cfg, Some(row_swap_prefetched(&live, &baked)));
+                assert_eq!(
+                    resolved[old].info.supports_search_tool,
+                    configured.or(live_flag).unwrap_or(false),
+                    "{old}: missing baked key stays off unless live/config explicitly enables it"
+                );
+                assert!(
+                    resolved[old].info.extra_headers.is_empty(),
+                    "{old}: no removed-row header donation"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn grok_47_baked_and_live_paths_keep_class_policy() {
+    let cfg = row_swap_config("");
+    let seed = default_model_entries(&cfg.endpoints);
+    let row = crate::models::default_model_rows()
+        .iter()
+        .find(|row| row.id.as_deref() == Some("grok-4.7"))
+        .expect("Grok 4.7 must ride the embedded catalog");
+    assert!(!seed.contains_key("grok-4.6"), "no predecessor alias");
+    assert!(!PRE_BAKE_SEED_KEYS.contains(&"grok-4.7"));
+    let expected_efforts: Vec<_> = [
+        (
+            ReasoningEffort::Xhigh,
+            "Extra High Effort",
+            Some("Highest effort and reasoning level"),
+        ),
+        (ReasoningEffort::Ultra, "Ultra Effort", None),
+        (
+            ReasoningEffort::High,
+            "High Effort",
+            Some("Higher implementation quality with extensive reasoning"),
+        ),
+        (
+            ReasoningEffort::Medium,
+            "Medium Effort",
+            Some("Balanced effort with standard implementation and testing"),
+        ),
+        (
+            ReasoningEffort::Low,
+            "Low Effort",
+            Some("Quick, fast implementations"),
+        ),
+    ]
+    .into_iter()
+    .map(|(value, label, description)| ReasoningEffortOption {
+        id: value.as_str().to_owned(),
+        value,
+        label: label.to_owned(),
+        description: description.map(str::to_owned),
+        default: value == ReasoningEffort::High,
+    })
+    .collect();
+    assert_eq!(
+        row.reasoning_efforts.as_deref(),
+        Some(expected_efforts.as_slice())
+    );
+    assert_eq!(
+        (row.supports_search_tool, row.use_responses_lite),
+        (Some(false), None)
+    );
+    let offline = resolve_model_list(&cfg, None);
+    for entry in [&seed["grok-4.7"], &offline["grok-4.7"]] {
+        let info = &entry.info;
+        assert_eq!(
+            (
+                &info.model,
+                info.name.as_deref(),
+                info.system_prompt_label.as_deref()
+            ),
+            (&"grok-4.7".to_owned(), Some("Grok 4.7"), Some("Grok 4.7"))
+        );
+        assert_eq!(
+            (info.context_window.get(), info.max_completion_tokens),
+            (524_288, Some(524_288))
+        );
+        assert_eq!(
+            (info.api_backend.clone(), info.model_family.as_deref()),
+            (ApiBackend::Responses, Some("xai"))
+        );
+        assert_eq!(info.reasoning_efforts, expected_efforts);
+        assert_eq!(
+            (info.supports_reasoning_effort, info.reasoning_effort),
+            (true, Some(ReasoningEffort::High))
+        );
+        assert_eq!(
+            (
+                info.multi_agent_v2,
+                info.strict_responses_input,
+                info.supports_search_tool,
+                info.supports_backend_search,
+                info.use_responses_lite
+            ),
+            (Some(false), false, false, false, false)
+        );
+        assert!(info.extra_headers.is_empty());
+        assert_eq!(info.cache_ttl, None);
+        assert_eq!(info.auto_compact_threshold_percent, Some(80));
+        assert_eq!(info.compaction_at_tokens, row.compaction_at_tokens);
+        assert_eq!(info.compactions_remaining, row.compactions_remaining);
+    }
+    let baked = crate::remote::client::baked_cap_rows();
+    let live = serde_json::json!({"id": "grok-4.7"});
+    let prefetched = row_swap_prefetched(&live, &baked);
+    let resolved = resolve_model_list(&cfg, Some(prefetched.clone()));
+    let entry = &resolved["grok-4.7"];
+    assert_eq!(
+        (
+            entry.info.context_window.get(),
+            entry.info.max_completion_tokens
+        ),
+        (524_288, Some(524_288))
+    );
+    assert_eq!(
+        (
+            entry.info.feed_max_input_tokens,
+            entry.info.feed_max_output_tokens
+        ),
+        (None, None)
+    );
+    assert_eq!(
+        (
+            entry.info.api_backend.clone(),
+            entry.info.model_family.as_deref()
+        ),
+        (ApiBackend::Responses, Some("xai"))
+    );
+    assert!(!entry.info.supports_search_tool);
+    assert_eq!(
+        entry.info.reasoning_efforts,
+        xai_grok_sampling_types::catalog_wire::infer_reasoning_efforts("grok-4.7")
+    );
+    assert_eq!(
+        entry
+            .info
+            .reasoning_efforts
+            .iter()
+            .map(|effort| effort.value)
+            .collect::<Vec<_>>(),
+        [
+            ReasoningEffort::Xhigh,
+            ReasoningEffort::High,
+            ReasoningEffort::Medium,
+            ReasoningEffort::Low
+        ]
+    );
+    let view = model_authority_view(&cfg, "grok-4.7", &Some(prefetched), entry);
+    assert_eq!(view.api_backend.source, FieldSource::Donor);
+    assert_ne!(view.context_window.source, FieldSource::Donor);
+    assert_eq!(view.context_window.value, entry.info.context_window);
+    // The shared matrix exercises every tri-state, alias and config override for this row.
+    assert!(
+        row_swap_replacement_rows()
+            .iter()
+            .any(|row| row.id.as_deref() == Some("grok-4.7"))
+    );
+    row_swap_q36i_all_replacements_resolve();
+}
+
+#[test]
+fn grok_47_rename_retires_all_baked_donors() {
+    let mut cfg = row_swap_config("");
+    let seed = default_model_entries(&cfg.endpoints);
+    let active: Vec<_> = PRE_BAKE_SEED_KEYS
+        .into_iter()
+        .filter(|key| seed.contains_key(*key))
+        .collect();
+    assert!(
+        active.is_empty(),
+        "final bake must retire every historical donor: {active:?}"
+    );
+    assert!(seed.contains_key("grok-4.7"));
+    for key in PRE_BAKE_SEED_KEYS {
+        assert!(!seed.contains_key(key), "{key}: historical seed is absent");
+    }
+    for endpoint in [None, Some(777_777)] {
+        cfg.endpoints.default_context_window = endpoint;
+        cfg.endpoints.default_api_backend = Some(ApiBackend::Messages);
+        for key in ["grok-4.6", "grok-4.7"] {
+            let rows = IndexMap::from([(
+                key.to_owned(),
+                prefetch_model_entry(key, DEFAULT_CONTEXT_WINDOW, ApiBackend::default()),
+            )]);
+            let resolved = resolve_model_list(&cfg, Some(rows.clone()));
+            let entry = &resolved[key];
+            let view = model_authority_view(&cfg, key, &Some(rows), entry);
+            let donor = seed.get(key);
+            // Upstream 2bdd1d6a config.rs:2843-2858 retains current same-key donors after renames.
+            let expected_window = donor.map_or(endpoint.unwrap_or(256_000), |entry| {
+                entry.info.context_window.get()
+            });
+            assert_eq!(
+                (
+                    entry.info.context_window.get(),
+                    view.context_window.value.get(),
+                    view.context_window.source
+                ),
+                (
+                    expected_window,
+                    expected_window,
+                    if donor.is_some() {
+                        FieldSource::Donor
+                    } else if endpoint.is_some() {
+                        FieldSource::EndpointDefaults
+                    } else {
+                        FieldSource::BuiltIn
+                    }
+                )
+            );
+            // Upstream 2bdd1d6a config.rs:2844,2863-2864 preserves donor backend authority.
+            assert_eq!(
+                (
+                    entry.info.api_backend.clone(),
+                    view.api_backend.value,
+                    view.api_backend.source
+                ),
+                (
+                    ApiBackend::Responses,
+                    ApiBackend::Responses,
+                    if donor.is_some() {
+                        FieldSource::Donor
+                    } else {
+                        FieldSource::CatalogInference
+                    }
+                )
+            );
+            assert_eq!(entry.info.model_family.as_deref(), Some("xai"));
+        }
+        let baked = crate::remote::client::baked_cap_rows();
+        assert!(!baked.contains_key("grok-4.6"));
+        let parsed = row_swap_prefetched(&serde_json::json!({"id": "grok-4.7"}), &baked);
+        let resolved = resolve_model_list(&cfg, Some(parsed));
+        assert_eq!(
+            resolved["grok-4.7"].info.context_window.get(),
+            524_288,
+            "actual q36i backfill is distinct from raw placeholder donation"
+        );
+    }
+}
+
+#[test]
+#[serial]
+fn grok_47_rename_keeps_auxiliary_defaults_and_catalog_guard() {
+    use crate::config::{ModelOverrideConfig, PromptSuggestModelPin as Pin};
+    use crate::session::helpers::prompt_suggest::effective_suggest_model;
+
+    let _env: Vec<_> = [
+        "GROK_WEB_SEARCH_MODEL",
+        "GROK_SESSION_SUMMARY_MODEL",
+        "GROK_IMAGE_DESCRIPTION_MODEL",
+        "GROK_PROMPT_SUGGESTIONS_MODEL",
+    ]
+    .into_iter()
+    .map(EnvGuard::unset)
+    .collect();
+    let raw: toml::Value = toml::from_str("").unwrap();
+    let defaults = ModelOverrideConfig::resolve(None, None, &raw, None);
+    assert_eq!(
+        crate::models::default_image_description_model(),
+        "gpt-6.1-terra"
+    );
+    assert_eq!(defaults.image_description.as_deref(), Some("gpt-6.1-terra"));
+    assert_eq!(defaults.prompt_suggestion, Pin::Unpinned);
+    let cfg = row_swap_config("");
+    let catalog = resolve_model_list(&cfg, None);
+    let in_catalog = |key: &str| catalog.contains_key(key);
+    for off in [false, true] {
+        for pin in [Pin::Env("grok-4.6".into()), Pin::Pinned("grok-4.6".into())] {
+            assert_eq!(
+                effective_suggest_model(
+                    &pin,
+                    Some("grok-4.7"),
+                    Some("gpt-6.1-terra"),
+                    off,
+                    in_catalog
+                ),
+                None,
+                "removed explicit Grok prompt pin must not alias or fall back"
+            );
+        }
+        assert_eq!(
+            effective_suggest_model(
+                &Pin::Unpinned,
+                Some("grok-4.6"),
+                Some("grok-4.7"),
+                off,
+                in_catalog
+            ),
+            None,
+            "removed client hint must not alias or fall back"
+        );
+        for pin in [Pin::Env("grok-4.7".into()), Pin::Pinned("grok-4.7".into())] {
+            assert_eq!(
+                effective_suggest_model(&pin, Some("gpt-6.1-terra"), None, off, in_catalog)
+                    .as_deref(),
+                Some("grok-4.7")
+            );
+        }
+        assert_eq!(
+            effective_suggest_model(
+                &Pin::Unpinned,
+                Some("grok-4.7"),
+                Some("gpt-6.1-terra"),
+                off,
+                in_catalog
+            )
+            .as_deref(),
+            Some("grok-4.7")
+        );
+        for session in ["gpt-6.1-terra", "grok-4.7"] {
+            assert_eq!(
+                effective_suggest_model(&Pin::Unpinned, None, Some(session), off, in_catalog)
+                    .as_deref(),
+                Some(session)
+            );
+        }
+        for session in [None, Some("grok-4.6"), Some("not-catalogued")] {
+            assert_eq!(
+                effective_suggest_model(&Pin::Unpinned, None, session, off, in_catalog),
+                None
+            );
+        }
+    }
+    let remote = crate::util::config::RemoteSettings {
+        image_description_model: Some("grok-4.6".into()),
+        prompt_suggestion_model: Some("grok-4.6".into()),
+        ..Default::default()
+    };
+    let remote_only = ModelOverrideConfig::resolve(None, None, &raw, Some(&remote));
+    assert_eq!(remote_only.image_description.as_deref(), Some("grok-4.6"));
+    assert_eq!(
+        remote_only.prompt_suggestion,
+        Pin::Pinned("grok-4.6".into())
+    );
+    assert_eq!(
+        effective_suggest_model(
+            &remote_only.prompt_suggestion,
+            None,
+            Some("gpt-6.1-terra"),
+            false,
+            in_catalog
+        ),
+        None
+    );
+    let local: toml::Value = toml::from_str(
+        "[models]\nimage_description = 'grok-4.7'\nprompt_suggestion = 'grok-4.7'\n",
+    )
+    .unwrap();
+    let local_wins = ModelOverrideConfig::resolve(None, None, &local, Some(&remote));
+    assert_eq!(local_wins.image_description.as_deref(), Some("grok-4.7"));
+    assert_eq!(local_wins.prompt_suggestion, Pin::Pinned("grok-4.7".into()));
+    assert_eq!(
+        effective_suggest_model(&local_wins.prompt_suggestion, None, None, false, in_catalog)
+            .as_deref(),
+        Some("grok-4.7")
+    );
+    {
+        let _image = EnvGuard::set("GROK_IMAGE_DESCRIPTION_MODEL", "grok-4.6");
+        let _prompt = EnvGuard::set("GROK_PROMPT_SUGGESTIONS_MODEL", "grok-4.6");
+        let env_wins = ModelOverrideConfig::resolve(None, None, &local, Some(&remote));
+        assert_eq!(
+            env_wins.image_description.as_deref(),
+            Some("grok-4.6"),
+            "explicit image pins are not catalog-guarded or migrated"
+        );
+        assert_eq!(env_wins.prompt_suggestion, Pin::Env("grok-4.6".into()));
+        assert_eq!(
+            effective_suggest_model(
+                &env_wins.prompt_suggestion,
+                None,
+                Some("grok-4.7"),
+                false,
+                in_catalog
+            ),
+            None
+        );
+    }
+    let old_local: toml::Value = toml::from_str(
+        "[models]\nimage_description = 'grok-4.6'\nprompt_suggestion = 'grok-4.6'\n",
+    )
+    .unwrap();
+    let explicit_old = ModelOverrideConfig::resolve(None, None, &old_local, None);
+    assert_eq!(explicit_old.image_description.as_deref(), Some("grok-4.6"));
+    assert_eq!(
+        effective_suggest_model(
+            &explicit_old.prompt_suggestion,
+            None,
+            Some("grok-4.7"),
+            false,
+            in_catalog
+        ),
+        None
+    );
+    let alias = crate::util::config::NON_REASONING_PROMPT_SUGGEST_MODEL;
+    assert!(!catalog.contains_key(alias));
+    let alias_cfg = row_swap_config(&format!("[model.\"{alias}\"]\nmodel = '{alias}'\n"));
+    let with_alias = resolve_model_list(&alias_cfg, None);
+    assert_eq!(
+        effective_suggest_model(&Pin::Unpinned, None, Some("gpt-6.1-terra"), true, |key| {
+            with_alias.contains_key(key)
+        })
+        .as_deref(),
+        Some(alias)
+    );
+    // An explicit old live/config row remains selectable; removal is not a provider ban.
+    let old_cfg = row_swap_config("[model.\"grok-4.6\"]\nmodel = 'grok-4.6'\n");
+    let with_old = resolve_model_list(&old_cfg, None);
+    assert_eq!(
+        effective_suggest_model(&Pin::Pinned("grok-4.6".into()), None, None, false, |key| {
+            with_old.contains_key(key)
+        })
+        .as_deref(),
+        Some("grok-4.6")
+    );
+}
+
+fn assert_final_catalogue_inventory() {
+    let entries = default_model_entries(&EndpointsConfig::default());
+    let active: Vec<_> = PRE_BAKE_SEED_KEYS
+        .into_iter()
+        .filter(|key| entries.contains_key(*key))
+        .collect();
+    assert!(
+        active.is_empty(),
+        "historical seed keys are retired: {active:?}"
+    );
+    // Independent declared inventory from immutable incoming e5a5ce0f JSON.
+    let mut expected = vec![
+        "claude-opus-5.5",
+        "claude-sonnet-5.5",
+        "gemini-3.1-pro-preview",
+        "gemini-3.8-flash",
+        "gemini-3.8-flash-cyber",
+        "gemini-4-argon",
+        "gemini-4-carbon",
+        "gpt-6-luna",
+        "gpt-6.1-sol",
+        "gpt-6.1-terra",
+        "grok-4.7",
+    ];
+    expected.sort_unstable();
+    assert_eq!(
+        entries.keys().map(String::as_str).collect::<Vec<_>>(),
+        expected,
+        "only the approved eleven-row catalogue is accepted"
+    );
+}
+fn test_model_entry(
+    model: &str,
+    base_url: &str,
+    api_key: Option<&str>,
+    env_key: Option<&str>,
+    api_base_url: Option<&str>,
+) -> ModelEntry {
+    ModelEntry {
+        info: ModelInfo {
+            model: model.to_string(),
+            base_url: base_url.to_string(),
+            context_window: NonZeroU64::new(200_000).unwrap(),
+            ..Default::default()
+        },
+        mtls_cert_dir: None,
+        api_key: api_key.map(|s| s.to_string()),
+        env_key: env_key.map(EnvKeys::single),
+        auth_provider: None,
+        api_base_url: api_base_url.map(|s| s.to_string()),
+    }
+}
+#[test]
+fn user_override_adds_api_key_to_default_model() {
+    let dm = crate::models::default_model();
+    let raw_config: toml::Value = toml::from_str(&format!(
+        r#"
+            [model."{dm}"]
+            api_key = "user-custom-api-key"
+            "#,
+    ))
+    .unwrap();
+    let cfg = Config::new_from_toml_cfg(&raw_config).expect("config should parse");
+    let resolved = resolve_model_list(&cfg, None);
+    let model = resolved.get(dm).expect("model should exist");
+    assert_eq!(model.api_key, Some("user-custom-api-key".to_string()));
+    assert_eq!(model.info.model, dm);
+    assert_eq!(
+        model.info.base_url, CLI_CHAT_PROXY_BASE_URL_DEFAULT,
+        "base_url should inherit from default, not be stale"
+    );
 }

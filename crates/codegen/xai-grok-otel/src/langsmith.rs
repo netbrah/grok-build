@@ -167,6 +167,7 @@ fn is_successful_status_command_root(span: &opentelemetry_sdk::trace::SpanData) 
 pub(super) struct LangSmithSpanExporter {
     inner: opentelemetry_otlp::SpanExporter,
     include_successful_status_commands: bool,
+    redact: crate::provider::SpanRedactor,
 }
 
 impl std::fmt::Debug for LangSmithSpanExporter {
@@ -250,6 +251,7 @@ pub(super) fn build_exporter<C: opentelemetry_http::HttpClient + 'static>(
     endpoint: &str,
     headers: HashMap<String, String>,
     client: C,
+    redact: crate::provider::SpanRedactor,
 ) -> Result<LangSmithSpanExporter, opentelemetry_otlp::ExporterBuildError> {
     let client = PrivateHttpClient {
         inner: client,
@@ -268,6 +270,7 @@ pub(super) fn build_exporter<C: opentelemetry_http::HttpClient + 'static>(
                 .ok()
                 .as_deref(),
         ),
+        redact,
     })
 }
 
@@ -279,7 +282,7 @@ impl opentelemetry_sdk::trace::SpanExporter for LangSmithSpanExporter {
         if !self.include_successful_status_commands {
             batch.retain(|span| !is_successful_status_command_root(span));
         }
-        crate::redact::redact_batch(&mut batch);
+        (self.redact)(&mut batch);
         add_identity_metadata(&mut batch);
         let span_count = batch.len();
         let trace_id = batch

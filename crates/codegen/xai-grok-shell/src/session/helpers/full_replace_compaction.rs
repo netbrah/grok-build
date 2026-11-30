@@ -17,7 +17,7 @@ use xai_grok_compaction::{
     FullReplaceObserver, LlmCompactionOutput,
 };
 use xai_grok_sampler::SamplerConfig as SamplingConfig;
-use xai_grok_sampling_types::{ConversationItem, HostedTool, ToolSpec};
+use xai_grok_sampling_types::ConversationItem;
 use xai_grok_telemetry::events::{CompactionRetryDegraded, CompactionTrigger};
 
 use xai_chat_state::compaction_utils::{
@@ -30,7 +30,8 @@ use crate::session::helpers::prepared_compaction_history::{
     PreparedCompactionHistory, build_compaction_chat_history,
 };
 use crate::session::helpers::session_compact::{
-    COMPACT_FAILED_PREFIX, CompactFailure, CompactOutput, generate_session_compact,
+    COMPACT_FAILED_PREFIX, CompactFailure, CompactOutput, CompactionToolSurface,
+    generate_session_compact,
 };
 
 #[derive(Default)]
@@ -51,8 +52,7 @@ impl SamplerState {
 pub(crate) struct ShellCompactionSampler {
     use_short_prompt: bool,
     user_context: Option<String>,
-    tools: Vec<ToolSpec>,
-    hosted_tools: Vec<HostedTool>,
+    tool_surface: CompactionToolSurface,
     compaction_tool_tokens: u64,
     client: OaiCompatClient,
     session_id: acp::SessionId,
@@ -72,8 +72,7 @@ impl ShellCompactionSampler {
     pub(crate) fn new(
         use_short_prompt: bool,
         user_context: Option<String>,
-        tools: Vec<ToolSpec>,
-        hosted_tools: Vec<HostedTool>,
+        tool_surface: CompactionToolSurface,
         compaction_tool_tokens: u64,
         client: OaiCompatClient,
         session_id: acp::SessionId,
@@ -86,8 +85,7 @@ impl ShellCompactionSampler {
         Self {
             use_short_prompt,
             user_context,
-            tools,
-            hosted_tools,
+            tool_surface,
             compaction_tool_tokens,
             client,
             session_id,
@@ -126,6 +124,7 @@ impl CompactionSampler for ShellCompactionSampler {
             turns.to_vec(),
             self.user_context.as_deref(),
             self.use_short_prompt,
+            self.sampling_config.max_request_bytes,
             self.compaction_tool_tokens,
         );
         self.state.lock().unwrap().record_attempt(&chat_history);
@@ -133,8 +132,7 @@ impl CompactionSampler for ShellCompactionSampler {
         match generate_session_compact(
             chat_history,
             self.compaction_tool_tokens,
-            self.tools.clone(),
-            self.hosted_tools.clone(),
+            self.tool_surface.clone(),
             self.client.clone(),
             self.session_id.clone(),
             &self.sampling_config,

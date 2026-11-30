@@ -9,8 +9,11 @@ use xai_grok_tools::types::output::{MCPOutput, ToolOutput, ToolRunResult};
 
 /// A successful MCP shape carrying the failure flag — `is_error()` true.
 fn errored_mcp_result() -> ToolRunResult {
-    let mut mcp =
-        MCPOutput::okay_output("browser_screenshot".into(), "browser-use".into(), "boom".into());
+    let mut mcp = MCPOutput::okay_output(
+        "browser_screenshot".into(),
+        "browser-use".into(),
+        "boom".into(),
+    );
     mcp.is_error = true;
     ToolRunResult {
         output: ToolOutput::MCP(mcp),
@@ -36,11 +39,9 @@ async fn failed_tool_execution_marks_item_is_error() {
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
-            let (gateway_tx, _) = tokio::sync::mpsc::unbounded_channel::<
-                xai_acp_lib::AcpClientMessage,
-            >();
-            let (persistence_tx, _) =
-                tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+            let (gateway_tx, _) =
+                tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
+            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
             let actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
             let parsed_args = serde_json::json!({});
             let followups = actor
@@ -51,6 +52,7 @@ async fn failed_tool_execution_marks_item_is_error() {
                     effective_tool_name: "browser_screenshot",
                     drained: DrainedToolSuccess::new(errored_mcp_result()),
                     concatenated_json_count: 0,
+                    coercion_note: None,
                     model_id: "test-model",
                     tool_parsed_args: &parsed_args,
                     model_output_override: None,
@@ -77,11 +79,9 @@ async fn interrupted_wait_result_marks_item_is_error() {
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
-            let (gateway_tx, _) = tokio::sync::mpsc::unbounded_channel::<
-                xai_acp_lib::AcpClientMessage,
-            >();
-            let (persistence_tx, _) =
-                tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+            let (gateway_tx, _) =
+                tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
+            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
             let actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
             let parsed_args = serde_json::json!({});
             // A successful (non-error) output, aborted-wait flagged.
@@ -102,6 +102,7 @@ async fn interrupted_wait_result_marks_item_is_error() {
                     effective_tool_name: "wait_tasks",
                     drained: DrainedToolSuccess::new(ok_result),
                     concatenated_json_count: 0,
+                    coercion_note: None,
                     model_id: "test-model",
                     tool_parsed_args: &parsed_args,
                     model_output_override: None,
@@ -128,11 +129,9 @@ async fn tool_error_result_marks_item_is_error() {
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {
-            let (gateway_tx, _) = tokio::sync::mpsc::unbounded_channel::<
-                xai_acp_lib::AcpClientMessage,
-            >();
-            let (persistence_tx, _) =
-                tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+            let (gateway_tx, _) =
+                tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
+            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
             let actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await;
             let err = anyhow::anyhow!("simulated tool execution failure");
             let _ = actor
@@ -143,6 +142,7 @@ async fn tool_error_result_marks_item_is_error() {
                     None,
                     &err,
                     "test-model",
+                    None,
                 )
                 .await;
             let conv = actor.chat_state_handle.get_conversation().await;

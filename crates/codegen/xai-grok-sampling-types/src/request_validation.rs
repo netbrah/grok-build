@@ -11,27 +11,18 @@
 //!   buffer), then `try_reserve_exact(count)` + capped second pass whose
 //!   length must equal the count; typed failures distinguish counter
 //!   overflow, cap exceeded, allocation failure, and pass-length mismatch.
-//! - N3 per-item token cap (L1883-1893): inclusive
-//!   `MAX_MODEL_CONTEXT_ITEM_TOKENS = 100_000` over every final-projected
-//!   item (post-coalesce messages, system blocks, complete tool definitions).
 //! - N4 max_tokens range (L1860-1862): the full `u32` range (incl. 0) is
 //!   accepted; the validator carries no profile/policy parameter.
 //!
 //! `validate_and_encode_messages_request` runs the gate-ordered checks
-//! (N1 count → N3 per-item → N2 two-pass body) and returns the encoded
+//! (N1 count → N2 two-pass body) and returns the encoded
 //! carrier whose bytes ARE the wire body (byte-identity pinned by T13).
 
 use std::fmt;
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use serde::Serialize;
-use xai_token_estimation::{BYTES_PER_TOKEN, estimate_tokens, estimate_image_tokens};
-
-use crate::messages::{
-    ContentBlock, ImageSource, Message, MessageContent, MessageRole, MessagesRequest,
-    SystemParam, ToolResultContent,
-};
+use crate::messages::{ContentBlock, MessageContent, MessageRole, MessagesRequest};
 
 /// N1 (spec L1863): "The request `messages` array contains at most 100,000
 /// entries."
@@ -42,12 +33,10 @@ pub const MAX_MESSAGES_REQUEST_ITEMS: usize = 100_000;
 /// request-safety bound, not model capability metadata."
 pub const MAX_ENCODED_MESSAGES_REQUEST_BYTES: u64 = 32_000_000;
 
-/// N3 (spec L1883-1884): "Codex defines the inclusive
-/// `MAX_MODEL_CONTEXT_ITEM_TOKENS = 100_000`." Inclusive: an item estimating
-/// exactly 100_000 tokens is accepted (strictly-greater rejects).
-pub const MAX_MODEL_CONTEXT_ITEM_TOKENS: u64 = 100_000;
+/// Inclusive replay budget for older signed thinking. This is not a request limit.
+pub const MAX_OLDER_THINKING_REPLAY_TOKENS: u64 = 100_000;
 
-/// One capped item of the request (0-based index).
+/// One request item for serialization diagnostics (0-based index).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ItemRef {
     MessageItem(usize),
@@ -67,16 +56,13 @@ impl fmt::Display for ItemRef {
 
 /// Local pre-HTTP validation failure for the Messages wire request's hard
 /// caps. Every variant is non-retryable by construction: these are
-/// client-side, deterministic violations (N1/N2/N3) — re-encoding the same
+/// client-side, deterministic violations (N1/N2) — re-encoding the same
 /// request cannot change the outcome. Display phrasings are verified (T14)
 /// to match no retryable classifier family (CROSSWIRE-1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RequestValidationError {
     /// N1: the `messages` array exceeds MAX_MESSAGES_REQUEST_ITEMS.
     TooManyMessages { count: usize },
-    /// N3: an item's model-visible token estimate exceeds
-    /// MAX_MODEL_CONTEXT_ITEM_TOKENS (strictly-greater).
-    ItemTokenLimitExceeded { item: ItemRef, estimated_tokens: u64 },
     /// N2: the compact JSON request exceeds MAX_ENCODED_MESSAGES_REQUEST_BYTES.
     EncodedBodyTooLarge { bytes: u64 },
     /// N2: the counting pass's byte counter overflowed (checked_add).
@@ -134,6 +120,7 @@ pub enum RequestValidationError {
     /// V1: `stream` must be omitted or `true` (PIPE L3937-3938: transport
     /// always requests streaming output; OQ-2 default ruling).
     StreamFieldInvalid { value: bool },
+    NativeHistory { reason: crate::conversation::native_search_history::NativePlanRefusal },
 }
 
 impl fmt::Display for RequestValidationError {
@@ -142,13 +129,6 @@ impl fmt::Display for RequestValidationError {
             RequestValidationError::TooManyMessages { count } => write!(
                 f,
                 "messages array has {count} entries; limit {MAX_MESSAGES_REQUEST_ITEMS} (non-retryable, local)"
-            ),
-            RequestValidationError::ItemTokenLimitExceeded {
-                item,
-                estimated_tokens,
-            } => write!(
-                f,
-                "context item {item} estimates {estimated_tokens} tokens; per-item limit {MAX_MODEL_CONTEXT_ITEM_TOKENS} (non-retryable, local)"
             ),
             RequestValidationError::EncodedBodyTooLarge { bytes } => write!(
                 f,
@@ -217,6 +197,9 @@ impl fmt::Display for RequestValidationError {
                 f,
                 "cache_control marker at block index {at} must sit on the last markable block of its block list (non-retryable, local)"
             ),
+            RequestValidationError::NativeHistory { reason } => write!(
+                f, "native history refused: {reason:?} (non-retryable, local)"
+            ),
             RequestValidationError::StreamFieldInvalid { value } => write!(
                 f,
                 "stream must be omitted or true; got {value} (non-retryable, local)"
@@ -226,6 +209,111 @@ impl fmt::Display for RequestValidationError {
 }
 
 impl std::error::Error for RequestValidationError {}
+
+/// Independent request authority survives loss of its optional proof.
+#[derive(Clone)]
+pub struct NativeHistoryRequest {
+    context: crate::conversation::native_search_history::NativeHistoryRequestContext,
+    plan: Option<crate::conversation::native_search_history::NativeHistoryPlan>,
+}
+
+impl NativeHistoryRequest {
+    pub fn new(
+        context: crate::conversation::native_search_history::NativeHistoryRequestContext,
+        plan: Option<crate::conversation::native_search_history::NativeHistoryPlan>,
+    ) -> Self {
+        Self { context, plan }
+    }
+
+    pub fn context(
+        &self,
+    ) -> &crate::conversation::native_search_history::NativeHistoryRequestContext {
+        &self.context
+    }
+
+    pub fn plan(&self) -> Option<&crate::conversation::native_search_history::NativeHistoryPlan> {
+        self.plan.as_ref()
+    }
+
+    pub fn invalidate_plan(&mut self) {
+        self.plan = None;
+    }
+}
+
+impl fmt::Debug for NativeHistoryRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NativeHistoryRequest")
+            .field("requirement", &self.context.requirement())
+            .field("has_plan", &self.plan.is_some())
+            .finish()
+    }
+}
+
+/// Check the outgoing request without deriving authority from its optional proof.
+pub fn check_native_history_request(
+    request: &crate::ConversationRequest,
+    context: &crate::conversation::native_search_history::NativeHistoryRequestContext,
+    plan: Option<&crate::conversation::native_search_history::NativeHistoryPlan>,
+) -> Result<(), crate::conversation::native_search_history::NativePlanRefusal> {
+    use crate::conversation::native_search_history::{NativeHistoryRequirement, NativePlanRefusal};
+    if request
+        .native_bound_preparation
+        .as_ref()
+        .is_some_and(|preparation| preparation.requirement() == NativeHistoryRequirement::Selected)
+        && context.requirement() != NativeHistoryRequirement::Selected
+    {
+        return Err(NativePlanRefusal::MissingPlan);
+    }
+    let plan = match (context.requirement(), plan) {
+        (NativeHistoryRequirement::Inactive, None) => return Ok(()),
+        (NativeHistoryRequirement::Inactive, Some(_)) => {
+            return Err(NativePlanRefusal::InactivePlan);
+        }
+        (NativeHistoryRequirement::Selected, None) => return Err(NativePlanRefusal::MissingPlan),
+        (NativeHistoryRequirement::Selected, Some(plan)) => plan,
+    };
+    if context != plan.context()
+        || request.model.as_deref() != Some(context.capture().target.model.as_str())
+        || request.search_admission != Some(context.capture().original_admission)
+    {
+        return Err(NativePlanRefusal::StaleContext);
+    }
+    crate::conversation::native_search_history::native_encoded_len(
+        &request.items,
+        crate::conversation::native_search_history::NATIVE_SNAPSHOT_PAYLOAD_BYTES,
+    )
+    .map_err(|_| NativePlanRefusal::InvalidHistory)?;
+    let actual =
+        serde_json::to_value(&request.items).map_err(|_| NativePlanRefusal::InvalidHistory)?;
+    let expected: serde_json::Value = serde_json::from_slice(plan.post_history_bytes())
+        .map_err(|_| NativePlanRefusal::InvalidHistory)?;
+    if actual != expected {
+        return Err(NativePlanRefusal::InvalidHistory);
+    }
+    Ok(())
+}
+
+/// The final carrier is the built HTTP body; the candidate only detects stale cached pairs.
+pub fn validate_native_messages_send(
+    context: &crate::conversation::native_search_history::NativeHistoryRequestContext,
+    plan: Option<&crate::conversation::native_search_history::NativeHistoryPlan>,
+    actual: &crate::conversation::native_search_history::NativeFinalCarrier,
+    expected: Option<&crate::conversation::native_search_history::NativeFinalCarrier>,
+) -> Result<
+    crate::conversation::native_search_history::NativeHistoryReady,
+    crate::conversation::native_search_history::NativePlanRefusal,
+> {
+    use crate::conversation::native_search_history::{
+        NativeHistoryRequirement, NativePlanRefusal, validate_native_history_plan,
+    };
+    if context.requirement() == NativeHistoryRequirement::Selected
+        && plan.is_some()
+        && expected != Some(actual)
+    {
+        return Err(NativePlanRefusal::FinalCarrierChanged);
+    }
+    validate_native_history_plan(context, plan, actual)
+}
 
 /// The N2 encoded carrier: exactly the bytes that reach transport. Debug is
 /// manual (byte count only) so the body never leaks into logs. REQVALID-1
@@ -355,93 +443,10 @@ fn encode_two_pass<S: FnMut(&mut dyn Write) -> std::io::Result<()>>(
     Ok(buf)
 }
 
-/// N3 per-item gate: compact JSON of the item, then the model-visible token
-/// estimator (formula NOT normative; the 100_000 constant is). Strictly
-/// greater than the cap rejects, so exactly 100_000 is accepted (N3
-/// inclusive).
-fn check_item_tokens<T: Serialize>(item: &T, ref_: ItemRef) -> Result<(), RequestValidationError> {
-    let item_json = serde_json::to_vec(item).map_err(|_| {
-        RequestValidationError::ItemEncodingFailed {
-            item: ref_,
-        }
-    })?;
-    // serde_json output is always valid UTF-8; from_utf8_lossy borrows
-    // (no allocation) and `estimate_tokens` uses byte length only.
-    let estimated = estimate_tokens(&String::from_utf8_lossy(&item_json));
-    if estimated > MAX_MODEL_CONTEXT_ITEM_TOKENS {
-        return Err(RequestValidationError::ItemTokenLimitExceeded {
-            item: ref_,
-            estimated_tokens: estimated,
-        });
-    }
-    Ok(())
-}
-
-/// N3 per-item gate for MESSAGES (REQVALID-1 47a-FIX, ruling R-1): the
-/// compact-JSON byte count MINUS the raw Base64 image payload, PLUS a flat
-/// `IMAGE_TOKEN_ESTIMATE` (765) per Base64 image part. Base64 data is
-/// unescaped in compact JSON (the alphabet carries no character needing JSON
-/// escaping), so the subtraction is exact. For an image-less message the
-/// subtraction is zero and the estimate is byte-identical to the plain
-/// bytes/4 path — `estimate_tokens` is exactly `len / BYTES_PER_TOKEN`.
-/// `ImageSource::Url` parts are deliberately left at the plain JSON/4
-/// estimate (small text; R-1 Url clause).
-fn check_message_tokens(message: &Message, ref_: ItemRef) -> Result<(), RequestValidationError> {
-    let item_json = serde_json::to_vec(message).map_err(|_| {
-        RequestValidationError::ItemEncodingFailed {
-            item: ref_,
-        }
-    })?;
-    let (payload_bytes, image_count) = base64_image_stats(message);
-    let text_bytes = item_json.len() as u64 - payload_bytes;
-    let estimated = text_bytes / BYTES_PER_TOKEN + estimate_image_tokens(image_count);
-    if estimated > MAX_MODEL_CONTEXT_ITEM_TOKENS {
-        return Err(RequestValidationError::ItemTokenLimitExceeded {
-            item: ref_,
-            estimated_tokens: estimated,
-        });
-    }
-    Ok(())
-}
-
-/// (raw-payload bytes, count) over every Base64 image part in the message's
-/// content blocks, including images nested in tool results.
-fn base64_image_stats(message: &Message) -> (u64, u64) {
-    match &message.content {
-        MessageContent::Text(_) => (0, 0),
-        MessageContent::Blocks(blocks) => image_stats_in_blocks(blocks),
-    }
-}
-
-fn image_stats_in_blocks(blocks: &[ContentBlock]) -> (u64, u64) {
-    let mut payload_bytes = 0u64;
-    let mut image_count = 0u64;
-    for block in blocks {
-        match block {
-            ContentBlock::Image { source, .. } => {
-                if let ImageSource::Base64 { data, .. } = source {
-                    payload_bytes += data.len() as u64;
-                    image_count += 1;
-                }
-            }
-            ContentBlock::ToolResult { content, .. } => {
-                if let ToolResultContent::Blocks(nested) = content {
-                    let (nested_bytes, nested_count) = image_stats_in_blocks(nested);
-                    payload_bytes += nested_bytes;
-                    image_count += nested_count;
-                }
-            }
-            _ => {}
-        }
-    }
-    (payload_bytes, image_count)
-}
-
 /// REQVALID-1 47a entry point. Gate order (cheap → expensive; N1's "before
 /// counting serialization or body allocation" is structural):
 /// 1. N1 message count — ZERO serialization.
-/// 2. N3 per-item token cap on the final projected form.
-/// 3. N2 two-pass encoded-body cap.
+/// 2. N2 two-pass encoded-body cap.
 ///
 /// N4: NO max_tokens range check (full `u32` incl. 0 accepted); the
 /// signature takes NO profile/policy parameter.
@@ -450,24 +455,46 @@ pub fn validate_and_encode_messages_request(
 ) -> Result<EncodedMessagesRequest, RequestValidationError> {
     // 47b D-1 split, GREEN: the combined 47a entry point runs the V1
     // invariant gate (closed obligations set) FIRST with zero
-    // serialization, then the 47a caps engine (N1 → N3 (R-1) → N2) — the
+    // serialization, then the 47a caps engine (N1 → N2) — the
     // same gate order as the 47b `validate`→`encode` split, so every
     // byte-identity pin (T8/T9/T13/T19) stays load-bearing on both paths.
     crate::request_builder::validate_messages_request_invariants(
         request,
         &crate::request_builder::RequestObligations::closed_set(),
     )?;
+    let mut native_calls = std::collections::BTreeSet::new();
+    let mut native_answers = std::collections::BTreeSet::new();
+    for message in request.messages() {
+        let crate::messages::MessageContent::Blocks(blocks) = &message.content else {
+            continue;
+        };
+        for block in blocks {
+            let invalid = match block {
+                crate::messages::ContentBlock::ServerToolUse { id, .. } => {
+                    !matches!(message.role, crate::messages::MessageRole::Assistant)
+                        || id.is_empty()
+                        || !native_calls.insert(id.as_str())
+                }
+                crate::messages::ContentBlock::ToolSearchToolResult { tool_use_id, .. } => {
+                    !matches!(message.role, crate::messages::MessageRole::Assistant)
+                        || !native_answers.insert(tool_use_id.as_str())
+                }
+                crate::messages::ContentBlock::ToolResult { tool_use_id, .. } => {
+                    native_calls.contains(tool_use_id.as_str())
+                }
+                _ => false,
+            };
+            if invalid {
+                return Err(RequestValidationError::NativeHistory {
+                    reason: crate::conversation::native_search_history::NativePlanRefusal::InvalidHistory,
+                });
+            }
+        }
+    }
     encode_caps(request)
 }
 
-/// The 47a caps engine — gate order N1 → N3 (R-1 image pricing) → N2,
-/// unchanged by the 47b split (D-1). Shared by the combined 47a entry
-/// point and `ValidatedMessagesRequest::encode` (the 47b typestate path),
-/// so every byte-identity pin (T8/T9/T13/T19) stays load-bearing on both.
-///
-/// Gate 2 (N3) is the extracted [`n3_item_caps`] — the gate order
-/// N1 → N3 → N2 and the intra-N3 sub-check order are unchanged by the
-/// extraction (apex-ayl.89).
+/// Shared message-count and two-pass body limits for both encoding paths.
 pub(crate) fn encode_caps(request: &MessagesRequest) -> Result<EncodedMessagesRequest, RequestValidationError> {
     // Gate 1 (N1, spec L1863): message count — zero serialization.
     if request.messages().len() > MAX_MESSAGES_REQUEST_ITEMS {
@@ -475,11 +502,7 @@ pub(crate) fn encode_caps(request: &MessagesRequest) -> Result<EncodedMessagesRe
             count: request.messages().len(),
         });
     }
-    // Gate 2 (N3, spec L1883): per-item token cap over the final projected
-    // form — extracted to `n3_item_caps` (apex-ayl.89, C1-lite guardrail
-    // entry); position, order, and error precedence are unchanged.
-    n3_item_caps(request)?;
-    // Gate 3 (N2, spec L1873): two-pass encoded-body cap — counting pass
+    // Gate 2 (N2, spec L1873): two-pass encoded-body cap — counting pass
     // (checked_add, no body buffer) → cap → try_reserve_exact → second
     // pass → pass-length equality. Only the carrier bytes reach transport.
     let bytes = encode_two_pass(
@@ -492,50 +515,11 @@ pub(crate) fn encode_caps(request: &MessagesRequest) -> Result<EncodedMessagesRe
     Ok(EncodedMessagesRequest(bytes))
 }
 
-/// N3 (spec L1883): the per-item token cap over the final projected form —
-/// every element of `messages` (post-coalesce form), each system item, each
-/// complete tool definition. The intra-check order is messages → system
-/// blocks → tool definitions (a double violation reports the same
-/// `ItemRef`/error text pre/post extraction — fix-pass 1 m5). Extracted
-/// from `encode_caps` so the shell's validate-before-install compaction
-/// guard (apex-ayl.89, C1-lite) runs exactly the gate the wire request
-/// would face.
-fn n3_item_caps(request: &MessagesRequest) -> Result<(), RequestValidationError> {
-    for (i, message) in request.messages().iter().enumerate() {
-        check_message_tokens(message, ItemRef::MessageItem(i))?;
-    }
-    if let Some(system) = request.system() {
-        match system {
-            // Text(s) → ONE item (base instructions); Blocks(v) → ONE item
-            // per TextBlock (stage SDD §2.1 enumeration).
-            SystemParam::Text(_) => check_item_tokens(system, ItemRef::SystemBlock(0))?,
-            SystemParam::Blocks(blocks) => {
-                for (i, block) in blocks.iter().enumerate() {
-                    check_item_tokens(block, ItemRef::SystemBlock(i))?;
-                }
-            }
-        }
-    }
-    if let Some(tools) = request.tools() {
-        // ONE item per complete ToolParam: the input schema is a
-        // byte-subset of the whole definition and the estimator is monotone
-        // in byte count, so the definition subsumes the schema-alone row
-        // (recorded mapping decision, stage SDD §2).
-        for (i, tool) in tools.iter().enumerate() {
-            check_item_tokens(tool, ItemRef::Tool(i))?;
-        }
-    }
-    Ok(())
-}
-
-/// apex-ayl.89 (C1-lite guardrail entry): the N3 per-item cap over a
-/// final-form `MessagesRequest`, exposed for the shell's
-/// validate-before-install compaction guard. N3-only by design: N1/N2 are
-/// count/context gates unrelated to the compaction brick.
+/// Message-count and encoded-body limits for the validate-before-install guard.
 pub fn check_messages_request_caps(
     request: &MessagesRequest,
 ) -> Result<(), RequestValidationError> {
-    n3_item_caps(request)
+    encode_caps(request).map(|_| ())
 }
 
 #[cfg(test)]
@@ -551,7 +535,111 @@ mod tests {
         ThinkingConfig, ToolChoiceParam, ToolParam, ToolResultContent,
     };
     use crate::presence::RequestPresence;
-    use xai_token_estimation::{estimate_tokens, IMAGE_TOKEN_ESTIMATE};
+    use xai_token_estimation::estimate_tokens;
+
+    fn k1_context(
+        requirement: crate::conversation::native_search_history::NativeHistoryRequirement,
+    ) -> crate::conversation::native_search_history::NativeHistoryRequestContext {
+        use crate::conversation::native_search_history::*;
+        NativeHistoryRequestContext::captured(
+            requirement,
+            NativeHistoryCapture {
+                history: NativeHistoryBoundary {
+                    items: 0,
+                    digest: "private-history".into(),
+                },
+                history_revision: 1,
+                lineage: NativeLineage {
+                    id: "private-lineage".into(),
+                    source_revision: 1,
+                    source_digest: "private-source".into(),
+                },
+                native_generation: 1,
+                high_water: 1,
+                projection_revision: 1,
+                strict_append_sequence: 1,
+                binding_generation: 1,
+                install_generation: 1,
+                issued_request: "private-request".into(),
+                target: NativeReplayDomain {
+                    backend: crate::ApiBackend::Messages,
+                    dialect: NativeReplayDialect::Messages,
+                    model: "m".into(),
+                    row: "private-row".into(),
+                    provider: "offline".into(),
+                    deployment: "private-deployment".into(),
+                    deployment_revision: "1".into(),
+                    endpoint: "http://127.0.0.1/messages".into(),
+                    principal: "private-principal".into(),
+                },
+                execution: NativeHistoryExecution::Server,
+                original_admission: crate::SearchAdmission {
+                    supports_search_tool: false,
+                    has_searchable_tools: false,
+                },
+                versions: NativeHistoryVersions {
+                    schema: 2,
+                    policy: 1,
+                    projection: 1,
+                    reader: 2,
+                    limits: 1,
+                },
+            },
+            NativeHistoryWriteAuthority::SendOnly,
+        )
+    }
+
+    #[test]
+    fn native_history_holder_keeps_selected_context_and_bounds_debug() {
+        use crate::conversation::native_search_history::NativeHistoryRequirement;
+        let context = k1_context(NativeHistoryRequirement::Selected);
+        let native = NativeHistoryRequest::new(context.clone(), None);
+        assert_eq!(
+            format!("{native:?}"),
+            "NativeHistoryRequest { requirement: Selected, has_plan: false }"
+        );
+        let mut request = ConversationRequest::from_items(vec![ConversationItem::user("hello")]);
+        assert!(request.native_history.is_none());
+        request.native_history = Some(native);
+        request.encoded = Some(
+            validate_and_encode_messages_request(&minimal_request(vec![text_message(
+                MessageRole::User,
+                "hello",
+            )]))
+            .unwrap(),
+        );
+        request.invalidate_encoded();
+        assert!(request.encoded.is_none());
+        assert_eq!(request.native_history.as_ref().unwrap().context(), &context);
+        assert!(request.native_history.as_ref().unwrap().plan().is_none());
+    }
+
+    #[test]
+    fn native_messages_guard_keeps_missing_plan_distinct_from_inactive() {
+        use crate::conversation::native_search_history::*;
+        let encoded = validate_and_encode_messages_request(&minimal_request(vec![text_message(
+            MessageRole::User,
+            "hello",
+        )]))
+        .unwrap();
+        let actual = NativeFinalCarrier::capture(encoded.as_bytes().to_vec().into()).unwrap();
+        let selected = k1_context(NativeHistoryRequirement::Selected);
+        assert_eq!(
+            validate_native_messages_send(&selected, None, &actual, None),
+            Err(NativePlanRefusal::MissingPlan)
+        );
+        let inactive = k1_context(NativeHistoryRequirement::Inactive);
+        assert_eq!(
+            validate_native_messages_send(&inactive, None, &actual, None),
+            Ok(NativeHistoryReady::Inactive)
+        );
+        let error = SamplingError::from(RequestValidationError::NativeHistory {
+            reason: NativePlanRefusal::MissingPlan,
+        });
+        assert!(!error.is_retryable());
+        assert!(!error.is_payload_too_large());
+        assert!(!error.is_auth_error());
+    }
 
     // ------------------------------------------------------------------
     // Fixture helpers
@@ -606,14 +694,7 @@ mod tests {
 
     /// T3/T4 fixture: a request whose compact JSON body is exactly
     /// MAX_ENCODED_MESSAGES_REQUEST_BYTES (+ `over_by`) spread across
-    /// 1024 messages, each individually under the N3 per-item cap.
-    ///
-    /// Mapping decision (reported): the SDD's "single Text message" at-cap
-    /// fixture is unreachable under the SDD's own gate order (count →
-    /// per-item → body): a single 32MB item estimates ~8M tokens and trips
-    /// the N3 per-item cap (100_000) before the body cap can fire. N2's "many
-    /// individually small values cannot bypass it" is the operative reading,
-    /// and this is the only at-cap shape that can validate Ok.
+    /// 1024 messages.
     const T3_MESSAGE_COUNT: usize = 1024;
     /// Uniform item byte length for the first N-1 messages (28 B overhead + pad).
     const T3_UNIFORM_ITEM_BYTES: u64 = 31_242; // est 7_810 ≤ 100_000
@@ -633,8 +714,8 @@ mod tests {
             + (T3_MESSAGE_COUNT as u64 - 1) * T3_UNIFORM_ITEM_BYTES;
         let last_item = MAX_ENCODED_MESSAGES_REQUEST_BYTES + over_by - fixed;
         assert!(
-            (item_overhead..=((MAX_MODEL_CONTEXT_ITEM_TOKENS + 1) * 4 - 1)).contains(&last_item),
-            "last item must stay under the per-item cap, got {last_item} bytes"
+            last_item >= item_overhead,
+            "last item must include its JSON overhead"
         );
         let uniform_pad = (T3_UNIFORM_ITEM_BYTES - item_overhead) as usize;
         let last_pad = (last_item - item_overhead) as usize;
@@ -654,12 +735,14 @@ mod tests {
                 content: MessageContent::Blocks(vec![
                     ContentBlock::Text {
                         text: "calling the tool".to_string(),
+                        citations: crate::presence::WirePresence::missing(),
                         cache_control: None,
                     },
                     ContentBlock::ToolUse {
                         id: "call_1".to_string(),
                         name: "lookup".to_string(),
                         input: serde_json::json!({ "key": 1 }),
+                        caller: None,
                         cache_control: None,
                     },
                 ]),
@@ -707,12 +790,14 @@ mod tests {
                         "properties": { "key": { "type": "integer" } }
                     }),
                     cache_control: None,
+                    defer_loading: None,
                 }),
                 ToolParam::Custom(crate::messages::ToolCustom {
                     name: "plain".to_string(),
                     description: None,
                     input_schema: serde_json::json!({ "type": "object" }),
                     cache_control: None,
+                    defer_loading: None,
                 }),
             ]),
             tool_choice: Some(ToolChoiceParam::Tool {
@@ -746,6 +831,7 @@ mod tests {
                 ConversationItem::Assistant(AssistantItem {
                     content: "assistant reply one".into(),
                     tool_calls: vec![ToolCall {
+                        namespace: None,
                         id: "call_f1".into(),
                         name: "read_file".into(),
                         arguments: r#"{"path":"x"}"#.into(),
@@ -767,10 +853,6 @@ mod tests {
     fn all_variants() -> Vec<RequestValidationError> {
         vec![
             RequestValidationError::TooManyMessages { count: 100_001 },
-            RequestValidationError::ItemTokenLimitExceeded {
-                item: ItemRef::MessageItem(0),
-                estimated_tokens: 10_001,
-            },
             RequestValidationError::EncodedBodyTooLarge { bytes: 32_000_001 },
             RequestValidationError::CounterOverflow,
             RequestValidationError::AllocationFailed { bytes: 4 },
@@ -988,92 +1070,86 @@ mod tests {
         );
     }
 
-    /// T8: an item whose compact JSON estimates EXACTLY 100_000 tokens is
-    /// accepted (N3 inclusive).
+    #[test]
+    fn large_assistant_150k_estimate_encodes_under_body_limit() {
+        let mut assistant = Message {
+            role: MessageRole::Assistant,
+            content: MessageContent::Blocks(vec![
+                ContentBlock::Thinking {
+                    thinking: String::new(),
+                    signature: String::new(),
+                },
+                ContentBlock::Text {
+                    text: "done".into(),
+                    citations: crate::presence::WirePresence::missing(),
+                    cache_control: None,
+                },
+            ]),
+        };
+        let overhead = serde_json::to_vec(&assistant).unwrap().len();
+        let MessageContent::Blocks(blocks) = &mut assistant.content else {
+            unreachable!()
+        };
+        let ContentBlock::Thinking {
+            thinking,
+            signature,
+        } = &mut blocks[0]
+        else {
+            unreachable!()
+        };
+        *thinking = "t".repeat(128_000 * 4);
+        *signature = "s".repeat(150_000 * 4 - overhead - thinking.len());
+        assert_eq!(est(&serde_json::to_vec(&assistant).unwrap()), 150_000);
+        let request = minimal_request(vec![text_message(MessageRole::User, "hi"), assistant]);
+        let encoded = validate_and_encode_messages_request(&request)
+            .expect("a 150k-estimate item below the body cap must encode");
+        assert!(encoded.as_bytes().len() < MAX_ENCODED_MESSAGES_REQUEST_BYTES as usize);
+        check_messages_request_caps(&request)
+            .expect("the shared install guard accepts the same large item");
+    }
+
+    /// The historical 100k-estimate item remains accepted.
     #[test]
     fn item_at_cap_accept() {
         let overhead = serde_json::to_vec(&text_message(MessageRole::User, "")).unwrap().len()
             as u64;
-        let pad = (MAX_MODEL_CONTEXT_ITEM_TOKENS * 4 - overhead) as usize;
+        let pad = (MAX_OLDER_THINKING_REPLAY_TOKENS * 4 - overhead) as usize;
         let message = text_message(MessageRole::User, &"a".repeat(pad));
         assert_eq!(
             est(&serde_json::to_vec(&message).unwrap()),
-            MAX_MODEL_CONTEXT_ITEM_TOKENS
+            MAX_OLDER_THINKING_REPLAY_TOKENS
         );
         let request = minimal_request(vec![message]);
         let encoded = validate_and_encode_messages_request(&request)
-            .expect("an item estimating exactly 100_000 tokens must be accepted (N3 inclusive)");
+            .expect("an item estimating 100k below the body cap must encode");
         assert!(!encoded.is_empty());
     }
 
-    /// T9: an item estimating 100_001 tokens is rejected with the typed
-    /// variant (N3).
     #[test]
-    fn item_over_cap_reject() {
-        let overhead = serde_json::to_vec(&text_message(MessageRole::User, "")).unwrap().len()
-            as u64;
-        let pad =
-            ((MAX_MODEL_CONTEXT_ITEM_TOKENS + 1) * 4 - overhead) as usize; // (MAX+1)*4 B → est MAX+1
-        let message = text_message(MessageRole::User, &"a".repeat(pad));
-        let estimated = est(&serde_json::to_vec(&message).unwrap());
-        assert_eq!(estimated, MAX_MODEL_CONTEXT_ITEM_TOKENS + 1);
-        let request = minimal_request(vec![message]);
-        let err = validate_and_encode_messages_request(&request)
-            .expect_err("an item estimating 100_001 tokens must be rejected (N3)");
-        assert_eq!(
-            err,
-            RequestValidationError::ItemTokenLimitExceeded {
-                item: ItemRef::MessageItem(0),
-                estimated_tokens: MAX_MODEL_CONTEXT_ITEM_TOKENS + 1,
-            }
-        );
-    }
-
-    /// T10: system items — Text over-cap rejects as SystemBlock(0); a single
-    /// over-cap TextBlock in Blocks rejects as SystemBlock(0); under-cap
-    /// Blocks pass; Text exactly at cap is accepted (N3 inclusive).
-    #[test]
-    fn system_text_over_cap_reject() {
+    fn large_system_items_encode_under_body_cap() {
         // SystemParam::Text projects as a bare JSON string (2 quote bytes).
-        let over_pad =
-            ((MAX_MODEL_CONTEXT_ITEM_TOKENS + 1) * 4 - 2) as usize; // (len + 2) / 4 = MAX+1
+        let over_pad = ((MAX_OLDER_THINKING_REPLAY_TOKENS + 1) * 4 - 2) as usize; // (len + 2) / 4 = MAX+1
         let over = SystemParam::Text("a".repeat(over_pad));
         assert_eq!(
             est(&serde_json::to_vec(&over).unwrap()),
-            MAX_MODEL_CONTEXT_ITEM_TOKENS + 1
+            MAX_OLDER_THINKING_REPLAY_TOKENS + 1
         );
-        let request =
-            request_with_system(vec![text_message(MessageRole::User, "hi")], Some(over));
-        let err = validate_and_encode_messages_request(&request)
-            .expect_err("an over-cap system Text item must be rejected (N3)");
-        assert_eq!(
-            err,
-            RequestValidationError::ItemTokenLimitExceeded {
-                item: ItemRef::SystemBlock(0),
-                estimated_tokens: MAX_MODEL_CONTEXT_ITEM_TOKENS + 1,
-            }
-        );
+        let request = request_with_system(vec![text_message(MessageRole::User, "hi")], Some(over));
+        validate_and_encode_messages_request(&request)
+            .expect("a large system Text below the body cap must encode");
 
-        // Blocks: one over-cap TextBlock rejects as SystemBlock(0)
-        // ({"type":"text","text":""} overhead = 25 B).
+        // The TextBlock JSON overhead is 25 bytes.
         let block_over = TextBlock {
             r#type: "text".to_string(),
-            text: "a".repeat(((MAX_MODEL_CONTEXT_ITEM_TOKENS + 1) * 4 - 25) as usize),
+            text: "a".repeat(((MAX_OLDER_THINKING_REPLAY_TOKENS + 1) * 4 - 25) as usize),
             cache_control: None,
         };
         let request = request_with_system(
             vec![text_message(MessageRole::User, "hi")],
             Some(SystemParam::Blocks(vec![block_over])),
         );
-        let err = validate_and_encode_messages_request(&request)
-            .expect_err("an over-cap TextBlock must be rejected (N3)");
-        assert_eq!(
-            err,
-            RequestValidationError::ItemTokenLimitExceeded {
-                item: ItemRef::SystemBlock(0),
-                estimated_tokens: MAX_MODEL_CONTEXT_ITEM_TOKENS + 1,
-            }
-        );
+        validate_and_encode_messages_request(&request)
+            .expect("a large system TextBlock below the body cap must encode");
 
         // Under-cap Blocks each pass.
         let under = |text: &str| TextBlock {
@@ -1089,55 +1165,46 @@ mod tests {
             ])),
         );
         validate_and_encode_messages_request(&request)
-            .expect("under-cap system Blocks must pass (N3)");
+            .expect("system Blocks below the body cap must encode");
 
         // Text exactly at the cap is accepted (inclusive).
         let at_cap =
-            SystemParam::Text("a".repeat((MAX_MODEL_CONTEXT_ITEM_TOKENS * 4 - 2) as usize));
+            SystemParam::Text("a".repeat((MAX_OLDER_THINKING_REPLAY_TOKENS * 4 - 2) as usize));
         assert_eq!(
             est(&serde_json::to_vec(&at_cap).unwrap()),
-            MAX_MODEL_CONTEXT_ITEM_TOKENS
+            MAX_OLDER_THINKING_REPLAY_TOKENS
         );
         let request =
             request_with_system(vec![text_message(MessageRole::User, "hi")], Some(at_cap));
         validate_and_encode_messages_request(&request)
-            .expect("a system Text estimating exactly 100_000 must be accepted (N3 inclusive)");
+            .expect("a 100k-estimate system Text below the body cap must encode");
     }
 
-    /// T11: one cap item per complete ToolParam — over-cap rejects as
-    /// Tool(0), under-cap passes. The input schema is a byte-subset of the
-    /// whole definition and the estimator is monotone in byte count, so
-    /// validating the complete definition subsumes the schema-alone row
-    /// (recorded mapping decision).
     #[test]
-    fn tool_definition_over_cap_reject() {
+    fn large_tool_definitions_encode_under_body_cap() {
         let schema = serde_json::json!({ "type": "object", "properties": {} });
         let base = ToolParam::Custom(crate::messages::ToolCustom {
             name: "t".to_string(),
             description: Some(String::new()),
             input_schema: schema.clone(),
             cache_control: None,
+            defer_loading: None,
         });
         let base_len = serde_json::to_vec(&base).unwrap().len() as u64;
         let over = ToolParam::Custom(crate::messages::ToolCustom {
             name: "t".to_string(),
-            description: Some("a".repeat(((MAX_MODEL_CONTEXT_ITEM_TOKENS + 1) * 4 - base_len) as usize)),
+            description: Some(
+                "a".repeat(((MAX_OLDER_THINKING_REPLAY_TOKENS + 1) * 4 - base_len) as usize),
+            ),
             input_schema: schema.clone(),
             cache_control: None,
+            defer_loading: None,
         });
         let estimated = est(&serde_json::to_vec(&over).unwrap());
-        assert_eq!(estimated, MAX_MODEL_CONTEXT_ITEM_TOKENS + 1);
-        let request =
-            request_with_tools(vec![text_message(MessageRole::User, "hi")], vec![over]);
-        let err = validate_and_encode_messages_request(&request)
-            .expect_err("an over-cap tool definition must be rejected (N3)");
-        assert_eq!(
-            err,
-            RequestValidationError::ItemTokenLimitExceeded {
-                item: ItemRef::Tool(0),
-                estimated_tokens: MAX_MODEL_CONTEXT_ITEM_TOKENS + 1,
-            }
-        );
+        assert_eq!(estimated, MAX_OLDER_THINKING_REPLAY_TOKENS + 1);
+        let request = request_with_tools(vec![text_message(MessageRole::User, "hi")], vec![over]);
+        validate_and_encode_messages_request(&request)
+            .expect("a large tool definition below the body cap must encode");
 
         // Under-cap ToolParam passes.
         let under = ToolParam::Custom(crate::messages::ToolCustom {
@@ -1145,11 +1212,12 @@ mod tests {
             description: Some("a small tool".to_string()),
             input_schema: schema,
             cache_control: None,
+            defer_loading: None,
         });
         let request =
             request_with_tools(vec![text_message(MessageRole::User, "hi")], vec![under]);
         validate_and_encode_messages_request(&request)
-            .expect("an under-cap tool definition must pass (N3)");
+            .expect("a small tool definition below the body cap must encode");
     }
 
     /// T12: max_tokens 0 and u32::MAX are both accepted (N4) — the validator
@@ -1228,14 +1296,12 @@ mod tests {
         }
     }
 
-    /// T15: adjacent same-role fragments each under-cap PRE-coalesce become
-    /// ONE over-cap coalesced item — the validator rejects the final form
-    /// (N3 "Validation uses the final projected form").
+    /// Same-role fragments coalesce without imposing a token-per-item rejection.
     #[test]
     fn coalesced_items_validated_as_final_form() {
         // (MAX*2) B per fragment: under-cap solo, over-cap coalesced —
         // derived from the constant so it tracks any .47 cap change.
-        let fragment = (MAX_MODEL_CONTEXT_ITEM_TOKENS * 2) as usize;
+        let fragment = (MAX_OLDER_THINKING_REPLAY_TOKENS * 2) as usize;
         let conv = ConversationRequest {
             items: vec![
                 ConversationItem::user(&"a".repeat(fragment)),
@@ -1257,36 +1323,26 @@ mod tests {
                 role: MessageRole::User,
                 content: MessageContent::Blocks(vec![ContentBlock::Text {
                     text,
+                    citations: crate::presence::WirePresence::missing(),
                     cache_control: None,
                 }]),
             })
             .unwrap();
             assert!(
-                est(&solo_item) < MAX_MODEL_CONTEXT_ITEM_TOKENS,
+                est(&solo_item) < MAX_OLDER_THINKING_REPLAY_TOKENS,
                 "pre-coalesce fragment must be under-cap"
             );
         }
         let coalesced_est = est(&serde_json::to_vec(&request.messages()[0]).unwrap());
         assert!(
-            coalesced_est > MAX_MODEL_CONTEXT_ITEM_TOKENS,
+            coalesced_est > MAX_OLDER_THINKING_REPLAY_TOKENS,
             "coalesced item must be over-cap: {coalesced_est}"
         );
-        let err = validate_and_encode_messages_request(&request)
-            .expect_err("the over-cap COALESCED item must be rejected (N3 final form)");
-        assert_eq!(
-            err,
-            RequestValidationError::ItemTokenLimitExceeded {
-                item: ItemRef::MessageItem(0),
-                estimated_tokens: coalesced_est,
-            }
-        );
+        validate_and_encode_messages_request(&request)
+            .expect("a large coalesced item below the body cap must encode");
     }
 
-    // ------------------------------------------------------------------
-    // M-1 fix tests (REQVALID-1 47a-FIX, ruling R-1): Base64 image parts are
-    // flat-priced at IMAGE_TOKEN_ESTIMATE (765) instead of bytes/4 over the
-    // raw payload; text-only estimation stays byte-identical.
-    // ------------------------------------------------------------------
+    // Image-containing requests remain bounded by encoded bytes.
 
     /// R-1 fixture: the fixed JSON frame (bytes) of a user message whose
     /// content is [Text(empty), Image(base64 with empty data)] — everything
@@ -1297,6 +1353,7 @@ mod tests {
             content: MessageContent::Blocks(vec![
                 ContentBlock::Text {
                     text: String::new(),
+                    citations: crate::presence::WirePresence::missing(),
                     cache_control: None,
                 },
                 ContentBlock::Image {
@@ -1311,18 +1368,14 @@ mod tests {
         serde_json::to_vec(&msg).unwrap().len() as u64
     }
 
-    /// M-1 (RED-3): one message, one Base64 image (40_960 chars of payload),
-    /// plus a small text part. Pre-fix the ENTIRE compact JSON is priced at
-    /// bytes/4 (≈10_270 est) ⇒ hard-rejected pre-HTTP — the regression (pre-cut
-    /// these requests were sent and recovered via 413/image-strip). Post-fix
-    /// the image is flat-priced at IMAGE_TOKEN_ESTIMATE ⇒ the item passes N3.
     #[test]
-    fn t_img_red_base64_image_passes_n3() {
+    fn base64_image_encodes_under_body_cap() {
         let message = Message {
             role: MessageRole::User,
             content: MessageContent::Blocks(vec![
                 ContentBlock::Text {
                     text: "hi".to_string(),
+                    citations: crate::presence::WirePresence::missing(),
                     cache_control: None,
                 },
                 ContentBlock::Image {
@@ -1334,18 +1387,12 @@ mod tests {
                 },
             ]),
         };
-        // Pre-fix this panics with
-        // ItemTokenLimitExceeded { item: MessageItem(0), estimated_tokens: ~10_270 }
-        // — the 40_960-char payload priced at bytes/4 instead of the flat
-        // IMAGE_TOKEN_ESTIMATE.
         let encoded = validate_and_encode_messages_request(&minimal_request(vec![message]))
-            .expect("a Base64 image must be flat-priced at IMAGE_TOKEN_ESTIMATE (R-1), not bytes/4");
+            .expect("a Base64 image below the body cap must encode");
         assert!(!encoded.is_empty());
     }
 
-    /// M-1 (R-1): image (40 KB base64) + a text part whose non-image JSON is
-    /// exactly 36_000 B (9_000 tokens) ⇒ 9_000 + 765 = 9_765 ≤ 100_000 ⇒
-    /// accepted post-fix. Pre-fix: ≈19_240 est ⇒ rejected.
+    /// Mixed text and Base64 image bytes below the body cap remain accepted.
     #[test]
     fn t_img_mixed_large_image_under_cap_total() {
         let overhead = image_message_overhead();
@@ -1355,6 +1402,7 @@ mod tests {
             content: MessageContent::Blocks(vec![
                 ContentBlock::Text {
                     text: "a".repeat(pad),
+                    citations: crate::presence::WirePresence::missing(),
                     cache_control: None,
                 },
                 ContentBlock::Image {
@@ -1370,79 +1418,11 @@ mod tests {
         let item_json = serde_json::to_vec(&message).unwrap();
         assert_eq!(item_json.len() as u64 - 40_960, 36_000);
         let encoded = validate_and_encode_messages_request(&minimal_request(vec![message]))
-            .expect("9_000 (text) + 765 (flat image) = 9_765 <= 100_000 must pass (R-1)");
+            .expect("mixed text and image bytes below the body cap must encode");
         assert!(!encoded.is_empty());
     }
 
-    /// M-1 (R-1): the flat-priced image still COUNTS against the cap — guards
-    /// against an "images free" over-correction. Text
-    /// (MAX+1−IMAGE_TOKEN_ESTIMATE)×4 B + one flat-priced image
-    /// (IMAGE_TOKEN_ESTIMATE) = MAX+1 > MAX ⇒ ItemTokenLimitExceeded at the
-    /// exact over-cap boundary (sized from the constant). The payload is
-    /// deliberately a different size than the under-cap test (8_192 chars) to
-    /// pin size-independence of the flat price.
-    #[test]
-    fn t_img_priced_image_counts_against_cap() {
-        let overhead = image_message_overhead();
-        let pad = ((MAX_MODEL_CONTEXT_ITEM_TOKENS + 1 - IMAGE_TOKEN_ESTIMATE) * 4 - overhead)
-            as usize;
-        let message = Message {
-            role: MessageRole::User,
-            content: MessageContent::Blocks(vec![
-                ContentBlock::Text {
-                    text: "a".repeat(pad),
-                    cache_control: None,
-                },
-                ContentBlock::Image {
-                    source: ImageSource::Base64 {
-                        media_type: "image/png".to_string(),
-                        data: "A".repeat(8_192),
-                    },
-                    cache_control: None,
-                },
-            ]),
-        };
-        let item_json = serde_json::to_vec(&message).unwrap();
-        assert_eq!(
-            item_json.len() as u64 - 8_192,
-            (MAX_MODEL_CONTEXT_ITEM_TOKENS + 1 - IMAGE_TOKEN_ESTIMATE) * 4
-        );
-        let err = validate_and_encode_messages_request(&minimal_request(vec![message]))
-            .expect_err("MAX+1−IMAGE_TOKEN_ESTIMATE + IMAGE_TOKEN_ESTIMATE = MAX+1 > MAX must be rejected (R-1)");
-        assert_eq!(
-            err,
-            RequestValidationError::ItemTokenLimitExceeded {
-                item: ItemRef::MessageItem(0),
-                estimated_tokens: MAX_MODEL_CONTEXT_ITEM_TOKENS + 1,
-            }
-        );
-    }
-
-    /// M-1 regression pin: a text-only item over the cap is rejected exactly
-    /// as pre-fix (bytes/4 unchanged for image-less items).
-    #[test]
-    fn t_img_text_only_over_cap_still_rejected() {
-        let overhead = serde_json::to_vec(&text_message(MessageRole::User, "")).unwrap().len()
-            as u64;
-        let pad =
-            ((MAX_MODEL_CONTEXT_ITEM_TOKENS + 1) * 4 - overhead) as usize; // (MAX+1)*4 B → est MAX+1
-        let message = text_message(MessageRole::User, &"a".repeat(pad));
-        let request = minimal_request(vec![message]);
-        let err = validate_and_encode_messages_request(&request)
-            .expect_err("a text-only over-cap item must stay rejected (regression pin)");
-        assert_eq!(
-            err,
-            RequestValidationError::ItemTokenLimitExceeded {
-                item: ItemRef::MessageItem(0),
-                estimated_tokens: MAX_MODEL_CONTEXT_ITEM_TOKENS + 1,
-            }
-        );
-    }
-
-    /// M-1 (R-1 Url clause): `ImageSource::Url` parts are NOT flat-priced —
-    /// they stay at the plain JSON/4 estimate. Pinned at both the inclusive
-    /// boundary (MAX*4 B ⇒ MAX accepted) and the over-cap boundary
-    /// ((MAX+1)*4 B ⇒ MAX+1 rejected).
+    /// Large URL-image items below the encoded-body limit remain accepted.
     #[test]
     fn t_img_url_image_estimated_at_plain_json_quarter() {
         fn url_message(url: String) -> Message {
@@ -1456,8 +1436,8 @@ mod tests {
         }
         let overhead = serde_json::to_vec(&url_message(String::new())).unwrap().len() as u64;
         for (target, expect_ok) in [
-            (MAX_MODEL_CONTEXT_ITEM_TOKENS * 4, true),
-            ((MAX_MODEL_CONTEXT_ITEM_TOKENS + 1) * 4, false),
+            (MAX_OLDER_THINKING_REPLAY_TOKENS * 4, true),
+            ((MAX_OLDER_THINKING_REPLAY_TOKENS + 1) * 4, true),
         ] {
             let message = url_message("u".repeat((target - overhead) as usize));
             assert_eq!(
@@ -1471,57 +1451,32 @@ mod tests {
         }
     }
 
-    /// apex-ayl.89 (RED 4 — guard not relaxed): a single REAL item sized
-    /// FROM the constant (MAX+1 tokens) is still rejected post-cut — the
-    /// cap still exists at its then-current value, and C3c never
-    /// truncates/splits real items. Written in the RED phase; it passes at
-    /// the pre-cut constant and must stay green post-cut (constant-
-    /// derived, so it tracks any .47 cap change).
     #[test]
-    fn compactn3_red4_guard_not_relaxed_single_real_item_over_cap() {
-        let overhead =
-            serde_json::to_vec(&text_message(MessageRole::User, "")).unwrap().len() as u64;
-        let pad = ((MAX_MODEL_CONTEXT_ITEM_TOKENS + 1) * 4 - overhead) as usize;
-        let message = text_message(MessageRole::User, &"x".repeat(pad));
-        let estimated = est(&serde_json::to_vec(&message).unwrap());
-        assert_eq!(estimated, MAX_MODEL_CONTEXT_ITEM_TOKENS + 1);
-        let request = minimal_request(vec![message]);
-        let err = validate_and_encode_messages_request(&request)
-            .expect_err(
-                "a single real item over the per-item cap must stay rejected \
-                 (the guard is enforced, not relaxed)",
-            );
-        assert_eq!(
-            err,
-            RequestValidationError::ItemTokenLimitExceeded {
-                item: ItemRef::MessageItem(0),
-                estimated_tokens: MAX_MODEL_CONTEXT_ITEM_TOKENS + 1
-            }
-        );
-    }
-    /// apex-ayl.89 (GREEN — the new pub guardrail entry): N3-only semantics
-    /// of `check_messages_request_caps` — a sub-cap final-form request is
-    /// Ok, and a single over-cap item (sized from the constant) is rejected
-    /// with `ItemTokenLimitExceeded { estimated_tokens: MAX+1 }`.
-    #[test]
-    fn compactn3_green_check_messages_request_caps() {
-        // Sub-cap: Ok.
+    fn shared_caps_guard_retains_message_count_and_body_limits() {
         let request = minimal_request(vec![text_message(MessageRole::User, "hello")]);
-        check_messages_request_caps(&request)
-            .expect("a sub-cap final-form request must pass the N3 guardrail");
-        // Over-cap: Err at the exact boundary (MAX+1 tokens).
-        let overhead =
-            serde_json::to_vec(&text_message(MessageRole::User, "")).unwrap().len() as u64;
-        let pad = ((MAX_MODEL_CONTEXT_ITEM_TOKENS + 1) * 4 - overhead) as usize;
-        let over = minimal_request(vec![text_message(MessageRole::User, &"x".repeat(pad))]);
-        let err = check_messages_request_caps(&over)
-            .expect_err("a single over-cap item must be rejected by the N3 guardrail");
+        check_messages_request_caps(&request).unwrap();
+        let large = minimal_request(vec![text_message(
+            MessageRole::User,
+            &"x".repeat(150_000 * 4),
+        )]);
+        check_messages_request_caps(&large).unwrap();
+        let body = minimal_request(vec![text_message(
+            MessageRole::User,
+            &"x".repeat(MAX_ENCODED_MESSAGES_REQUEST_BYTES as usize + 1),
+        )]);
+        assert!(matches!(
+            check_messages_request_caps(&body),
+            Err(RequestValidationError::EncodedBodyTooLarge { .. })
+        ));
+        let count = minimal_request(vec![
+            text_message(MessageRole::User, "x");
+            MAX_MESSAGES_REQUEST_ITEMS + 1
+        ]);
         assert_eq!(
-            err,
-            RequestValidationError::ItemTokenLimitExceeded {
-                item: ItemRef::MessageItem(0),
-                estimated_tokens: MAX_MODEL_CONTEXT_ITEM_TOKENS + 1
-            }
+            check_messages_request_caps(&count),
+            Err(RequestValidationError::TooManyMessages {
+                count: MAX_MESSAGES_REQUEST_ITEMS + 1
+            })
         );
     }
 }

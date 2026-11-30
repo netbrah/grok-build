@@ -2,7 +2,7 @@
 //! Covers `dispatch_tool` and its lock and display helpers, direct bash-mode execution, and tool argument parse-error formatting.
 
 use super::*;
-use std::path::PathBuf;
+use xai_grok_sampling_types::conversation::tool_search::MAX_SUMMARY_QUERY_BYTES;
 
 /// Number of output lines to show in final bash mode output summary
 const BASH_MODE_FINAL_OUTPUT_LINES: usize = 10;
@@ -11,6 +11,8 @@ const BASH_MODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60
 /// Phase 2: dispatch a tool call through [`WorkspaceOps::call_tool`].
 ///
 /// Agent sessions always use local workspace ops (in-process toolset).
+/// Production dispatch builds the origin itself and calls [`dispatch_observed`].
+#[cfg(test)]
 pub(super) async fn dispatch_tool(
     workspace_ops: &xai_grok_workspace::WorkspaceOps,
     prepared: &PreparedToolCall,
@@ -23,12 +25,43 @@ pub(super) async fn dispatch_tool(
         mode = "local",
         "dispatch_tool"
     );
+    let origin = crate::session::telemetry::model_origin(
+        &prepared.invocation_id,
+        session_id,
+        None,
+        prepared.model_id.as_deref(),
+        &prepared.tool_id,
+        prepared.tool_version.as_deref(),
+    );
+    dispatch_observed(
+        workspace_ops,
+        prepared,
+        session_id,
+        origin,
+        xai_grok_tools::types::source_summary::SourceSummarySlot::new(),
+    )
+    .await
+}
+
+pub(super) async fn dispatch_observed(
+    workspace_ops: &xai_grok_workspace::WorkspaceOps,
+    prepared: &PreparedToolCall,
+    session_id: &str,
+    origin: xai_grok_tools::types::tool_call_origin::ToolCallOrigin,
+    slot: xai_grok_tools::types::source_summary::SourceSummarySlot,
+) -> Result<ToolRunResult, xai_tool_runtime::ToolError> {
+    let mut ctx = xai_tool_runtime::ToolCallContext::new(
+        xai_tool_protocol::ToolCallId::new(prepared.tool_call_id.0.as_ref())
+            .unwrap_or_else(|_| xai_tool_protocol::ToolCallId::new_v7()),
+    );
+    ctx.insert(origin);
+    ctx.insert(slot);
     workspace_ops
-        .call_tool(
+        .call_tool_with_context(
             &prepared.tool_name,
-            prepared.parsed_args.clone(),
-            &prepared.tool_call_id.0,
+            prepared.execution_arguments().clone(),
             Some(session_id),
+            ctx,
         )
         .await
 }
@@ -39,41 +72,9 @@ fn str_arg<'a>(args: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
 }
 
 /// Extract the workspace path that a tool call targets, to serialize concurrent same-file edits inside `execute_tool_calls`.
-/// `file_path`: grok_build (`search_replace`), opencode (`EditTool`, `WriteTool`, `ReadTool`), codex (`read_file`).
-/// `target_directory` is deliberately omitted: a directory listing isn't an edit and must not share a file lock.
+/// Shared with `FinalizedToolset`'s per-call write lock (`xai_grok_tools::util::lock_path`) so both dispatchers key one file identically.
 pub(super) fn lock_path_for_args(args: &serde_json::Value, cwd: &Path) -> Option<String> {
-    let input = Path::new(str_arg(args, &["file_path", "path", "target_file"])?);
-    let absolute = if input.is_absolute() {
-        input.to_path_buf()
-    } else {
-        cwd.join(input)
-    };
-    let mut normalized = PathBuf::new();
-    for component in absolute.components() {
-        match component {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                normalized.pop();
-            }
-            component => normalized.push(component.as_os_str()),
-        }
-    }
-    let lock_path = canonicalize_existing_ancestor(&normalized).unwrap_or(normalized);
-    Some(lock_path.to_string_lossy().into_owned())
-}
-
-fn canonicalize_existing_ancestor(path: &Path) -> Option<PathBuf> {
-    let mut ancestor = path;
-    let mut suffix = Vec::new();
-    loop {
-        if let Ok(mut canonical) = dunce::canonicalize(ancestor) {
-            suffix.reverse();
-            canonical.extend(suffix);
-            return Some(canonical);
-        }
-        suffix.push(ancestor.file_name()?.to_owned());
-        ancestor = ancestor.parent()?;
-    }
+    xai_grok_tools::util::lock_path::lock_path_for_args(args, cwd)
 }
 
 /// Pull the path a read/list tool targets and classify it against the store.
@@ -126,6 +127,80 @@ pub(super) fn backend_tool_call_status(result: Option<&serde_json::Value>) -> ac
     }
 }
 
+/// Display form for a client-executed tool-discovery call: the query and limit are the whole call,
+/// so `raw_input` is a JSON object holding them — `tool_search_call.arguments` is an object, and a
+/// stringified argument blob would leave the pager nothing to render. `raw_input` carries the query
+/// verbatim; only the title echo is bounded, the way the IR's own `text_summary` bounds it, because
+/// a model-authored query of any length lands here.
+pub(super) fn tool_search_display(
+    query: &str,
+    limit: u64,
+) -> (String, acp::ToolKind, serde_json::Value) {
+    let title = if query.len() > MAX_SUMMARY_QUERY_BYTES {
+        format!(
+            "Tool search: {:?}…",
+            truncate_bytes(query, MAX_SUMMARY_QUERY_BYTES)
+        )
+    } else {
+        format!("Tool search: {query:?}")
+    };
+    (
+        title,
+        acp::ToolKind::Search,
+        serde_json::json!({"query": query, "limit": limit}),
+    )
+}
+
+/// The search terminal is a total typed map onto the card's status.
+/// `Error` is the item's terminal failure. `Unknown` — the IR's view state for a status spelling this
+/// build does not know — maps to `Failed` too, and that is THIS CUT's decision, not the IR's: an
+/// unmodelled terminal may not render as a success, and `Failed` is the only ACP status that says so
+/// without claiming a terminal the wire never sent. The IR rules on a different question, and says so
+/// itself — what a status outside its vocabulary means for PAIRING, answered on
+/// `ToolSearchItem::has_unmodelled_status` in
+/// `xai-grok-sampling-types/src/conversation/tool_search.rs`, where the view degrades to `Unknown`,
+/// the bytes are untouched, and the pairing verdict routes the item away from both `Incomplete` and
+/// `Paired`. Nothing there addresses a card's terminal status; this map borrows the STRUCTURE of that
+/// refusal (an unresolvable status is never promoted to the good outcome), not its authority.
+pub(super) fn tool_search_call_status(
+    status: xai_grok_sampler::ToolSearchStatus,
+) -> acp::ToolCallStatus {
+    match status {
+        xai_grok_sampler::ToolSearchStatus::InProgress => acp::ToolCallStatus::InProgress,
+        xai_grok_sampler::ToolSearchStatus::Completed => acp::ToolCallStatus::Completed,
+        xai_grok_sampler::ToolSearchStatus::Error | xai_grok_sampler::ToolSearchStatus::Unknown => {
+            acp::ToolCallStatus::Failed
+        }
+    }
+}
+
+/// The word written into `raw_output.status`: the IR's own wire spelling, so the card never
+/// invents a second vocabulary for a terminal the provider named.
+///
+/// `Unknown` has no word and returns `None`, and the consumer then OMITS the key. Stated verdict:
+/// the IR's vocabulary is `in_progress` / `completed` / `error` and nothing else — the
+/// `STATUSES_IN_VOCABULARY` array and its three `STATUS_*` consts in
+/// `xai-grok-sampling-types/src/conversation/tool_search.rs` — and `ToolSearchStatus` deliberately
+/// carries no `Serialize` precisely because a derived impl would emit `"unknown"`, "a status string
+/// nothing in the corpus has ever carried", as counted over 235 parsed documents by that type's
+/// no-`Serialize` corpus measurement block. That verdict is scoped to the corpus the IR measured,
+/// not to every wire:
+/// no captured `tool_search_*` item in it carries a `status` this enum cannot name, and
+/// `"status": null` measures at 0 occurrences there, so `None` means omit the key — never null it, and
+/// never invent a word for a terminal the corpus never showed. The decision is not lost: the ACP
+/// status carries it, via [`tool_search_call_status`].
+pub(super) fn tool_search_status_word(
+    status: xai_grok_sampler::ToolSearchStatus,
+) -> Option<&'static str> {
+    match status {
+        xai_grok_sampler::ToolSearchStatus::InProgress => Some("in_progress"),
+        xai_grok_sampler::ToolSearchStatus::Completed => Some("completed"),
+        xai_grok_sampler::ToolSearchStatus::Error => Some("error"),
+        // No word for an unmodelled terminal — see the doc above; the key is omitted.
+        xai_grok_sampler::ToolSearchStatus::Unknown => None,
+    }
+}
+
 /// Expose the resolved model ID only when the backend actually routed elsewhere AND the catalog opted this model into checkpoint identity.
 /// It checks the same `show_model_fingerprint` flag as the fingerprint itself, so one server-side setting governs both.
 /// The client keeps no per-slug default.
@@ -166,19 +241,8 @@ pub(super) fn resolve_session_shell() -> String {
 pub(crate) const HTTP_STATUS_DETAILS_KEY: &str = "status";
 
 impl SessionActor {
-    /// Extract the bash command from the prompt blocks if present in meta.
-    /// Returns Some(command) if the prompt is a direct bash command, None otherwise.
     pub(super) fn extract_bash_command(prompt_blocks: &[acp::ContentBlock]) -> Option<String> {
-        use crate::extensions::prompt_meta::PromptBlockMeta;
-        for block in prompt_blocks {
-            if let acp::ContentBlock::Text(text) = block
-                && let Some(meta_val) = &text.meta
-                && let Some(meta) = PromptBlockMeta::from_value(meta_val)
-            {
-                return meta.bash_command;
-            }
-        }
-        None
+        crate::extensions::prompt_meta::PromptBlockMeta::command_in(prompt_blocks)
     }
 
     /// Handle a direct bash command from bash mode.
@@ -236,6 +300,7 @@ impl SessionActor {
             timeout: None,
             description: title_command.clone().into_owned(),
             is_background: false,
+            block_until_ms: None,
         });
         // Bash mode has no model-issued wire name; resolve the toolset's execute tool by kind so the x.ai/tool identity still stamps
         let bash_marker = serde_json::json!({"bash_mode": true}).as_object().cloned();
@@ -294,7 +359,7 @@ impl SessionActor {
         let total_lines = lines.len();
         let history_output = if total_lines > BASH_MODE_FINAL_OUTPUT_LINES {
             let start = total_lines - BASH_MODE_FINAL_OUTPUT_LINES;
-            let last_lines = lines[start..].join("\n");
+            let last_lines = lines.get(start..).unwrap_or(&[]).join("\n");
             format!("... ({} lines)\n{}", total_lines, last_lines)
         } else {
             full_output.clone()
@@ -407,15 +472,27 @@ pub(super) fn build_tool_parse_error_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xai_grok_sampler::ToolSearchStatus;
     use xai_grok_sampling_types::rs;
 
-    fn web_search_payload(status: rs::WebSearchToolCallStatus) -> serde_json::Value {
-        // The exact serialized `web_search_call` payload the sampler forwards on `BackendToolCallCompleted` (via `serde_json::to_value(ws)`)
-        serde_json::to_value(rs::WebSearchToolCall {
-            action: rs::WebSearchToolCallAction::Search(rs::WebSearchActionSearch {
-                query: "rust async runtime".to_string(),
+    fn web_search_payload(status: rs::WebSearchCallStatus) -> serde_json::Value {
+        // Hand-built, then serialized through the same `serde_json::to_value(ws)` the sampler
+        // calls on `BackendToolCallCompleted` (`xai-grok-sampler/src/stream/responses.rs`).
+        // The action carries 0.42.1's `queries`; the sampler's minted sentinel carries the
+        // deprecated empty `query` instead (`conversation::sentinel_web_search_action_json`).
+        // `query` must be named because `WebSearchActionSearch` derives no `Default`
+        // (async-openai 0.42.1 response.rs:2160), and the suppression is scoped to this
+        // literal — not to the whole fixture — so a later deprecated use here still warns.
+        let action = {
+            #[allow(deprecated)]
+            rs::WebSearchToolCallAction::Search(rs::WebSearchActionSearch {
+                query: None,
+                queries: Some(vec!["rust async runtime".to_string()]),
                 sources: None,
-            }),
+            })
+        };
+        serde_json::to_value(rs::WebSearchToolCall {
+            action: Some(action),
             id: "ws1".to_string(),
             status,
         })
@@ -427,14 +504,20 @@ mod tests {
     /// Exercises the real payload shape, not a hand-built status.
     #[test]
     fn backend_failed_web_search_maps_to_failed_status() {
-        let failed = web_search_payload(rs::WebSearchToolCallStatus::Failed);
-        assert_eq!(failed["status"], "failed", "wire field name is `status`");
+        let failed = web_search_payload(rs::WebSearchCallStatus::Failed);
+        assert_eq!(
+            failed
+                .pointer("/status")
+                .unwrap_or(&serde_json::Value::Null),
+            "failed",
+            "wire field name is `status`"
+        );
         assert_eq!(
             backend_tool_call_status(Some(&failed)),
             acp::ToolCallStatus::Failed
         );
 
-        let completed = web_search_payload(rs::WebSearchToolCallStatus::Completed);
+        let completed = web_search_payload(rs::WebSearchCallStatus::Completed);
         assert_eq!(
             backend_tool_call_status(Some(&completed)),
             acp::ToolCallStatus::Completed
@@ -445,4 +528,332 @@ mod tests {
             acp::ToolCallStatus::Completed
         );
     }
+
+    /// The word the wire spells for a terminal, and the card status that word must produce.
+    /// The match is exhaustive on purpose: widen `rs::WebSearchCallStatus` (0.42.1 already
+    /// added `Incomplete` over the fork's four) and this stops compiling until someone rules
+    /// on the new terminal instead of letting it default onto a finished card.
+    ///
+    /// Pinned as the consumer behaves TODAY, not as an aspiration. Its only producer is
+    /// `SamplingEvent::BackendToolCallCompleted` (`sampling_events.rs:569-577`) and it
+    /// compares one string, so every word but `failed` lands on `Completed`: `in_progress`
+    /// and `searching` are names that event does not currently carry, and `Incomplete` is
+    /// the terminal 0.42.1 added that nobody has ruled on yet. Changing an arm is a product
+    /// decision — see `tool_search_call_status` above, where this crate's other search
+    /// surface refuses that outcome to its own unmodelled terminal.
+    fn web_search_status_contract(
+        status: &rs::WebSearchCallStatus,
+    ) -> (&'static str, acp::ToolCallStatus) {
+        use rs::WebSearchCallStatus as S;
+        match status {
+            S::Failed => ("failed", acp::ToolCallStatus::Failed),
+            S::InProgress => ("in_progress", acp::ToolCallStatus::Completed),
+            S::Searching => ("searching", acp::ToolCallStatus::Completed),
+            S::Completed => ("completed", acp::ToolCallStatus::Completed),
+            S::Incomplete => ("incomplete", acp::ToolCallStatus::Completed),
+        }
+    }
+
+    /// Every terminal the pinned dependency can name must reach a decided card status
+    /// through the real serialized payload, so an added or renamed terminal cannot arrive as
+    /// a silently-completed card. The word is pinned too: `backend_tool_call_status` reads
+    /// only `status` and only ever against `"failed"`, so a renamed word would turn every
+    /// real failure into a success.
+    #[test]
+    fn every_web_search_status_maps_to_a_decided_card_status() {
+        for status in [
+            rs::WebSearchCallStatus::InProgress,
+            rs::WebSearchCallStatus::Searching,
+            rs::WebSearchCallStatus::Completed,
+            rs::WebSearchCallStatus::Failed,
+            rs::WebSearchCallStatus::Incomplete,
+        ] {
+            let (word, expected) = web_search_status_contract(&status);
+            let payload = web_search_payload(status.clone());
+            assert_eq!(
+                payload["status"], word,
+                "`{status:?}` must serialize the wire word `{word}` under `status`"
+            );
+            assert_eq!(
+                backend_tool_call_status(Some(&payload)),
+                expected,
+                "`{status:?}` must map to a decided card status"
+            );
+        }
+    }
+
+    /// A discovery card renders as a search (the same kind web/x search use) and carries the
+    /// model's real query and limit. `tool_search_call.arguments` is a JSON object, so `raw_input`
+    /// must be one too — never a stringified argument blob.
+    #[test]
+    fn tool_search_display_carries_query_limit_and_search_kind() {
+        let (title, kind, raw_input) = tool_search_display("deploy the canary", 5);
+        assert_eq!(kind, acp::ToolKind::Search);
+        assert_eq!(
+            title, r#"Tool search: "deploy the canary""#,
+            "the title must quote the query the way the IR summary does"
+        );
+        assert_eq!(
+            raw_input,
+            serde_json::json!({"query": "deploy the canary", "limit": 5})
+        );
+    }
+
+    /// The title echo mirrors the IR's `text_summary` form exactly — `truncate_bytes` first, `{:?}`
+    /// second, ellipsis last (the `ToolSearchKind::Call` truncating arm of `text_summary` in
+    /// `xai-grok-sampling-types/src/conversation/tool_search.rs`) — escape-after-truncate included.
+    /// Parity with the IR is the requirement, not a tighter bound. The predicate is
+    /// `> MAX_SUMMARY_QUERY_BYTES`, not `>=`, so a query of exactly the cap rides the untruncated arm
+    /// — the same boundary the IR pins in its own test
+    /// `a_query_of_exactly_the_cap_is_echoed_whole_and_unmarked`. `raw_input` is data, not an echo, so
+    /// it keeps the query whole.
+    #[test]
+    fn tool_search_display_title_boundary_matches_the_ir_predicate() {
+        let exact = "y".repeat(MAX_SUMMARY_QUERY_BYTES);
+        let (title, _, raw_input) = tool_search_display(&exact, 8);
+        assert_eq!(
+            title,
+            format!(r#"Tool search: {exact:?}"#),
+            "at exactly the cap the whole query is echoed, with no truncation marker"
+        );
+        assert_eq!(
+            raw_input.get("query").and_then(serde_json::Value::as_str),
+            Some(exact.as_str())
+        );
+
+        let over = format!("{exact}z");
+        let (title, _, raw_input) = tool_search_display(&over, 8);
+        assert!(
+            !title.contains(&over),
+            "the whole over-cap query must not reach the title"
+        );
+        assert_eq!(
+            raw_input.get("query").and_then(serde_json::Value::as_str),
+            Some(over.as_str()),
+            "only the title echo is bounded; raw_input must carry the whole over-cap query"
+        );
+    }
+
+    /// The ORDER the two docs above claim — `truncate_bytes` first, `{:?}` second, exactly like the
+    /// IR's `text_summary` (its `ToolSearchKind::Call` truncating arm, in
+    /// `xai-grok-sampling-types/src/conversation/tool_search.rs`) — gets its own falsifier here,
+    /// because neither test above can see it: the exact-cap arm never enters the truncating branch,
+    /// and the bound in the test below is an upper bound that a shorter string also satisfies. A query
+    /// of exactly `MAX_SUMMARY_QUERY_BYTES` ordinary bytes followed by ONE control byte must be cut
+    /// down to the pad BEFORE anything escapes it, so the escaped echo is the closed quoted run of
+    /// exactly `MAX_SUMMARY_QUERY_BYTES` `y` characters. Escape first and the observable this test
+    /// refuses is a payload of one `y` FEWER with its closing quote eaten, against the fully closed
+    /// run of `MAX_SUMMARY_QUERY_BYTES` `y` the cut-first order renders. The byte budget is the cause,
+    /// not the escape: escaping first spends the OPENING QUOTE inside the budget, so one `y` fewer
+    /// fits and the closing quote falls beyond the cut. Computed at the cap's current value of 200 for
+    /// a pad of 200 `y` plus one `\n` — escaped in full the string is 204 bytes and cut to 200 it is
+    /// `"` plus 199 `y`; cut first and then escaped it is `"` plus 200 `y` plus `"`, 202 bytes. The
+    /// `\n` expansion is not what moves the cut: it sits at indices 201-202 of the fully escaped
+    /// string, beyond the 200-byte window.
+    #[test]
+    fn tool_search_display_truncates_the_title_before_escaping_it() {
+        let pad = "y".repeat(MAX_SUMMARY_QUERY_BYTES);
+        let query = format!("{pad}\n");
+
+        let (title, _, _) = tool_search_display(&query, 6);
+        assert_eq!(
+            title,
+            format!("Tool search: {pad:?}…"),
+            "the cut must precede the escape: the echo has to be the whole pad, quoted"
+        );
+        // That whole-title equality is the whole falsifier, so nothing is derived from it here. It
+        // refuses the escape-first shape directly: escaping first spends the OPENING QUOTE inside
+        // the byte budget, so one `y` fewer fits and the cut eats the CLOSING quote — the echo would
+        // be `"` plus 199 `y`, not the closed quoted run of `MAX_SUMMARY_QUERY_BYTES` `y` this
+        // equality demands. Stripping the prefix, the ellipsis and the quotes in order to re-measure
+        // the payload, or asserting that no control byte survived the cut, would each be entailed by
+        // an equality that had already passed — and a test stops at its first panic, so such an
+        // assertion can never be the one that is seen to fail.
+    }
+
+    /// The cap itself, proven against a bound that is actually true. `truncate_bytes` runs BEFORE
+    /// `{:?}`, so a query of control bytes legitimately yields a title longer than
+    /// `MAX_SUMMARY_QUERY_BYTES`: Debug escaping expands one control byte to at most 6 chars
+    /// (`\u{1b}`), and the quotes and ellipsis are literal. The honest bound is therefore the prefix
+    /// + `MAX * 6` escaped bytes + the two quotes + the ellipsis. Drop `truncate_bytes` and the
+    /// escaped echo of this 20x-over-cap query blows straight through it.
+    ///
+    /// That query only exercises a 2-byte escape (`\n`), so it lands well inside the bound. The last
+    /// case is the tight one: ESC is the worst escape Debug produces — `\u{1b}`, six bytes for one
+    /// query byte — so a cap+1 ESC query must land EXACTLY on the bound. An upper bound that a
+    /// shorter string also satisfies cannot catch a bound that drifted loose; this equality can.
+    ///
+    /// What neither query here can carry is a WHOLE-ECHO falsifier: `{:?}` escapes every one of their
+    /// bytes, so the raw query can never appear in the title and a `contains` check would hold for any
+    /// implementation that keeps the escape. That is a statement about `contains` alone, not about these
+    /// queries' reach — the bound assertion below does falsify "truncation dropped, echo intact", and
+    /// does so as a LENGTH failure: remove `truncate_bytes` and this 20x-over-cap `\n` query echoes 8018
+    /// escaped bytes (4 000 newlines, two escaped bytes each, against the cap of 200), and the bound
+    /// fires, reading "title echoed 8018 bytes, over the 1218-byte escape-aware bound".
+    /// The whole-echo falsifier lives in `tool_search_display_title_boundary_matches_the_ir_predicate`,
+    /// whose over-cap query is plain ASCII and so survives escaping whole. A plain needle over here
+    /// would restate it, and would be the weaker of the two: widen the cap by one and this test's own
+    /// bound equality still fires, while a 2x-over-cap plain query is cut to the widened cap and passes.
+    #[test]
+    fn tool_search_display_caps_an_escaping_query_within_the_derived_bound() {
+        let query = "\n".repeat(MAX_SUMMARY_QUERY_BYTES * 20);
+        let (title, _, _) = tool_search_display(&query, 4);
+        let bound = "Tool search: ".len() + MAX_SUMMARY_QUERY_BYTES * 6 + "\"\"…".len();
+        assert!(
+            title.len() <= bound,
+            "title echoed {} bytes, over the {bound}-byte escape-aware bound",
+            title.len()
+        );
+        assert!(
+            title.ends_with('…'),
+            "an over-cap query must be marked truncated: {title}"
+        );
+
+        let esc = "\u{1b}".repeat(MAX_SUMMARY_QUERY_BYTES + 1);
+        let (title, _, _) = tool_search_display(&esc, 4);
+        assert_eq!(
+            title.len(),
+            bound,
+            "the worst-case escape must land exactly on the derived bound, got {} bytes: {title}",
+            title.len()
+        );
+    }
+
+    /// The search status reaches ACP through a total typed map over the IR's whole vocabulary.
+    /// Neither a failure nor a status this build cannot name may render as a completed card.
+    #[test]
+    fn tool_search_status_maps_onto_acp_tool_call_status() {
+        assert_eq!(
+            tool_search_call_status(ToolSearchStatus::InProgress),
+            acp::ToolCallStatus::InProgress
+        );
+        assert_eq!(
+            tool_search_call_status(ToolSearchStatus::Completed),
+            acp::ToolCallStatus::Completed
+        );
+        assert_eq!(
+            tool_search_call_status(ToolSearchStatus::Error),
+            acp::ToolCallStatus::Failed
+        );
+        assert_eq!(
+            tool_search_call_status(ToolSearchStatus::Unknown),
+            acp::ToolCallStatus::Failed,
+            "an unrecognised terminal may not read as success"
+        );
+    }
+
+    /// Every word written into `raw_output.status` must be the IR's own spelling: parsing it back
+    /// with `from_wire` has to return the same variant, so a word that drifts to a second vocabulary
+    /// (`"failed"`) fails here rather than reaching a card.
+    ///
+    /// `Unknown` is deliberately excluded. It carries no word (it maps to `None`, pinned by
+    /// [`unknown_terminal_writes_no_status_word`]), and a round-trip would be vacuous for it anyway:
+    /// `from_wire` ends in `Some(_) => Self::Unknown` / `None => Self::Unknown` (the tail of
+    /// `ToolSearchStatus::from_wire` in
+    /// `xai-grok-sampling-types/src/conversation/tool_search.rs`), a lossy catch-all that
+    /// returns `Unknown` for ANY string, so any invented word would appear to "round-trip". The three
+    /// variants looped here each have an exact arm, so a drifted word dies.
+    #[test]
+    fn tool_search_status_words_round_trip_through_the_ir_parser() {
+        for status in [
+            ToolSearchStatus::InProgress,
+            ToolSearchStatus::Completed,
+            ToolSearchStatus::Error,
+        ] {
+            let word = tool_search_status_word(status)
+                .expect("a modelled terminal always has the IR's word");
+            assert_eq!(
+                ToolSearchStatus::from_wire(Some(word)),
+                status,
+                "`{word}` is not the IR's spelling for {status:?}"
+            );
+        }
+    }
+
+    /// `Unknown` writes no status word at all. The IR measures `"unknown"` at zero occurrences across
+    /// 235 parsed documents and refuses a derived `Serialize` for exactly that reason — the
+    /// no-`Serialize` corpus measurement block in `ToolSearchStatus`'s doc, at
+    /// `xai-grok-sampling-types/src/conversation/tool_search.rs`; `"status": null` measures
+    /// at 0 there too. Scope is that corpus, not every wire: it says no captured `tool_search_*` item
+    /// carries a `status` the IR cannot name, not that no provider could ever send one. Restoring
+    /// `Unknown => Some("unknown")` dies here, on the `Unknown` assertion first below, and again
+    /// end-to-end in `unknown_tool_search_completion_omits_the_status_key_and_fails_the_card`.
+    /// A scoped battery has to ask for this test by something its name actually contains: no
+    /// `tool_search` filter matches `unknown_terminal_writes_no_status_word`, so a
+    /// `-lib tool_search` run never selects THIS unit test. It does not run clean either — the
+    /// end-to-end test named above carries `tool_search` in its own name, so it is selected and
+    /// fails — but the report names the consumer, not this map. Filter on `status_word` to
+    /// localise the failure here.
+    /// The three modelled words are asserted here as well, so a mutation that returned `None` for the
+    /// whole vocabulary could not satisfy the `Unknown` pin by erasing the rest of it.
+    #[test]
+    fn unknown_terminal_writes_no_status_word() {
+        assert_eq!(tool_search_status_word(ToolSearchStatus::Unknown), None);
+        assert_eq!(
+            tool_search_status_word(ToolSearchStatus::InProgress),
+            Some("in_progress")
+        );
+        assert_eq!(
+            tool_search_status_word(ToolSearchStatus::Completed),
+            Some("completed")
+        );
+        assert_eq!(
+            tool_search_status_word(ToolSearchStatus::Error),
+            Some("error")
+        );
+    }
+}
+
+/// Singleton groups preserve the committed prefix's order across servers.
+pub(super) fn tool_search_answer_display(
+    results: &[xai_grok_tools::types::tool_index::ToolSearchResult],
+) -> serde_json::Value {
+    let groups: Vec<_> = results
+        .iter()
+        .map(|tool| {
+            serde_json::json!({
+                "server": tool.server_name,
+                "tools": [{"tool_name": tool.tool_name, "description": tool.description}]
+            })
+        })
+        .collect();
+    serde_json::json!({"result_count": results.len(), "status": "completed", "results": groups})
+}
+
+/// Messages reports success through its result content, not a Responses status field.
+pub(super) fn messages_search_results(
+    item: &xai_grok_sampling_types::tool_search::ToolSearchItem,
+    snapshot: &crate::session::tool_index::ToolMetadataSnapshot,
+) -> Option<serde_json::Value> {
+    let content = item.raw().get("content")?;
+    if content.get("type")?.as_str()? != "tool_search_tool_search_result" {
+        return None;
+    }
+    let references = content.get("tool_references")?.as_array()?;
+    let mut groups = Vec::with_capacity(references.len());
+    for reference in references {
+        if reference.get("type")?.as_str()? != "tool_reference" {
+            return None;
+        }
+        let name = reference.get("tool_name")?.as_str()?;
+        if name.is_empty() {
+            return None;
+        }
+        let metadata = snapshot
+            .tools
+            .iter()
+            .find(|tool| tool.qualified_name == name)
+            .or_else(|| {
+                let mut matches = snapshot.tools.iter().filter(|tool| tool.tool_name == name);
+                let metadata = matches.next()?;
+                matches.next().is_none().then_some(metadata)
+            });
+        groups.push(serde_json::json!({
+            "server": metadata.map_or("", |tool| tool.server_name.as_str()),
+            "tools": [{"tool_name": name, "description": metadata.map_or("", |tool| tool.description.as_str())}]
+        }));
+    }
+    Some(
+        serde_json::json!({"result_count": references.len(), "status": "completed", "results": groups}),
+    )
 }

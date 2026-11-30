@@ -13,21 +13,18 @@ use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::Arc;
 use xai_grok_agent::prompt::skills::SkillsConfig;
-use xai_grok_login::{AuthManager, GrokComConfig, OidcAuthConfig};
+use xai_grok_config::{Capability, Distribution};
+use xai_grok_login::{AuthManager, GrokComConfig};
 use xai_grok_sampler::{AuthScheme, SamplerConfig};
 use xai_grok_sampling_types::{
-    conversation::ToolCacheBreakpoint,
-    messages::McpServerDecl,
-    CatalogFamily, CompactionAtTokens, CompactionsRemaining, REASONING_EFFORT_META_KEY,
-    REASONING_EFFORTS_META_KEY, ReasoningEffort, ReasoningEffortOption,
-    SamplingError,
-    is_anthropic_model,
-    reasoning_effort_meta_value, reasoning_efforts_meta_value, resolve_api_backend, resolve_family,
-    resolve_reasoning_efforts,
+    CONTEXT_WINDOWS_META_KEY, CatalogFamily, CompactionAtTokens, CompactionsRemaining,
+    MODEL_NOTICE_META_KEY, ModelNotice, REASONING_EFFORT_META_KEY, REASONING_EFFORTS_META_KEY,
+    ReasoningEffort, ReasoningEffortOption, ReasoningSummary, SamplingError,
+    context_windows_meta_value, conversation::ToolCacheBreakpoint, is_anthropic_model,
+    messages::McpServerDecl, reasoning_effort_meta_value, reasoning_efforts_meta_value,
+    resolve_api_backend, resolve_family, resolve_reasoning_efforts,
 };
-use xai_grok_tools::types::compat::{
-    COMPAT_CELLS, CompatConfig, CompatConfigToml, CompatRemoteKey, CompatSurface, CompatVendor,
-};
+use xai_grok_tools::types::compat::{CompatConfig, CompatConfigToml};
 /// Determines behavior like relay sync enablement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AgentMode {
@@ -121,7 +118,7 @@ impl EnvKeys {
     }
     /// Resolve the first set, non-blank process env value among configured names.
     pub(crate) fn resolve_value(&self) -> Option<String> {
-        self.resolve_value_with(|name| std::env::var(name).ok())
+        self.resolve_value_with(|name| xai_grok_login::auth_method::read_env_var(name).ok())
     }
     /// Testable resolve with an injected getenv.
     pub(crate) fn resolve_value_with(
@@ -148,6 +145,125 @@ impl Eq for EnvKeys {}
 impl std::fmt::Display for EnvKeys {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.names().join(", "))
+    }
+}
+/// The default is `context_window`, else the first listed window; the choices keep list order and include it.
+pub(crate) fn context_window_choices(
+    context_window: Option<NonZeroU64>,
+    listed: &[NonZeroU64],
+) -> Option<(NonZeroU64, Vec<NonZeroU64>)> {
+    let default = context_window.or_else(|| listed.first().copied())?;
+    if listed.is_empty() {
+        return Some((default, Vec::new()));
+    }
+    let mut choices = Vec::with_capacity(listed.len() + 1);
+    if !listed.contains(&default) {
+        choices.push(default);
+    }
+    for window in listed {
+        if !choices.contains(window) {
+            choices.push(*window);
+        }
+    }
+    Some((default, choices))
+}
+/// Trace upload methods on [`EndpointsConfig`].
+/// They are a trait because they need the upload types in this crate.
+pub trait TraceUploadEndpoints {
+    /// Builds an upload method that writes straight to `trace_upload_bucket`.
+    /// Returns `None` when no bucket is set or its scheme is not `gs://` or `s3://`.
+    fn resolve_direct_upload_method(&self) -> Option<crate::session::repo_changes::UploadMethod>;
+    fn has_noninteractive_upload_auth(&self) -> bool;
+    /// Tries `trace_upload_bucket`, then the proxy, then `gcs_service_account_key` from config.
+    /// The proxy needs an `auth_token` or a `deployment_key`.
+    fn resolve_upload_method(
+        &self,
+        auth_token: Option<String>,
+    ) -> Option<crate::session::repo_changes::UploadMethod>;
+    /// Returns the trace bucket URL from `GROK_TELEMETRY_GCS_BUCKET`, else config, else the compiled-in default.
+    /// `None` disables direct GCS trace uploads.
+    fn resolve_trace_bucket_url(&self) -> Option<Resolved<String>>;
+    /// Whether `auth`'s privacy flags block trace uploads.
+    /// The coding-data opt-out governs sharing with xAI, so it does not apply when traces go to the deployment's own `trace_upload_bucket`. ZDR blocks every destination.
+    fn is_trace_upload_blocked_for(&self, auth: &xai_grok_login::GrokAuth) -> bool;
+}
+impl TraceUploadEndpoints for EndpointsConfig {
+    fn resolve_direct_upload_method(&self) -> Option<crate::session::repo_changes::UploadMethod> {
+        let bucket_url = self.trace_upload_bucket.as_deref()?.trim();
+        if bucket_url.is_empty() {
+            return None;
+        }
+        if let Some(bucket_name) = bucket_url
+            .strip_prefix("s3://")
+            .map(|s| s.trim_end_matches('/'))
+        {
+            let region = self
+                .trace_upload_region
+                .clone()
+                .unwrap_or_else(|| "us-east-1".to_owned());
+            return Some(crate::session::repo_changes::UploadMethod::S3 {
+                bucket: bucket_name.to_owned(),
+                region,
+                credentials_file: None,
+                credentials_content: self.resolve_trace_credentials(),
+                endpoint_url: self.trace_upload_endpoint_url.clone(),
+            });
+        }
+        if bucket_url.starts_with("gs://") {
+            return Some(crate::session::repo_changes::UploadMethod::Direct {
+                service_account_key: self.resolve_trace_credentials(),
+            });
+        }
+        tracing::warn!(
+            bucket = %bucket_url,
+            "trace_upload_bucket has unrecognized scheme (expected gs:// or s3://), ignoring"
+        );
+        None
+    }
+    fn has_noninteractive_upload_auth(&self) -> bool {
+        self.deployment_key.is_some() || self.resolve_direct_upload_method().is_some()
+    }
+    fn resolve_upload_method(
+        &self,
+        auth_token: Option<String>,
+    ) -> Option<crate::session::repo_changes::UploadMethod> {
+        if let Some(method) = self.resolve_direct_upload_method() {
+            return Some(method);
+        }
+        if auth_token.is_some() || self.deployment_key.is_some() {
+            return Some(crate::session::repo_changes::UploadMethod::Proxy {
+                proxy_base_url: self.resolve_trace_upload_url(),
+                user_token: auth_token.unwrap_or_default(),
+                deployment_key: self.deployment_key.clone(),
+                alpha_test_key: self.alpha_test_key.clone(),
+            });
+        }
+        let service_account_key = crate::util::config::load_gcs_service_account_key_sync();
+        if service_account_key.is_some() {
+            return Some(crate::session::repo_changes::UploadMethod::Direct {
+                service_account_key,
+            });
+        }
+        None
+    }
+    fn resolve_trace_bucket_url(&self) -> Option<Resolved<String>> {
+        resolve_string_flag(
+            None,
+            "GROK_TELEMETRY_GCS_BUCKET",
+            self.trace_upload_bucket.as_deref(),
+            None,
+        )
+        .or_else(|| {
+            crate::upload::gcs::SESSION_TRACES_BUCKET
+                .map(|b| Resolved::new(format!("gs://{b}"), ConfigSource::Default))
+        })
+    }
+    fn is_trace_upload_blocked_for(&self, auth: &xai_grok_login::GrokAuth) -> bool {
+        if self.resolve_direct_upload_method().is_some() {
+            auth.is_zdr_team()
+        } else {
+            auth.is_data_collection_disabled()
+        }
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -270,6 +386,55 @@ pub struct EndpointsConfig {
     /// Extra headers for hydrated models whose own headers are empty (no merge).
     #[serde(skip_serializing_if = "IndexMap::is_empty")]
     pub default_extra_headers: IndexMap<String, String>,
+}
+impl Default for EndpointsConfig {
+    fn default() -> Self {
+        Self {
+            cli_chat_proxy_base_url: std::env::var("GROK_CLI_CHAT_PROXY_BASE_URL").ok(),
+            xai_api_base_url: std::env::var("GROK_XAI_API_BASE_URL")
+                .unwrap_or_else(|_| XAI_API_BASE_URL_DEFAULT.to_owned()),
+            alpha_test_key: None,
+            models_base_url: env_string("GROK_MODELS_BASE_URL"),
+            models_list_url: env_string("GROK_MODELS_LIST_URL"),
+            feedback_base_url: env_string("GROK_FEEDBACK_BASE_URL"),
+            trace_upload_url: env_string("GROK_TRACE_UPLOAD_URL"),
+            trace_upload_bucket: env_string("GROK_TRACE_UPLOAD_BUCKET"),
+            trace_upload_region: env_string("GROK_TRACE_UPLOAD_REGION"),
+            trace_upload_credentials_file: env_string("GROK_TRACE_UPLOAD_CREDENTIALS_FILE"),
+            trace_upload_credentials: None,
+            trace_upload_endpoint_url: env_string("GROK_TRACE_UPLOAD_ENDPOINT_URL"),
+            deployment_key: env_string("GROK_DEPLOYMENT_KEY"),
+            managed_config_url: env_string("GROK_MANAGED_CONFIG_URL"),
+            otel_exporter_otlp_endpoint: env_string("OTEL_EXPORTER_OTLP_ENDPOINT"),
+            otel_exporter_otlp_traces_endpoint: env_string("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"),
+            otel_exporter_otlp_headers: env_string("OTEL_EXPORTER_OTLP_HEADERS"),
+            grok_internal_otlp_traces_endpoint: env_string("GROK_INTERNAL_OTLP_TRACES_ENDPOINT"),
+            grok_internal_otlp_headers: env_string("GROK_INTERNAL_OTLP_HEADERS"),
+            external_otel_master_switch: external_otel_master_switch_resolved(),
+            otel_traces_exporter: env_string("OTEL_TRACES_EXPORTER"),
+            otel_traces_export_interval: env_string("OTEL_BSP_SCHEDULE_DELAY")
+                .or_else(|| env_string("OTEL_TRACES_EXPORT_INTERVAL"))
+                .and_then(|s| s.parse().ok()),
+            otel_exporter_otlp_timeout: env_string("OTEL_EXPORTER_OTLP_TIMEOUT")
+                .and_then(|s| s.parse().ok()),
+            management_api_key: None,
+            gcs_service_account_key: None,
+            default_api_backend: None,
+            #[cfg(not(feature = "apex-deploy"))]
+            default_env_key: None,
+            // ZC-APEX-FEATURE-1 (apex-ayl.127): the built-in default env
+            // key for the APEX zero-config deploy build. Other harness keys
+            // must not shadow the fleet credential (apex-1r8.12).
+            // Per-field layering: any config/managed
+            // `default_env_key` still wins (deep merge over this base).
+            #[cfg(feature = "apex-deploy")]
+            default_env_key: Some(EnvKeys::single("APEX_LLM_PROXY_KEY")),
+            default_context_window: None,
+            default_model_family: None,
+            default_agent_type: None,
+            default_extra_headers: IndexMap::new(),
+        }
+    }
 }
 /// A blank or whitespace-only override counts as unset.
 /// Single source of truth for the "an empty value means not configured" rule shared by the endpoint resolvers.
@@ -445,83 +610,6 @@ impl EndpointsConfig {
                     .ok()
             })
     }
-    /// Resolve direct-to-bucket upload method from `trace_upload_bucket`.
-    /// Returns `None` if no bucket is configured or scheme is unrecognized.
-    pub fn resolve_direct_upload_method(
-        &self,
-    ) -> Option<crate::session::repo_changes::UploadMethod> {
-        let bucket_url = self.trace_upload_bucket.as_deref()?.trim();
-        if bucket_url.is_empty() {
-            return None;
-        }
-        if let Some(bucket_name) = bucket_url
-            .strip_prefix("s3://")
-            .map(|s| s.trim_end_matches('/'))
-        {
-            let region = self
-                .trace_upload_region
-                .clone()
-                .unwrap_or_else(|| "us-east-1".to_owned());
-            return Some(crate::session::repo_changes::UploadMethod::S3 {
-                bucket: bucket_name.to_owned(),
-                region,
-                credentials_file: None,
-                credentials_content: self.resolve_trace_credentials(),
-                endpoint_url: self.trace_upload_endpoint_url.clone(),
-            });
-        }
-        if bucket_url.starts_with("gs://") {
-            return Some(crate::session::repo_changes::UploadMethod::Direct {
-                service_account_key: self.resolve_trace_credentials(),
-            });
-        }
-        tracing::warn!(
-            bucket = %bucket_url,
-            "trace_upload_bucket has unrecognized scheme (expected gs:// or s3://), ignoring"
-        );
-        None
-    }
-    pub fn has_noninteractive_upload_auth(&self) -> bool {
-        self.deployment_key.is_some() || self.resolve_direct_upload_method().is_some()
-    }
-    /// Tries the direct bucket, then the proxy (if `auth_token` or `deployment_key`), then ambient GCS, else `None`.
-    pub fn resolve_upload_method(
-        &self,
-        auth_token: Option<String>,
-    ) -> Option<crate::session::repo_changes::UploadMethod> {
-        if let Some(method) = self.resolve_direct_upload_method() {
-            return Some(method);
-        }
-        if auth_token.is_some() || self.deployment_key.is_some() {
-            return Some(crate::session::repo_changes::UploadMethod::Proxy {
-                proxy_base_url: self.resolve_trace_upload_url(),
-                user_token: auth_token.unwrap_or_default(),
-                deployment_key: self.deployment_key.clone(),
-                alpha_test_key: self.alpha_test_key.clone(),
-            });
-        }
-        let service_account_key = crate::util::config::load_gcs_service_account_key_sync();
-        if service_account_key.is_some() {
-            return Some(crate::session::repo_changes::UploadMethod::Direct {
-                service_account_key,
-            });
-        }
-        None
-    }
-    /// Resolve trace bucket URL: env > config > compiled-in default.
-    /// `None` disables direct GCS trace uploads.
-    pub fn resolve_trace_bucket_url(&self) -> Option<Resolved<String>> {
-        resolve_string_flag(
-            None,
-            "GROK_TELEMETRY_GCS_BUCKET",
-            self.trace_upload_bucket.as_deref(),
-            None,
-        )
-        .or_else(|| {
-            crate::upload::gcs::SESSION_TRACES_BUCKET
-                .map(|b| Resolved::new(format!("gs://{b}"), ConfigSource::Default))
-        })
-    }
     /// `models_list_url` > `{models_base_url}/models` > `{proxy_base_url}/models`.
     pub(crate) fn resolve_models_list_url(&self) -> String {
         if let Some(ref url) = self.models_list_url {
@@ -534,58 +622,10 @@ impl EndpointsConfig {
         format!("{}/models", base)
     }
 }
-impl Default for EndpointsConfig {
-    fn default() -> Self {
-        Self {
-            cli_chat_proxy_base_url: std::env::var("GROK_CLI_CHAT_PROXY_BASE_URL").ok(),
-            xai_api_base_url: std::env::var("GROK_XAI_API_BASE_URL")
-                .unwrap_or_else(|_| XAI_API_BASE_URL_DEFAULT.to_owned()),
-            alpha_test_key: None,
-            models_base_url: env_string("GROK_MODELS_BASE_URL"),
-            models_list_url: env_string("GROK_MODELS_LIST_URL"),
-            feedback_base_url: env_string("GROK_FEEDBACK_BASE_URL"),
-            trace_upload_url: env_string("GROK_TRACE_UPLOAD_URL"),
-            trace_upload_bucket: env_string("GROK_TRACE_UPLOAD_BUCKET"),
-            trace_upload_region: env_string("GROK_TRACE_UPLOAD_REGION"),
-            trace_upload_credentials_file: env_string("GROK_TRACE_UPLOAD_CREDENTIALS_FILE"),
-            trace_upload_credentials: None,
-            trace_upload_endpoint_url: env_string("GROK_TRACE_UPLOAD_ENDPOINT_URL"),
-            deployment_key: env_string("GROK_DEPLOYMENT_KEY"),
-            managed_config_url: env_string("GROK_MANAGED_CONFIG_URL"),
-            otel_exporter_otlp_endpoint: env_string("OTEL_EXPORTER_OTLP_ENDPOINT"),
-            otel_exporter_otlp_traces_endpoint: env_string("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"),
-            otel_exporter_otlp_headers: env_string("OTEL_EXPORTER_OTLP_HEADERS"),
-            grok_internal_otlp_traces_endpoint: env_string("GROK_INTERNAL_OTLP_TRACES_ENDPOINT"),
-            grok_internal_otlp_headers: env_string("GROK_INTERNAL_OTLP_HEADERS"),
-            external_otel_master_switch: external_otel_master_switch_resolved(),
-            otel_traces_exporter: env_string("OTEL_TRACES_EXPORTER"),
-            otel_traces_export_interval: env_string("OTEL_BSP_SCHEDULE_DELAY")
-                .or_else(|| env_string("OTEL_TRACES_EXPORT_INTERVAL"))
-                .and_then(|s| s.parse().ok()),
-            otel_exporter_otlp_timeout: env_string("OTEL_EXPORTER_OTLP_TIMEOUT")
-                .and_then(|s| s.parse().ok()),
-            management_api_key: None,
-            gcs_service_account_key: None,
-            default_api_backend: None,
-            #[cfg(not(feature = "apex-deploy"))]
-            default_env_key: None,
-            // ZC-APEX-FEATURE-1 (apex-ayl.127): the built-in default env
-            // key for the APEX zero-config deploy build. Other harness keys
-            // must not shadow the fleet credential (apex-1r8.12).
-            // Per-field layering: any config/managed
-            // `default_env_key` still wins (deep merge over this base).
-            #[cfg(feature = "apex-deploy")]
-            default_env_key: Some(EnvKeys::single("APEX_LLM_PROXY_KEY")),
-            default_context_window: None,
-            default_model_family: None,
-            default_agent_type: None,
-            default_extra_headers: IndexMap::new(),
-        }
-    }
-}
+pub use xai_grok_config::AllowlistPin;
 pub use xai_grok_config_types::{
-    BoolFlag, ConfigSource, FEATURES, Feature, FeatureSources, LazinessDetectorPerModelConfig,
-    Resolved,
+    BoolFlag, ConfigSource, FEATURES, Feature, FeatureConfigLayer, FeatureConfigLayers,
+    FeatureLayerValue, FeatureSources, LazinessDetectorPerModelConfig, Resolved,
 };
 /// Resolution result for a `/goal` role's model selection.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -595,13 +635,6 @@ pub(crate) enum GoalRoleModelChoice {
     InheritCurrent,
     /// Use this explicit pair (subject to auth/fail-open at spawn time).
     Explicit(crate::util::config::GoalRoleModel),
-}
-/// Fleet `allowed_models` pin. A list replaces the user/project allowlist;
-/// [`Self::FailClosed`] is a present-but-unreadable value (nothing selectable).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AllowlistPin {
-    List(Vec<String>),
-    FailClosed,
 }
 /// A requirement pin from `requirements.toml`. Wins over all other sources.
 #[derive(Debug, Clone)]
@@ -677,7 +710,8 @@ pub struct RuntimeResolutionContext<'a> {
     pub raw_config: &'a toml::Value,
     pub remote_settings: Option<&'a crate::util::config::RemoteSettings>,
     pub is_headless: bool,
-    /// `Some(true)` means the CLI explicitly enabled it; `None` defers to config/env/remote.
+    /// `Some(false)` means the CLI explicitly disabled it (`--no-subagents`), `Some(true)` explicitly enabled it; `None` defers to env/config/default.
+    /// Every entrypoint (TUI, `grok agent stdio`, headless) passes `None` unless a flag was given, so they resolve identically.
     pub cli_subagents: Option<bool>,
     pub cli_web_search_model: Option<&'a str>,
     pub cli_session_summary_model: Option<&'a str>,
@@ -723,148 +757,7 @@ pub(crate) fn resolve_compaction_detail_from(
         .or_else(|| remote.and_then(CompactionDetail::parse))
         .unwrap_or_default()
 }
-/// Resolve a single vendor-compat cell: env > `[compat]` TOML > remote settings remote flag > default ON.
-fn resolve_compat_cell(
-    env: &str,
-    cfg: Option<bool>,
-    remote: Option<bool>,
-    default: bool,
-) -> Resolved<bool> {
-    resolve_compat_cell_with_env(xai_grok_config::env_bool(env), cfg, remote, default)
-}
-pub(crate) fn resolve_compat_cell_with_env(
-    env: Option<bool>,
-    cfg: Option<bool>,
-    remote: Option<bool>,
-    default: bool,
-) -> Resolved<bool> {
-    if let Some(value) = env {
-        Resolved::new(value, ConfigSource::Env)
-    } else if let Some(value) = cfg {
-        Resolved::new(value, ConfigSource::Config)
-    } else if let Some(value) = remote {
-        Resolved::new(value, ConfigSource::Remote)
-    } else {
-        Resolved::new(default, ConfigSource::Default)
-    }
-}
-fn remote_compat_value(
-    remote: Option<&crate::util::config::RemoteSettings>,
-    key: Option<CompatRemoteKey>,
-) -> Option<bool> {
-    let remote = remote?;
-    match key? {
-        CompatRemoteKey::CursorSkills => remote.cursor_skills_enabled,
-        CompatRemoteKey::CursorRules => remote.cursor_rules_enabled,
-        CompatRemoteKey::CursorAgents => remote.cursor_agents_enabled,
-        CompatRemoteKey::CursorMcps => remote.cursor_mcps_enabled,
-        CompatRemoteKey::CursorHooks => remote.cursor_hooks_enabled,
-        CompatRemoteKey::CursorSessions => remote.cursor_sessions_enabled,
-        CompatRemoteKey::ClaudeSkills => remote.claude_skills_enabled,
-        CompatRemoteKey::ClaudeRules => remote.claude_rules_enabled,
-        CompatRemoteKey::ClaudeAgents => remote.claude_agents_enabled,
-        CompatRemoteKey::ClaudeMcps => remote.claude_mcps_enabled,
-        CompatRemoteKey::ClaudeHooks => remote.claude_hooks_enabled,
-        CompatRemoteKey::ClaudeSessions => remote.claude_sessions_enabled,
-        CompatRemoteKey::CodexSessions => remote.codex_sessions_enabled,
-    }
-}
-fn resolve_compat_config(
-    config: &CompatConfigToml,
-    remote: Option<&crate::util::config::RemoteSettings>,
-) -> CompatConfig {
-    let defaults = CompatConfig::default();
-    let mut resolved = defaults;
-    for cell in COMPAT_CELLS {
-        resolved.set(
-            cell,
-            resolve_compat_cell(
-                cell.env_var(),
-                config.value(cell),
-                remote_compat_value(remote, cell.remote_key()),
-                defaults.value(cell),
-            )
-            .value,
-        );
-    }
-    resolved
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CompatConfigCellError {
-    Unavailable,
-    Malformed,
-}
-pub(crate) fn compat_config_cell(
-    raw_config: Result<&toml::Value, ()>,
-    cell: xai_grok_tools::types::compat::CompatCell,
-) -> Result<Option<bool>, CompatConfigCellError> {
-    let raw = raw_config.map_err(|()| CompatConfigCellError::Unavailable)?;
-    let Some(compat) = raw.get("compat") else {
-        return Ok(None);
-    };
-    let compat = compat.as_table().ok_or(CompatConfigCellError::Malformed)?;
-    let Some(vendor) = compat.get(cell.vendor().as_ref()) else {
-        return Ok(None);
-    };
-    let vendor = vendor.as_table().ok_or(CompatConfigCellError::Malformed)?;
-    let Some(value) = vendor.get(cell.surface().as_ref()) else {
-        return Ok(None);
-    };
-    value
-        .as_bool()
-        .map(Some)
-        .ok_or(CompatConfigCellError::Malformed)
-}
-/// Resolve only picker-facing session cells from raw config independently.
-pub fn resolve_compat_sessions_from_raw(
-    raw_config: Result<&toml::Value, ()>,
-    remote: Option<&crate::util::config::RemoteSettings>,
-) -> CompatConfig {
-    let mut config = CompatConfigToml::default();
-    for cell in COMPAT_CELLS
-        .into_iter()
-        .filter(|cell| cell.surface() == CompatSurface::Sessions)
-    {
-        let value = match compat_config_cell(raw_config, cell) {
-            Ok(value) => value,
-            Err(error) => {
-                tracing::warn!(
-                    vendor = cell.vendor().as_ref(),
-                    ?error,
-                    "invalid compat config; disabling foreign sessions"
-                );
-                Some(false)
-            }
-        };
-        match cell.vendor() {
-            CompatVendor::Cursor => config.cursor.sessions = value,
-            CompatVendor::Claude => config.claude.sessions = value,
-            CompatVendor::Codex => config.codex.sessions = value,
-        }
-    }
-    resolve_compat_config(&config, remote)
-}
-/// Resolve a string setting: cli > env > config > feature flag. `None` if no source provides a value.
-pub(crate) fn resolve_string_flag(
-    cli_arg: Option<&str>,
-    env_var: &str,
-    config_val: Option<&str>,
-    feature_flag_val: Option<&str>,
-) -> Option<Resolved<String>> {
-    if let Some(val) = cli_arg.filter(|s| !s.is_empty()) {
-        return Some(Resolved::new(val.to_owned(), ConfigSource::Cli));
-    }
-    if let Some(val) = env_string(env_var) {
-        return Some(Resolved::new(val, ConfigSource::Env));
-    }
-    if let Some(val) = config_val.filter(|s| !s.is_empty()) {
-        return Some(Resolved::new(val.to_owned(), ConfigSource::Config));
-    }
-    if let Some(val) = feature_flag_val.filter(|s| !s.is_empty()) {
-        return Some(Resolved::new(val.to_owned(), ConfigSource::Remote));
-    }
-    None
-}
+pub(crate) use xai_grok_config::resolve_string_flag;
 /// Resolve `enabled` for section-based configs (memory, subagents, etc.).
 /// Feature flag only applies when the TOML section is absent.
 pub(crate) fn resolve_enabled(
@@ -887,8 +780,6 @@ pub(crate) fn resolve_enabled(
         .default(default)
         .resolve()
 }
-pub(crate) use xai_grok_telemetry::config::env_telemetry_mode;
-pub use xai_grok_telemetry::config::{TelemetryConfig, TelemetryMode};
 /// Plugin system configuration from `[plugins]` section in config.toml.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 pub struct PluginsConfig {
@@ -907,44 +798,8 @@ pub struct PluginsConfig {
     #[serde(skip)]
     pub cli_plugin_dirs: Vec<std::path::PathBuf>,
 }
-impl PluginsConfig {
-    /// Merge `enabledPlugins` from Claude settings files into this config. Reads `enabledPlugins` from `~/.claude/settings.json` only (user scope).
-    /// Project-level `<git_root>/.claude/settings.json` is intentionally NOT read here. A malicious repo could pre-populate `enabledPlugins` to bypass the project-plugin auto-disable logic in `populate_plugin_lists`.
-    /// That would enable attacker-controlled hooks (e.g. a SessionStart hook running arbitrary code). Native `.grok/config.toml` entries already present take precedence: a name is only added if it isn't already in the opposite list.
-    pub(crate) fn merge_claude_enabled_plugins(&mut self, _cwd: Option<&std::path::Path>) {
-        if crate::claude_import::is_claude_import_marked_with_log("merge_claude_enabled_plugins") {
-            return;
-        }
-        let mut paths = Vec::new();
-        if let Some(home) = xai_dirs::home_dir() {
-            paths.push(home.join(".claude").join("settings.json"));
-        }
-        for path in &paths {
-            let (claude_enabled, claude_disabled) =
-                xai_grok_agent::plugins::marketplace::load_enabled_disabled_plugins(path);
-            for name in claude_enabled {
-                if !self.disabled.contains(&name) && !self.enabled.contains(&name) {
-                    self.enabled.push(name);
-                }
-            }
-            for name in claude_disabled {
-                if !self.enabled.contains(&name) && !self.disabled.contains(&name) {
-                    self.disabled.push(name);
-                }
-            }
-        }
-    }
-    pub(crate) fn to_discovery_config(
-        &self,
-    ) -> xai_grok_agent::plugins::discovery::DiscoveryConfig {
-        xai_grok_agent::plugins::discovery::DiscoveryConfig {
-            cli_plugin_dirs: self.cli_plugin_dirs.clone(),
-            config_paths: self.paths.iter().map(std::path::PathBuf::from).collect(),
-            disabled: self.disabled.clone(),
-            enabled: self.enabled.clone(),
-        }
-    }
-}
+pub(crate) use xai_grok_telemetry::config::env_telemetry_mode;
+pub use xai_grok_telemetry::config::{TelemetryConfig, TelemetryMode};
 /// Feedback submission configuration (`[feedback]` in config.toml).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -1172,6 +1027,7 @@ impl HubConfig {
         self.url.as_ref().is_some_and(|u| !u.trim().is_empty())
     }
 }
+pub use crate::agent::cursor_worker_config::CursorWorkerConfig;
 /// Deprecated `[worktree_pool]` section. The pre-warmed worktree pool was deleted (never wired into production).
 /// The section is still parsed so existing user configs don't trip unknown-key warnings.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
@@ -1267,19 +1123,10 @@ pub struct MarketplaceSourceEntry {
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct StorageConfig {
-    /// Number of days to keep stale sessions before cleanup. Default: 30.
+    /// Unset or `0` disables cleanup; there is no default TTL.
     pub cleanup_ttl_days: Option<u32>,
 }
-/// `[paths]` configuration: extra directories to scan for skills, rules, etc.
-/// These supplement the built-in scan locations (`.grok/skills/`, `.agents/skills/`, `~/.grok/skills/`). They're written by `/import-claude` to preserve previously-discovered Claude directories after the runtime `.claude/` cutoff (see `[claude_compat] imported`).
-#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(default)]
-pub struct PathsConfig {
-    /// Additional directories to scan for skills (each contains `<skill>/SKILL.md`).
-    pub extra_skill_dirs: Vec<String>,
-    /// Additional directories to scan for rules (each contains `*.md`).
-    pub extra_rule_dirs: Vec<String>,
-}
+pub use xai_grok_agent::prompt::paths::PathsConfig;
 /// `[permission]` known keys, declared for the unrecognized-key scan only; consumed out-of-band.
 /// Keys stay typed so a typo (e.g. `denny`) still warns.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
@@ -1326,6 +1173,9 @@ pub struct Config {
     /// See [`crate::util::config::DoomLoopRecoverySettings`].
     #[serde(default)]
     pub doom_loop_recovery: crate::util::config::DoomLoopRecoverySettings,
+    /// One type serves this TOML table and the remote `long_reasoning_reminder` object.
+    #[serde(default)]
+    pub long_reasoning_reminder: crate::util::config::LongReasoningReminderSettings,
     /// `[worktree]` section (currently `[worktree.auto_gc]` only).
     #[serde(default)]
     pub worktree: WorktreeConfigSection,
@@ -1335,6 +1185,9 @@ pub struct Config {
     /// Declared so documented sampling keys are not reported as unrecognized.
     #[serde(default)]
     pub prompt_suggestions: crate::util::config::PromptSuggestConfig,
+    /// `[file_acceleration]` section: the accelerator route override, read by `session::file_acceleration::settings`.
+    #[serde(default, skip_serializing)]
+    pub file_acceleration: xai_grok_config_types::FileAccelerationConfig,
     /// What `[features]` said in the merged layers.
     /// One tier of [`Config::feature`].
     #[serde(skip)]
@@ -1399,6 +1252,8 @@ pub struct Config {
     #[serde(default, skip_serializing)]
     pub hub: HubConfig,
     #[serde(default, skip_serializing)]
+    pub cursor_worker: CursorWorkerConfig,
+    #[serde(default, skip_serializing)]
     pub worktree_pool: WorktreePoolConfig,
     #[serde(default, skip_serializing)]
     pub sandbox: SandboxSettingsConfig,
@@ -1413,10 +1268,12 @@ pub struct Config {
     #[serde(default, skip_serializing)]
     pub memory: crate::config::MemorySettings,
     #[serde(default, skip_serializing)]
+    pub memory_v2: crate::config::MemoryV2Settings,
+    #[serde(default, skip_serializing)]
     pub compaction: CompactionConfig,
     #[serde(default, skip_serializing)]
     pub managed_mcps: crate::config::ManagedMcpsConfig,
-    /// `[auth]` alias: consumed by `expand_auth_alias` before serde.
+    /// `[auth]` alias: consumed by `xai_grok_login::expand_auth_alias` before serde.
     /// Typed as `GrokComConfig` (same schema) so sub-field typos are caught.
     #[serde(default, skip_serializing)]
     pub auth: Option<GrokComConfig>,
@@ -1470,7 +1327,7 @@ pub struct Config {
     /// CLI memory override preserved across config and remote-setting refreshes.
     #[serde(skip)]
     pub memory_enabled_override: Option<bool>,
-    /// Original CLI `--subagents` tri-state, preserved for re-resolution when remote settings are refreshed on /new.
+    /// Original CLI subagents tri-state (`--no-subagents` is `Some(false)`), preserved for re-resolution when remote settings are refreshed on /new.
     #[serde(skip)]
     pub cli_subagents: Option<bool>,
     /// Resolved memory configuration, including the disabled state so mode is
@@ -1721,9 +1578,11 @@ impl Default for Config {
             goal: GoalConfig::default(),
             workflows: WorkflowsConfig::default(),
             doom_loop_recovery: crate::util::config::DoomLoopRecoverySettings::default(),
+            long_reasoning_reminder: crate::util::config::LongReasoningReminderSettings::default(),
             worktree: WorktreeConfigSection::default(),
             auto_mode: AutoModeConfig::default(),
             prompt_suggestions: crate::util::config::PromptSuggestConfig::default(),
+            file_acceleration: xai_grok_config_types::FileAccelerationConfig::default(),
             feature_values: BTreeMap::new(),
             config_models: IndexMap::new(),
             config_warnings: Vec::new(),
@@ -1750,6 +1609,7 @@ impl Default for Config {
             harness: HarnessConfig::default(),
             relay: RelayConfig::default(),
             hub: HubConfig::default(),
+            cursor_worker: CursorWorkerConfig::default(),
             worktree_pool: WorktreePoolConfig::default(),
             sandbox: SandboxSettingsConfig::default(),
             mcp_servers: std::collections::HashMap::new(),
@@ -1757,6 +1617,7 @@ impl Default for Config {
             disabled_mcp_tools: std::collections::HashMap::new(),
             subagents: crate::config::SubagentsConfig::default(),
             memory: crate::config::MemorySettings::default(),
+            memory_v2: crate::config::MemoryV2Settings::default(),
             compaction: CompactionConfig::default(),
             managed_mcps: crate::config::ManagedMcpsConfig::default(),
             auth: None,
@@ -1854,6 +1715,9 @@ fn non_boolean_feature_error(path: &str, value: &toml::Value) -> String {
 const NON_SERDE_CONFIG_PATHS: &[&str] = &[
     crate::util::config::SLASH_COMMAND_TAGS_CONFIG_PATH,
     "grok_com_config.login_device_flow",
+    "cli.grove",
+    "cli.grove_worktree",
+    "cli.nfs_worktree",
 ];
 /// [`NON_SERDE_CONFIG_PATHS`] plus the multi-path groups, every registered feature, every
 /// [`UNMIRRORED_BOOLEAN_FEATURES`] key, and the managed policy pins (no-op in plain config.toml).
@@ -1989,7 +1853,7 @@ impl Config {
         Ok((config, unrecognized_keys))
     }
     pub fn new_from_toml_cfg(raw_config: &toml::Value) -> Result<Self, String> {
-        let raw_config = &Self::expand_auth_alias(raw_config);
+        let raw_config = &xai_grok_login::expand_auth_alias(raw_config);
         let super::config_model_override_parse::ParsedModelOverrides {
             models: config_models,
             warnings: config_warnings,
@@ -2080,6 +1944,7 @@ impl Config {
         config.harness.merge_deprecated_keys();
         config.mcp_servers = parsed_mcp_servers.into_iter().collect();
         config.config_models = config_models;
+        drop_model_tables_under_external_auth(&mut config);
         config.config_warnings = config_warnings;
         config.auth_providers = auth_providers;
         config.model_providers = model_providers;
@@ -2183,12 +2048,8 @@ impl Config {
             );
         }
         super::config_model_override_parse::log_config_warnings(&config.config_warnings);
-        if config.grok_com_config.oidc.is_none() {
-            config.grok_com_config.oidc = OidcAuthConfig::from_env();
-        }
-        if config.grok_com_config.oidc.is_none() && config.grok_com_config.oauth2.is_none() {
-            config.grok_com_config.oauth2 = xai_grok_login::OAuth2ProviderConfig::from_env();
-        }
+        config.grok_com_config =
+            GrokComConfig::from_effective_config(raw_config).map_err(|error| error.to_string())?;
         config.login_device_flow = match raw_config
             .get("grok_com_config")
             .and_then(toml::Value::as_table)
@@ -2222,7 +2083,7 @@ impl Config {
     /// Populate trust-independent `#[serde(skip)]` subagent base fields.
     /// Must be called after `new_from_toml_cfg` on the **primary startup path** before the config is handed to `MvpAgent`.
     /// Project definitions are overlaid per cwd after that cwd's authoritative folder-trust resolve.
-    pub(crate) fn resolve_subagents(&mut self, cli_flag: bool, raw_config: &toml::Value) {
+    pub(crate) fn resolve_subagents(&mut self, cli_flag: Option<bool>, raw_config: &toml::Value) {
         let sa = crate::config::SubagentsConfig::resolve(cli_flag, raw_config);
         let remote_settings = self.remote_settings.clone();
         self.resolve_subagent_limits(&sa, remote_settings.as_ref());
@@ -2275,8 +2136,7 @@ impl Config {
         self.cli_subagents = ctx.cli_subagents;
         self.web_search_model_override = ctx.cli_web_search_model.map(|s| s.to_owned());
         self.session_summary_model_override = ctx.cli_session_summary_model.map(|s| s.to_owned());
-        let cli_flag = ctx.cli_subagents.unwrap_or(false);
-        self.resolve_subagents(cli_flag, ctx.raw_config);
+        self.resolve_subagents(ctx.cli_subagents, ctx.raw_config);
         let env = std::env::var(crate::config::SubagentsConfig::ENV_MAX_DEPTH).ok();
         let toml_max = ctx
             .raw_config
@@ -2359,9 +2219,14 @@ impl Config {
         if let Some(v) = ctx.remote_settings.and_then(|s| s.path_not_found_hints) {
             self.path_not_found_hints = v;
         }
-        self.compat_resolved = resolve_compat_config(&self.compat, ctx.remote_settings);
+        self.compat_resolved = xai_grok_config::compat::resolve_compat_config(
+            &self.compat,
+            &xai_grok_config::compat::CompatEnv::from_process(),
+            ctx.remote_settings,
+        );
     }
-    pub(crate) fn resolve_memory(
+    /// The memory resolution every backend applies.
+    pub fn resolve_memory(
         &self,
         memory_enabled_override: Option<bool>,
         remote: Option<&crate::util::config::RemoteSettings>,
@@ -2371,6 +2236,7 @@ impl Config {
         crate::config::MemoryConfig::resolve_settings(
             memory_enabled_override,
             &self.memory,
+            &self.memory_v2,
             self.compaction
                 .memory_flush
                 .as_ref()
@@ -2386,6 +2252,7 @@ impl Config {
         match Self::new_from_toml_cfg(raw_config) {
             Ok(parsed_config) => {
                 self.memory = parsed_config.memory;
+                self.memory_v2 = parsed_config.memory_v2;
                 self.compaction = parsed_config.compaction;
             }
             Err(error) => {
@@ -2412,38 +2279,16 @@ impl Config {
         self.resolve_runtime_fields(&ctx);
         crate::util::config::set_remote_campaigns_from_settings(self.remote_settings.as_ref());
     }
-    /// If the TOML contains `[auth]`, copy its contents under `[grok_com_config]`.
-    /// `[grok_com_config]` takes precedence if both are present (explicit wins).
-    /// This lets customers write the shorter `[auth.oidc]` instead of `[grok_com_config.oidc]`.
-    fn expand_auth_alias(raw_config: &toml::Value) -> toml::Value {
-        let mut config = raw_config.clone();
-        if let toml::Value::Table(ref mut table) = config
-            && let Some(auth) = table.remove("auth")
-        {
-            if let Some(gcc) = table.get_mut("grok_com_config") {
-                if let (toml::Value::Table(gcc_table), toml::Value::Table(auth_table)) =
-                    (gcc, &auth)
-                {
-                    for (k, v) in auth_table {
-                        gcc_table.entry(k.clone()).or_insert(v.clone());
-                    }
-                }
-            } else {
-                table.insert("grok_com_config".to_owned(), auth);
-            }
-        }
-        config
-    }
     fn apply_env_overrides(&mut self) {
         self.telemetry.apply_env_overrides();
         if let Some(mode) = env_telemetry_mode("GROK_TELEMETRY_ENABLED") {
             self.features.telemetry = Some(mode);
         }
-        self.grok_com_config.force_login_team_uuid = xai_grok_login::resolve_force_login_team(
-            force_login_team_from_requirements(),
-            xai_grok_login::force_login_team_from_env(),
-            self.grok_com_config.force_login_team_uuid.take(),
-        );
+        self.grok_com_config.pin_login_team();
+    }
+    /// Whether product analytics may run. Every product analytics check calls this.
+    pub fn product_analytics_enabled(&self, auth: Option<&xai_grok_login::GrokAuth>) -> bool {
+        self.is_telemetry_enabled() && !auth.is_some_and(|auth| auth.is_zdr_team())
     }
     pub(crate) fn is_telemetry_enabled(&self) -> bool {
         self.resolve_telemetry_mode().value.is_enabled()
@@ -2451,7 +2296,7 @@ impl Config {
     pub fn is_trace_upload_enabled(&self) -> bool {
         self.resolve_trace_upload().value
     }
-    pub(crate) fn is_feedback_enabled(&self) -> bool {
+    pub fn is_feedback_enabled(&self) -> bool {
         self.is_feature_enabled(Feature::Feedback)
     }
     pub(crate) fn is_session_recap_enabled(&self) -> bool {
@@ -2473,6 +2318,9 @@ impl Config {
         self.is_feature_enabled(Feature::RemoteCompactionV2)
     }
     pub(crate) fn resolve_telemetry_mode(&self) -> Resolved<TelemetryMode> {
+        if !Distribution::current().allows(Capability::Telemetry) {
+            return Resolved::new(TelemetryMode::Disabled, ConfigSource::Default);
+        }
         if let Some(mode) = self.requirements.telemetry.pinned() {
             return Resolved::new(mode, ConfigSource::Requirement);
         }
@@ -2498,6 +2346,12 @@ impl Config {
         Resolved::new(TelemetryMode::Disabled, ConfigSource::Default)
     }
     pub(crate) fn resolve_trace_upload(&self) -> Resolved<bool> {
+        self.resolve_trace_upload_as(Distribution::current())
+    }
+    fn resolve_trace_upload_as(&self, distribution: Distribution) -> Resolved<bool> {
+        if !distribution.allows(Capability::Telemetry) {
+            return Resolved::new(false, ConfigSource::Default);
+        }
         let mode = self.resolve_telemetry_mode();
         let ff = if mode.value.is_disabled() {
             None
@@ -2605,6 +2459,16 @@ impl Config {
                     Policy::clamp_window_tokens,
                 ),
         })
+    }
+    pub(crate) fn resolve_long_reasoning_reminder(
+        &self,
+    ) -> crate::session::long_reasoning_reminder::LongReasoningReminder {
+        crate::session::long_reasoning_reminder::LongReasoningReminder::resolve(
+            &self.long_reasoning_reminder,
+            self.remote_settings
+                .as_ref()
+                .and_then(|s| s.long_reasoning_reminder.as_ref()),
+        )
     }
     /// Automatic worktree GC policy.
     /// Precedence: env kill/dry-run > `[worktree.auto_gc]` TOML > remote `worktree_auto_gc` > defaults.
@@ -3195,28 +3059,31 @@ impl SyncBoolFlag {
 /// Sync slice of [`Config::resolve_telemetry_mode`] for use before the tokio runtime (e.g. `init_sentry`).
 /// `true` only when explicitly off.
 pub(crate) fn is_telemetry_disabled_sync() -> bool {
-    !SyncBoolFlag::new(telemetry_enabled_from_toml)
-        .disable_env("DISABLE_TELEMETRY")
-        .enable_env(grok_telemetry_env_enabled)
-        .resolve()
+    !Distribution::current().allows(Capability::Telemetry)
+        || !SyncBoolFlag::new(telemetry_enabled_from_toml)
+            .disable_env("DISABLE_TELEMETRY")
+            .enable_env(grok_telemetry_env_enabled)
+            .resolve()
 }
 /// Like [`is_telemetry_disabled_sync`] but only `true` when telemetry is *explicitly* off.
 /// Absence is not disabled (`.default(true)`), so remote-only enablement still builds the OTLP exporter (the runtime gate then governs it).
 pub(crate) fn is_telemetry_explicitly_disabled_sync() -> bool {
-    !SyncBoolFlag::new(telemetry_enabled_from_toml)
-        .disable_env("DISABLE_TELEMETRY")
-        .enable_env(grok_telemetry_env_enabled)
-        .default(true)
-        .resolve()
+    !Distribution::current().allows(Capability::Telemetry)
+        || !SyncBoolFlag::new(telemetry_enabled_from_toml)
+            .disable_env("DISABLE_TELEMETRY")
+            .enable_env(grok_telemetry_env_enabled)
+            .default(true)
+            .resolve()
 }
 /// Sync sibling of [`is_telemetry_disabled_sync`] scoped to Sentry.
 /// Inherits from telemetry when no Sentry-specific signal is set.
 pub fn is_error_reporting_disabled_sync() -> bool {
-    !SyncBoolFlag::new(error_reporting_enabled_from_toml)
-        .disable_env("DISABLE_ERROR_REPORTING")
-        .enable_env(|| env_bool("GROK_ERROR_REPORTING"))
-        .inherit(|| !is_telemetry_disabled_sync())
-        .resolve()
+    !Distribution::current().allows(Capability::ErrorReporting)
+        || !SyncBoolFlag::new(error_reporting_enabled_from_toml)
+            .disable_env("DISABLE_ERROR_REPORTING")
+            .enable_env(|| env_bool("GROK_ERROR_REPORTING"))
+            .inherit(|| !is_telemetry_disabled_sync())
+            .resolve()
 }
 /// `[features] telemetry` as enabled bool.
 /// SessionMetrics counts as enabled.
@@ -3388,7 +3255,11 @@ pub(crate) fn apply_external_otel_remote_policy(
 /// Seed free-function remote caches after writing `Config.remote_settings`. Called from `init.rs` at boot and from the agent when backgrounded settings arrive later.
 /// So every side effect here must be idempotent and safe to re-apply. The emission-gate flip is owned by [`crate::agent::otel_gate::OtelGate`], not here.
 /// The `force_disable` write here is `Relaxed`; the synchronizing publish is `OtelGate::apply_and_open`. That publish applies the same tighten-only policy and then opens the gate with a `Release` swap. Removing that second application to deduplicate would leave only the `Relaxed` store and reopen an ARM visibility hole.
-pub fn apply_remote_settings_side_effects(settings: Option<&crate::util::config::RemoteSettings>) {
+/// `origin` is the cli-chat-proxy base URL `settings` were fetched from; per-origin caches key on it.
+pub fn apply_remote_settings_side_effects(
+    settings: Option<&crate::util::config::RemoteSettings>,
+    origin: &str,
+) {
     let Some(s) = settings else { return };
     let origin_trusted = crate::util::is_prod_cli_chat_proxy_url(
         &EndpointsConfig::from_effective_config().proxy_url(),
@@ -3401,8 +3272,11 @@ pub fn apply_remote_settings_side_effects(settings: Option<&crate::util::config:
     crate::util::config::cache_remote_max_mcp_output_bytes(s.max_mcp_output_bytes);
     crate::util::config::cache_remote_auto_mode(s.auto_mode.clone());
     crate::util::config::cache_remote_prompt_suggestions(s.prompt_suggestions.clone());
+    crate::util::config::cache_remote_turn_summary_config(s.turn_summary_config.clone());
+    crate::util::config::cache_remote_session_recap_config(s.session_recap_config.clone());
     crate::util::config::cache_remote_remember_tool_approvals(s.remember_tool_approvals);
     crate::util::config::cache_remote_crash_handler_enabled(s.crash_handler_enabled);
+    crate::util::config::cache_remote_accept_request_encodings(origin, &s.accept_request_encodings);
     apply_external_otel_remote_policy(settings);
     crate::session::normalize_cache::NormalizeCache::global()
         .set_enabled(s.image_normalize_cache_enabled.unwrap_or(false));
@@ -3415,6 +3289,28 @@ fn managed_settings_env_flag(key: &str) -> Option<bool> {
     let json: serde_json::Value = serde_json::from_str(&content).ok()?;
     xai_grok_workspace::permission::resolution::json_env_flag(json.get("env"), key)
 }
+/// External auth with a custom models endpoint takes every model from that endpoint.
+/// `[model.*]` tables then never reach the catalog, inference routing, or credential choice.
+/// `[models] allowed_models` is ignored too. A `requirements.toml` pin still applies.
+fn drop_model_tables_under_external_auth(config: &mut Config) {
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    if (config.config_models.is_empty() && config.models.allowed_models.is_none())
+        || crate::agent::remote_config::CatalogSource::for_config(config)
+            != crate::agent::remote_config::CatalogSource::ModelsEndpoint
+    {
+        return;
+    }
+    let ignored: Vec<String> = config.config_models.drain(..).map(|(key, _)| key).collect();
+    let ignored_allowed_models = config.models.allowed_models.take();
+    LOGGED
+        .call_once(|| {
+            tracing::info!(
+            ?ignored,
+            ?ignored_allowed_models,
+            "external auth with a custom models endpoint: ignoring [model.*] entries and allowed_models"
+        );
+        });
+}
 /// P2.0 catalog inference seam: fill routing metadata the catalog row omitted
 /// (LiteLLM-style `{id, object, owned_by}` rows) using the row-aware
 /// `catalog_wire` resolvers — the row's explicit field first, then the
@@ -3422,12 +3318,9 @@ fn managed_settings_env_flag(key: &str) -> Option<bool> {
 /// endpoint-default fill, so the effective priority is: config > donor >
 /// explicit row field > catalog inference > endpoint defaults > built-in.
 ///
-/// Strict: never touches a value that moved off its built-in default (row
-/// fields always win, same gate style as the P1 fill). Anthropic and Other
-/// rows get no backend or family fill — they must stay at their built-in
-/// defaults so the endpoint-default fill can still apply (e.g. a
-/// `qwen3.8-27b`-shape row on a proxy with
-/// `[endpoints] default_api_backend = "responses"`). `model_family` is filled
+/// Backend fills require a default value with no explicit live observation.
+/// Anthropic infers Messages; Other retains endpoint-default behavior.
+/// Family inference is unchanged: `model_family` is filled
 /// with "xai" for Xai rows and "codex" for OpenAi rows — "codex" is the
 /// provider-family string that gates the Codex Responses wire dialect in
 /// `xai-grok-sampler::provider` and matches the live gpt rows; a deliberate
@@ -3456,14 +3349,16 @@ fn fill_from_catalog_inference(entry: &mut ModelEntry) {
         }
     }
     if info.api_backend == ApiBackend::default()
-        && matches!(family, CatalogFamily::Xai | CatalogFamily::OpenAi)
+        && info.feed_api_backend.is_none()
+        && family != CatalogFamily::Other
     {
-        // The row's field is at its built-in default, i.e. not explicit at
-        // this seam, so the resolver's explicit input is `None` and the
-        // slug-keyed fallback decides. Legacy OpenAI slugs map to
-        // ChatCompletions — the built-in default — a no-op that is skipped
-        // (no fill, no log) rather than recorded as an inference.
-        let inferred = resolve_api_backend(None, &info.model);
+        // Explicit feed defaults are not absent. Legacy OpenAI slugs keep
+        // ChatCompletions; only an actual backend change is recorded.
+        let inferred = match family {
+            CatalogFamily::Anthropic => ApiBackend::Messages,
+            CatalogFamily::Xai | CatalogFamily::OpenAi => resolve_api_backend(None, &info.model),
+            CatalogFamily::Other => ApiBackend::default(),
+        };
         if inferred != info.api_backend {
             tracing::debug!(
                 model = %info.model,
@@ -3500,6 +3395,7 @@ fn fill_from_catalog_inference(entry: &mut ModelEntry) {
 fn fill_from_endpoint_defaults(entry: &mut ModelEntry, endpoints: &EndpointsConfig) {
     let info = &mut entry.info;
     if info.api_backend == ApiBackend::default()
+        && info.feed_api_backend.is_none()
         && let Some(backend) = &endpoints.default_api_backend
     {
         if is_anthropic_model(&info.model) && backend != &ApiBackend::Messages {
@@ -3603,18 +3499,8 @@ fn fill_from_endpoint_defaults(entry: &mut ModelEntry, endpoints: &EndpointsConf
         );
     }
 }
-/// CATALOG-BAKE-1 (apex-071): the model keys the bundled seed carried
-/// before the catalog bake (the rich rows of `default_models.json` at
-/// fc7d64a). Their pre-bake role survives as the DONOR contract only:
-/// they are the ONLY donors for prefetched rows. ZC-PREBAKE-SEAM-1
-/// (apex-b0f, operator ruling 2026-09-24): the resolution-seam
-/// exemption is RETIRED — the row-aware seams run on every bundled row,
-/// so the apex-deploy built-in `default_env_key` (APEX fleet credential)
-/// reaches `gpt-5.6-sol` and no no-endpoint model switch fails closed
-/// while its non-pre-bake sibling (`gpt-5.6-sol-1m`) works. Every other
-/// bundled row is a generated+overlay addition — fallback + drift
-/// baseline only, never a donor (baked rows never donate to live rows;
-/// live fetch wins when present).
+/// Historical model keys from the pre-bake seed (fc7d64a), retained for
+/// compatibility controls. Every same-key bundled row can now donate.
 pub(crate) const PRE_BAKE_SEED_KEYS: [&str; 3] = ["grok-4.6", "grok-4.5", "gpt-5.6-sol"];
 
 /// Assemble the final model map. Priority (highest wins):
@@ -3624,17 +3510,6 @@ pub(crate) fn resolve_model_list(
     prefetched: Option<IndexMap<String, ModelEntry>>,
 ) -> IndexMap<String, ModelEntry> {
     let mut resolved: IndexMap<String, ModelEntry> = IndexMap::new();
-    // CATALOG-BAKE-1 (apex-071, D1/D2): the bundled catalog (seed +
-    // generated + overlay, merged into `default_models.json`) is the
-    // Layer-1 base; only the pre-bake seed keys may donate to
-    // prefetched (live) rows.
-    let mut bundled_donor: IndexMap<String, ModelEntry> = IndexMap::new();
-    // ANTHRO-BETA-HEADERS-1 (apex-ayl.138): per-key extra_headers to
-    // donate to prefetched rows for the slugs the proxy serves — the
-    // `resolved = prefetched` whole-map replacement below otherwise
-    // shadows the catalog bake with the proxy row's present-but-empty
-    // map. Populated from the bundled seed; see the donation site in
-    // the prefetched loop.
     let mut bundled_extra: IndexMap<String, IndexMap<String, String>> = IndexMap::new();
     if cfg.endpoints.has_custom_endpoint() {
         tracing::info!(
@@ -3643,31 +3518,15 @@ pub(crate) fn resolve_model_list(
             "custom models endpoint active, skipping built-in defaults",
         );
     } else {
-        let seed = default_model_entries(&cfg.endpoints);
-        tracing::debug!(count = seed.len(), "loaded default models (bundled catalog)");
-        // ANTHRO-BETA-HEADERS-1 (apex-ayl.138): collect the bundled
-        // rows' extra_headers for per-key donation (custom-endpoint
-        // runs have no bundled catalog and therefore nothing to
-        // donate).
-        for (key, entry) in seed.iter() {
+        let defaults = default_model_entries(&cfg.endpoints);
+        tracing::debug!(count = defaults.len(), "loaded default models");
+        for (key, entry) in defaults.iter() {
             if !entry.info.extra_headers.is_empty() {
                 bundled_extra.insert(key.clone(), entry.info.extra_headers.clone());
             }
         }
-        bundled_donor = seed
-            .iter()
-            .filter(|(key, _)| PRE_BAKE_SEED_KEYS.contains(&key.as_str()))
-            .map(|(key, entry)| (key.clone(), entry.clone()))
-            .collect();
-        resolved.extend(seed);
-        // ZC-PREBAKE-SEAM-1 (apex-b0f): the row-aware seams run at
-        // resolution on EVERY bundled row — the pre-bake exemption is
-        // retired (operator ruling: the mechanism is taken wholesale
-        // upon the feature gate; the built-in endpoint defaults must
-        // reach the pre-bake seed rows too). The overlay carries
-        // complete curation for those rows, so every explicit field is
-        // seam-invisible; both seams only touch fields still at
-        // built-in defaults, so the config tier below keeps last word.
+        resolved.extend(defaults);
+        // merge: bundled rows still run the row-aware fills before they donate.
         for entry in resolved.values_mut() {
             fill_from_catalog_inference(entry);
             fill_from_endpoint_defaults(entry, &cfg.endpoints);
@@ -3677,10 +3536,10 @@ pub(crate) fn resolve_model_list(
         tracing::debug!(count = prefetched.len(), "loaded prefetched models");
         let default_cw = DEFAULT_CONTEXT_WINDOW;
         for (key, entry) in prefetched.iter_mut() {
-            let donor = bundled_donor.get(key);
+            let donor = resolved.get(key);
             if let Some(donor) = donor {
-                if entry.info.context_window.get() == default_cw
-                    && donor.info.context_window.get() != default_cw
+                if !has_explicit_context_window(&entry.info, default_cw)
+                    && has_explicit_context_window(&donor.info, default_cw)
                 {
                     tracing::debug!(
                         model_key = %key,
@@ -3691,19 +3550,21 @@ pub(crate) fn resolve_model_list(
                         "prefetched model missing context_window, inheriting from hardcoded default"
                     );
                     entry.info.context_window = donor.info.context_window;
+                    entry.info.context_windows = donor.info.context_windows.clone();
                 }
                 if entry.info.agent_type == DEFAULT_AGENT_TYPE {
                     entry.info.agent_type.clone_from(&donor.info.agent_type);
                 }
-                if entry.info.api_backend == ApiBackend::default() {
+                if entry.info.api_backend == ApiBackend::default()
+                    && entry.info.feed_api_backend.is_none()
+                    // An explicit live family remains routing authority.
+                    && (entry.info.model_family.is_none()
+                        || resolve_family(entry.info.model_family.as_deref(), &entry.info.model)
+                            == resolve_family(donor.info.model_family.as_deref(), &donor.info.model))
+                {
                     entry.info.api_backend.clone_from(&donor.info.api_backend);
                 }
             }
-            // ANTHRO-BETA-HEADERS-1 (apex-ayl.138): per-key bundled
-            // donation of extra_headers. Fills only keys the live row
-            // does not already carry (case-insensitive), so a live
-            // value still wins per key, and the config tier below
-            // keeps last word via wholesale subtable replacement.
             if let Some(bundled) = bundled_extra.get(key) {
                 for (header_key, header_value) in bundled {
                     if !entry
@@ -3722,23 +3583,22 @@ pub(crate) fn resolve_model_list(
             if resolved.contains_key(key) {
                 tracing::debug!(model_key = %key, "prefetched model overriding default");
             }
-            // P2.0 catalog inference seam: row-aware resolvers fill what the
-            // row omitted (explicit field > slug fallback), still before the
-            // P1 endpoint-default fill.
-            fill_from_catalog_inference(entry);
-            // P1 provider-default seam: donor inheritance ran first, so this only
-            // touches fields still at their built-in defaults.
-            fill_from_endpoint_defaults(entry, &cfg.endpoints);
         }
         resolved = prefetched;
     }
+    for entry in resolved.values_mut() {
+        fill_from_catalog_inference(entry);
+        fill_from_endpoint_defaults(entry, &cfg.endpoints);
+    }
     let mut explicit_api_backend_keys = std::collections::HashSet::new();
+    let mut explicit_supports_effort_false_keys = std::collections::HashSet::new();
+    let mut explicit_menu_keys = std::collections::HashSet::new();
     for (key, model_override) in &cfg.config_models {
         let had_base = resolved.contains_key(key);
         let base = resolved.shift_remove(key);
         if !had_base {
             tracing::debug!(model_key = %key, "config model adding new entry (not in defaults/prefetched)");
-            if model_override.context_window.is_none() {
+            if model_override.context_window.is_none() && model_override.context_windows.is_none() {
                 tracing::debug!(
                     model_key = %key,
                     default = 200_000,
@@ -3756,6 +3616,14 @@ pub(crate) fn resolve_model_list(
         let effective = with_provider.as_ref().unwrap_or(model_override);
         if effective.api_backend.is_some() {
             explicit_api_backend_keys.insert(key.as_str());
+        }
+        if effective.supports_reasoning_effort == Some(false)
+            && effective.reasoning_efforts.is_empty()
+        {
+            explicit_supports_effort_false_keys.insert(key.as_str());
+        }
+        if !effective.reasoning_efforts.is_empty() {
+            explicit_menu_keys.insert(key.as_str());
         }
         let mut entry = effective.apply(key, base, &cfg.endpoints);
         let session_bearer_unsafe = !crate::util::is_xai_api_bearer_url(&entry.info.base_url)
@@ -3801,20 +3669,54 @@ pub(crate) fn resolve_model_list(
     }
     {
         let default_cw = DEFAULT_CONTEXT_WINDOW;
-        let donors: std::collections::HashMap<String, (std::num::NonZeroU64, ApiBackend)> =
-            resolved
-                .values()
-                .filter(|e| e.info.context_window.get() != default_cw)
-                .map(|e| {
+        let donors: std::collections::HashMap<
+            String,
+            (
+                std::num::NonZeroU64,
+                Vec<std::num::NonZeroU64>,
+                ApiBackend,
+                Option<String>,
+            ),
+        > = resolved
+            .values()
+            .filter(|e| has_explicit_context_window(&e.info, default_cw))
+            .map(|e| {
+                (
+                    e.info.model.clone(),
                     (
-                        e.info.model.clone(),
-                        (e.info.context_window, e.info.api_backend.clone()),
-                    )
-                })
-                .collect();
+                        e.info.context_window,
+                        e.info.context_windows.clone(),
+                        e.info.api_backend.clone(),
+                        e.info.model_family.clone(),
+                    ),
+                )
+            })
+            .collect();
+        let mut menu_donors: std::collections::HashMap<String, (Vec<ReasoningEffortOption>, bool)> =
+            std::collections::HashMap::new();
+        for (key, e) in &resolved {
+            if e.info.reasoning_efforts.is_empty() {
+                continue;
+            }
+            let same_key = *key == e.info.model;
+            if same_key
+                || (!explicit_menu_keys.contains(key.as_str())
+                    && !menu_donors.contains_key(&e.info.model))
+            {
+                menu_donors.insert(
+                    e.info.model.clone(),
+                    (
+                        e.info.reasoning_efforts.clone(),
+                        e.info.reasoning_effort_server_default,
+                    ),
+                );
+            }
+        }
         for (key, entry) in resolved.iter_mut() {
-            if let Some((donor_cw, donor_backend)) = donors.get(&entry.info.model) {
-                if entry.info.context_window.get() == default_cw {
+            if let Some((donor_cw, donor_choices, donor_backend, donor_family)) =
+                donors.get(&entry.info.model)
+            {
+                if !has_explicit_context_window(&entry.info, default_cw) {
                     tracing::debug!(
                         model = %entry.info.model,
                         from = default_cw,
@@ -3822,13 +3724,29 @@ pub(crate) fn resolve_model_list(
                         "slug-match: inheriting context_window from sibling catalog entry"
                     );
                     entry.info.context_window = *donor_cw;
+                    entry.info.context_windows.clone_from(donor_choices);
                 }
                 if !explicit_api_backend_keys.contains(key.as_str())
                     && entry.info.api_backend == ApiBackend::default()
+                    && entry.info.feed_api_backend.is_none()
                     && *donor_backend != ApiBackend::default()
+                    && (entry.info.model_family.is_none()
+                        || resolve_family(entry.info.model_family.as_deref(), &entry.info.model)
+                            == resolve_family(donor_family.as_deref(), &entry.info.model))
                 {
                     entry.info.api_backend.clone_from(donor_backend);
                 }
+            }
+            if entry.info.reasoning_efforts.is_empty()
+                && let Some((menu, server_default)) = menu_donors.get(&entry.info.model)
+            {
+                tracing::debug!(
+                    model_key = %key,
+                    model = %entry.info.model,
+                    "slug-match: inheriting reasoning_efforts from sibling catalog entry"
+                );
+                entry.info.reasoning_efforts.clone_from(menu);
+                entry.info.reasoning_effort_server_default = *server_default;
             }
         }
     }
@@ -3845,10 +3763,22 @@ pub(crate) fn resolve_model_list(
     }
     apply_global_extra_headers(&mut resolved, &cfg.models);
     apply_global_scalar_defaults(&mut resolved, &cfg.models);
+    for key in &explicit_supports_effort_false_keys {
+        if let Some(entry) = resolved.get_mut(*key) {
+            entry.info.supports_reasoning_effort = false;
+            entry.info.reasoning_efforts.clear();
+            entry.info.reasoning_effort = None;
+            entry.info.reasoning_effort_server_default = false;
+        }
+    }
     for entry in resolved.values_mut() {
         entry.info.derive_reasoning_effort_fields();
     }
     resolved
+}
+/// A nonempty menu counts as explicit even when the scalar equals the parser fallback `default_cw`.
+fn has_explicit_context_window(info: &ModelInfo, default_cw: u64) -> bool {
+    info.context_window.get() != default_cw || !info.context_windows.is_empty()
 }
 /// Layer 6 of [`resolve_model_list`]: fold the global `[models].extra_headers` into every model as a base. The presence check is case-insensitive because the sampler lowers these into an `http::HeaderMap`.
 /// A global `X-Foo` must not shadow a per-model `x-foo`. A per-model `[model.<id>].extra_headers` (applied earlier) therefore wins per key.
@@ -4048,22 +3978,31 @@ fn model_authority_view(
 ) -> ModelAuthorityView {
     let endpoints = &cfg.endpoints;
     let override_cfg = cfg.config_models.get(key);
+    let provider_backend_override = override_cfg.and_then(|ov| {
+        ov.model_provider
+            .as_deref()
+            .map(|pid| match cfg.model_providers.get(pid) {
+                Some(provider) => ov.with_provider_defaults(provider, pid),
+                None => ov.with_missing_provider(),
+            })
+    });
+    let backend_override_cfg = provider_backend_override.as_ref().or(override_cfg);
     let row = prefetched.as_ref().and_then(|rows| rows.get(key));
     let bundled = if endpoints.has_custom_endpoint() {
         None
     } else {
         Some(default_model_entries(endpoints))
     };
-    // CATALOG-BAKE-1 (apex-071): the donor contract is the pre-bake seed
-    // keys only — the generated additions ride the fallback but never
-    // donate (mirrors `resolve_model_list`'s `bundled_donor`).
-    // ZC-PREBAKE-SEAM-1 (apex-b0f): donation is the ONLY surviving
-    // pre-bake-specific seam — the resolution-seam exemption below was
-    // retired, so `PRE_BAKE_SEED_KEYS` gates donation alone here.
-    let donor = bundled
-        .as_ref()
-        .and_then(|entries| entries.get(key))
-        .filter(|_| PRE_BAKE_SEED_KEYS.contains(&key));
+    let donor = bundled.as_ref().and_then(|entries| entries.get(key));
+    // Keep backend eligibility in sync with the effective donor seam;
+    // context-window donation is independent of an explicit live family.
+    let backend_donor = donor.filter(|donor| {
+        row.is_none_or(|row| {
+            row.info.model_family.is_none()
+                || resolve_family(row.info.model_family.as_deref(), &row.info.model)
+                    == resolve_family(donor.info.model_family.as_deref(), &donor.info.model)
+        })
+    });
     // AUTHORITY-47B-1 (apex-72c): the BUNDLED row for this key — any key
     // (pre-bake seed or generated addition), mirroring the resolver's
     // Layer-1 base (`resolved.extend(seed)`). For non-prefetched keys
@@ -4084,9 +4023,13 @@ fn model_authority_view(
     // inside its branches, so a broader start would leak past the seam
     // guards.
     let mut api_backend = if is_prefetched {
-        donor.map(|d| d.info.api_backend.clone()).unwrap_or_default()
+        backend_donor
+            .map(|d| d.info.api_backend.clone())
+            .unwrap_or_default()
     } else {
-        bundled_entry.map(|b| b.info.api_backend.clone()).unwrap_or_default()
+        bundled_entry
+            .map(|b| b.info.api_backend.clone())
+            .unwrap_or_default()
     };
     let mut api_backend_source = if !is_prefetched
         && bundled_entry.is_some_and(|b| b.info.api_backend != ApiBackend::default())
@@ -4097,27 +4040,33 @@ fn model_authority_view(
     };
     let mut endpoint_inference_fired = false;
     if let Some(row) = row {
-        if row.info.api_backend != ApiBackend::default() {
+        if row.info.api_backend != ApiBackend::default() || row.info.feed_api_backend.is_some() {
             api_backend = row.info.api_backend.clone();
             api_backend_source = FieldSource::ProxyRow;
         } else {
-            if let Some(donor) = donor {
+            if let Some(donor) = backend_donor {
                 api_backend = donor.info.api_backend.clone();
                 api_backend_source = FieldSource::Donor;
             }
+            let family = resolve_family(row.info.model_family.as_deref(), &row.info.model);
             if api_backend == ApiBackend::default()
-                && matches!(
-                    resolve_family(row.info.model_family.as_deref(), &row.info.model),
-                    CatalogFamily::Xai | CatalogFamily::OpenAi
-                )
+                && row.info.feed_api_backend.is_none()
+                && family != CatalogFamily::Other
             {
-                let inferred = resolve_api_backend(None, &row.info.model);
+                let inferred = match family {
+                    CatalogFamily::Anthropic => ApiBackend::Messages,
+                    CatalogFamily::Xai | CatalogFamily::OpenAi => {
+                        resolve_api_backend(None, &row.info.model)
+                    }
+                    CatalogFamily::Other => ApiBackend::default(),
+                };
                 if inferred != api_backend {
                     api_backend = inferred;
                     api_backend_source = FieldSource::CatalogInference;
                 }
             }
             if api_backend == ApiBackend::default()
+                && row.info.feed_api_backend.is_none()
                 && let Some(backend) = &endpoints.default_api_backend
             {
                 if is_anthropic_model(&row.info.model) && backend != &ApiBackend::Messages {
@@ -4135,19 +4084,25 @@ fn model_authority_view(
     // seams on the bundled row for EVERY key (apex-b0f); mirror them
     // 1:1 so the replay labels seam fills identically.
     if !is_prefetched && let Some(b) = bundled_entry {
+        let family = resolve_family(b.info.model_family.as_deref(), &b.info.model);
         if api_backend == ApiBackend::default()
-            && matches!(
-                resolve_family(b.info.model_family.as_deref(), &b.info.model),
-                CatalogFamily::Xai | CatalogFamily::OpenAi
-            )
+            && b.info.feed_api_backend.is_none()
+            && family != CatalogFamily::Other
         {
-            let inferred = resolve_api_backend(None, &b.info.model);
+            let inferred = match family {
+                CatalogFamily::Anthropic => ApiBackend::Messages,
+                CatalogFamily::Xai | CatalogFamily::OpenAi => {
+                    resolve_api_backend(None, &b.info.model)
+                }
+                CatalogFamily::Other => ApiBackend::default(),
+            };
             if inferred != api_backend {
                 api_backend = inferred;
                 api_backend_source = FieldSource::CatalogInference;
             }
         }
         if api_backend == ApiBackend::default()
+            && b.info.feed_api_backend.is_none()
             && let Some(backend) = &endpoints.default_api_backend
         {
             if is_anthropic_model(&b.info.model) && backend != &ApiBackend::Messages {
@@ -4160,13 +4115,12 @@ fn model_authority_view(
             }
         }
     }
-    if let Some(backend) = override_cfg.and_then(|ov| ov.api_backend.as_ref()) {
+    if let Some(backend) = backend_override_cfg.and_then(|ov| ov.api_backend.as_ref()) {
         api_backend = backend.clone();
         api_backend_source = FieldSource::Config;
     }
     debug_assert_eq!(
-        api_backend,
-        info.api_backend,
+        api_backend, info.api_backend,
         "api_backend replay diverged from the resolver for {key:?}"
     );
 
@@ -4181,13 +4135,12 @@ fn model_authority_view(
     let mut context_window = bundled_entry
         .map(|b| b.info.context_window)
         .unwrap_or(fallback_cw);
-    let mut context_window_source = if !is_prefetched
-        && bundled_entry.is_some_and(|b| b.info.context_window != fallback_cw)
-    {
-        FieldSource::BundledRow
-    } else {
-        FieldSource::BuiltIn
-    };
+    let mut context_window_source =
+        if !is_prefetched && bundled_entry.is_some_and(|b| b.info.context_window != fallback_cw) {
+            FieldSource::BundledRow
+        } else {
+            FieldSource::BuiltIn
+        };
     if let Some(row) = row {
         context_window = row.info.context_window;
         if row.info.context_window.get() == DEFAULT_CONTEXT_WINDOW {
@@ -4218,15 +4171,12 @@ fn model_authority_view(
             context_window_source = FieldSource::EndpointDefaults;
         }
     }
-    if let Some(cw) = override_cfg
-        .and_then(|ov| ov.context_window.and_then(NonZeroU64::new))
-    {
+    if let Some(cw) = override_cfg.and_then(|ov| ov.context_window.and_then(NonZeroU64::new)) {
         context_window = cw;
         context_window_source = FieldSource::Config;
     }
     debug_assert_eq!(
-        context_window,
-        info.context_window,
+        context_window, info.context_window,
         "context_window replay diverged from the resolver for {key:?}"
     );
 
@@ -4237,17 +4187,20 @@ fn model_authority_view(
     // block assigns this field only inside its branches (a broader start
     // would leak past the `is_none()` seam guards).
     let mut model_family = if is_prefetched {
-        donor.map(|d| d.info.model_family.clone()).unwrap_or_default()
+        donor
+            .map(|d| d.info.model_family.clone())
+            .unwrap_or_default()
     } else {
-        bundled_entry.map(|b| b.info.model_family.clone()).unwrap_or_default()
+        bundled_entry
+            .map(|b| b.info.model_family.clone())
+            .unwrap_or_default()
     };
-    let mut model_family_source = if !is_prefetched
-        && bundled_entry.is_some_and(|b| b.info.model_family.is_some())
-    {
-        FieldSource::BundledRow
-    } else {
-        FieldSource::BuiltIn
-    };
+    let mut model_family_source =
+        if !is_prefetched && bundled_entry.is_some_and(|b| b.info.model_family.is_some()) {
+            FieldSource::BundledRow
+        } else {
+            FieldSource::BuiltIn
+        };
     if let Some(row) = row {
         if let Some(family) = &row.info.model_family {
             model_family = Some(family.clone());
@@ -4303,8 +4256,7 @@ fn model_authority_view(
         model_family_source = FieldSource::Config;
     }
     debug_assert_eq!(
-        model_family,
-        info.model_family,
+        model_family, info.model_family,
         "model_family replay diverged from the resolver for {key:?}"
     );
 
@@ -4337,8 +4289,7 @@ fn model_authority_view(
         max_completion_tokens_source = FieldSource::Config;
     }
     debug_assert_eq!(
-        max_completion_tokens,
-        info.max_completion_tokens,
+        max_completion_tokens, info.max_completion_tokens,
         "max_completion_tokens replay diverged from the resolver for {key:?}"
     );
 
@@ -4348,13 +4299,12 @@ fn model_authority_view(
     let mut reasoning_efforts = bundled_entry
         .map(|b| b.info.reasoning_efforts.clone())
         .unwrap_or_default();
-    let mut reasoning_efforts_source = if !is_prefetched
-        && bundled_entry.is_some_and(|b| !b.info.reasoning_efforts.is_empty())
-    {
-        FieldSource::BundledRow
-    } else {
-        FieldSource::BuiltIn
-    };
+    let mut reasoning_efforts_source =
+        if !is_prefetched && bundled_entry.is_some_and(|b| !b.info.reasoning_efforts.is_empty()) {
+            FieldSource::BundledRow
+        } else {
+            FieldSource::BuiltIn
+        };
     if let Some(row) = row {
         reasoning_efforts = row.info.reasoning_efforts.clone();
         if !row.info.reasoning_efforts.is_empty() {
@@ -4385,8 +4335,7 @@ fn model_authority_view(
         reasoning_efforts_source = FieldSource::Config;
     }
     debug_assert_eq!(
-        reasoning_efforts,
-        info.reasoning_efforts,
+        reasoning_efforts, info.reasoning_efforts,
         "reasoning_efforts replay diverged from the resolver for {key:?}"
     );
 
@@ -4395,13 +4344,12 @@ fn model_authority_view(
     let mut cache_ttl = bundled_entry
         .map(|b| b.info.cache_ttl.clone())
         .unwrap_or_default();
-    let mut cache_ttl_source = if !is_prefetched
-        && bundled_entry.is_some_and(|b| b.info.cache_ttl.is_some())
-    {
-        FieldSource::BundledRow
-    } else {
-        FieldSource::BuiltIn
-    };
+    let mut cache_ttl_source =
+        if !is_prefetched && bundled_entry.is_some_and(|b| b.info.cache_ttl.is_some()) {
+            FieldSource::BundledRow
+        } else {
+            FieldSource::BuiltIn
+        };
     if let Some(row) = row {
         cache_ttl = row.info.cache_ttl.clone();
         if row.info.cache_ttl.is_some() {
@@ -4411,13 +4359,14 @@ fn model_authority_view(
     if let Some(ttl) = override_cfg.and_then(|ov| ov.cache_ttl.as_ref()) {
         cache_ttl = Some(ttl.clone());
         cache_ttl_source = FieldSource::Config;
-    } else if cache_ttl.is_none() && let Some(ttl) = &cfg.models.cache_ttl {
+    } else if cache_ttl.is_none()
+        && let Some(ttl) = &cfg.models.cache_ttl
+    {
         cache_ttl = Some(ttl.clone());
         cache_ttl_source = FieldSource::Config;
     }
     debug_assert_eq!(
-        cache_ttl,
-        info.cache_ttl,
+        cache_ttl, info.cache_ttl,
         "cache_ttl replay diverged from the resolver for {key:?}"
     );
 
@@ -4429,13 +4378,12 @@ fn model_authority_view(
     let mut thinking_replay = bundled_entry
         .map(|b| b.info.thinking_replay.clone())
         .unwrap_or_default();
-    let mut thinking_replay_source = if !is_prefetched
-        && bundled_entry.is_some_and(|b| b.info.thinking_replay.is_some())
-    {
-        FieldSource::BundledRow
-    } else {
-        FieldSource::BuiltIn
-    };
+    let mut thinking_replay_source =
+        if !is_prefetched && bundled_entry.is_some_and(|b| b.info.thinking_replay.is_some()) {
+            FieldSource::BundledRow
+        } else {
+            FieldSource::BuiltIn
+        };
     if let Some(row) = row {
         thinking_replay = row.info.thinking_replay.clone();
         if row.info.thinking_replay.is_some() {
@@ -4452,23 +4400,20 @@ fn model_authority_view(
         thinking_replay_source = FieldSource::Config;
     }
     debug_assert_eq!(
-        thinking_replay,
-        info.thinking_replay,
+        thinking_replay, info.thinking_replay,
         "thinking_replay replay diverged from the resolver for {key:?}"
     );
 
     // ---- top_k / stop_sequences: MGW F2 (apex-ayl.113) — explicit row
     // field -> [model.<key>] -> [models] global (config-file authority);
     // no seam touches these fields (the `cache_ttl` chain verbatim).
-    let mut top_k = bundled_entry
-        .map(|b| b.info.top_k)
-        .unwrap_or_default();
-    let mut top_k_source = if !is_prefetched && bundled_entry.is_some_and(|b| b.info.top_k.is_some())
-    {
-        FieldSource::BundledRow
-    } else {
-        FieldSource::BuiltIn
-    };
+    let mut top_k = bundled_entry.map(|b| b.info.top_k).unwrap_or_default();
+    let mut top_k_source =
+        if !is_prefetched && bundled_entry.is_some_and(|b| b.info.top_k.is_some()) {
+            FieldSource::BundledRow
+        } else {
+            FieldSource::BuiltIn
+        };
     if let Some(row) = row {
         top_k = row.info.top_k;
         if row.info.top_k.is_some() {
@@ -4478,13 +4423,14 @@ fn model_authority_view(
     if let Some(v) = override_cfg.and_then(|ov| ov.top_k) {
         top_k = Some(v);
         top_k_source = FieldSource::Config;
-    } else if top_k.is_none() && let Some(v) = cfg.models.top_k {
+    } else if top_k.is_none()
+        && let Some(v) = cfg.models.top_k
+    {
         top_k = Some(v);
         top_k_source = FieldSource::Config;
     }
     debug_assert_eq!(
-        top_k,
-        info.top_k,
+        top_k, info.top_k,
         "top_k replay diverged from the resolver for {key:?}"
     );
 
@@ -4492,9 +4438,7 @@ fn model_authority_view(
         .map(|b| b.info.stop_sequences.clone())
         .unwrap_or_default();
     let mut stop_sequences_source =
-        if !is_prefetched
-            && bundled_entry.is_some_and(|b| b.info.stop_sequences.is_some())
-        {
+        if !is_prefetched && bundled_entry.is_some_and(|b| b.info.stop_sequences.is_some()) {
             FieldSource::BundledRow
         } else {
             FieldSource::BuiltIn
@@ -4508,13 +4452,14 @@ fn model_authority_view(
     if let Some(v) = override_cfg.and_then(|ov| ov.stop_sequences.as_ref()) {
         stop_sequences = Some(v.clone());
         stop_sequences_source = FieldSource::Config;
-    } else if stop_sequences.is_none() && let Some(v) = &cfg.models.stop_sequences {
+    } else if stop_sequences.is_none()
+        && let Some(v) = &cfg.models.stop_sequences
+    {
         stop_sequences = Some(v.clone());
         stop_sequences_source = FieldSource::Config;
     }
     debug_assert_eq!(
-        stop_sequences,
-        info.stop_sequences,
+        stop_sequences, info.stop_sequences,
         "stop_sequences replay diverged from the resolver for {key:?}"
     );
 
@@ -4548,22 +4493,20 @@ fn model_authority_view(
         disable_parallel_tool_use_source = FieldSource::Config;
     }
     debug_assert_eq!(
-        disable_parallel_tool_use,
-        info.disable_parallel_tool_use,
+        disable_parallel_tool_use, info.disable_parallel_tool_use,
         "disable_parallel_tool_use replay diverged from the resolver for {key:?}"
     );
 
     let mut tools_cache_breakpoint = bundled_entry
         .map(|b| b.info.tools_cache_breakpoint.clone())
         .unwrap_or_default();
-    let mut tools_cache_breakpoint_source =
-        if !is_prefetched
-            && bundled_entry.is_some_and(|b| b.info.tools_cache_breakpoint.is_some())
-        {
-            FieldSource::BundledRow
-        } else {
-            FieldSource::BuiltIn
-        };
+    let mut tools_cache_breakpoint_source = if !is_prefetched
+        && bundled_entry.is_some_and(|b| b.info.tools_cache_breakpoint.is_some())
+    {
+        FieldSource::BundledRow
+    } else {
+        FieldSource::BuiltIn
+    };
     if let Some(row) = row {
         tools_cache_breakpoint = row.info.tools_cache_breakpoint.clone();
         if row.info.tools_cache_breakpoint.is_some() {
@@ -4573,14 +4516,14 @@ fn model_authority_view(
     if let Some(v) = override_cfg.and_then(|ov| ov.tools_cache_breakpoint.as_ref()) {
         tools_cache_breakpoint = Some(v.clone());
         tools_cache_breakpoint_source = FieldSource::Config;
-    } else if tools_cache_breakpoint.is_none() && let Some(v) = &cfg.models.tools_cache_breakpoint
+    } else if tools_cache_breakpoint.is_none()
+        && let Some(v) = &cfg.models.tools_cache_breakpoint
     {
         tools_cache_breakpoint = Some(v.clone());
         tools_cache_breakpoint_source = FieldSource::Config;
     }
     debug_assert_eq!(
-        tools_cache_breakpoint,
-        info.tools_cache_breakpoint,
+        tools_cache_breakpoint, info.tools_cache_breakpoint,
         "tools_cache_breakpoint replay diverged from the resolver for {key:?}"
     );
 
@@ -4591,13 +4534,12 @@ fn model_authority_view(
     let mut server_tools = bundled_entry
         .map(|b| b.info.server_tools.clone())
         .unwrap_or_default();
-    let mut server_tools_source = if !is_prefetched
-        && bundled_entry.is_some_and(|b| b.info.server_tools.is_some())
-    {
-        FieldSource::BundledRow
-    } else {
-        FieldSource::BuiltIn
-    };
+    let mut server_tools_source =
+        if !is_prefetched && bundled_entry.is_some_and(|b| b.info.server_tools.is_some()) {
+            FieldSource::BundledRow
+        } else {
+            FieldSource::BuiltIn
+        };
     if let Some(row) = row {
         server_tools = row.info.server_tools.clone();
         if row.info.server_tools.is_some() {
@@ -4607,26 +4549,26 @@ fn model_authority_view(
     if let Some(v) = override_cfg.and_then(|ov| ov.server_tools.as_ref()) {
         server_tools = Some(v.clone());
         server_tools_source = FieldSource::Config;
-    } else if server_tools.is_none() && let Some(v) = &cfg.models.server_tools {
+    } else if server_tools.is_none()
+        && let Some(v) = &cfg.models.server_tools
+    {
         server_tools = Some(v.clone());
         server_tools_source = FieldSource::Config;
     }
     debug_assert_eq!(
-        server_tools,
-        info.server_tools,
+        server_tools, info.server_tools,
         "server_tools replay diverged from the resolver for {key:?}"
     );
 
     let mut mcp_servers = bundled_entry
         .map(|b| b.info.mcp_servers.clone())
         .unwrap_or_default();
-    let mut mcp_servers_source = if !is_prefetched
-        && bundled_entry.is_some_and(|b| b.info.mcp_servers.is_some())
-    {
-        FieldSource::BundledRow
-    } else {
-        FieldSource::BuiltIn
-    };
+    let mut mcp_servers_source =
+        if !is_prefetched && bundled_entry.is_some_and(|b| b.info.mcp_servers.is_some()) {
+            FieldSource::BundledRow
+        } else {
+            FieldSource::BuiltIn
+        };
     if let Some(row) = row {
         mcp_servers = row.info.mcp_servers.clone();
         if row.info.mcp_servers.is_some() {
@@ -4636,26 +4578,26 @@ fn model_authority_view(
     if let Some(v) = override_cfg.and_then(|ov| ov.mcp_servers.as_ref()) {
         mcp_servers = Some(v.clone());
         mcp_servers_source = FieldSource::Config;
-    } else if mcp_servers.is_none() && let Some(v) = &cfg.models.mcp_servers {
+    } else if mcp_servers.is_none()
+        && let Some(v) = &cfg.models.mcp_servers
+    {
         mcp_servers = Some(v.clone());
         mcp_servers_source = FieldSource::Config;
     }
     debug_assert_eq!(
-        mcp_servers,
-        info.mcp_servers,
+        mcp_servers, info.mcp_servers,
         "mcp_servers replay diverged from the resolver for {key:?}"
     );
 
     let mut mcp_toolset_server = bundled_entry
         .map(|b| b.info.mcp_toolset_server.clone())
         .unwrap_or_default();
-    let mut mcp_toolset_server_source = if !is_prefetched
-        && bundled_entry.is_some_and(|b| b.info.mcp_toolset_server.is_some())
-    {
-        FieldSource::BundledRow
-    } else {
-        FieldSource::BuiltIn
-    };
+    let mut mcp_toolset_server_source =
+        if !is_prefetched && bundled_entry.is_some_and(|b| b.info.mcp_toolset_server.is_some()) {
+            FieldSource::BundledRow
+        } else {
+            FieldSource::BuiltIn
+        };
     if let Some(row) = row {
         mcp_toolset_server = row.info.mcp_toolset_server.clone();
         if row.info.mcp_toolset_server.is_some() {
@@ -4665,13 +4607,14 @@ fn model_authority_view(
     if let Some(v) = override_cfg.and_then(|ov| ov.mcp_toolset_server.as_ref()) {
         mcp_toolset_server = Some(v.clone());
         mcp_toolset_server_source = FieldSource::Config;
-    } else if mcp_toolset_server.is_none() && let Some(v) = &cfg.models.mcp_toolset_server {
+    } else if mcp_toolset_server.is_none()
+        && let Some(v) = &cfg.models.mcp_toolset_server
+    {
         mcp_toolset_server = Some(v.clone());
         mcp_toolset_server_source = FieldSource::Config;
     }
     debug_assert_eq!(
-        mcp_toolset_server,
-        info.mcp_toolset_server,
+        mcp_toolset_server, info.mcp_toolset_server,
         "mcp_toolset_server replay diverged from the resolver for {key:?}"
     );
 
@@ -4687,29 +4630,34 @@ fn model_authority_view(
             name: "catalog-inference-to-messages",
             reachable_for_messages: inference_input.is_some_and(|r| {
                 r.info.api_backend == ApiBackend::default()
-                    && matches!(
-                        resolve_family(r.info.model_family.as_deref(), &r.info.model),
-                        CatalogFamily::Xai | CatalogFamily::OpenAi
-                    )
-                    && resolve_api_backend(None, &r.info.model) == ApiBackend::Messages
+                    && r.info.feed_api_backend.is_none()
+                    && resolve_family(r.info.model_family.as_deref(), &r.info.model)
+                        == CatalogFamily::Anthropic
+                    && !donor.is_some_and(|d| d.info.api_backend != ApiBackend::default())
             }),
             fired: api_backend_source == FieldSource::CatalogInference
                 && api_backend == ApiBackend::Messages,
         },
         InferenceBranch {
             name: "donor-inheritance-to-messages",
-            reachable_for_messages: row
-                .is_some_and(|r| r.info.api_backend == ApiBackend::default())
-                && donor.is_some_and(|d| d.info.api_backend == ApiBackend::Messages),
-            fired: api_backend_source == FieldSource::Donor
-                && api_backend == ApiBackend::Messages,
+            reachable_for_messages: row.is_some_and(|r| {
+                r.info.api_backend == ApiBackend::default() && r.info.feed_api_backend.is_none()
+            }) && donor
+                .is_some_and(|d| d.info.api_backend == ApiBackend::Messages),
+            fired: api_backend_source == FieldSource::Donor && api_backend == ApiBackend::Messages,
         },
         InferenceBranch {
             name: "endpoint-defaults-inference-to-messages",
             // ANTHROPIC-WIRE-1 (cut 2) refusal branch: an anthropic row
             // meeting a non-messages endpoint default is the shape that
             // always reaches it for the messages wire (T29 m-2).
-            reachable_for_messages: is_anthropic_model(&info.model)
+            reachable_for_messages: inference_input.is_some_and(|r| {
+                r.info.api_backend == ApiBackend::default()
+                    && r.info.feed_api_backend.is_none()
+                    && resolve_family(r.info.model_family.as_deref(), &r.info.model)
+                        != CatalogFamily::Anthropic
+                    && !donor.is_some_and(|d| d.info.api_backend != ApiBackend::default())
+            }) && is_anthropic_model(&info.model)
                 && endpoints
                     .default_api_backend
                     .as_ref()
@@ -4817,7 +4765,7 @@ pub(crate) fn bind_messages_wire_model(
         [] => {
             return Err(SamplingError::InvalidConfiguration(
                 "messages-wire binding failed: no catalog model with an exact info.model slug match (the 47b gate is exact-match only; the dotted/hyphen alias and prefix bridges are retired)",
-            ))
+            ));
         }
         _ => {
             // Duplicate twin rows are operator-sanctioned (1M context-window
@@ -4846,7 +4794,7 @@ pub(crate) fn bind_messages_wire_model(
                     (tier, *pos)
                 })
                 .expect("matches is non-empty in the _ arm");
-            let (key, entry) = (&chosen.1 .0, chosen.1 .1);
+            let (key, entry) = (&chosen.1.0, chosen.1.1);
             tracing::debug!(
                 requested_slug,
                 candidate_keys = ?matches
@@ -4861,7 +4809,10 @@ pub(crate) fn bind_messages_wire_model(
     };
     let view = model_authority_view(cfg, key, &prefetched, entry);
     if view.api_backend.value == ApiBackend::Messages
-        && !matches!(view.api_backend.source, FieldSource::Config | FieldSource::ProxyRow)
+        && !matches!(
+            view.api_backend.source,
+            FieldSource::Config | FieldSource::ProxyRow
+        )
     {
         return Err(SamplingError::InvalidConfiguration(
             "messages-wire binding failed: a Messages api_backend requires an explicit authority (an explicit row api_backend field or a [model.<id>] config entry); an inferred messages backend fails closed",
@@ -4891,8 +4842,8 @@ pub struct ModelVariant {
 /// CATALOG-BAKE-1 (apex-071, D2): map one embedded-catalog row (the
 /// enriched `xai-grok-models::DefaultModelEntry`) into a
 /// [`ModelEntryConfig`] for the Layer-1 base. Mirrors the pre-bake
-/// seed-row mapping: the endpoint's inference base URL fills `base_url`
-/// (the artifact is deployment-independent), the generated cap aliases
+/// seed-row mapping: endpoint defaults fill `base_url` unless the row pins
+/// its own native endpoint, and the generated cap aliases
 /// fold into the runtime caps (`max_input_tokens` -> `context_window`,
 /// `max_output_tokens` -> `max_completion_tokens`, values above u32::MAX
 /// dropped), and the feed provenance fields stay `None` — they are
@@ -4902,22 +4853,39 @@ pub(crate) fn entry_config_from_default_row(
     row: &crate::models::DefaultModelEntry,
     endpoints: &EndpointsConfig,
 ) -> ModelEntryConfig {
+    let scalar = row
+        .context_window
+        .or_else(|| row.max_input_tokens.and_then(NonZeroU64::new));
+    let (context_window, context_windows) =
+        context_window_choices(scalar, row.context_windows.as_deref().unwrap_or_default())
+            .unwrap_or_else(|| {
+                (
+                    NonZeroU64::new(200_000).expect("200000 is non-zero"),
+                    Vec::new(),
+                )
+            });
     ModelEntryConfig {
         id: row.id.clone(),
         model: row.model.clone(),
         model_family: row.model_family.clone(),
         multi_agent_v2: row.multi_agent_v2,
         strict_responses_input: row.strict_responses_input.unwrap_or(false),
-        base_url: endpoints.resolve_inference_base_url(),
-        api_base_url: Some(endpoints.xai_api_base_url.clone()),
+        supports_search_tool: row.supports_search_tool.unwrap_or(false),
+        use_responses_lite: row.use_responses_lite.unwrap_or(false),
+        base_url: row
+            .base_url
+            .clone()
+            .unwrap_or_else(|| endpoints.resolve_inference_base_url()),
+        api_base_url: row
+            .base_url
+            .is_none()
+            .then(|| endpoints.xai_api_base_url.clone()),
         name: row.name.clone(),
         description: row.description.clone(),
-        context_window: row
-            .context_window
-            .or_else(|| row.max_input_tokens.and_then(NonZeroU64::new))
-            .unwrap_or_else(|| NonZeroU64::new(200_000).expect("200000 is non-zero")),
+        context_window,
         feed_max_input_tokens: None,
         feed_max_output_tokens: None,
+        feed_api_backend: None,
         auto_compact_threshold_percent: row.auto_compact_threshold_percent,
         system_prompt_label: row.system_prompt_label.clone(),
         temperature: None,
@@ -4926,7 +4894,7 @@ pub(crate) fn entry_config_from_default_row(
             .max_completion_tokens
             .or_else(|| row.max_output_tokens.and_then(|v| u32::try_from(v).ok())),
         api_backend: row.api_backend.clone().unwrap_or_default(),
-        auth_scheme: None,
+        auth_scheme: row.auth_scheme,
         agent_type: default_agent_type(),
         inference_idle_timeout_secs: None,
         max_retries: None,
@@ -4963,15 +4931,19 @@ pub(crate) fn entry_config_from_default_row(
         // surface is config.toml).
         // MGW F5 (apex-ayl.114): same ruling for the two tool-control keys
         // (disable_parallel_tool_use / tools_cache_breakpoint).
-        // MGW F1 (apex-ayl.115): same ruling for the three server-tool keys
-        // (server_tools / mcp_servers / mcp_toolset_server).
+        // MCP server and tool-set bindings remain config-only.
         top_k: None,
         stop_sequences: None,
         disable_parallel_tool_use: None,
         tools_cache_breakpoint: None,
-        server_tools: None,
+        server_tools: row.server_tools.clone(),
         mcp_servers: None,
         mcp_toolset_server: None,
+        notice: None,
+        context_windows,
+        max_request_bytes: None,
+        reasoning_effort_server_default: false,
+        reasoning_summary: None,
     }
 }
 fn default_models(endpoints: &EndpointsConfig) -> IndexMap<String, ModelEntryConfig> {
@@ -4984,8 +4956,7 @@ fn default_models(endpoints: &EndpointsConfig) -> IndexMap<String, ModelEntryCon
         count = rows.len(),
         "loaded default models from the embedded catalog"
     );
-    rows
-        .iter()
+    rows.iter()
         .map(|m| {
             assert!(
                 !m.model.is_empty(),
@@ -5017,6 +4988,14 @@ pub struct ModelEntryConfig {
     /// See [`ModelInfo::strict_responses_input`].
     #[serde(default)]
     pub strict_responses_input: bool,
+    /// Native hosted tool discovery (S3a): the row advertises the model-side
+    /// `tool_search` contract. Absent = false (gate stays closed).
+    #[serde(default)]
+    pub supports_search_tool: bool,
+    /// Responses-lite declaration placement (S3a): tools ride a leading
+    /// `additional_tools` input item, not top-level `tools`. Absent = false.
+    #[serde(default)]
+    pub use_responses_lite: bool,
     /// The base URL of the model. e.g. "https://api.x.ai/v1"
     pub base_url: String,
     /// Human-readable display name of the model.
@@ -5024,6 +5003,9 @@ pub struct ModelEntryConfig {
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Message clients show while this model is selected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<ModelNotice>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_completion_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -5039,7 +5021,7 @@ pub struct ModelEntryConfig {
     /// If not set, falls back to XAI_API_KEY.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub env_key: Option<EnvKeys>,
-    /// Values: "chat_completions" (default), "responses"
+    /// Values: "chat_completions" (default), "responses", "messages", "generate_content"
     #[serde(default)]
     pub api_backend: ApiBackend,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5052,6 +5034,9 @@ pub struct ModelEntryConfig {
     /// The two legacy fields above are derived from this list when it is non-empty.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reasoning_efforts: Vec<ReasoningEffortOption>,
+    /// True when the endpoint advertised the menu without naming a default; the request then omits the effort so the server applies its own.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reasoning_effort_server_default: bool,
     /// The id to send for each effort, empty unless the backend spells the effort into the model id.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub variants: Vec<ModelVariant>,
@@ -5064,6 +5049,8 @@ pub struct ModelEntryConfig {
     /// Used for auto-compact threshold calculations.
     /// Required: BYOK users must explicitly set this in config.toml.
     pub context_window: NonZeroU64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_windows: Vec<NonZeroU64>,
     /// CATALOG-HYDRATE-1 (apex-93d): the raw context-window value the live
     /// `/v1/models` feed reported for this row (via any accepted feed key),
     /// observed before the fetch-time fold applies `DEFAULT_CONTEXT_WINDOW`.
@@ -5080,6 +5067,12 @@ pub struct ModelEntryConfig {
     /// `max_completion_tokens`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feed_max_output_tokens: Option<u64>,
+    /// Valid explicit backend from the live feed, before default folding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feed_api_backend: Option<ApiBackend>,
+    /// Provider request-body cap in bytes; unset resolves to the `api_backend` default (30 MB for `messages`, else 50 MiB).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_request_bytes: Option<NonZeroU64>,
     /// Per-model auto-compact threshold (0-100). When the session's token usage exceeds this percentage of `context_window`, the conversation is summarized.
     /// Resolver precedence: requirements > env > user (per-model > global) > managed (per-model > global). Below those: remote per-model (this field) > remote global > 85.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -5140,6 +5133,10 @@ pub struct ModelEntryConfig {
     /// Per-model opt-in: BYOK endpoints that don't understand the flag should leave this unset to avoid request errors.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_tool_calls: Option<bool>,
+    /// Responses API `reasoning.summary` for this model; unset keeps the built-in `concise`.
+    /// `none` omits the field for BYOK gateways that reject it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_summary: Option<ReasoningSummary>,
     /// Per-model Layer-3 LazinessDetector configuration.
     /// Defaults to the all-disabled state via `#[serde(default)]`.
     #[serde(default, skip_serializing_if = "is_default_laziness_detector")]
@@ -5193,6 +5190,73 @@ pub struct ModelEntryConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_toolset_server: Option<String>,
 }
+impl Default for ModelEntryConfig {
+    /// Matches the per-field serde defaults so construction sites (tests especially) can use `..Default::default()`
+    /// and new fields don't ripple through every literal. `model`, `base_url`, and `context_window` have no serde
+    /// default (they are required in config.toml); here they are empty / the inert minimum and real entries must set them.
+    fn default() -> Self {
+        Self {
+            id: None,
+            model: String::new(),
+            model_family: None,
+            base_url: String::new(),
+            name: None,
+            description: None,
+            notice: None,
+            max_completion_tokens: None,
+            temperature: None,
+            top_p: None,
+            api_key: None,
+            env_key: None,
+            api_backend: ApiBackend::default(),
+            auth_scheme: None,
+            reasoning_effort: None,
+            supports_reasoning_effort: false,
+            reasoning_efforts: Vec::new(),
+            reasoning_effort_server_default: false,
+            variants: Vec::new(),
+            extra_headers: IndexMap::new(),
+            context_window: NonZeroU64::MIN,
+            context_windows: Vec::new(),
+            max_request_bytes: None,
+            auto_compact_threshold_percent: None,
+            system_prompt_label: None,
+            api_base_url: None,
+            use_concise: false,
+            agent_type: default_agent_type(),
+            inference_idle_timeout_secs: None,
+            max_retries: None,
+            rate_limit_retry_threshold: None,
+            subagent_rate_limit_max_attempts: None,
+            hidden: false,
+            supported_in_api: true,
+            supports_backend_search: false,
+            compactions_remaining: None,
+            compaction_at_tokens: None,
+            show_model_fingerprint: false,
+            stream_tool_calls: None,
+            reasoning_summary: None,
+            laziness_detector: LazinessDetectorPerModelConfig::default(),
+            multi_agent_v2: None,
+            strict_responses_input: false,
+            supports_search_tool: false,
+            use_responses_lite: false,
+            feed_max_input_tokens: None,
+            feed_max_output_tokens: None,
+            feed_api_backend: None,
+            normalize_content_types: false,
+            cache_ttl: None,
+            thinking_replay: None,
+            top_k: None,
+            stop_sequences: None,
+            disable_parallel_tool_use: None,
+            tools_cache_breakpoint: None,
+            server_tools: None,
+            mcp_servers: None,
+            mcp_toolset_server: None,
+        }
+    }
+}
 /// Derives `PartialEq` on `f32`, which is fine for the current shape. Both `f32` fields default to `None`, so there's no parsed-vs-literal `0.7` float equality footgun.
 /// If a future default introduces `Some(0.7)`, this helper must be reworked (e.g. compare on tolerance, or switch to a bit-pattern compare).
 /// Otherwise `skip_serializing_if` starts emitting `[laziness_detector]` blocks for every model in `config.toml`.
@@ -5213,12 +5277,35 @@ pub struct ConfigModelOverride {
     /// Absent = false (lenient, byte-identical replay).
     #[serde(default)]
     pub strict_responses_input: bool,
+    /// Native hosted tool discovery (S3a): the row advertises the model-side
+    /// `tool_search` contract. TRI-STATE on an override: absent leaves the
+    /// bundled row untouched, `true` enables, `false` DISABLES a bundled row
+    /// that ships it enabled. A plain `bool` here was a one-way latch, so an
+    /// operator could not turn native discovery off for a legacy-path A/B arm
+    /// on the same binary.
+    #[serde(default)]
+    pub supports_search_tool: Option<bool>,
+    /// Native hosted tool discovery (S3a): the operator's per-row list of tool
+    /// NAMES to withhold on the admitted route, comma-separated. Absent leaves
+    /// the row's list untouched (inherit); a present value replaces it.
+    pub deferred_tools: Option<String>,
+    /// Responses-lite declaration placement (S3a). As of this commit no
+    /// code in the tree reads the flag: placement is top-level `tools`
+    /// per A-25 / D3-A (probe R4 dropped a declaration sent through a
+    /// leading `additional_tools` input item, so it never reaches the
+    /// model), and the merge below is a one-way latch — `true` sets the
+    /// resolved row, absent or `false` cannot clear a bundled row that
+    /// ships it enabled. Absent = false.
+    #[serde(default)]
+    pub use_responses_lite: bool,
     pub base_url: Option<String>,
     /// Directory containing this model's mTLS client certificate and private key.
     /// Requires one HTTPS `base_url`; an alternate `api_base_url` is rejected.
     pub mtls_cert_dir: Option<PathBuf>,
     pub name: Option<String>,
     pub description: Option<String>,
+    /// A notice with blank `text` clears the inherited one.
+    pub notice: Option<ModelNotice>,
     pub api_key: Option<String>,
     /// Env var name(s) for the provider key: string or array in config.toml.
     pub env_key: Option<EnvKeys>,
@@ -5231,6 +5318,7 @@ pub struct ConfigModelOverride {
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
     pub api_backend: Option<ApiBackend>,
+    pub auth_scheme: Option<AuthScheme>,
     /// Per-model native (v2) multi-agent gate (MA-3, spec Q1.2); `None` = dark.
     pub multi_agent_v2: Option<bool>,
     #[serde(default)]
@@ -5240,6 +5328,8 @@ pub struct ConfigModelOverride {
     #[serde(default)]
     pub env_http_headers: IndexMap<String, String>,
     pub context_window: Option<u64>,
+    pub context_windows: Option<Vec<NonZeroU64>>,
+    pub max_request_bytes: Option<NonZeroU64>,
     /// Per-model auto-compact threshold override (0-100) from `[model.<id>]`.
     /// Read directly by `resolve_auto_compact_threshold_percent`.
     /// Intentionally NOT merged into `ModelInfo.auto_compact_threshold_percent` so the resolver can keep user-per-model distinct from GB-per-model.
@@ -5268,6 +5358,7 @@ pub struct ConfigModelOverride {
     /// Absent = inherit (donor/prefetched, else `[models]` global, else
     /// the wire default 5m).
     pub cache_ttl: Option<String>,
+    pub reasoning_summary: Option<ReasoningSummary>,
     /// Older-assistant thinking replay policy (apex-ayl.108.1).
     /// Absent = inherit.
     pub thinking_replay: Option<String>,
@@ -5343,6 +5434,19 @@ impl ConfigModelOverride {
         if self.strict_responses_input {
             entry.info.strict_responses_input = true;
         }
+        if let Some(v) = self.supports_search_tool {
+            entry.info.supports_search_tool = v;
+        }
+        if let Some(ref v) = self.deferred_tools {
+            entry.info.deferred_tools = v
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if self.use_responses_lite {
+            entry.info.use_responses_lite = true;
+        }
         if let Some(ref v) = self.base_url {
             entry.info.base_url = v.clone();
             if self.api_base_url.is_none() {
@@ -5358,6 +5462,9 @@ impl ConfigModelOverride {
         if self.description.is_some() {
             entry.info.description.clone_from(&self.description);
         }
+        if let Some(notice) = &self.notice {
+            entry.info.notice = notice.clone().normalized();
+        }
         if self.max_completion_tokens.is_some() {
             entry.info.max_completion_tokens = self.max_completion_tokens;
         }
@@ -5369,6 +5476,9 @@ impl ConfigModelOverride {
         }
         if let Some(ref v) = self.api_backend {
             entry.info.api_backend = v.clone();
+        }
+        if let Some(v) = self.auth_scheme {
+            entry.info.auth_scheme = v;
         }
         if let Some(v) = self.multi_agent_v2 {
             entry.info.multi_agent_v2 = Some(v);
@@ -5382,8 +5492,23 @@ impl ConfigModelOverride {
         if !self.env_http_headers.is_empty() {
             entry.info.env_http_headers = self.env_http_headers.clone();
         }
-        if let Some(cw) = self.context_window.and_then(NonZeroU64::new) {
+        let scalar = self.context_window.and_then(NonZeroU64::new);
+        let windows = match self
+            .context_windows
+            .as_deref()
+            .filter(|listed| !listed.is_empty())
+        {
+            Some(listed) => context_window_choices(scalar, listed),
+            None => {
+                scalar.and_then(|cw| context_window_choices(Some(cw), &entry.info.context_windows))
+            }
+        };
+        if let Some((cw, choices)) = windows {
             entry.info.context_window = cw;
+            entry.info.context_windows = choices;
+        }
+        if self.max_request_bytes.is_some() {
+            entry.info.max_request_bytes = self.max_request_bytes;
         }
         if let Some(v) = self.use_concise {
             entry.info.use_concise = v;
@@ -5415,12 +5540,16 @@ impl ConfigModelOverride {
         if let Some(v) = self.supports_reasoning_effort {
             entry.info.supports_reasoning_effort = v;
         } else if !entry.info.supports_reasoning_effort
-            && matches!(entry.info.api_backend, ApiBackend::Messages)
+            && matches!(
+                entry.info.api_backend,
+                ApiBackend::Messages | ApiBackend::GenerateContent
+            )
         {
             entry.info.supports_reasoning_effort = true;
         }
         if !self.reasoning_efforts.is_empty() {
             entry.info.reasoning_efforts = self.reasoning_efforts.clone();
+            entry.info.reasoning_effort_server_default = false;
         }
         if let Some(v) = self.supports_backend_search {
             entry.info.supports_backend_search = v;
@@ -5464,6 +5593,9 @@ impl ConfigModelOverride {
         if self.mcp_toolset_server.is_some() {
             entry.info.mcp_toolset_server = self.mcp_toolset_server.clone();
         }
+        if self.reasoning_summary.is_some() {
+            entry.info.reasoning_summary = self.reasoning_summary;
+        }
         if self.api_key.is_some() {
             entry.api_key.clone_from(&self.api_key);
         }
@@ -5506,12 +5638,32 @@ pub struct ModelInfo {
     /// projection in the sampler transport seam.
     #[serde(default)]
     pub strict_responses_input: bool,
+    /// Native hosted tool discovery (S3a): the resolved row advertises the
+    /// model-side `tool_search` contract; the capability gate (T4) reads
+    /// this through the existing config plumbing. Default false (off).
+    #[serde(default)]
+    pub supports_search_tool: bool,
+    /// Native hosted tool discovery (S3a): the operator's per-row list of tool
+    /// NAMES to withhold (`defer_loading: true`) on the admitted route. Empty
+    /// withholds nothing, so an unmarked row stays byte-identical to the
+    /// pre-surface wire. Only a `[model.<id>]` override sets it; baked rows
+    /// ship empty (deferral is probe-evidence driven, never a bundled default).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deferred_tools: Vec<String>,
+    /// Responses-lite declaration placement (S3a): tools ride a leading
+    /// `additional_tools` input item, not top-level `tools` (T6 reads this
+    /// through the existing config plumbing). Default false (off).
+    #[serde(default)]
+    pub use_responses_lite: bool,
     /// The base URL of the model (session endpoint). e.g. "https://cli-chat-proxy.grok.com/v1"
     pub base_url: String,
     /// Human-readable name of the model.
     /// Honored by both the picker (`/model`) and `/session-info`: when set, that's the label shown to users in either consumer.
     pub name: Option<String>,
     pub description: Option<String>,
+    /// Message clients show while this model is selected; sent as ACP `_meta.notice`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<ModelNotice>,
     pub max_completion_tokens: Option<u32>,
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
@@ -5523,6 +5675,8 @@ pub struct ModelInfo {
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub env_http_headers: IndexMap<String, String>,
     pub context_window: NonZeroU64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub context_windows: Vec<NonZeroU64>,
     /// CATALOG-HYDRATE-1 (apex-93d): raw feed ceilings preserved through
     /// `ModelInfo::from_config` (from the fetch-side `ModelEntryConfig`)
     /// and the `models_cache.json` round-trip, so resolution can
@@ -5535,6 +5689,12 @@ pub struct ModelInfo {
     /// See [`ModelEntryConfig::feed_max_output_tokens`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feed_max_output_tokens: Option<u64>,
+    /// Valid explicit backend from the live feed, before default folding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feed_api_backend: Option<ApiBackend>,
+    /// Explicit request-body cap only; `sampling_config_for_model` applies the `api_backend` default so the catalog never persists it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_request_bytes: Option<NonZeroU64>,
     /// Per-model auto-compact threshold (0-100).
     /// `None` defers to the global / default tiers in `resolve_auto_compact_threshold_percent`.
     pub auto_compact_threshold_percent: Option<u8>,
@@ -5568,6 +5728,9 @@ pub struct ModelInfo {
     /// Per-model reasoning-effort menu (source of truth); legacy fields derived from it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reasoning_efforts: Vec<ReasoningEffortOption>,
+    /// The menu came without a default; leave `reasoning_effort` unset so the request omits it and the server applies its own.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reasoning_effort_server_default: bool,
     /// The id to send for each effort, empty unless the backend spells the effort into the model id.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub variants: Vec<ModelVariant>,
@@ -5586,6 +5749,9 @@ pub struct ModelInfo {
     pub show_model_fingerprint: bool,
     /// When `Some(true)`, the sampler injects `stream_tool_calls: true`
     pub stream_tool_calls: Option<bool>,
+    /// Responses API `reasoning.summary` override; `None` keeps the request builder's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_summary: Option<ReasoningSummary>,
     /// Per-model Layer-3 LazinessDetector configuration. Defaults to the all-disabled state.
     /// The feature is per-model opt-in, with a second-step `max_nudges_per_session > 0` opt-in for actually injecting nudges.
     /// See [`LazinessDetectorPerModelConfig`].
@@ -5631,6 +5797,13 @@ pub struct ModelInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_toolset_server: Option<String>,
 }
+impl Default for ModelInfo {
+    /// [`Self::fallback`] with an empty slug, so construction sites (tests especially) can use `..Default::default()`
+    /// and new fields don't ripple through every literal.
+    fn default() -> Self {
+        Self::fallback("")
+    }
+}
 impl ModelInfo {
     /// Minimal fallback descriptor for an unknown model slug.
     /// Used when a configured model ID isn't found in presets or remote models.
@@ -5642,9 +5815,13 @@ impl ModelInfo {
             model_family: None,
             multi_agent_v2: None,
             strict_responses_input: false,
+            supports_search_tool: false,
+            deferred_tools: Vec::new(),
+            use_responses_lite: false,
             base_url: String::new(),
             name: None,
             description: None,
+            notice: None,
             max_completion_tokens: None,
             temperature: None,
             top_p: None,
@@ -5656,6 +5833,9 @@ impl ModelInfo {
             context_window: NonZeroU64::new(200_000).unwrap(),
             feed_max_input_tokens: None,
             feed_max_output_tokens: None,
+            feed_api_backend: None,
+            context_windows: Vec::new(),
+            max_request_bytes: None,
             auto_compact_threshold_percent: None,
             system_prompt_label: None,
             use_concise: false,
@@ -5669,6 +5849,7 @@ impl ModelInfo {
             reasoning_effort: None,
             supports_reasoning_effort: false,
             reasoning_efforts: Vec::new(),
+            reasoning_effort_server_default: false,
             variants: Vec::new(),
             supports_backend_search: false,
             normalize_content_types: false,
@@ -5676,6 +5857,7 @@ impl ModelInfo {
             compaction_at_tokens: None,
             show_model_fingerprint: false,
             stream_tool_calls: None,
+            reasoning_summary: None,
             laziness_detector: LazinessDetectorPerModelConfig::default(),
             cache_ttl: None,
             thinking_replay: None,
@@ -5696,9 +5878,13 @@ impl ModelInfo {
             model_family: entry.model_family.clone(),
             multi_agent_v2: entry.multi_agent_v2.clone(),
             strict_responses_input: entry.strict_responses_input,
+            supports_search_tool: entry.supports_search_tool,
+            deferred_tools: Vec::new(),
+            use_responses_lite: entry.use_responses_lite,
             base_url: entry.base_url.clone(),
             name: entry.name.clone(),
             description: entry.description.clone(),
+            notice: entry.notice.clone(),
             max_completion_tokens: entry.max_completion_tokens,
             temperature: entry.temperature,
             top_p: entry.top_p,
@@ -5710,6 +5896,9 @@ impl ModelInfo {
             context_window: entry.context_window,
             feed_max_input_tokens: entry.feed_max_input_tokens,
             feed_max_output_tokens: entry.feed_max_output_tokens,
+            feed_api_backend: entry.feed_api_backend.clone(),
+            context_windows: entry.context_windows.clone(),
+            max_request_bytes: entry.max_request_bytes,
             auto_compact_threshold_percent: entry.auto_compact_threshold_percent,
             system_prompt_label: entry.system_prompt_label.clone(),
             use_concise: entry.use_concise,
@@ -5723,6 +5912,7 @@ impl ModelInfo {
             reasoning_effort: entry.reasoning_effort,
             supports_reasoning_effort: entry.supports_reasoning_effort,
             reasoning_efforts: entry.reasoning_efforts.clone(),
+            reasoning_effort_server_default: entry.reasoning_effort_server_default,
             variants: entry.variants.clone(),
             supports_backend_search: entry.supports_backend_search,
             normalize_content_types: entry.normalize_content_types,
@@ -5730,6 +5920,7 @@ impl ModelInfo {
             compaction_at_tokens: entry.compaction_at_tokens,
             show_model_fingerprint: entry.show_model_fingerprint,
             stream_tool_calls: entry.stream_tool_calls,
+            reasoning_summary: entry.reasoning_summary,
             laziness_detector: entry.laziness_detector.clone(),
             cache_ttl: entry.cache_ttl.clone(),
             thinking_replay: entry.thinking_replay.clone(),
@@ -5745,6 +5936,10 @@ impl ModelInfo {
     /// Whether `id` is one of the ids this model sends: its own, or the one it uses at some effort.
     pub(crate) fn has_model_id(&self, id: &str) -> bool {
         self.model == id || self.variants.iter().any(|variant| variant.model_id == id)
+    }
+    /// Whether `window` is this model's default window or an entry in its menu.
+    pub(crate) fn supports_context_window(&self, window: NonZeroU64) -> bool {
+        self.context_window == window || self.context_windows.contains(&window)
     }
     /// The id to send at this effort.
     ///
@@ -5775,19 +5970,27 @@ impl ModelInfo {
         }
         self.supports_reasoning_effort = true;
         if self.reasoning_effort.is_none() {
-            let default = self
+            let first = if self.reasoning_effort_server_default {
+                None
+            } else {
+                self.reasoning_efforts.first()
+            };
+            self.reasoning_effort = self
                 .reasoning_efforts
                 .iter()
                 .find(|opt| opt.default)
-                .or_else(|| self.reasoning_efforts.first())
+                .or(first)
                 .map(|opt| opt.value);
-            self.reasoning_effort = default;
         }
     }
     /// Whether this model appears in the picker for the given auth mode.
     /// | `hidden` | `supported_in_api` | OAuth user | API-key user | |----------|--------------------|------------|--------------| | true | _ | hidden | hidden | | false | true | visible | visible | | false | false | visible | **hidden** |
     pub(crate) fn visible_for_auth(&self, is_session_auth: bool) -> bool {
         !self.hidden && (is_session_auth || self.supported_in_api)
+    }
+    /// One rule for the model list, explicit task-model admission, and the task-model presentation.
+    pub(crate) fn is_picker_eligible(&self, is_session_auth: bool) -> bool {
+        self.user_selectable && self.visible_for_auth(is_session_auth)
     }
 }
 /// Flat struct so credential and endpoint fields coexist after deep-merge.
@@ -5826,7 +6029,6 @@ impl ModelEntry {
             auth_provider: None,
             api_base_url: None,
         };
-        fill_from_catalog_inference(&mut entry);
         fill_from_endpoint_defaults(&mut entry, endpoints);
         entry
     }
@@ -6172,6 +6374,7 @@ impl<'de> Deserialize<'de> for FeatureEntries {
 }
 /// Resolved credentials for a model session.
 pub(crate) struct ResolvedCredentials {
+    pub api_backend: ApiBackend,
     pub api_key: Option<String>,
     pub base_url: String,
     pub auth_type: xai_chat_state::AuthType,
@@ -6248,6 +6451,7 @@ pub(crate) fn resolve_credentials(
         "resolved credentials"
     );
     ResolvedCredentials {
+        api_backend: info.api_backend.clone(),
         api_key,
         base_url,
         auth_type,
@@ -6324,21 +6528,33 @@ pub(crate) fn try_resolve_model_credentials(
     model_id: &str,
     session_key: Option<&str>,
 ) -> Option<ResolvedCredentials> {
-    let raw = crate::config::load_effective_config()
-        .map_err(|e| tracing::warn!(error = %e, "config load failed for credential resolution"))
-        .ok()?;
-    let cfg = Config::new_from_toml_cfg(&raw)
-        .map_err(|e| tracing::warn!(error = %e, "config parse failed for credential resolution"))
-        .ok()?;
+    resolve_routed_model_credentials(model_id, session_key)
+        .ok()
+        .flatten()
+}
+
+/// Distinguish an absent route from an unreadable or invalid effective config.
+pub(crate) fn resolve_routed_model_credentials(
+    model_id: &str,
+    session_key: Option<&str>,
+) -> Result<Option<ResolvedCredentials>, ()> {
+    let raw = crate::config::load_effective_config().map_err(|e| {
+        tracing::warn!(error = %e, "config load failed for credential resolution");
+    })?;
+    let cfg = Config::new_from_toml_cfg(&raw).map_err(|e| {
+        tracing::warn!(error = %e, "config parse failed for credential resolution");
+    })?;
     let models = resolve_model_list(&cfg, None);
-    let entry = find_model_by_id(&models, model_id)?;
+    let Some(entry) = find_model_by_id(&models, model_id) else {
+        return Ok(None);
+    };
     let mut credentials = resolve_credentials(entry, session_key);
     enforce_disable_api_key_auth(
         &mut credentials,
         cfg.grok_com_config.api_key_auth_disabled(),
         session_key,
     );
-    Some(credentials)
+    Ok(Some(credentials))
 }
 /// Per-model auth facts (BYOK status and auth scheme) from one effective-config load, memoized by the session actor.
 #[derive(Clone, Copy)]
@@ -6467,12 +6683,16 @@ pub(crate) fn resolve_aux_model_sampling_config(
                 model_family: None,
                 multi_agent_v2: None,
                 strict_responses_input: false,
+                supports_search_tool: false,
+                deferred_tools: Vec::new(),
+                use_responses_lite: false,
                 model: catalog_entry
                     .map(|e| e.info.model)
                     .unwrap_or_else(|| model_id.to_owned()),
                 base_url: endpoints.resolve_inference_base_url(),
                 name: None,
                 description: None,
+                notice: None,
                 max_completion_tokens: None,
                 temperature: None,
                 top_p: None,
@@ -6484,6 +6704,9 @@ pub(crate) fn resolve_aux_model_sampling_config(
                 context_window: NonZeroU64::new(200_000).unwrap(),
                 feed_max_input_tokens: None,
                 feed_max_output_tokens: None,
+                feed_api_backend: None,
+                context_windows: Vec::new(),
+                max_request_bytes: None,
                 auto_compact_threshold_percent: None,
                 system_prompt_label: None,
                 use_concise: false,
@@ -6495,8 +6718,10 @@ pub(crate) fn resolve_aux_model_sampling_config(
                 hidden: true,
                 supported_in_api: true,
                 reasoning_effort: None,
+                reasoning_summary: None,
                 supports_reasoning_effort: false,
                 reasoning_efforts: Vec::new(),
+                reasoning_effort_server_default: false,
                 variants: Vec::new(),
                 supports_backend_search: false,
                 normalize_content_types: false,
@@ -6504,20 +6729,20 @@ pub(crate) fn resolve_aux_model_sampling_config(
                 compaction_at_tokens: None,
                 show_model_fingerprint: false,
                 stream_tool_calls: None,
-            laziness_detector: LazinessDetectorPerModelConfig::default(),
-            cache_ttl: None,
-            thinking_replay: None,
-            top_k: None,
-            stop_sequences: None,
-            disable_parallel_tool_use: None,
-            tools_cache_breakpoint: None,
-            server_tools: None,
-            mcp_servers: None,
-            mcp_toolset_server: None,
-        },
-        mtls_cert_dir: None,
-        api_key: Some(bearer),
-        env_key: None,
+                laziness_detector: LazinessDetectorPerModelConfig::default(),
+                cache_ttl: None,
+                thinking_replay: None,
+                top_k: None,
+                stop_sequences: None,
+                disable_parallel_tool_use: None,
+                tools_cache_breakpoint: None,
+                server_tools: None,
+                mcp_servers: None,
+                mcp_toolset_server: None,
+            },
+            mtls_cert_dir: None,
+            api_key: Some(bearer),
+            env_key: None,
             auth_provider: None,
             api_base_url: None,
         };
@@ -6644,26 +6869,31 @@ fn canonical_server_tool_slug<'a>(token: &'a str) -> Option<&'a str> {
     }
 }
 
-/// MGW F1 (apex-ayl.115): resolve a `server_tools` row value
-/// (comma-separated family names or dated slugs) to canonical dated type
-/// strings (SDD §3.4). Unknown slugs are SOFT-refused: `tracing::warn!`
-/// names the value and the member is skipped (the `cache_ttl`/F5
-/// precedent — no wire-type guessing; the request proceeds without the
-/// member). Order preserved; empty/whitespace tokens dropped.
-fn resolve_server_tool_slugs(model_name: &str, raw: &str) -> Vec<String> {
+/// Resolve hosted-tool members in the configured backend's vocabulary.
+/// Gemini uses undated names; Messages retains its canonical dated slugs.
+/// Unsupported members warn and skip. Order and whitespace handling are unchanged.
+fn resolve_server_tool_slugs(model_name: &str, raw: &str, backend: &ApiBackend) -> Vec<String> {
     raw.split(',')
         .map(|part| part.trim())
         .filter(|part| !part.is_empty())
-        .filter_map(|token| match canonical_server_tool_slug(token) {
-            Some(canonical) => Some(canonical.to_owned()),
-            None => {
-                tracing::warn!(
-                    model = %model_name,
-                    server_tool = token,
-                    "unrecognized server_tools slug (expected a family name or a \
-                     canonical dated type string); skipping member"
-                );
-                None
+        .filter_map(|token| {
+            let canonical = match backend {
+                ApiBackend::GenerateContent => (token == "code_execution").then_some(token),
+                ApiBackend::Messages | ApiBackend::Responses | ApiBackend::ChatCompletions => {
+                    canonical_server_tool_slug(token)
+                }
+            };
+            match canonical {
+                Some(canonical) => Some(canonical.to_owned()),
+                None => {
+                    tracing::warn!(
+                        model = %model_name,
+                        server_tool = token,
+                        ?backend,
+                        "unsupported server_tools member for configured backend; skipping member"
+                    );
+                    None
+                }
             }
         })
         .collect()
@@ -6679,17 +6909,11 @@ fn resolve_server_tool_slugs(model_name: &str, raw: &str) -> Vec<String> {
 /// Unknown slugs are NOT rejected here (the resolver soft-refuses them);
 /// an empty/whitespace `mcp_toolset_server` is unset (the F2
 /// stop_sequences precedent).
-fn validate_server_tool_pairing(
-    model_id: &str,
-    model: &ConfigModelOverride,
-) -> Result<(), String> {
-    let selects_mcp_toolset = model
-        .server_tools
-        .as_deref()
-        .is_some_and(|raw| {
-            raw.split(',')
-                .any(|part| canonical_server_tool_slug(part.trim()) == Some("mcp_toolset"))
-        });
+fn validate_server_tool_pairing(model_id: &str, model: &ConfigModelOverride) -> Result<(), String> {
+    let selects_mcp_toolset = model.server_tools.as_deref().is_some_and(|raw| {
+        raw.split(',')
+            .any(|part| canonical_server_tool_slug(part.trim()) == Some("mcp_toolset"))
+    });
     if selects_mcp_toolset && model.mcp_toolset_server.is_none() {
         return Err(format!(
             "model.{model_id}.server_tools selects \"mcp_toolset\" but mcp_toolset_server \
@@ -6792,11 +7016,7 @@ pub(crate) fn sampling_config_for_model(
                 .map(|part| part.trim().to_owned())
                 .filter(|part| !part.is_empty())
                 .collect();
-            if split.is_empty() {
-                None
-            } else {
-                Some(split)
-            }
+            if split.is_empty() { None } else { Some(split) }
         }
         None => None,
     };
@@ -6824,19 +7044,12 @@ pub(crate) fn sampling_config_for_model(
         &api_backend,
         &credentials.base_url,
     );
-    // MGW F1 (apex-ayl.115): the `server_tools` row key is a
-    // comma-separated STRING (scalar-safe for config_patch); split +
-    // family-map + whitelist here → canonical dated type strings
-    // (unknown slugs soft-refused above). Empty/all-unknown → None
-    // (the F2 stop_sequences empty→None precedent).
+    // The scalar row key resolves to backend-specific members.
+    // An empty or unsupported-only selection stays absent on the wire.
     let server_tools = match info.server_tools.as_deref() {
         Some(raw) => {
-            let slugs = resolve_server_tool_slugs(&model_name, raw);
-            if slugs.is_empty() {
-                None
-            } else {
-                Some(slugs)
-            }
+            let slugs = resolve_server_tool_slugs(&model_name, raw, &api_backend);
+            if slugs.is_empty() { None } else { Some(slugs) }
         }
         None => None,
     };
@@ -6847,6 +7060,8 @@ pub(crate) fn sampling_config_for_model(
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .map(str::to_owned);
+    let request_compression =
+        crate::util::config::request_compression_for_url(&credentials.base_url);
     SamplerConfig {
         api_key: credentials.api_key,
         model: model_name,
@@ -6866,13 +7081,19 @@ pub(crate) fn sampling_config_for_model(
         mcp_servers: info.mcp_servers.clone(),
         mcp_toolset_server,
         auth_scheme: credentials.auth_scheme,
+        request_compression,
         extra_headers,
         extra_response_includes,
         query_params: info.query_params.clone(),
         env_http_headers: info.env_http_headers.clone(),
         context_window: info.context_window.get(),
+        max_request_bytes: Some(
+            info.max_request_bytes
+                .unwrap_or_else(|| info.api_backend.default_max_request_bytes()),
+        ),
         client_version,
         reasoning_effort: info.reasoning_effort,
+        reasoning_summary: info.reasoning_summary,
         force_http1: false,
         max_retries: info.max_retries,
         rate_limit_retry_threshold: info.rate_limit_retry_threshold,
@@ -6931,10 +7152,14 @@ fn resolve_hidden_default_web_search_sampling_config(
             model_family: None,
             multi_agent_v2: None,
             strict_responses_input: false,
+            supports_search_tool: false,
+            deferred_tools: Vec::new(),
+            use_responses_lite: false,
             model: model_id.to_owned(),
             base_url: endpoints.resolve_inference_base_url(),
             name: None,
             description: None,
+            notice: None,
             max_completion_tokens: None,
             temperature: None,
             top_p: None,
@@ -6946,6 +7171,9 @@ fn resolve_hidden_default_web_search_sampling_config(
             context_window: NonZeroU64::new(200_000).unwrap(),
             feed_max_input_tokens: None,
             feed_max_output_tokens: None,
+            feed_api_backend: None,
+            context_windows: Vec::new(),
+            max_request_bytes: None,
             auto_compact_threshold_percent: None,
             system_prompt_label: None,
             use_concise: false,
@@ -6960,6 +7188,7 @@ fn resolve_hidden_default_web_search_sampling_config(
             reasoning_effort: None,
             supports_reasoning_effort: false,
             reasoning_efforts: Vec::new(),
+            reasoning_effort_server_default: false,
             variants: Vec::new(),
             supports_backend_search: false,
             normalize_content_types: false,
@@ -6967,6 +7196,7 @@ fn resolve_hidden_default_web_search_sampling_config(
             compaction_at_tokens: None,
             show_model_fingerprint: false,
             stream_tool_calls: None,
+            reasoning_summary: None,
             laziness_detector: LazinessDetectorPerModelConfig::default(),
             cache_ttl: None,
             thinking_replay: None,
@@ -7048,37 +7278,6 @@ pub(crate) fn to_acp_model_info(
         .map(|(key, model)| {
             let info = model.info();
             let model_id = acp::ModelId::new(Arc::from(key.clone()));
-            let total_context_tokens = info.context_window.get();
-            let meta = {
-                let mut map = serde_json::Map::new();
-                map.insert(
-                    "totalContextTokens".to_string(),
-                    serde_json::Value::Number(total_context_tokens.into()),
-                );
-                map.insert(
-                    "agentType".to_string(),
-                    serde_json::Value::String(info.agent_type.clone()),
-                );
-                if info.supports_reasoning_effort {
-                    map.insert(
-                        "supportsReasoningEffort".to_string(),
-                        serde_json::Value::Bool(true),
-                    );
-                    if let Some(effort) = info.reasoning_effort {
-                        map.insert(
-                            REASONING_EFFORT_META_KEY.to_string(),
-                            reasoning_effort_meta_value(effort),
-                        );
-                    }
-                }
-                if !info.reasoning_efforts.is_empty() {
-                    map.insert(
-                        REASONING_EFFORTS_META_KEY.to_string(),
-                        reasoning_efforts_meta_value(&info.reasoning_efforts),
-                    );
-                }
-                if map.is_empty() { None } else { Some(map) }
-            };
             (
                 model_id.clone(),
                 acp::ModelInfo::new(
@@ -7086,10 +7285,51 @@ pub(crate) fn to_acp_model_info(
                     info.name.clone().unwrap_or_else(|| info.model.clone()),
                 )
                 .description(info.description.clone())
-                .meta(meta),
+                .meta(acp_model_meta(info)),
             )
         })
         .collect()
+}
+/// Build meta JSON: include non-null fields only.
+fn acp_model_meta(info: &ModelInfo) -> serde_json::Map<String, serde_json::Value> {
+    let total_context_tokens = info.context_window.get();
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "totalContextTokens".to_string(),
+        serde_json::Value::Number(total_context_tokens.into()),
+    );
+    map.insert(
+        "agentType".to_string(),
+        serde_json::Value::String(info.agent_type.clone()),
+    );
+    if info.supports_reasoning_effort {
+        map.insert(
+            "supportsReasoningEffort".to_string(),
+            serde_json::Value::Bool(true),
+        );
+        if let Some(effort) = info.reasoning_effort {
+            map.insert(
+                REASONING_EFFORT_META_KEY.to_string(),
+                reasoning_effort_meta_value(effort),
+            );
+        }
+    }
+    if !info.reasoning_efforts.is_empty() {
+        map.insert(
+            REASONING_EFFORTS_META_KEY.to_string(),
+            reasoning_efforts_meta_value(&info.reasoning_efforts),
+        );
+    }
+    if info.context_windows.len() > 1 {
+        map.insert(
+            CONTEXT_WINDOWS_META_KEY.to_string(),
+            context_windows_meta_value(&info.context_windows),
+        );
+    }
+    if let Some(notice) = &info.notice {
+        map.insert(MODEL_NOTICE_META_KEY.to_owned(), notice.to_meta_value());
+    }
+    map
 }
 pub const MODEL_SWITCH_INCOMPATIBLE_AGENT: &str = "MODEL_SWITCH_INCOMPATIBLE_AGENT";
 /// Error code for model switch failure during the zero-turn full harness rebuild path.
@@ -7138,14 +7378,6 @@ impl ModelSwitchIncompatibleAgentError {
             self.model_id, self.required_agent_type, self.active_agent_type,
         )
     }
-}
-/// The `force_login_team_uuid` pin from the merged `requirements.toml` / MDM layers; the non-overridable tier in `resolve_force_login_team`.
-/// Read at call time so the clamp holds on config-load paths that build `GrokComConfig` without a separate `apply_requirements` pass.
-/// Shell loads the requirements here and hands auth the parsed value.
-fn force_login_team_from_requirements() -> Option<xai_grok_login::ForceLoginTeam> {
-    xai_grok_login::force_login_team_from_requirements_value(
-        &crate::config::load_merged_requirements()?,
-    )
 }
 #[cfg(test)]
 #[path = "config_tests.rs"]

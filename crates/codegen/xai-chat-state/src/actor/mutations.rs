@@ -1,8 +1,10 @@
 //! Mutation handlers for the ChatStateActor.
 
+use std::collections::HashMap;
+
 use xai_grok_sampling_types::{
     ContentPart, ConversationItem, DanglingToolCallReason, dedup_duplicate_tool_results,
-    repair_dangling_tool_calls,
+    repair_dangling_tool_calls_with, synthetic_dangling_result_text,
 };
 
 use super::ChatStateActor;
@@ -20,6 +22,11 @@ fn item_kind_str(item: &ConversationItem) -> &'static str {
         ConversationItem::ToolResult(_) => "tool_result",
         ConversationItem::BackendToolCall(_) => "backend_tool_call",
         ConversationItem::Reasoning(_) => "reasoning",
+        // The serde tag spelled exactly as `chat_history.jsonl` writes it, so a log
+        // line and the on-disk row agree. This is the only operator-visible trace of
+        // the strip / repair / projection rewrites, so a kept or stripped pair must
+        // be attributable here (A-26).
+        ConversationItem::Discovery { .. } => "discovery",
     }
 }
 
@@ -81,6 +88,13 @@ fn projection_changed_count(
 }
 
 impl ChatStateActor {
+    fn note_native_history_change(&mut self) {
+        if let Some(revision) = self.state.native.history_revision.checked_add(1) {
+            self.state.native.history_revision = revision;
+        } else {
+            self.state.native.unavailable = Some(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Capacity);
+        }
+    }
     /// Apply `mutate` and drive the derived-state matrix for `kind`.
     /// Persists only when `mutate` reports a nonzero change count.
     /// Returns that count plus, for the strip flavor, the disk acknowledgement.
@@ -92,23 +106,25 @@ impl ChatStateActor {
         usize,
         Option<tokio::sync::oneshot::Receiver<std::io::Result<()>>>,
     ) {
-        let snapshots_capture =
-            matches!(
-                kind,
-                HistoryRewrite::IntegrityRepair | HistoryRewrite::ModelBoundStrip
-                    | HistoryRewrite::SwitchProjection
-            );
+        let snapshots_capture = matches!(
+            kind,
+            HistoryRewrite::IntegrityRepair
+                | HistoryRewrite::ModelBoundStrip
+                | HistoryRewrite::SwitchProjection
+        );
         if snapshots_capture {
             self.snapshot_turn_slice();
         }
         let changed = mutate(&mut self.state.conversation);
         let mut disk_ack = None;
         if changed > 0 {
+            self.note_native_history_change();
             match kind {
                 HistoryRewrite::IntegrityRepair | HistoryRewrite::RetainedPrune => {
                     self.persistence.replace_history(&self.state.conversation);
                 }
-                HistoryRewrite::ImageStrip | HistoryRewrite::ModelBoundStrip
+                HistoryRewrite::ImageStrip
+                | HistoryRewrite::ModelBoundStrip
                 | HistoryRewrite::SwitchProjection => {
                     disk_ack = Some(
                         self.persistence
@@ -121,6 +137,453 @@ impl ChatStateActor {
             self.rebase_turn_capture_offset();
         }
         (changed, disk_ack)
+    }
+    pub(super) async fn bootstrap_native_history(&mut self) {
+        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.persistence.read_native_history(),
+        )
+        .await;
+        match result {
+            Ok(Ok(Ok(read))) => {
+                if let Some(checkpoint) = &read.checkpoint
+                    && let Err(reason) = checkpoint.matches_history(&self.state.conversation)
+                {
+                    self.state.native.unavailable = Some(reason);
+                }
+                self.state.native.lineage = Some(read.lineage);
+                self.state.native.checkpoint = read.checkpoint;
+                let producing = self
+                    .state
+                    .native
+                    .checkpoint
+                    .as_ref()
+                    .map_or(0, |checkpoint| {
+                        checkpoint
+                            .source
+                            .producing_bindings
+                            .iter()
+                            .filter_map(|binding| binding.generation)
+                            .max()
+                            .unwrap_or(0)
+                    });
+                let compound = self
+                    .state
+                    .native
+                    .checkpoint
+                    .as_ref()
+                    .and_then(|checkpoint| checkpoint.compound_proof.as_ref())
+                    .map_or(0, |proof| proof.metadata().binding_generation);
+                match producing.max(compound).checked_add(1) {
+                    Some(floor) => { self.state.native.install_generation = floor; self.state.native.binding_generation = floor; }
+                    None => self.state.native.unavailable = Some(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Capacity),
+                }
+            }
+            Ok(Ok(Err(reason))) => self.state.native.unavailable = Some(reason),
+            _ => self.state.native.unavailable = Some(NativeUnavailable::Indeterminate),
+        }
+    }
+
+    pub(super) fn begin_native_capture(
+        &mut self,
+        lineage: String,
+        request: String,
+        turn: u64,
+        inputs: Option<
+            std::sync::Arc<
+                xai_grok_sampling_types::conversation::native_search_history::NativeEligibleInputs,
+            >,
+        >,
+        publication: crate::persistence::native::NativePrimaryPublication,
+    ) -> Result<
+        xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
+        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+    > {
+        use xai_grok_sampling_types::conversation::native_search_history::*;
+        if let Some(reason) = self.state.native.unavailable {
+            return Err(reason);
+        }
+        self.state
+            .native
+            .leases
+            .retain(|_, owner| owner.admitted || !owner.capability.is_finished());
+        if lineage.is_empty()
+            || request.is_empty()
+            || self.state.native.lineage.as_deref() != Some(&lineage)
+        {
+            return Err(NativeUnavailable::StaleHistory);
+        }
+        if self
+            .state
+            .native
+            .leases
+            .values()
+            .any(|lease| lease.capability.request() == request)
+        {
+            return Err(NativeUnavailable::ConflictingObservation);
+        }
+        if let Some(checkpoint) = &self.state.native.checkpoint {
+            checkpoint.matches_history(&self.state.conversation)?;
+        }
+        let metadata = serde_json::json!({"lineage":lineage,"request":request,"turn":turn});
+        let bytes = encode_native(&metadata, NATIVE_CONTROL_BYTES)?.len() as u64;
+        let controls = self.state.native.leases.values().try_fold(bytes, |total, lease| {
+            let metadata = serde_json::json!({"lineage":lease.capability.lineage(),"request":lease.capability.request(),"turn":lease.capability.turn()});
+            let size = native_encoded_len(&metadata, NATIVE_CONTROL_BYTES)?;
+            NativeResource::ControlBytes.admit(total, size)
+        })?;
+        if controls > NATIVE_CONTROL_BYTES {
+            return Err(NativeUnavailable::Capacity);
+        }
+        let ordinal = self
+            .state
+            .native
+            .next_lease
+            .checked_add(1)
+            .ok_or(NativeUnavailable::Capacity)?;
+        let probe = NativeCaptureLease::issue(
+            lineage.clone(),
+            request.clone(),
+            turn,
+            ordinal,
+            NATIVE_SOURCE_BYTES,
+        );
+        let (available, copies, minimum) =
+            if publication == crate::persistence::native::NativePrimaryPublication::Deferred {
+                crate::persistence::native::NativeCheckpoint::capture_allocation_primary(
+                    self.state.native.checkpoint.as_deref(),
+                    &probe,
+                    &self.state.conversation,
+                    inputs.as_deref(),
+                )?
+            } else {
+                crate::persistence::native::NativeCheckpoint::capture_allocation_with_identity(
+                    self.state.native.checkpoint.as_deref(),
+                    &probe,
+                    &self.state.conversation,
+                    inputs.as_deref(),
+                )?
+            };
+        let reserved = self
+            .state
+            .native
+            .leases
+            .values()
+            .filter(|lease| !lease.capability.is_finished())
+            .try_fold(0u64, |total, lease| {
+                total
+                    .checked_add(lease.reserved_bytes)
+                    .ok_or(NativeUnavailable::Capacity)
+            })?;
+        let ceiling = available
+            .checked_sub(reserved)
+            .filter(|bytes| *bytes > controls)
+            .ok_or(NativeUnavailable::Capacity)?;
+        let lease = NativeCaptureLease::issue(lineage, request, turn, ordinal, ceiling);
+        lease.reserve(bytes)?;
+        lease.fund_generations(copies, minimum)?;
+        self.state.native.next_lease = ordinal;
+        self.state.native.leases.insert(
+            ordinal,
+            crate::persistence::native::NativeActorLease {
+                capability: lease.clone(),
+                pending: Vec::new(),
+                admitted: false,
+                reserved_bytes: ceiling,
+                inputs,
+                publication,
+                primary_pending: None,
+                primary_decision: None,
+            },
+        );
+        Ok(lease)
+    }
+
+    pub(super) async fn append_native_evidence(
+        &mut self,
+        request: String,
+        lease: xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
+        event: xai_grok_sampling_types::conversation::native_search_history::NativeEvidenceEvent,
+    ) -> Result<
+        crate::persistence::native::NativeAppendAck,
+        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+    > {
+        use crate::persistence::native::{NativeAppendAck, NativeCheckpoint, NativeWrite, digest};
+        use xai_grok_sampling_types::conversation::native_search_history::*;
+        let owner = self
+            .state
+            .native
+            .leases
+            .get_mut(&lease.ordinal())
+            .ok_or(NativeUnavailable::StaleHistory)?;
+        if request != lease.request()
+            || !owner.capability.same_lease(&lease)
+            || self.state.native.lineage.as_deref() != Some(lease.lineage())
+        {
+            return Err(NativeUnavailable::StaleHistory);
+        }
+        let NativeEvidenceEvent::Attempt(attempt) = event else {
+            lease.finish();
+            if owner.admitted {
+                owner.inputs = None;
+            }
+            if !owner.admitted {
+                self.state.native.leases.remove(&lease.ordinal());
+            }
+            return Ok(NativeAppendAck::Released);
+        };
+        let encoded = encode_native(attempt.as_ref(), NATIVE_RESPONSE_BYTES)?;
+        let observation_digest = digest(&encoded);
+        if let Some(checkpoint) = &self.state.native.checkpoint
+            && let Some(old) = checkpoint.ledger.observations.iter().find(|old| {
+                old.request == request
+                    && old.lease == lease.ordinal()
+                    && old.attempt == attempt.attempt
+            })
+        {
+            if old.digest == observation_digest {
+                return Ok(NativeAppendAck::Unchanged);
+            }
+            lease.unavailable(NativeUnavailable::ConflictingObservation);
+            return Err(NativeUnavailable::ConflictingObservation);
+        }
+        if lease.is_finished() {
+            return Err(NativeUnavailable::StaleHistory);
+        }
+        if let Some(old) = owner
+            .pending
+            .iter()
+            .find(|old| old.attempt == attempt.attempt)
+        {
+            if encode_native(old.as_ref(), NATIVE_RESPONSE_BYTES)? == encoded {
+                return Ok(NativeAppendAck::Unchanged);
+            }
+            lease.unavailable(NativeUnavailable::ConflictingObservation);
+            return Err(NativeUnavailable::ConflictingObservation);
+        }
+        if !attempt.admitted && !owner.admitted {
+            let pending_bytes = owner
+                .pending
+                .iter()
+                .try_fold(encoded.len() as u64, |total, item| {
+                    total.checked_add(
+                        encode_native(item.as_ref(), NATIVE_RESPONSE_BYTES)
+                            .ok()?
+                            .len() as u64,
+                    )
+                })
+                .ok_or(NativeUnavailable::Capacity)?;
+            if pending_bytes > NATIVE_CONTROL_BYTES {
+                return Err(NativeUnavailable::Capacity);
+            }
+            owner.pending.push(attempt);
+            return Ok(NativeAppendAck::Unchanged);
+        }
+        let mut attempts = owner.pending.clone();
+        attempts.push(attempt);
+        let previous_generation = self
+            .state
+            .native
+            .checkpoint
+            .as_ref()
+            .map_or(0, |p| p.record.generation);
+        let inputs = if attempts
+            .last()
+            .is_some_and(|attempt| attempt.status == NativeResponseStatus::Accepted)
+        {
+            owner.inputs.take()
+        } else {
+            owner.inputs.clone()
+        };
+        let candidate = match NativeCheckpoint::append_with_publication(
+            self.state.native.checkpoint.as_deref(),
+            &lease,
+            &attempts,
+            &self.state.conversation,
+            inputs.as_deref(),
+            owner.publication,
+        ) {
+            Ok(candidate) => {
+                owner.admitted = true;
+                owner.pending.clear();
+                std::sync::Arc::new(candidate)
+            }
+            Err(reason) => {
+                lease.unavailable(reason);
+                self.state.native.unavailable = Some(reason);
+                return Err(reason);
+            }
+        };
+        let expected_digest = digest(&candidate.bytes);
+        let write = NativeWrite {
+            previous_generation,
+            transaction: format!(
+                "{}:{}:{}",
+                lease.request(),
+                lease.ordinal(),
+                candidate.record.generation
+            ),
+            checkpoint: candidate.clone(),
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            if self
+                .state
+                .native
+                .checkpoint
+                .as_ref()
+                .is_some_and(|checkpoint| checkpoint.compound_lineage)
+            {
+                self.persistence.persist_native_checkpoint_and_ack(
+                    write,
+                    crate::persistence::native::NativePendingProtection::default(),
+                )
+            } else {
+                self.persistence.persist_native_generation_and_ack(write)
+            },
+        )
+        .await;
+        match result {
+            Ok(Ok(Ok(NativeAppendAck::Applied { generation, digest })))
+                if generation == candidate.record.generation && digest == expected_digest =>
+            {
+                let copies = candidate
+                    .record
+                    .source
+                    .byte_len
+                    .max(candidate.record.active.byte_len)
+                    .max(candidate.record.ledger.byte_len)
+                    .max(candidate.bytes.len() as u64);
+                lease
+                    .limit_generations(candidate.available_capture_bytes().unwrap_or(0), copies)?;
+                owner.primary_pending =
+                    candidate.pending_primary(&lease, &attempts, &self.state.conversation)?;
+                self.state.native.checkpoint = Some(candidate);
+                Ok(NativeAppendAck::Applied { generation, digest })
+            }
+            Ok(Ok(Err(reason))) => {
+                self.state.native.unavailable = Some(reason);
+                lease.unavailable(reason);
+                Err(reason)
+            }
+            _ => {
+                self.state.native.unavailable = Some(NativeUnavailable::Indeterminate);
+                lease.unavailable(NativeUnavailable::Indeterminate);
+                Err(NativeUnavailable::Indeterminate)
+            }
+        }
+    }
+
+    pub(super) async fn resolve_native_primary(
+        &mut self,
+        lease: xai_grok_sampling_types::conversation::native_search_history::NativeCaptureLease,
+        decision: crate::persistence::native::NativePrimaryDecision,
+    ) -> Result<
+        crate::persistence::native::NativeAppendAck,
+        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+    > {
+        use crate::persistence::native::{
+            NativeAppendAck, NativePrimaryDecision, NativePrimaryPublication, NativeWrite, digest,
+        };
+        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+        let owner = self
+            .state
+            .native
+            .leases
+            .get(&lease.ordinal())
+            .ok_or(NativeUnavailable::StaleHistory)?;
+        if !owner.capability.same_lease(&lease)
+            || self.state.native.lineage.as_deref() != Some(lease.lineage())
+            || owner.publication != NativePrimaryPublication::Deferred
+        {
+            return Err(NativeUnavailable::StaleHistory);
+        }
+        if let Some(previous) = owner.primary_decision {
+            return if previous == decision {
+                Ok(NativeAppendAck::Unchanged)
+            } else {
+                Err(NativeUnavailable::ConflictingObservation)
+            };
+        }
+        if let Some(reason) = self.state.native.unavailable {
+            return Err(reason);
+        }
+        let pending = owner
+            .primary_pending
+            .clone()
+            .ok_or(NativeUnavailable::StaleHistory)?;
+        if decision == NativePrimaryDecision::Committed && !pending.authorized() {
+            return Err(NativeUnavailable::Cancelled);
+        }
+        let previous = self
+            .state
+            .native
+            .checkpoint
+            .as_ref()
+            .ok_or(NativeUnavailable::StaleHistory)?;
+        let candidate = match previous.resolve_primary(&pending, decision, &self.state.conversation)
+        {
+            Ok(candidate) => std::sync::Arc::new(candidate),
+            Err(reason) => return Err(reason),
+        };
+        let expected_digest = digest(&candidate.bytes);
+        let write = NativeWrite {
+            previous_generation: previous.record.generation,
+            transaction: format!(
+                "primary:{}:{}:{}:{}",
+                lease.request(),
+                lease.ordinal(),
+                pending.attempt(),
+                pending.occurrence()
+            ),
+            checkpoint: candidate.clone(),
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            if self
+                .state
+                .native
+                .checkpoint
+                .as_ref()
+                .is_some_and(|checkpoint| checkpoint.compound_lineage)
+            {
+                self.persistence.persist_native_checkpoint_and_ack(
+                    write,
+                    crate::persistence::native::NativePendingProtection::default(),
+                )
+            } else {
+                self.persistence.persist_native_generation_and_ack(write)
+            },
+        )
+        .await;
+        match result {
+            Ok(Ok(Ok(NativeAppendAck::Applied { generation, digest })))
+                if generation == candidate.record.generation && digest == expected_digest =>
+            {
+                self.state.native.checkpoint = Some(candidate);
+                let owner = self
+                    .state
+                    .native
+                    .leases
+                    .get_mut(&lease.ordinal())
+                    .ok_or(NativeUnavailable::StaleHistory)?;
+                owner.primary_pending = None;
+                owner.inputs = None;
+                owner.primary_decision = Some(decision);
+                Ok(NativeAppendAck::Applied { generation, digest })
+            }
+            Ok(Ok(Err(reason))) => {
+                self.state.native.unavailable = Some(reason);
+                lease.unavailable(reason);
+                Err(reason)
+            }
+            _ => {
+                self.state.native.unavailable = Some(NativeUnavailable::Indeterminate);
+                lease.unavailable(NativeUnavailable::Indeterminate);
+                Err(NativeUnavailable::Indeterminate)
+            }
+        }
     }
 
     /// Repair dangling tool calls (assistant call IDs with no `ToolResult`) and persist.
@@ -135,6 +598,14 @@ impl ChatStateActor {
         &mut self,
         reason: DanglingToolCallReason,
     ) {
+        self.ensure_conversation_integrity_answering(reason, HashMap::new());
+    }
+
+    fn ensure_conversation_integrity_answering(
+        &mut self,
+        reason: DanglingToolCallReason,
+        mut answers: HashMap<String, String>,
+    ) {
         self.rewrite_history(HistoryRewrite::IntegrityRepair, |conversation| {
             let deduped = dedup_duplicate_tool_results(conversation);
             if deduped > 0 {
@@ -143,7 +614,11 @@ impl ChatStateActor {
                     "Removed duplicate tool results in conversation"
                 );
             }
-            let repaired = repair_dangling_tool_calls(conversation, reason);
+            let repaired = repair_dangling_tool_calls_with(conversation, |id, name| {
+                answers
+                    .remove(id)
+                    .unwrap_or_else(|| synthetic_dangling_result_text(name, reason))
+            });
             if repaired > 0 || deduped > 0 {
                 tracing::info!(
                     repaired_count = repaired,
@@ -152,15 +627,26 @@ impl ChatStateActor {
             }
             repaired + deduped
         });
+        if !answers.is_empty() {
+            tracing::debug!(
+                leftover = answers.len(),
+                "answers for tool calls that already had a result were not written"
+            );
+        }
     }
 
     /// Repair dangling tool calls after a harness-initiated halt so the on-disk tail is clean.
     /// The next push repairs the same way lazily as a backstop.
-    pub(super) fn repair_dangling_after_harness_halt(&mut self, class: &'static str) {
+    pub(super) fn repair_dangling_after_harness_halt(
+        &mut self,
+        class: &'static str,
+        answers: HashMap<String, String>,
+    ) {
         self.pop_stranded_continue_reminder();
-        self.ensure_conversation_integrity_with_reason(DanglingToolCallReason::HarnessHalted {
-            class,
-        });
+        self.ensure_conversation_integrity_answering(
+            DanglingToolCallReason::HarnessHalted { class },
+            answers,
+        );
     }
 
     /// Drop a trailing continue reminder whose continuation will never sample.
@@ -171,7 +657,7 @@ impl ChatStateActor {
             self.state.conversation.last(),
             Some(xai_grok_sampling_types::ConversationItem::User(u))
                 if u.synthetic_reason
-                    == Some(xai_grok_sampling_types::SyntheticReason::LengthContinue)
+                    == xai_grok_sampling_types::SyntheticReason::LengthContinue
         ) {
             return;
         }
@@ -181,7 +667,7 @@ impl ChatStateActor {
                 conversation.last(),
                 Some(xai_grok_sampling_types::ConversationItem::User(u))
                     if u.synthetic_reason
-                        == Some(xai_grok_sampling_types::SyntheticReason::LengthContinue)
+                        == xai_grok_sampling_types::SyntheticReason::LengthContinue
             ) {
                 conversation.pop();
                 stranded += 1;
@@ -273,13 +759,31 @@ impl ChatStateActor {
     /// `x-litellm-tags` pin (`None` = untagged) — feeds the switch-time gate
     /// on the AZ->AZ row (the store keeps the ciphertext only when the item
     /// mint tag is compatible with the target pin).
+    ///
+    /// `route` (apex-waj.35, SPEC-W2 PA-5): the target row's route tuple, built by the
+    /// shell from the row the switch lands on. The boundary below comes out of the ROUTE
+    /// and the slug-derived construction that used to sit here is gone: `model_boundary_class`
+    /// answers from a different vocabulary than the row's own `ApiBackend`, so keeping it
+    /// would put the two axes of the same switch back into disagreement by default. Neither
+    /// value is ever derived from `target_model` here — PA-5 forbids it and the
+    /// `route_tuple_reaches_the_projector_from_the_actor` test kills a mutant that tries it.
     pub(super) fn project_switch_history(
         &mut self,
         target_model: &str,
         target_pin: Option<&str>,
+        route: &xai_grok_sampling_types::conversation::projection::TargetRoute,
     ) -> Option<(usize, tokio::sync::oneshot::Receiver<std::io::Result<()>>)> {
-        let boundary =
-            xai_grok_sampling_types::conversation::projection::model_boundary_class(target_model);
+        let boundary = route.boundary();
+        // apex-waj.35 (ruling `map/RULINGS-o1o5.md` §"O3, run 5"): this pass deliberately does
+        // NOT persist `route.admission()`. The row's `supports_search_tool` flag belongs to the
+        // `SamplingConfig` the switch installs a few statements earlier, and
+        // `build_conversation_request` reads it from there; a second writer here would be a
+        // second, independent answer to "which row is this session on" — the thing the ruling
+        // removed the separate publication command to eliminate. The route's admission half has
+        // no production reader yet: `projection.rs::discovery_tier` (`projection.rs:980`,
+        // `#[allow(dead_code)]` there) is its only consumer and all of its call sites are in
+        // that file's test module (`projection.rs:1008` onward) — those projector arms are
+        // apex-waj.2.
         let (changed, disk_ack) =
             self.rewrite_history(HistoryRewrite::SwitchProjection, |conversation| {
                 let projected =
@@ -288,6 +792,7 @@ impl ChatStateActor {
                         target_model,
                         boundary,
                         target_pin,
+                        route,
                     )
                     .items;
                 let changed = projection_changed_count(conversation, &projected);
@@ -366,6 +871,7 @@ impl ChatStateActor {
     fn persist_and_push_message(&mut self, item: ConversationItem) {
         self.persistence.persist_message(&item);
         self.state.conversation.push(item);
+        self.note_native_history_change();
     }
 
     /// Push a user message, repairing dangling tool calls first so cancel/crash tails stay consistent.
@@ -388,16 +894,14 @@ impl ChatStateActor {
             if matches!(
                 &item,
                 ConversationItem::User(u)
-                    if u.synthetic_reason.as_ref().is_none_or(|r| r.starts_prompt_turn())
+                    if u.synthetic_reason.starts_prompt_turn()
                         || matches!(
                             u.synthetic_reason,
-                            Some(
-                                R::AutoRecovery
-                                    | R::StopHookFeedback
-                                    | R::GoalSummary
-                                    | R::WorkingDirectorySwitch
-                                    | R::Interjection
-                            )
+                            R::AutoRecovery
+                                | R::StopHookFeedback
+                                | R::GoalSummary
+                                | R::WorkingDirectorySwitch
+                                | R::Interjection
                         )
             ) {
                 self.pop_stranded_continue_reminder();
@@ -415,6 +919,7 @@ impl ChatStateActor {
         );
         self.persistence.persist_message(&item);
         self.state.conversation.push(item);
+        self.note_native_history_change();
         self.prune_retained_conversation();
     }
 
@@ -451,8 +956,8 @@ impl ChatStateActor {
             let mut turn_from_end: usize = 0;
             let mut seen_first_user = false;
 
-            for i in (0..conversation.len()).rev() {
-                if matches!(&conversation[i], ConversationItem::User(_)) {
+            for item in conversation.iter_mut().rev() {
+                if matches!(item, ConversationItem::User(_)) {
                     if seen_first_user {
                         turn_from_end += 1;
                     }
@@ -460,7 +965,7 @@ impl ChatStateActor {
                     continue;
                 }
 
-                let ConversationItem::ToolResult(tr) = &mut conversation[i] else {
+                let ConversationItem::ToolResult(tr) = item else {
                     continue;
                 };
 
@@ -495,27 +1000,42 @@ impl ChatStateActor {
         self.state
             .conversation
             .iter()
-            .map(|item| match item {
-                ConversationItem::System(s) => s.content.len(),
-                ConversationItem::User(u) => u
-                    .content
-                    .iter()
-                    .map(|p| match p {
-                        ContentPart::Text { text } => text.len(),
-                        ContentPart::Image { url } => url.len(),
-                    })
-                    .sum::<usize>(),
-                ConversationItem::Assistant(a) => a.content.len(),
-                ConversationItem::ToolResult(tr) => tr.content.len(),
-                ConversationItem::BackendToolCall(b) => b.text_summary().len(),
-                ConversationItem::Reasoning(r) => {
-                    xai_grok_sampling_types::reasoning_item_text(r).len()
-                        + r.encrypted_content.as_deref().map(str::len).unwrap_or(0)
-                }
-            })
+            .map(item_content_bytes)
             .sum()
     }
+}
 
+/// One item's byte footprint for `ChatStateActor::conversation_content_bytes`, split out
+/// so the per-variant accounting — which is a decision, not arithmetic — is testable
+/// without driving the actor (cut review R2L2-10).
+fn item_content_bytes(item: &ConversationItem) -> usize {
+    match item {
+        ConversationItem::System(s) => s.content.len(),
+        ConversationItem::User(u) => u
+            .content
+            .iter()
+            .map(|p| match p {
+                ContentPart::Text { text } => text.len(),
+                ContentPart::Image { url } => url.len(),
+            })
+            .sum::<usize>(),
+        ConversationItem::Assistant(a) => a.content.len(),
+        ConversationItem::ToolResult(tr) => tr.content.len(),
+        ConversationItem::BackendToolCall(b) => b.text_summary().len(),
+        ConversationItem::Reasoning(r) => {
+            xai_grok_sampling_types::reasoning_item_text(r).len()
+                + r.encrypted_content.as_deref().map(str::len).unwrap_or(0)
+        }
+        // The whole payload, not the ~30-byte summary: this number is the
+        // before/after signal for the retained-prune pass, and a
+        // `tool_search_output` carries the loaded tool definitions — charging
+        // it at its summary would report a multi-KB retained item as noise and
+        // hide exactly the weight the prune is measured against.
+        ConversationItem::Discovery { item } => item.estimated_model_visible_len(),
+    }
+}
+
+impl ChatStateActor {
     /// Record accumulated token usage and emit an event.
     pub(super) fn record_token_usage(&mut self, total_tokens: u64) {
         self.state.estimated_tokens_since_model = 0;
@@ -635,6 +1155,7 @@ impl ChatStateActor {
         let base_estimate = super::state::estimate_conversation_tokens(&items);
         let estimated_tokens = self.reseed_total_tokens(base_estimate);
         self.state.conversation = items;
+        self.note_native_history_change();
         self.state.estimated_tokens_since_model = 0;
         self.state.total_tokens = estimated_tokens;
         self.state.estimate_at_last_response = base_estimate;
@@ -670,8 +1191,15 @@ impl ChatStateActor {
         // Harness trace buffers are transient (not part of the snapshot) and
         // intentionally survive a restore — see `replace_conversation`.
         self.state.conversation = snap.conversation;
+        self.note_native_history_change();
+        self.state.native.install_generation =
+            self.state.native.install_generation.saturating_add(1);
         self.rebase_turn_capture_offset();
         self.state.sampling_config = snap.sampling_config;
+        // The snapshot's config carries its row's `supports_search_tool` flag and
+        // `build_conversation_request` reads the flag off the installed config, so replacing the
+        // config IS the refresh — a rewind to a pre-switch snapshot cannot leave the old row's
+        // flag behind (apex-waj.35, ruling `map/RULINGS-o1o5.md` §"O3, run 5").
         self.state.prompt_index = snap.prompt_index;
         self.state.total_tokens = snap.total_tokens;
         self.state.estimated_tokens_since_model = 0;
@@ -730,5 +1258,62 @@ impl ChatStateActor {
             );
             &[]
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::item_content_bytes;
+    use xai_grok_sampling_types::ConversationItem;
+
+    /// A realistic loaded-tool set: the payload a `tool_search_output` carries back
+    /// after the provider answers a search.
+    fn loaded_set_output() -> ConversationItem {
+        use xai_grok_sampling_types::conversation::tool_search::ToolSearchItem;
+        let tools: Vec<serde_json::Value> = (0..40)
+            .map(|i| {
+                serde_json::json!({
+                    "type": "function",
+                    "name": format!("crm_prune_fixture_tool_{i:02}"),
+                    "parameters": { "type": "object", "properties": {
+                        "customer_id": { "type": "string" } } }
+                })
+            })
+            .collect();
+        ConversationItem::Discovery {
+            item: ToolSearchItem::from_wire(serde_json::json!({
+                "type": "tool_search_output",
+                "id": "tso_prune_fixture",
+                "call_id": "call_prune_fixture",
+                "status": "completed",
+                "execution": "client",
+                "tools": tools
+            }))
+            .expect("fixture is a tool_search item"),
+        }
+    }
+
+    /// The retained-prune before/after signal must charge a discovery row at its whole
+    /// payload. Charging it at the bounded summary reports a multi-KB retained item as
+    /// noise and hides exactly the weight the prune is measured against (cut review
+    /// R2L2-10: this arm was booked as "no behavioural claim" with no test).
+    #[test]
+    fn the_prune_charge_of_a_discovery_row_is_its_payload_not_its_summary() {
+        let item = loaded_set_output();
+        let payload = item
+            .discovery()
+            .expect("fixture is a discovery row")
+            .estimated_model_visible_len();
+        assert!(
+            payload > 4_000,
+            "fixture must be a realistically large loaded set, got {payload} bytes"
+        );
+        assert_eq!(item_content_bytes(&item), payload, "the payload is the charge");
+        assert!(
+            item_content_bytes(&item) > item.text_content().len(),
+            "the summary must never be the charge: summary {} bytes vs charge {}",
+            item.text_content().len(),
+            payload
+        );
     }
 }

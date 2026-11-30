@@ -20,9 +20,20 @@ fn real_inputs() -> (String, String, String) {
         std::fs::read_to_string(m.join("../xai-grok-shell/config.schema.json"))
             .expect("read config.schema.json"),
         std::fs::read_to_string(m.join("src/lib.rs")).expect("read src/lib.rs"),
-        std::fs::read_to_string(m.join("default_models.json"))
-            .expect("read default_models.json"),
+        std::fs::read_to_string(m.join("default_models.json")).expect("read default_models.json"),
     )
+}
+
+#[test]
+fn selftest_baked_context_windows_and_native_transport_are_modeled() {
+    let (schema, lib, baked) = real_inputs();
+    let mut value: serde_json::Value = serde_json::from_str(&baked).unwrap();
+    value["models"][0]["context_windows"] = serde_json::json!([262144, 500000, 1000000]);
+    value["models"][0]["base_url"] =
+        serde_json::json!("https://llm-proxy-api.ai.eng.netapp.com/v1beta");
+    value["models"][0]["server_tools"] = serde_json::json!("code_execution");
+    let report = gate::run_gate(&schema, &lib, &serde_json::to_string(&value).unwrap());
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
 }
 
 #[test]
@@ -39,19 +50,40 @@ fn selftest_happy_path_passes() {
     assert_eq!(report.effort_values.len(), 8);
     assert!(report.effort_values.contains(&"xhigh".to_string()));
     assert!(report.effort_values.contains(&"ultra".to_string()));
-    assert_eq!(report.required_fields.len(), 15);
+    assert_eq!(report.required_fields.len(), 17); // S3a T2: + supports_search_tool / use_responses_lite
     assert!(report.required_fields.contains(&"api_backend".to_string()));
-    assert!(report.required_fields.contains(&"reasoning_efforts".to_string()));
-    assert!(!report.required_fields.contains(&"model".to_string()));
-    assert!(!report.required_fields.contains(&"context_window".to_string()));
-    assert_eq!(report.schema_properties.len(), 48);
-    assert!(report.schema_properties.contains(&"api_backend".to_string()));
-    assert!(report.schema_properties.contains(&"temperature".to_string()));
-    assert_eq!(report.struct_fields.len(), 22);
-    assert_eq!(
-        report.struct_fields.first().map(String::as_str),
-        Some("id")
+    assert!(
+        report
+            .required_fields
+            .contains(&"reasoning_efforts".to_string())
     );
+    assert!(!report.required_fields.contains(&"model".to_string()));
+    assert!(
+        !report
+            .required_fields
+            .contains(&"context_window".to_string())
+    );
+    assert_eq!(report.schema_properties.len(), 56); // + config-only request/window/notice overrides
+    assert!(
+        report
+            .schema_properties
+            .contains(&"api_backend".to_string())
+    );
+    assert!(
+        report
+            .schema_properties
+            .contains(&"temperature".to_string())
+    );
+    assert_eq!(report.struct_fields.len(), 28);
+    assert!(report.struct_fields.contains(&"auth_scheme".to_string()));
+    assert!(
+        report
+            .schema_properties
+            .contains(&"auth_scheme".to_string())
+    );
+    assert!(!gate::SCHEMA_ONLY_ALLOWED.contains(&"auth_scheme"));
+    assert!(!report.required_fields.contains(&"auth_scheme".to_string()));
+    assert_eq!(report.struct_fields.first().map(String::as_str), Some("id"));
     assert_eq!(
         report.struct_fields.last().map(String::as_str),
         Some("extra_headers")
@@ -69,7 +101,8 @@ fn selftest_fake_property_added_fails() {
     let dir = std::env::temp_dir().join(format!("zc130-selftest-fake-prop-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("create temp dir");
     let path = dir.join("config.schema.json");
-    std::fs::write(&path, serde_json::to_string(&value).expect("serialize")).expect("write temp schema");
+    std::fs::write(&path, serde_json::to_string(&value).expect("serialize"))
+        .expect("write temp schema");
     let mutated = std::fs::read_to_string(&path).expect("read temp schema");
     let report = gate::run_gate(&mutated, &lib, &baked);
     let _ = std::fs::remove_dir_all(&dir);
@@ -79,7 +112,11 @@ fn selftest_fake_property_added_fails() {
         "expected exactly one drift error for the fake property, got: {:?}",
         report.errors
     );
-    assert!(report.errors[0].contains("sneaky_new_param"), "{}", report.errors[0]);
+    assert!(
+        report.errors[0].contains("sneaky_new_param"),
+        "{}",
+        report.errors[0]
+    );
     assert!(
         report.errors[0].contains("no DefaultModelEntry field"),
         "{}",
@@ -107,7 +144,14 @@ fn selftest_required_property_removed_fails() {
         "expected the drift in both directions, got: {:?}",
         report.errors
     );
-    assert!(report.errors.iter().all(|e| e.contains("reasoning_efforts")), "{:?}", report.errors);
+    assert!(
+        report
+            .errors
+            .iter()
+            .all(|e| e.contains("reasoning_efforts")),
+        "{:?}",
+        report.errors
+    );
     assert!(
         report
             .errors
@@ -135,11 +179,13 @@ fn selftest_new_struct_field_without_schema_def_fails() {
         "expected exactly one drift error for the new struct field, got: {:?}",
         report.errors
     );
-    assert!(report.errors[0].contains("sneaky_field"), "{}", report.errors[0]);
     assert!(
-        report
-            .errors[0]
-            .contains("no definition in config.schema.json"),
+        report.errors[0].contains("sneaky_field"),
+        "{}",
+        report.errors[0]
+    );
+    assert!(
+        report.errors[0].contains("no definition in config.schema.json"),
         "{}",
         report.errors[0]
     );
@@ -173,10 +219,39 @@ fn selftest_baked_row_key_drift_fails() {
 }
 
 #[test]
+fn selftest_config_only_policy_fields_stay_out_of_bake() {
+    let (schema, lib, baked) = real_inputs();
+    let fields = ["max_request_bytes", "reasoning_summary", "notice"];
+    let mut schema: serde_json::Value = serde_json::from_str(&schema).expect("parse schema");
+    for field in fields {
+        schema["definitions"]["ConfigModelOverride"]["properties"][field] =
+            serde_json::json!({ "type": "null" });
+    }
+    let schema = serde_json::to_string(&schema).expect("serialize schema");
+    let report = gate::run_gate(&schema, &lib, &baked);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    for field in fields {
+        let mut value: serde_json::Value = serde_json::from_str(&baked).expect("parse baked");
+        value["models"][0][field] = serde_json::Value::Null;
+        let report = gate::run_gate(
+            &schema,
+            &lib,
+            &serde_json::to_string(&value).expect("serialize"),
+        );
+        assert_eq!(
+            report.errors,
+            vec![format!(
+                "param-gate: default_models.json row key '{field}' is not modeled by DefaultModelEntry — serde would silently drop it from the baked catalog"
+            )],
+        );
+    }
+}
+
+#[test]
 fn selftest_struct_field_parser_sanity() {
     let (_schema, lib, _baked) = real_inputs();
     let fields = gate::parse_struct_fields(&lib).expect("parse DefaultModelEntry fields");
-    assert_eq!(fields.len(), 22);
+    assert_eq!(fields.len(), 28);
     assert_eq!(fields[0], "id");
     assert_eq!(fields[1], "model");
     assert_eq!(fields.last().map(String::as_str), Some("extra_headers"));

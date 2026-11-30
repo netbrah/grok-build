@@ -1,10 +1,14 @@
 //! Tests for ChatStateActor.
 
+use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::time::Duration;
 
 use tokio::sync::mpsc;
-use xai_grok_sampling_types::{ConversationItem, SamplingConfig};
+use xai_grok_sampling_types::{
+    ConversationItem, SamplingConfig, SyntheticReason,
+    conversation::projection::{Boundary, TargetRoute},
+};
 
 use crate::StrictAppendAck;
 use crate::actor::ChatStateActor;
@@ -19,32 +23,10 @@ fn test_config() -> SamplingConfig {
 fn test_config_with_window(context_window: u64) -> SamplingConfig {
     SamplingConfig {
         base_url: "https://api.example.com".to_string(),
-        mtls_cert_dir: None,
         model: "test-model".to_string(),
-        max_completion_tokens: None,
-        temperature: None,
-        top_p: None,
-        max_retries: None,
-        rate_limit_retry_threshold: None,
-        api_backend: Default::default(),
-        extra_headers: Default::default(),
-        conversation_group_id: None,
-        query_params: Default::default(),
-        env_http_headers: Default::default(),
         context_window: NonZeroU64::new(context_window)
             .expect("test context_window must be non-zero"),
-        reasoning_effort: None,
-        ultra_wire_effort: None,
-        stream_tool_calls: None,
-        cache_ttl: None,
-        thinking_replay: None,
-        top_k: None,
-        stop_sequences: None,
-        disable_parallel_tool_use: None,
-        tool_cache_breakpoint: None,
-        server_tools: None,
-        mcp_servers: None,
-        mcp_toolset_server: None,
+        ..Default::default()
     }
 }
 
@@ -133,7 +115,10 @@ async fn push_user_message_appends_and_persists() {
 
     let records = h.drain_persistence();
     assert_eq!(records.len(), 1);
-    assert!(matches!(&records[0], PersistenceRecord::Message(_)));
+    assert!(matches!(
+        records.first(),
+        Some(PersistenceRecord::Message(_))
+    ));
 }
 
 #[tokio::test]
@@ -222,7 +207,10 @@ async fn push_user_message_and_ack_waits_for_actor_acceptance() {
 
     let records = h.drain_persistence();
     assert_eq!(records.len(), 1);
-    assert!(matches!(&records[0], PersistenceRecord::Message(_)));
+    assert!(matches!(
+        records.first(),
+        Some(PersistenceRecord::Message(_))
+    ));
 }
 
 #[tokio::test]
@@ -255,7 +243,13 @@ async fn strict_switch_append_preserves_prefix_and_deduplicates_generation() {
         assert_eq!(serde_json::to_vec(actual).unwrap(), *expected);
     }
     assert_eq!(
-        serde_json::to_vec(&conversation[3]).unwrap(),
+        serde_json::to_vec({
+            let Some(item) = conversation.get(3) else {
+                panic!("expected item 3: {conversation:?}");
+            };
+            item
+        })
+        .unwrap(),
         serde_json::to_vec(&reminder).unwrap()
     );
     assert!(matches!(
@@ -351,7 +345,9 @@ async fn committed_storage_result_converges_actor_memory() {
     let conversation = h.handle.get_conversation().await;
     assert_eq!(conversation.len(), 1);
     assert_eq!(
-        conversation[0].working_directory_switch_generation(),
+        conversation
+            .first()
+            .and_then(|i| i.working_directory_switch_generation()),
         Some(2)
     );
 }
@@ -385,7 +381,10 @@ async fn already_present_replaces_stale_switch_in_actor_memory() {
     ));
     let conversation = h.handle.get_conversation().await;
     assert_eq!(conversation.len(), 1);
-    assert_eq!(conversation[0].text_content(), "authoritative");
+    assert_eq!(
+        conversation.first().map(|i| i.text_content()).as_deref(),
+        Some("authoritative")
+    );
 }
 
 #[tokio::test]
@@ -423,7 +422,10 @@ async fn committed_already_present_replaces_retry_candidate_in_actor_memory() {
     ));
     let conversation = h.handle.get_conversation().await;
     assert_eq!(conversation.len(), 1);
-    assert_eq!(conversation[0].text_content(), "authoritative");
+    assert_eq!(
+        conversation.first().map(|i| i.text_content()).as_deref(),
+        Some("authoritative")
+    );
 }
 
 #[tokio::test]
@@ -794,7 +796,10 @@ async fn replace_conversation_persists_and_emits_reset() {
 
     let records = h.drain_persistence();
     assert_eq!(records.len(), 1);
-    assert!(matches!(&records[0], PersistenceRecord::ReplaceHistory(_)));
+    assert!(matches!(
+        records.first(),
+        Some(PersistenceRecord::ReplaceHistory(_))
+    ));
 }
 
 #[tokio::test]
@@ -830,7 +835,7 @@ async fn strip_conversation_images_replaces_only_listed_urls_and_persists() {
         2,
         "in-place strip must not add or remove conversation items"
     );
-    let ConversationItem::User(u) = &conv[0] else {
+    let Some(ConversationItem::User(u)) = conv.first() else {
         panic!("expected user item");
     };
     assert!(
@@ -839,7 +844,7 @@ async fn strip_conversation_images_replaces_only_listed_urls_and_persists() {
             .all(|p| !matches!(p, xai_grok_sampling_types::ContentPart::Image { .. })),
         "listed image part must be replaced"
     );
-    let ConversationItem::User(survivor) = &conv[1] else {
+    let Some(ConversationItem::User(survivor)) = conv.get(1) else {
         panic!("expected user item");
     };
     assert!(
@@ -968,7 +973,7 @@ async fn strip_model_bound_history_drops_reasoning_and_backend_tool_call() {
     let mut h = TestHarness::with_conversation(vec![
         ConversationItem::user("q1"),
         ConversationItem::Reasoning(xai_grok_sampling_types::rs::ReasoningItem {
-            id: "rs_mbs".to_string(),
+            id: Some("rs_mbs".to_string()),
             summary: vec![xai_grok_sampling_types::rs::SummaryPart::SummaryText(
                 xai_grok_sampling_types::rs::SummaryTextContent {
                     text: "private continuation".to_string(),
@@ -1305,7 +1310,7 @@ async fn flush_calls_persistence_flush() {
 
     let records = h.drain_persistence();
     assert_eq!(records.len(), 1);
-    assert!(matches!(&records[0], PersistenceRecord::Flush));
+    assert!(matches!(records.first(), Some(PersistenceRecord::Flush)));
 }
 
 // ============================================================================
@@ -1334,9 +1339,11 @@ async fn replace_system_head_swaps_head_and_preserves_turns() {
     assert_eq!(changed, Some(true));
     let conv = h.handle.get_conversation().await;
     assert_eq!(conv.len(), 3, "must not wipe user/assistant turns");
-    assert!(matches!(&conv[0], ConversationItem::System(s) if s.content.as_ref() == "new prompt"));
-    assert!(matches!(conv[1], ConversationItem::User(_)));
-    assert!(matches!(conv[2], ConversationItem::Assistant(_)));
+    assert!(
+        matches!(conv.first(), Some(ConversationItem::System(s)) if s.content.as_ref() == "new prompt")
+    );
+    assert!(matches!(conv.get(1), Some(ConversationItem::User(_))));
+    assert!(matches!(conv.get(2), Some(ConversationItem::Assistant(_))));
 }
 
 #[tokio::test]
@@ -1353,7 +1360,9 @@ async fn replace_system_head_noop_when_head_matches_modulo_newline() {
         "trailing-newline-only diff is a no-op"
     );
     let conv = h.handle.get_conversation().await;
-    assert!(matches!(&conv[0], ConversationItem::System(s) if s.content.as_ref() == "same\n"));
+    assert!(
+        matches!(conv.first(), Some(ConversationItem::System(s)) if s.content.as_ref() == "same\n")
+    );
     assert!(
         h.drain_persistence().is_empty(),
         "a no-op must not re-persist"
@@ -1367,8 +1376,10 @@ async fn replace_system_head_inserts_when_absent() {
     assert_eq!(changed, Some(true));
     let conv = h.handle.get_conversation().await;
     assert_eq!(conv.len(), 2, "inserts System at head, keeps the user turn");
-    assert!(matches!(&conv[0], ConversationItem::System(s) if s.content.as_ref() == "sys"));
-    assert!(matches!(conv[1], ConversationItem::User(_)));
+    assert!(
+        matches!(conv.first(), Some(ConversationItem::System(s)) if s.content.as_ref() == "sys")
+    );
+    assert!(matches!(conv.get(1), Some(ConversationItem::User(_))));
 }
 
 /// Lost-update safety: an item pushed just before the head swap survives.
@@ -1386,8 +1397,10 @@ async fn replace_system_head_retains_concurrently_pushed_item() {
         2,
         "the item pushed before the swap must not be lost"
     );
-    assert!(matches!(&conv[0], ConversationItem::System(s) if s.content.as_ref() == "new"));
-    assert!(matches!(conv[1], ConversationItem::Assistant(_)));
+    assert!(
+        matches!(conv.first(), Some(ConversationItem::System(s)) if s.content.as_ref() == "new")
+    );
+    assert!(matches!(conv.get(1), Some(ConversationItem::Assistant(_))));
 }
 
 /// A head swap during an active turn capture must not drop the in-flight captured tail.
@@ -1413,10 +1426,13 @@ async fn replace_system_head_preserves_active_turn_capture() {
         2,
         "mid-turn head swap must not drop the captured turn tail"
     );
-    assert!(matches!(&capture.messages[0], ConversationItem::User(_)));
     assert!(matches!(
-        &capture.messages[1],
-        ConversationItem::Assistant(_)
+        capture.messages.first(),
+        Some(ConversationItem::User(_))
+    ));
+    assert!(matches!(
+        capture.messages.get(1),
+        Some(ConversationItem::Assistant(_))
     ));
 }
 
@@ -1474,31 +1490,13 @@ async fn update_sampling_config_is_queryable() {
     let h = TestHarness::new();
     let new_config = SamplingConfig {
         base_url: "https://new.example.com".to_string(),
-        mtls_cert_dir: None,
         model: "grok-3".to_string(),
         max_completion_tokens: Some(4096),
         temperature: Some(0.5),
-        top_p: None,
         max_retries: Some(6),
         rate_limit_retry_threshold: Some(4),
-        api_backend: Default::default(),
-        extra_headers: Default::default(),
-        conversation_group_id: None,
-        query_params: Default::default(),
-        env_http_headers: Default::default(),
         context_window: NonZeroU64::new(200_000).unwrap(),
-        reasoning_effort: None,
-        ultra_wire_effort: None,
-        stream_tool_calls: None,
-        cache_ttl: None,
-        thinking_replay: None,
-        top_k: None,
-        stop_sequences: None,
-        disable_parallel_tool_use: None,
-        tool_cache_breakpoint: None,
-        server_tools: None,
-        mcp_servers: None,
-        mcp_toolset_server: None,
+        ..Default::default()
     };
     h.handle.update_sampling_config(new_config.clone());
 
@@ -1615,7 +1613,7 @@ async fn truncate_to_zero_keeps_only_system() {
 
     let conv = h.handle.get_conversation().await;
     assert_eq!(conv.len(), 1); // just "sys"
-    assert!(matches!(&conv[0], ConversationItem::System(_)));
+    assert!(matches!(conv.first(), Some(ConversationItem::System(_))));
     assert_eq!(h.handle.get_prompt_index().await, 0);
 }
 
@@ -1759,16 +1757,19 @@ async fn build_request_projects_agent_message_for_model_without_mutating_history
         .await
         .unwrap();
     assert_eq!(
-        request.items[0].text_content(),
-        format!(
+        request.items.first().map(|i| i.text_content()),
+        Some(format!(
             "{}\n{raw}",
             crate::compaction_utils::AGENT_MESSAGE_MODEL_LABEL
-        )
+        ))
     );
 
     let persisted = h.handle.get_conversation().await;
-    assert_eq!(persisted[0].text_content(), raw);
-    assert_eq!(serde_json::to_vec(&persisted[0]).unwrap(), raw_bytes);
+    assert_eq!(persisted.first().map(|i| i.text_content()), Some(raw));
+    let Some(persisted0) = persisted.first() else {
+        panic!("expected persisted item: {persisted:?}");
+    };
+    assert_eq!(serde_json::to_vec(persisted0).unwrap(), raw_bytes);
 }
 
 #[tokio::test]
@@ -1794,7 +1795,7 @@ async fn build_request_preserves_system_message() {
         .await
         .unwrap();
     assert_eq!(request.items.len(), 2);
-    if let ConversationItem::System(ref sys) = request.items[0] {
+    if let Some(ConversationItem::System(sys)) = request.items.first() {
         assert_eq!(sys.content.as_ref(), "You are a coding assistant.");
     } else {
         panic!("expected System item");
@@ -1820,7 +1821,7 @@ async fn build_request_injects_memory_reminder() {
         .await
         .unwrap();
 
-    if let ConversationItem::System(ref sys) = request.items[0] {
+    if let Some(ConversationItem::System(sys)) = request.items.first() {
         assert!(sys.content.contains("Remember: user prefers Rust"));
         assert!(sys.content.starts_with("You are helpful."));
     } else {
@@ -1845,7 +1846,10 @@ async fn build_request_injects_memory_when_no_system() {
         .unwrap();
 
     assert_eq!(request.items.len(), 2); // new System + original User
-    assert!(matches!(&request.items[0], ConversationItem::System(_)));
+    assert!(matches!(
+        request.items.first(),
+        Some(ConversationItem::System(_))
+    ));
 }
 
 #[tokio::test]
@@ -1858,6 +1862,7 @@ async fn build_request_repairs_dangling_tool_calls() {
         ConversationItem::system("sys"),
         ConversationItem::user("do something"),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call_1".into(),
             name: "my_tool".to_string(),
             arguments: "{}".into(),
@@ -1873,12 +1878,15 @@ async fn build_request_repairs_dangling_tool_calls() {
 
     // Synthetic ToolResult present (inserted at construction, not at request time).
     assert_eq!(request.items.len(), 4);
-    assert!(matches!(&request.items[3], ConversationItem::ToolResult(_)));
+    assert!(matches!(
+        request.items.get(3),
+        Some(ConversationItem::ToolResult(_))
+    ));
 }
 
 #[tokio::test]
 async fn build_request_with_tool_definitions() {
-    use xai_grok_sampling_types::ToolSpec;
+    use xai_grok_sampling_types::{ToolExposure, ToolSpec};
 
     let h = TestHarness::with_conversation(vec![
         ConversationItem::system("sys"),
@@ -1889,6 +1897,7 @@ async fn build_request_with_tool_definitions() {
         name: "read_file".to_string(),
         description: Some("Read a file".to_string()),
         parameters: serde_json::json!({"type": "object"}),
+        exposure: ToolExposure::default(),
     }];
 
     let request = h
@@ -1898,38 +1907,23 @@ async fn build_request_with_tool_definitions() {
         .unwrap();
 
     assert_eq!(request.tools.len(), 1);
-    assert_eq!(request.tools[0].name, "read_file");
+    assert_eq!(
+        request.tools.first().map(|t| t.name.as_str()),
+        Some("read_file")
+    );
 }
 
 #[tokio::test]
 async fn build_request_uses_sampling_config() {
     let config = SamplingConfig {
         base_url: "https://api.example.com".to_string(),
-        mtls_cert_dir: None,
         model: "grok-3".to_string(),
         max_completion_tokens: Some(8192),
         temperature: Some(0.7),
         top_p: Some(0.9),
-        max_retries: None,
-        rate_limit_retry_threshold: None,
-        api_backend: Default::default(),
-        extra_headers: Default::default(),
-        conversation_group_id: None,
-        query_params: Default::default(),
-        env_http_headers: Default::default(),
         context_window: NonZeroU64::new(128_000).unwrap(),
-        reasoning_effort: None,
-        ultra_wire_effort: None,
-        stream_tool_calls: None,
         cache_ttl: Some("1h".to_string()),
-        thinking_replay: None,
-        top_k: None,
-        stop_sequences: None,
-        disable_parallel_tool_use: None,
-        tool_cache_breakpoint: None,
-        server_tools: None,
-        mcp_servers: None,
-        mcp_toolset_server: None,
+        ..Default::default()
     };
     let h = TestHarness::with_config(vec![ConversationItem::user("hi")], config);
 
@@ -1972,7 +1966,7 @@ async fn build_request_does_not_mutate_actor_state() {
     // Actor's own conversation should be unchanged
     let conv = h.handle.get_conversation().await;
     assert_eq!(conv.len(), 2);
-    if let ConversationItem::System(ref sys) = conv[0] {
+    if let Some(ConversationItem::System(sys)) = conv.first() {
         assert_eq!(sys.content.as_ref(), "sys"); // no memory injected into original
     }
 }
@@ -1997,14 +1991,14 @@ async fn build_request_can_persist_memory_into_actor_state() {
         .await
         .unwrap();
 
-    if let ConversationItem::System(ref sys) = request.items[0] {
+    if let Some(ConversationItem::System(sys)) = request.items.first() {
         assert!(sys.content.contains("Remember this"));
     } else {
         panic!("expected System item in request");
     }
 
     let conv = h.handle.get_conversation().await;
-    if let ConversationItem::System(ref sys) = conv[0] {
+    if let Some(ConversationItem::System(sys)) = conv.first() {
         assert!(sys.content.contains("Remember this"));
     } else {
         panic!("expected persisted System item");
@@ -2027,11 +2021,13 @@ async fn build_request_with_multiple_tool_calls_and_results() {
         ConversationItem::user("do things"),
         ConversationItem::assistant_tool_calls(vec![
             ToolCall {
+                namespace: None,
                 id: "call_1".into(),
                 name: "tool_a".to_string(),
                 arguments: "{}".into(),
             },
             ToolCall {
+                namespace: None,
                 id: "call_2".into(),
                 name: "tool_b".to_string(),
                 arguments: "{}".into(),
@@ -2084,16 +2080,19 @@ async fn parallel_tool_calls_accept_first_reject_second_skip_third() {
             content: "I'll read the file, fix it, and run tests.".into(),
             tool_calls: vec![
                 ToolCall {
+                    namespace: None,
                     id: "call_1".into(),
                     name: "read_file".to_string(),
                     arguments: r#"{"target_file":"src/main.rs"}"#.into(),
                 },
                 ToolCall {
+                    namespace: None,
                     id: "call_2".into(),
                     name: "edit_file".to_string(),
                     arguments: r#"{"target_file":"src/main.rs","new_string":"fixed"}"#.into(),
                 },
                 ToolCall {
+                    namespace: None,
                     id: "call_3".into(),
                     name: "run_terminal_cmd".to_string(),
                     arguments: r#"{"command":"cargo test"}"#.into(),
@@ -2142,26 +2141,29 @@ async fn parallel_tool_calls_accept_first_reject_second_skip_third() {
 
     // [0] System
     assert!(
-        matches!(&conv[0], ConversationItem::System(s) if s.content.as_ref() == "You are a helpful coding assistant."),
+        matches!(conv.first(), Some(ConversationItem::System(s)) if s.content.as_ref() == "You are a helpful coding assistant."),
         "item[0] should be the system prompt"
     );
 
     // [1] User
     assert!(
-        matches!(&conv[1], ConversationItem::User(_)),
+        matches!(conv.get(1), Some(ConversationItem::User(_))),
         "item[1] should be the user message"
     );
 
     // [2] Assistant with 3 tool calls
-    match &conv[2] {
-        ConversationItem::Assistant(a) => {
+    match conv.get(2) {
+        Some(ConversationItem::Assistant(a)) => {
             assert_eq!(a.tool_calls.len(), 3, "assistant should have 3 tool calls");
-            assert_eq!(a.tool_calls[0].id.as_ref(), "call_1");
-            assert_eq!(a.tool_calls[0].name, "read_file");
-            assert_eq!(a.tool_calls[1].id.as_ref(), "call_2");
-            assert_eq!(a.tool_calls[1].name, "edit_file");
-            assert_eq!(a.tool_calls[2].id.as_ref(), "call_3");
-            assert_eq!(a.tool_calls[2].name, "run_terminal_cmd");
+            let Some([c0, c1, c2]) = a.tool_calls.get(..3) else {
+                panic!("expected 3 tool calls: {:?}", a.tool_calls);
+            };
+            assert_eq!(c0.id.as_ref(), "call_1");
+            assert_eq!(c0.name, "read_file");
+            assert_eq!(c1.id.as_ref(), "call_2");
+            assert_eq!(c1.name, "edit_file");
+            assert_eq!(c2.id.as_ref(), "call_3");
+            assert_eq!(c2.name, "run_terminal_cmd");
             assert_eq!(
                 a.content.as_ref(),
                 "I'll read the file, fix it, and run tests."
@@ -2171,8 +2173,8 @@ async fn parallel_tool_calls_accept_first_reject_second_skip_third() {
     }
 
     // [3] ToolResult for call_1 — success
-    match &conv[3] {
-        ConversationItem::ToolResult(tr) => {
+    match conv.get(3) {
+        Some(ConversationItem::ToolResult(tr)) => {
             assert_eq!(tr.tool_call_id, "call_1");
             assert!(
                 tr.content.contains("hello wrold"),
@@ -2183,8 +2185,8 @@ async fn parallel_tool_calls_accept_first_reject_second_skip_third() {
     }
 
     // [4] ToolResult for call_2 — rejected
-    match &conv[4] {
-        ConversationItem::ToolResult(tr) => {
+    match conv.get(4) {
+        Some(ConversationItem::ToolResult(tr)) => {
             assert_eq!(tr.tool_call_id, "call_2");
             assert!(
                 tr.content.contains("rejected") || tr.content.contains("denied"),
@@ -2196,8 +2198,8 @@ async fn parallel_tool_calls_accept_first_reject_second_skip_third() {
     }
 
     // [5] ToolResult for call_3 — cancelled due to earlier rejection
-    match &conv[5] {
-        ConversationItem::ToolResult(tr) => {
+    match conv.get(5) {
+        Some(ConversationItem::ToolResult(tr)) => {
             assert_eq!(tr.tool_call_id, "call_3");
             assert!(
                 tr.content.contains("cancelled")
@@ -2226,16 +2228,19 @@ async fn parallel_tool_calls_with_rejection_has_no_dangling_calls() {
     h.handle
         .push_assistant_response(ConversationItem::assistant_tool_calls(vec![
             ToolCall {
+                namespace: None,
                 id: "call_1".into(),
                 name: "read_file".to_string(),
                 arguments: "{}".into(),
             },
             ToolCall {
+                namespace: None,
                 id: "call_2".into(),
                 name: "edit_file".to_string(),
                 arguments: "{}".into(),
             },
             ToolCall {
+                namespace: None,
                 id: "call_3".into(),
                 name: "run_terminal_cmd".to_string(),
                 arguments: "{}".into(),
@@ -2280,12 +2285,15 @@ async fn parallel_tool_calls_with_rejection_has_no_dangling_calls() {
         .collect();
 
     assert_eq!(tool_results.len(), 3);
-    assert_eq!(tool_results[0].tool_call_id, "call_1");
-    assert_eq!(tool_results[0].content.as_ref(), "file contents");
-    assert_eq!(tool_results[1].tool_call_id, "call_2");
-    assert_eq!(tool_results[1].content.as_ref(), "rejected by user");
-    assert_eq!(tool_results[2].tool_call_id, "call_3");
-    assert!(tool_results[2].content.contains("cancelled"));
+    let Some([tr0, tr1, tr2]) = tool_results.get(..3) else {
+        panic!("expected 3 tool results: {tool_results:?}");
+    };
+    assert_eq!(tr0.tool_call_id, "call_1");
+    assert_eq!(tr0.content.as_ref(), "file contents");
+    assert_eq!(tr1.tool_call_id, "call_2");
+    assert_eq!(tr1.content.as_ref(), "rejected by user");
+    assert_eq!(tr2.tool_call_id, "call_3");
+    assert!(tr2.content.contains("cancelled"));
 }
 
 /// Verify that persistence records all 5 pushes (assistant + 3 tool results)
@@ -2302,16 +2310,19 @@ async fn parallel_tool_calls_with_rejection_persists_all_items() {
     h.handle
         .push_assistant_response(ConversationItem::assistant_tool_calls(vec![
             ToolCall {
+                namespace: None,
                 id: "call_1".into(),
                 name: "read_file".to_string(),
                 arguments: "{}".into(),
             },
             ToolCall {
+                namespace: None,
                 id: "call_2".into(),
                 name: "edit_file".to_string(),
                 arguments: "{}".into(),
             },
             ToolCall {
+                namespace: None,
                 id: "call_3".into(),
                 name: "run_terminal_cmd".to_string(),
                 arguments: "{}".into(),
@@ -2361,16 +2372,19 @@ async fn dangling_tool_calls_after_crash_are_repaired_on_load() {
             content: std::sync::Arc::<str>::from(""),
             tool_calls: vec![
                 ToolCall {
+                    namespace: None,
                     id: "call_1".into(),
                     name: "read_file".to_string(),
                     arguments: r#"{"target_file":"src/main.rs"}"#.into(),
                 },
                 ToolCall {
+                    namespace: None,
                     id: "call_2".into(),
                     name: "edit_file".to_string(),
                     arguments: r#"{"target_file":"src/main.rs","new_string":"fixed"}"#.into(),
                 },
                 ToolCall {
+                    namespace: None,
                     id: "call_3".into(),
                     name: "run_terminal_cmd".to_string(),
                     arguments: r#"{"command":"cargo test"}"#.into(),
@@ -2417,28 +2431,35 @@ async fn dangling_tool_calls_after_crash_are_repaired_on_load() {
     );
 
     // call_1: real result (persisted before crash)
-    assert_eq!(tool_results[0].tool_call_id, "call_1");
+    let Some(tr0) = tool_results.first() else {
+        panic!("expected tool results: {tool_results:?}");
+    };
+    assert_eq!(tr0.tool_call_id, "call_1");
     assert!(
-        tool_results[0].content.contains("fn main"),
+        tr0.content.contains("fn main"),
         "call_1 should have the original result"
     );
 
     // call_2: synthetic repair
-    assert_eq!(tool_results[1].tool_call_id, "call_2");
+    let Some(tr1) = tool_results.get(1) else {
+        panic!("expected tool results: {tool_results:?}");
+    };
+    assert_eq!(tr1.tool_call_id, "call_2");
     assert!(
-        tool_results[1].content.contains("cancelled")
-            || tool_results[1].content.contains("not executed"),
+        tr1.content.contains("cancelled") || tr1.content.contains("not executed"),
         "call_2 should have a synthetic cancellation result, got: {}",
-        tool_results[1].content
+        tr1.content
     );
 
     // call_3: synthetic repair
-    assert_eq!(tool_results[2].tool_call_id, "call_3");
+    let Some(tr2) = tool_results.get(2) else {
+        panic!("expected tool results: {tool_results:?}");
+    };
+    assert_eq!(tr2.tool_call_id, "call_3");
     assert!(
-        tool_results[2].content.contains("cancelled")
-            || tool_results[2].content.contains("not executed"),
+        tr2.content.contains("cancelled") || tr2.content.contains("not executed"),
         "call_3 should have a synthetic cancellation result, got: {}",
-        tool_results[2].content
+        tr2.content
     );
 
     // build_request should also see 6 items (no double-repair)
@@ -2465,11 +2486,13 @@ async fn dangling_tool_calls_repair_is_consistent_between_state_and_request() {
         ConversationItem::user("do stuff"),
         ConversationItem::assistant_tool_calls(vec![
             ToolCall {
+                namespace: None,
                 id: "call_1".into(),
                 name: "read_file".to_string(),
                 arguments: "{}".into(),
             },
             ToolCall {
+                namespace: None,
                 id: "call_2".into(),
                 name: "edit_file".to_string(),
                 arguments: "{}".into(),
@@ -2514,16 +2537,19 @@ async fn all_tool_calls_dangling_after_crash() {
         ConversationItem::user("do everything"),
         ConversationItem::assistant_tool_calls(vec![
             ToolCall {
+                namespace: None,
                 id: "call_1".into(),
                 name: "read_file".to_string(),
                 arguments: "{}".into(),
             },
             ToolCall {
+                namespace: None,
                 id: "call_2".into(),
                 name: "edit_file".to_string(),
                 arguments: "{}".into(),
             },
             ToolCall {
+                namespace: None,
                 id: "call_3".into(),
                 name: "run_terminal_cmd".to_string(),
                 arguments: "{}".into(),
@@ -2602,16 +2628,19 @@ async fn live_cancel_before_any_tool_execution_repairs_on_next_user_message() {
     h.handle
         .push_assistant_response(ConversationItem::assistant_tool_calls(vec![
             ToolCall {
+                namespace: None,
                 id: "call_1".into(),
                 name: "read_file".to_string(),
                 arguments: r#"{"target_file":"src/main.rs"}"#.into(),
             },
             ToolCall {
+                namespace: None,
                 id: "call_2".into(),
                 name: "edit_file".to_string(),
                 arguments: "{}".into(),
             },
             ToolCall {
+                namespace: None,
                 id: "call_3".into(),
                 name: "run_terminal_cmd".to_string(),
                 arguments: r#"{"command":"cargo test"}"#.into(),
@@ -2651,8 +2680,8 @@ async fn live_cancel_before_any_tool_execution_repairs_on_next_user_message() {
 
     // Verify the synthetic repairs are in the right place
     for (idx, expected_call_id) in [(5, "call_1"), (6, "call_2"), (7, "call_3")] {
-        match &conv[idx] {
-            ConversationItem::ToolResult(tr) => {
+        match conv.get(idx) {
+            Some(ConversationItem::ToolResult(tr)) => {
                 assert_eq!(tr.tool_call_id, expected_call_id);
                 assert!(
                     tr.content.contains("cancelled") || tr.content.contains("not executed"),
@@ -2671,7 +2700,7 @@ async fn live_cancel_before_any_tool_execution_repairs_on_next_user_message() {
 
     // New user message is at the end
     assert!(
-        matches!(&conv[8], ConversationItem::User(_)),
+        matches!(conv.get(8), Some(ConversationItem::User(_))),
         "item[8] should be the new user message"
     );
 
@@ -2700,16 +2729,19 @@ async fn live_cancel_after_partial_tool_results_repairs_remaining() {
     h.handle
         .push_assistant_response(ConversationItem::assistant_tool_calls(vec![
             ToolCall {
+                namespace: None,
                 id: "call_1".into(),
                 name: "read_file".to_string(),
                 arguments: "{}".into(),
             },
             ToolCall {
+                namespace: None,
                 id: "call_2".into(),
                 name: "edit_file".to_string(),
                 arguments: "{}".into(),
             },
             ToolCall {
+                namespace: None,
                 id: "call_3".into(),
                 name: "run_terminal_cmd".to_string(),
                 arguments: "{}".into(),
@@ -2740,8 +2772,8 @@ async fn live_cancel_after_partial_tool_results_repairs_remaining() {
     );
 
     // call_1 should still have the real result
-    match &conv[3] {
-        ConversationItem::ToolResult(tr) => {
+    match conv.get(3) {
+        Some(ConversationItem::ToolResult(tr)) => {
             assert_eq!(tr.tool_call_id, "call_1");
             assert_eq!(tr.content.as_ref(), "file contents here");
         }
@@ -2753,8 +2785,8 @@ async fn live_cancel_after_partial_tool_results_repairs_remaining() {
 
     // call_2 and call_3 should be synthetic repairs
     for (idx, expected_call_id) in [(4, "call_2"), (5, "call_3")] {
-        match &conv[idx] {
-            ConversationItem::ToolResult(tr) => {
+        match conv.get(idx) {
+            Some(ConversationItem::ToolResult(tr)) => {
                 assert_eq!(tr.tool_call_id, expected_call_id);
                 assert!(
                     tr.content.contains("cancelled") || tr.content.contains("not executed"),
@@ -2769,7 +2801,7 @@ async fn live_cancel_after_partial_tool_results_repairs_remaining() {
     }
 
     // New user message at the end
-    assert!(matches!(&conv[6], ConversationItem::User(_)));
+    assert!(matches!(conv.get(6), Some(ConversationItem::User(_))));
 }
 
 // Turn message capture tests
@@ -2793,14 +2825,17 @@ async fn turn_capture_collects_all_message_types() {
         .expect("capture was active");
 
     assert_eq!(capture.messages.len(), 3);
-    assert!(matches!(&capture.messages[0], ConversationItem::User(_)));
     assert!(matches!(
-        &capture.messages[1],
-        ConversationItem::Assistant(_)
+        capture.messages.first(),
+        Some(ConversationItem::User(_))
     ));
     assert!(matches!(
-        &capture.messages[2],
-        ConversationItem::ToolResult(_)
+        capture.messages.get(1),
+        Some(ConversationItem::Assistant(_))
+    ));
+    assert!(matches!(
+        capture.messages.get(2),
+        Some(ConversationItem::ToolResult(_))
     ));
     assert!(!capture.compaction_occurred);
 }
@@ -2820,6 +2855,7 @@ async fn harness_trace_items_ride_own_turn_not_the_live_capture() {
     // into the main turn capture — it rides its own harness trace turn.
     h.handle.append_harness_trace_items(vec![
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "verifier-1".into(),
             name: "spawn_subagent".into(),
             arguments: "{}".into(),
@@ -2837,22 +2873,31 @@ async fn harness_trace_items_ride_own_turn_not_the_live_capture() {
 
     // The main turn capture holds only the live items — no harness pair.
     assert_eq!(capture.messages.len(), 3);
-    assert!(matches!(&capture.messages[0], ConversationItem::User(_)));
     assert!(matches!(
-        &capture.messages[1],
-        ConversationItem::Assistant(_)
+        capture.messages.first(),
+        Some(ConversationItem::User(_))
     ));
-    assert!(matches!(&capture.messages[2], ConversationItem::User(_)));
+    assert!(matches!(
+        capture.messages.get(1),
+        Some(ConversationItem::Assistant(_))
+    ));
+    assert!(matches!(
+        capture.messages.get(2),
+        Some(ConversationItem::User(_))
+    ));
 
     // The harness pair is drained as its own standalone trace turn.
     let harness = h.handle.take_harness_trace_turns().await;
     assert_eq!(harness.len(), 1, "one sealed verifier trace turn");
-    assert_eq!(harness[0].len(), 2);
+    let Some(turn) = harness.first() else {
+        panic!("expected a harness turn: {harness:?}");
+    };
+    assert_eq!(turn.len(), 2);
     assert!(matches!(
-        &harness[0][0],
-        ConversationItem::Assistant(a) if !a.tool_calls.is_empty()
+        turn.first(),
+        Some(ConversationItem::Assistant(a)) if !a.tool_calls.is_empty()
     ));
-    assert!(matches!(&harness[0][1], ConversationItem::ToolResult(_)));
+    assert!(matches!(turn.get(1), Some(ConversationItem::ToolResult(_))));
 
     // Harness items never enter the live conversation fed to the model.
     let live_after = h.handle.get_conversation().await.len();
@@ -2872,6 +2917,7 @@ async fn harness_trace_recorded_before_capture_seals_into_own_turn() {
     // (the goal planner runs during setup_goal, ahead of begin_turn_capture).
     h.handle.append_harness_trace_items(vec![
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "planner-1".into(),
             name: "spawn_subagent".into(),
             arguments: "{}".into(),
@@ -2894,21 +2940,27 @@ async fn harness_trace_recorded_before_capture_seals_into_own_turn() {
     // The main capture holds only the live turn items — the planner pair does
     // not lead it.
     assert_eq!(capture.messages.len(), 2);
-    assert!(matches!(&capture.messages[0], ConversationItem::User(_)));
     assert!(matches!(
-        &capture.messages[1],
-        ConversationItem::Assistant(_)
+        capture.messages.first(),
+        Some(ConversationItem::User(_))
+    ));
+    assert!(matches!(
+        capture.messages.get(1),
+        Some(ConversationItem::Assistant(_))
     ));
 
     // The planner pair is its own harness trace turn.
     let harness = h.handle.take_harness_trace_turns().await;
     assert_eq!(harness.len(), 1);
-    assert_eq!(harness[0].len(), 2);
+    let Some(turn) = harness.first() else {
+        panic!("expected a harness turn: {harness:?}");
+    };
+    assert_eq!(turn.len(), 2);
     assert!(matches!(
-        &harness[0][0],
-        ConversationItem::Assistant(a) if !a.tool_calls.is_empty()
+        turn.first(),
+        Some(ConversationItem::Assistant(a)) if !a.tool_calls.is_empty()
     ));
-    assert!(matches!(&harness[0][1], ConversationItem::ToolResult(_)));
+    assert!(matches!(turn.get(1), Some(ConversationItem::ToolResult(_))));
 }
 
 #[tokio::test]
@@ -2919,6 +2971,7 @@ async fn harness_trace_turns_separate_per_flush_and_drain_clears() {
     let pair = |id: &str| {
         vec![
             ConversationItem::assistant_tool_calls(vec![ToolCall {
+                namespace: None,
                 id: id.into(),
                 name: "spawn_subagent".into(),
                 arguments: "{}".into(),
@@ -2949,7 +3002,7 @@ async fn harness_trace_turns_separate_per_flush_and_drain_clears() {
     h.handle.flush_harness_trace_turn();
     let reused = h.handle.take_harness_trace_turns().await;
     assert_eq!(reused.len(), 1, "append-after-drain seals a fresh turn");
-    assert_eq!(reused[0].len(), 2);
+    assert_eq!(reused.first().map(|t| t.len()), Some(2));
 }
 
 #[tokio::test]
@@ -2982,12 +3035,18 @@ async fn turn_capture_survives_compaction_and_flags_it() {
         .expect("capture was active");
 
     assert_eq!(capture.messages.len(), 3);
-    assert!(matches!(&capture.messages[0], ConversationItem::User(_)));
     assert!(matches!(
-        &capture.messages[1],
-        ConversationItem::Assistant(_)
+        capture.messages.first(),
+        Some(ConversationItem::User(_))
     ));
-    assert!(matches!(&capture.messages[2], ConversationItem::User(_)));
+    assert!(matches!(
+        capture.messages.get(1),
+        Some(ConversationItem::Assistant(_))
+    ));
+    assert!(matches!(
+        capture.messages.get(2),
+        Some(ConversationItem::User(_))
+    ));
     assert!(capture.compaction_occurred);
 }
 
@@ -3051,7 +3110,10 @@ async fn begin_capture_clears_previous_buffer() {
         .expect("capture was active");
 
     assert_eq!(capture.messages.len(), 1);
-    assert!(matches!(&capture.messages[0], ConversationItem::User(_)));
+    assert!(matches!(
+        capture.messages.first(),
+        Some(ConversationItem::User(_))
+    ));
 }
 
 #[tokio::test]
@@ -3104,6 +3166,7 @@ async fn turn_capture_survives_integrity_repair_prefix_shrink() {
     // Prefix holds three removable duplicate ToolResults, one per tool call.
     // Dedup keeps the last result per id, shrinking the prefix by three when repair runs.
     let call = |id: &'static str| ToolCall {
+        namespace: None,
         id: id.into(),
         name: "t".into(),
         arguments: "{}".into(),
@@ -3136,7 +3199,8 @@ async fn turn_capture_survives_integrity_repair_prefix_shrink() {
 
     // Integrity repair shrinks the conversation below the un-rebased capture offset.
     // Without the fix the later slice is out of range, panics the actor, and the query returns None.
-    h.handle.repair_dangling_after_harness_halt("test-halt");
+    h.handle
+        .repair_dangling_after_harness_halt("test-halt", HashMap::new());
 
     // Second turn item lands after the rebase — it must still be captured.
     h.handle
@@ -3152,12 +3216,12 @@ async fn turn_capture_survives_integrity_repair_prefix_shrink() {
     // the deduped prefix items leak in.
     assert_eq!(capture.messages.len(), 2);
     assert!(matches!(
-        &capture.messages[0],
-        ConversationItem::Assistant(a) if a.content.as_ref() == "turn-1" && a.tool_calls.is_empty()
+        capture.messages.first(),
+        Some(ConversationItem::Assistant(a)) if a.content.as_ref() == "turn-1" && a.tool_calls.is_empty()
     ));
     assert!(matches!(
-        &capture.messages[1],
-        ConversationItem::Assistant(a) if a.content.as_ref() == "turn-2" && a.tool_calls.is_empty()
+        capture.messages.get(1),
+        Some(ConversationItem::Assistant(a)) if a.content.as_ref() == "turn-2" && a.tool_calls.is_empty()
     ));
 }
 
@@ -3172,7 +3236,8 @@ async fn integrity_repair_does_not_flag_compaction() {
 
     // An in-place integrity repair goes through `snapshot_turn_slice` like
     // compaction does, but it is NOT compaction — the flag must stay unset.
-    h.handle.repair_dangling_after_harness_halt("test-halt");
+    h.handle
+        .repair_dangling_after_harness_halt("test-halt", HashMap::new());
 
     let capture = h
         .handle
@@ -3210,7 +3275,10 @@ async fn turn_capture_survives_persisted_memory_reminder_prepend() {
         )
         .await
         .unwrap();
-    assert!(matches!(&request.items[0], ConversationItem::System(_)));
+    assert!(matches!(
+        request.items.first(),
+        Some(ConversationItem::System(_))
+    ));
 
     let capture = h
         .handle
@@ -3220,10 +3288,13 @@ async fn turn_capture_survives_persisted_memory_reminder_prepend() {
 
     // Exactly the two turn items, in order.
     assert_eq!(capture.messages.len(), 2);
-    assert!(matches!(&capture.messages[0], ConversationItem::User(_)));
     assert!(matches!(
-        &capture.messages[1],
-        ConversationItem::Assistant(a) if a.content.as_ref() == "turn-a"
+        capture.messages.first(),
+        Some(ConversationItem::User(_))
+    ));
+    assert!(matches!(
+        capture.messages.get(1),
+        Some(ConversationItem::Assistant(a)) if a.content.as_ref() == "turn-a"
     ));
 }
 
@@ -3257,6 +3328,7 @@ async fn has_dangling_tool_calls_reflects_unanswered_calls() {
     // stays dangling (mirrors a turn parked mid-tool / on a permission prompt).
     h.handle
         .push_assistant_response(ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call_1".into(),
             name: "my_tool".to_string(),
             arguments: "{}".into(),
@@ -3473,6 +3545,7 @@ async fn get_trailing_assistant_report_stops_at_tool_boundary() {
         .push_assistant_response(ConversationItem::assistant("pre-tool commentary"));
     h.handle
         .push_assistant_response(ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call_1".into(),
             name: "my_tool".to_string(),
             arguments: "{}".into(),
@@ -3531,14 +3604,15 @@ async fn cancel_integrity_repair_drops_stranded_continue_reminder() {
     h.handle
         .push_user_message(ConversationItem::length_continue_reminder("continue"));
 
-    h.handle.repair_dangling_after_harness_halt("test-cancel");
+    h.handle
+        .repair_dangling_after_harness_halt("test-cancel", HashMap::new());
     let conv = h.handle.get_conversation().await;
     assert!(
         !matches!(
             conv.last(),
             Some(ConversationItem::User(u))
                 if u.synthetic_reason
-                    == Some(xai_grok_sampling_types::SyntheticReason::LengthContinue)
+                    == xai_grok_sampling_types::SyntheticReason::LengthContinue
         ),
         "the stranded reminder must not survive the cancel repair"
     );
@@ -3567,7 +3641,7 @@ async fn recovery_prompt_drops_stranded_continue_reminder() {
             i,
             ConversationItem::User(u)
                 if u.synthetic_reason
-                    == Some(xai_grok_sampling_types::SyntheticReason::LengthContinue)
+                    == xai_grok_sampling_types::SyntheticReason::LengthContinue
         )),
         "the dead continuation's reminder must not precede the recovery prompt"
     );
@@ -3590,13 +3664,13 @@ async fn next_real_prompt_drops_stranded_continue_reminder() {
             i,
             ConversationItem::User(u)
                 if u.synthetic_reason
-                    == Some(xai_grok_sampling_types::SyntheticReason::LengthContinue)
+                    == xai_grok_sampling_types::SyntheticReason::LengthContinue
         )),
         "the stranded reminder must not precede the new prompt"
     );
     assert!(matches!(
         conv.last(),
-        Some(ConversationItem::User(u)) if u.synthetic_reason.is_none()
+        Some(ConversationItem::User(u)) if u.synthetic_reason.is_human()
     ));
 }
 
@@ -3608,7 +3682,7 @@ async fn assert_no_continue_reminder(h: &TestHarness, context: &str) {
             i,
             ConversationItem::User(u)
                 if u.synthetic_reason
-                    == Some(xai_grok_sampling_types::SyntheticReason::LengthContinue)
+                    == xai_grok_sampling_types::SyntheticReason::LengthContinue
         )),
         "{context}: the dead continuation's reminder must be popped"
     );
@@ -3688,8 +3762,9 @@ async fn working_directory_switch_append_drops_stranded_continue_reminder() {
         .position(|r| matches!(r, PersistenceRecord::AcknowledgedMessage(_)))
         .expect("the switch append reached persistence");
     assert!(
-        !records[append_at..]
+        !records
             .iter()
+            .skip(append_at)
             .any(|r| matches!(r, PersistenceRecord::ReplaceHistory(_))),
         "no history rewrite may follow the acked append: {records:?}"
     );
@@ -3731,6 +3806,7 @@ async fn get_trailing_assistant_report_joins_into_a_tool_calling_tail() {
         .push_user_message(ConversationItem::length_continue_reminder("continue"));
     // The continuation finishes the sentence and then calls a tool.
     let mut tail = ConversationItem::assistant_tool_calls(vec![ToolCall {
+        namespace: None,
         id: "call_1".into(),
         name: "my_tool".to_string(),
         arguments: "{}".into(),
@@ -3773,6 +3849,7 @@ async fn get_trailing_assistant_report_survives_trailing_tool_results() {
         .push_assistant_response(ConversationItem::assistant("commentary then stop"));
     h.handle
         .push_assistant_response(ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call_1".into(),
             name: "my_tool".to_string(),
             arguments: "{}".into(),
@@ -3881,7 +3958,7 @@ async fn get_first_user_text_image_first_returns_none() {
         content: vec![ContentPart::Image {
             url: "data:image/png;base64,abc".into(),
         }],
-        synthetic_reason: None,
+        synthetic_reason: SyntheticReason::Human,
         ..Default::default()
     }));
 
@@ -3905,7 +3982,7 @@ async fn get_first_user_text_image_then_text_returns_none() {
                 text: "describe this image".into(),
             },
         ],
-        synthetic_reason: None,
+        synthetic_reason: SyntheticReason::Human,
         ..Default::default()
     }));
 
@@ -3928,7 +4005,7 @@ async fn get_first_user_text_text_then_image_returns_text() {
                 url: "data:image/png;base64,abc".into(),
             },
         ],
-        synthetic_reason: None,
+        synthetic_reason: SyntheticReason::Human,
         ..Default::default()
     }));
 
@@ -4162,8 +4239,8 @@ async fn prune_retained_hard_clears_old_tool_results() {
     let conv = handle.get_conversation().await;
     // Turns are laid out as [User, Assistant, ToolResult] * 8.
     // ToolResult for turn 0 is at index 2.
-    let oldest_tr = match &conv[2] {
-        ConversationItem::ToolResult(tr) => tr.content.clone(),
+    let oldest_tr = match conv.get(2) {
+        Some(ConversationItem::ToolResult(tr)) => tr.content.clone(),
         other => panic!("expected ToolResult at index 2, got {other:?}"),
     };
     assert_eq!(
@@ -4173,8 +4250,8 @@ async fn prune_retained_hard_clears_old_tool_results() {
     );
 
     // Recent turns (6, 7) must be untouched.
-    let recent_tr_6 = match &conv[6 * 3 + 2] {
-        ConversationItem::ToolResult(tr) => tr.content.clone(),
+    let recent_tr_6 = match conv.get(6 * 3 + 2) {
+        Some(ConversationItem::ToolResult(tr)) => tr.content.clone(),
         other => panic!("expected ToolResult, got {other:?}"),
     };
     assert_eq!(
@@ -4221,6 +4298,101 @@ async fn prune_retained_disabled_is_noop() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn apply_turn_request_pruning_soft_trims_old_results_over_half_window() {
+    use crate::actor::ChatStateActor;
+    use crate::persistence::MockChatPersistence;
+    use crate::types::PruningConfig;
+
+    let (mock, _rx) = MockChatPersistence::new();
+    let (event_tx, _) = tokio::sync::mpsc::unbounded_channel();
+    let token = tokio_util::sync::CancellationToken::new();
+    let config = PruningConfig {
+        keep_last_n_turns: 2,
+        soft_trim_threshold: 4000,
+        soft_trim_head: 20,
+        soft_trim_tail: 20,
+        hard_clear_age_turns: 10,
+        ..Default::default()
+    };
+    let handle = ChatStateActor::spawn_with_pruning(
+        vec![],
+        test_config_with_window(10_000),
+        config,
+        Box::new(mock),
+        event_tx,
+        token,
+    );
+
+    push_turns(&handle, 5, 8_000).await;
+    handle.record_token_usage(6_001);
+    let _ = handle.get_total_tokens().await;
+
+    let conv = handle.get_conversation().await;
+    let pruned = handle.apply_turn_request_pruning(conv.clone()).await;
+
+    let stored_oldest = match conv.get(2) {
+        Some(ConversationItem::ToolResult(tr)) => tr.content.len(),
+        other => panic!("expected ToolResult at index 2, got {other:?}"),
+    };
+    assert_eq!(stored_oldest, 8_000);
+
+    let pruned_oldest = match pruned.get(2) {
+        Some(ConversationItem::ToolResult(tr)) => tr.content.as_ref(),
+        other => panic!("expected ToolResult at index 2, got {other:?}"),
+    };
+    assert!(
+        pruned_oldest.contains("[…trimmed…]"),
+        "expected soft trim, got {pruned_oldest:?}"
+    );
+    assert!(pruned_oldest.len() < 8_000);
+
+    let recent = match pruned.get(4 * 3 + 2) {
+        Some(ConversationItem::ToolResult(tr)) => tr.content.len(),
+        other => panic!("expected ToolResult, got {other:?}"),
+    };
+    assert_eq!(recent, 8_000);
+}
+
+#[tokio::test]
+async fn apply_turn_request_pruning_is_noop_under_half_window() {
+    use crate::actor::ChatStateActor;
+    use crate::persistence::MockChatPersistence;
+
+    let (mock, _rx) = MockChatPersistence::new();
+    let (event_tx, _) = tokio::sync::mpsc::unbounded_channel();
+    let token = tokio_util::sync::CancellationToken::new();
+    let handle = ChatStateActor::spawn_with_pruning(
+        vec![],
+        test_config_with_window(10_000),
+        Default::default(),
+        Box::new(mock),
+        event_tx,
+        token,
+    );
+
+    push_turns(&handle, 5, 8_000).await;
+    handle.record_token_usage(4_000);
+    let _ = handle.get_total_tokens().await;
+
+    let conv = handle.get_conversation().await;
+    let pruned = handle.apply_turn_request_pruning(conv.clone()).await;
+    let oldest = match pruned.get(2) {
+        Some(ConversationItem::ToolResult(tr)) => tr.content.len(),
+        other => panic!("expected ToolResult at index 2, got {other:?}"),
+    };
+    assert_eq!(oldest, 8_000);
+}
+
+#[tokio::test]
+async fn apply_turn_request_pruning_keeps_items_when_actor_is_gone() {
+    let handle = crate::handle::ChatStateHandle::noop();
+    let items = vec![ConversationItem::user("keep me")];
+    let out = handle.apply_turn_request_pruning(items).await;
+    assert_eq!(out.len(), 1);
+    assert!(matches!(out.first(), Some(ConversationItem::User(_))));
 }
 
 /// Retained conversation size is bounded after many turns: old tool results
@@ -4338,15 +4510,18 @@ async fn prune_retained_rewind_still_correct() {
     // Verify we have the right item types: (User, Assistant, ToolResult) * 3.
     for turn in 0..3 {
         assert!(
-            matches!(&conv[turn * 3], ConversationItem::User(_)),
+            matches!(conv.get(turn * 3), Some(ConversationItem::User(_))),
             "item[{turn}*3] should be User"
         );
         assert!(
-            matches!(&conv[turn * 3 + 1], ConversationItem::Assistant(_)),
+            matches!(conv.get(turn * 3 + 1), Some(ConversationItem::Assistant(_))),
             "item[{turn}*3+1] should be Assistant"
         );
         assert!(
-            matches!(&conv[turn * 3 + 2], ConversationItem::ToolResult(_)),
+            matches!(
+                conv.get(turn * 3 + 2),
+                Some(ConversationItem::ToolResult(_))
+            ),
             "item[{turn}*3+2] should be ToolResult"
         );
     }
@@ -4454,31 +4629,13 @@ async fn sampling_config_survives_compaction_replacement() {
 
     let config = SamplingConfig {
         base_url: "https://api.example.com".to_string(),
-        mtls_cert_dir: None,
         model: "grok-build".to_string(),
-        max_completion_tokens: None,
         temperature: Some(0.7),
         top_p: Some(0.95),
-        max_retries: None,
-        rate_limit_retry_threshold: None,
         api_backend: ApiBackend::Responses,
-        extra_headers: Default::default(),
         conversation_group_id: Some("conversation-group".into()),
-        query_params: Default::default(),
-        env_http_headers: Default::default(),
         context_window: NonZeroU64::new(500_000).unwrap(),
-        reasoning_effort: None,
-        ultra_wire_effort: None,
-        stream_tool_calls: None,
-        cache_ttl: None,
-        thinking_replay: None,
-        top_k: None,
-        stop_sequences: None,
-        disable_parallel_tool_use: None,
-        tool_cache_breakpoint: None,
-        server_tools: None,
-        mcp_servers: None,
-        mcp_toolset_server: None,
+        ..Default::default()
     };
 
     let h = TestHarness::with_config(
@@ -4554,31 +4711,11 @@ async fn sampling_config_survives_compaction_replacement() {
 async fn model_metadata_lost_after_compaction_then_recovered_on_next_turn() {
     let config = SamplingConfig {
         base_url: "https://api.example.com".to_string(),
-        mtls_cert_dir: None,
         model: "grok-build".to_string(),
-        max_completion_tokens: None,
         temperature: Some(0.7),
         top_p: Some(0.95),
-        max_retries: None,
-        rate_limit_retry_threshold: None,
-        api_backend: Default::default(),
-        extra_headers: Default::default(),
-        conversation_group_id: None,
-        query_params: Default::default(),
-        env_http_headers: Default::default(),
         context_window: NonZeroU64::new(500_000).unwrap(),
-        reasoning_effort: None,
-        ultra_wire_effort: None,
-        stream_tool_calls: None,
-        cache_ttl: None,
-        thinking_replay: None,
-        top_k: None,
-        stop_sequences: None,
-        disable_parallel_tool_use: None,
-        tool_cache_breakpoint: None,
-        server_tools: None,
-        mcp_servers: None,
-        mcp_toolset_server: None,
+        ..Default::default()
     };
 
     let h = TestHarness::with_config(
@@ -4647,31 +4784,12 @@ async fn context_window_downgrade_triggers_auto_compact() {
     // Initial config: 500k context, Responses backend (matches grok-4.5)
     let config = SamplingConfig {
         base_url: "https://api.x.ai/v1".to_string(),
-        mtls_cert_dir: None,
         model: "grok-4.5".to_string(),
-        max_completion_tokens: None,
         temperature: Some(0.7),
         top_p: Some(0.95),
-        max_retries: None,
-        rate_limit_retry_threshold: None,
         api_backend: ApiBackend::Responses,
-        extra_headers: Default::default(),
-        conversation_group_id: None,
-        query_params: Default::default(),
-        env_http_headers: Default::default(),
         context_window: NonZeroU64::new(500_000).unwrap(),
-        reasoning_effort: None,
-        ultra_wire_effort: None,
-        stream_tool_calls: None,
-        cache_ttl: None,
-        thinking_replay: None,
-        top_k: None,
-        stop_sequences: None,
-        disable_parallel_tool_use: None,
-        tool_cache_breakpoint: None,
-        server_tools: None,
-        mcp_servers: None,
-        mcp_toolset_server: None,
+        ..Default::default()
     };
 
     let h = TestHarness::with_config(vec![], config);
@@ -4761,8 +4879,8 @@ fn assert_prefix_stable_pair(
     let base_body = serialize_via_public_api(base);
     let ext_body = serialize_via_public_api(extended);
 
-    let base_input = base_body["input"].as_array().unwrap();
-    let ext_input = ext_body["input"].as_array().unwrap();
+    let base_input = base_body.get("input").and_then(|v| v.as_array()).unwrap();
+    let ext_input = ext_body.get("input").and_then(|v| v.as_array()).unwrap();
 
     assert!(
         ext_input.len() >= base_input.len(),
@@ -4771,7 +4889,7 @@ fn assert_prefix_stable_pair(
         base_input.len(),
     );
     assert_eq!(
-        &ext_input[..base_input.len()],
+        ext_input.get(..base_input.len()).unwrap_or(&[]),
         base_input.as_slice(),
         "{label}: prefix broken. Base has {} items, extended has {}. \
          First divergence at index {}",
@@ -4791,7 +4909,7 @@ fn assert_prefix_stable_pair(
 fn reasoning_sibling(id: &str, encrypted: Option<&str>) -> ConversationItem {
     use xai_grok_sampling_types::rs;
     ConversationItem::Reasoning(rs::ReasoningItem {
-        id: id.to_string(),
+        id: Some(id.to_string()),
         summary: vec![rs::SummaryPart::SummaryText(rs::SummaryTextContent {
             text: format!("thinking for {id}"),
         })],
@@ -4942,7 +5060,7 @@ async fn prefix_stable_with_reasoning_siblings_through_build_request() {
 /// Changing the tool set between requests must not affect the input prefix.
 #[tokio::test]
 async fn prefix_stable_after_tool_schema_change() {
-    use xai_grok_sampling_types::ToolSpec;
+    use xai_grok_sampling_types::{ToolExposure, ToolSpec};
 
     let h = TestHarness::with_conversation(vec![
         ConversationItem::system("sys"),
@@ -4953,6 +5071,7 @@ async fn prefix_stable_after_tool_schema_change() {
         name: "read_file".to_string(),
         description: Some("Read a file".to_string()),
         parameters: serde_json::json!({"type": "object"}),
+        exposure: ToolExposure::default(),
     }];
 
     let req1 = h
@@ -4971,11 +5090,13 @@ async fn prefix_stable_after_tool_schema_change() {
             name: "read_file".to_string(),
             description: Some("Read a file".to_string()),
             parameters: serde_json::json!({"type": "object"}),
+            exposure: ToolExposure::default(),
         },
         ToolSpec {
             name: "edit_file".to_string(),
             description: Some("Edit a file".to_string()),
             parameters: serde_json::json!({"type": "object"}),
+            exposure: ToolExposure::default(),
         },
     ];
 
@@ -5081,7 +5202,7 @@ async fn prefix_stable_after_image_pruning() {
                     url: big_image_url.into(),
                 },
             ],
-            synthetic_reason: None,
+            synthetic_reason: SyntheticReason::Human,
             ..Default::default()
         }),
         ConversationItem::assistant("I see it"),
@@ -5106,7 +5227,7 @@ async fn prefix_stable_after_image_pruning() {
                     url: "data:image/png;base64,newImageData".into(),
                 },
             ],
-            synthetic_reason: None,
+            synthetic_reason: SyntheticReason::Human,
             ..Default::default()
         }));
 
@@ -5121,11 +5242,12 @@ async fn prefix_stable_after_image_pruning() {
     let body1 = serialize_via_public_api(&req1);
     let body2 = serialize_via_public_api(&req2);
 
-    let input1 = body1["input"].as_array().unwrap();
-    let input2 = body2["input"].as_array().unwrap();
+    let input1 = body1.get("input").and_then(|v| v.as_array()).unwrap();
+    let input2 = body2.get("input").and_then(|v| v.as_array()).unwrap();
 
     assert_eq!(
-        input1[0], input2[0],
+        input1.first(),
+        input2.first(),
         "system prompt must be preserved after image pruning"
     );
     assert!(
@@ -5147,7 +5269,7 @@ async fn prefix_stable_after_image_pruning() {
     let texts2 = extract_text_items(input2);
     let mut idx2 = 0;
     for t1 in &texts1 {
-        while idx2 < texts2.len() && &texts2[idx2] != t1 {
+        while texts2.get(idx2).is_some_and(|x| x != t1) {
             idx2 += 1;
         }
         assert!(
@@ -5175,7 +5297,7 @@ async fn build_request_preserves_small_old_images() {
                     url: "data:image/png;base64,iVBORw0KGgo=".into(),
                 },
             ],
-            synthetic_reason: None,
+            synthetic_reason: SyntheticReason::Human,
             ..Default::default()
         }),
         ConversationItem::assistant("I see it"),
@@ -5210,6 +5332,7 @@ async fn build_request_budgets_tool_images_on_request_copy_only() {
     );
     let source = vec![
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call-1".into(),
             name: "read_file".into(),
             arguments: r#"{"target_file":"image.png"}"#.into(),
@@ -5251,7 +5374,7 @@ async fn build_request_budgets_tool_images_on_request_copy_only() {
     assert_eq!(inline_images, 1);
     assert!(needs_image_compaction);
     assert_eq!(evicted, 1);
-    let ConversationItem::ToolResult(request_result) = &request.items[1] else {
+    let Some(ConversationItem::ToolResult(request_result)) = request.items.get(1) else {
         panic!("expected request tool result");
     };
     assert!(request_result.images.is_empty());
@@ -5262,7 +5385,7 @@ async fn build_request_budgets_tool_images_on_request_copy_only() {
             .content
             .contains("images from this tool result were removed")
     );
-    let ConversationItem::ToolResult(canonical_result) = &canonical[1] else {
+    let Some(ConversationItem::ToolResult(canonical_result)) = canonical.get(1) else {
         panic!("expected canonical tool result");
     };
     assert_eq!(canonical_result.images.len(), 1);
@@ -5304,11 +5427,12 @@ async fn prefix_stable_after_tool_result_pruning() {
 
     let body1 = serialize_via_public_api(&req1);
     let body2 = serialize_via_public_api(&req2);
-    let input1 = body1["input"].as_array().unwrap();
-    let input2 = body2["input"].as_array().unwrap();
+    let input1 = body1.get("input").and_then(|v| v.as_array()).unwrap();
+    let input2 = body2.get("input").and_then(|v| v.as_array()).unwrap();
 
     assert_eq!(
-        input1[0], input2[0],
+        input1.first(),
+        input2.first(),
         "system prompt must be stable after pruning"
     );
     assert!(
@@ -5332,7 +5456,7 @@ async fn prefix_stable_after_tool_result_pruning() {
     let users2 = extract_user_texts(input2);
     let mut idx2 = 0;
     for u1 in &users1 {
-        while idx2 < users2.len() && &users2[idx2] != u1 {
+        while users2.get(idx2).is_some_and(|x| x != u1) {
             idx2 += 1;
         }
         assert!(
@@ -5367,11 +5491,12 @@ async fn prefix_stable_with_backend_tool_calls() {
         .push_tool_result(ConversationItem::BackendToolCall(BackendToolCallItem {
             kind: BackendToolKind::WebSearch(rs::WebSearchToolCall {
                 id: "ws_capybara".to_string(),
-                status: rs::WebSearchToolCallStatus::Completed,
-                action: rs::WebSearchToolCallAction::Search(rs::WebSearchActionSearch {
-                    query: "capybara facts".to_string(),
+                status: rs::WebSearchCallStatus::Completed,
+                action: Some(rs::WebSearchToolCallAction::Search(rs::WebSearchActionSearch {
+                    query: Some("capybara facts".to_string()),
+                    queries: None,
                     sources: Some(vec![]),
-                }),
+                })),
             }),
         }));
     h.handle
@@ -5441,8 +5566,8 @@ async fn prefix_stable_after_session_resume() {
 
     let body2 = serialize_via_public_api(&req2);
     let body3 = serialize_via_public_api(&req3);
-    let input2 = body2["input"].as_array().unwrap();
-    let input3 = body3["input"].as_array().unwrap();
+    let input2 = body2.get("input").and_then(|v| v.as_array()).unwrap();
+    let input3 = body3.get("input").and_then(|v| v.as_array()).unwrap();
     assert_eq!(
         input2, input3,
         "restored snapshot must produce identical request items"
@@ -5466,6 +5591,7 @@ async fn repair_history_command_strips_orphan_and_persists() {
         // ← assistant owning call_LOST is missing (skipped corrupt line)
         ConversationItem::tool_result("call_LOST", "orphaned"),
         ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
             id: "call_OK".into(),
             name: "read_file".to_string(),
             arguments: "{}".into(),
@@ -5741,6 +5867,6470 @@ async fn mgw_f5_actor_default_keeps_tool_control_keys_absent() {
             assert!(
                 none_cc,
                 "default config ⇒ tools[{i}].cache_control None: {json:#}"
+            );
+        }
+    }
+}
+
+// ---------- apex-waj.21: the discovery pair through actor history mutations ----------
+//
+// A-26 (RULING-apex-waj-18): `tool_search_output` is the only record of the tool set
+// the provider loaded, so no actor-side rewrite — persist, strip, project, rewind —
+// may lose or split it. M-D17 covers the rewind snap; the rest pin the keeps.
+
+/// The pair the provider authored: completed client call, completed namespaced
+/// output, one join key. The shapes are the captures'; the join key is set here
+/// because the captures split the pair across files.
+const DISCOVERY_TEST_KEY: &str = "call_AOphypzlL1KKckJugyBS2PYn";
+
+fn discovery_item(raw: serde_json::Value) -> ConversationItem {
+    ConversationItem::Discovery {
+        item: xai_grok_sampling_types::conversation::tool_search::ToolSearchItem::from_wire(raw)
+            .expect("fixture is a tool_search item"),
+    }
+}
+
+fn discovery_call_item() -> ConversationItem {
+    discovery_item(serde_json::json!({
+        "type": "tool_search_call",
+        "id": "tsc_02005a6c7856d15c016ab6aa70e9208194bc939a9b4707c556",
+        "call_id": DISCOVERY_TEST_KEY,
+        "status": "completed",
+        "execution": "client",
+        "arguments": { "query": "crm order management", "limit": 8 }
+    }))
+}
+
+fn discovery_output_item() -> ConversationItem {
+    discovery_item(serde_json::json!({
+        "type": "tool_search_output",
+        "id": "tso_01a0d978-6771-7420-8b21-567a1f96b61c",
+        "call_id": DISCOVERY_TEST_KEY,
+        "status": "completed",
+        "execution": "client",
+        "tools": [{
+            "type": "namespace",
+            "name": "mcp__ratchet_fixture",
+            "tools": [{ "type": "function", "name": "crm_fixture_tool_00" }]
+        }]
+    }))
+}
+
+fn discovery_half_count(items: &[ConversationItem]) -> usize {
+    items.iter().filter(|item| item.discovery().is_some()).count()
+}
+
+/// M-D17a: a turn's discovery siblings reach persistence through the same append seam
+/// the shell uses for backend tool items, in authoring order, so a resumed session
+/// reloads the pair rather than starting a search the provider already answered.
+#[tokio::test]
+async fn push_model_output_persists_both_halves_of_a_discovery_pair() {
+    let mut h = TestHarness::new();
+    h.handle.push_user_message(ConversationItem::user("find the crm tools"));
+    h.handle.push_model_output(discovery_call_item());
+    h.handle.push_model_output(discovery_output_item());
+
+    let conv = h.handle.get_conversation().await;
+    assert_eq!(discovery_half_count(&conv), 2, "both halves are stored");
+    let keys: Vec<Option<&str>> = conv
+        .iter()
+        .filter_map(|item| item.discovery())
+        .map(|item| item.call_id())
+        .collect();
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[0], keys[1], "the stored pair still shares its call_id");
+
+    let records = h.drain_persistence();
+    assert_eq!(
+        records
+            .iter()
+            .filter(|record| matches!(record, PersistenceRecord::Message(_)))
+            .count(),
+        3,
+        "user + call + output each append one line; a dropped sibling is the A-26 loss"
+    );
+}
+
+/// M-D17b: the model-bound strip keeps the pair. The strip drops the provider's
+/// model-bound CONTINUATION state (reasoning, backend tool calls); a discovery pair is
+/// provider-side loaded-tool state and is not in its set, so the rewrite must not even
+/// fire (a needless backup-gated full-history write is itself a regression).
+#[tokio::test]
+async fn strip_model_bound_history_keeps_a_discovery_pair_and_writes_nothing() {
+    let mut h = TestHarness::with_conversation(vec![
+        ConversationItem::user("q"),
+        discovery_call_item(),
+        discovery_output_item(),
+        ConversationItem::assistant("a"),
+    ]);
+    let outcome = h.handle.strip_model_bound_history().await;
+    assert_eq!(
+        outcome,
+        crate::StripOutcome::NoMatch,
+        "a discovery pair is not model-bound state; stripping it would be the A-26 drop"
+    );
+    let conv = h.handle.get_conversation().await;
+    assert_eq!(discovery_half_count(&conv), 2);
+    assert!(
+        h.drain_persistence().is_empty(),
+        "changed == 0 must not rewrite the stored history"
+    );
+}
+
+/// The switch-time projection must report zero changes for a history whose only
+/// non-portable content is a discovery pair. A spurious non-zero would rewrite the
+/// whole stored conversation (and its backup) on every model switch.
+#[tokio::test]
+async fn project_switch_history_reports_no_change_for_a_discovery_pair_only_history() {
+    let mut h = TestHarness::with_conversation(vec![
+        ConversationItem::user("q"),
+        discovery_call_item(),
+        discovery_output_item(),
+        ConversationItem::assistant("a"),
+    ]);
+    let outcome = h
+        .handle
+        .project_switch_history("gpt-5.5", None, &az_strict_responses_route())
+        .await;
+    assert_eq!(
+        outcome,
+        crate::StripOutcome::NoMatch,
+        "AzStrict projection has no rule for a discovery pair; touching one is A-26"
+    );
+    let conv = h.handle.get_conversation().await;
+    assert_eq!(discovery_half_count(&conv), 2, "both halves ride the switch verbatim");
+    let raws: Vec<&serde_json::Value> = conv
+        .iter()
+        .filter_map(|item| item.discovery())
+        .map(|item| item.raw())
+        .collect();
+    assert_eq!(
+        raws,
+        vec![discovery_call_item().discovery().unwrap().raw(), discovery_output_item().discovery().unwrap().raw()],
+        "the provider bytes are the ones that went in"
+    );
+    assert!(h.drain_persistence().is_empty(), "no change means no rewrite");
+}
+
+/// The route for the switch-projection test whose subject is the shipped AzStrict arms:
+/// a `/v1/responses` row on an AZ-strict boundary, admission closed. Built through
+/// [`TargetRoute::new`] because that is the only construction path (SPEC-W2 PA-4); named
+/// rather than inline so the boundary it pins is readable at the call site.
+fn az_strict_responses_route() -> TargetRoute {
+    TargetRoute::new(
+        xai_grok_sampling_types::ApiBackend::Responses,
+        Boundary::AzStrict,
+        xai_grok_sampling_types::SearchAdmission {
+            supports_search_tool: false,
+            has_searchable_tools: false,
+        },
+    )
+}
+
+/// apex-waj.35 (SPEC-W2 T-1, with T-3 folded in): the switch projection takes the ROUTE,
+/// not the slug. `mutations.rs` used to call `model_boundary_class(target_model)` itself;
+/// with the tuple threaded from the target row it must read `route.boundary()`, so a route
+/// that disagrees with the slug is answered by the route.
+///
+/// `glm-5.2` is deliberately a VL-lenient slug — that class drops nothing here — so a
+/// mutation site still keying on the slug reports `NoMatch` and this test fails. The Vertex
+/// arm is the observable: a non-carrier backend call is pair-atomically removed on a Vertex
+/// target and on no other. It stands in for T-1's stated observable ("sees D3 instead of
+/// D2") because the tier arms are apex-waj.2's, not this bead's — the boundary is the one
+/// axis of the tuple the projector consumes at this head.
+///
+/// Building `SearchAdmission` and `TargetRoute` from this crate is the T-3 proof: PA-3's
+/// widening is three changes (the type, the fields plus `admitted()`, and a construction
+/// path), and a half-done one does not even warn here.
+#[tokio::test]
+async fn route_tuple_reaches_the_projector_from_the_actor() {
+    let web_search: xai_grok_sampling_types::rs::WebSearchToolCall =
+        serde_json::from_value(serde_json::json!({
+            "action": {"type": "search", "query": "vertex-only drop"},
+            "id": "fc_route_tuple",
+            "status": "completed"
+        }))
+        .expect("valid web search fixture");
+    let h = TestHarness::with_conversation(vec![
+        ConversationItem::user("q1"),
+        ConversationItem::BackendToolCall(xai_grok_sampling_types::BackendToolCallItem {
+            kind: xai_grok_sampling_types::BackendToolKind::WebSearch(web_search),
+        }),
+        ConversationItem::assistant("a1"),
+    ]);
+    let admission = xai_grok_sampling_types::SearchAdmission {
+        supports_search_tool: true,
+        has_searchable_tools: true,
+    };
+    assert!(
+        admission.admitted(),
+        "admitted() is reachable and is the conjunction of both signals"
+    );
+    let route = TargetRoute::new(
+        xai_grok_sampling_types::ApiBackend::Responses,
+        Boundary::Vertex,
+        admission,
+    );
+    assert_eq!(
+        route.boundary(),
+        Boundary::Vertex,
+        "the tuple carries the boundary it was built with"
+    );
+
+    let outcome = h
+        .handle
+        .project_switch_history("glm-5.2", None, &route)
+        .await;
+    assert!(
+        matches!(outcome, crate::StripOutcome::Applied { .. }),
+        "a Vertex ROUTE must drive the Vertex arms even though the slug class is VL-lenient: {outcome:?}"
+    );
+    let conv = h.handle.get_conversation().await;
+    assert!(
+        !conv
+            .iter()
+            .any(|item| matches!(item, ConversationItem::BackendToolCall(_))),
+        "the non-carrier backend call goes with the Vertex target: {conv:?}"
+    );
+    assert_eq!(
+        conv.len(),
+        2,
+        "only the portable user + assistant items remain"
+    );
+}
+
+/// M-D17a2: a rewind to a turn boundary keeps the pair. `truncate_to_prompt_index`
+/// cuts at the NEXT `User` item, so a turn that was answered keeps everything the
+/// provider answered with — dropping the pair here would be the A-26 strip wearing a
+/// rewind's clothes.
+#[tokio::test]
+async fn rewind_to_a_turn_boundary_keeps_a_discovery_pair_intact() {
+    let h = TestHarness::new();
+    h.handle.push_user_message(ConversationItem::user("q1"));
+    h.handle.increment_prompt_index();
+    h.handle.push_model_output(discovery_call_item());
+    h.handle.push_model_output(discovery_output_item());
+    h.handle.push_assistant_response(ConversationItem::assistant("a1"));
+    h.handle.push_user_message(ConversationItem::user("q2"));
+    h.handle.increment_prompt_index();
+    assert_eq!(h.handle.get_prompt_index().await, 2, "two prompts cached");
+
+    h.handle.truncate_to_prompt_index(1).await;
+    let conv = h.handle.get_conversation().await;
+    assert_eq!(
+        discovery_half_count(&conv),
+        2,
+        "the kept turn loses neither half, got {conv:?}"
+    );
+    let halves: Vec<&str> = conv
+        .iter()
+        .filter_map(|item| item.discovery())
+        .map(|t| t.kind().item_type())
+        .collect();
+    assert_eq!(
+        halves,
+        vec!["tool_search_call", "tool_search_output"],
+        "call still precedes its output in the stored order"
+    );
+    assert!(
+        conv.iter()
+            .any(|item| item.text_content().contains("crm order management")),
+        "the kept pair keeps its model-visible trace"
+    );
+}
+
+/// M-D17b2: when a cut genuinely does fall INSIDE a pair — here a `User` item that
+/// landed between a call and its output — the pair-atomic snap must move the cut
+/// DOWN to the group's first item and drop BOTH halves. Persisting `[call]` is the
+/// strict-backend 400 shape; persisting `[output]` alone references a call the
+/// provider never saw.
+#[tokio::test]
+async fn rewind_snaps_a_cut_that_would_land_inside_a_discovery_pair() {
+    // Synthetic interleaving on purpose: it is the only history shape that puts a
+    // User boundary between the halves, which is what the snap exists to catch. The
+    // index arithmetic itself is witnessed in
+    // `snap_index_over_discovery_pairs_never_splits_a_group`.
+    let h = TestHarness::with_conversation(vec![
+        ConversationItem::user("q1"),
+        discovery_call_item(),
+        ConversationItem::user("q2"),
+        discovery_output_item(),
+        ConversationItem::assistant("a1"),
+    ]);
+    h.handle.increment_prompt_index();
+    h.handle.increment_prompt_index();
+    assert_eq!(h.handle.get_prompt_index().await, 2, "two prompts cached");
+
+    h.handle.truncate_to_prompt_index(1).await;
+    let conv = h.handle.get_conversation().await;
+    assert_eq!(
+        discovery_half_count(&conv),
+        0,
+        "the cut sat between the halves; the snap must drop both, got {conv:?}"
+    );
+    assert_eq!(
+        conv.len(),
+        1,
+        "the snap dropped back to the call, so the whole pair is gone, got {conv:?}"
+    );
+    assert!(
+        !conv
+            .iter()
+            .any(|item| item.text_content().contains("crm order management")),
+        "the pair's trace is gone too, not just the typed items"
+    );
+}
+
+/// The operator-visible count: a desync that lost one half of a pair has to be
+/// diagnosable from `/session-info`, so each half is counted.
+#[tokio::test]
+async fn get_conversation_counts_reports_discovery_halves() {
+    let h = TestHarness::with_conversation(vec![
+        ConversationItem::user("q"),
+        discovery_call_item(),
+        discovery_output_item(),
+        ConversationItem::assistant("a"),
+    ]);
+    let counts = h.handle.get_conversation_counts().await;
+    assert_eq!(counts.discovery, 2, "each half counts once");
+    assert_eq!(counts.total, 4);
+}
+
+/// The pair is transparent to the dangling-call repair pass: a `tool_search_output`
+/// is not an unanswered client tool call, so repairing must not synthesise a
+/// `ToolResult` for it or treat the assistant behind it as unfinished.
+#[tokio::test]
+async fn repair_history_does_not_answer_a_discovery_pair_with_a_synthetic_result() {
+    let h = TestHarness::with_conversation(vec![
+        ConversationItem::user("q"),
+        ConversationItem::assistant_tool_calls(vec![xai_grok_sampling_types::ToolCall {
+            namespace: None,
+            id: "call_1".into(),
+            name: "search".to_string(),
+            arguments: "{}".into(),
+        }]),
+        discovery_call_item(),
+        discovery_output_item(),
+        ConversationItem::tool_result("call_1", "hits"),
+    ]);
+    let report = h
+        .handle
+        .repair_history(true, None)
+        .await
+        .expect("actor alive")
+        .expect("no turn in flight");
+    assert_eq!(
+        report.synthetic_results_inserted, 0,
+        "the discovery pair must not break the assistant→results walk: {report:?}"
+    );
+    assert!(
+        report.stripped_tool_result_ids.is_empty(),
+        "nor make a paired result look displaced: {report:?}"
+    );
+    let _ = h.handle.get_conversation().await;
+}
+
+/// W21R1-10: the salvage join treats a provider-executed tool search as a real step
+/// boundary, exactly as it treats a hosted backend tool call — text before the search
+/// belongs to an earlier step, not to the trailing report.
+#[tokio::test]
+async fn get_trailing_assistant_report_stops_at_a_discovery_step_boundary() {
+    let h = TestHarness::new();
+    h.handle.push_user_message(ConversationItem::user("q"));
+    h.handle
+        .push_assistant_response(ConversationItem::assistant("seg1"));
+    h.handle.push_model_output(discovery_call_item());
+    h.handle.push_model_output(discovery_output_item());
+    h.handle
+        .push_user_message(ConversationItem::length_continue_reminder("continue"));
+    h.handle
+        .push_assistant_response(ConversationItem::assistant("seg2"));
+
+    assert_eq!(
+        h.handle.get_trailing_assistant_report().await.as_deref(),
+        Some("seg2"),
+        "the report stops at the search instead of joining across a step boundary"
+    );
+}
+
+/// The other side of the same seek: a pair committed AFTER the last assistant text is
+/// mid-turn noise, not a boundary and not a turn end — the backwards seek walks past it
+/// to find the turn's last assistant text.
+#[tokio::test]
+async fn get_trailing_assistant_report_seeks_past_a_trailing_discovery_pair() {
+    let h = TestHarness::new();
+    h.handle.push_user_message(ConversationItem::user("q"));
+    h.handle
+        .push_assistant_response(ConversationItem::assistant("the report"));
+    h.handle.push_model_output(discovery_call_item());
+    h.handle.push_model_output(discovery_output_item());
+
+    assert_eq!(
+        h.handle.get_trailing_assistant_report().await.as_deref(),
+        Some("the report"),
+        "a trailing pair neither hides the report nor truncates the walk"
+    );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// apex-waj.35 requirement 4 — the row admission persists at the switch and rides
+// every later request. These two tests are the `xai-chat-state` half of the fix:
+// `ConversationRequest::search_admission` has exactly two production writers — this
+// producer (`actor/request_builder.rs:88`) and `xai-grok-shell`'s cache-aligned aux door
+// (`acp_session_impl/side_call.rs:139`) — so if the producer here is wrong the
+// declaration never reaches the wire no matter what the sampler's three call sites do.
+// ─────────────────────────────────────────────────────────────────────────────
+
+fn one_tool(name: &str) -> Vec<xai_grok_sampling_types::ToolSpec> {
+    vec![xai_grok_sampling_types::ToolSpec {
+        name: name.to_owned(),
+        description: Some("a tool".to_owned()),
+        parameters: serde_json::json!({"type": "object"}),
+        exposure: xai_grok_sampling_types::ToolExposure::default(),
+    }]
+}
+
+/// The request the turn would actually send: one declared tool, no memory reminder.
+async fn build_turn_request(h: &TestHarness) -> xai_grok_sampling_types::ConversationRequest {
+    h.handle
+        .build_request(
+            one_tool("read_file"),
+            /* memory_reminder */ None,
+            /* persist_memory_reminder */ false,
+            /* trace */ None,
+            "c".into(),
+            "r".into(),
+        )
+        .await
+        .expect("actor answers BuildConversationRequest")
+}
+
+/// The request a TOOL-LESS call would send: no declared tool, no memory reminder, no trace.
+/// The labels are AGENTS §7 and mirror `build_turn_request` above; the callee is `build_request`
+/// (`handle.rs:453`), whose labelled params are `memory_reminder`, `persist_memory_reminder`
+/// and `trace`.
+async fn build_tool_less_request(h: &TestHarness) -> xai_grok_sampling_types::ConversationRequest {
+    h.handle
+        .build_request(
+            vec![],
+            /* memory_reminder */ None,
+            /* persist_memory_reminder */ false,
+            /* trace */ None,
+            "c".into(),
+            "r".into(),
+        )
+        .await
+        .expect("actor answers BuildConversationRequest")
+}
+
+/// A sampling config for one row, i.e. what the actor is spawned holding at boot. The operator
+/// has left this row's `supports_search_tool` flag off.
+fn row_config(model: &str) -> SamplingConfig {
+    let mut config = test_config();
+    config.model = model.to_owned();
+    config
+}
+
+/// The same row with the operator's flag on: the config `xai-grok-shell`'s
+/// `acp_session_impl/spawn.rs::chat_state_sampling_config` builds when the catalog row carries
+/// the flag, and the one `handle_set_session_model` installs when the session switches onto it
+/// (bead apex-waj.35).
+fn flagged_row_config(model: &str) -> SamplingConfig {
+    SamplingConfig {
+        supports_search_tool: true,
+        ..row_config(model)
+    }
+}
+
+/// The declaration channel the sampler would splice for THIS request, as serialized
+/// bytes — serde_json's object compare is order-blind, so byte equality is the
+/// assertion that survives an inserted or re-keyed entry. Only non-trivial over a
+/// populated hosted surface, so pair it with [`with_hosted_tools`]; the serialized BODY
+/// is owned one altitude up, by `xai-grok-sampler`'s
+/// `client::tests::unadmitted_route_sends_the_same_bytes_as_the_admission_less_call`
+/// and `xai-grok-sampling-types`'s
+/// `conversation::responses_tests::unadmitted_route_entries_stay_byte_identical`.
+fn declaration_channel(request: &xai_grok_sampling_types::ConversationRequest) -> String {
+    serde_json::to_string(&xai_grok_sampling_types::extra_tool_entries_for_route(
+        &request.hosted_tools,
+        request.search_admission,
+    ))
+    .expect("entries serialize")
+}
+
+/// The channel the pre-item producer (`extra_tool_entries`) emits for the same
+/// request — the byte-identical form every non-admitted route must keep.
+fn pre_item_channel(request: &xai_grok_sampling_types::ConversationRequest) -> String {
+    serde_json::to_string(&xai_grok_sampling_types::extra_tool_entries(
+        &request.hosted_tools,
+    ))
+    .expect("entries serialize")
+}
+
+/// Give an actor-built request the hosted surface a row with `web_search`/`x_search` seeded
+/// would carry, so comparing [`declaration_channel`] against [`pre_item_channel`] over it is a
+/// real channel rather than `[] == []`.
+///
+/// `build_conversation_request` always assembles `hosted_tools: vec![]` — it is that struct
+/// field's only PRODUCTION writer in this crate (`request_builder.rs:95`) — so a byte-identity
+/// assertion straight off the actor's request compares empty arrays and cannot see a declaration
+/// among hosted entries. Same surface the producer-level pin uses
+/// (`responses_tests::unadmitted_route_entries_stay_byte_identical`), so the two altitudes are
+/// comparing the same bytes. The admission under test still comes from the actor, unchanged.
+fn with_hosted_tools(request: &mut xai_grok_sampling_types::ConversationRequest) {
+    request.hosted_tools = vec![
+        xai_grok_sampling_types::HostedTool::WebSearch { options: None },
+        xai_grok_sampling_types::HostedTool::XSearch { options: None },
+    ];
+}
+
+/// The producer's three states: a row the operator left off, an admitted row with a non-empty
+/// declared surface, and the same row after the surface went empty. The row half comes from the
+/// config that names the row; the surface half is recomputed per request (ruling D1).
+#[tokio::test]
+async fn build_request_carries_the_row_flag_over_its_own_tool_surface() {
+    let h = TestHarness::with_conversation(vec![ConversationItem::user("q")]);
+
+    let request = build_turn_request(&h).await;
+    assert_eq!(
+        request.search_admission,
+        Some(xai_grok_sampling_types::SearchAdmission {
+            supports_search_tool: false,
+            has_searchable_tools: true,
+        }),
+        "an unflagged row still reports the surface it declares, and `admitted()` is what keeps \
+         it off the wire"
+    );
+    assert!(
+        !request.search_admission.is_some_and(|a| a.admitted()),
+        "the flag is off, so this request rides the un-admitted route"
+    );
+
+    h.handle
+        .update_sampling_config(flagged_row_config("gpt-5.6-sol"));
+
+    let request = build_turn_request(&h).await;
+    assert_eq!(
+        request.search_admission,
+        Some(xai_grok_sampling_types::SearchAdmission {
+            supports_search_tool: true,
+            has_searchable_tools: true,
+        }),
+        "an admitted row plus a declared tool must put an admitted admission on the request"
+    );
+    assert!(
+        request.search_admission.is_some_and(|a| a.admitted()),
+        "and the request must therefore be admitted"
+    );
+
+    let request = build_tool_less_request(&h).await;
+    assert_eq!(
+        request.search_admission,
+        Some(xai_grok_sampling_types::SearchAdmission {
+            supports_search_tool: true,
+            has_searchable_tools: false,
+        }),
+        "the surface half is this request's own: declaring nothing closes the gate even though \
+         the row's flag is still on"
+    );
+}
+
+/// The asymmetry that proves WHICH half moves. The row flag is constant across the two requests
+/// and only the declared surface changes: a producer that folded the pair once and cached it
+/// fails the second assertion, and one that derived the row half from the surface fails the third.
+#[tokio::test]
+async fn build_request_recomputes_the_surface_half_per_request() {
+    let h = TestHarness::with_conversation(vec![ConversationItem::user("q")]);
+    h.handle
+        .update_sampling_config(flagged_row_config("gpt-5.6-sol"));
+
+    let with_tools = build_turn_request(&h).await;
+    assert!(
+        with_tools
+            .search_admission
+            .is_some_and(|a| a.has_searchable_tools),
+        "an MCP connect after the row was installed must not leave the request on a stale \
+        empty surface"
+    );
+
+    let without_tools = build_tool_less_request(&h).await;
+    assert!(
+        !without_tools.search_admission.is_some_and(|a| a.admitted()),
+        "and an empty declared surface must close the gate on its own"
+    );
+
+    assert_eq!(
+        with_tools.search_admission.map(|a| a.supports_search_tool),
+        without_tools
+            .search_admission
+            .map(|a| a.supports_search_tool),
+        "the row half is the config's own on both requests"
+    );
+}
+
+/// RANGE.md §1's operator shape, at the actor seam: the session is SPAWNED already holding a
+/// row whose operator flag is on, and nothing else ever happens — no `SetSessionModel`, no
+/// `UpdateSamplingConfig`, no switch projection. The row the actor was spawned holding IS the
+/// row the first request goes to (`actor/request_builder.rs` stamps `model` from
+/// `state.sampling_config`), so that config's own flag must already be in force at boot.
+/// Ruling D5 pins the `execution` value on the same entry, because `server` paired with the
+/// description/parameters this producer always emits 400s `gpt-5.6-sol`.
+#[tokio::test]
+async fn the_row_flag_on_the_boot_config_admits_the_first_request() {
+    let h = TestHarness::with_config(
+        vec![ConversationItem::user("q")],
+        flagged_row_config("gpt-5.6-sol"),
+    );
+
+    let request = build_turn_request(&h).await;
+    assert!(
+        request.search_admission.is_some_and(|a| a.admitted()),
+        "a session that boots on an admitting row must be admitted on its very first request: \
+         {:?}",
+        request.search_admission
+    );
+    let entries = xai_grok_sampling_types::extra_tool_entries_for_route(
+        &request.hosted_tools,
+        request.search_admission,
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .map(|e| e["type"].as_str().unwrap_or_default())
+            .collect::<Vec<_>>(),
+        ["tool_search"],
+        "so the first request of the session carries the declaration"
+    );
+    assert_eq!(
+        entries[0]["execution"],
+        serde_json::json!("client"),
+        "ruling D5: `server` paired with the description/parameters this producer always emits \
+         400s the strict row: {:?}",
+        entries[0]
+    );
+}
+
+/// A session that boots onto a row whose flag is off stays on the un-admitted route, and an
+/// explicit off must be indistinguishable on the wire from the feature not existing at all.
+#[tokio::test]
+async fn a_boot_config_that_declines_the_declaration_stays_unadmitted() {
+    let h = TestHarness::with_config(vec![ConversationItem::user("q")], row_config("grok-4"));
+
+    let mut request = build_turn_request(&h).await;
+    with_hosted_tools(&mut request);
+    assert_eq!(
+        request.search_admission.map(|a| a.admitted()),
+        Some(false),
+        "the row declines, so the declared surface cannot open the gate on its own"
+    );
+    assert_eq!(
+        declaration_channel(&request),
+        pre_item_channel(&request),
+        "and the channel is the pre-item channel, byte for byte, hosted entries included"
+    );
+}
+
+/// Hazard (b): a RESUME of the same session. Bring-up rebuilds the actor from the restored
+/// transcript plus the resolved row — the same `ChatState::new` path (`actor/state.rs:221`) a
+/// new session takes — and the resume-time refresh in `xai-grok-shell`'s
+/// `acp_session_impl/session_setup.rs:389` clones the config (`:496`) and re-sends it with only
+/// the caps changed (`:505`, `:516`, installed at `:519-521`), so the row flag rides untouched. The
+/// declaration must survive the refresh without any second message.
+#[tokio::test]
+async fn resuming_onto_an_admitting_row_keeps_the_declaration() {
+    const ADMITTING_ROW: &str = "gpt-5.6-sol";
+    let restored = vec![
+        ConversationItem::system("restored system"),
+        ConversationItem::user("a turn from before the restart"),
+        ConversationItem::assistant("and its reply"),
+    ];
+    let h = TestHarness::with_config(restored, flagged_row_config(ADMITTING_ROW));
+
+    let mut first = build_turn_request(&h).await;
+    with_hosted_tools(&mut first);
+    assert!(
+        declaration_channel(&first).contains("tool_search"),
+        "stage 1: the resumed transcript is admitted straight away"
+    );
+
+    let refreshed = xai_grok_sampling_types::SamplingConfig {
+        context_window: NonZeroU64::new(256_000).expect("test window"),
+        ..flagged_row_config(ADMITTING_ROW)
+    };
+    h.handle.update_sampling_config(refreshed);
+
+    let mut request = build_turn_request(&h).await;
+    with_hosted_tools(&mut request);
+    assert_eq!(
+        request.search_admission,
+        Some(xai_grok_sampling_types::SearchAdmission {
+            supports_search_tool: true,
+            has_searchable_tools: true,
+        }),
+        "a refresh that leaves the row in place must not cost the session its declaration"
+    );
+    assert!(declaration_channel(&request).contains("tool_search"));
+}
+
+/// The third writer of the installed config, and the only one that can move the row BACKWARD:
+/// `ChatStateActor::restore_snapshot` (`actor/mutations.rs:707`) replaces `sampling_config`
+/// wholesale (`:713`) on a rewind to a snapshot taken before a switch. Reached through the
+/// handle's own snapshot/restore pair (`handle.rs:595` / `handle.rs:382`), because a rewind is
+/// a command, not a field write.
+#[tokio::test]
+async fn restoring_a_snapshot_whose_row_admits_re_admits_the_declaration() {
+    let h = TestHarness::with_config(vec![ConversationItem::user("q")], row_config("grok-4.5"));
+    let unadmitted = build_turn_request(&h).await;
+    assert!(
+        !unadmitted.search_admission.is_some_and(|a| a.admitted()),
+        "stage 1: the session starts on a row whose flag is off"
+    );
+
+    let mut snapshot = h
+        .handle
+        .snapshot()
+        .await
+        .expect("the actor answers the Snapshot query");
+    snapshot.sampling_config = flagged_row_config("gpt-5.6-sol");
+    h.handle.restore_snapshot(snapshot);
+
+    let mut request = build_turn_request(&h).await;
+    with_hosted_tools(&mut request);
+    assert_eq!(
+        request.search_admission.map(|a| a.supports_search_tool),
+        Some(true),
+        "the restored row's flag must be the one in force, not the flag the live session had"
+    );
+    assert!(
+        declaration_channel(&request).contains("tool_search"),
+        "so the declaration rides the very next request built off the restored state"
+    );
+}
+
+/// Hazard (e): a TOOL-LESS auxiliary request on an admitting row must emit NO declaration. Nothing
+/// sets a flag to get this answer: `build_conversation_request` computes the surface half from
+/// the tools THIS request declares, so an empty surface closes ruling D1's gate by itself — which
+/// is why no production `SamplingConfig` literal is allowed to hand-set the row flag here. The
+/// tool-less doors in `xai-grok-shell` declare no tools and are correct to stay un-admitted —
+/// eleven of them, and they get there two ways. Ten hand-build the request and leave this field
+/// to `Default`, so they carry `None` rather than a computed denial:
+/// `acp_session_impl/recap.rs:521` and `:666`, `acp_session_impl/laziness.rs:428`,
+/// `session/goal_evaluator.rs:180`, `acp_session_impl/memory_dream.rs:487`/`:605` (no `tools:`
+/// field) and `:854` (`tools: vec![]`), `acp_session_impl/sampler_turn.rs:938`, and the two
+/// `from_items` chains `agent/subagent/mod.rs:1411` (sent at `:1424`) and
+/// `session/image_describe.rs:367` (sent at `:372`) — neither chain calls `.with_tools(..)`,
+/// and `from_items` fills the rest from `Default` (`conversation.rs:2630-2633`). The eleventh,
+/// `acp_session_impl/title_refresh.rs:136`, is the only door a producer computes the answer
+/// for: its `AuxCall` hands `tools: Vec::new()` to `parent_cached_request`
+/// (`acp_session_impl/side_call.rs:108`), which rules it at
+/// `acp_session_impl/side_call.rs:139`. The two routes are wire-identical —
+/// `extra_tool_entries_for_route` denies the declaration to `None` and to an un-admitted pair at
+/// one branch (`xai-grok-sampling-types/src/conversation/responses.rs:878-879`), so this test's ruling
+/// covers all eleven. (`session/compaction.rs:1413` builds a tool-less
+/// `ConversationRequest` too, but only to check item caps locally — it is not a request door.)
+///
+/// The CACHE-ALIGNED doors, which attach the main turn's tool surface instead of none, do not come
+/// through this fn's `Default`: `parent_cached_request` (`acp_session_impl/side_call.rs:108`)
+/// derives the admission over the tools that call declares — pinned shell-side by
+/// `side_call::tests::a_side_call_on_an_admitted_row_carries_the_turns_admission` and its tool-less
+/// sibling, not by this test. Two cache-aligned doors are still open at this revision, and they are
+/// owed as one apex-waj.35 follow-up: the Responses arm of `generate_session_compact`
+/// (`helpers/session_compact.rs:630`, fed from `session/compaction.rs:273` and
+/// `session/helpers/full_replace_compaction.rs:133`) leaves the field to `Default` because the fn is
+/// handed the sampler's `SamplerConfig`, which carries no row flag, so closing it needs the
+/// admission threaded from those callers; and the Codex remote-compaction request
+/// (`session/compaction.rs:1039-1042`, sent at `session/compaction.rs:1051`) attaches `hosted_tools`
+/// and leaves the field to `Default` on a path whose body builder already reads it
+/// (`xai-grok-sampler/src/client.rs:2736`). Until both close, those bodies' `tools` arrays diverge
+/// from the turn's on an admitted row (apex-waj.35, owed).
+#[tokio::test]
+async fn a_tool_less_request_on_an_admitting_row_emits_no_declaration() {
+    let h = TestHarness::with_config(
+        vec![ConversationItem::user("q")],
+        flagged_row_config("gpt-5.6-sol"),
+    );
+
+    let mut request = build_tool_less_request(&h).await;
+    with_hosted_tools(&mut request);
+
+    assert!(
+        !request.search_admission.is_some_and(|a| a.admitted()),
+        "the row admits, but this request declares no tool at all: {:?}",
+        request.search_admission
+    );
+    let channel = declaration_channel(&request);
+    assert!(
+        !channel.contains("tool_search"),
+        "so no declaration may move into the aux prefix: {channel}"
+    );
+    assert_eq!(
+        channel,
+        pre_item_channel(&request),
+        "and the hosted entries themselves must not shift one byte"
+    );
+
+    let mut turn = build_turn_request(&h).await;
+    with_hosted_tools(&mut turn);
+    assert!(
+        declaration_channel(&turn).contains("tool_search"),
+        "anti-vacuity: the same actor on the same row admits a request that DOES declare a tool"
+    );
+}
+
+/// The config that moves the row IS the message that carries its admission, so every
+/// `update_sampling_config` caller gets the right answer with no second publication and no
+/// ordering rule: a same-row refresh keeps the admission, and a config naming a declining row
+/// takes it off again. Inside this actor the flag changes only with the config that carries it; the
+/// live catalog row can still move without such a message (`side_call.rs:131-135`).
+#[tokio::test]
+async fn the_config_that_moves_the_row_carries_its_own_flag() {
+    const ADMITTING_ROW: &str = "gpt-5.6-sol";
+    const DECLINING_ROW: &str = "grok-4";
+    let h = TestHarness::with_config(
+        vec![ConversationItem::user("q")],
+        flagged_row_config(ADMITTING_ROW),
+    );
+    let baseline = build_turn_request(&h).await;
+    assert!(
+        baseline.search_admission.is_some_and(|a| a.admitted()),
+        "stage 0: the booted row admits"
+    );
+
+    // Same row, different non-row settings: the shape of every
+    // `handle_model_metadata_update` / resume-refresh caller. Not a row change, so the
+    // admission survives.
+    let mut same_row = flagged_row_config(ADMITTING_ROW);
+    same_row.context_window = NonZeroU64::new(200_000).expect("test window");
+    h.handle.update_sampling_config(same_row);
+    let request = build_turn_request(&h).await;
+    assert_eq!(
+        request.search_admission.map(|a| a.supports_search_tool),
+        Some(true),
+        "a config update that leaves the row in place must not clear the row's admission"
+    );
+
+    // A declining row, installed with no projection and no publication of any kind.
+    h.handle.update_sampling_config(row_config(DECLINING_ROW));
+    let request = build_turn_request(&h).await;
+    assert_eq!(
+        request.search_admission.map(|a| a.supports_search_tool),
+        Some(false),
+        "the flag now describes the row that is installed, not the one that was here before"
+    );
+    assert!(
+        !request.search_admission.is_some_and(|a| a.admitted()),
+        "and the next request rides the un-admitted route"
+    );
+}
+
+/// Hazard (c): switching from an admitting row to a non-admitting one must take the declaration
+/// off the channel AND leave the serialized channel byte-identical to the pre-item form.
+/// The stage-1 assertion is what makes stage 2 non-vacuous: the same actor, one step
+/// earlier, really was carrying the declaration.
+#[tokio::test]
+async fn switching_to_a_declining_row_takes_the_declaration_off_a_byte_identical_channel() {
+    const ADMITTING_ROW: &str = "gpt-5.6-sol";
+    const DECLINING_ROW: &str = "grok-4";
+    let h = TestHarness::with_config(
+        vec![ConversationItem::user("q")],
+        flagged_row_config(ADMITTING_ROW),
+    );
+    let mut admitted = build_turn_request(&h).await;
+    with_hosted_tools(&mut admitted);
+    assert_eq!(
+        serde_json::from_str::<Vec<serde_json::Value>>(&declaration_channel(&admitted))
+            .expect("channel parses")
+            .iter()
+            .map(|e| e["type"].as_str().unwrap_or_default())
+            .collect::<Vec<_>>(),
+        ["tool_search", "web_search", "x_search"],
+        "stage 1: the admitting row leads the hosted entries with the declaration and displaces \
+         neither of them"
+    );
+
+    h.handle.update_sampling_config(row_config(DECLINING_ROW));
+
+    let mut request = build_turn_request(&h).await;
+    with_hosted_tools(&mut request);
+    assert_eq!(
+        request.search_admission.map(|a| a.admitted()),
+        Some(false),
+        "the declining row's own config says `false`, so the surface cannot open the gate alone"
+    );
+    let channel = declaration_channel(&request);
+    assert!(
+        !channel.contains("tool_search"),
+        "the declaration must be gone from the channel: {channel}"
+    );
+    assert_eq!(
+        channel,
+        pre_item_channel(&request),
+        "and the rest of the channel must not move one byte, hosted entries included"
+    );
+}
+
+/// The other switch door: `project_switch_history` carries a route tuple built from the target
+/// row, and it deliberately does NOT write the row flag (ruling §"O3, run 5" — a second writer
+/// would be a second, independent answer to which row the session is on). So a projection handed
+/// an admitting route must not be able to re-admit a session whose installed config declines:
+/// if that write ever comes back, this reddens.
+#[tokio::test]
+async fn a_switch_projection_cannot_re_admit_a_row_the_installed_config_declines() {
+    const ADMITTING_ROW: &str = "gpt-5.6-sol";
+    const DECLINING_ROW: &str = "grok-4";
+    let h = TestHarness::with_config(
+        vec![ConversationItem::user("q")],
+        flagged_row_config(ADMITTING_ROW),
+    );
+    assert!(
+        declaration_channel(&build_turn_request(&h).await).contains("tool_search"),
+        "stage 1: the admitting row is carrying the declaration"
+    );
+
+    h.handle.update_sampling_config(row_config(DECLINING_ROW));
+    let route = TargetRoute::new(
+        xai_grok_sampling_types::ApiBackend::Responses,
+        Boundary::AzStrict,
+        xai_grok_sampling_types::SearchAdmission {
+            supports_search_tool: true,
+            has_searchable_tools: true,
+        },
+    );
+    h.handle
+        .project_switch_history(DECLINING_ROW, None, &route)
+        .await;
+
+    let mut request = build_turn_request(&h).await;
+    with_hosted_tools(&mut request);
+    assert!(
+        !request.search_admission.is_some_and(|a| a.admitted()),
+        "the installed config is the only writer of the row flag, so an admitting route cannot \
+         override it: {:?}",
+        request.search_admission
+    );
+    assert_eq!(
+        declaration_channel(&request),
+        pre_item_channel(&request),
+        "the channel of a declining row is the pre-item channel, byte for byte, hosted entries \
+         included"
+    );
+}
+
+/// Hazard (d): a row switch taken WHILE a turn is in flight. The shell gates its
+/// switch-time projection on `!turn_in_flight` (`acp_session_impl/model_switch.rs:201`);
+/// admission is not — it rides the config, so the switch moves the row and its flag
+/// together mid-turn, and the previous row's flag has no separate life to leak from.
+/// The in-flight turn capture is the anti-vacuity: this really is the racing shape.
+#[tokio::test]
+async fn a_row_switch_with_a_turn_in_flight_moves_the_admission_with_the_row() {
+    const ADMITTING_ROW: &str = "gpt-5.6-sol";
+    const DECLINING_ROW: &str = "grok-4";
+    let h = TestHarness::with_config(
+        vec![ConversationItem::user("q")],
+        flagged_row_config(ADMITTING_ROW),
+    );
+    assert!(
+        declaration_channel(&build_turn_request(&h).await).contains("tool_search"),
+        "stage 1: the booted row admits"
+    );
+
+    h.handle.begin_turn_capture();
+    h.handle.push_user_message(ConversationItem::user("go"));
+    h.handle.update_sampling_config(row_config(DECLINING_ROW));
+
+    let mut request = build_turn_request(&h).await;
+    with_hosted_tools(&mut request);
+    assert_eq!(
+        request.search_admission.map(|a| a.supports_search_tool),
+        Some(false),
+        "the config that moved the row is the same message that moved its flag, so no admission \
+         from {ADMITTING_ROW} can survive onto {DECLINING_ROW}: {:?}",
+        request.search_admission
+    );
+    assert_eq!(
+        declaration_channel(&request),
+        pre_item_channel(&request),
+        "so the in-flight switch sends exactly the pre-item channel, hosted entries included"
+    );
+
+    assert!(
+        h.handle.take_turn_messages().await.is_some(),
+        "anti-vacuity: a turn really was captured, so this is the in-flight shape"
+    );
+}
+
+fn binding_fixture(
+    model: &str,
+    url: &str,
+    backend: xai_grok_sampling_types::ApiBackend,
+    key: &str,
+) -> crate::RequestTransportBinding {
+    let mut config = test_config();
+    config.model = model.into();
+    config.base_url = url.into();
+    config.api_backend = backend;
+    config
+        .extra_headers
+        .insert("x-test-private".into(), "header-sentinel".into());
+    crate::RequestTransportBinding {
+        config,
+        credentials: crate::Credentials {
+            api_key: Some(key.into()),
+            auth_type: crate::AuthType::ApiKey,
+            alpha_test_key: Some("alpha-sentinel".into()),
+            client_version: Some("fixture-version".into()),
+        },
+    }
+}
+
+#[tokio::test]
+async fn pair_install_and_capture_are_coherent() {
+    use xai_grok_sampling_types::ApiBackend;
+    let a = binding_fixture(
+        "pair-a",
+        "https://a.example/v1",
+        ApiBackend::Responses,
+        "key-a-sentinel",
+    );
+    let b = binding_fixture(
+        "pair-b",
+        "https://b.example/v1",
+        ApiBackend::Messages,
+        "key-b-sentinel",
+    );
+    let h = TestHarness::with_config(vec![], a.config.clone());
+    h.handle.update_credentials(a.credentials.clone());
+    let before = h.handle.capture_transport_binding().await.unwrap();
+    assert_eq!(
+        serde_json::to_value(&before.config).unwrap(),
+        serde_json::to_value(&a.config).unwrap()
+    );
+    assert_eq!(before.credentials, a.credentials);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    *h.handle.pair_install_probe.lock().unwrap() = Some(tx);
+    assert!(
+        h.handle
+            .install_transport_binding(b.clone())
+            .await
+            .is_some()
+    );
+    let observed = rx.await.unwrap();
+    assert_eq!(
+        (
+            observed.config.model,
+            observed.config.base_url,
+            observed.config.api_backend,
+            observed.credentials
+        ),
+        (
+            b.config.model.clone(),
+            b.config.base_url.clone(),
+            b.config.api_backend.clone(),
+            b.credentials.clone()
+        ),
+        "single pair publication must not expose B config with A credentials"
+    );
+    let after = h.handle.capture_transport_binding().await.unwrap();
+    assert_eq!(
+        serde_json::to_value(after.config).unwrap(),
+        serde_json::to_value(b.config).unwrap()
+    );
+    assert_eq!(after.credentials, b.credentials);
+}
+
+#[test]
+fn transport_binding_debug_redacts_secrets() {
+    let binding = binding_fixture(
+        "debug-model",
+        "https://debug.example/v1",
+        xai_grok_sampling_types::ApiBackend::Responses,
+        "key-debug-sentinel",
+    );
+    let rendered = format!("{binding:?}");
+    for sentinel in ["key-debug-sentinel", "alpha-sentinel", "header-sentinel"] {
+        assert!(
+            !rendered.contains(sentinel),
+            "transport binding Debug must omit every credential/header value"
+        );
+    }
+}
+
+#[tokio::test]
+async fn api_key_patch_checks_row_and_complete_credentials() {
+    use xai_grok_sampling_types::ApiBackend;
+    let a = binding_fixture(
+        "patch-a",
+        "https://patch.example/v1",
+        ApiBackend::Responses,
+        "a-key",
+    );
+    let h = TestHarness::with_config(vec![], a.config.clone());
+    h.handle.update_credentials(a.credentials.clone());
+    let installed = h.handle.capture_transport_binding().await.unwrap();
+    for mismatch in 0..7 {
+        let mut expected = installed.clone();
+        match mismatch {
+            0 => expected.config.model = "wrong".into(),
+            1 => expected.config.base_url = "https://wrong.example/v1".into(),
+            2 => expected.config.api_backend = ApiBackend::Messages,
+            3 => expected.credentials.api_key = Some("wrong".into()),
+            4 => expected.credentials.alpha_test_key = None,
+            5 => expected.credentials.client_version = None,
+            6 => expected.credentials.auth_type = crate::AuthType::SessionToken,
+            _ => unreachable!(),
+        }
+        assert!(
+            !h.handle
+                .patch_api_key(expected, Some("new-key".into()))
+                .await
+                .unwrap(),
+            "key patch must refuse each expected row/complete credential mismatch"
+        );
+        assert_eq!(
+            h.handle
+                .capture_transport_binding()
+                .await
+                .unwrap()
+                .credentials,
+            installed.credentials
+        );
+    }
+    assert!(
+        h.handle
+            .patch_api_key(installed.clone(), Some("new-key".into()))
+            .await
+            .unwrap()
+    );
+    let changed = h.handle.capture_transport_binding().await.unwrap();
+    let mut expected = installed.credentials.clone();
+    expected.api_key = Some("new-key".into());
+    assert_eq!(changed.credentials, expected);
+    assert!(h.handle.patch_api_key(changed, None).await.unwrap());
+    assert_eq!(
+        h.handle
+            .capture_transport_binding()
+            .await
+            .unwrap()
+            .credentials
+            .api_key,
+        None
+    );
+    h.handle.install_transport_binding(a.clone()).await.unwrap();
+    let b = binding_fixture(
+        "patch-b",
+        "https://b.example/v1",
+        ApiBackend::Messages,
+        "b-key",
+    );
+    h.handle.install_transport_binding(b).await.unwrap();
+    h.handle.install_transport_binding(a).await.unwrap();
+    assert!(
+        h.handle
+            .patch_api_key(installed, Some("equal-a-valid".into()))
+            .await
+            .unwrap(),
+        "equal-value A to B to A requires no epoch"
+    );
+}
+
+#[tokio::test]
+async fn config_field_patch_preserves_current_pair() {
+    use xai_grok_sampling_types::ApiBackend;
+    let a = binding_fixture(
+        "config-a",
+        "https://a.example/v1",
+        ApiBackend::Responses,
+        "a-key",
+    );
+    let h = TestHarness::with_config(vec![], a.config.clone());
+    h.handle.update_credentials(a.credentials.clone());
+    let b = binding_fixture(
+        "config-b",
+        "https://b.example/v1",
+        ApiBackend::Messages,
+        "b-key",
+    );
+    h.handle.install_transport_binding(b.clone()).await.unwrap();
+    assert!(
+        !h.handle
+            .patch_sampling_fields(
+                a,
+                crate::SamplingFieldPatch {
+                    max_completion_tokens: Some(Some(42)),
+                    ..Default::default()
+                }
+            )
+            .await
+            .unwrap(),
+        "config patch must refuse stale source row"
+    );
+    let mut expected = h.handle.capture_transport_binding().await.unwrap();
+    expected.config.temperature = Some(0.1);
+    let mut current = b.clone();
+    current.config.temperature = Some(0.9);
+    current
+        .config
+        .extra_headers
+        .insert("preserved".into(), "new-value".into());
+    h.handle
+        .install_transport_binding(current.clone())
+        .await
+        .unwrap();
+    assert!(
+        h.handle
+            .patch_sampling_fields(
+                expected,
+                crate::SamplingFieldPatch {
+                    max_completion_tokens: Some(Some(42)),
+                    ..Default::default()
+                }
+            )
+            .await
+            .unwrap()
+    );
+    let after = h.handle.capture_transport_binding().await.unwrap();
+    assert_eq!(after.config.max_completion_tokens, Some(42));
+    assert_eq!(
+        after.config.temperature,
+        Some(0.9),
+        "field patch must preserve unrelated current config fields"
+    );
+    assert_eq!(after.config.extra_headers, current.config.extra_headers);
+    assert_eq!(after.credentials, current.credentials);
+}
+
+#[tokio::test]
+async fn pair_capture_after_snapshot_restore_preserves_both_halves() {
+    use xai_grok_sampling_types::ApiBackend;
+    let a = binding_fixture(
+        "restore-a",
+        "https://restore-a.example/v1",
+        ApiBackend::Responses,
+        "restore-a-key",
+    );
+    let b = binding_fixture(
+        "restore-b",
+        "https://restore-b.example/v1",
+        ApiBackend::Messages,
+        "restore-b-key",
+    );
+    let h = TestHarness::new();
+    h.handle.install_transport_binding(a.clone()).await.unwrap();
+    let snapshot = h.handle.snapshot().await.unwrap();
+    h.handle.install_transport_binding(b).await.unwrap();
+    h.handle.restore_snapshot(snapshot);
+    let restored = h.handle.capture_transport_binding().await.unwrap();
+    assert_eq!(
+        serde_json::to_value(&restored.config).unwrap(),
+        serde_json::to_value(&a.config).unwrap()
+    );
+    assert_eq!(restored.credentials, a.credentials);
+}
+
+fn bound_build_rows() -> (
+    crate::RequestTransportBinding,
+    crate::RequestTransportBinding,
+) {
+    use xai_grok_sampling_types::ApiBackend;
+    let mut a = binding_fixture(
+        "bound-a",
+        "https://bound-a.example/v1",
+        ApiBackend::Messages,
+        "bound-api-key-a",
+    );
+    a.config.supports_search_tool = true;
+    a.config.temperature = Some(0.25);
+    a.config.top_p = Some(0.75);
+    a.config.max_completion_tokens = Some(4096);
+    a.config.cache_ttl = Some("1h".into());
+    let mut b = binding_fixture(
+        "bound-b",
+        "https://bound-b.example/v2",
+        ApiBackend::Responses,
+        "bound-api-key-b",
+    );
+    b.config.temperature = Some(0.5);
+    b.config.max_completion_tokens = Some(8192);
+    b.config.context_window = NonZeroU64::new(256_000).unwrap();
+    b.config
+        .extra_headers
+        .insert("x-test-private".into(), "header-b".into());
+    b.credentials.alpha_test_key = Some("alpha-b".into());
+    b.credentials.client_version = Some("client-b".into());
+    (a, b)
+}
+
+fn bound_build_items() -> Vec<ConversationItem> {
+    let ConversationItem::User(mut user) = ConversationItem::user("bind this image") else {
+        unreachable!();
+    };
+    user.add_image(concat!(
+        "data:image/png;base64,",
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    ));
+    vec![
+        ConversationItem::system("bound system"),
+        ConversationItem::User(user),
+    ]
+}
+
+fn bound_build_specs() -> Vec<xai_grok_sampling_types::ToolSpec> {
+    let mut tools = one_tool("zebra_builtin");
+    tools[0].parameters = serde_json::json!({
+        "type": "object",
+        "properties": {"path": {"type": "string"}},
+        "required": ["path"],
+        "additionalProperties": false
+    });
+    tools.extend(one_tool("alpha_builtin"));
+    tools[1].exposure = xai_grok_sampling_types::ToolExposure::Deferred;
+    tools
+}
+
+fn assert_bound_request_matches_legacy(
+    actual: &xai_grok_sampling_types::ConversationRequest,
+    expected: &xai_grok_sampling_types::ConversationRequest,
+) {
+    // ConversationRequest has no PartialEq/Serialize; its derived Debug includes every field.
+    assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
+    assert_eq!(
+        serde_json::to_vec(&serialize_via_public_api(actual)).unwrap(),
+        serde_json::to_vec(&serialize_via_public_api(expected)).unwrap(),
+    );
+    assert_eq!(declaration_channel(actual), declaration_channel(expected));
+}
+
+#[tokio::test]
+async fn bound_build_captures_request_and_transport_atomically() {
+    let (a, b) = bound_build_rows();
+    let tools = bound_build_specs();
+    let h = TestHarness::with_config(bound_build_items(), a.config.clone());
+    h.handle.install_transport_binding(a.clone()).await.unwrap();
+    let legacy_a = TestHarness::with_config(bound_build_items(), a.config.clone());
+    legacy_a
+        .handle
+        .install_transport_binding(a.clone())
+        .await
+        .unwrap();
+    let expected_a = legacy_a
+        .handle
+        .build_request(
+            tools.clone(),
+            None,
+            false,
+            None,
+            "bound-conv".into(),
+            "bound-req".into(),
+        )
+        .await
+        .unwrap();
+
+    let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+    *h.handle.bound_build_probe.lock().unwrap() = Some((reached_tx, resume_rx));
+    let mut build = Box::pin(h.handle.build_request_with_binding(
+        u8_with_entry(crate::NativeToolCandidates::builtins_only(tools.clone())),
+        None,
+        false,
+        None,
+        "bound-conv".into(),
+        "bound-req".into(),
+    ));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            reached = reached_rx => reached.expect("bound build reached its reply barrier"),
+            _ = &mut build => panic!("bound build bypassed its test-owned reply barrier"),
+        }
+    })
+    .await
+    .expect("bound build reply barrier timed out");
+    h.handle.install_transport_binding(b.clone()).await.unwrap();
+    resume_tx.send(()).unwrap();
+    let (request, binding) = tokio::time::timeout(Duration::from_secs(5), build)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            format!("{request:?}"),
+            serde_json::to_value(&binding.config).unwrap(),
+            binding.credentials
+        ),
+        (
+            format!("{expected_a:?}"),
+            serde_json::to_value(&a.config).unwrap(),
+            a.credentials.clone()
+        ),
+        "bound request and transport must remain A across installation of B"
+    );
+    assert_bound_request_matches_legacy(&request, &expected_a);
+
+    let legacy_b = TestHarness::with_config(bound_build_items(), b.config.clone());
+    legacy_b
+        .handle
+        .install_transport_binding(b.clone())
+        .await
+        .unwrap();
+    let expected_b = legacy_b
+        .handle
+        .build_request(
+            tools.clone(),
+            None,
+            false,
+            None,
+            "bound-conv".into(),
+            "bound-req".into(),
+        )
+        .await
+        .unwrap();
+    let (next, next_binding) = h
+        .handle
+        .build_request_with_binding(
+            u8_with_entry(crate::NativeToolCandidates::builtins_only(tools)),
+            None,
+            false,
+            None,
+            "bound-conv".into(),
+            "bound-req".into(),
+        )
+        .await
+        .unwrap();
+    assert_bound_request_matches_legacy(&next, &expected_b);
+    assert_eq!(
+        (
+            serde_json::to_value(&next_binding.config).unwrap(),
+            next_binding.credentials
+        ),
+        (
+            serde_json::to_value(&b.config).unwrap(),
+            b.credentials.clone()
+        ),
+    );
+    let installed = h.handle.capture_transport_binding().await.unwrap();
+    assert_eq!(
+        (
+            serde_json::to_value(&installed.config).unwrap(),
+            installed.credentials
+        ),
+        (serde_json::to_value(&b.config).unwrap(), b.credentials),
+        "a bound build must not reinstall its older source"
+    );
+}
+
+#[tokio::test]
+async fn bound_build_preserves_legacy_bytes_and_builder_effects() {
+    let (a, b) = bound_build_rows();
+    for row in [a, b] {
+        for tools in [Vec::new(), bound_build_specs()] {
+            for persist_memory_reminder in [false, true] {
+                let mut h = TestHarness::with_config(bound_build_items(), row.config.clone());
+                let mut legacy = TestHarness::with_config(bound_build_items(), row.config.clone());
+                let pending = ConversationItem::assistant_tool_calls(vec![
+                    xai_grok_sampling_types::ToolCall {
+                        namespace: None,
+                        id: "bound-dangling".into(),
+                        name: "zebra_builtin".into(),
+                        arguments: "{}".into(),
+                    },
+                ]);
+                for actor in [&mut h, &mut legacy] {
+                    actor
+                        .handle
+                        .install_transport_binding(row.clone())
+                        .await
+                        .unwrap();
+                    actor.handle.push_assistant_response(pending.clone());
+                    let before = actor.handle.get_conversation().await;
+                    assert!(
+                        !before
+                            .iter()
+                            .any(|item| matches!(item, ConversationItem::ToolResult(_)))
+                    );
+                    assert!(actor.handle.check_auto_compact_needed(85).await.is_none());
+                    actor.drain_events();
+                    actor.drain_persistence();
+                }
+                let reminder = Some("<memory-context>\nbound memory\n</memory-context>".into());
+                let candidates = crate::NativeToolCandidates::builtins_only(tools.clone());
+                assert!(candidates.mcp_membership.is_empty());
+                let (request, binding) = h
+                    .handle
+                    .build_request_with_binding(
+                        u8_with_entry(candidates),
+                        reminder.clone(),
+                        persist_memory_reminder,
+                        None,
+                        "bound-conv".into(),
+                        "bound-req".into(),
+                    )
+                    .await
+                    .unwrap();
+                let expected = legacy
+                    .handle
+                    .build_request(
+                        tools.clone(),
+                        reminder,
+                        persist_memory_reminder,
+                        None,
+                        "bound-conv".into(),
+                        "bound-req".into(),
+                    )
+                    .await
+                    .unwrap();
+                let history = h.handle.get_conversation().await;
+                let legacy_history = legacy.handle.get_conversation().await;
+                let events = h.drain_events();
+                let legacy_events = legacy.drain_events();
+                let image_budget_events: Vec<_> = events
+                    .iter()
+                    .filter(|event| matches!(event, ChatStateEvent::ImageBudget { .. }))
+                    .collect();
+                assert_eq!(
+                    image_budget_events.len(),
+                    1,
+                    "bound builder must emit ImageBudget exactly once"
+                );
+                assert!(matches!(
+                    image_budget_events[0],
+                    ChatStateEvent::ImageBudget {
+                        inline_images: 1,
+                        needs_image_compaction: false,
+                        evicted: 0,
+                        ..
+                    }
+                ));
+                assert_eq!(format!("{events:?}"), format!("{legacy_events:?}"));
+                assert_bound_request_matches_legacy(&request, &expected);
+                assert_eq!(
+                    serde_json::to_value(&request.tools).unwrap(),
+                    serde_json::to_value(&tools).unwrap()
+                );
+                assert_eq!(
+                    (
+                        serde_json::to_value(&binding.config).unwrap(),
+                        binding.credentials
+                    ),
+                    (
+                        serde_json::to_value(&row.config).unwrap(),
+                        row.credentials.clone()
+                    ),
+                );
+                assert_eq!(
+                    serde_json::to_value(&history).unwrap(),
+                    serde_json::to_value(&legacy_history).unwrap()
+                );
+                assert!(history.iter().any(|item| matches!(item,
+                    ConversationItem::ToolResult(result) if result.tool_call_id == "bound-dangling"
+                )));
+                assert_eq!(
+                    history[0].text_content().contains("bound memory"),
+                    persist_memory_reminder
+                );
+                assert!(history.iter().any(|item| matches!(item, ConversationItem::User(user)
+                    if user.content.iter().any(|part| matches!(part, xai_grok_sampling_types::ContentPart::Image { .. }))
+                )));
+                assert_eq!(
+                    format!("{:?}", h.drain_persistence()),
+                    format!("{:?}", legacy.drain_persistence())
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn bound_build_closed_actor_returns_none() {
+    let closed = crate::ChatStateHandle::noop();
+    assert!(
+        closed
+            .build_request_with_binding(
+                u8_with_entry(crate::NativeToolCandidates::builtins_only(
+                    bound_build_specs()
+                )),
+                None,
+                false,
+                None,
+                "closed-conv".into(),
+                "closed-req".into(),
+            )
+            .await
+            .is_none()
+    );
+
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+    let handle = crate::ChatStateHandle::new(cmd_tx);
+    let mut build = Box::pin(handle.build_request_with_binding(
+        u8_with_entry(crate::NativeToolCandidates::builtins_only(Vec::new())),
+        None,
+        false,
+        None,
+        "closed-conv".into(),
+        "closed-req".into(),
+    ));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            command = cmd_rx.recv() => {
+                assert!(matches!(&command, Some(crate::commands::ChatStateCommand::BuildConversationRequestWithBinding { .. })));
+                drop(command);
+            }
+            _ = &mut build => panic!("bound build must wait for the actor's reply"),
+        }
+    }).await.expect("bound command was not queued");
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), build)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+fn bound_candidate_specs() -> (
+    Vec<xai_grok_sampling_types::ToolSpec>,
+    Vec<xai_grok_sampling_types::ToolSpec>,
+) {
+    use xai_grok_sampling_types::{ToolExposure, ToolSpec};
+
+    let mut builtins = bound_build_specs();
+    builtins[0].description = Some("Prepared immediate builtin".into());
+    builtins[1].description = None;
+    builtins[1].parameters = serde_json::json!({
+        "type": "object",
+        "properties": {"enabled": {"type": "boolean", "default": true}},
+        "required": [],
+        "additionalProperties": false,
+    });
+    let mcp = vec![
+        ToolSpec {
+            name: "alpha__lookup".into(),
+            description: Some("Prepared MCP lookup".into()),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+                "additionalProperties": false,
+            }),
+            exposure: ToolExposure::Immediate,
+        },
+        ToolSpec {
+            name: "zeta__fetch".into(),
+            description: Some("Prepared MCP fetch".into()),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {"url": {"type": "string"}, "limit": {"type": "integer"}},
+                "required": ["url"],
+                "additionalProperties": false,
+            }),
+            exposure: ToolExposure::Immediate,
+        },
+    ];
+    (builtins, mcp)
+}
+
+fn bound_candidate_rows() -> Vec<crate::RequestTransportBinding> {
+    use xai_grok_sampling_types::ApiBackend;
+
+    let (messages, other) = bound_build_rows();
+    [
+        (ApiBackend::Messages, true),
+        (ApiBackend::Messages, false),
+        (ApiBackend::Responses, true),
+        (ApiBackend::Responses, false),
+        (ApiBackend::ChatCompletions, true),
+        (ApiBackend::ChatCompletions, false),
+    ]
+    .into_iter()
+    .map(|(api_backend, supports_search_tool)| {
+        let mut row = if api_backend == ApiBackend::Messages {
+            messages.clone()
+        } else {
+            other.clone()
+        };
+        row.config.api_backend = api_backend;
+        row.config.supports_search_tool = supports_search_tool;
+        row
+    })
+    .collect()
+}
+
+fn bound_candidate_payload(
+    builtins: &[xai_grok_sampling_types::ToolSpec],
+    mcp: &[xai_grok_sampling_types::ToolSpec],
+) -> crate::NativeToolCandidates {
+    let mut specs = builtins.to_vec();
+    specs.extend_from_slice(mcp);
+    crate::NativeToolCandidates::with_mcp_membership(
+        specs,
+        mcp.iter().map(|tool| tool.name.clone()).collect(),
+    )
+}
+
+fn bound_candidate_body(
+    request: &xai_grok_sampling_types::ConversationRequest,
+    backend: &xai_grok_sampling_types::ApiBackend,
+) -> serde_json::Value {
+    use xai_grok_sampling_types::{ApiBackend, ChatCompletionRequest};
+
+    match backend {
+        ApiBackend::Messages => serde_json::to_value(
+            xai_grok_sampling_types::conversation::build_messages_request(request),
+        )
+        .unwrap(),
+        ApiBackend::Responses => serialize_via_public_api(request),
+        ApiBackend::ChatCompletions => {
+            serde_json::to_value(ChatCompletionRequest::from(request.clone())).unwrap()
+        }
+        ApiBackend::GenerateContent => serde_json::to_value(
+            xai_grok_sampling_types::conversation::build_generate_content_request(request),
+        )
+        .unwrap(),
+    }
+}
+
+#[test]
+fn bound_candidate_body_supports_gemini_without_search() {
+    use xai_grok_sampling_types::{ApiBackend, ConversationItem, ConversationRequest};
+    let request = ConversationRequest::from_items(vec![ConversationItem::user("hello")])
+        .with_model("gemini-3.8-flash");
+    let body = bound_candidate_body(&request, &ApiBackend::GenerateContent);
+    assert_eq!(body["contents"], serde_json::json!([
+        {"role": "user", "parts": [{"text": "hello"}]}
+    ]));
+    assert!(body.get("tools").is_none());
+}
+
+#[tokio::test]
+async fn bound_build_selects_candidates_on_captured_row() {
+    use xai_grok_sampling_types::{ApiBackend, SearchAdmission, ToolExposure};
+
+    let (messages, other) = bound_build_rows();
+    let (builtins, mcp) = bound_candidate_specs();
+    for preparation in [messages, other] {
+        for current in bound_candidate_rows() {
+            let h = TestHarness::with_config(bound_build_items(), preparation.config.clone());
+            h.handle
+                .install_transport_binding(preparation.clone())
+                .await
+                .unwrap();
+            let candidates = bound_candidate_payload(&builtins, &mcp);
+            h.handle
+                .install_transport_binding(current.clone())
+                .await
+                .unwrap();
+            let mut selected = builtins.clone();
+            if current.config.api_backend == ApiBackend::Messages
+                && current.config.supports_search_tool
+            {
+                selected.extend(mcp.iter().cloned().map(|mut tool| {
+                    tool.exposure = ToolExposure::Deferred;
+                    tool
+                }));
+            }
+            let (request, binding) = h
+                .handle
+                .build_request_with_binding(
+                    u8_with_entry(candidates),
+                    None,
+                    false,
+                    None,
+                    "candidate-conv".into(),
+                    "candidate-req".into(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                (
+                    serde_json::to_value(&request.tools).unwrap(),
+                    request.search_admission,
+                    serde_json::to_value(&binding.config).unwrap(),
+                    binding.credentials,
+                ),
+                (
+                    serde_json::to_value(&selected).unwrap(),
+                    Some(SearchAdmission {
+                        supports_search_tool: current.config.supports_search_tool,
+                        has_searchable_tools: true,
+                    }),
+                    serde_json::to_value(&current.config).unwrap(),
+                    current.credentials.clone(),
+                ),
+                "captured build row owns candidate selection and transport: preparation={:?}, current={:?}",
+                preparation.config.api_backend,
+                current.config.api_backend,
+            );
+            let legacy = TestHarness::with_config(bound_build_items(), current.config.clone());
+            legacy
+                .handle
+                .install_transport_binding(current.clone())
+                .await
+                .unwrap();
+            let expected = legacy
+                .handle
+                .build_request(
+                    selected,
+                    None,
+                    false,
+                    None,
+                    "candidate-conv".into(),
+                    "candidate-req".into(),
+                )
+                .await
+                .unwrap();
+            assert_bound_request_matches_legacy(&request, &expected);
+            assert_eq!(
+                bound_candidate_body(&request, &current.config.api_backend),
+                bound_candidate_body(&expected, &current.config.api_backend),
+                "selected request body must use the current row and preserve prepared builtins",
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn bound_build_keeps_legacy_builtin_admission_and_single_builder() {
+    use xai_grok_sampling_types::{ApiBackend, SearchAdmission};
+
+    let (builtins, mcp) = bound_candidate_specs();
+    for row in bound_candidate_rows().into_iter().filter(|row| {
+        row.config.api_backend != ApiBackend::Messages && row.config.supports_search_tool
+    }) {
+        let h = TestHarness::with_config(bound_build_items(), row.config.clone());
+        h.handle
+            .install_transport_binding(row.clone())
+            .await
+            .unwrap();
+        let (request, binding) = h
+            .handle
+            .build_request_with_binding(
+                u8_with_entry(bound_candidate_payload(&[], &mcp)),
+                None,
+                false,
+                None,
+                "candidate-conv".into(),
+                "candidate-req".into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            request.search_admission,
+            Some(SearchAdmission {
+                supports_search_tool: true,
+                has_searchable_tools: false,
+            }),
+            "admission must use the actual selected tool surface, not the nonempty candidates",
+        );
+        assert!(request.tools.is_empty());
+        assert_eq!(
+            (
+                serde_json::to_value(&binding.config).unwrap(),
+                binding.credentials,
+            ),
+            (
+                serde_json::to_value(&row.config).unwrap(),
+                row.credentials.clone(),
+            ),
+        );
+    }
+
+    for row in bound_candidate_rows() {
+        for tools in [Vec::new(), builtins.clone()] {
+            let mut h = TestHarness::with_config(bound_build_items(), row.config.clone());
+            let mut legacy = TestHarness::with_config(bound_build_items(), row.config.clone());
+            for actor in [&mut h, &mut legacy] {
+                actor
+                    .handle
+                    .install_transport_binding(row.clone())
+                    .await
+                    .unwrap();
+                actor.drain_events();
+                actor.drain_persistence();
+            }
+            let (request, binding) = h
+                .handle
+                .build_request_with_binding(
+                    u8_with_entry(crate::NativeToolCandidates::builtins_only(tools.clone())),
+                    None,
+                    false,
+                    None,
+                    "candidate-conv".into(),
+                    "candidate-req".into(),
+                )
+                .await
+                .unwrap();
+            let expected = legacy
+                .handle
+                .build_request(
+                    tools.clone(),
+                    None,
+                    false,
+                    None,
+                    "candidate-conv".into(),
+                    "candidate-req".into(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                request.search_admission,
+                Some(SearchAdmission {
+                    supports_search_tool: row.config.supports_search_tool,
+                    has_searchable_tools: !tools.is_empty(),
+                }),
+                "builtin admission must remain the isolated legacy baseline",
+            );
+            assert_bound_request_matches_legacy(&request, &expected);
+            assert_eq!(
+                bound_candidate_body(&request, &row.config.api_backend),
+                bound_candidate_body(&expected, &row.config.api_backend),
+            );
+            assert_eq!(
+                (
+                    serde_json::to_value(&binding.config).unwrap(),
+                    binding.credentials,
+                ),
+                (
+                    serde_json::to_value(&row.config).unwrap(),
+                    row.credentials.clone(),
+                ),
+            );
+            let events = h.drain_events();
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(event, ChatStateEvent::ImageBudget { .. }))
+                    .count(),
+                1,
+                "candidate build must invoke the image-budget builder exactly once",
+            );
+            assert_eq!(
+                format!("{events:?}"),
+                format!("{:?}", legacy.drain_events())
+            );
+            assert_eq!(
+                format!("{:?}", h.drain_persistence()),
+                format!("{:?}", legacy.drain_persistence()),
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn persisted_versioned_native_record() {
+    let mut h = TestHarness::new();
+    let raw = serde_json::json!({
+        "type":"server_tool_use","id":"srvtoolu_actor_native","name":"tool_search_tool_regex",
+        "input":{"query":"account"}
+    });
+    let item = xai_grok_sampling_types::tool_search::ToolSearchItem::from_wire(raw).unwrap();
+    let output = ConversationItem::Discovery { item };
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let lease = h
+        .handle
+        .begin_native_capture("mock".into(), "actor-request".into(), 1)
+        .await
+        .unwrap();
+    let captured = NativeAttemptEvidence {
+        attempt: 1, admitted: true, response_started: true,
+        provider_response_id: Some(serde_json::json!("msg_actor_native")), source_stop_reason: Some("end_turn".into()),
+        stream_complete: true, status: NativeResponseStatus::Accepted,
+        blocks: vec![NativeCapturedBlock {
+            wire_index: 0, arrival_ordinal: 0, raw: serde_json::json!({
+                "type":"server_tool_use","id":"srvtoolu_actor_native","name":"tool_search_tool_regex","input":{"query":"account"}
+            }).to_string(), partial_json: None, state: NativeBlockState::ClosedFaithful,
+        }],
+        usage: std::collections::BTreeMap::from([("input_tokens".into(), serde_json::json!(10)), ("output_tokens".into(), serde_json::json!(0))]),
+        messages_metadata: NativeMessagesCapture::CompatibilityUnrecorded,
+        latency_ms: Some(1), http_dispatches: 1, observed_bytes: 100, failed_block: None,
+        view_roles: vec![Some((0, "Discovery".into()))],
+        view_digests: vec![crate::persistence::native::history_boundary(std::slice::from_ref(&output)).unwrap().digest],
+    };
+    h.handle
+        .append_native_evidence(
+            "actor-request".into(),
+            lease,
+            NativeEvidenceEvent::Attempt(std::sync::Arc::new(captured)),
+        )
+        .await
+        .unwrap();
+    h.handle.push_model_output(output);
+    h.handle.get_conversation().await;
+    let records: Vec<serde_json::Value> = h
+        .drain_persistence()
+        .into_iter()
+        .filter_map(|record| match record {
+            PersistenceRecord::Message(item) => Some(serde_json::to_value(item).unwrap()),
+            PersistenceRecord::NativeGeneration(checkpoint) => {
+                Some(serde_json::from_slice(&checkpoint.bytes).unwrap())
+            }
+            _ => None,
+        })
+        .collect();
+    let native = records
+        .iter()
+        .find(|record| record.get("schema_version").is_some());
+    assert!(
+        native.is_some(),
+        "W00: serialized actor commit must retain the versioned native record"
+    );
+    assert_eq!(native.unwrap()["schema_version"], 1);
+    let stored = h
+        .handle
+        .read_native_history()
+        .await
+        .unwrap()
+        .checkpoint
+        .unwrap();
+    assert_eq!(stored.source.responses.len(), 1);
+    assert_eq!(
+        stored.source.producing_bindings[0].origin["status"],
+        "Unknown"
+    );
+    assert!(stored.source.producing_bindings[0].generation.is_none());
+    assert_eq!(stored.ledger.usage.len(), 1);
+    assert_eq!(stored.ledger.usage[0].observed["output_tokens"], 0);
+}
+
+fn u2_native_attempt(
+    attempt: u64,
+    payload: String,
+) -> xai_grok_sampling_types::conversation::native_search_history::NativeAttemptEvidence {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let raw = serde_json::json!({"type":"server_tool_use","id":format!("srv_u2_{attempt}"),"name":"tool_search_tool_regex","input":{"query":payload}});
+    let output = ConversationItem::Discovery {
+        item: xai_grok_sampling_types::tool_search::ToolSearchItem::from_wire(raw.clone()).unwrap(),
+    };
+    NativeAttemptEvidence {
+        attempt,
+        admitted: true,
+        response_started: true,
+        provider_response_id: Some(serde_json::json!("msg_u2")),
+        source_stop_reason: Some("end_turn".into()),
+        stream_complete: true,
+        status: NativeResponseStatus::Accepted,
+        blocks: vec![NativeCapturedBlock {
+            wire_index: 0,
+            arrival_ordinal: 0,
+            raw: raw.to_string(),
+            partial_json: None,
+            state: NativeBlockState::ClosedFaithful,
+        }],
+        usage: std::collections::BTreeMap::from([("input_tokens".into(), serde_json::json!(1))]),
+        messages_metadata: NativeMessagesCapture::CompatibilityUnrecorded,
+        latency_ms: Some(1),
+        http_dispatches: 1,
+        observed_bytes: 200,
+        failed_block: None,
+        view_roles: vec![Some((0, "Discovery".into()))],
+        view_digests: vec![
+            crate::persistence::native::history_boundary(std::slice::from_ref(&output))
+                .unwrap()
+                .digest,
+        ],
+    }
+}
+
+fn u2_native_output(
+    evidence: &xai_grok_sampling_types::conversation::native_search_history::NativeAttemptEvidence,
+) -> ConversationItem {
+    ConversationItem::Discovery {
+        item: xai_grok_sampling_types::tool_search::ToolSearchItem::from_wire(
+            serde_json::from_str(&evidence.blocks[0].raw).unwrap(),
+        )
+        .unwrap(),
+    }
+}
+
+struct U2ControlledPersistence {
+    native: mpsc::UnboundedSender<(
+        crate::persistence::native::NativeWrite,
+        tokio::sync::oneshot::Sender<
+            Result<
+                crate::persistence::native::NativeAppendAck,
+                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+            >,
+        >,
+    )>,
+}
+
+impl crate::ChatPersistence for U2ControlledPersistence {
+    fn persist_message(&mut self, _: &ConversationItem) {}
+    fn persist_working_directory_switch_and_ack(
+        &mut self,
+        _: &ConversationItem,
+    ) -> tokio::sync::oneshot::Receiver<Result<crate::StrictAppendAck, crate::StrictAppendError>>
+    {
+        let (_, rx) = tokio::sync::oneshot::channel();
+        rx
+    }
+    fn replace_history(&mut self, _: &[ConversationItem]) {}
+    fn replace_history_for_strip_and_ack(
+        &mut self,
+        _: &[ConversationItem],
+    ) -> tokio::sync::oneshot::Receiver<std::io::Result<()>> {
+        let (_, rx) = tokio::sync::oneshot::channel();
+        rx
+    }
+    fn flush(&mut self) {}
+    fn read_native_history(
+        &mut self,
+    ) -> tokio::sync::oneshot::Receiver<
+        Result<
+            crate::persistence::native::NativeRead,
+            xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+        >,
+    > {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send(Ok(crate::persistence::native::NativeRead {
+            lineage: "mock".into(),
+            checkpoint: None,
+        }))
+        .unwrap();
+        rx
+    }
+    fn persist_native_generation_and_ack(
+        &mut self,
+        write: crate::persistence::native::NativeWrite,
+    ) -> tokio::sync::oneshot::Receiver<
+        Result<
+            crate::persistence::native::NativeAppendAck,
+            xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+        >,
+    > {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.native.send((write, tx)).unwrap();
+        rx
+    }
+}
+
+#[tokio::test]
+async fn native_history_compound_ack_is_atomic() {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let (native, mut writes) = mpsc::unbounded_channel();
+    let (events, _) = mpsc::unbounded_channel();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let handle = ChatStateActor::spawn(
+        Vec::new(),
+        test_config(),
+        Box::new(U2ControlledPersistence { native }),
+        events,
+        stop.clone(),
+    );
+    let lease = handle
+        .begin_native_capture("mock".into(), "u2-atomic".into(), 1)
+        .await
+        .unwrap();
+    let send = handle.clone();
+    let capability = lease.clone();
+    let first = tokio::spawn(async move {
+        send.append_native_evidence(
+            "u2-atomic".into(),
+            capability,
+            NativeEvidenceEvent::Attempt(std::sync::Arc::new(u2_native_attempt(1, "first".into()))),
+        )
+        .await
+    });
+    let (write, reply) = writes.recv().await.unwrap();
+    assert!(
+        write
+            .checkpoint
+            .record
+            .capacity
+            .get("reserved_staging_bytes")
+            .copied()
+            .unwrap_or(0)
+            > 0,
+        "U2: the compound candidate must carry its pre-write role reservation"
+    );
+    assert!(
+        !first.is_finished(),
+        "actor publication waits for the persistence acknowledgement"
+    );
+    reply
+        .send(Ok(crate::persistence::native::NativeAppendAck::Applied {
+            generation: write.checkpoint.record.generation,
+            digest: crate::persistence::native::digest(&write.checkpoint.bytes),
+        }))
+        .unwrap();
+    first.await.unwrap().unwrap();
+    handle.push_model_output(u2_native_output(&u2_native_attempt(1, "first".into())));
+    let before = handle
+        .read_native_history()
+        .await
+        .unwrap()
+        .checkpoint
+        .unwrap();
+    let mut usage_only = u2_native_attempt(2, String::new());
+    usage_only.blocks.clear();
+    usage_only.view_roles.clear();
+    usage_only.response_started = false;
+    usage_only.provider_response_id = None;
+    usage_only.status = NativeResponseStatus::PartialTerminal(NativeUnavailable::Failed);
+    let send = handle.clone();
+    let second = tokio::spawn(async move {
+        send.append_native_evidence(
+            "u2-atomic".into(),
+            lease,
+            NativeEvidenceEvent::Attempt(std::sync::Arc::new(usage_only)),
+        )
+        .await
+    });
+    let (write, reply) = writes.recv().await.unwrap();
+    assert_eq!(write.previous_generation, before.record.generation);
+    assert_eq!(
+        write.checkpoint.source.responses.len(),
+        before.source.responses.len()
+    );
+    assert_eq!(write.checkpoint.ledger.usage.len(), 2);
+    assert!(
+        !second.is_finished(),
+        "metadata/usage-only changes also require a real acknowledgement"
+    );
+    drop(reply);
+    assert_eq!(second.await.unwrap(), Err(NativeUnavailable::Indeterminate));
+    assert!(handle.read_native_history().await.is_err());
+    stop.cancel();
+}
+
+#[tokio::test]
+async fn native_history_retention_and_reader_limits() {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let h = TestHarness::new();
+    let mut refused = false;
+    for ordinal in 1..=NATIVE_SOURCE_RESPONSES {
+        let request = format!("u2-source-{ordinal}");
+        let lease = match h
+            .handle
+            .begin_native_capture("mock".into(), request.clone(), ordinal)
+            .await
+        {
+            Ok(lease) => lease,
+            Err(NativeUnavailable::Capacity) => {
+                refused = true;
+                break;
+            }
+            Err(reason) => panic!("unexpected admission refusal: {reason:?}"),
+        };
+        let available = lease
+            .ceiling()
+            .unwrap()
+            .checked_sub(lease.charged().unwrap())
+            .unwrap();
+        let payload = 490_000usize.min((available / 4).saturating_sub(4096) as usize);
+        let attempt = u2_native_attempt(1, format!("{ordinal}:{}", "x".repeat(payload)));
+        let encoded = native_encoded_len(&attempt, NATIVE_RESPONSE_BYTES).unwrap();
+        lease.reserve_generation().unwrap();
+        lease
+            .reserve(encoded)
+            .expect("the witness evidence is inside the issued lease");
+        let output = u2_native_output(&attempt);
+        let result = h
+            .handle
+            .append_native_evidence(
+                request.clone(),
+                lease.clone(),
+                NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt)),
+            )
+            .await;
+        assert!(
+            result.is_ok(),
+            "R21: an issued lease must retain its admitted evidence; append returned {result:?}; ordinal={ordinal}, ceiling={:?}, charged={:?}",
+            lease.ceiling(),
+            lease.charged()
+        );
+        h.handle.push_model_output(output);
+        let stored = h
+            .handle
+            .read_native_history()
+            .await
+            .unwrap()
+            .checkpoint
+            .unwrap();
+        assert!(
+            stored.record.capacity["source_bytes"] <= NATIVE_SOURCE_BYTES,
+            "U2: reserve retained source bytes before admitting an occurrence"
+        );
+        assert_eq!(
+            stored.source.responses.len() as u64,
+            ordinal,
+            "U2: every admitted occurrence is retained without silent truncation"
+        );
+        h.handle
+            .append_native_evidence(request, lease, NativeEvidenceEvent::End)
+            .await
+            .unwrap();
+    }
+    assert!(
+        refused,
+        "U2: retained raw payload and source metadata must stop at the real source byte ceiling"
+    );
+    u2_nonqueue_capacity_matrix();
+    u2_reader_count_boundaries();
+    u2_reader_metadata_and_snapshots();
+    u2_group_exchange_and_terminal_reservations();
+    let h = TestHarness::new();
+    let first = h
+        .handle
+        .begin_native_capture("mock".into(), "u2-owner-a".into(), 1)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            h.handle
+                .begin_native_capture("mock".into(), "u2-owner-b".into(), 2)
+                .await,
+            Err(NativeUnavailable::Capacity)
+        ),
+        "U2: concurrent leases cannot overbook the same allowance"
+    );
+    h.handle
+        .append_native_evidence("u2-owner-a".into(), first, NativeEvidenceEvent::End)
+        .await
+        .unwrap();
+    assert!(
+        h.handle
+            .begin_native_capture("mock".into(), "u2-owner-b".into(), 2)
+            .await
+            .is_ok(),
+        "U2: the end control releases its finite allowance once"
+    );
+}
+
+fn u2_nonqueue_capacity_matrix() {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let resources = [
+        NativeResource::BlockBytes,
+        NativeResource::ResponseBytes,
+        NativeResource::ResponseBlocks,
+        NativeResource::GroupBytes,
+        NativeResource::GroupMembers,
+        NativeResource::ExchangeBytes,
+        NativeResource::SnapshotPayloadBytes,
+        NativeResource::SnapshotBytes,
+        NativeResource::SourceBytes,
+        NativeResource::SourceResponses,
+        NativeResource::SourceBlocks,
+        NativeResource::SourceGroups,
+        NativeResource::ActiveBytes,
+        NativeResource::LedgerBytes,
+        NativeResource::LedgerMembers,
+        NativeResource::LedgerGroups,
+        NativeResource::CurrentBytes,
+        NativeResource::StagingBytes,
+        NativeResource::BackupBytes,
+        NativeResource::ControlBytes,
+        NativeResource::LineageBytes,
+    ];
+    let ceilings = [
+        NATIVE_BLOCK_BYTES,
+        NATIVE_RESPONSE_BYTES,
+        NATIVE_RESPONSE_BLOCKS,
+        NATIVE_GROUP_BYTES,
+        NATIVE_GROUP_MEMBERS,
+        NATIVE_EXCHANGE_BYTES,
+        NATIVE_SNAPSHOT_PAYLOAD_BYTES,
+        NATIVE_SNAPSHOT_BYTES,
+        NATIVE_SOURCE_BYTES,
+        NATIVE_SOURCE_RESPONSES,
+        NATIVE_SOURCE_BLOCKS,
+        NATIVE_SOURCE_GROUPS,
+        NATIVE_ACTIVE_BYTES,
+        NATIVE_LEDGER_BYTES,
+        NATIVE_LEDGER_MEMBERS,
+        NATIVE_LEDGER_GROUPS,
+        NATIVE_ROLE_BYTES,
+        NATIVE_ROLE_BYTES,
+        NATIVE_ROLE_BYTES,
+        NATIVE_CONTROL_BYTES,
+        NATIVE_LINEAGE_BYTES,
+    ];
+    for (resource, limit) in resources.into_iter().zip(ceilings) {
+        assert_eq!(
+            resource.admit(limit, 0),
+            Ok(limit),
+            "U2: {resource:?} is inclusive"
+        );
+        assert_eq!(
+            resource.admit(limit - 1, 1),
+            Ok(limit),
+            "U2: {resource:?} reserves the final unit"
+        );
+        assert_eq!(
+            resource.admit(limit, 1),
+            Err(NativeUnavailable::Capacity),
+            "U2: {resource:?} refuses before growth"
+        );
+        assert_eq!(
+            resource.admit(u64::MAX, 1),
+            Err(NativeUnavailable::Capacity),
+            "U2: checked {resource:?} overflow"
+        );
+    }
+    let mut encoded_limits = std::collections::BTreeSet::new();
+    for resource in [
+        NativeResource::BlockBytes,
+        NativeResource::ResponseBytes,
+        NativeResource::GroupBytes,
+        NativeResource::ExchangeBytes,
+        NativeResource::SnapshotPayloadBytes,
+        NativeResource::SnapshotBytes,
+        NativeResource::SourceBytes,
+        NativeResource::ActiveBytes,
+        NativeResource::LedgerBytes,
+        NativeResource::CurrentBytes,
+        NativeResource::ControlBytes,
+        NativeResource::LineageBytes,
+    ] {
+        let limit = resource.ceiling();
+        if !encoded_limits.insert(limit) {
+            continue;
+        }
+        let mut text = "\u{1}".repeat(((limit - 2) / 6) as usize);
+        text.push_str(&"x".repeat(((limit - 2) % 6) as usize));
+        let measured = native_encoded_len(&text, limit).unwrap();
+        assert_eq!(
+            measured, limit,
+            "U2: compact UTF-8 escaping is charged at {resource:?}"
+        );
+        assert_eq!(resource.admit(measured, 0), Ok(limit));
+        text.push('x');
+        assert_eq!(
+            native_encoded_len(&text, limit),
+            Err(NativeUnavailable::Capacity),
+            "U2: serialization refuses the first excess byte"
+        );
+    }
+    let full = NativeRoleReservation {
+        snapshot_bytes: NATIVE_SNAPSHOT_BYTES,
+        source_bytes: NATIVE_SOURCE_BYTES,
+        active_bytes: NATIVE_ACTIVE_BYTES,
+        ledger_bytes: NATIVE_LEDGER_BYTES,
+    };
+    let reservation = NativeGenerationReservation {
+        current: full.clone(),
+        staging: full.clone(),
+        backup: full,
+        control_bytes: NATIVE_CONTROL_BYTES,
+    };
+    assert_eq!(
+        reservation.validate(),
+        Ok(NATIVE_LINEAGE_BYTES),
+        "U2: three complete roles and shared control fit together"
+    );
+    for role in 0..3 {
+        for partition in 0..4 {
+            let mut over = reservation.clone();
+            let target = match role {
+                0 => &mut over.current,
+                1 => &mut over.staging,
+                _ => &mut over.backup,
+            };
+            match partition {
+                0 => target.snapshot_bytes += 1,
+                1 => target.source_bytes += 1,
+                2 => target.active_bytes += 1,
+                _ => target.ledger_bytes += 1,
+            }
+            assert_eq!(
+                over.validate(),
+                Err(NativeUnavailable::Capacity),
+                "U2: role {role} partition {partition} cannot borrow another envelope"
+            );
+        }
+    }
+    let mut control = reservation;
+    control.control_bytes += 1;
+    assert_eq!(control.validate(), Err(NativeUnavailable::Capacity));
+}
+
+fn u2_partial_blocks(
+    attempt: u64,
+    blocks: usize,
+    all_native: bool,
+) -> xai_grok_sampling_types::conversation::native_search_history::NativeAttemptEvidence {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let mut evidence = u2_native_attempt(attempt, String::new());
+    evidence.status = NativeResponseStatus::PartialTerminal(NativeUnavailable::Failed);
+    evidence.stream_complete = false;
+    evidence.view_roles.clear();
+    evidence.blocks = (0..blocks).map(|index| NativeCapturedBlock {
+        wire_index: index as u32, arrival_ordinal: index as u64,
+        raw: if all_native || index == 0 { serde_json::json!({"type":"server_tool_use","id":format!("srv_count_{attempt}_{index}"),
+            "name":"tool_search_tool_regex","input":{}}).to_string() }
+            else { serde_json::json!({"type":"text","text":"x"}).to_string() },
+        partial_json: None, state: NativeBlockState::ClosedFaithful,
+    }).collect();
+    evidence
+}
+
+fn u2_reader_count_boundaries() {
+    use crate::persistence::native::NativeCheckpoint;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let lease =
+        NativeCaptureLease::issue("mock".into(), "u2-counts".into(), 1, 1, NATIVE_SOURCE_BYTES);
+    let build = |attempts: Vec<NativeAttemptEvidence>| {
+        NativeCheckpoint::append(
+            None,
+            &lease,
+            &attempts
+                .into_iter()
+                .map(std::sync::Arc::new)
+                .collect::<Vec<_>>(),
+            &[],
+        )
+    };
+    let one = build(vec![u2_partial_blocks(
+        1,
+        NATIVE_RESPONSE_BLOCKS as usize,
+        false,
+    )])
+    .unwrap();
+    assert_eq!(
+        one.source.ordered_blocks.len() as u64,
+        NATIVE_RESPONSE_BLOCKS
+    );
+    assert!(matches!(
+        build(vec![u2_partial_blocks(
+            1,
+            NATIVE_RESPONSE_BLOCKS as usize + 1,
+            false
+        )]),
+        Err(NativeUnavailable::Capacity)
+    ));
+    let responses: Vec<_> = (1..=NATIVE_SOURCE_RESPONSES)
+        .map(|ordinal| u2_partial_blocks(ordinal, 0, false))
+        .collect();
+    let fit = build(responses.clone()).unwrap();
+    assert_eq!(
+        fit.source.responses.len() as u64,
+        NATIVE_SOURCE_RESPONSES,
+        "U2: partial zero-block responses consume real slots"
+    );
+    let mut over = responses;
+    over.push(u2_partial_blocks(NATIVE_SOURCE_RESPONSES + 1, 0, false));
+    assert!(matches!(build(over), Err(NativeUnavailable::Capacity)));
+    let blocks: Vec<_> = (1..=NATIVE_SOURCE_BLOCKS / NATIVE_RESPONSE_BLOCKS)
+        .map(|ordinal| u2_partial_blocks(ordinal, NATIVE_RESPONSE_BLOCKS as usize, false))
+        .collect();
+    let fit = build(blocks.clone()).unwrap();
+    assert_eq!(
+        fit.source.ordered_blocks.len() as u64,
+        NATIVE_SOURCE_BLOCKS,
+        "U2: repeated text still consumes source occurrences"
+    );
+    let mut over = blocks;
+    over.push(u2_partial_blocks(65, 1, false));
+    assert!(matches!(build(over), Err(NativeUnavailable::Capacity)));
+    let groups: Vec<_> = (1..=NATIVE_SOURCE_GROUPS / NATIVE_RESPONSE_BLOCKS)
+        .map(|ordinal| u2_partial_blocks(ordinal, NATIVE_RESPONSE_BLOCKS as usize, true))
+        .collect();
+    let fit = build(groups.clone()).unwrap();
+    assert_eq!(fit.ledger.groups.len() as u64, NATIVE_SOURCE_GROUPS);
+    assert_eq!(fit.record.capacity["ledger_groups"], NATIVE_LEDGER_GROUPS);
+    let mut over = groups;
+    over.push(u2_partial_blocks(17, 1, true));
+    assert!(matches!(build(over), Err(NativeUnavailable::Capacity)));
+}
+
+fn u2_reseal_reader_fixture(
+    mut checkpoint: crate::persistence::native::NativeCheckpoint,
+) -> Result<
+    crate::persistence::native::NativeCheckpoint,
+    xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+> {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    // This is a fresh standalone fixture, not a rewrite of any persisted generation.
+    checkpoint.blobs.retain(|key, _| {
+        !matches!(
+            checkpoint.blob_kinds[key].as_str(),
+            "source" | "active" | "ledger" | "checkpoint"
+        )
+    });
+    checkpoint
+        .blob_kinds
+        .retain(|key, _| checkpoint.blobs.contains_key(key));
+    fn put<T: serde::Serialize>(
+        checkpoint: &mut crate::persistence::native::NativeCheckpoint,
+        kind: &str,
+        payload: &T,
+    ) -> NativeBlobRef {
+        let bytes = serde_json::to_vec(payload).unwrap();
+        let digest = crate::persistence::native::digest(&bytes);
+        checkpoint
+            .blobs
+            .insert(digest.clone(), bytes.clone().into());
+        checkpoint.blob_kinds.insert(digest.clone(), kind.into());
+        NativeBlobRef {
+            kind: kind.into(),
+            byte_len: bytes.len() as u64,
+            digest,
+        }
+    }
+    checkpoint.record.previous_checkpoint = None;
+    checkpoint.source.source_revision = 1;
+    checkpoint.source.older_sources.clear();
+    checkpoint.record.lineage.source_revision = 1;
+    checkpoint.record.generation = 1;
+    checkpoint.record.high_water = 1;
+    let source = checkpoint.source.clone();
+    checkpoint.record.source = put(&mut checkpoint, "source", &source);
+    checkpoint.record.lineage.source_digest = checkpoint.record.source.digest.clone();
+    for link in &mut checkpoint.ledger.accounting {
+        link.source_digest = checkpoint.record.source.digest.clone();
+    }
+    for link in &mut checkpoint.active.view_links {
+        link.source_digest = checkpoint.record.source.digest.clone();
+    }
+    let active = checkpoint.active.clone();
+    checkpoint.record.active = put(&mut checkpoint, "active", &active);
+    checkpoint.ledger.source_digest = checkpoint.record.source.digest.clone();
+    checkpoint.ledger.active_digest = checkpoint.record.active.digest.clone();
+    let ledger = checkpoint.ledger.clone();
+    checkpoint.record.ledger = put(&mut checkpoint, "ledger", &ledger);
+    checkpoint.seal_capacity()?;
+    Ok(checkpoint)
+}
+
+fn u2_reader_metadata_and_snapshots() {
+    use crate::persistence::native::NativeCheckpoint;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let lease =
+        NativeCaptureLease::issue("mock".into(), "u2-reader".into(), 1, 1, NATIVE_SOURCE_BYTES);
+    let base = NativeCheckpoint::append(
+        None,
+        &lease,
+        &[std::sync::Arc::new(u2_partial_blocks(1, 1, true))],
+        &[],
+    )
+    .expect("U2: partial evidence preserves mandatory terminal state");
+    let decode = |checkpoint: &NativeCheckpoint| {
+        NativeCheckpoint::decode(checkpoint.bytes.to_vec(), |reference| {
+            checkpoint
+                .blobs
+                .get(&reference.digest)
+                .map(|bytes| bytes.to_vec())
+                .ok_or(NativeUnavailable::InvalidReference)
+        })
+    };
+    let loaded = decode(&base).expect("U2: compatible records remain independently readable");
+    assert_eq!(
+        loaded.source.producing_bindings[0].origin["status"], "Unknown",
+        "U2: legacy provenance must not be inferred"
+    );
+    for field in [
+        "schema_version",
+        "policy_revision",
+        "reader_floor",
+        "limits_revision",
+    ] {
+        let mut record: serde_json::Value = serde_json::from_slice(&base.bytes).unwrap();
+        record[field] = serde_json::json!(2);
+        let result = NativeCheckpoint::decode(serde_json::to_vec(&record).unwrap(), |reference| {
+            Ok(base.blobs[&reference.digest].to_vec())
+        });
+        assert!(
+            matches!(result, Err(NativeUnavailable::UnsupportedVersion)),
+            "U2: unsupported {field} must refuse"
+        );
+    }
+    let mut damaged = base.clone();
+    damaged
+        .blobs
+        .insert(damaged.record.ledger.digest.clone(), b"{}".to_vec().into());
+    assert!(
+        decode(&damaged).is_err(),
+        "U2: a missing or changed ledger is not an empty success"
+    );
+    let after = NativeCheckpoint::append(
+        Some(&base),
+        &lease,
+        &[std::sync::Arc::new(u2_partial_blocks(2, 1, true))],
+        &[],
+    )
+    .expect("U2: a later attempt preserves the first terminal tombstone");
+    let after =
+        decode(&after).expect("U2: terminal tombstones survive independent generation reload");
+    assert!(
+        base.ledger.lifecycle.terminal.contains_key("u2-reader:1"),
+        "U2: the first terminal tombstone is retained"
+    );
+    assert_eq!(
+        after.ledger.lifecycle.terminal.get("u2-reader:1"),
+        base.ledger.lifecycle.terminal.get("u2-reader:1"),
+        "U2: terminal tombstones survive later generations"
+    );
+    assert!(after.source.responses.starts_with(&base.source.responses));
+    assert_eq!(
+        after.source.responses.len(),
+        2,
+        "U2: identical provider IDs are distinct host occurrences"
+    );
+    let mut no_ledger = base.clone();
+    no_ledger.ledger.accounting.clear();
+    assert!(
+        decode(&u2_reseal_reader_fixture(no_ledger).unwrap()).is_err(),
+        "U2: ledger conservation cannot disappear"
+    );
+
+    let mut members = base.clone();
+    let occupied = members.ledger.accounting.len()
+        + members.ledger.usage.len()
+        + members.ledger.observations.len()
+        + members.ledger.lifecycle.waiting_clients.len()
+        + members.ledger.lifecycle.terminal.len();
+    members.ledger.transitions.resize(
+        NATIVE_LEDGER_MEMBERS as usize - occupied,
+        serde_json::Value::Null,
+    );
+    let fit = u2_reseal_reader_fixture(members.clone()).unwrap();
+    assert!(
+        decode(&fit).is_ok(),
+        "U2: all actual serialized ledger records fit at the member boundary"
+    );
+    members.ledger.transitions.push(serde_json::Value::Null);
+    assert!(
+        matches!(
+            u2_reseal_reader_fixture(members),
+            Err(NativeUnavailable::Capacity)
+        ),
+        "U2: extra accounting records cannot evade the member cap"
+    );
+
+    let mut group = NativeCheckpoint::append(
+        None,
+        &lease,
+        &[
+            std::sync::Arc::new(u2_partial_blocks(1, 128, true)),
+            std::sync::Arc::new(u2_partial_blocks(2, 128, true)),
+            std::sync::Arc::new(u2_partial_blocks(3, 1, true)),
+        ],
+        &[],
+    )
+    .unwrap();
+    let mut joined = group.ledger.groups[0].clone();
+    joined.validated_join = None;
+    joined.members = group.source.ordered_blocks[..256]
+        .iter()
+        .map(|block| block.coordinates.clone())
+        .collect();
+    group.ledger.groups = vec![joined.clone()];
+    group.ledger.lifecycle.groups =
+        std::collections::BTreeMap::from([(joined.key.clone(), joined.state.clone())]);
+    assert!(
+        decode(&u2_reseal_reader_fixture(group.clone()).unwrap()).is_ok(),
+        "U2: a group may span response boundaries at 256 members"
+    );
+    group.ledger.groups[0]
+        .members
+        .push(group.source.ordered_blocks[256].coordinates.clone());
+    assert!(
+        decode(&u2_reseal_reader_fixture(group).unwrap()).is_err(),
+        "U2: a group cannot split to evade its member cap"
+    );
+
+    let binding = base.source.producing_bindings[0].origin_ref.clone();
+    for tools in [
+        "",
+        ",\"tools\":null",
+        ",\"tools\":[]",
+        ",\"tools\":[{\"name\":\"x\"}]",
+    ] {
+        let body = format!("{{\"messages\":[]{tools}}}");
+        let snapshot = base
+            .with_snapshot(body.as_bytes(), binding.clone())
+            .unwrap();
+        let loaded = decode(&snapshot).unwrap();
+        let descriptor = loaded.record.exchange_snapshot.as_ref().unwrap();
+        let descriptor: NativeSnapshot =
+            serde_json::from_slice(&loaded.blobs[&descriptor.digest]).unwrap();
+        assert_eq!(
+            loaded.blobs[&descriptor.body.digest].as_ref(),
+            body.as_bytes(),
+            "U2: snapshot payload is the exact encoded body"
+        );
+        assert_eq!(
+            descriptor.tools.is_some(),
+            !tools.is_empty(),
+            "U2: tools absence differs from null and empty"
+        );
+        if let Some(tools) = &descriptor.tools {
+            let start = tools.offset as usize;
+            assert_eq!(
+                crate::persistence::native::digest(
+                    &body.as_bytes()[start..start + tools.byte_len as usize]
+                ),
+                tools.digest
+            );
+        }
+    }
+    let prefix = "{\"messages\":[],\"padding\":\"";
+    let suffix = "\"}";
+    let mut body = prefix.to_owned();
+    body.push_str(
+        &"x".repeat(NATIVE_SNAPSHOT_PAYLOAD_BYTES as usize - prefix.len() - suffix.len()),
+    );
+    body.push_str(suffix);
+    let snapshot = base
+        .with_snapshot(body.as_bytes(), binding.clone())
+        .unwrap();
+    assert!(
+        decode(&snapshot).is_ok(),
+        "U2: a maximum-N2 payload has descriptor headroom"
+    );
+    body.insert(body.len() - 2, 'x');
+    assert!(matches!(
+        base.with_snapshot(body.as_bytes(), binding.clone()),
+        Err(NativeUnavailable::Capacity)
+    ));
+    let other = serde_json::json!({"padding":"y".repeat(2 * 1024 * 1024)}).to_string();
+    assert!(
+        matches!(
+            snapshot.with_snapshot(other.as_bytes(), binding),
+            Err(NativeUnavailable::Capacity)
+        ),
+        "U2: retained snapshot copies cannot reset their physical envelope"
+    );
+}
+
+fn u2_group_exchange_and_terminal_reservations() {
+    use crate::persistence::native::NativeCheckpoint;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let lease = NativeCaptureLease::issue(
+        "mock".into(),
+        "u2-payloads".into(),
+        1,
+        1,
+        NATIVE_SOURCE_BYTES,
+    );
+    let attempts = |count: usize, accepted: bool| -> Vec<std::sync::Arc<NativeAttemptEvidence>> {
+        (0..count)
+            .map(|index| {
+                let mut attempt = u2_native_attempt(index as u64 + 1, "x".repeat(390_000));
+                attempt.view_roles.clear();
+                attempt.source_stop_reason = Some("tool_use".into());
+                if !accepted {
+                    attempt.status =
+                        NativeResponseStatus::PartialTerminal(NativeUnavailable::Failed);
+                    attempt.stream_complete = false;
+                }
+                std::sync::Arc::new(attempt)
+            })
+            .collect()
+    };
+    let merged_group = |count| {
+        let mut checkpoint =
+            NativeCheckpoint::append(None, &lease, &attempts(count, false), &[]).unwrap();
+        let mut group = checkpoint.ledger.groups[0].clone();
+        group.validated_join = None;
+        group.members = checkpoint
+            .source
+            .ordered_blocks
+            .iter()
+            .map(|block| block.coordinates.clone())
+            .collect();
+        checkpoint.ledger.groups = vec![group.clone()];
+        checkpoint.ledger.lifecycle.groups =
+            std::collections::BTreeMap::from([(group.key.clone(), group.state.clone())]);
+        u2_reseal_reader_fixture(checkpoint).unwrap()
+    };
+    assert!(
+        merged_group(5).validate().is_ok(),
+        "U2: multi-response group bytes fit independently of response and block caps"
+    );
+    assert!(
+        matches!(merged_group(6).validate(), Err(NativeUnavailable::Capacity)),
+        "U2: group byte growth cannot evade the retained-group limit"
+    );
+    assert!(
+        NativeCheckpoint::append(None, &lease, &attempts(10, true), &[]).is_ok(),
+        "U2: accepted exchange counts all response content"
+    );
+    assert!(
+        matches!(
+            NativeCheckpoint::append(None, &lease, &attempts(11, true), &[]),
+            Err(NativeUnavailable::Capacity)
+        ),
+        "U2: exchange accepted bytes do not reset at a response boundary"
+    );
+    let pending = NativeCheckpoint::append(None, &lease, &attempts(3, true), &[]).unwrap();
+    let reservation = pending.reservation().unwrap();
+    assert!(
+        reservation.current.ledger_bytes > pending.record.capacity["ledger_bytes"],
+        "U2: every pending group and usage entry has encoded terminal capacity"
+    );
+    assert!(
+        reservation.current.active_bytes > pending.record.capacity["active_bytes"],
+        "U2: terminal invalidations also reserve the active partition"
+    );
+    assert_eq!(reservation.current, reservation.staging);
+    assert_eq!(reservation.staging, reservation.backup);
+    assert_eq!(pending.ledger.groups.len(), 3);
+}
+
+#[test]
+fn native_history_retained_identity_reservations() {
+    use crate::persistence::native::{NativeCheckpoint, digest};
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let lease = NativeCaptureLease::issue(
+        "mock".into(),
+        "u2-identity".into(),
+        1,
+        1,
+        NATIVE_SOURCE_BYTES,
+    );
+    let base = NativeCheckpoint::append(
+        None,
+        &lease,
+        &[std::sync::Arc::new(u2_partial_blocks(1, 1, true))],
+        &[],
+    )
+    .unwrap();
+    let with_identity = |description: &str| {
+        let mut checkpoint = base.clone();
+        let schema = serde_json::to_vec(&serde_json::json!({"type":"object","properties":{
+            "account":{"type":"string","description":description,"default":"exact default"}},"required":["account"]})).unwrap();
+        let schema_ref = NativeBlobRef {
+            kind: "eligible_schema".into(),
+            byte_len: schema.len() as u64,
+            digest: digest(&schema),
+        };
+        checkpoint
+            .blobs
+            .insert(schema_ref.digest.clone(), schema.into());
+        checkpoint
+            .blob_kinds
+            .insert(schema_ref.digest.clone(), schema_ref.kind.clone());
+        let identity = NativeEligibleSnapshot {
+            version: 1,
+            namespace_kind: NativeNamespaceKind::Mcp,
+            qualified_namespace: "mcp.accounts".into(),
+            child_name: "lookup".into(),
+            schema: schema_ref.clone(),
+            binding: checkpoint.source.producing_bindings[0].origin_ref.clone(),
+        };
+        let payload = serde_json::to_vec(&identity).unwrap();
+        let identity_ref = NativeBlobRef {
+            kind: "eligible_snapshot".into(),
+            byte_len: payload.len() as u64,
+            digest: digest(&payload),
+        };
+        checkpoint
+            .blobs
+            .insert(identity_ref.digest.clone(), payload.into());
+        checkpoint
+            .blob_kinds
+            .insert(identity_ref.digest.clone(), identity_ref.kind.clone());
+        checkpoint
+            .source
+            .eligible_snapshots
+            .push(identity_ref.clone());
+        checkpoint.source.ordered_blocks[0].eligible_ref = Some(identity_ref);
+        (checkpoint, identity, schema_ref)
+    };
+    let description = "é\n\"quoted\"\\schema".repeat(4096);
+    let (checkpoint, identity, schema_ref) = with_identity(&description);
+    let fixture = u2_reseal_reader_fixture(checkpoint).unwrap();
+    let loaded = NativeCheckpoint::decode(fixture.bytes.to_vec(), |reference| {
+        fixture
+            .blobs
+            .get(&reference.digest)
+            .map(|bytes| bytes.to_vec())
+            .ok_or(NativeUnavailable::InvalidReference)
+    })
+    .unwrap();
+    let retained = &loaded.source.eligible_snapshots[0];
+    assert_eq!(
+        serde_json::from_slice::<NativeEligibleSnapshot>(&loaded.blobs[&retained.digest]).unwrap(),
+        identity,
+        "U2: typed namespace, exact child name and the complete schema reference survive the real reader"
+    );
+    let schema: serde_json::Value =
+        serde_json::from_slice(&loaded.blobs[&schema_ref.digest]).unwrap();
+    assert_eq!(schema["properties"]["account"]["description"], description);
+    assert_eq!(schema["properties"]["account"]["default"], "exact default");
+    assert_eq!(
+        loaded.source.ordered_blocks[0].eligible_ref.as_ref(),
+        Some(retained)
+    );
+    assert!(
+        loaded.record.capacity["source_bytes"]
+            > base.record.capacity["source_bytes"] + schema_ref.byte_len,
+        "U2: identity descriptors, references, metadata and escaped schema bytes all consume source capacity"
+    );
+    let mut repeated = fixture.clone();
+    repeated.source.eligible_snapshots.push(retained.clone());
+    let repeated = u2_reseal_reader_fixture(repeated).unwrap();
+    assert!(repeated.record.capacity["source_bytes"] > fixture.record.capacity["source_bytes"]);
+    assert!(
+        repeated.record.capacity["source_bytes"] - fixture.record.capacity["source_bytes"]
+            < schema_ref.byte_len,
+        "U2: repeated identity references are charged without duplicating the shared immutable schema payload"
+    );
+    let (too_large, _, _) = with_identity(&"x".repeat(NATIVE_SOURCE_BYTES as usize));
+    assert!(
+        matches!(
+            u2_reseal_reader_fixture(too_large),
+            Err(NativeUnavailable::Capacity)
+        ),
+        "U2: retained eligible schemas cannot bypass the source envelope"
+    );
+    let mut missing = fixture.clone();
+    missing.blobs.remove(&schema_ref.digest);
+    assert!(
+        NativeCheckpoint::decode(missing.bytes.to_vec(), |reference| {
+            missing
+                .blobs
+                .get(&reference.digest)
+                .map(|bytes| bytes.to_vec())
+                .ok_or(NativeUnavailable::InvalidReference)
+        })
+        .is_err(),
+        "U2: a digest without its retained schema is unavailable, not backing"
+    );
+}
+
+#[derive(Clone, Copy)]
+enum NativeLeaseReplyLoss {
+    Cancelled,
+    TimedOut,
+    DeliveredThenCancelled,
+}
+
+async fn native_capture_reply_loss(loss: NativeLeaseReplyLoss) {
+    use std::future::Future;
+    use std::task::Poll;
+
+    let mut h = TestHarness::with_manual_persistence_ack(vec![]);
+    let blocked_handle = h.handle.clone();
+    let blocked = tokio::spawn(async move {
+        blocked_handle
+            .append_working_directory_switch_and_ack(
+                "queue barrier".into(),
+                NonZeroU64::new(1).unwrap(),
+            )
+            .await
+    });
+    let barrier = h.persistence_rx.next_persistence_ack().await.unwrap();
+    let mut begin = Box::pin(
+        h.handle
+            .begin_native_capture("mock".into(), "abandoned".into(), 1),
+    );
+    std::future::poll_fn(|cx| {
+        assert!(
+            begin.as_mut().poll(cx).is_pending(),
+            "the real actor is blocked before lease issuance"
+        );
+        Poll::Ready(())
+    })
+    .await;
+    match loss {
+        NativeLeaseReplyLoss::Cancelled => drop(begin),
+        NativeLeaseReplyLoss::TimedOut => {
+            assert!(tokio::time::timeout(Duration::ZERO, begin).await.is_err());
+        }
+        NativeLeaseReplyLoss::DeliveredThenCancelled => {
+            barrier.send(Ok(StrictAppendAck::Appended)).unwrap();
+            blocked.await.unwrap().unwrap();
+            h.handle.get_conversation_len().await;
+            drop(begin);
+            native_capture_after_reply_loss(&h).await;
+            return;
+        }
+    }
+    barrier.send(Ok(StrictAppendAck::Appended)).unwrap();
+    blocked.await.unwrap().unwrap();
+    h.handle.get_conversation_len().await;
+    native_capture_after_reply_loss(&h).await;
+}
+
+async fn native_capture_after_reply_loss(h: &TestHarness) {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let later = h
+        .handle
+        .begin_native_capture("mock".into(), "later".into(), 2)
+        .await;
+    assert!(
+        later.is_ok(),
+        "R10 F2: an abandoned reply must not reserve later capture capacity: {later:?}"
+    );
+    let later = later.unwrap();
+    let metadata = serde_json::json!({"lineage":"mock","request":"later","turn":2});
+    assert_eq!(later.ceiling().unwrap(), {
+        let fresh = TestHarness::with_manual_persistence_ack(vec![]);
+        fresh
+            .handle
+            .begin_native_capture("mock".into(), "later".into(), 2)
+            .await
+            .unwrap()
+            .ceiling()
+            .unwrap()
+    });
+    assert_eq!(
+        later.charged().unwrap(),
+        encode_native(&metadata, NATIVE_CONTROL_BYTES)
+            .unwrap()
+            .len() as u64
+    );
+    assert_eq!(
+        h.handle
+            .append_native_evidence("later".into(), later.clone(), NativeEvidenceEvent::End)
+            .await
+            .unwrap(),
+        crate::persistence::native::NativeAppendAck::Released
+    );
+    assert!(later.is_finished());
+    let same_request = h
+        .handle
+        .begin_native_capture("mock".into(), "abandoned".into(), 3)
+        .await;
+    assert!(
+        same_request.is_ok(),
+        "R10 F2: abandoned capability and control entry must both be reclaimed"
+    );
+    let same_request = same_request.unwrap();
+    h.handle
+        .append_native_evidence("abandoned".into(), same_request, NativeEvidenceEvent::End)
+        .await
+        .unwrap();
+    assert!(
+        h.handle
+            .read_native_history()
+            .await
+            .unwrap()
+            .checkpoint
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn native_history_cancelled_lease_reply_reclaims_reservation() {
+    native_capture_reply_loss(NativeLeaseReplyLoss::Cancelled).await;
+}
+
+#[tokio::test]
+async fn native_history_timed_out_lease_reply_reclaims_reservation() {
+    native_capture_reply_loss(NativeLeaseReplyLoss::TimedOut).await;
+}
+
+#[tokio::test]
+async fn native_history_delivered_lease_reply_drop_reclaims_reservation() {
+    native_capture_reply_loss(NativeLeaseReplyLoss::DeliveredThenCancelled).await;
+}
+
+#[tokio::test]
+async fn native_history_lost_reply_reclaims_in_actor_step() {
+    use std::future::Future;
+    use std::task::Poll;
+    let (commands, received) = mpsc::unbounded_channel();
+    let handle = crate::handle::ChatStateHandle::new(commands);
+    let (events, _received_events) = mpsc::unbounded_channel();
+    let (persistence, _records) = MockChatPersistence::new();
+    let mut actor = ChatStateActor {
+        state: crate::actor::state::ChatState::new(vec![], test_config()),
+        pruning_config: crate::types::PruningConfig::default(),
+        persistence: Box::new(persistence),
+        cmd_rx: received,
+        event_tx: events,
+        cancellation_token: tokio_util::sync::CancellationToken::new(),
+        native_build_sequence: 0,
+        actor_nonce: 1,
+    };
+    actor.bootstrap_native_history().await;
+    let mut begin = Box::pin(handle.begin_native_capture("mock".into(), "unreceived".into(), 1));
+    std::future::poll_fn(|cx| {
+        assert!(begin.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    drop(begin);
+    let queued = actor.cmd_rx.recv().await.unwrap();
+    actor.handle_command(queued).await;
+    assert!(
+        actor.state.native.leases.is_empty(),
+        "R10 F2: failed reply delivery reclaims in the allocating actor step"
+    );
+    assert_eq!(
+        actor
+            .state
+            .native
+            .leases
+            .values()
+            .map(|owner| owner.reserved_bytes)
+            .sum::<u64>(),
+        0
+    );
+}
+
+use crate as r10_chat_state;
+
+type R10Checkpoint = r10_chat_state::persistence::native::NativeCheckpoint;
+
+fn r10_blob_ref(
+    kind: &str,
+    bytes: &[u8],
+) -> xai_grok_sampling_types::conversation::native_search_history::NativeBlobRef {
+    xai_grok_sampling_types::conversation::native_search_history::NativeBlobRef {
+        kind: kind.into(),
+        byte_len: bytes.len() as u64,
+        digest: r10_chat_state::persistence::native::digest(bytes),
+    }
+}
+
+fn r10_put_blob(
+    checkpoint: &mut R10Checkpoint,
+    kind: &str,
+    bytes: Vec<u8>,
+) -> xai_grok_sampling_types::conversation::native_search_history::NativeBlobRef {
+    let reference = r10_blob_ref(kind, &bytes);
+    checkpoint
+        .blob_kinds
+        .insert(reference.digest.clone(), kind.into());
+    checkpoint
+        .blobs
+        .insert(reference.digest.clone(), bytes.into());
+    reference
+}
+
+fn r10_partition_bytes(checkpoint: &R10Checkpoint, partition: &str) -> u64 {
+    checkpoint
+        .blobs
+        .iter()
+        .filter(|(key, _)| {
+            let kind = checkpoint.blob_kinds[*key].as_str();
+            match partition {
+                "source" => matches!(
+                    kind,
+                    "raw_block"
+                        | "partial_input_json"
+                        | "producing_binding"
+                        | "eligible_schema"
+                        | "eligible_snapshot"
+                        | "source"
+                ),
+                "snapshot" => matches!(kind, "snapshot" | "snapshot_body"),
+                _ => kind == partition,
+            }
+        })
+        .map(|(_, bytes)| bytes.len() as u64)
+        .sum()
+}
+
+fn r10_snapshot_body(bytes: usize) -> Vec<u8> {
+    let mut body = serde_json::json!({"messages":[],"tools":[],"padding":""});
+    let overhead = serde_json::to_vec(&body).unwrap().len();
+    body["padding"] = serde_json::json!("x".repeat(bytes - overhead));
+    let encoded = serde_json::to_vec(&body).unwrap();
+    assert_eq!(encoded.len(), bytes);
+    encoded
+}
+
+fn r10_snapshot_pair(seed: &R10Checkpoint) -> Vec<R10Checkpoint> {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let binding = seed.source.producing_bindings[0].origin_ref.clone();
+    let big = r10_snapshot_body(NATIVE_SNAPSHOT_PAYLOAD_BYTES as usize);
+    let big_descriptor = NativeSnapshot {
+        body: r10_blob_ref("snapshot_body", &big),
+        tools: Some(NativeToolsRange {
+            offset: 0,
+            byte_len: 2,
+            digest: r10_chat_state::persistence::native::digest(b"[]"),
+        }),
+        binding: binding.clone(),
+    };
+    let mut small_len = (NATIVE_SNAPSHOT_BYTES - NATIVE_SNAPSHOT_PAYLOAD_BYTES - 1024) as usize;
+    for _ in 0..8 {
+        let small = r10_snapshot_body(small_len);
+        let first = seed.with_snapshot(&small, binding.clone()).unwrap();
+        let mut second_descriptor = big_descriptor.clone();
+        let tools_start = big
+            .windows(b"\"tools\":[]".len())
+            .position(|window| window == b"\"tools\":[]")
+            .unwrap()
+            + b"\"tools\":".len();
+        second_descriptor.tools.as_mut().unwrap().offset = tools_start as u64;
+        let predicted = r10_partition_bytes(&first, "snapshot")
+            + big.len() as u64
+            + serde_json::to_vec(&second_descriptor).unwrap().len() as u64;
+        if predicted == NATIVE_SNAPSHOT_BYTES {
+            let second = first.with_snapshot(&big, binding).unwrap();
+            assert_eq!(
+                r10_partition_bytes(&second, "snapshot"),
+                NATIVE_SNAPSHOT_BYTES
+            );
+            return vec![first, second];
+        }
+        small_len =
+            usize::try_from(small_len as i64 + NATIVE_SNAPSHOT_BYTES as i64 - predicted as i64)
+                .unwrap();
+    }
+    panic!("snapshot fixture sizing did not converge");
+}
+
+fn r10_expand_source(checkpoint: &mut R10Checkpoint, target: u64) {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let existing = r10_partition_bytes(checkpoint, "source");
+    let mut padding = usize::try_from(target - existing - 4096).unwrap();
+    for _ in 0..8 {
+        let schema = serde_json::to_vec(&serde_json::json!({"type":"object","description":format!("é\n\"\\schema:{}", "x".repeat(padding)),"properties":{}})).unwrap();
+        let identity = NativeEligibleSnapshot {
+            version: 1,
+            namespace_kind: NativeNamespaceKind::Mcp,
+            qualified_namespace: "mcp.capacity".into(),
+            child_name: "boundary".into(),
+            schema: r10_blob_ref("eligible_schema", &schema),
+            binding: checkpoint.source.producing_bindings[0].origin_ref.clone(),
+        };
+        let identity_bytes = serde_json::to_vec(&identity).unwrap();
+        let mut source = checkpoint.source.clone();
+        source.source_revision += 1;
+        source.older_sources.push(checkpoint.record.source.clone());
+        source
+            .eligible_snapshots
+            .push(r10_blob_ref("eligible_snapshot", &identity_bytes));
+        let source_bytes = serde_json::to_vec(&source).unwrap();
+        let measured = existing
+            + schema.len() as u64
+            + identity_bytes.len() as u64
+            + source_bytes.len() as u64;
+        if measured == target {
+            r10_put_blob(checkpoint, "eligible_schema", schema);
+            r10_put_blob(checkpoint, "eligible_snapshot", identity_bytes);
+            checkpoint.record.source = r10_put_blob(checkpoint, "source", source_bytes);
+            checkpoint.record.lineage.source_digest = checkpoint.record.source.digest.clone();
+            checkpoint.record.lineage.source_revision = source.source_revision;
+            checkpoint.source = source;
+            return;
+        }
+        padding = usize::try_from(padding as i64 + target as i64 - measured as i64).unwrap();
+    }
+    panic!("source fixture sizing did not converge");
+}
+
+fn r10_quota_candidate(
+    seed: &R10Checkpoint,
+    source_bytes: Option<u64>,
+    active_bytes: Option<u64>,
+    ledger_bytes: Option<u64>,
+) -> R10Checkpoint {
+    let mut checkpoint = seed.clone();
+    checkpoint.record.previous_checkpoint = Some(r10_put_blob(
+        &mut checkpoint,
+        "checkpoint",
+        seed.bytes.to_vec(),
+    ));
+    checkpoint.record.generation += 1;
+    checkpoint.record.high_water = checkpoint.record.generation;
+    if let Some(target) = source_bytes {
+        r10_expand_source(&mut checkpoint, target);
+    }
+    if let Some(target) = active_bytes {
+        let existing = r10_partition_bytes(&checkpoint, "active");
+        checkpoint
+            .active
+            .loaded_invalidations
+            .push("é\n\"\\invalidated:".into());
+        let overhead = serde_json::to_vec(&checkpoint.active).unwrap().len() as u64;
+        checkpoint
+            .active
+            .loaded_invalidations
+            .last_mut()
+            .unwrap()
+            .push_str(&"x".repeat((target - existing - overhead) as usize));
+        let bytes = serde_json::to_vec(&checkpoint.active).unwrap();
+        checkpoint.record.active = r10_put_blob(&mut checkpoint, "active", bytes);
+        assert_eq!(r10_partition_bytes(&checkpoint, "active"), target);
+    }
+    checkpoint.ledger.source_digest = checkpoint.record.source.digest.clone();
+    checkpoint.ledger.active_digest = checkpoint.record.active.digest.clone();
+    if let Some(target) = ledger_bytes {
+        let existing = r10_partition_bytes(&checkpoint, "ledger");
+        checkpoint
+            .ledger
+            .transitions
+            .push(serde_json::json!({"reason":"capacity fixture","detail":"é\n\"\\transition:"}));
+        let overhead = serde_json::to_vec(&checkpoint.ledger).unwrap().len() as u64;
+        checkpoint.ledger.transitions.last_mut().unwrap()["detail"] = serde_json::json!(format!(
+            "é\n\"\\transition:{}",
+            "x".repeat((target - existing - overhead) as usize)
+        ));
+    }
+    let ledger = serde_json::to_vec(&checkpoint.ledger).unwrap();
+    checkpoint.record.ledger = r10_put_blob(&mut checkpoint, "ledger", ledger);
+    if let Some(target) = ledger_bytes {
+        assert_eq!(r10_partition_bytes(&checkpoint, "ledger"), target);
+    }
+    checkpoint.record.capacity.clear();
+    checkpoint.bytes = serde_json::to_vec(&checkpoint.record).unwrap().into();
+    checkpoint
+}
+
+fn r10_decode_checkpoint(
+    checkpoint: &R10Checkpoint,
+) -> Result<
+    R10Checkpoint,
+    xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+> {
+    use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+    R10Checkpoint::decode(checkpoint.bytes.to_vec(), |reference| {
+        checkpoint
+            .blobs
+            .get(&reference.digest)
+            .map(|bytes| bytes.to_vec())
+            .ok_or(NativeUnavailable::InvalidReference)
+    })
+}
+
+fn r10_assert_partition_charges(checkpoint: &R10Checkpoint) {
+    for name in ["source", "active", "ledger", "snapshot"] {
+        assert_eq!(
+            checkpoint.record.capacity[&format!("{name}_bytes")],
+            r10_partition_bytes(checkpoint, name),
+            "R10 F3: production charges the actual serialized {name} partition"
+        );
+    }
+    let actual_role: u64 = ["source", "active", "ledger", "snapshot"]
+        .into_iter()
+        .map(|name| r10_partition_bytes(checkpoint, name))
+        .sum();
+    let reserved = checkpoint.reservation().unwrap();
+    for (name, role) in [
+        ("current", &reserved.current),
+        ("staging", &reserved.staging),
+        ("backup", &reserved.backup),
+    ] {
+        assert_eq!(
+            role.bytes().unwrap(),
+            actual_role,
+            "R10 F3: {name} reserves every actual encoded partition"
+        );
+        assert_eq!(
+            checkpoint.record.capacity[&format!("reserved_{name}_bytes")],
+            actual_role
+        );
+    }
+    assert_eq!(
+        reserved.validate().unwrap(),
+        actual_role * 3
+            + xai_grok_sampling_types::conversation::native_search_history::NATIVE_CONTROL_BYTES
+    );
+}
+
+fn r10_actor_quota_seed() -> R10Checkpoint {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let lease =
+        NativeCaptureLease::issue("mock".into(), "r10-quota".into(), 1, 1, NATIVE_SOURCE_BYTES);
+    R10Checkpoint::append(
+        None,
+        &lease,
+        &[std::sync::Arc::new(u2_partial_blocks(1, 1, true))],
+        &[],
+    )
+    .unwrap()
+}
+
+fn r10_partition_boundary(partition: &str) {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let seed = r10_actor_quota_seed();
+    let ceiling = if partition == "active" {
+        NATIVE_ACTIVE_BYTES
+    } else {
+        NATIVE_LEDGER_BYTES
+    };
+    let build = |extra| {
+        r10_quota_candidate(
+            &seed,
+            None,
+            (partition == "active").then_some(ceiling + extra),
+            (partition == "ledger").then_some(ceiling + extra),
+        )
+    };
+    let mut fit = build(0);
+    fit.seal_capacity()
+        .expect("R10 F3: exact serialized partition ceiling fits");
+    fit.validate().unwrap();
+    let loaded = r10_decode_checkpoint(&fit).unwrap();
+    assert_eq!(r10_partition_bytes(&loaded, partition), ceiling);
+    r10_assert_partition_charges(&loaded);
+    let mut over = build(1);
+    assert_eq!(
+        over.seal_capacity(),
+        Err(NativeUnavailable::Capacity),
+        "R10 F3: first serialized byte beyond the {partition} ceiling refuses"
+    );
+    assert!(
+        matches!(
+            r10_decode_checkpoint(&over),
+            Err(NativeUnavailable::Capacity)
+        ),
+        "R10 F3: reader independently enforces the {partition} byte ceiling"
+    );
+}
+
+#[test]
+fn native_history_serialized_active_partition_boundary() {
+    r10_partition_boundary("active");
+}
+
+#[test]
+fn native_history_serialized_ledger_partition_boundary() {
+    r10_partition_boundary("ledger");
+}
+
+#[test]
+fn native_history_serialized_three_role_boundary() {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let seed = r10_actor_quota_seed();
+    let snapshots = r10_snapshot_pair(&seed);
+    let seed = snapshots.last().unwrap();
+    let mut fit = r10_quota_candidate(
+        seed,
+        Some(NATIVE_SOURCE_BYTES),
+        Some(NATIVE_ACTIVE_BYTES),
+        Some(NATIVE_LEDGER_BYTES),
+    );
+    fit.seal_capacity()
+        .expect("R10 F3: simultaneous encoded partition maxima fit their three roles");
+    fit.validate().unwrap();
+    let loaded = r10_decode_checkpoint(&fit).unwrap();
+    r10_assert_partition_charges(&loaded);
+    assert_eq!(
+        loaded.record.capacity["reserved_lineage_bytes"], NATIVE_LINEAGE_BYTES,
+        "R10 F3: real encoded maximum partitions reserve all three roles plus control"
+    );
+    assert_eq!(
+        loaded.reservation().unwrap().current.bytes().unwrap(),
+        NATIVE_ROLE_BYTES
+    );
+    let mut over = r10_quota_candidate(
+        seed,
+        Some(NATIVE_SOURCE_BYTES),
+        Some(NATIVE_ACTIVE_BYTES),
+        Some(NATIVE_LEDGER_BYTES + 1),
+    );
+    assert_eq!(
+        over.seal_capacity(),
+        Err(NativeUnavailable::Capacity),
+        "R10 F3: the first extra serialized byte cannot enter any of the three full roles"
+    );
+    assert!(matches!(
+        r10_decode_checkpoint(&over),
+        Err(NativeUnavailable::Capacity)
+    ));
+}
+
+fn u3_specs_and_inputs() -> (
+    Vec<xai_grok_sampling_types::ToolSpec>,
+    std::sync::Arc<
+        xai_grok_sampling_types::conversation::native_search_history::NativeEligibleInputs,
+    >,
+) {
+    use crate::persistence::native::digest;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let schemas = [
+        serde_json::json!({"type":"object","description":"Lookup schema retained verbatim","properties":{"query":{"type":"string","default":"account","description":"Exact query"}},"required":["query"],"additionalProperties":false}),
+        serde_json::json!({"type":"object","properties":{"url":{"type":"string"},"limit":{"type":"integer","default":7}},"required":["url"],"additionalProperties":false}),
+    ];
+    let specs: Vec<_> = [
+        ("alpha__lookup", "Typed lookup declaration"),
+        ("zeta__fetch", "Typed fetch declaration"),
+    ]
+    .into_iter()
+    .zip(schemas)
+    .map(
+        |((name, description), parameters)| xai_grok_sampling_types::ToolSpec {
+            name: name.into(),
+            description: Some(description.into()),
+            parameters,
+            exposure: xai_grok_sampling_types::ToolExposure::Immediate,
+        },
+    )
+    .collect();
+    let entries = specs
+        .iter()
+        .enumerate()
+        .map(|(position, spec)| {
+            let schema = encode_native(&spec.parameters, NATIVE_SOURCE_BYTES).unwrap();
+            let (namespace, child) = spec.name.split_once("__").unwrap();
+            NativeEligibleEntry::checked(
+                position,
+                NativeNamespaceKind::Mcp,
+                namespace.into(),
+                child.into(),
+                spec.clone(),
+                schema.clone().into(),
+                digest(&schema),
+            )
+            .unwrap()
+        })
+        .collect();
+    let inputs = NativeEligibleInputs::checked(entries, specs.len()).unwrap();
+    (specs, std::sync::Arc::new(inputs))
+}
+
+fn u3_reference_attempt(
+    names: &[&str],
+) -> xai_grok_sampling_types::conversation::native_search_history::NativeAttemptEvidence {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let references: Vec<_> = names
+        .iter()
+        .map(|name| serde_json::json!({"type":"tool_reference","tool_name":name}))
+        .collect();
+    let raw = [
+        serde_json::json!({"type":"server_tool_use","id":"srvtoolu_u3","name":"tool_search_tool_regex","input":{"query":"lookup"}}),
+        serde_json::json!({"type":"tool_search_tool_result","tool_use_id":"srvtoolu_u3","content":{"type":"tool_search_tool_search_result","tool_references":references}}),
+    ];
+    NativeAttemptEvidence {
+        attempt: 1,
+        admitted: true,
+        response_started: true,
+        provider_response_id: Some(serde_json::json!("msg_u3")),
+        source_stop_reason: Some("end_turn".into()),
+        stream_complete: true,
+        status: NativeResponseStatus::Accepted,
+        blocks: raw
+            .into_iter()
+            .enumerate()
+            .map(|(index, raw)| NativeCapturedBlock {
+                wire_index: index as u32,
+                arrival_ordinal: index as u64,
+                raw: raw.to_string(),
+                partial_json: None,
+                state: NativeBlockState::ClosedFaithful,
+            })
+            .collect(),
+        usage: std::collections::BTreeMap::from([
+            ("input_tokens".into(), serde_json::json!(11)),
+            ("output_tokens".into(), serde_json::json!(7)),
+        ]),
+        messages_metadata: xai_grok_sampling_types::conversation::native_search_history::NativeMessagesCapture::CompatibilityUnrecorded,
+        latency_ms: Some(1),
+        http_dispatches: 1,
+        observed_bytes: 100,
+        failed_block: None,
+        view_roles: vec![None, None],
+        view_digests: Vec::new(),
+    }
+}
+
+fn u3_checkpoint(names: &[&str]) -> crate::persistence::native::NativeCheckpoint {
+    use crate::persistence::native::NativeCheckpoint;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let (_, inputs) = u3_specs_and_inputs();
+    let lease = NativeCaptureLease::issue(
+        "mock".into(),
+        "u3-deterministic".into(),
+        1,
+        1,
+        NATIVE_SOURCE_BYTES,
+    );
+    NativeCheckpoint::append_with_identity(
+        None,
+        &lease,
+        &[std::sync::Arc::new(u3_reference_attempt(names))],
+        &[],
+        Some(&inputs),
+    )
+    .unwrap()
+}
+
+fn u3_put_value(
+    checkpoint: &mut crate::persistence::native::NativeCheckpoint,
+    kind: &str,
+    value: &serde_json::Value,
+) -> xai_grok_sampling_types::conversation::native_search_history::NativeBlobRef {
+    use crate::persistence::native::digest;
+    let bytes = serde_json::to_vec(value).unwrap();
+    let reference = xai_grok_sampling_types::conversation::native_search_history::NativeBlobRef {
+        kind: kind.into(),
+        byte_len: bytes.len() as u64,
+        digest: digest(&bytes),
+    };
+    checkpoint
+        .blobs
+        .insert(reference.digest.clone(), bytes.into());
+    checkpoint
+        .blob_kinds
+        .insert(reference.digest.clone(), kind.into());
+    reference
+}
+
+fn u3_reseal_fixture(
+    mut checkpoint: crate::persistence::native::NativeCheckpoint,
+) -> crate::persistence::native::NativeCheckpoint {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    assert!(checkpoint.record.previous_checkpoint.is_none());
+    checkpoint.blobs.retain(|key, _| {
+        !matches!(
+            checkpoint.blob_kinds[key].as_str(),
+            "source" | "active" | "ledger"
+        )
+    });
+    checkpoint
+        .blob_kinds
+        .retain(|key, _| checkpoint.blobs.contains_key(key));
+    let source = match &checkpoint.identity {
+        NativeIdentityExtension::Revision1Unknown => {
+            serde_json::to_value(&checkpoint.source).unwrap()
+        }
+        NativeIdentityExtension::Revision2 {
+            eligible_member_links,
+            ..
+        } => serde_json::to_value(NativeSourceV2::from_parts(
+            checkpoint.source.clone(),
+            eligible_member_links.clone(),
+        ))
+        .unwrap(),
+    };
+    checkpoint.record.source = u3_put_value(&mut checkpoint, "source", &source);
+    checkpoint.record.lineage.source_digest = checkpoint.record.source.digest.clone();
+    for link in checkpoint
+        .ledger
+        .accounting
+        .iter_mut()
+        .chain(&mut checkpoint.active.view_links)
+    {
+        link.source_digest = checkpoint.record.source.digest.clone();
+    }
+    if let NativeIdentityExtension::Revision2 {
+        eligible_member_accounting,
+        ..
+    } = &mut checkpoint.identity
+    {
+        for witness in eligible_member_accounting {
+            witness.source_digest = checkpoint.record.source.digest.clone();
+        }
+    }
+    let active = serde_json::to_value(&checkpoint.active).unwrap();
+    checkpoint.record.active = u3_put_value(&mut checkpoint, "active", &active);
+    checkpoint.ledger.source_digest = checkpoint.record.source.digest.clone();
+    checkpoint.ledger.active_digest = checkpoint.record.active.digest.clone();
+    let ledger = match &checkpoint.identity {
+        NativeIdentityExtension::Revision1Unknown => {
+            serde_json::to_value(&checkpoint.ledger).unwrap()
+        }
+        NativeIdentityExtension::Revision2 {
+            eligible_member_accounting,
+            ..
+        } => serde_json::to_value(NativeLedgerV2::from_parts(
+            checkpoint.ledger.clone(),
+            eligible_member_accounting.clone(),
+        ))
+        .unwrap(),
+    };
+    checkpoint.record.ledger = u3_put_value(&mut checkpoint, "ledger", &ledger);
+    checkpoint.bytes = serde_json::to_vec(&checkpoint.record).unwrap().into();
+    checkpoint.seal_capacity().unwrap();
+    checkpoint
+}
+
+fn u3_decode(
+    checkpoint: &crate::persistence::native::NativeCheckpoint,
+) -> Result<
+    crate::persistence::native::NativeCheckpoint,
+    xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+> {
+    crate::persistence::native::NativeCheckpoint::decode(checkpoint.bytes.to_vec(), |reference| {
+        checkpoint.blobs.get(&reference.digest).map(|bytes| bytes.to_vec())
+            .ok_or(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::InvalidReference)
+    })
+}
+
+#[tokio::test]
+async fn native_identity_companion_reaches_persisted_slot() {
+    use crate::persistence::native::NativeAppendAck;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let (specs, inputs) = u3_specs_and_inputs();
+    let mut config = test_config();
+    config.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+    config.supports_search_tool = true;
+    let h = TestHarness::with_config(Vec::new(), config);
+    let candidates = crate::NativeToolCandidates::with_mcp_membership(
+        specs.clone(),
+        specs.iter().map(|spec| spec.name.clone()).collect(),
+    )
+    .with_native_inputs(Some(inputs.clone()));
+    let (request, _) = h
+        .handle
+        .build_request_with_binding(
+            u8_with_entry(candidates),
+            None,
+            false,
+            None,
+            "u3-conversation".into(),
+            "u3-build".into(),
+        )
+        .await
+        .unwrap();
+    let submitted = request.native_eligible_inputs.as_ref().unwrap();
+    assert!(submitted.matches_specs(&request.tools));
+    assert_eq!(
+        submitted
+            .entries()
+            .iter()
+            .map(|entry| (
+                entry.namespace_kind(),
+                entry.qualified_namespace(),
+                entry.child_name(),
+                entry.schema_digest()
+            ))
+            .collect::<Vec<_>>(),
+        inputs
+            .entries()
+            .iter()
+            .map(|entry| (
+                entry.namespace_kind(),
+                entry.qualified_namespace(),
+                entry.child_name(),
+                entry.schema_digest()
+            ))
+            .collect::<Vec<_>>()
+    );
+    let lease = h
+        .handle
+        .begin_native_capture_with_identity(
+            "mock".into(),
+            "u3-actor".into(),
+            1,
+            request.native_eligible_inputs.clone(),
+        )
+        .await
+        .unwrap();
+    let attempt = std::sync::Arc::new(u3_reference_attempt(&["alpha__lookup", "zeta__fetch"]));
+    assert!(matches!(
+        h.handle
+            .append_native_evidence(
+                "u3-actor".into(),
+                lease.clone(),
+                NativeEvidenceEvent::Attempt(attempt.clone())
+            )
+            .await
+            .unwrap(),
+        NativeAppendAck::Applied { .. }
+    ));
+    let checkpoint = h
+        .handle
+        .read_native_history()
+        .await
+        .unwrap()
+        .checkpoint
+        .unwrap();
+    let loaded = u3_decode(&checkpoint).unwrap();
+    assert_eq!(
+        loaded.eligible_members().unwrap(),
+        checkpoint.eligible_members().unwrap()
+    );
+    assert_eq!(loaded.source.eligible_snapshots.len(), 2);
+    for (ordinal, link) in loaded.eligible_members().unwrap().iter().enumerate() {
+        let NativeEligibleMemberIdentity::Backed { eligible_ref } = &link.identity else {
+            panic!("U3 actor must preserve every identity");
+        };
+        let snapshot: NativeEligibleSnapshot =
+            serde_json::from_slice(&loaded.blobs[&eligible_ref.digest]).unwrap();
+        assert_eq!(
+            (
+                snapshot.namespace_kind,
+                snapshot.qualified_namespace.as_str(),
+                snapshot.child_name.as_str()
+            ),
+            (
+                NativeNamespaceKind::Mcp,
+                ["alpha", "zeta"][ordinal],
+                ["lookup", "fetch"][ordinal]
+            )
+        );
+        assert_eq!(
+            loaded.blobs[&snapshot.schema.digest].as_ref(),
+            inputs.entries()[ordinal].schema_bytes()
+        );
+        assert_eq!(
+            snapshot.binding,
+            loaded.source.producing_bindings[0].origin_ref
+        );
+    }
+    assert_eq!(
+        h.handle
+            .append_native_evidence(
+                "u3-actor".into(),
+                lease.clone(),
+                NativeEvidenceEvent::Attempt(attempt)
+            )
+            .await
+            .unwrap(),
+        NativeAppendAck::Unchanged
+    );
+    h.handle
+        .append_native_evidence("u3-actor".into(), lease, NativeEvidenceEvent::End)
+        .await
+        .unwrap();
+    assert_eq!(
+        h.handle
+            .read_native_history()
+            .await
+            .unwrap()
+            .checkpoint
+            .unwrap()
+            .bytes,
+        checkpoint.bytes
+    );
+    for (request_id, retry) in [("u3-retry-owner", true), ("u3-terminal-owner", false)] {
+        let candidates = crate::NativeToolCandidates::with_mcp_membership(
+            specs.clone(),
+            specs.iter().map(|spec| spec.name.clone()).collect(),
+        )
+        .with_native_inputs(Some(inputs.clone()));
+        let (request, _) = h
+            .handle
+            .build_request_with_binding(
+                u8_with_entry(candidates),
+                None,
+                false,
+                None,
+                "u3-owner".into(),
+                request_id.into(),
+            )
+            .await
+            .unwrap();
+        let weak = std::sync::Arc::downgrade(request.native_eligible_inputs.as_ref().unwrap());
+        let lease = h
+            .handle
+            .begin_native_capture_with_identity(
+                "mock".into(),
+                request_id.into(),
+                1,
+                request.native_eligible_inputs.clone(),
+            )
+            .await
+            .unwrap();
+        drop(request);
+        assert_eq!(
+            weak.strong_count(),
+            1,
+            "the issued actor lease owns the only remaining request envelope"
+        );
+        let mut partial = u3_reference_attempt(&["alpha__lookup", "zeta__fetch"]);
+        partial.status = NativeResponseStatus::PartialTerminal(NativeUnavailable::Fidelity);
+        partial.stream_complete = false;
+        assert!(matches!(
+            h.handle
+                .append_native_evidence(
+                    request_id.into(),
+                    lease.clone(),
+                    NativeEvidenceEvent::Attempt(std::sync::Arc::new(partial))
+                )
+                .await
+                .unwrap(),
+            NativeAppendAck::Applied { .. }
+        ));
+        assert_eq!(
+            weak.strong_count(),
+            1,
+            "a still-live lease must retain identity for another attempt"
+        );
+        if retry {
+            let mut accepted = u3_reference_attempt(&["alpha__lookup", "zeta__fetch"]);
+            accepted.attempt = 2;
+            assert!(matches!(
+                h.handle
+                    .append_native_evidence(
+                        request_id.into(),
+                        lease.clone(),
+                        NativeEvidenceEvent::Attempt(std::sync::Arc::new(accepted))
+                    )
+                    .await
+                    .unwrap(),
+                NativeAppendAck::Applied { .. }
+            ));
+            let stored = h
+                .handle
+                .read_native_history()
+                .await
+                .unwrap()
+                .checkpoint
+                .unwrap();
+            assert!(
+                stored
+                    .eligible_members()
+                    .unwrap()
+                    .iter()
+                    .rev()
+                    .take(2)
+                    .all(|link| matches!(
+                        link.identity,
+                        NativeEligibleMemberIdentity::Backed { .. }
+                    ))
+            );
+        }
+        assert_eq!(
+            h.handle
+                .append_native_evidence(request_id.into(), lease.clone(), NativeEvidenceEvent::End)
+                .await
+                .unwrap(),
+            NativeAppendAck::Released
+        );
+        h.handle.get_conversation().await;
+        assert!(lease.is_finished());
+        assert_eq!(
+            weak.strong_count(),
+            0,
+            "U3 End must release the transient envelope after acknowledged terminal evidence without pruning the admitted lease"
+        );
+    }
+}
+
+#[test]
+fn native_identity_links_reject_invalid_coordinates_and_charge_each_member() {
+    use crate::persistence::native::{NativeCheckpoint, digest};
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let base = u3_checkpoint(&["alpha__lookup", "zeta__fetch"]);
+    assert_eq!(
+        u3_decode(&base).unwrap().eligible_members().unwrap(),
+        base.eligible_members().unwrap()
+    );
+    for fault in [
+        "missing",
+        "duplicate",
+        "swapped",
+        "ordinal",
+        "occurrence",
+        "response",
+        "alias",
+        "kind",
+        "length",
+        "digest",
+        "binding",
+        "schema",
+    ] {
+        let mut bad = base.clone();
+        if matches!(fault, "binding" | "schema") {
+            let original = bad.source.eligible_snapshots[1].clone();
+            let mut snapshot: serde_json::Value =
+                serde_json::from_slice(&bad.blobs[&original.digest]).unwrap();
+            if fault == "schema" {
+                let other: serde_json::Value =
+                    serde_json::from_slice(&bad.blobs[&bad.source.eligible_snapshots[0].digest])
+                        .unwrap();
+                snapshot["schema"] = other["schema"].clone();
+            } else {
+                let descriptor = serde_json::json!({"request":"foreign-request","generation":null,"origin":{"status":"Unknown","reason":"offline wrong binding"}});
+                let reference = u3_put_value(&mut bad, "producing_binding", &descriptor);
+                bad.source.producing_bindings.push(NativeProducingBinding {
+                    request: "foreign-request".into(),
+                    generation: None,
+                    origin: descriptor["origin"].clone(),
+                    origin_ref: reference.clone(),
+                });
+                snapshot["binding"] = serde_json::to_value(reference).unwrap();
+            }
+            let reference = u3_put_value(&mut bad, "eligible_snapshot", &snapshot);
+            bad.source.eligible_snapshots.push(reference.clone());
+            let NativeIdentityExtension::Revision2 {
+                eligible_member_links,
+                ..
+            } = &mut bad.identity
+            else {
+                unreachable!()
+            };
+            eligible_member_links[1].identity = NativeEligibleMemberIdentity::Backed {
+                eligible_ref: reference,
+            };
+        } else {
+            let NativeIdentityExtension::Revision2 {
+                eligible_member_links: links,
+                ..
+            } = &mut bad.identity
+            else {
+                unreachable!()
+            };
+            match fault {
+                "missing" => {
+                    links.pop();
+                }
+                "duplicate" => links.push(links[1].clone()),
+                "swapped" => links.swap(0, 1),
+                "ordinal" => links[1].source.submember = Some(2),
+                "occurrence" => links[1].source.occurrence = 0,
+                "response" => links[1].source.response = 1,
+                "alias" => links[1].identity = links[0].identity.clone(),
+                "kind" | "length" | "digest" => {
+                    let NativeEligibleMemberIdentity::Backed { eligible_ref } =
+                        &mut links[1].identity
+                    else {
+                        unreachable!()
+                    };
+                    match fault {
+                        "kind" => eligible_ref.kind = "raw_block".into(),
+                        "length" => eligible_ref.byte_len += 1,
+                        _ => eligible_ref.digest = "a".repeat(64),
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        let bad = u3_reseal_fixture(bad);
+        assert_eq!(
+            digest(&bad.bytes),
+            digest(&serde_json::to_vec(&bad.record).unwrap())
+        );
+        assert!(
+            u3_decode(&bad).is_err(),
+            "A1 hash-consistent inner fault must refuse: {fault}"
+        );
+    }
+    let mut unknown = base.clone();
+    let NativeIdentityExtension::Revision2 {
+        eligible_member_links,
+        ..
+    } = &mut unknown.identity
+    else {
+        unreachable!()
+    };
+    eligible_member_links[1].identity = NativeEligibleMemberIdentity::Unavailable {
+        reason: NativeUnavailable::UnknownIdentity,
+    };
+    unknown.source.ordered_blocks[1].eligible_unavailable =
+        Some(NativeUnavailable::UnknownIdentity);
+    let unknown = u3_reseal_fixture(unknown);
+    assert!(matches!(
+        u3_decode(&unknown).unwrap().eligible_members().unwrap()[1].identity,
+        NativeEligibleMemberIdentity::Unavailable {
+            reason: NativeUnavailable::UnknownIdentity
+        }
+    ));
+    for field in [
+        "reader_floor",
+        "policy_revision",
+        "limits_revision",
+        "schema_version",
+    ] {
+        let mut record = serde_json::to_value(&base.record).unwrap();
+        record[field] = serde_json::json!(if field == "reader_floor" { 1 } else { 99 });
+        assert!(matches!(
+            NativeCheckpoint::decode(serde_json::to_vec(&record).unwrap(), |reference| Ok(base
+                .blobs[&reference.digest]
+                .to_vec())),
+            Err(NativeUnavailable::UnsupportedVersion)
+        ));
+    }
+    for partition in ["source", "ledger"] {
+        let mut bad = base.clone();
+        let reference = if partition == "source" {
+            bad.record.source.clone()
+        } else {
+            bad.record.ledger.clone()
+        };
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&bad.blobs[&reference.digest]).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove(if partition == "source" {
+                "eligible_member_links"
+            } else {
+                "eligible_member_accounting"
+            });
+        let reference = u3_put_value(&mut bad, partition, &value);
+        if partition == "source" {
+            bad.record.source = reference;
+            bad.record.lineage.source_digest = bad.record.source.digest.clone();
+        } else {
+            bad.record.ledger = reference;
+        }
+        bad.bytes = serde_json::to_vec(&bad.record).unwrap().into();
+        assert!(
+            u3_decode(&bad).is_err(),
+            "required v2 {partition} vector cannot default"
+        );
+    }
+    let mut disguise = base.clone();
+    let mut source: serde_json::Value =
+        serde_json::from_slice(&disguise.blobs[&disguise.record.source.digest]).unwrap();
+    source["schema_version"] = serde_json::json!(1);
+    disguise.record.schema_version = 1;
+    disguise.record.reader_floor = 1;
+    disguise.record.source = u3_put_value(&mut disguise, "source", &source);
+    disguise.record.lineage.source_digest = disguise.record.source.digest.clone();
+    disguise.bytes = serde_json::to_vec(&disguise.record).unwrap().into();
+    assert!(
+        u3_decode(&disguise).is_err(),
+        "v1 cannot disguise v2 fields"
+    );
+    let (_, inputs) = u3_specs_and_inputs();
+    let lease = NativeCaptureLease::issue(
+        "mock".into(),
+        "u3-deterministic".into(),
+        1,
+        1,
+        NATIVE_SOURCE_BYTES,
+    );
+    let mut legacy = NativeCheckpoint::append(
+        None,
+        &lease,
+        &[std::sync::Arc::new(u3_reference_attempt(&[
+            "alpha__lookup",
+            "zeta__fetch",
+        ]))],
+        &[],
+    )
+    .unwrap();
+    for (key, value) in &base.blobs {
+        if matches!(
+            base.blob_kinds[key].as_str(),
+            "eligible_schema" | "eligible_snapshot"
+        ) {
+            legacy.blobs.insert(key.clone(), value.clone());
+            legacy
+                .blob_kinds
+                .insert(key.clone(), base.blob_kinds[key].clone());
+        }
+    }
+    legacy.source.eligible_snapshots = base.source.eligible_snapshots.clone();
+    legacy.source.ordered_blocks[1].eligible_ref = Some(base.source.eligible_snapshots[0].clone());
+    let legacy = u3_reseal_fixture(legacy);
+    let loaded = u3_decode(&legacy).unwrap();
+    assert!(
+        loaded
+            .eligible_members()
+            .unwrap()
+            .iter()
+            .all(|link| matches!(
+                link.identity,
+                NativeEligibleMemberIdentity::Unavailable {
+                    reason: NativeUnavailable::UnknownIdentity
+                }
+            ))
+    );
+    let mut next = u3_reference_attempt(&["alpha__lookup", "zeta__fetch"]);
+    next.attempt = 2;
+    let migrated = NativeCheckpoint::append_with_identity(
+        Some(&loaded),
+        &lease,
+        &[std::sync::Arc::new(next)],
+        &[],
+        Some(&inputs),
+    )
+    .unwrap();
+    assert_eq!(
+        &migrated.source.ordered_blocks[..2],
+        loaded.source.ordered_blocks.as_slice()
+    );
+    assert_eq!(
+        &migrated.ledger.accounting[..2],
+        loaded.ledger.accounting.as_slice()
+    );
+    assert!(
+        migrated.eligible_members().unwrap()[..2]
+            .iter()
+            .all(|link| matches!(
+                link.identity,
+                NativeEligibleMemberIdentity::Unavailable {
+                    reason: NativeUnavailable::UnknownIdentity
+                }
+            ))
+    );
+    assert!(
+        migrated.eligible_members().unwrap()[2..]
+            .iter()
+            .all(|link| matches!(link.identity, NativeEligibleMemberIdentity::Backed { .. }))
+    );
+    assert!(u3_decode(&migrated).is_ok());
+    for names in [
+        vec![],
+        vec!["alpha__lookup"],
+        vec!["alpha__lookup", "zeta__fetch"],
+        vec!["alpha__lookup", "alpha__lookup"],
+    ] {
+        let checkpoint = u3_checkpoint(&names);
+        assert_eq!(checkpoint.source.ordered_blocks.len(), 2);
+        assert_eq!(checkpoint.eligible_members().unwrap().len(), names.len());
+        assert_eq!(
+            checkpoint.record.capacity["ledger_members"],
+            4 + names.len() as u64
+        );
+        assert_eq!(
+            checkpoint.reservation().unwrap().current,
+            checkpoint.reservation().unwrap().staging
+        );
+        assert_eq!(
+            checkpoint.reservation().unwrap().staging,
+            checkpoint.reservation().unwrap().backup
+        );
+    }
+    let fit = u3_checkpoint(&vec!["alpha__lookup"; 254]);
+    assert_eq!(
+        fit.ledger.groups[0].members.len() + fit.eligible_members().unwrap().len(),
+        NATIVE_GROUP_MEMBERS as usize
+    );
+    assert!(fit.record.capacity["source_bytes"] < NATIVE_SOURCE_BYTES);
+    assert!(fit.record.capacity["ledger_bytes"] < NATIVE_LEDGER_BYTES);
+    assert!(matches!(
+        NativeCheckpoint::append_with_identity(
+            None,
+            &lease,
+            &[std::sync::Arc::new(u3_reference_attempt(&vec![
+                "alpha__lookup";
+                255
+            ]))],
+            &[],
+            Some(&inputs)
+        ),
+        Err(NativeUnavailable::Capacity)
+    ));
+    let mut ledger_fit = base.clone();
+    ledger_fit.ledger.transitions = vec![
+        serde_json::json!({});
+        (NATIVE_LEDGER_MEMBERS - base.record.capacity["ledger_members"])
+            as usize
+    ];
+    let ledger_fit = u3_reseal_fixture(ledger_fit);
+    assert_eq!(
+        ledger_fit.record.capacity["ledger_members"],
+        NATIVE_LEDGER_MEMBERS
+    );
+    assert!(u3_decode(&ledger_fit).is_ok());
+    let mut over = ledger_fit.clone();
+    over.ledger.transitions.push(serde_json::json!({}));
+    assert_eq!(over.seal_capacity(), Err(NativeUnavailable::Capacity));
+    let links = base.eligible_members().unwrap();
+    let NativeIdentityExtension::Revision2 {
+        eligible_member_accounting: witnesses,
+        ..
+    } = &base.identity
+    else {
+        unreachable!()
+    };
+    let source_delta = serde_json::to_vec(&links).unwrap().len() as u64 - 2;
+    let witness_delta = serde_json::to_vec(witnesses).unwrap().len() as u64 - 2;
+    let additional = source_delta + 2 * witness_delta;
+    for (budget, fits) in [(additional, true), (additional - 1, false)] {
+        let lease =
+            NativeCaptureLease::issue("mock".into(), "u3-deterministic".into(), 1, 1, budget);
+        let result = NativeCheckpoint::append_with_identity(
+            None,
+            &lease,
+            &[std::sync::Arc::new(u3_reference_attempt(&[
+                "alpha__lookup",
+                "zeta__fetch",
+            ]))],
+            &[],
+            Some(&inputs),
+        );
+        assert_eq!(
+            result.is_ok(),
+            fits,
+            "actual link and terminal-copy preflight must respect the issued budget"
+        );
+        if fits {
+            assert_eq!(
+                lease.charged().unwrap(),
+                additional,
+                "each encoded identity link and ledger copy is reserved before growth"
+            );
+        } else {
+            assert!(matches!(result, Err(NativeUnavailable::Capacity)));
+        }
+    }
+    let (specs, inputs) = u3_specs_and_inputs();
+    let function = |index: usize, name: &str| serde_json::json!({"type":"function","name":name,"description":specs[index].description,"parameters":specs[index].parameters});
+    for (tools, expected) in [
+        (
+            vec![function(0, "alpha__lookup"), function(1, "zeta__fetch")],
+            vec!["lookup", "fetch"],
+        ),
+        (
+            vec![
+                serde_json::json!({"type":"namespace","name":"alpha","tools":[function(0, "lookup"),function(0, "lookup")]}),
+                serde_json::json!({"type":"namespace","name":"zeta","tools":[function(1, "fetch")]}),
+            ],
+            vec!["lookup", "lookup", "fetch"],
+        ),
+        (vec![], vec![]),
+    ] {
+        let raw = serde_json::json!({"type":"tool_search_output","execution":"server","status":"completed","tools":tools});
+        let mut attempt = u3_reference_attempt(&[]);
+        attempt.blocks = vec![NativeCapturedBlock {
+            wire_index: 0,
+            arrival_ordinal: 0,
+            raw: raw.to_string(),
+            partial_json: None,
+            state: NativeBlockState::ClosedFaithful,
+        }];
+        let lease = NativeCaptureLease::issue(
+            "mock".into(),
+            "u3-response-shapes".into(),
+            1,
+            1,
+            NATIVE_SOURCE_BYTES,
+        );
+        let checkpoint = NativeCheckpoint::append_with_identity(
+            None,
+            &lease,
+            &[std::sync::Arc::new(attempt)],
+            &[],
+            Some(&inputs),
+        )
+        .unwrap();
+        let loaded = u3_decode(&checkpoint).unwrap();
+        let names: Vec<_> = loaded
+            .eligible_members()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .map(|(ordinal, link)| {
+                assert_eq!(link.source.submember, Some(ordinal as u64));
+                let NativeEligibleMemberIdentity::Backed { eligible_ref } = &link.identity else {
+                    panic!("namespace children retain exact typed identity");
+                };
+                let snapshot: NativeEligibleSnapshot =
+                    serde_json::from_slice(&loaded.blobs[&eligible_ref.digest]).unwrap();
+                snapshot.child_name
+            })
+            .collect();
+        assert_eq!(names, expected);
+        assert_eq!(
+            loaded.source.ordered_blocks.len(),
+            1,
+            "reference expansion never duplicates the raw result"
+        );
+    }
+}
+
+#[tokio::test]
+async fn native_primary_resolution_is_owned_idempotent_and_source_preserving() {
+    u5a_primary_capacity_controls();
+    use crate::persistence::native::{NativeAppendAck, NativePrimaryDecision};
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    for with_identity in [false, true] {
+        let h = TestHarness::with_config(Vec::new(), test_config());
+        let (_, inputs) = u3_specs_and_inputs();
+        let inputs = with_identity.then_some(inputs);
+        for decision in [
+            NativePrimaryDecision::Rejected,
+            NativePrimaryDecision::Committed,
+        ] {
+            let request = if decision == NativePrimaryDecision::Rejected {
+                "u5a-reject"
+            } else {
+                "u5a-commit"
+            };
+            let lease = h
+                .handle
+                .begin_native_primary_capture("mock".into(), request.into(), 1, inputs.clone())
+                .await
+                .unwrap();
+            let mut attempt = u3_reference_attempt(&["alpha__lookup", "zeta__fetch"]);
+            let items: Vec<_> = attempt
+                .blocks
+                .iter()
+                .map(
+                    |block| xai_grok_sampling_types::ConversationItem::Discovery {
+                        item: xai_grok_sampling_types::tool_search::ToolSearchItem::from_wire(
+                            serde_json::from_str(&block.raw).unwrap(),
+                        )
+                        .unwrap(),
+                    },
+                )
+                .collect();
+            attempt.view_roles = vec![Some((0, "Discovery".into())), Some((1, "Discovery".into()))];
+            attempt.view_digests = items
+                .iter()
+                .map(|item| {
+                    crate::persistence::native::history_boundary(std::slice::from_ref(item))
+                        .unwrap()
+                        .digest
+                })
+                .collect();
+            h.handle
+                .append_native_evidence(
+                    request.into(),
+                    lease.clone(),
+                    NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt)),
+                )
+                .await
+                .unwrap();
+            let source_only = h
+                .handle
+                .read_native_history()
+                .await
+                .unwrap()
+                .checkpoint
+                .unwrap();
+            assert!(
+                source_only
+                    .active
+                    .view_links
+                    .iter()
+                    .all(|entry| entry.source.producing_binding != request)
+            );
+            let foreign = NativeCaptureLease::issue(
+                "mock".into(),
+                request.into(),
+                1,
+                lease.ordinal(),
+                NATIVE_SOURCE_BYTES,
+            );
+            assert!(
+                h.handle
+                    .resolve_native_primary(foreign, decision)
+                    .await
+                    .is_err(),
+                "foreign capability cannot resolve another lease"
+            );
+            h.handle
+                .append_native_evidence(request.into(), lease.clone(), NativeEvidenceEvent::End)
+                .await
+                .unwrap();
+            lease.revoke_view();
+            if decision == NativePrimaryDecision::Committed {
+                for item in &items {
+                    h.handle.push_model_output(item.clone());
+                }
+                h.handle.get_conversation().await;
+            }
+            assert!(
+                matches!(
+                    h.handle
+                        .resolve_native_primary(lease.clone(), decision)
+                        .await
+                        .unwrap(),
+                    NativeAppendAck::Applied { .. }
+                ),
+                "normal End is not rejection authority"
+            );
+            let resolved = h
+                .handle
+                .read_native_history()
+                .await
+                .unwrap()
+                .checkpoint
+                .unwrap();
+            assert_eq!(resolved.source, source_only.source);
+            assert_eq!(resolved.identity, source_only.identity);
+            assert_eq!(resolved.record.source, source_only.record.source);
+            assert_eq!(resolved.ledger.usage, source_only.ledger.usage);
+            assert_eq!(
+                resolved.ledger.observations,
+                source_only.ledger.observations
+            );
+            assert_eq!(
+                h.handle
+                    .resolve_native_primary(lease.clone(), decision)
+                    .await
+                    .unwrap(),
+                NativeAppendAck::Unchanged
+            );
+            let opposite = if decision == NativePrimaryDecision::Committed {
+                NativePrimaryDecision::Rejected
+            } else {
+                NativePrimaryDecision::Committed
+            };
+            assert!(
+                h.handle
+                    .resolve_native_primary(lease, opposite)
+                    .await
+                    .is_err(),
+                "opposite resolution cannot rewrite a completed decision"
+            );
+            let own: Vec<_> = resolved
+                .active
+                .view_links
+                .iter()
+                .filter(|entry| entry.source.producing_binding == request)
+                .collect();
+            assert_eq!(
+                own.len(),
+                if decision == NativePrimaryDecision::Committed {
+                    2
+                } else {
+                    0
+                },
+                "only a committed primary publishes its complete intended mapping"
+            );
+            assert!(
+                resolved
+                    .ledger
+                    .groups
+                    .iter()
+                    .all(|group| group.state == "Completed")
+            );
+            u3_decode(&resolved).unwrap();
+            let mut bad = (*resolved).clone();
+            bad.ledger.accounting[0].role = "unowned-change".into();
+            assert!(
+                bad.extends(&source_only).is_err(),
+                "non-owned accounting change is rejected by the predecessor validator"
+            );
+        }
+    }
+}
+
+fn u5a_primary_capacity_controls() {
+    use crate::persistence::native::{
+        NativeCheckpoint, NativePrimaryDecision, NativePrimaryPublication, history_boundary,
+    };
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    for with_identity in [false, true] {
+        let (_, inputs) = u3_specs_and_inputs();
+        let inputs = with_identity.then_some(inputs);
+        for empty in [false, true] {
+            let mut attempt = u3_reference_attempt(&["alpha__lookup", "zeta__fetch"]);
+            if empty {
+                attempt.blocks.clear();
+            }
+            let items: Vec<_> = attempt
+                .blocks
+                .iter()
+                .map(|block| ConversationItem::Discovery {
+                    item: xai_grok_sampling_types::tool_search::ToolSearchItem::from_wire(
+                        serde_json::from_str(&block.raw).unwrap(),
+                    )
+                    .unwrap(),
+                })
+                .collect();
+            attempt.view_roles = items
+                .iter()
+                .enumerate()
+                .map(|(index, _)| Some((index as u64, "Discovery".into())))
+                .collect();
+            attempt.view_digests = items
+                .iter()
+                .map(|item| history_boundary(std::slice::from_ref(item)).unwrap().digest)
+                .collect();
+            let attempt = std::sync::Arc::new(attempt);
+            let issue = |budget| {
+                NativeCaptureLease::issue("mock".into(), "u5a-capacity".into(), 1, 1, budget)
+            };
+            let lease = issue(NATIVE_SOURCE_BYTES);
+            let legacy = NativeCheckpoint::capture_allocation_with_identity(
+                None,
+                &lease,
+                &[],
+                inputs.as_deref(),
+            )
+            .unwrap();
+            let primary =
+                NativeCheckpoint::capture_allocation_primary(None, &lease, &[], inputs.as_deref())
+                    .unwrap();
+            assert!(
+                primary.0 < legacy.0 && primary.1 >= legacy.1 && primary.2 > legacy.2,
+                "primary probe includes its real pending and both decision encodings without removing old terms"
+            );
+            let pending = NativeCheckpoint::append_with_publication(
+                None,
+                &lease,
+                std::slice::from_ref(&attempt),
+                &[],
+                inputs.as_deref(),
+                NativePrimaryPublication::Deferred,
+            )
+            .unwrap();
+            assert!(pending.active.view_links.is_empty());
+            assert!(
+                pending
+                    .ledger
+                    .groups
+                    .iter()
+                    .all(|group| group.state == "Completed")
+            );
+            assert!(pending.ledger.lifecycle.waiting_clients.is_empty());
+            assert_eq!(pending.ledger.transitions.len(), 1);
+            assert_eq!(
+                pending.ledger.transitions[0]["primary_resolution"],
+                "Pending"
+            );
+            let reserved = pending.reservation().unwrap();
+            assert!(
+                pending.record.capacity["terminal_active_bytes"] > 0
+                    && pending.record.capacity["terminal_ledger_bytes"] > 0,
+                "Pending primary reserves decision copies without LivePending groups, including zero blocks"
+            );
+            assert_eq!(reserved.current, reserved.staging);
+            assert_eq!(reserved.staging, reserved.backup);
+            assert_eq!(
+                reserved.validate().unwrap(),
+                reserved.current.bytes().unwrap() * 3 + NATIVE_CONTROL_BYTES
+            );
+            let intended = pending
+                .pending_primary(&lease, std::slice::from_ref(&attempt), &[])
+                .unwrap()
+                .unwrap();
+            if !empty {
+                let wrong = vec![ConversationItem::user("wrong committed response"); items.len()];
+                assert!(matches!(
+                    pending.resolve_primary(&intended, NativePrimaryDecision::Committed, &wrong),
+                    Err(NativeUnavailable::StaleHistory)
+                ));
+            }
+            for decision in [
+                NativePrimaryDecision::Committed,
+                NativePrimaryDecision::Rejected,
+            ] {
+                let resolved = pending
+                    .resolve_primary(
+                        &intended,
+                        decision,
+                        if decision == NativePrimaryDecision::Committed {
+                            &items
+                        } else {
+                            &[]
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(resolved.source, pending.source);
+                assert_eq!(resolved.identity, pending.identity);
+                assert_eq!(resolved.record.source, pending.record.source);
+                assert_eq!(
+                    resolved.ledger.accounting.len(),
+                    pending.ledger.accounting.len()
+                );
+                assert_eq!(resolved.ledger.transitions.len(), 1);
+                u3_decode(&resolved).unwrap();
+                assert!(
+                    resolved.record.capacity["active_bytes"] <= reserved.current.active_bytes,
+                    "actual primary active partitions fit the predecision reservation"
+                );
+                assert!(
+                    resolved.record.capacity["ledger_bytes"] <= reserved.current.ledger_bytes,
+                    "actual primary ledger partitions fit the predecision reservation"
+                );
+            }
+            let exact_charge = lease.charged().unwrap();
+            assert!(exact_charge > 0);
+            for (budget, fits) in [(exact_charge, true), (exact_charge - 1, false)] {
+                let bounded = issue(budget);
+                let result = NativeCheckpoint::append_with_publication(
+                    None,
+                    &bounded,
+                    std::slice::from_ref(&attempt),
+                    &[],
+                    inputs.as_deref(),
+                    NativePrimaryPublication::Deferred,
+                );
+                assert_eq!(
+                    result.is_ok(),
+                    fits,
+                    "actual primary control and A1 member preflight has an exact last-fit boundary"
+                );
+                if !fits {
+                    assert!(matches!(result, Err(NativeUnavailable::Capacity)));
+                }
+            }
+            if empty {
+                let mut full = pending.clone();
+                let remaining = NATIVE_LEDGER_MEMBERS - full.record.capacity["ledger_members"];
+                full.ledger.transitions.extend(std::iter::repeat_n(
+                    serde_json::json!({}),
+                    remaining as usize,
+                ));
+                let full = u3_reseal_fixture(full);
+                assert_eq!(
+                    full.record.capacity["ledger_members"],
+                    NATIVE_LEDGER_MEMBERS
+                );
+                assert!(full.record.capacity["ledger_bytes"] < NATIVE_LEDGER_BYTES);
+                u3_decode(&full).unwrap();
+                let mut over = full;
+                over.ledger.transitions.push(serde_json::json!({}));
+                assert_eq!(
+                    over.seal_capacity(),
+                    Err(NativeUnavailable::Capacity),
+                    "primary-resolution terminal member is charged at the real ledger-member ceiling"
+                );
+            }
+        }
+    }
+}
+
+/// waj2-U8 transport precondition: a bound build now needs an explicitly
+/// captured entry. These fixtures drive the legacy-equivalent route, so they
+/// attach Inactive/SendOnly; every assertion stays as written.
+fn u8_inactive_entry() -> crate::NativeHistoryEntry {
+    crate::NativeHistoryEntry::send_only(
+        xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive,
+    )
+}
+
+fn u8_with_entry(candidates: crate::NativeToolCandidates) -> crate::NativeToolCandidates {
+    candidates
+        .with_history_entry(u8_inactive_entry())
+        .expect("freshly built candidates carry no entry")
+}
+
+#[tokio::test]
+async fn native_history_bound_builder_maps_retained_and_request_only_effects() {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    for persist_reminder in [false, true] {
+        let mut items = bound_build_items();
+        items.push(ConversationItem::assistant_tool_calls(vec![
+            xai_grok_sampling_types::ToolCall {
+                namespace: None,
+                id: "durable-sentinel-call".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            },
+        ]));
+        items.push(ConversationItem::tool_result(
+            "durable-sentinel-call",
+            "DURABLE_SENTINEL".repeat(1000),
+        ));
+        for index in 0..14 {
+            items.push(ConversationItem::user(format!(
+                "later ordinary turn {index}"
+            )));
+        }
+        let mut harness = TestHarness::with_config(items, bound_build_rows().0.config);
+        harness.handle.record_token_usage(100_000);
+        harness.handle.get_conversation().await;
+        harness.drain_events();
+        harness.drain_persistence();
+        let (request, _) = harness
+            .handle
+            .build_request_with_binding(
+                crate::NativeToolCandidates::builtins_only(bound_build_specs())
+                    .with_history_entry(crate::NativeHistoryEntry::send_only(
+                        NativeHistoryRequirement::Selected,
+                    ))
+                    .unwrap(),
+                Some("request-reminder-input".into()),
+                persist_reminder,
+                None,
+                "mapping-lineage".into(),
+                "mapping-request".into(),
+            )
+            .await
+            .unwrap();
+        let durable = harness.handle.get_conversation().await;
+        let preparation = request.native_bound_preparation.as_ref().unwrap();
+        assert_eq!(
+            preparation.history(),
+            &crate::persistence::native::history_boundary(&durable).unwrap()
+        );
+        assert_eq!(preparation.mapping().durable(), preparation.history());
+        assert_eq!(
+            preparation.mapping().send(),
+            &crate::persistence::native::history_boundary(&request.items).unwrap()
+        );
+        assert_ne!(
+            preparation.mapping().durable(),
+            preparation.mapping().send()
+        );
+        let sentinel_index = durable.iter().position(|item| matches!(item,
+            ConversationItem::ToolResult(result) if result.content.contains("DURABLE_SENTINEL")
+        )).unwrap();
+        let send_index = preparation
+            .mapping()
+            .send_for_durable(sentinel_index as u32)
+            .unwrap() as usize;
+        assert!(
+            matches!(&request.items[send_index], ConversationItem::ToolResult(result)
+            if result.content.as_ref() == super::request_builder::HARD_CLEAR_PLACEHOLDER)
+        );
+        let relation = &preparation.mapping().entries()[send_index];
+        assert_eq!(relation.durable_index(), Some(sentinel_index as u32));
+        assert!(
+            relation
+                .transforms()
+                .contains(&NativeHistoryTransform::PrunedHardClear)
+        );
+        assert_eq!(
+            durable[0].text_content().contains("request-reminder-input"),
+            persist_reminder
+        );
+        assert!(
+            request.items[0]
+                .text_content()
+                .contains("request-reminder-input")
+        );
+        assert_eq!(
+            harness
+                .drain_events()
+                .iter()
+                .filter(|event| matches!(event, ChatStateEvent::ImageBudget { .. }))
+                .count(),
+            1
+        );
+        let records = harness.drain_persistence();
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| matches!(record, PersistenceRecord::ReplaceHistory(_)))
+                .count(),
+            usize::from(persist_reminder)
+        );
+        let mut missing = preparation.mapping().entries().to_vec();
+        missing.pop();
+        assert!(
+            NativeHistoryTransformMapping::checked(
+                preparation.mapping().durable().clone(),
+                preparation.mapping().send().clone(),
+                missing,
+            )
+            .is_err()
+        );
+        let mut duplicate = preparation.mapping().entries().to_vec();
+        duplicate[1] = duplicate[0].clone();
+        assert!(
+            NativeHistoryTransformMapping::checked(
+                preparation.mapping().durable().clone(),
+                preparation.mapping().send().clone(),
+                duplicate,
+            )
+            .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn native_history_actor_missing_entry_refuses_before_integrity_effects() {
+    let (mock, mut persistence) = MockChatPersistence::new();
+    let (_tx, rx) = mpsc::unbounded_channel();
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let mut actor = ChatStateActor {
+        state: super::state::ChatState::new(Vec::new(), test_config()),
+        pruning_config: Default::default(),
+        persistence: Box::new(mock),
+        cmd_rx: rx,
+        event_tx,
+        cancellation_token: tokio_util::sync::CancellationToken::new(),
+        native_build_sequence: 0,
+        actor_nonce: 1,
+    };
+    actor.state.conversation = vec![ConversationItem::assistant_tool_calls(vec![
+        xai_grok_sampling_types::ToolCall {
+            namespace: None,
+            id: "unpaired-before-refusal".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+        },
+    ])];
+    let before = serde_json::to_value(&actor.state.conversation).unwrap();
+    let (reply, response) = tokio::sync::oneshot::channel();
+    actor
+        .handle_command(
+            crate::commands::ChatStateCommand::BuildConversationRequestWithBinding {
+                tool_candidates: crate::NativeToolCandidates::builtins_only(Vec::new()),
+                memory_reminder: Some("must-not-persist".into()),
+                persist_memory_reminder: true,
+                trace: None,
+                conv_id: "missing-entry-lineage".into(),
+                req_id: "missing-entry-request".into(),
+                reply,
+            },
+        )
+        .await;
+    assert!(response.await.is_err());
+    assert_eq!(
+        serde_json::to_value(&actor.state.conversation).unwrap(),
+        before
+    );
+    assert!(persistence.drain().is_empty());
+    assert_eq!(actor.native_build_sequence, 0);
+}
+
+#[tokio::test]
+async fn native_history_primary_authority_and_revision_are_checked() {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let mut config = test_config();
+    config.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+    let mut h = TestHarness::with_config(bound_build_items(), config.clone());
+    let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let domain = NativeReplayDomain {
+        backend: config.api_backend.clone(),
+        dialect: NativeReplayDialect::Messages,
+        model: config.model.clone(),
+        row: config.model.clone(),
+        provider: "offline".into(),
+        deployment: "unit".into(),
+        deployment_revision: "1".into(),
+        endpoint: format!("{}/messages", config.base_url),
+        principal: "nonsecret-unit".into(),
+    };
+    let guard = h
+        .handle
+        .register_native_history_owner(
+            "mock".into(),
+            "owner-run".into(),
+            domain.clone(),
+            NativeProjectionOwner::OwningPrimary,
+            active.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        h.handle
+            .register_native_history_owner(
+                "mock".into(),
+                "overlap".into(),
+                domain.clone(),
+                NativeProjectionOwner::OwningPrimary,
+                active.clone()
+            )
+            .await
+            .is_err()
+    );
+    let owner = guard.token();
+    let candidates = crate::NativeToolCandidates::builtins_only(bound_build_specs())
+        .with_history_entry(crate::NativeHistoryEntry::captured(
+            NativeHistoryRequirement::Selected,
+            crate::NativeHistoryEntryIntent::OwningPrimary(owner.clone()),
+        ))
+        .unwrap();
+    h.handle.get_conversation().await;
+    h.drain_events();
+    h.drain_persistence();
+    let (request, binding) = h
+        .handle
+        .build_request_with_binding(
+            candidates.clone(),
+            Some("owning reminder".into()),
+            true,
+            None,
+            "mock".into(),
+            "owned-bound-A".into(),
+        )
+        .await
+        .unwrap();
+    let preparation = request.native_bound_preparation.as_ref().unwrap();
+    assert!(preparation.seal().unwrap().is_live());
+    assert_eq!(preparation.context().unwrap().capture().target, domain);
+    assert_eq!(
+        preparation.context().unwrap().capture().issued_request,
+        "owned-bound-A"
+    );
+    assert_eq!(
+        preparation.history(),
+        &crate::persistence::native::history_boundary(&h.handle.get_conversation().await).unwrap()
+    );
+    assert!(preparation.history_revision().is_some() && preparation.install_generation().is_some());
+    assert_eq!(
+        h.drain_events()
+            .iter()
+            .filter(|event| matches!(event, ChatStateEvent::ImageBudget { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        h.drain_persistence()
+            .iter()
+            .filter(|record| matches!(record, PersistenceRecord::ReplaceHistory(_)))
+            .count(),
+        1
+    );
+    let foreign_issuer = NativeHistoryAuthorityIssuer::default();
+    let foreign = crate::NativeHistoryOwnerToken::new(
+        foreign_issuer
+            .issue_owner(
+                NativeHistorySealPurpose::OwningPrimary,
+                owner.actor_instance(),
+                owner.lineage().into(),
+                owner.run(),
+            )
+            .unwrap(),
+    );
+    let before = h.handle.get_conversation().await;
+    let bad = crate::NativeToolCandidates::builtins_only(Vec::new())
+        .with_history_entry(crate::NativeHistoryEntry::captured(
+            NativeHistoryRequirement::Selected,
+            crate::NativeHistoryEntryIntent::OwningPrimary(foreign),
+        ))
+        .unwrap();
+    assert!(
+        h.handle
+            .build_request_with_binding(
+                bad,
+                Some("must not persist".into()),
+                true,
+                None,
+                "mock".into(),
+                "foreign-owner".into()
+            )
+            .await
+            .is_none()
+    );
+    assert_eq!(
+        serde_json::to_value(h.handle.get_conversation().await).unwrap(),
+        serde_json::to_value(&before).unwrap()
+    );
+    assert!(h.drain_persistence().is_empty());
+    let mut b = binding.clone();
+    b.config.model = "installed-B".into();
+    h.handle.install_transport_binding(b).await.unwrap();
+    assert_eq!(
+        preparation.context().unwrap().capture().target.model,
+        config.model,
+        "install B never retargets issued A"
+    );
+    let route = TargetRoute::new(
+        binding.config.api_backend.clone(),
+        Boundary::Vertex,
+        request.search_admission.unwrap(),
+    );
+    let refused = h
+        .handle
+        .commit_native_history_projection(preparation.clone(), request.clone(), route.clone())
+        .await;
+    assert!(
+        matches!(refused, Err(NativeUnavailable::Persistence)),
+        "mock/unsupported store never provides a durable readiness certificate"
+    );
+    let borrowed = h.handle.clone();
+    let (send_only, _) = borrowed
+        .build_request_with_binding(
+            crate::NativeToolCandidates::builtins_only(Vec::new())
+                .with_history_entry(crate::NativeHistoryEntry::send_only(
+                    NativeHistoryRequirement::Selected,
+                ))
+                .unwrap(),
+            None,
+            false,
+            None,
+            "mock".into(),
+            "borrowed-send-only".into(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        borrowed
+            .commit_native_history_projection(
+                send_only.native_bound_preparation.unwrap(),
+                request.clone(),
+                route.clone()
+            )
+            .await
+            .is_err()
+    );
+    h.handle
+        .push_user_message_and_ack(ConversationItem::user(
+            "intervening complete history change",
+        ))
+        .await;
+    assert_eq!(
+        h.handle
+            .commit_native_history_projection(preparation.clone(), request.clone(), route)
+            .await
+            .unwrap_err(),
+        NativeUnavailable::StaleHistory
+    );
+    drop(guard);
+    assert!(!preparation.seal().unwrap().is_live());
+    active.store(false, std::sync::atomic::Ordering::Release);
+    assert!(
+        h.handle
+            .build_request_with_binding(
+                candidates,
+                None,
+                false,
+                None,
+                "mock".into(),
+                "cancelled-owner".into()
+            )
+            .await
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn native_history_borrowed_handle_cannot_register_owner() {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let mut config = test_config();
+    config.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+    let h = TestHarness::with_config(Vec::new(), config.clone());
+    let borrowed = h.handle.clone();
+    let domain = NativeReplayDomain {
+        backend: config.api_backend.clone(),
+        dialect: NativeReplayDialect::Messages,
+        model: config.model.clone(),
+        row: config.model.clone(),
+        provider: "offline".into(),
+        deployment: "unit".into(),
+        deployment_revision: "1".into(),
+        endpoint: format!("{}/messages", config.base_url),
+        principal: "nonsecret-unit".into(),
+    };
+    let claimed_active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let result = borrowed
+        .register_native_history_owner(
+            "mock".into(),
+            "borrowed-not-owning-run".into(),
+            domain,
+            NativeProjectionOwner::OwningPrimary,
+            claimed_active,
+        )
+        .await;
+    assert!(
+        result.is_err(),
+        "a borrowed handle and caller-authored active flag must never mint this actor's owner capability"
+    );
+    assert!(h.handle.get_conversation().await.is_empty());
+}
+
+fn mss_u3_response_fixture(
+    query: usize,
+    metadata: usize,
+) -> crate::persistence::native::NativeCheckpoint {
+    use crate::persistence::native::{NativeCheckpoint, digest};
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let lease = NativeCaptureLease::issue(
+        "mss-u3-response".into(),
+        "response".into(),
+        1,
+        1,
+        NATIVE_SOURCE_BYTES,
+    );
+    let mut attempt = mss_u3_observed_attempt(1, 2);
+    let mut checkpoint =
+        NativeCheckpoint::append(None, &lease, &[std::sync::Arc::new(attempt.clone())], &[])
+            .unwrap();
+    let mut raw: serde_json::Value = serde_json::from_str(&attempt.blocks[0].raw).unwrap();
+    raw["input"]["query"] = serde_json::json!("x".repeat(query));
+    attempt.blocks[0].raw = raw.to_string();
+    attempt
+        .usage
+        .insert("opaque".into(), serde_json::json!("x".repeat(metadata)));
+    let NativeMessagesCapture::Observed {
+        observations,
+        finalized,
+        ..
+    } = &mut attempt.messages_metadata
+    else {
+        unreachable!()
+    };
+    let NativeMessagesPresence::Value(serde_json::Value::Object(usage)) =
+        &mut observations[1].usage
+    else {
+        unreachable!()
+    };
+    usage.insert("opaque".into(), serde_json::json!("x".repeat(metadata)));
+    let NativeMessagesPresence::Value(serde_json::Value::Object(usage)) = &mut finalized.usage
+    else {
+        unreachable!()
+    };
+    usage.insert("opaque".into(), serde_json::json!("x".repeat(metadata)));
+    let old = checkpoint.source.ordered_blocks[0].block.clone();
+    checkpoint.blobs.remove(&old.digest);
+    checkpoint.blob_kinds.remove(&old.digest);
+    let bytes = serde_json::to_vec(&raw).unwrap();
+    let reference = NativeBlobRef {
+        kind: "raw_block".into(),
+        byte_len: bytes.len() as u64,
+        digest: digest(&bytes),
+    };
+    checkpoint
+        .blobs
+        .insert(reference.digest.clone(), bytes.into());
+    checkpoint
+        .blob_kinds
+        .insert(reference.digest.clone(), reference.kind.clone());
+    checkpoint.source.ordered_blocks[0].block = reference;
+    let old = checkpoint.record.source.clone();
+    checkpoint.blobs.remove(&old.digest);
+    checkpoint.blob_kinds.remove(&old.digest);
+    let bytes = serde_json::to_vec(&NativeSourceV3::from_parts(
+        checkpoint.source.clone(),
+        Vec::new(),
+    ))
+    .unwrap();
+    checkpoint.record.source = NativeBlobRef {
+        kind: "source".into(),
+        byte_len: bytes.len() as u64,
+        digest: digest(&bytes),
+    };
+    checkpoint.record.lineage.source_digest = checkpoint.record.source.digest.clone();
+    checkpoint
+        .blobs
+        .insert(checkpoint.record.source.digest.clone(), bytes.into());
+    checkpoint
+        .blob_kinds
+        .insert(checkpoint.record.source.digest.clone(), "source".into());
+    checkpoint.ledger.source_digest = checkpoint.record.source.digest.clone();
+    checkpoint.ledger.accounting[0].source_digest = checkpoint.record.source.digest.clone();
+    checkpoint.ledger.usage[0].observed = attempt.usage.clone();
+    checkpoint.ledger.observations[0].digest = digest(&serde_json::to_vec(&attempt).unwrap());
+    let NativeMessagesMetadataState::Revision3 {
+        messages_response_metadata,
+    } = &mut checkpoint.messages_metadata
+    else {
+        unreachable!()
+    };
+    messages_response_metadata[0].capture = attempt.messages_metadata;
+    let old = checkpoint.record.ledger.clone();
+    checkpoint.blobs.remove(&old.digest);
+    checkpoint.blob_kinds.remove(&old.digest);
+    let bytes = serde_json::to_vec(&NativeLedgerV3::from_parts(
+        checkpoint.ledger.clone(),
+        Vec::new(),
+        messages_response_metadata.clone(),
+    ))
+    .unwrap();
+    checkpoint.record.ledger = NativeBlobRef {
+        kind: "ledger".into(),
+        byte_len: bytes.len() as u64,
+        digest: digest(&bytes),
+    };
+    checkpoint
+        .blobs
+        .insert(checkpoint.record.ledger.digest.clone(), bytes.into());
+    checkpoint
+        .blob_kinds
+        .insert(checkpoint.record.ledger.digest.clone(), "ledger".into());
+    mss_u3_reseal_response_fixture(&mut checkpoint);
+    checkpoint
+}
+
+fn mss_u3_reseal_response_fixture(checkpoint: &mut crate::persistence::native::NativeCheckpoint) {
+    for _ in 0..8 {
+        let reservation = checkpoint.reservation().unwrap();
+        let capacity = &mut checkpoint.record.capacity;
+        capacity.insert("source_bytes".into(), reservation.current.source_bytes);
+        capacity.insert("ledger_bytes".into(), reservation.current.ledger_bytes);
+        capacity.insert("control_bytes".into(), checkpoint.bytes.len() as u64);
+        capacity.insert(
+            "reserved_current_bytes".into(),
+            reservation.current.bytes().unwrap(),
+        );
+        capacity.insert(
+            "reserved_staging_bytes".into(),
+            reservation.staging.bytes().unwrap(),
+        );
+        capacity.insert(
+            "reserved_backup_bytes".into(),
+            reservation.backup.bytes().unwrap(),
+        );
+        capacity.insert(
+            "reserved_lineage_bytes".into(),
+            reservation.validate().unwrap(),
+        );
+        let bytes = serde_json::to_vec(&checkpoint.record).unwrap();
+        if bytes.as_slice() == checkpoint.bytes.as_ref() {
+            return;
+        }
+        checkpoint.bytes = bytes.into();
+    }
+    panic!("MSS response fixture capacity must converge");
+}
+
+fn mss_u3_response_encoded_bytes(checkpoint: &crate::persistence::native::NativeCheckpoint) -> u64 {
+    use xai_grok_sampling_types::conversation::native_search_history::NativeMessagesMetadataState;
+    let NativeMessagesMetadataState::Revision3 {
+        messages_response_metadata,
+    } = &checkpoint.messages_metadata
+    else {
+        unreachable!()
+    };
+    serde_json::to_vec(&checkpoint.source.responses[0])
+        .unwrap()
+        .len() as u64
+        + serde_json::to_vec(&checkpoint.source.ordered_blocks[0])
+            .unwrap()
+            .len() as u64
+        + checkpoint.source.ordered_blocks[0].block.byte_len
+        + serde_json::to_vec(&messages_response_metadata[0])
+            .unwrap()
+            .len() as u64
+}
+
+#[test]
+fn mss_u3_metadata_response_bytes_are_inclusive_and_charged() {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let mut query = 0usize;
+    let mut fit = None;
+    for _ in 0..8 {
+        let candidate = mss_u3_response_fixture(query, 270_000);
+        let used = mss_u3_response_encoded_bytes(&candidate);
+        if used == NATIVE_RESPONSE_BYTES {
+            fit = Some(candidate);
+            break;
+        }
+        query = usize::try_from(query as i64 + NATIVE_RESPONSE_BYTES as i64 - used as i64).unwrap();
+    }
+    let fit = fit.expect("MSS_U3_RESPONSE_BYTE_FIXTURE_FITS_EXACTLY");
+    assert!(
+        mss_u3_decode(&fit).is_ok(),
+        "MSS_U3_RESPONSE_METADATA_EXACT_BYTE_CAP"
+    );
+    let overflow = mss_u3_response_fixture(query + 1, 270_000);
+    assert_eq!(
+        mss_u3_response_encoded_bytes(&overflow),
+        NATIVE_RESPONSE_BYTES + 1
+    );
+    assert!(
+        matches!(mss_u3_decode(&overflow), Err(NativeUnavailable::Capacity)),
+        "MSS_U3_RESPONSE_METADATA_PLUS_ONE_BYTE"
+    );
+}
+
+#[test]
+fn mss_u3_metadata_v2_migration_keeps_a1_and_unrecorded_prefix() {
+    use crate::persistence::native::NativeCheckpoint;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let (_, inputs) = u3_specs_and_inputs();
+    let lease =
+        NativeCaptureLease::issue("mss-u3-v2".into(), "old".into(), 1, 1, NATIVE_SOURCE_BYTES);
+    let old = NativeCheckpoint::append_with_identity(
+        None,
+        &lease,
+        &[std::sync::Arc::new(u3_reference_attempt(&[
+            "alpha__lookup",
+            "zeta__fetch",
+        ]))],
+        &[],
+        Some(&inputs),
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            old.record.schema_version,
+            old.record.policy_revision,
+            old.record.reader_floor,
+            old.record.limits_revision
+        ),
+        (2, 1, 2, 1)
+    );
+    let old_read = mss_u3_decode(&old).unwrap();
+    assert!(
+        matches!(
+            old_read.messages_metadata,
+            NativeMessagesMetadataState::LegacyUnrecorded
+        ),
+        "MSS_U3_V2_HAS_NO_METADATA_PROOF"
+    );
+    let lease = NativeCaptureLease::issue(
+        "mss-u3-v2".into(),
+        "fresh".into(),
+        2,
+        2,
+        NATIVE_SOURCE_BYTES,
+    );
+    let next = NativeCheckpoint::append(
+        Some(&old),
+        &lease,
+        &[std::sync::Arc::new(mss_u3_observed_attempt(2, 2))],
+        &[],
+    )
+    .unwrap();
+    let wire = mss_u3_ledger_json(&next);
+    assert_eq!(
+        wire["messages_response_metadata"][0]["capture"],
+        serde_json::json!({"LegacyUnrecorded":{"source_schema":2}}),
+        "MSS_U3_V2_METADATA_REMAINS_UNRECORDED"
+    );
+    assert_eq!(
+        &next.eligible_members().unwrap()[..2],
+        old.eligible_members().unwrap().as_slice()
+    );
+    for (digest, bytes) in &old.blobs {
+        assert_eq!(next.blobs[digest].as_ref(), bytes.as_ref());
+    }
+    assert_eq!(next.ledger.usage[0], old.ledger.usage[0]);
+    assert_eq!(
+        (
+            next.record.schema_version,
+            next.record.policy_revision,
+            next.record.reader_floor,
+            next.record.limits_revision
+        ),
+        (3, 1, 3, 2)
+    );
+    assert!(mss_u3_decode(&next).is_ok());
+}
+
+#[test]
+fn mss_u3_metadata_preflight_refuses_before_copy_and_prefix_is_immutable() {
+    use crate::persistence::native::NativeCheckpoint;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let lease = NativeCaptureLease::issue(
+        "mss-u3-preflight".into(),
+        "base".into(),
+        1,
+        1,
+        NATIVE_SOURCE_BYTES,
+    );
+    let attempts: Vec<_> = (1..=4)
+        .map(|attempt| std::sync::Arc::new(mss_u3_observed_attempt(attempt, 4000)))
+        .collect();
+    let previous = NativeCheckpoint::append(None, &lease, &attempts, &[]).unwrap();
+    let original = mss_u3_ledger_json(&previous);
+    let used = mss_u3_independent_members(&original);
+    let observations = (NATIVE_LEDGER_MEMBERS - used - 5 + 1) as usize;
+    let incoming = NativeCaptureLease::issue(
+        "mss-u3-preflight".into(),
+        "overflow".into(),
+        2,
+        2,
+        NATIVE_SOURCE_BYTES,
+    );
+    let before = incoming.charged().unwrap();
+    assert!(matches!(
+        NativeCheckpoint::append(
+            Some(&previous),
+            &incoming,
+            &[std::sync::Arc::new(mss_u3_observed_attempt(
+                5,
+                observations
+            ))],
+            &[]
+        ),
+        Err(NativeUnavailable::Capacity)
+    ));
+    assert_eq!(
+        incoming.charged().unwrap(),
+        before,
+        "MSS_U3_METADATA_PREFLIGHT_BEFORE_COPY"
+    );
+    assert_eq!(mss_u3_ledger_json(&previous), original);
+    let incoming = NativeCaptureLease::issue(
+        "mss-u3-preflight".into(),
+        "prefix".into(),
+        2,
+        2,
+        NATIVE_SOURCE_BYTES,
+    );
+    let mut next = NativeCheckpoint::append(
+        Some(&previous),
+        &incoming,
+        &[std::sync::Arc::new(mss_u3_observed_attempt(5, 2))],
+        &[],
+    )
+    .unwrap();
+    let NativeMessagesMetadataState::Revision3 {
+        messages_response_metadata,
+    } = &mut next.messages_metadata
+    else {
+        unreachable!()
+    };
+    messages_response_metadata[0].capture = NativeMessagesCapture::CompatibilityUnrecorded;
+    assert!(
+        matches!(
+            next.extends(&previous),
+            Err(NativeUnavailable::InvalidReference)
+        ),
+        "MSS_U3_IMMUTABLE_METADATA_PREFIX"
+    );
+}
+
+#[test]
+fn mss_u3_metadata_terminal_copy_prices_the_complete_ledger() {
+    use crate::persistence::native::NativeCheckpoint;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let lease = NativeCaptureLease::issue(
+        "mss-u3-copies".into(),
+        "pending".into(),
+        1,
+        1,
+        NATIVE_SOURCE_BYTES,
+    );
+    let mut attempt = mss_u3_observed_attempt(1, 2);
+    attempt.source_stop_reason = Some("tool_use".into());
+    let NativeMessagesCapture::Observed {
+        observations,
+        finalized,
+        ..
+    } = &mut attempt.messages_metadata
+    else {
+        unreachable!()
+    };
+    observations.last_mut().unwrap().stop_reason =
+        NativeMessagesPresence::Value(serde_json::json!("tool_use"));
+    finalized.stop_reason = NativeMessagesPresence::Value(serde_json::json!("tool_use"));
+    let checkpoint =
+        NativeCheckpoint::append(None, &lease, &[std::sync::Arc::new(attempt)], &[]).unwrap();
+    let original = mss_u3_ledger_json(&checkpoint);
+    let mut terminal = original.clone();
+    let group = terminal["groups"][0]["key"].as_str().unwrap().to_owned();
+    terminal["groups"][0]["state"] = serde_json::json!("AbandonedPending");
+    terminal["lifecycle"]["groups"][&group] = serde_json::json!("AbandonedPending");
+    terminal["lifecycle"]["exchanges"]["pending"] = serde_json::json!("Terminal");
+    for name in [
+        "input_tokens",
+        "output_tokens",
+        "reasoning_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+    ] {
+        terminal["usage"][0]["observed"][name] = serde_json::json!(u64::MAX);
+    }
+    terminal["usage"][0]["observed"]["cache_creation"] = serde_json::json!({"ephemeral_5m_input_tokens":u64::MAX,"ephemeral_1h_input_tokens":u64::MAX});
+    terminal["usage"][0]["outcome"] = serde_json::json!({"PartialTerminal":"Indeterminate"});
+    terminal["lifecycle"]["terminal"]["pending:1"] = serde_json::json!({"outcome":"Indeterminate",
+        "last_accepted_response":u64::MAX,"observed_bytes":u64::MAX,"failed_block":u32::MAX});
+    let expected = serde_json::to_vec(&terminal).unwrap().len() as u64;
+    assert_eq!(
+        checkpoint.record.capacity["terminal_ledger_bytes"], expected,
+        "MSS_U3_TERMINAL_METADATA_COPY_BYTES"
+    );
+    let reservation = checkpoint.reservation().unwrap();
+    for role in [
+        &reservation.current,
+        &reservation.staging,
+        &reservation.backup,
+    ] {
+        assert_eq!(
+            role.ledger_bytes,
+            checkpoint.record.capacity["ledger_bytes"] + expected,
+            "MSS_U3_ALL_METADATA_PHYSICAL_COPIES"
+        );
+    }
+    assert_eq!(
+        checkpoint.record.capacity["ledger_members"],
+        mss_u3_independent_members(&terminal),
+        "MSS_U3_READER_METADATA_MEMBER_COUNT"
+    );
+    assert_eq!(
+        terminal["messages_response_metadata"],
+        original["messages_response_metadata"]
+    );
+}
+
+fn mss_u3_observed_attempt(
+    attempt: u64,
+    observations: usize,
+) -> xai_grok_sampling_types::conversation::native_search_history::NativeAttemptEvidence {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let mut legacy = u2_native_attempt(attempt, format!("mss-u3-{attempt}"));
+    legacy.view_roles.clear();
+    legacy.view_digests.clear();
+    legacy
+        .usage
+        .insert("output_tokens".into(), serde_json::json!(0));
+    let mut wire = serde_json::to_value(legacy).unwrap();
+    if wire.get("messages_metadata").is_some() {
+        let mut series = Vec::new();
+        for ordinal in 0..observations {
+            let terminal = ordinal + 1 == observations;
+            series.push(serde_json::json!({"ordinal":ordinal,
+                "kind":if ordinal == 0 { "MessageStart" } else { "MessageDelta" },
+                "terminal":terminal,"usage":{"Value":{"input_tokens":1,"output_tokens":0}},
+                "stop_reason":if terminal { serde_json::json!({"Value":"end_turn"}) }
+                    else if ordinal == 0 { serde_json::json!("Null") } else { serde_json::json!("Missing") },
+                "stop_sequence":"Missing","stop_details":"Missing"}));
+        }
+        wire["messages_metadata"] = serde_json::json!({"Observed":{"observations":series,
+            "finalized":{"usage":{"Value":{"input_tokens":1,"output_tokens":0}},
+                "stop_reason":{"Value":"end_turn"},"stop_sequence":"Missing","stop_details":"Missing",
+                "terminal_observation":observations-1},"coverage":"Complete"}});
+    }
+    serde_json::from_value::<NativeAttemptEvidence>(wire).unwrap()
+}
+
+fn mss_u3_ledger_json(
+    checkpoint: &crate::persistence::native::NativeCheckpoint,
+) -> serde_json::Value {
+    serde_json::from_slice(&checkpoint.blobs[&checkpoint.record.ledger.digest]).unwrap()
+}
+
+fn mss_u3_independent_members(ledger: &serde_json::Value) -> u64 {
+    let mut count = 0u64;
+    for field in [
+        "accounting",
+        "usage",
+        "observations",
+        "transitions",
+        "eligible_member_accounting",
+    ] {
+        count += ledger[field].as_array().map_or(0, Vec::len) as u64;
+    }
+    count += ledger["lifecycle"]["waiting_clients"]
+        .as_array()
+        .unwrap()
+        .len() as u64;
+    count += ledger["lifecycle"]["terminal"].as_object().unwrap().len() as u64;
+    for group in ledger["groups"].as_array().unwrap() {
+        count += group["duplicate_observations"].as_array().unwrap().len() as u64;
+    }
+    for entry in ledger
+        .get("messages_response_metadata")
+        .and_then(serde_json::Value::as_array)
+        .expect("MSS_U3_MEMBER_METADATA_REQUIRED")
+    {
+        count += 1;
+        count += entry["capture"]["Observed"]["observations"]
+            .as_array()
+            .map_or(0, Vec::len) as u64;
+    }
+    count
+}
+
+fn mss_u3_decode(
+    checkpoint: &crate::persistence::native::NativeCheckpoint,
+) -> Result<
+    crate::persistence::native::NativeCheckpoint,
+    xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+> {
+    crate::persistence::native::NativeCheckpoint::decode(checkpoint.bytes.to_vec(), |reference| {
+        checkpoint.blobs.get(&reference.digest).map(|bytes| bytes.to_vec())
+            .ok_or(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::InvalidReference)
+    })
+}
+
+#[test]
+fn mss_u3_metadata_schema3_migration_is_explicit_and_fail_closed() {
+    use crate::persistence::native::NativeCheckpoint;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let lease = NativeCaptureLease::issue(
+        "mss-u3-migrate".into(),
+        "old".into(),
+        1,
+        1,
+        NATIVE_SOURCE_BYTES,
+    );
+    let mut old_attempt = u2_native_attempt(1, "old".into());
+    old_attempt.view_roles.clear();
+    old_attempt.view_digests.clear();
+    let old =
+        NativeCheckpoint::append(None, &lease, &[std::sync::Arc::new(old_attempt)], &[]).unwrap();
+    let old_bytes = old.bytes.clone();
+    assert_eq!(
+        (
+            old.record.schema_version,
+            old.record.policy_revision,
+            old.record.reader_floor,
+            old.record.limits_revision
+        ),
+        (1, 1, 1, 1)
+    );
+    let next_lease = NativeCaptureLease::issue(
+        "mss-u3-migrate".into(),
+        "fresh".into(),
+        2,
+        2,
+        NATIVE_SOURCE_BYTES,
+    );
+    let next = NativeCheckpoint::append(
+        Some(&old),
+        &next_lease,
+        &[std::sync::Arc::new(mss_u3_observed_attempt(2, 2))],
+        &[],
+    )
+    .unwrap();
+    let ledger = mss_u3_ledger_json(&next);
+    let metadata = ledger
+        .get("messages_response_metadata")
+        .and_then(serde_json::Value::as_array)
+        .expect("MSS_U3_LEGACY_MIGRATION_METADATA");
+    assert_eq!(metadata.len(), 2);
+    assert_eq!(
+        metadata[0]["capture"],
+        serde_json::json!({"LegacyUnrecorded":{"source_schema":1}})
+    );
+    assert!(metadata[1]["capture"]["Observed"].is_object());
+    assert_eq!(
+        (
+            next.record.schema_version,
+            next.record.policy_revision,
+            next.record.reader_floor,
+            next.record.limits_revision
+        ),
+        (3, 1, 3, 2)
+    );
+    assert_eq!(old.bytes, old_bytes);
+    for (digest, bytes) in &old.blobs {
+        assert_eq!(next.blobs[digest].as_ref(), bytes.as_ref());
+    }
+    assert!(mss_u3_decode(&old).is_ok());
+    assert!(mss_u3_decode(&next).is_ok());
+    for tuple in [(3, 1, 2, 1), (3, 1, 3, 1), (2, 1, 3, 2)] {
+        let mut bad = next.clone();
+        bad.record.schema_version = tuple.0;
+        bad.record.policy_revision = tuple.1;
+        bad.record.reader_floor = tuple.2;
+        bad.record.limits_revision = tuple.3;
+        bad.bytes = serde_json::to_vec(&bad.record).unwrap().into();
+        assert!(matches!(
+            mss_u3_decode(&bad),
+            Err(NativeUnavailable::UnsupportedVersion)
+        ));
+    }
+    for fault in ["missing", "swapped", "foreign-key", "bad-presence"] {
+        let mut bad = next.clone();
+        let mut ledger = mss_u3_ledger_json(&bad);
+        match fault {
+            "missing" => {
+                ledger
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("messages_response_metadata");
+            }
+            "swapped" => {
+                ledger["messages_response_metadata"]
+                    .as_array_mut()
+                    .unwrap()
+                    .swap(0, 1);
+            }
+            "foreign-key" => {
+                ledger["messages_response_metadata"][1]["key"]["lease"] = serde_json::json!(999);
+            }
+            "bad-presence" => {
+                ledger["messages_response_metadata"][1]["capture"]["Observed"]["observations"][0]
+                    ["usage"] = serde_json::json!({"Value":null});
+            }
+            _ => unreachable!(),
+        }
+        let bytes = serde_json::to_vec(&ledger).unwrap();
+        let digest = crate::persistence::native::digest(&bytes);
+        bad.record.ledger.digest = digest.clone();
+        bad.record.ledger.byte_len = bytes.len() as u64;
+        bad.blobs.insert(digest.clone(), bytes.into());
+        bad.blob_kinds.insert(digest, "ledger".into());
+        bad.bytes = serde_json::to_vec(&bad.record).unwrap().into();
+        assert!(mss_u3_decode(&bad).is_err(), "MSS_U3_STRICT_METADATA_CODEC");
+    }
+}
+
+#[test]
+fn mss_u3_metadata_charges_each_observation_and_preserves_prefix() {
+    use crate::persistence::native::NativeCheckpoint;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let lease = NativeCaptureLease::issue(
+        "mss-u3-members".into(),
+        "base".into(),
+        1,
+        1,
+        NATIVE_SOURCE_BYTES,
+    );
+    let attempts: Vec<_> = (1..=4)
+        .map(|attempt| std::sync::Arc::new(mss_u3_observed_attempt(attempt, 4000)))
+        .collect();
+    let before = NativeCheckpoint::append(None, &lease, &attempts, &[]).unwrap();
+    let original = mss_u3_ledger_json(&before);
+    let count = mss_u3_independent_members(&original);
+    assert_eq!(
+        original["messages_response_metadata"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+    assert!(count < NATIVE_LEDGER_MEMBERS);
+    let duplicate = NativeCheckpoint::append(Some(&before), &lease, &attempts, &[]).unwrap();
+    assert_eq!(
+        mss_u3_ledger_json(&duplicate)["messages_response_metadata"],
+        original["messages_response_metadata"]
+    );
+    let next_lease = NativeCaptureLease::issue(
+        "mss-u3-members".into(),
+        "fit".into(),
+        2,
+        2,
+        NATIVE_SOURCE_BYTES,
+    );
+    let observations = usize::try_from(NATIVE_LEDGER_MEMBERS - count - 5).unwrap();
+    assert!(observations >= 2);
+    let fit = NativeCheckpoint::append(
+        Some(&before),
+        &next_lease,
+        &[std::sync::Arc::new(mss_u3_observed_attempt(
+            5,
+            observations,
+        ))],
+        &[],
+    )
+    .expect("MSS_U3_METADATA_EXACT_FIT");
+    let fit_ledger = mss_u3_ledger_json(&fit);
+    assert_eq!(
+        mss_u3_independent_members(&fit_ledger),
+        NATIVE_LEDGER_MEMBERS
+    );
+    assert_eq!(
+        fit_ledger["messages_response_metadata"].as_array().unwrap()[..4],
+        original["messages_response_metadata"].as_array().unwrap()[..]
+    );
+    assert!(
+        matches!(
+            NativeCheckpoint::append(
+                Some(&before),
+                &next_lease,
+                &[std::sync::Arc::new(mss_u3_observed_attempt(
+                    5,
+                    observations + 1
+                ))],
+                &[]
+            ),
+            Err(NativeUnavailable::Capacity)
+        ),
+        "MSS_U3_METADATA_PLUS_ONE_REFUSES"
+    );
+    assert_eq!(mss_u3_ledger_json(&before), original);
+}
+
+#[test]
+fn mss_u3_metadata_foreign_key_refuses_at_exact_identity_boundary() {
+    use crate::persistence::native::{NativeCheckpoint, digest};
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let lease = NativeCaptureLease::issue(
+        "mss-u3-key".into(),
+        "mss-u3-key".into(),
+        1,
+        1,
+        NATIVE_SOURCE_BYTES,
+    );
+    let checkpoint = NativeCheckpoint::append(
+        None,
+        &lease,
+        &[std::sync::Arc::new(mss_u3_observed_attempt(1, 2))],
+        &[],
+    )
+    .unwrap();
+    assert!(mss_u3_decode(&checkpoint).is_ok());
+    for field in [
+        "request",
+        "lease",
+        "attempt",
+        "response_occurrence",
+        "continuation",
+    ] {
+        let mut bad = checkpoint.clone();
+        let mut ledger = mss_u3_ledger_json(&bad);
+        let value = &mut ledger["messages_response_metadata"][0]["key"][field];
+        *value = if field == "request" {
+            serde_json::json!("x".repeat(value.as_str().unwrap().len()))
+        } else {
+            serde_json::json!(9)
+        };
+        let bytes = serde_json::to_vec(&ledger).unwrap();
+        assert_eq!(bytes.len() as u64, checkpoint.record.ledger.byte_len);
+        bad.record.ledger.digest = digest(&bytes);
+        bad.blobs
+            .insert(bad.record.ledger.digest.clone(), bytes.into());
+        bad.blob_kinds
+            .insert(bad.record.ledger.digest.clone(), "ledger".into());
+        bad.bytes = serde_json::to_vec(&bad.record).unwrap().into();
+        assert_eq!(bad.bytes.len(), checkpoint.bytes.len());
+        assert!(
+            matches!(
+                mss_u3_decode(&bad),
+                Err(NativeUnavailable::InvalidReference)
+            ),
+            "MSS_U3_EXACT_METADATA_RESPONSE_KEY"
+        );
+    }
+}
+
+use crate::persistence::native::{
+    NativeCheckpoint as S3lCheckpoint, NativePrimaryDecision,
+    NativePrimaryPublication as S3lPublication,
+};
+use s3l_history::{NativeCaptureLease as S3lLease, NativeUnavailable as S3lUnavailable};
+use serde_json::{Value as S3lValue, json as s3l_json};
+use xai_grok_sampling_types::conversation::native_search_history as s3l_history;
+use xai_grok_sampling_types::tool_search::ToolSearchItem as S3lItem;
+type S3lAttempt = std::sync::Arc<s3l_history::NativeAttemptEvidence>;
+
+#[derive(Clone, Copy)]
+enum S3lProfile {
+    Legacy,
+    Observed,
+}
+
+fn s3l_output_items(attempt: &s3l_history::NativeAttemptEvidence) -> Vec<ConversationItem> {
+    attempt
+        .blocks
+        .iter()
+        .map(|block| {
+            let raw: S3lValue = serde_json::from_str(&block.raw).unwrap();
+            if let Ok(item) = S3lItem::from_wire(raw.clone()) {
+                ConversationItem::Discovery { item }
+            } else if raw["type"] == "tool_use" {
+                ConversationItem::assistant_tool_calls(vec![
+                    xai_grok_sampling_types::conversation::ToolCall {
+                        namespace: None,
+                        id: raw["id"].as_str().unwrap().into(),
+                        name: raw["name"].as_str().unwrap().into(),
+                        arguments: raw["input"].to_string().into(),
+                    },
+                ])
+            } else {
+                ConversationItem::assistant(raw["text"].as_str().unwrap())
+            }
+        })
+        .collect()
+}
+
+fn s3l_attempt(profile: S3lProfile, number: u64, stop: &str, raw: Vec<S3lValue>) -> S3lAttempt {
+    use NativeMessagesPresence::Value as Present;
+    use s3l_history::*;
+    let mut attempt = match profile {
+        S3lProfile::Legacy => u2_native_attempt(number, "S3L".into()),
+        S3lProfile::Observed => mss_u3_observed_attempt(number, 2),
+    };
+    attempt.source_stop_reason = Some(stop.into());
+    if let NativeMessagesCapture::Observed {
+        observations,
+        finalized,
+        ..
+    } = &mut attempt.messages_metadata
+    {
+        observations.last_mut().unwrap().stop_reason = Present(s3l_json!(stop));
+        finalized.stop_reason = Present(s3l_json!(stop));
+    }
+    attempt.blocks = raw
+        .into_iter()
+        .enumerate()
+        .map(|(index, raw)| NativeCapturedBlock {
+            wire_index: index as u32,
+            arrival_ordinal: index as u64,
+            raw: raw.to_string(),
+            partial_json: None,
+            state: NativeBlockState::ClosedFaithful,
+        })
+        .collect();
+    use crate::persistence::native::history_boundary;
+    attempt.view_digests.clear();
+    attempt.view_roles.clear();
+    for (index, item) in s3l_output_items(&attempt).iter().enumerate() {
+        let role = match item {
+            ConversationItem::Discovery { .. } => "Discovery",
+            ConversationItem::Assistant(a) if !a.tool_calls.is_empty() => "Client",
+            _ => "Text",
+        };
+        attempt
+            .view_digests
+            .push(history_boundary(std::slice::from_ref(item)).unwrap().digest);
+        attempt.view_roles.push(Some((index as u64, role.into())));
+    }
+    std::sync::Arc::new(attempt)
+}
+
+fn s3l_lease(request: &str, ordinal: u64) -> S3lLease {
+    use s3l_history::NATIVE_SOURCE_BYTES as BYTES;
+    S3lLease::issue("mock".into(), request.into(), ordinal, ordinal, BYTES)
+}
+
+fn s3l_base(
+    profile: S3lProfile,
+    clients: &[&str],
+) -> (S3lCheckpoint, Vec<ConversationItem>, S3lAttempt) {
+    let mut raw = vec![
+        s3l_json!({"type":"server_tool_use","id":"s1","name":"tool_search_tool_regex","input":{"query":"lookup"}}),
+    ];
+    raw.extend(
+        clients
+            .iter()
+            .map(|id| s3l_json!({"type":"tool_use","id":id,"name":"alpha__lookup","input":{}})),
+    );
+    raw.push(s3l_json!({"type":"text","text":"mixed handoff"}));
+    let attempt = s3l_attempt(profile, 1, "tool_use", raw);
+    let before = S3lCheckpoint::append_with_publication(
+        None,
+        &s3l_lease("r1", 1),
+        std::slice::from_ref(&attempt),
+        &[],
+        None,
+        S3lPublication::Legacy,
+    )
+    .unwrap();
+    let mut items = s3l_output_items(&attempt);
+    items.push(ConversationItem::tool_result("c1", "result"));
+    (before, items, attempt)
+}
+
+fn s3l_result(profile: S3lProfile) -> S3lAttempt {
+    s3l_attempt(
+        profile,
+        1,
+        "end_turn",
+        vec![
+            s3l_json!({"type":"tool_search_tool_result","tool_use_id":"s1","content":{"type":"tool_search_tool_search_result","tool_references":[]}}),
+            s3l_json!({"type":"text","text":"result complete"}),
+        ],
+    )
+}
+
+fn s3l_capture(
+    previous: &S3lCheckpoint,
+    lease: &S3lLease,
+    attempt: &S3lAttempt,
+    items: &[ConversationItem],
+    publication: S3lPublication,
+) -> Result<S3lCheckpoint, S3lUnavailable> {
+    S3lCheckpoint::append_with_publication(
+        Some(previous),
+        lease,
+        std::slice::from_ref(attempt),
+        items,
+        None,
+        publication,
+    )
+}
+
+fn s3l_reseal(mut checkpoint: S3lCheckpoint) -> S3lCheckpoint {
+    use s3l_history::*;
+    if let NativeMessagesMetadataState::Revision3 {
+        messages_response_metadata,
+    } = &checkpoint.messages_metadata
+    {
+        let NativeIdentityExtension::Revision2 {
+            eligible_member_accounting,
+            ..
+        } = &checkpoint.identity
+        else {
+            unreachable!()
+        };
+        let ledger = serde_json::to_value(NativeLedgerV3::from_parts(
+            checkpoint.ledger.clone(),
+            eligible_member_accounting.clone(),
+            messages_response_metadata.clone(),
+        ))
+        .unwrap();
+        checkpoint.record.ledger = u3_put_value(&mut checkpoint, "ledger", &ledger);
+        checkpoint.bytes = serde_json::to_vec(&checkpoint.record).unwrap().into();
+        checkpoint.seal_capacity().unwrap();
+        checkpoint
+    } else {
+        u3_reseal_fixture(checkpoint)
+    }
+}
+
+fn s3l_expected_join(
+    before: &S3lCheckpoint,
+    after: &S3lCheckpoint,
+) -> Vec<s3l_history::NativeGroupRecord> {
+    let mut expected = before.ledger.groups.clone();
+    let group = expected
+        .iter_mut()
+        .find(|g| g.validated_join.as_deref() == Some("s1"))
+        .unwrap();
+    let result = &after.source.ordered_blocks[before.source.ordered_blocks.len()].coordinates;
+    group.members.push(result.clone());
+    group.state = "Completed".into();
+    expected
+}
+
+fn s3l_no_join(
+    before: &S3lCheckpoint,
+    attempt: &S3lAttempt,
+    items: &[ConversationItem],
+    request: &str,
+    leg: &str,
+) {
+    use S3lPublication::Legacy;
+    use s3l_history::NativeResponseStatus::Accepted;
+    use s3l_history::*;
+    let lease = s3l_lease(request, before.source.producing_bindings.len() as u64 + 1);
+    let after = s3l_capture(before, &lease, attempt, items, Legacy).expect(leg);
+    let members = after.source.ordered_blocks[before.source.ordered_blocks.len()..]
+        .iter()
+        .filter(|block| {
+            let raw: S3lValue = serde_json::from_slice(&after.blobs[&block.block.digest]).unwrap();
+            raw["type"] == "tool_search_tool_result"
+        })
+        .map(|block| block.coordinates.clone())
+        .collect::<Vec<_>>();
+    let state = if attempt.status == Accepted
+        && attempt.source_stop_reason.as_deref() == Some("tool_use")
+    {
+        "LivePending"
+    } else {
+        "AbandonedPending"
+    };
+    let key = format!(
+        "{}:{}:{}:0",
+        lease.request(),
+        lease.ordinal(),
+        attempt.attempt
+    );
+    let mut expected = before.ledger.groups.clone();
+    expected.push(serde_json::from_value(s3l_json!({"key":key,"family":"Messages","execution":"server",
+        "origin_ref":after.source.producing_bindings.last().unwrap().origin_ref,"validated_join":"s1","keyless_server_fifo":false,
+        "members":members,"duplicate_observations":[],"state":state})).unwrap());
+    let mut lifecycle = before.ledger.lifecycle.clone();
+    lifecycle.groups.insert(key, state.into());
+    lifecycle.exchanges.insert(
+        request.into(),
+        if state == "LivePending" {
+            "LiveBound"
+        } else {
+            "Terminal"
+        }
+        .into(),
+    );
+    if state == "AbandonedPending" {
+        let last = after
+            .source
+            .responses
+            .iter()
+            .rev()
+            .find(|r| r.status == Accepted)
+            .map(|r| r.occurrence);
+        let reason = if let NativeResponseStatus::PartialTerminal(reason) = attempt.status {
+            reason
+        } else {
+            NativeUnavailable::Incomplete
+        };
+        lifecycle.terminal.insert(format!("{}:{}", lease.request(), attempt.attempt), serde_json::from_value(s3l_json!({"outcome":reason,
+            "last_accepted_response":last,"observed_bytes":attempt.observed_bytes,"failed_block":attempt.failed_block})).unwrap());
+    }
+    assert_eq!(after.ledger.groups, expected, "{leg}: per-attempt groups");
+    assert_eq!(after.ledger.lifecycle, lifecycle, "{leg}: entire lifecycle");
+}
+#[test]
+fn native_capture_joins_continuation_result_to_live_group() {
+    use S3lPublication::{Deferred, Legacy};
+    use s3l_history::*;
+    for profile in [S3lProfile::Legacy, S3lProfile::Observed] {
+        let capture = |base: &S3lCheckpoint,
+                       lease: &S3lLease,
+                       attempt: &S3lAttempt,
+                       items: &[ConversationItem]| {
+            s3l_capture(base, lease, attempt, items, Legacy).unwrap()
+        };
+        let (base, items, r1) = s3l_base(profile, &["c1"]);
+        let result = s3l_result(profile);
+        let joined = capture(&base, &s3l_lease("r2", 2), &result, &items);
+        let mut twin_base = base.clone();
+        twin_base.ledger.lifecycle.waiting_clients[0].delivery = "Unavailable".into();
+        let twin = capture(&s3l_reseal(twin_base), &s3l_lease("r2", 2), &result, &items);
+        let mut provenance = joined.ledger.clone();
+        provenance.groups = twin.ledger.groups.clone();
+        provenance.lifecycle = twin.ledger.lifecycle.clone();
+        assert_eq!(provenance, twin.ledger, "C-1 (a) provenance");
+        assert_eq!(joined.source, twin.source);
+        assert_eq!(joined.identity, twin.identity);
+        assert_eq!(joined.messages_metadata, twin.messages_metadata);
+        for tail in [
+            {
+                let mut tail = items.clone();
+                tail.push(ConversationItem::user("steer"));
+                tail
+            },
+            items[..items.len() - 1].to_vec(),
+        ] {
+            s3l_no_join(&base, &result, &tail, "r2", "C-1 (b) inexact tail");
+        }
+        let (two, missing, _) = s3l_base(profile, &["c1", "c2"]);
+        s3l_no_join(&two, &result, &missing, "r2", "C-1 (b) missing");
+        let r1b = s3l_attempt(
+            profile,
+            1,
+            "tool_use",
+            vec![
+                s3l_json!({"type":"server_tool_use","id":"s2","name":"tool_search_tool_regex","input":{"query":"lookup"}}),
+                s3l_json!({"type":"tool_search_tool_result","tool_use_id":"s2","content":{"type":"tool_search_tool_search_result","tool_references":[]}}),
+                s3l_json!({"type":"tool_use","id":"c2","name":"alpha__lookup","input":{}}),
+            ],
+        );
+        let middle = capture(&base, &s3l_lease("r1b", 2), &r1b, &items);
+        let mut middle_items = items.clone();
+        middle_items.extend(s3l_output_items(&r1b));
+        middle_items.push(ConversationItem::tool_result("c2", "result c2"));
+        s3l_no_join(&middle, &result, &middle_items, "r2", "C-1 (c) adjacency");
+        let r1_lease = s3l_lease("r1", 1);
+        let pending = S3lCheckpoint::append_with_publication(
+            None,
+            &r1_lease,
+            std::slice::from_ref(&r1),
+            &[],
+            None,
+            Deferred,
+        )
+        .unwrap();
+        let intent = pending
+            .pending_primary(&r1_lease, std::slice::from_ref(&r1), &[])
+            .unwrap()
+            .unwrap();
+        let abandoned = pending
+            .resolve_primary(&intent, NativePrimaryDecision::Rejected, &[])
+            .unwrap();
+        s3l_no_join(&abandoned, &result, &items, "r2", "C-1 (d) abandoned");
+        let raw: S3lValue = serde_json::from_str(&result.blocks[0].raw).unwrap();
+        let duplicate = s3l_attempt(profile, 1, "end_turn", vec![raw.clone(), raw]);
+        s3l_no_join(&base, &duplicate, &items, "r2", "C-1 (e) duplicate");
+        if joined.ledger.groups == s3l_expected_join(&base, &joined) {
+            let mut later_items = items.clone();
+            later_items.extend(s3l_output_items(&result));
+            later_items.push(ConversationItem::user("later request"));
+            s3l_no_join(&joined, &result, &later_items, "r3", "C-1 (e) rejoin");
+        }
+        let empty = s3l_attempt(
+            profile,
+            1,
+            "end_turn",
+            vec![s3l_json!({"type":"text","text":"no earlier server call"})],
+        );
+        let prior = s3l_output_items(&empty);
+        let empty = S3lCheckpoint::append_with_publication(
+            None,
+            &s3l_lease("before-call", 1),
+            &[empty],
+            &[],
+            None,
+            Legacy,
+        )
+        .unwrap();
+        s3l_no_join(&empty, &result, &prior, "r2", "C-1 (f) no call");
+        let mut partial = (*result).clone();
+        partial.status = NativeResponseStatus::PartialTerminal(NativeUnavailable::Cancelled);
+        partial.stream_complete = false;
+        if let NativeMessagesCapture::Observed { coverage, .. } = &mut partial.messages_metadata {
+            *coverage = NativeMessagesCoverage::Partial {
+                reason: NativeUnavailable::Cancelled,
+            };
+        }
+        s3l_no_join(
+            &base,
+            &std::sync::Arc::new(partial),
+            &items,
+            "r2",
+            "C-1 (g) partial attempt",
+        );
+        let expected = s3l_expected_join(&base, &joined);
+        assert_eq!(joined.ledger.groups, expected, "C-1 (a) joined group");
+        let mut lifecycle = base.ledger.lifecycle.clone();
+        lifecycle.groups = expected
+            .iter()
+            .map(|g| (g.key.clone(), g.state.clone()))
+            .collect();
+        lifecycle.exchanges.insert("r2".into(), "Terminal".into());
+        assert_eq!(joined.ledger.lifecycle, lifecycle, "C-1 (a) lifecycle");
+    }
+}
+#[test]
+fn native_continuation_join_is_monotonic_across_checkpoints() {
+    use S3lPublication::{Deferred, Legacy};
+    use s3l_history::*;
+    let profile = S3lProfile::Observed;
+    let (base, items, _) = s3l_base(profile, &["c1"]);
+    let result = s3l_result(profile);
+    let lease = s3l_lease("r2", 2);
+    let joined = s3l_capture(&base, &lease, &result, &items, Legacy).unwrap();
+    let expected = s3l_expected_join(&base, &joined);
+    assert_eq!(joined.extends(&base), Ok(()));
+    assert_eq!(joined.validate(), Ok(()));
+    let reread = mss_u3_decode(&joined).unwrap();
+    assert_eq!(reread.ledger.groups, joined.ledger.groups, "C-2 (c) reload");
+    assert_eq!(reread.ledger.lifecycle, joined.ledger.lifecycle);
+    if joined.ledger.groups == expected {
+        let text = s3l_attempt(
+            profile,
+            1,
+            "end_turn",
+            vec![s3l_json!({"type":"text","text":"successor"})],
+        );
+        let mut successor_items = items.clone();
+        successor_items.extend(s3l_output_items(&result));
+        let successor = s3l_capture(
+            &joined,
+            &s3l_lease("r3", 3),
+            &text,
+            &successor_items,
+            Legacy,
+        )
+        .unwrap();
+        for fault in ["reopen", "drop-result", "abandon"] {
+            let mut bad = successor.clone();
+            match fault {
+                "reopen" => bad.ledger.groups[0].state = "LivePending".into(),
+                "drop-result" => {
+                    bad.ledger.groups[0].members.pop();
+                }
+                "abandon" => bad.ledger.groups[0].state = "AbandonedPending".into(),
+                _ => unreachable!(),
+            }
+            bad.ledger.lifecycle.groups.insert(
+                bad.ledger.groups[0].key.clone(),
+                bad.ledger.groups[0].state.clone(),
+            );
+            let bad = s3l_reseal(bad);
+            assert_eq!(
+                bad.extends(&joined),
+                Err(NativeUnavailable::InvalidReference),
+                "C-2 (b) {fault} is refused"
+            );
+        }
+    }
+    let lease = s3l_lease("r2", 2);
+    let pending = s3l_capture(&base, &lease, &result, &items, Deferred).unwrap();
+    let intent = pending
+        .pending_primary(&lease, std::slice::from_ref(&result), &items)
+        .unwrap()
+        .unwrap();
+    let mut committed_items = items.clone();
+    committed_items.extend(s3l_output_items(&result));
+    let rejected = pending
+        .resolve_primary(&intent, NativePrimaryDecision::Rejected, &items)
+        .unwrap();
+    let committed = pending
+        .resolve_primary(&intent, NativePrimaryDecision::Committed, &committed_items)
+        .unwrap();
+    assert_eq!(rejected.validate(), Ok(()));
+    assert_eq!(committed.validate(), Ok(()));
+    assert_eq!(
+        (
+            joined.ledger.groups,
+            rejected.ledger.groups,
+            committed.ledger.groups
+        ),
+        (expected.clone(), expected.clone(), expected),
+        "C-2 (a), (d) completion"
+    );
+    assert_eq!(
+        rejected.ledger.lifecycle.terminal["r2:1"].outcome,
+        NativeUnavailable::Cancelled
+    );
+    assert!(
+        committed
+            .active
+            .view_links
+            .iter()
+            .any(|link| link.source.producing_binding == "r2")
+    );
+}
+#[test]
+fn native_continuation_join_preflight_matches_capture_at_last_fit() {
+    use S3lPublication::Legacy;
+    use s3l_history::*;
+    let seeds = (1..=4)
+        .map(|attempt| std::sync::Arc::new(mss_u3_observed_attempt(attempt, 4000)))
+        .collect::<Vec<_>>();
+    let prefix = S3lCheckpoint::append_with_publication(
+        None,
+        &s3l_lease("seed", 1),
+        &seeds,
+        &[],
+        None,
+        Legacy,
+    )
+    .unwrap();
+    let (_, items, call) = s3l_base(S3lProfile::Observed, &["c1"]);
+    let base = s3l_capture(&prefix, &s3l_lease("r1", 2), &call, &[], Legacy).unwrap();
+    let before = mss_u3_independent_members(&mss_u3_ledger_json(&base));
+    let r = base.record.capacity["ledger_members"] - before;
+    assert_eq!(r, 1, "OD-4 reserves r1's LiveBound call row");
+    let mut result = (*s3l_result(S3lProfile::Observed)).clone();
+    let observations = NATIVE_LEDGER_MEMBERS - before - r - result.blocks.len() as u64 - 2 - 1;
+    result.messages_metadata = mss_u3_observed_attempt(1, observations as usize).messages_metadata;
+    let result = std::sync::Arc::new(result);
+    eprintln!("S3L-C3 before={before} r={r} observations={observations}");
+    let fit = s3l_capture(&base, &s3l_lease("r2", 3), &result, &items, Legacy)
+        .expect("C-3 leg 1 reserved-count last fit must be accepted");
+    let real = mss_u3_independent_members(&mss_u3_ledger_json(&fit));
+    let reserved = fit.record.capacity["ledger_members"];
+    assert_eq!(real, NATIVE_LEDGER_MEMBERS - r, "C-3 leg 1 real count");
+    assert_eq!(reserved, NATIVE_LEDGER_MEMBERS, "C-3 leg 1 reserved count");
+    assert_eq!(fit.ledger.groups, s3l_expected_join(&base, &fit));
+    eprintln!("S3L-C3 leg=1 real={real} reserved={reserved} joined=true");
+    for extra in [1, 2] {
+        let leg = extra + 1;
+        let mut over = (*result).clone();
+        over.messages_metadata =
+            mss_u3_observed_attempt(1, observations as usize + extra).messages_metadata;
+        let over = std::sync::Arc::new(over);
+        let lease = s3l_lease("r2", 3);
+        let charged = lease.charged().unwrap();
+        let refusal = s3l_capture(&base, &lease, &over, &items, Legacy).err();
+        let after = lease.charged().unwrap();
+        eprintln!(
+            "S3L-C3 leg={leg} charged_before={charged} charged_after={after} refusal={refusal:?}"
+        );
+        assert_eq!(
+            refusal,
+            Some(NativeUnavailable::Capacity),
+            "C-3 leg {leg} overflow"
+        );
+        if extra == 1 {
+            assert!(
+                after > charged,
+                "C-3 leg 2 reservation-only overflow charges preflight"
+            );
+        } else {
+            assert_eq!(
+                after, charged,
+                "C-3 leg 3 real overflow refuses before copy"
             );
         }
     }

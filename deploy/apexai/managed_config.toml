@@ -277,10 +277,15 @@ fleet-skills = ["recall"]
 explore = false
 
 [features]
+web_fetch = true
 remote_compaction_v2 = true
 multi_agent_v2 = true
 # Start language servers from $GROK_HOME/lsp.json (linked by apexai.sh to lsp/lsp.json).
 lsp_tools = true
+
+[compat.claude]
+web_fetch_permissions = false
+web_search_permissions = false
 
 # Additive telemetry hooks use a private, checksummed standalone release copied at launch.
 # Missing credentials or an opted-out launcher leave the fallback handler inert.

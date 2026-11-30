@@ -68,6 +68,11 @@
           "const": "messages",
           "description": "Use the Anthropic Messages API (/v1/messages)",
           "type": "string"
+        },
+        {
+          "const": "generate_content",
+          "description": "Use the Google Gemini `generateContent` API natively (`models/{model}:streamGenerateContent?alt=sse` under the configured `base_url`; the Gemini Developer API and Vertex AI share the shape). Opt-in only: no slug inference routes here, so existing Gemini rows served through OpenAI-compatible proxies keep their wire.",
+          "type": "string"
         }
       ]
     },
@@ -94,11 +99,23 @@
       "type": "object"
     },
     "AuthScheme": {
-      "enum": [
-        "bearer",
-        "x_api_key"
-      ],
-      "type": "string"
+      "oneOf": [
+        {
+          "const": "bearer",
+          "description": "`Authorization: Bearer <token>` (default; also Vertex AI with an OAuth access token).",
+          "type": "string"
+        },
+        {
+          "const": "x_api_key",
+          "description": "`x-api-key: <key>` (Anthropic Messages API).",
+          "type": "string"
+        },
+        {
+          "const": "x_goog_api_key",
+          "description": "`x-goog-api-key: <key>` (Google Gemini Developer API).",
+          "type": "string"
+        }
+      ]
     },
     "AutoModeConfig": {
       "description": "`[auto_mode]` section: server-side configuration for Auto permission mode. ONE struct serves both the local `[auto_mode]` TOML table and the remote settings `auto_mode` JSON object, so the two stay 1:1.\nThe remote object is coerced via `serde_json::from_value`. All fields are plain scalars/enums, so they deserialize cleanly from both formats (no custom tolerant deser needed). Unset fields stay `None` here.\nThe wire fn applies the built-in defaults once auto mode is enabled (current model, `low` effort if the model supports it, `just_command` prompt). Precedence: local config > remote > those built-in defaults.",
@@ -171,6 +188,15 @@
         "cmd_prefix": {
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "default_block_until_ms": {
+          "description": "How long a command may block the foreground, in milliseconds, when the model omits `block_until_ms`.\n`None` uses the server default of 30s.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
             "null"
           ]
         },
@@ -386,7 +412,7 @@
       "description": "Per-model config for the `x-compactions-remaining` request header. `true` sends the dynamic value (1 on the\nuncompacted prefix, 0 once the session compacts). `false`/absent disables the header; an integer `N` sends the\nconstant `N`."
     },
     "CompatConfigToml": {
-      "description": "Raw `[compat]` TOML section.",
+      "description": "The `[compat]` TOML section as parsed.",
       "properties": {
         "claude": {
           "allOf": [
@@ -450,6 +476,16 @@
             "null"
           ]
         },
+        "auth_scheme": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AuthScheme"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "auto_compact_threshold_percent": {
           "description": "Per-model auto-compact threshold override (0-100) from `[model.<id>]`.\nRead directly by `resolve_auto_compact_threshold_percent`.\nIntentionally NOT merged into `ModelInfo.auto_compact_threshold_percent` so the resolver can keep user-per-model distinct from GB-per-model.",
           "format": "uint8",
@@ -499,6 +535,24 @@
           "minimum": 0,
           "type": [
             "integer",
+            "null"
+          ]
+        },
+        "context_windows": {
+          "items": {
+            "format": "uint64",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "deferred_tools": {
+          "description": "Native hosted tool discovery (S3a): the operator's per-row list of tool\nNAMES to withhold on the admitted route, comma-separated. Absent leaves\nthe row's list untouched (inherit); a present value replaces it.",
+          "type": [
+            "string",
             "null"
           ]
         },
@@ -555,6 +609,14 @@
         "max_completion_tokens": {
           "format": "uint32",
           "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_request_bytes": {
+          "format": "uint64",
+          "minimum": 1,
           "type": [
             "integer",
             "null"
@@ -623,6 +685,17 @@
             "null"
           ]
         },
+        "notice": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ModelNotice"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "A notice with blank `text` clears the inherited one."
+        },
         "query_params": {
           "additionalProperties": {
             "type": "string"
@@ -652,6 +725,16 @@
             "$ref": "#/definitions/ReasoningEffortOption"
           },
           "type": "array"
+        },
+        "reasoning_summary": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ReasoningSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "server_tools": {
           "description": "Server-tool member selection (F1, apex-ayl.115), comma-separated\nfamily names or dated slugs. Absent = inherit.",
@@ -709,6 +792,13 @@
             "null"
           ]
         },
+        "supports_search_tool": {
+          "description": "Native hosted tool discovery (S3a): the row advertises the model-side\n`tool_search` contract. TRI-STATE on an override: absent leaves the\nbundled row untouched, `true` enables, `false` DISABLES a bundled row\nthat ships it enabled. A plain `bool` here was a one-way latch, so an\noperator could not turn native discovery off for a legacy-path A/B arm\non the same binary.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "system_prompt_label": {
           "description": "Per-model system-prompt identity; not merged into `ModelInfo` (tiered resolve).",
           "type": [
@@ -758,6 +848,10 @@
             "boolean",
             "null"
           ]
+        },
+        "use_responses_lite": {
+          "description": "Responses-lite declaration placement (S3a). As of this commit no\ncode in the tree reads the flag: placement is top-level `tools`\nper A-25 / D3-A (probe R4 dropped a declaration sent through a\nleading `additional_tools` input item, so it never reaches the\nmodel), and the merge below is a one-way latch — `true` sets the\nresolved row, absent or `false` cannot clear a bundled row that\nships it enabled. Absent = false.",
+          "type": "boolean"
         }
       },
       "type": "object"
@@ -827,6 +921,56 @@
     "ConversationGroupId": {
       "description": "Stable identifier shared by every model request in one root conversation tree.",
       "type": "string"
+    },
+    "CursorWorkerConfig": {
+      "properties": {
+        "any_repo": {
+          "description": "Also register the any-repo door, which clones whatever repository a claimed agent brings.\nOpt-in: only `Some(true)` plans it, alone or beside the bound door. `None` and\n`Some(false)` never plan it.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "auto_start": {
+          "description": "Register the worker when the leader starts.",
+          "type": "boolean"
+        },
+        "hub_url": {
+          "description": "Hub base URL for the worker session; derived from the leader's hub URL when `None`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_agents": {
+          "description": "Cap on concurrently claimed agents; `None` is uncapped.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "Display name for this worker; the hostname when `None`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rewrite_shell_output": {
+          "description": "Rewrite worktree and snapshot paths in shell output back to the registered directory.",
+          "type": "boolean"
+        },
+        "worker_dirs": {
+          "description": "Absolute repository directories offered to claimed agents; the first is the registered\nworking directory.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
     },
     "DiagnosticsConfig": {
       "properties": {
@@ -1381,6 +1525,19 @@
       },
       "type": "object"
     },
+    "FileAccelerationConfig": {
+      "description": "`[file_acceleration]` in config.toml.",
+      "properties": {
+        "routes": {
+          "description": "See [`resolve_file_acceleration_routes`].",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "FileToolset": {
       "oneOf": [
         {
@@ -1673,6 +1830,37 @@
       },
       "type": "object"
     },
+    "LongReasoningReminderSettings": {
+      "description": "Shared shape of the `[long_reasoning_reminder]` TOML table and the remote `long_reasoning_reminder` object; unset fields fall through per field.",
+      "properties": {
+        "delay": {
+          "description": "Model calls to wait after the long step before the reminder is injected; absent uses the client default (1).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "enabled": {
+          "description": "Mid-turn reminder to reason briefly after a long hidden-reasoning call; default off.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "tokens": {
+          "description": "Reasoning tokens in one model call that count as a long step; absent uses the client default (1000).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "ManagedMcpsConfig": {
       "description": "Managed MCP connector fetching config (`[managed_mcps]` in config.toml).\n\nSee [`Self::resolve`] for full priority chain.",
       "properties": {
@@ -1786,7 +1974,7 @@
               "type": "string"
             },
             "cwd": {
-              "description": "Standard MCP JSON supports `cwd`, but ACP stdio server config does not yet expose it.",
+              "description": "The ACP stdio server config has no `cwd` field yet.",
               "type": [
                 "string",
                 "null"
@@ -1810,7 +1998,13 @@
         {
           "properties": {
             "bearer_token_env_var": {
-              "description": "Name of the environment variable to read and set for `Authorization: Bearer <token>`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "bearer_token_file": {
+              "description": "Re-read on every request, so a token rotated on disk applies without a reconnect.",
               "type": [
                 "string",
                 "null"
@@ -1826,21 +2020,18 @@
               ]
             },
             "oauth_client_id": {
-              "description": "OAuth client ID for providers that don't support Dynamic Client Registration.",
               "type": [
                 "string",
                 "null"
               ]
             },
             "oauth_client_secret_env_var": {
-              "description": "Name of the env var holding the OAuth client secret (for BYO credentials).",
               "type": [
                 "string",
                 "null"
               ]
             },
             "oauth_scopes": {
-              "description": "OAuth scopes to request during authorization.",
               "items": {
                 "type": "string"
               },
@@ -1870,7 +2061,6 @@
           "type": "boolean"
         },
         "expose_image_base64": {
-          "description": "Also keep the raw base64 in tool-result text so agents can forward bytes via path-based tools (`base64 -d > /tmp/x.png && send_file ...`).\nIt roughly doubles the tokens per image. `_meta.mcpConfig.<server>.exposeImageBase64` overrides it.",
           "type": [
             "boolean",
             "null"
@@ -1918,7 +2108,7 @@
             "minimum": 0,
             "type": "integer"
           },
-          "description": "Per-tool timeout overrides in seconds: `{ \"create_issue\" = 120, \"search\" = 30 }`.\nTools not listed here fall back to `tool_timeout_sec`.",
+          "description": "Seconds per tool name. Tools not listed here fall back to `tool_timeout_sec`.",
           "type": [
             "object",
             "null"
@@ -2222,21 +2412,6 @@
       },
       "type": "object"
     },
-    "MemoryMode": {
-      "description": "Persistent-memory implementation selected for a session.\n\nThe mode is resolved once with the rest of [`MemoryConfig`] and is not\nchanged for an already-running session.",
-      "oneOf": [
-        {
-          "const": "legacy",
-          "description": "Existing summary, search, and Dream pipeline rooted at `memory/`.",
-          "type": "string"
-        },
-        {
-          "const": "v2",
-          "description": "Isolated topic and observation pipeline rooted at `memory-v2/`.",
-          "type": "string"
-        }
-      ]
-    },
     "MemorySearchSettings": {
       "properties": {
         "max_results": {
@@ -2378,16 +2553,6 @@
             }
           ]
         },
-        "mode": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/MemoryMode"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
         "search": {
           "anyOf": [
             {
@@ -2412,6 +2577,139 @@
           "anyOf": [
             {
               "$ref": "#/definitions/MemoryWatcherSettings"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "MemoryV2Rollout": {
+      "description": "Session-pinned memory-v2 rollout stage.",
+      "oneOf": [
+        {
+          "const": "off",
+          "description": "Disable every v2 read, capture, Dream, and write path.",
+          "type": "string"
+        },
+        {
+          "const": "record_only",
+          "description": "Persist extracted observations without exposing them in manifests or Dream.",
+          "type": "string"
+        },
+        {
+          "const": "shadow",
+          "description": "Evaluate capture and Dream plans without committing curated topic changes.",
+          "type": "string"
+        },
+        {
+          "const": "active",
+          "description": "Enable the complete v2 pipeline.",
+          "type": "string"
+        }
+      ]
+    },
+    "MemoryV2Settings": {
+      "description": "Raw top-level `[memory_v2]` enablement, rollout, kill-switch, and retention\nsettings.",
+      "properties": {
+        "archived_retention_days": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "automatic_dream_enabled": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "batch_dream_enabled": {
+          "description": "Local value wins over remote `memory_v2.batch_dream_enabled`; unset on both sides means off.\nThe Dream kill switches still apply.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "batch_dream_max_batch_note_bytes": {
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "batch_dream_max_calls_per_batch": {
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "batch_dream_max_run_secs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "capture_enabled": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "capture_status_enabled": {
+          "description": "Emit capture lifecycle notifications to the user interface. Intended\nonly for debugging; telemetry and tracing are always recorded.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "compact_index_enabled": {
+          "description": "Inject a titles-only topic index into the system prompt; pending\nobservations and topic descriptions are left out so more topics fit the\nsame byte budget. Local value wins over remote\n`memory_v2.compact_index_enabled`; unset on both sides means off.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "enabled": {
+          "description": "Primary opt-in for the memory-v2 implementation. Absent or false falls\nthrough to legacy memory enablement.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "file_writes_enabled": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "job_retention_days": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "manual_dream_enabled": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "rollout": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/MemoryV2Rollout"
             },
             {
               "type": "null"
@@ -2456,6 +2754,47 @@
         }
       },
       "type": "object"
+    },
+    "ModelNotice": {
+      "properties": {
+        "label": {
+          "description": "Short badge text, such as `deprecated`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "severity": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/ModelNoticeSeverity"
+            }
+          ]
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    },
+    "ModelNoticeSeverity": {
+      "oneOf": [
+        {
+          "enum": [
+            "warning",
+            "critical"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "info",
+          "description": "Also the fallback for a severity this build does not know.",
+          "type": "string"
+        }
+      ]
     },
     "ModelsConfig": {
       "properties": {
@@ -2760,7 +3099,7 @@
       "type": "object"
     },
     "PathsConfig": {
-      "description": "`[paths]` configuration: extra directories to scan for skills, rules, etc.\nThese supplement the built-in scan locations (`.grok/skills/`, `.agents/skills/`, `~/.grok/skills/`). They're written by `/import-claude` to preserve previously-discovered Claude directories after the runtime `.claude/` cutoff (see `[claude_compat] imported`).",
+      "description": "Example:\n```toml\n[paths]\nextra_skill_dirs = [\"~/.claude/skills\", \"/path/to/.claude/skills\"]\nextra_rule_dirs = [\"~/.claude/rules\"]\n```",
       "properties": {
         "extra_rule_dirs": {
           "description": "Additional directories to scan for rules (each contains `*.md`).",
@@ -2770,7 +3109,7 @@
           "type": "array"
         },
         "extra_skill_dirs": {
-          "description": "Additional directories to scan for skills (each contains `<skill>/SKILL.md`).",
+          "description": "Additional directories to scan for skills (each contains `<skill>/SKILL.md`).\n`/import-claude` writes this. `list_skills_with_plugins` does not read it.\nExtra injection dirs belong in `[skills] paths`. ACP `x.ai/skills/list` may\nstill show these dirs as source folders.",
           "items": {
             "type": "string"
           },
@@ -2990,6 +3329,16 @@
       ],
       "type": "object"
     },
+    "ReasoningSummary": {
+      "description": "The `reasoning.summary` requested on the Responses API.\n`None` omits the field, for gateways that reject it (AWS Bedrock Mantle returns 400 for it as of 2026-09).",
+      "enum": [
+        "none",
+        "auto",
+        "concise",
+        "detailed"
+      ],
+      "type": "string"
+    },
     "RelayConfig": {
       "properties": {
         "enabled": {
@@ -3100,6 +3449,14 @@
         }
       },
       "type": "object"
+    },
+    "RequestCompression": {
+      "description": "Set by the shell: `Zstd` only toward the cli-chat-proxy that advertised it.",
+      "enum": [
+        "none",
+        "zstd"
+      ],
+      "type": "string"
     },
     "S3AccessCredentials": {
       "properties": {
@@ -3260,6 +3617,15 @@
             "null"
           ]
         },
+        "max_request_bytes": {
+          "description": "Provider request-body cap, already defaulted from `api_backend` by model resolution; `None` budgets to 50 MiB.",
+          "format": "uint64",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "max_retries": {
           "format": "uint32",
           "minimum": 0,
@@ -3339,6 +3705,24 @@
             },
             {
               "type": "null"
+            }
+          ]
+        },
+        "reasoning_summary": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ReasoningSummary"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Overrides the Responses API `reasoning.summary` the request builder sets; `None` leaves it as built."
+        },
+        "request_compression": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/RequestCompression"
             }
           ]
         },
@@ -3655,7 +4039,7 @@
       "description": "`[storage]` section from config.toml.\nRead by `resolve_cleanup_ttl_days()` in `session/persistence.rs`.",
       "properties": {
         "cleanup_ttl_days": {
-          "description": "Number of days to keep stale sessions before cleanup. Default: 30.",
+          "description": "Unset or `0` disables cleanup; there is no default TTL.",
           "format": "uint32",
           "minimum": 0,
           "type": [
@@ -3777,7 +4161,7 @@
       "description": "Configuration for subagent (task tool) support.\nParsed from the `[subagents]` section of `~/.grok/config.toml` or `.grok/config.toml`.\nEnabled by default; can be disabled via the `GROK_SUBAGENTS=0` env var or `[subagents] enabled = false` in config.toml.",
       "properties": {
         "enabled": {
-          "description": "Whether subagent support is enabled.",
+          "description": "Whether subagent support is enabled. Defaults to `true`, so a `[subagents]` table that only tunes limits, models, or toggles keeps subagents on.",
           "type": "boolean"
         },
         "limit_behavior": {
@@ -4198,6 +4582,13 @@
             "null"
           ]
         },
+        "dashboard_preview": {
+          "description": "The dashboard preview includes the selected session's reply panel. Unset means on.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "default_selected_permission": {
           "description": "Which permission option the cursor preselects on the first permission prompt of a session. One of `allow_once`,\n`allow_always`, or `reject`. After the first prompt, the cursor sticks to the user's last-used option kind. When\nunset, the first prompt preselects the \"Always allow on all sessions\" (enable-always-approve) row.",
           "type": [
@@ -4435,7 +4826,7 @@
       "type": "object"
     },
     "VendorCompatToml": {
-      "description": "Raw per-vendor compat cells parsed from `[compat.<vendor>]` TOML.\n\nResolution order is env override, this value, remote flag, default ON.",
+      "description": "Per-vendor compat cells as parsed from `[compat.<vendor>]` TOML.\n\nResolution order is env override, this value, remote flag, default ON.",
       "properties": {
         "agents": {
           "type": [
@@ -4602,28 +4993,13 @@
       "type": "object"
     },
     "WorktreeKindMaxAge": {
-      "description": "Per-kind age policy for auto-GC: seconds or never.",
-      "oneOf": [
-        {
-          "enum": [
-            "Never"
-          ],
-          "type": "string"
-        },
-        {
-          "additionalProperties": false,
-          "properties": {
-            "Secs": {
-              "format": "uint64",
-              "minimum": 0,
-              "type": "integer"
-            }
-          },
-          "required": [
-            "Secs"
-          ],
-          "type": "object"
-        }
+      "maximum": 18446744073709551615,
+      "minimum": 0,
+      "pattern": "^(?:[0-9]+|[Nn][Ee][Vv][Ee][Rr])$",
+      "type": [
+        "integer",
+        "string",
+        "null"
       ]
     },
     "WorktreePoolConfig": {
@@ -4730,7 +5106,7 @@
           "type": "null"
         }
       ],
-      "description": "`[auth]` alias: consumed by `expand_auth_alias` before serde.\nTyped as `GrokComConfig` (same schema) so sub-field typos are caught.",
+      "description": "`[auth]` alias: consumed by `xai_grok_login::expand_auth_alias` before serde.\nTyped as `GrokComConfig` (same schema) so sub-field typos are caught.",
       "writeOnly": true
     },
     "auto_mode": {
@@ -4764,6 +5140,14 @@
         }
       ],
       "description": "Raw `[compat]` vendor-compatibility config (per-vendor, per-surface toggles).\nResolved into [`Config::compat_resolved`] by `resolve_runtime_fields`."
+    },
+    "cursor_worker": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/CursorWorkerConfig"
+        }
+      ],
+      "writeOnly": true
     },
     "default_auto_mode": {
       "description": "Start sessions in auto permission mode (classifier) when no per-session override.",
@@ -4828,6 +5212,15 @@
         }
       ]
     },
+    "file_acceleration": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/FileAccelerationConfig"
+        }
+      ],
+      "description": "`[file_acceleration]` section: the accelerator route override, read by `session::file_acceleration::settings`.",
+      "writeOnly": true
+    },
     "goal": {
       "allOf": [
         {
@@ -4858,6 +5251,14 @@
       ],
       "writeOnly": true
     },
+    "long_reasoning_reminder": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/LongReasoningReminderSettings"
+        }
+      ],
+      "description": "One type serves this TOML table and the remote `long_reasoning_reminder` object."
+    },
     "managed_mcps": {
       "allOf": [
         {
@@ -4886,6 +5287,14 @@
       "allOf": [
         {
           "$ref": "#/definitions/MemorySettings"
+        }
+      ],
+      "writeOnly": true
+    },
+    "memory_v2": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/MemoryV2Settings"
         }
       ],
       "writeOnly": true

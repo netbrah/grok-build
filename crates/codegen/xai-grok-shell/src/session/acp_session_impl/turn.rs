@@ -1,5 +1,6 @@
 //! Turn execution for `SessionActor`: `handle_prompt`, the sampling loop, and turn-end handling.
 use super::*;
+use crate::sampling::ToolExposure;
 use crate::session::{InputAuthority, SlashAuthority};
 use crate::util::dual_clock::DualClock;
 use tracing::Instrument;
@@ -11,6 +12,14 @@ static TURNS_ACTIVE: xai_grok_telemetry::activity::ActivityGauge =
     xai_grok_telemetry::activity::ActivityGauge::work(
         xai_grok_telemetry::activity::TURNS_ACTIVE_KEY,
     );
+/// Expensive MCP search executions per turn; over-budget calls still receive empty outputs.
+const MAX_DISCOVERY_SEARCHES_PER_TURN: u32 = 4;
+/// Discovery-only continuations are bounded independently of accepted-call pairing.
+const MAX_DISCOVERY_FOLLOWUPS_PER_TURN: u32 = 4;
+/// H2 (apex-waj.57, R4): the hard ceiling on an answer's `tools` array — the search
+/// declaration's documented default `limit`. Both the call's own `limit` and this
+/// constant cap the number of tool definitions the answer carries.
+pub(crate) const DISCOVERY_ANSWER_TOOL_CEILING: u64 = 8;
 /// Synthetic tool for schema-constrained final answers on backends without native
 /// output constraints (Messages API); intercepted in the loop, never really executed.
 const STRUCTURED_OUTPUT_TOOL: &str = "StructuredOutput";
@@ -112,6 +121,8 @@ struct TurnCompletionEmitter {
     model_id: String,
     started: std::time::Instant,
     emitted: bool,
+    context_tokens: Option<u64>,
+    turn_tokens: Option<u64>,
 }
 impl TurnCompletionEmitter {
     fn new(session: Arc<SessionActor>, model_id: String, started: std::time::Instant) -> Self {
@@ -120,7 +131,13 @@ impl TurnCompletionEmitter {
             model_id,
             started,
             emitted: false,
+            context_tokens: None,
+            turn_tokens: None,
         }
+    }
+    fn record_turn_usage(&mut self, turn_tokens: u64, context_tokens: Option<u64>) {
+        self.turn_tokens = Some(turn_tokens);
+        self.context_tokens = context_tokens;
     }
     /// Re-anchor the model and duration clock when the turn's work starts (post-setup), so an abort
     /// during the turn measures like a completed turn instead of counting setup time.
@@ -151,6 +168,8 @@ impl TurnCompletionEmitter {
             error_category: outcome.error_category,
             error_code: outcome.error_code,
             error_detail: outcome.error_detail,
+            context_tokens: self.context_tokens,
+            turn_tokens: self.turn_tokens,
         });
     }
 }
@@ -240,7 +259,46 @@ pub(super) struct TurnSampling {
     pub(super) input_tokens: u64,
     pub(super) output_tokens: u64,
     pub(super) cache_read_tokens: u64,
+    native_mcp_recovery: NativeMcpRecoveryOpportunity,
 }
+
+#[derive(Default)]
+pub(super) struct NativeMcpRecoveryOpportunity {
+    consumed: bool,
+}
+
+impl NativeMcpRecoveryOpportunity {
+    pub(super) fn consume(&mut self) -> bool {
+        !std::mem::replace(&mut self.consumed, true)
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_consumed(&self) -> bool {
+        self.consumed
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NativeMcpRecoveryPolicy {
+    Legacy,
+    Responses,
+}
+
+impl NativeMcpRecoveryPolicy {
+    fn for_bound_request(
+        backend: &xai_grok_sampling_types::ApiBackend,
+        admission: Option<xai_grok_sampling_types::SearchAdmission>,
+    ) -> Self {
+        if *backend == xai_grok_sampling_types::ApiBackend::Responses
+            && admission.is_some_and(|value| value.admitted())
+        {
+            Self::Responses
+        } else {
+            Self::Legacy
+        }
+    }
+}
+
 impl TurnSampling {
     /// Takes the round by value: a late interjection continues the loop after bookkeeping, and
     /// the next fold must see only the new samples.
@@ -338,6 +396,11 @@ fn user_echo_mode(prompt_id: &str, input_origin: &InputOrigin) -> UserEchoMode {
         UserEchoMode::Broadcast
     }
 }
+type NativeRequestPreparer<'a> = &'a mut dyn FnMut(
+    &mut ConversationRequest,
+    &xai_chat_state::RequestTransportBinding,
+) -> Result<(), acp::Error>;
+
 impl SessionActor {
     /// Exactly once per turn: the cancel path and the turn's own post-loop both announce.
     pub(super) async fn notify_turn_abort(
@@ -515,6 +578,9 @@ impl SessionActor {
         } = request;
         let prompt_id = prompt_id.as_str();
         let handle_prompt_start = std::time::Instant::now();
+        self.chat_state_handle
+            .record_turn_start(chrono::Utc::now().timestamp_millis());
+        self.apply_supported_context_window_selection().await;
         *self.active_skill.lock() = None;
         xai_grok_telemetry::unified_log::info(
             "shell.handle_prompt.start",
@@ -697,8 +763,17 @@ impl SessionActor {
                         token_budget,
                     } => {
                         xai_grok_telemetry::session_ctx::log_event(slash_used);
-                        let reminder = self.setup_goal(&objective, token_budget).await;
-                        vec![text_block(reminder)]
+                        match self.setup_goal(&objective, token_budget).await {
+                            GoalSetupOutcome::Inference { reminder } => {
+                                vec![text_block(reminder)]
+                            }
+                            GoalSetupOutcome::Message(msg) => {
+                                self.persist_host_turn_user_echo(&original_prompt_text, prompt_id);
+                                self.mark_front_message_committed().await;
+                                self.send_host_turn_slash_command_output(&msg).await;
+                                return ok_end_turn(0, None);
+                            }
+                        }
                     }
                     BuiltinAction::GoalResume => {
                         xai_grok_telemetry::session_ctx::log_event(slash_used);
@@ -760,21 +835,19 @@ impl SessionActor {
                             args_provided: !sk.args.is_empty(),
                         },
                     );
+                    let skill_source = crate::session::telemetry::skill_source(
+                        sk.scope,
+                        sk.plugin_name.as_deref(),
+                    );
                     xai_grok_telemetry::session_ctx::log_event(
                         xai_grok_telemetry::events::SkillDispatched {
                             skill_name: sk.name.clone(),
                             plugin_source: sk.plugin_name.clone(),
                             trigger: xai_grok_telemetry::events::SkillTrigger::SlashCommand,
+                            skill_source: Some(skill_source.to_owned()),
+                            skill_origin: sk.origin.clone(),
                         },
                     );
-                    let skill_source = if sk.plugin_name.is_some() {
-                        "plugin"
-                    } else {
-                        crate::session::telemetry::skill_source_label(
-                            &sk.skill_path,
-                            self.session_info.cwd.as_str(),
-                        )
-                    };
                     xai_grok_telemetry::event_span!(
                         "skill.activated",
                         skill_name = %sk.name,
@@ -815,6 +888,9 @@ impl SessionActor {
         let model_id = self.current_model_id().await;
         let turn_number = self.chat_state_handle.get_prompt_index().await as u64;
         self.current_turn_number.set(turn_number);
+        self.long_reasoning_turn_state
+            .lock()
+            .begin_turn(turn_number, model_id.clone());
         self.transient_retries_prompt_total.set(0);
         self.transient_episode_start.set(None);
         let yolo_mode = self.permissions.is_yolo_mode();
@@ -1103,7 +1179,6 @@ impl SessionActor {
                 xai_grok_telemetry::session_ctx::log_event_dual(self.telemetry_enabled, ev);
             }
             self.maybe_inject_mcp_reminder().await;
-            self.maybe_inject_mcp_connecting_reminder().await;
             self.maybe_inject_date_rollover_reminder().await;
             self.inject_plan_mode_reminders().await;
             self.inject_fork_reminder().await;
@@ -1276,6 +1351,7 @@ impl SessionActor {
         let turn_timer = std::time::Instant::now();
         turn_completion_emitter.begin_turn_work(turn_model_id.clone(), turn_timer);
         let mut turn_sampling = TurnSampling::default();
+        let prompt_was_blocked = prompt_block.is_some();
         let mut result = if let Some((hook_name, reason)) = prompt_block {
             self.state.lock().await.arm_hook_block_hold();
             if let Some(kind) = redirect_kind {
@@ -1443,6 +1519,16 @@ impl SessionActor {
             })),
         );
         let turn_tool_count = self.events.tool_count_this_turn();
+        if !prompt_was_blocked
+            && let Ok(Some(bill)) = self.chat_state_handle.try_get_prompt_usage().await
+        {
+            turn_completion_emitter.record_turn_usage(
+                bill.totals.total_tokens(),
+                self.chat_state_handle
+                    .try_get_estimated_total_tokens()
+                    .await,
+            );
+        }
         turn_completion_emitter.emit(
             TurnTelemetryOutcome::from_result(&result),
             turn_duration_ms,
@@ -1642,10 +1728,11 @@ impl SessionActor {
                     attempts: doom_tally.attempts,
                     accepted_after_budget: doom_tally.accepted_after_budget,
                     top_trigger: doom_tally.top_trigger,
-                    model: doom_event_model,
+                    model: doom_event_model.clone(),
                 },
             );
         }
+        self.emit_long_reasoning_turn_event();
         match &result {
             Ok(TurnOutcome::Completed { .. }) | Ok(TurnOutcome::StationarityEnded) => {
                 for contributor in self.extension_registry.turn_lifecycle_contributors() {
@@ -1891,13 +1978,18 @@ impl SessionActor {
     /// The latter persists a `UserMessageChunk` to `updates.jsonl`, which resume replays; the raw XML would render as a user prompt.
     /// Clients see monitor events only via the structured `x.ai/monitor_event` channel.
     pub(crate) async fn inject_pending_monitor_events(&self) {
+        if self.hold_inputs_at_native_safe_point().await {
+            return;
+        }
         let Some(buffer) = &self.tool_context.monitor_event_buffer else {
             return;
         };
-        let mine = xai_grok_tools::implementations::grok_build::monitor::types::drain_owned(
-            buffer,
-            Some(self.session_info.id.0.as_ref()),
-        );
+        let mine = buffer.drain_unpinned_matching(|event| {
+            event
+                .owner_session_id
+                .as_deref()
+                .is_none_or(|id| id == self.session_info.id.0.as_ref())
+        });
         if mine.is_empty() {
             return;
         }
@@ -2134,12 +2226,17 @@ impl SessionActor {
         {
             return None;
         }
-        let is_v2 =
+        let is_v2_mode =
             self.memory.is_enabled() && self.memory.mode() == Some(crate::config::MemoryMode::V2);
+        let is_v2 = self.memory.can_expose_v2();
         self.memory
             .context_injected
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        if is_v2_mode && !is_v2 {
+            return None;
+        }
         if is_v2 {
+            let compact_index = self.memory.v2_config.compact_index_enabled;
             let conversation = self.chat_state_handle.get_conversation().await;
             if crate::session::helpers::memory_context::conversation_has_memory_context(
                 &conversation,
@@ -2148,27 +2245,84 @@ impl SessionActor {
                     target: xai_grok_telemetry::memory_log::TARGET,
                     "MEMORY_INJECT: persisted v2 manifests reused to preserve prompt cache"
                 );
+                let block = conversation.first().and_then(|item| match item {
+                    xai_grok_sampling_types::ConversationItem::System(sys) => sys
+                        .content
+                        .find(xai_chat_state::MEMORY_CONTEXT_OPEN_TAG)
+                        .and_then(|start| sys.content.get(start..)),
+                    _ => None,
+                });
+                let injected_bytes = block.map(|text| text.len() as u64).unwrap_or(0);
+                let estimated_tokens = block
+                    .map(xai_token_estimation::estimate_tokens)
+                    .unwrap_or(0);
+                if injected_bytes > 0 {
+                    self.memory.record_injected_bytes(injected_bytes);
+                }
+                crate::session::memory_observation::log_memory_injection(
+                    self.session_info.id.to_string(),
+                    xai_grok_telemetry::memory_telemetry::MemoryInjectionOutcome::Skipped,
+                    crate::session::memory_observation::MemoryInjectionMetrics {
+                        injected_bytes,
+                        estimated_tokens,
+                        was_reused: true,
+                        compact_index,
+                        ..Default::default()
+                    },
+                );
                 return None;
             }
+            let inject_start = std::time::Instant::now();
             let storage = self.memory.storage()?;
             let context = tokio::task::spawn_blocking(move || {
-                crate::session::helpers::memory_context::format_v2_memory_context(&storage)
+                crate::session::helpers::memory_context::format_v2_memory_context(
+                    &storage,
+                    compact_index,
+                )
             })
             .await
             .map_err(|error| error.to_string())
             .and_then(std::convert::identity);
             return match context {
                 Ok(context) => {
+                    let injected_bytes = context.content.len() as u64;
+                    self.memory.record_injected_bytes(injected_bytes);
+                    crate::session::memory_observation::log_memory_injection(
+                        self.session_info.id.to_string(),
+                        xai_grok_telemetry::memory_telemetry::MemoryInjectionOutcome::Results,
+                        crate::session::memory_observation::MemoryInjectionMetrics {
+                            result_count: context
+                                .global_entry_count
+                                .saturating_add(context.workspace_entry_count),
+                            injected_bytes,
+                            estimated_tokens: xai_token_estimation::estimate_tokens(
+                                &context.content,
+                            ),
+                            global_entry_count: context.global_entry_count,
+                            workspace_entry_count: context.workspace_entry_count,
+                            compact_index,
+                            duration_ms: inject_start.elapsed().as_millis() as u64,
+                            ..Default::default()
+                        },
+                    );
                     self.memory
                         .injection_count
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    Some(context)
+                    Some(context.content)
                 }
                 Err(error) => {
                     tracing::warn!(
                         target: xai_grok_telemetry::memory_log::TARGET,
                         %error,
                         "MEMORY_INJECT: failed to generate v2 manifest context"
+                    );
+                    crate::session::memory_observation::log_memory_injection(
+                        self.session_info.id.to_string(),
+                        xai_grok_telemetry::memory_telemetry::MemoryInjectionOutcome::Error,
+                        crate::session::memory_observation::MemoryInjectionMetrics {
+                            compact_index,
+                            ..Default::default()
+                        },
                     );
                     None
                 }
@@ -2295,6 +2449,7 @@ impl SessionActor {
                 top_score,
                 configured_min_score,
                 duration_ms: inject_start.elapsed().as_millis() as u64,
+                ..Default::default()
             },
         );
         crate::session::helpers::memory_context::format_memory_reminder(&inject_results)
@@ -2328,8 +2483,11 @@ impl SessionActor {
             tool_calls.retain(|tc| tc.name != STRUCTURED_OUTPUT_TOOL);
             return StructuredOutputStep::Proceed;
         }
-        let call_id = tool_calls[pos].id.as_ref().to_owned();
-        let validated = validate_structured_output(validator, &tool_calls[pos].arguments);
+        let Some(tc) = tool_calls.get(pos) else {
+            return StructuredOutputStep::Proceed;
+        };
+        let call_id = tc.id.as_ref().to_owned();
+        let validated = validate_structured_output(validator, &tc.arguments);
         if let Err(err) = &validated
             && *retries < STRUCTURED_OUTPUT_MAX_RETRIES
         {
@@ -2373,22 +2531,28 @@ impl SessionActor {
         if signals.turn_count == 0 {
             return;
         }
-        match self.chat_state_handle.try_get_session_usage().await {
-            Ok(ledger) => {
-                let _ = self
-                    .notifications
-                    .persistence_tx
-                    .send(PersistenceMsg::UsageTurn {
-                        turn_number: signals.turn_count,
-                        live: crate::session::usage_file::UsageSummary::from_ledger(&ledger),
-                    });
-            }
-            Err(()) => {
-                tracing::warn!(
-                    turn_number = signals.turn_count,
-                    "failed to snapshot session usage for persist"
-                );
-            }
+        let Ok(ledger) = self.chat_state_handle.try_get_session_usage().await else {
+            tracing::warn!(
+                turn_number = signals.turn_count,
+                "failed to snapshot session usage for persist"
+            );
+            return;
+        };
+        let (respond_to, ack) = oneshot::channel();
+        if self
+            .notifications
+            .persistence_tx
+            .send(PersistenceMsg::UsageTurn {
+                turn_number: signals.turn_count,
+                live: crate::session::usage_file::UsageSummary::from_ledger(&ledger),
+                respond_to,
+            })
+            .is_err()
+        {
+            return;
+        }
+        if let Ok(Err(e)) = ack.await {
+            tracing::warn!(?e, "session usage persist failed");
         }
     }
     /// Shared round-completion bookkeeping (plan cleanup, cancel-streak reset, token sums, feedback prompt).
@@ -2455,6 +2619,32 @@ impl SessionActor {
             )
             .await;
     }
+    /// Emitted whether or not the reminder is armed, so cohorts compare on identical properties.
+    /// Runs at turn end and when a cancel aborts the turn task (under the state lock, before a
+    /// replacement turn can be promoted); a second call after `finish_turn` is a no-op.
+    pub(super) fn emit_long_reasoning_turn_event(&self) {
+        let tally = self.long_reasoning_turn_state.lock().finish_turn();
+        if tally.model_calls == 0 {
+            return;
+        }
+        let policy = self.long_reasoning_reminder;
+        xai_grok_telemetry::session_ctx::log_session_event(
+            crate::agent::session_metrics::LongReasoningReminderTurn {
+                session_id: self.session_info.id.0.to_string(),
+                turn_number: tally.turn_number,
+                enabled: policy.enabled,
+                threshold_tokens: policy.tokens,
+                delay: policy.delay,
+                model_calls: tally.model_calls,
+                reasoning_tokens: tally.reasoning_tokens,
+                completion_tokens: tally.completion_tokens,
+                max_call_reasoning_tokens: tally.max_call_reasoning_tokens,
+                long_calls: tally.long_calls,
+                reminders_fired: tally.reminders_fired,
+                model: tally.model,
+            },
+        );
+    }
     async fn process_conversation_turn(
         self: &Arc<Self>,
         req_id: &str,
@@ -2515,6 +2705,57 @@ impl SessionActor {
         salvage: &mut super::length_salvage::LengthSalvage,
         turn_sampling: &mut TurnSampling,
     ) -> Result<TurnOutcome, acp::Error> {
+        self.process_conversation_turn_inner_with_native_preparer(
+            req_id,
+            trace_gcs_config,
+            artifact_tracker,
+            json_schema,
+            salvage,
+            turn_sampling,
+            None,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn process_conversation_turn_for_native_history_test(
+        self: &Arc<Self>,
+        req_id: &str,
+        trace_gcs_config: Option<crate::session::repo_changes::TraceExportConfig>,
+        artifact_tracker: Option<&crate::upload::manifest::ArtifactTracker>,
+        json_schema: Option<serde_json::Value>,
+        salvage: &mut super::length_salvage::LengthSalvage,
+        turn_sampling: &mut TurnSampling,
+        prepare: &mut dyn FnMut(
+            &mut ConversationRequest,
+            &xai_chat_state::RequestTransportBinding,
+        ) -> Result<(), acp::Error>,
+    ) -> Result<TurnOutcome, acp::Error> {
+        let result = self
+            .process_conversation_turn_inner_with_native_preparer(
+                req_id,
+                trace_gcs_config,
+                artifact_tracker,
+                json_schema,
+                salvage,
+                turn_sampling,
+                Some(prepare),
+            )
+            .await;
+        self.turn_phases.emit_pending_latency();
+        result
+    }
+
+    async fn process_conversation_turn_inner_with_native_preparer(
+        self: &Arc<Self>,
+        req_id: &str,
+        trace_gcs_config: Option<crate::session::repo_changes::TraceExportConfig>,
+        artifact_tracker: Option<&crate::upload::manifest::ArtifactTracker>,
+        json_schema: Option<serde_json::Value>,
+        salvage: &mut super::length_salvage::LengthSalvage,
+        turn_sampling: &mut TurnSampling,
+        mut prepare: Option<NativeRequestPreparer<'_>>,
+    ) -> Result<TurnOutcome, acp::Error> {
         *self.current_turn_span_id.lock() = tracing::Span::current().id();
         struct ClearTurnSpanId<'a>(&'a parking_lot::Mutex<Option<tracing::Id>>);
         impl Drop for ClearTurnSpanId<'_> {
@@ -2523,6 +2764,7 @@ impl SessionActor {
             }
         }
         let _clear_turn_span_id = ClearTurnSpanId(&self.current_turn_span_id);
+        let mut native_owner_guard: Option<xai_chat_state::NativeHistoryOwnerGuard> = None;
         let conv_turn_start = std::time::Instant::now();
         let conv_turn_clock = DualClock::now();
         let turn_phases = self.turn_phases.clone();
@@ -2561,8 +2803,17 @@ impl SessionActor {
         }
         let mut prompt_timing = Some(crate::session::prompt_timing::PromptTiming::start());
         let tool_prep_start = std::time::Instant::now();
-        let (tool_definitions, mcp_wait_ms) = self.prepare_tool_definitions_timed().await;
+        let (tool_definitions, prepared_tools, mcp_wait_ms) = if self.forked_tool_override.is_none()
+        {
+            let (prepared, wait_ms) = self.prepare_native_tool_candidates_timed().await;
+            (prepared.builtin_defs.clone(), Some(prepared), wait_ms)
+        } else {
+            let (definitions, wait_ms) = self.prepare_tool_definitions_timed().await;
+            (definitions, None, wait_ms)
+        };
         let total_prep_ms = tool_prep_start.elapsed().as_millis() as u64;
+        self.maybe_inject_mcp_connecting_reminder().await;
+        self.maybe_inject_mcp_reminder().await;
         if let Some(ref mut pt) = prompt_timing {
             pt.record_tool_prep(mcp_wait_ms, total_prep_ms);
         }
@@ -2598,6 +2849,11 @@ impl SessionActor {
         let mut loop_index: u32 = 0;
         let mut identical_tool_calls = IdenticalToolCallRun::default();
         let mut todo_gate_fires: u32 = 0;
+        let mut discovery_searches_this_turn: u32 = 0;
+        let mut discovery_followups_this_turn: u32 = 0;
+        // Committed provider outputs and harness answers share the same per-call guard.
+        let mut answered_discovery_call_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         let mut length_salvage_streak = LengthSalvageStreak::default();
         let mut auth_retry_schedule = AuthRetrySchedule::new();
         let mut rate_limit_waits = self.rate_limit_wait_budget(
@@ -2606,8 +2862,7 @@ impl SessionActor {
                 .and_then(|config| config.rate_limit_retry_threshold),
         );
         let mut transient_retry_attempts: u32 = 0;
-        let transient_retry_enabled =
-            self.transient_retry_enabled && !self.attach_non_interactive.get();
+        let transient_retry_enabled = self.transient_retry_enabled;
         let mut turn_span_totals = TurnSpanTotals::default();
         let mut structured_output_retries: u32 = 0;
         let mut media_gen_resamples: u32 = 0;
@@ -2717,11 +2972,15 @@ impl SessionActor {
                     )
                     .await
                     .unwrap_or_else(|| ACTION_STATIONARITY_NUDGE_TEMPLATE.to_string());
-                self.push_system_reminder(&reminder);
+                self.hold_or_push_user_item(
+                    wrap_in_reminder_tag(&reminder, "system-reminder"),
+                    super::interjection::HeldSource::StationarityReminder,
+                )
+                .await?;
             }
             if !salvage.awaiting_continuation() {
                 self.drain_interjections_at_safe_point().await;
-                self.flush_pending_skill_reminders().await;
+                self.flush_skills_at_native_safe_point().await;
                 self.inject_pending_monitor_events().await;
             }
             let memory_reminder = self.first_turn_memory_reminder().await;
@@ -2770,57 +3029,103 @@ impl SessionActor {
                     return Err(self.surface_compact_auth_failure(e).await);
                 }
             }
+            let due_reminder = {
+                let mut state = self.long_reasoning_turn_state.lock();
+                if salvage.awaiting_continuation() {
+                    state.defer_due_reminder(self.long_reasoning_reminder);
+                    None
+                } else {
+                    state.take_due_reminder(self.long_reasoning_reminder)
+                }
+            };
+            if let Some(long_call_tokens) = due_reminder {
+                xai_grok_telemetry::unified_log::info(
+                    "shell.turn.long_reasoning_reminder",
+                    Some(self.session_info.id.0.as_ref()),
+                    Some(serde_json::json!({
+                        "loop_index": loop_index,
+                        "reasoning_tokens": long_call_tokens,
+                        "threshold": self.long_reasoning_reminder.tokens,
+                        "delay": self.long_reasoning_reminder.delay,
+                    })),
+                );
+                self.push_system_reminder(crate::session::long_reasoning_reminder::REMINDER);
+            }
             let backend_search_active = self.backend_search_active();
             tracing::debug!(
                 backend_search_active,
                 "backend_search: turn tool resolution"
             );
-            let mut effective_tools: Vec<ToolSpec> =
-                if let Some(ref override_tools) = self.forked_tool_override {
-                    let bridge = self.agent.borrow().tool_bridge().clone();
-                    let mut tools = child_tool_projection::child_safe_tool_specs(
-                        override_tools.clone(),
-                        child_tool_projection::ChildToolProjection::VerbatimMirror,
-                        |name| bridge.tool_kind(name),
-                    );
-                    if self.startup_hints.is_subagent {
-                        crate::agent::subagent::strip_ask_user_question_tool(&mut tools);
-                        crate::agent::subagent::strip_workflow_tool(&mut tools);
-                        #[cfg(feature = "apex-deploy")]
-                        {
-                            let available = self.turn_base_tool_specs(&tool_definitions);
-                            tools = child_tool_projection::restore_apex_mcp_gateway_specs(
-                                tools,
-                                &available,
-                                |name| bridge.tool_kind(name),
-                            );
-                        }
+            let structured_schema = structured_output_tool
+                .then(|| json_schema.clone())
+                .flatten();
+            let bridge = self.agent.borrow().tool_bridge().clone();
+            let messaging_grant = if bridge
+                .read_resource::<
+                    xai_grok_tools::implementations::grok_build::task::types::AgentMessageSenderResource,
+                >()
+                .await
+                .is_some()
+                && bridge
+                    .tool_for_kind(xai_grok_tools::types::tool::ToolKind::ActiveAgentMessage)
+                    .await
+                    .is_some()
+            {
+                child_tool_projection::ChildMessagingGrant::Granted
+            } else {
+                child_tool_projection::ChildMessagingGrant::Ungranted
+            };
+            let bridge_projection = self.bridge_projection_for_turn(
+                prepared_tools.as_ref(),
+                structured_schema.clone(),
+                messaging_grant,
+            );
+            let effective_tools = bridge_projection.as_ref().map_or_else(
+                || {
+                    self.tool_candidates_for_turn(
+                        xai_chat_state::NativeToolCandidates::builtins_only(
+                            self.turn_base_tool_specs(&tool_definitions),
+                        ),
+                        structured_schema,
+                    )
+                },
+                BridgeDeclarationProjection::candidates,
+            );
+            // waj2-U8: one capture per fresh bound request, from the single
+            // production selector, attached AFTER the transforms so a fork
+            // replacement or appended structured output can never drop it.
+            let native_requirement = super::switch_projection::select_native_history();
+            let native_entry = match native_requirement {
+                xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive => {
+                    // Explicit Inactive needs no owner wait; the caller keeps this
+                    // value and never infers the mode from the returned preparation.
+                    xai_chat_state::NativeHistoryEntry::send_only(native_requirement)
+                }
+                xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected => {
+                    if native_owner_guard.is_none() {
+                        #[cfg(test)]
+                        let target = super::switch_projection::HISTORY_S3_TEST_DOMAIN.try_with(Clone::clone).ok();
+                        #[cfg(not(test))]
+                        let target: Option<xai_grok_sampling_types::conversation::native_search_history::NativeReplayDomain> = None;
+                        let target = target.ok_or_else(|| crate::sampling::error::local_error("native_history_binding_unknown", "Selected history requires independently supplied nonsecret target facts"))?;
+                        native_owner_guard = Some(self.chat_state_handle.register_native_history_owner(
+                            self.session_id_string(), req_id.to_owned(), target,
+                            xai_grok_sampling_types::conversation::native_search_history::NativeProjectionOwner::OwningPrimary,
+                            self.session_turn_active.clone(),
+                        ).await.map_err(|reason| crate::sampling::error::local_error("native_history_owner_refused", format!("native owner refused: {reason:?}")))?);
                     }
-                    tools
-                } else {
-                    let tools = self.turn_base_tool_specs(&tool_definitions);
-                    if self.startup_hints.is_subagent {
-                        let bridge = self.agent.borrow().tool_bridge().clone();
-                        child_tool_projection::child_safe_tool_specs(
-                            tools,
-                            child_tool_projection::ChildToolProjection::Rebuilt,
-                            |name| bridge.tool_kind(name),
-                        )
-                    } else {
-                        tools
-                    }
-                };
-            if structured_output_tool && let Some(schema) = json_schema.clone() {
-                effective_tools.push(ToolSpec {
-                    name: STRUCTURED_OUTPUT_TOOL.to_string(),
-                    description: Some(
-                        "Return your final answer as JSON matching the required schema. \
-                         Call this exactly once, at the end."
-                            .to_string(),
-                    ),
-                    parameters: schema,
-                });
-            }
+                    xai_chat_state::NativeHistoryEntry::captured(native_requirement,
+                        xai_chat_state::NativeHistoryEntryIntent::OwningPrimary(native_owner_guard.as_ref().ok_or_else(|| crate::sampling::error::local_error("native_history_owner_missing", "native owner guard is missing"))?.token()))
+                }
+            };
+            let effective_tools = effective_tools
+                .with_history_entry(native_entry.clone())
+                .map_err(|_| {
+                    crate::sampling::error::local_error(
+                        "native_history_capture_conflict",
+                        "tool candidates already carried a history entry",
+                    )
+                })?;
             let build_req_start = std::time::Instant::now();
             let build_request_span =
                 xai_grok_telemetry::region::Region::from_span(tracing::info_span!(
@@ -2828,9 +3133,9 @@ impl SessionActor {
                     build_request_ms = tracing::field::Empty,
                     item_count = tracing::field::Empty,
                 ));
-            let request = self
+            let (request, mut binding) = self
                 .chat_state_handle
-                .build_request(
+                .build_request_with_binding(
                     effective_tools,
                     memory_reminder,
                     self.memory.is_enabled(),
@@ -2846,7 +3151,31 @@ impl SessionActor {
                     req_id.to_owned(),
                 )
                 .await
-                .expect("chat state actor should be alive");
+                .ok_or_else(|| {
+                    crate::sampling::error::local_error(
+                        "native_history_build_refused",
+                        "bound build refused (mailbox closed or missing history entry)",
+                    )
+                })?;
+            // The caller-owned explicit-Inactive/no-plan adapter: absence of a
+            // preparation is never a mode decision, and only a Selected caller
+            // with nothing prepared is a genuine inconsistency.
+            super::switch_projection::native_history_inactive_adapter(
+                &native_entry,
+                request.native_bound_preparation.as_ref(),
+            )
+            .map_err(|_| {
+                crate::sampling::error::local_error(
+                    "native_history_preparation_missing",
+                    "Selected bound build returned no preparation",
+                )
+            })?;
+            #[cfg(test)]
+            self.observe_outer_bound_build(&request, &binding).await;
+            let recovery_policy = NativeMcpRecoveryPolicy::for_bound_request(
+                &binding.config.api_backend,
+                request.search_admission,
+            );
             build_request_span.span().record(
                 "build_request_ms",
                 build_req_start.elapsed().as_millis() as i64,
@@ -2871,14 +3200,26 @@ impl SessionActor {
             request.x_grok_transient_retry =
                 (transient_retry_attempts > 0).then(|| transient_retry_attempts.to_string());
             if request.x_grok_deployment_id.is_none() {
-                request.x_grok_deployment_id = crate::managed_config::resolve_deployment_id(
-                    crate::managed_config::resolve_deployment_key().as_deref(),
-                );
+                request.x_grok_deployment_id =
+                    xai_grok_cloud_config::managed_config::resolve_deployment_id(
+                        xai_grok_cloud_config::managed_config::resolve_deployment_key().as_deref(),
+                    );
             }
             if structured_output_native {
                 request.json_schema = json_schema.clone();
             }
             request.hosted_tools = self.hosted_tools_for_turn();
+            let selected_functions = request.tools.len();
+            if let Some(projection) = &bridge_projection {
+                self.project_bound_bridge_declarations(&mut request, &binding, projection)
+                    .map_err(crate::sampling::error::map_sampling_err_to_acp)?;
+            }
+            self.persist_tool_definitions_artifact(&request.tools).await;
+            #[cfg(test)]
+            super::native_messages_replay_tests::k2_u5_observe_bound(&request, &binding);
+            if native_requirement == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive {
+                self.publish_bound_projection(&request, &binding, selected_functions).await;
+            }
             // ANTHROPIC-WIRE-2 (cut 4): once the escalation fired, every
             // continuation sample carries the bumped cap — max(64K, the
             // alias-aware R5 table row). Applied BEFORE the workflow
@@ -2903,6 +3244,10 @@ impl SessionActor {
             if salvage.enabled() {
                 request.length_policy = xai_grok_sampling_types::LengthPolicy::CompletePartial;
             }
+            if native_requirement == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected {
+                request = self.finalize_native_history_primary(request, &mut binding).await?;
+                self.publish_bound_projection(&request, &binding, selected_functions).await;
+            }
             self.emit_event(crate::session::events::Event::PhaseChanged {
                 phase: crate::session::events::Phase::WaitingForModel,
             });
@@ -2923,10 +3268,16 @@ impl SessionActor {
                     "transient_retry_attempts": transient_retry_attempts,
                 })),
             );
+            if let Some(prepare) = prepare.as_mut() {
+                prepare(&mut request, &binding)?;
+            }
+            let requested_model =
+                crate::session::telemetry::requested_model_snapshot(request.model.as_deref());
             let model_timer = std::time::Instant::now();
-            let model_sampler_outcome = self
-                .run_turn_via_sampler(
+            let primary_outcome = self
+                .run_primary_turn_via_sampler(
                     request.clone(),
+                    binding,
                     &mut rate_limit_waits,
                     TransientRetryState {
                         step_attempts: transient_retry_attempts,
@@ -2938,6 +3289,10 @@ impl SessionActor {
                     turn_parked,
                 )
                 .await;
+            let (model_sampler_outcome, primary_receipt) = match primary_outcome {
+                Ok((outcome, receipt)) => (Ok(outcome), receipt),
+                Err(error) => (Err(error), None),
+            };
             let (response, latency) = match model_sampler_outcome {
                 Ok(SamplerTurnOutcome::Response(r, latency)) => {
                     salvage.response_arrived();
@@ -3192,6 +3547,11 @@ impl SessionActor {
             let cached_prompt_tokens = usage.map(|u| u.cached_prompt_tokens);
             let completion_tokens = usage.map(|u| u.completion_tokens);
             let reasoning_tokens = usage.map(|u| u.reasoning_tokens);
+            self.long_reasoning_turn_state.lock().record_call(
+                self.long_reasoning_reminder,
+                reasoning_tokens.unwrap_or(0),
+                completion_tokens.unwrap_or(0),
+            );
             let ttft_ms = latency.time_to_first_token_ms;
             let tokens_per_sec = match completion_tokens {
                 Some(ct) if ct > 0 => {
@@ -3259,6 +3619,7 @@ impl SessionActor {
                             .usage
                             .as_ref()
                             .map(|u| u.cache_creation_prompt_tokens),
+                        context_tokens: response.usage.as_ref().map(|u| u.total_tokens),
                         cost_usd_ticks: response.cost_usd_ticks,
                     },
                 );
@@ -3287,11 +3648,6 @@ impl SessionActor {
                     .get_prompt_index()
                     .await
                     .saturating_sub(1) as u32;
-                if turn_index == 0
-                    && let Some(repo_status_wait_ms) = self.repo_status_prefetch.take_wait_ms()
-                {
-                    pt.record_repo_status_wait(repo_status_wait_ms);
-                }
                 turn_phases.arm_latency(pt.build(
                     model_duration_ms,
                     turn_index,
@@ -3338,6 +3694,11 @@ impl SessionActor {
                     },
                 ))
                 .await;
+                self.resolve_primary_native(
+                    primary_receipt,
+                    xai_chat_state::persistence::native::NativePrimaryDecision::Rejected,
+                )
+                .await;
                 self.push_system_reminder(&reminder);
                 self.turn_phases.discard_uncommitted_first_token();
                 self.turn_phases.discard_uncommitted_first_meaningful();
@@ -3364,11 +3725,16 @@ impl SessionActor {
                 stop_reason == Some(xai_grok_sampling_types::StopReason::ContextWindowExceeded);
             let refusal_explanation = response.stop_message.clone();
             let final_answer_text = json_schema.is_some().then(|| response.assistant_text());
-            match length_salvage_streak.on_sample(
+            let inject_length_reminder = match length_salvage_streak.on_sample(
                 stop_reason == Some(xai_grok_sampling_types::StopReason::Length)
                     && !tool_calls.is_empty(),
             ) {
                 LengthSalvageAction::Exhausted => {
+                    self.resolve_primary_native(
+                        primary_receipt,
+                        xai_chat_state::persistence::native::NativePrimaryDecision::Rejected,
+                    )
+                    .await;
                     tracing::error!(
                         session_id = %self.session_info.id,
                         max = MAX_OUTPUT_TOKEN_LIMIT_RETRIES,
@@ -3377,13 +3743,9 @@ impl SessionActor {
                     self.tool_context.fail_task_output_usage_closed();
                     return Err(self.fail_turn_length_salvage_exhausted().await);
                 }
-                LengthSalvageAction::Proceed { inject_reminder } => {
-                    if inject_reminder {
-                        self.push_system_reminder(OUTPUT_TOKEN_LIMIT_REMINDER);
-                    }
-                }
-                LengthSalvageAction::NotSalvage => {}
-            }
+                LengthSalvageAction::Proceed { inject_reminder } => inject_reminder,
+                LengthSalvageAction::NotSalvage => false,
+            };
             // Spec L4278/L4284-85 (SDD G4, apex-ayl.49): a refused or context-full
             // terminal carrying tool calls is REJECTED before commit — the
             // provisional deltas may already have been shown, but no durable item
@@ -3391,6 +3753,11 @@ impl SessionActor {
             // never dispatched, and the turn completes with the typed terminal.
             // Provenance: frozen-spec@2cbc222c §6.3 L4278/L4284-85.
             if (turn_refused || turn_context_full) && !tool_calls.is_empty() {
+                self.resolve_primary_native(
+                    primary_receipt,
+                    xai_chat_state::persistence::native::NativePrimaryDecision::Rejected,
+                )
+                .await;
                 // Generalize the refusal notice (G5): refusal-with-tools is NOT
                 // `response_is_empty`, so the reject path has its own emission.
                 let notice = if turn_refused {
@@ -3447,12 +3814,117 @@ impl SessionActor {
             }
             let usage_reported = response.usage.is_some();
             let response_item_count = response.items.len() as i64;
+            // Capture before response.items moves; seed the guard only after commitment.
+            use xai_grok_sampling_types::conversation::tool_search::ToolSearchKind;
+            let answered_in_response: std::collections::HashSet<String> = response
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    ConversationItem::Discovery { item }
+                        if item.kind() == ToolSearchKind::Output && item.is_client_executed() =>
+                    {
+                        item.call_id().map(str::to_string)
+                    }
+                    _ => None,
+                })
+                .collect();
+            let pending_discovery_calls: Vec<(String, String, u64)> = response
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    ConversationItem::Discovery { item }
+                        if item.kind() == ToolSearchKind::Call && item.is_client_executed() =>
+                    {
+                        let call_id = item.call_id()?.to_string();
+                        if answered_in_response.contains(&call_id) {
+                            return None;
+                        }
+                        let query = item.query().unwrap_or("").to_string();
+                        let limit = item.limit().unwrap_or(DISCOVERY_ANSWER_TOOL_CEILING);
+                        Some((call_id, query, limit))
+                    }
+                    _ => None,
+                })
+                .collect();
             let record_response_span = xai_grok_telemetry::region::Region::from_span(
                 tracing::info_span!("turn.record_response", item_count = response_item_count),
             );
             self.record_response_items(response.items, usage_reported)
                 .await;
+            self.resolve_primary_native(
+                primary_receipt,
+                xai_chat_state::persistence::native::NativePrimaryDecision::Committed,
+            )
+            .await;
             record_response_span.close();
+            if inject_length_reminder {
+                // Flush after tool results so the reminder cannot split their pairing run.
+                self.pending_skill_reminders
+                    .lock()
+                    .push(super::reminders::wrap_in_reminder_tag(
+                        OUTPUT_TOKEN_LIMIT_REMINDER,
+                        "system-reminder",
+                    ));
+            }
+            answered_discovery_call_ids.extend(answered_in_response);
+            // Pair committed client calls before Length retry or ordinary-tool dispatch.
+            let mut answered_any = false;
+            for (call_id, query, limit) in &pending_discovery_calls {
+                if answered_discovery_call_ids.contains(call_id) {
+                    continue;
+                }
+                let results = if discovery_searches_this_turn < MAX_DISCOVERY_SEARCHES_PER_TURN {
+                    discovery_searches_this_turn += 1;
+                    let capped = (*limit).min(DISCOVERY_ANSWER_TOOL_CEILING) as usize;
+                    if recovery_policy == NativeMcpRecoveryPolicy::Responses {
+                        self.retry_native_mcp_auth(&mut turn_sampling.native_mcp_recovery)
+                            .await;
+                    }
+                    self.tool_search_results(query, capped)
+                } else {
+                    Vec::new()
+                };
+                let tools: Vec<serde_json::Value> = results
+                    .iter()
+                    .map(|tool| {
+                        serde_json::json!({
+                            "type": "function",
+                            "name": tool.tool_name,
+                            "description": tool.description,
+                            "parameters": if tool.input_schema.is_object() {
+                                tool.input_schema.clone()
+                            } else {
+                                serde_json::json!({"type": "object"})
+                            },
+                        })
+                    })
+                    .collect();
+                let answer = xai_grok_sampling_types::conversation::tool_search::ToolSearchItem::client_answer(
+                    call_id,
+                    tools,
+                );
+                let result_count = answer.tools().len();
+                let tools_dropped = results.len() - result_count;
+                let mut raw_output = tool_search_answer_display(&results[..result_count]);
+                if tools_dropped > 0 {
+                    raw_output["tools_dropped"] = serde_json::json!(tools_dropped);
+                }
+                // Harness-authored definitions are not included in provider token usage.
+                self.chat_state_handle
+                    .push_unreported_model_output(ConversationItem::Discovery { item: answer });
+                answered_discovery_call_ids.insert(call_id.clone());
+                answered_any = true;
+                self.send_tool_search_close(call_id, acp::ToolCallStatus::Completed, raw_output)
+                    .await;
+                tracing::info!(
+                    prompt_id = %req_id,
+                    call_id = %call_id,
+                    result_count,
+                    tools_dropped,
+                    discovery_searches_this_turn,
+                    "tool_search answer arm: appended paired tool_search_output"
+                );
+            }
             if let Some(text) = fallback_text {
                 tracing::warn!(
                     text_len = text.len(),
@@ -3564,6 +4036,12 @@ impl SessionActor {
                 }
             }
             if tool_calls.is_empty() {
+                if answered_any && discovery_followups_this_turn < MAX_DISCOVERY_FOLLOWUPS_PER_TURN
+                {
+                    discovery_followups_this_turn += 1;
+                    salvage.step_boundary();
+                    continue;
+                }
                 if !schema_ok
                     && !turn_refused
                     && !salvage.is_truncated()
@@ -3773,8 +4251,19 @@ impl SessionActor {
                 .await;
             let execute_tool_calls_result = {
                 let _tool_phase = turn_phases.begin_tool_blocking();
-                self.execute_tool_calls(tool_call_responses).await
+                self.execute_tool_calls_with_native_recovery(
+                    tool_call_responses,
+                    requested_model,
+                    (recovery_policy == NativeMcpRecoveryPolicy::Responses)
+                        .then_some(&mut turn_sampling.native_mcp_recovery),
+                )
+                .await
             };
+            if native_requirement == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected
+                && let Err(error) = execute_tool_calls_result
+            {
+                return Err(error);
+            }
             match execute_tool_calls_result {
                 Ok(ToolLoop::PermissionReject { tool_name, reason }) => {
                     return Ok(TurnOutcome::Cancelled {
@@ -4016,6 +4505,7 @@ mod identical_tool_call_run_tests {
     #[test]
     fn step_signature_ignores_key_order_and_call_order() {
         let call = |name: &str, args: &str| xai_grok_sampling_types::conversation::ToolCall {
+            namespace: None,
             id: "id".into(),
             name: name.to_string(),
             arguments: args.into(),
@@ -4225,7 +4715,10 @@ mod structured_output_validation_tests {
     #[test]
     fn accepts_conforming_json() {
         let v = validate_structured_output(&validator(), r#"{"name":"alice","age":30}"#).unwrap();
-        assert_eq!(v["name"], "alice");
+        assert_eq!(
+            v.pointer("/name").unwrap_or(&serde_json::Value::Null),
+            "alice"
+        );
     }
     #[test]
     fn rejects_non_json() {
@@ -4348,6 +4841,7 @@ mod last_sample_span_tests {
         };
         if with_tool_call && let Some(a) = response.assistant_mut() {
             a.tool_calls.push(ToolCall {
+                namespace: None,
                 id: "call-1".into(),
                 name: "bash".to_string(),
                 arguments: "{}".into(),
@@ -4427,5 +4921,204 @@ mod last_sample_span_tests {
         );
         assert_eq!(f.bools.get("last_sample.has_tool_call"), Some(&true));
         assert_eq!(f.i64s.get("last_sample.output_tokens"), Some(&3));
+    }
+}
+
+impl SessionActor {
+    pub(super) fn tool_candidates_for_turn(
+        &self,
+        candidates: xai_chat_state::NativeToolCandidates,
+        structured_output_schema: Option<serde_json::Value>,
+    ) -> xai_chat_state::NativeToolCandidates {
+        // Live turns pass the real grant in the turn loop. This helper stays synchronous
+        // for existing callers and strips ungranted active-message tools.
+        let messaging_grant = child_tool_projection::ChildMessagingGrant::Ungranted;
+        if let Some(projection) =
+            self.bridge_projection_for_turn(None, structured_output_schema.clone(), messaging_grant)
+        {
+            return candidates.replace_declarations(projection.candidates());
+        }
+        let candidates = {
+            candidates.map_specs(|tools| {
+                if self.startup_hints.is_subagent {
+                    let bridge = self.agent.borrow().tool_bridge().clone();
+                    child_tool_projection::child_safe_tool_specs(
+                        tools,
+                        child_tool_projection::ChildToolProjection::Rebuilt,
+                        messaging_grant,
+                        |name| bridge.tool_kind(name),
+                    )
+                } else {
+                    tools
+                }
+            })
+        };
+        candidates.map_specs(|mut tools| {
+            if let Some(schema) = structured_output_schema.clone() {
+                tools.push(ToolSpec {
+                    name: STRUCTURED_OUTPUT_TOOL.to_string(),
+                    description: Some(
+                        "Return your final answer as JSON matching the required schema. \
+                         Call this exactly once, at the end."
+                            .to_string(),
+                    ),
+                    parameters: schema,
+                    exposure: ToolExposure::default(),
+                });
+            }
+            tools
+        })
+    }
+
+    pub(super) fn bridge_projection_for_turn(
+        &self,
+        prepared: Option<&PreparedTurnTools>,
+        structured_output_schema: Option<serde_json::Value>,
+        messaging_grant: child_tool_projection::ChildMessagingGrant,
+    ) -> Option<BridgeDeclarationProjection> {
+        let mut projection = if let Some(override_tools) = &self.forked_tool_override {
+            let mut bundle = override_tools.clone().child_safe_with_grant(
+                child_tool_projection::ChildToolProjection::VerbatimMirror,
+                messaging_grant,
+            );
+            if self.startup_hints.is_subagent {
+                bundle = bundle.filter_for_subagent();
+                #[cfg(feature = "apex-deploy")]
+                {
+                    bundle = bundle.restore_apex_mcp_gateways(self.prepare_parent_tool_bundle());
+                }
+            }
+            BridgeDeclarationProjection::fork(bundle)
+        } else {
+            let prepared = prepared?;
+            let mut bundle = self.prepared_tool_bundle(prepared);
+            if self.startup_hints.is_subagent {
+                bundle = bundle.child_safe_with_grant(
+                    child_tool_projection::ChildToolProjection::Rebuilt,
+                    messaging_grant,
+                );
+            }
+            BridgeDeclarationProjection::prepared(
+                bundle,
+                prepared
+                    .mcp_specs
+                    .iter()
+                    .map(|spec| spec.name.clone())
+                    .collect(),
+            )
+        };
+        if let Some(schema) = structured_output_schema {
+            projection.append_structured_output(schema);
+        }
+        Some(projection)
+    }
+}
+
+impl SessionActor {
+    async fn finalize_native_history_primary(
+        &self,
+        mut request: ConversationRequest,
+        binding: &mut xai_chat_state::RequestTransportBinding,
+    ) -> Result<ConversationRequest, acp::Error> {
+        use xai_grok_sampling_types::conversation::native_search_history::*;
+        use xai_grok_sampling_types::conversation::projection::{
+            TargetRoute, model_boundary_class,
+        };
+        if binding.config.api_backend != xai_grok_sampling_types::ApiBackend::Messages {
+            return Err(crate::sampling::error::local_error(
+                "native_history_wire_staged",
+                "Selected primary replay on this wire remains staged",
+            ));
+        }
+        let preparation = request.native_bound_preparation.clone().ok_or_else(|| {
+            crate::sampling::error::local_error(
+                "native_history_preparation_missing",
+                "Selected primary has no issued preparation",
+            )
+        })?;
+        let admission = request.search_admission.ok_or_else(|| {
+            crate::sampling::error::local_error(
+                "native_history_admission_missing",
+                "Selected primary has no original admission",
+            )
+        })?;
+        let route = TargetRoute::new(
+            binding.config.api_backend.clone(),
+            model_boundary_class(&binding.config.model),
+            admission,
+        );
+        let completion = self
+            .chat_state_handle
+            .commit_native_history_projection(preparation, request.clone(), route)
+            .await
+            .map_err(|reason| {
+                crate::sampling::error::local_error(
+                    "native_history_compound_refused",
+                    format!("native compound projection refused: {reason:?}"),
+                )
+            })?;
+        request.items = completion.send_after;
+        let client = self
+            .prepare_chat_completion_from_binding(binding, false)
+            .await?;
+        let (mut normalized, encoded) = client
+            .finalize_conversation_messages(&request)
+            .map_err(crate::sampling::error::map_sampling_err_to_acp)?;
+        let carrier = NativeFinalCarrier::capture(encoded.as_bytes().into()).map_err(|reason| {
+            crate::sampling::error::local_error(
+                "native_history_carrier_refused",
+                format!("native carrier refused: {reason:?}"),
+            )
+        })?;
+        let post: std::sync::Arc<[u8]> = serde_json::to_vec(&normalized.items)
+            .map_err(|_| {
+                crate::sampling::error::local_error(
+                    "native_history_post_refused",
+                    "native send history could not be encoded",
+                )
+            })?
+            .into();
+        let accounting = completion.core.accounting.clone();
+        let reporting_certificate = completion.certificate.clone();
+        let plan = NativeHistoryPlan::checked_bound(
+            completion.preparation,
+            completion.certificate,
+            NativeHistoryPlanInput {
+                record: completion.send_record,
+                input_history_bytes: completion.send_before,
+                ledger_bytes: completion.send_ledger_bytes,
+                lowering_request: &normalized,
+                post_history_bytes: post,
+                carrier,
+                identities: Vec::new(),
+                qualification: completion.core.accounting.qualification.clone(),
+                core: completion.core,
+            },
+        )
+        .map_err(|reason| {
+            crate::sampling::error::local_error(
+                "native_history_plan_refused",
+                format!("native plan refused: {reason:?}"),
+            )
+        })?;
+        self.publish_native_history_accounting(
+            &accounting,
+            &reporting_certificate,
+            "owning_primary",
+        )
+        .map_err(|reason| {
+            crate::sampling::error::local_error(
+                "native_history_reporting_refused",
+                format!("native accounting report refused: {reason:?}"),
+            )
+        })?;
+        normalized.native_history = Some(
+            xai_grok_sampling_types::request_validation::NativeHistoryRequest::new(
+                plan.context().clone(),
+                Some(plan),
+            ),
+        );
+        normalized.encoded = Some(encoded);
+        Ok(normalized)
     }
 }
