@@ -24,6 +24,16 @@ export function checkDeclaration(body, mode, { strictBare = true } = {}) {
     if (decls.length) out.push(v('U2.OffNoDeclaration', `tools[${decls[0][1]}]`, 'off row declares tool_search'));
     return out;
   }
+  // Server rows declare iff at least one tool carries defer_loading:true. A bare
+  // declaration with no deferred tool is a provider 400: "Invalid Value:
+  // 'tools.tool_search'. tools.tool_search requires at least one deferred tool."
+  // (hs-live P2, EL 2026-11-30; grok-build responses.rs:919-932@6448546d declares
+  // unconditionally on Server rows). Zero deferred tools: no declaration, and the
+  // body is otherwise the Off body (checked against the model in fast-check).
+  if (mode === 'server' && !tools.some((t) => t && t.defer_loading === true)) {
+    if (decls.length) out.push(v('U2.ExactlyOneDeclaration', `tools[${decls[0][1]}]`, `server row declares tool_search with zero defer_loading tools (measured 400, hs-live P2)`));
+    return out;
+  }
   if (decls.length !== 1) {
     out.push(v('U2.ExactlyOneDeclaration', 'tools', `found ${decls.length} tool_search entries`));
     return out;

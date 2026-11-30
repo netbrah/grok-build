@@ -18,11 +18,21 @@ const u2Props = (mut) => [
     const deferred = ts.filter((t) => t.deferred).map((t) => t.name);
     return [...C.checkDeclaration(s, 'server'), ...C.checkDeferLoading(s, deferred), ...C.checkServerVsClient(s, c)].length === 0;
   }),
+  // zero deferred tools: no declaration, and the server body equals the Off body
+  fc.property(A.tools, A.hosted, (ts, hs) => {
+    if (ts.some((t) => t.deferred)) return true;
+    const s = M.encodeTools('server', ts, hs, mut);
+    return JSON.stringify(s) === JSON.stringify(M.encodeTools('off', ts, hs)) && C.checkDeclaration(M.body(s), 'server').length === 0;
+  }),
 ];
+test('u2: the generator covers both server cases (zero and at least one deferred tool)', () => {
+  const seen = new Set(fc.sample(A.tools, { numRuns: RUNS, seed: 42 }).map((ts) => ts.some((t) => t.deferred)));
+  assert.deepEqual([...seen].sort(), [false, true]);
+});
 test('u2: off/client byte-identical; server = client with one bare declaration, defer_loading kept', () => {
   for (const p of u2Props('none')) assert.equal(holds(p).failed, false);
 });
-for (const mut of ['server_with_params', 'drop_defer_loading', 'double_declaration', 'client_changed']) {
+for (const mut of ['server_with_params', 'drop_defer_loading', 'double_declaration', 'client_changed', 'declare_without_deferred']) {
   test(`u2 mutant ${mut} is caught`, () => assert.ok(u2Props(mut).some((p) => holds(p).failed)));
 }
 

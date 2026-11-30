@@ -34,6 +34,14 @@ export function encodeTools(mode, tools, hosted, mut = 'none') {
     return base;
   }
   const out = [];
+  // Declare iff at least one tool is deferred (hs-live P2 400 on an empty surface).
+  // `declare_without_deferred` is the pre-fix behaviour (responses.rs:919-932@6448546d).
+  const anyDeferred = tools.some((t) => t.deferred);
+  if (!anyDeferred && mut !== 'declare_without_deferred') {
+    for (const t of tools) out.push(fnEntry(t, mut !== 'drop_defer_loading'));
+    for (const h of hosted) out.push(structuredClone(h));
+    return out;
+  }
   if (mut === 'server_with_params') out.push({ type: 'tool_search', execution: 'server', description: CLIENT_DECL.description, parameters: CLIENT_DECL.parameters });
   else out.push({ type: 'tool_search' });
   if (mut === 'double_declaration') out.push({ type: 'tool_search' });
