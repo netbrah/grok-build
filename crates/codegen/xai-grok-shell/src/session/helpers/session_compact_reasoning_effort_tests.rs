@@ -170,6 +170,7 @@ async fn compaction_request_body(
         0,
         crate::util::config::CompactionToolChoice::Auto,
         &tokio_util::sync::CancellationToken::new(),
+        None,
     )
     .await
     .unwrap_or_else(|_| panic!("{backend:?} compaction must succeed"));
