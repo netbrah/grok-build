@@ -760,6 +760,10 @@ pub(crate) struct SessionActor {
     /// Prompt-scoped on the actor: auto-recovery, stop-hook continuations, and the goal loop re-enter the turn loop within one prompt.
     /// A loop-local counter would reset the cap (exhaustion itself triggers auto-recovery).
     pub(crate) transient_retries_prompt_total: std::cell::Cell<u32>,
+    /// In-memory half of a mid-turn switch projection (h1). It dies with this
+    /// actor, so a later actor allocated at the same address does not inherit
+    /// it. The on-disk presence file is what a resumed session reads after a crash.
+    pub(crate) pending_switch_projection: std::cell::Cell<bool>,
     /// Start of the current transient-recovery episode (first failed attempt; cleared on a successful sample).
     /// Prompt-scoped with the counter above.
     pub(crate) transient_episode_start: std::cell::Cell<Option<tokio::time::Instant>>,

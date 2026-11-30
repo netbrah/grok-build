@@ -94,6 +94,7 @@ async fn create_test_actor(
         pending_native_agent_messages: Default::default(),
         transient_retry_enabled: true,
         transient_retries_prompt_total: std::cell::Cell::new(0),
+        pending_switch_projection: std::cell::Cell::new(false),
         transient_episode_start: std::cell::Cell::new(None),
         status_wake: Default::default(),
         active_work: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
