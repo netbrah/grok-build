@@ -205,3 +205,22 @@ test('U3.ReplayKeysExact: with no stored copy, a server half must carry the full
     }
   }
 });
+
+// ---- U4.NoRawAfterRemote (r4): no hosted item after a compaction item before the next user turn
+const SHAPES = ['text', 'search', 'search_inj', 'search_eager', 'search2'];
+const turnOf = (shape, q) => { const r = M.ingest(M.providerResponse(shape, 'lookup_eta')); return [{ type: 'message', role: 'user', content: q }, ...r, ...M.answer(r)]; };
+const historyOf = (shapes) => shapes.flatMap((s, i) => turnOf(s, `q${i}`));
+const raw = (it) => C.checkNoRawAfterRemote(it).filter((x) => x.rule === 'U4.NoRawAfterRemote');
+
+test('U4.NoRawAfterRemote: a remote install followed by any new turns (re-search included) passes', () => {
+  assert.equal(holds(fc.property(fc.array(fc.constantFrom(...SHAPES), { minLength: 1, maxLength: 4 }), fc.array(fc.constantFrom(...SHAPES), { maxLength: 3 }),
+    (before, after) => raw(M.replay([...M.compactRemote(historyOf(before)).history, ...historyOf(after)])).length === 0)).failed, false);
+});
+test('U4.NoRawAfterRemote: a hosted pair spliced right after the compaction item fails', () => {
+  assert.equal(holds(fc.property(fc.array(fc.constantFrom(...SHAPES), { minLength: 1, maxLength: 4 }), fc.constantFrom('search', 'search_inj', 'search2'),
+    (before, leak) => {
+      const installed = M.compactRemote(historyOf(before)).history;
+      const pair = M.ingest(M.providerResponse(leak, 'lookup_eta')).filter((x) => x.type === 'tool_search_call' || x.type === 'tool_search_output');
+      return raw(M.replay([...installed, ...pair])).length > 0;
+    })).failed, false);
+});

@@ -223,6 +223,29 @@ export function checkNoMixedSend(body, wire) {
   return out;
 }
 
+// U4.NoRawAfterRemote (r4; EL, 2026-11-30 08:43 ET). A Codex remote v2 compaction
+// installs the user tail plus one `compaction` item, and hosted search from before it
+// does not come back raw (grok-build crates/codegen/xai-chat-state/src/compaction_utils.rs:1491-1505
+// @3d9ee166; TLA NoRawAfterRemote in spec/HostedCompactSwitch.tla). In one body: no
+// hosted tool_search item (either family) may follow a `compaction` item before the
+// next user message. A user message after the compaction item opens a new turn, and
+// first-party re-searches there (harness-lab swarm/hosted-search-impl/
+// HANDOFF-oai-harness-u2u4.md:49-55@b3f06f4, n=2), so a fresh pair after it is legal.
+// Single-body only: position markers (after_remote / after_switch_from) are deferred.
+const isUserMessage = (it) => it && it.role === 'user' && (it.type === 'message' || it.type === undefined);
+export function checkNoRawAfterRemote(input) {
+  const out = [];
+  if (!Array.isArray(input)) return out;
+  let sealed = -1; // index of the compaction item this stretch follows, or -1
+  input.forEach((it, i) => {
+    if (typeOf(it) === 'compaction') sealed = i;
+    else if (isUserMessage(it)) sealed = -1;
+    else if (sealed >= 0 && (R_HOSTED.has(typeOf(it)) || M_HOSTED.has(typeOf(it))))
+      out.push(v('U4.NoRawAfterRemote', `input[${i}]`, `${typeOf(it)} after the compaction item at input[${sealed}] with no user turn between`));
+  });
+  return out;
+}
+
 // ---- one trace line ----------------------------------------------------------
 // {wire, mode?, deferred?, body} | {kind:"u2-pair", client, server, deferred?}
 export function checkLine(line) {
@@ -235,7 +258,7 @@ export function checkLine(line) {
     ];
   }
   if (line.kind === 'u2-identity') return checkByteIdentical(line.body_text, line.baseline_text);
-  const out = [...checkNoMixedSend(line.body, line.wire)];
+  const out = [...checkNoMixedSend(line.body, line.wire), ...checkNoRawAfterRemote(line.body?.input)];
   if (line.wire === 'responses') {
     if (line.mode) out.push(...checkDeclaration(line.body, line.mode));
     if (line.mode === 'server') out.push(...checkDeferLoading(line.body, line.deferred || []));
