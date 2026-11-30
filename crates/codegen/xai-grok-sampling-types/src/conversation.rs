@@ -2878,7 +2878,22 @@ impl ConversationRequest {
                     // compaction was skipped while a turn was in flight.
                     ResponsesReplayDialect::Codex => match discovery.kind() {
                         tool_search::ToolSearchKind::Call | tool_search::ToolSearchKind::Output => {
-                            Some(discovery.responses_replay_value())
+                            // A Server row with no deferred tool omits the declaration.
+                            // Whether Responses accepts tool_search_call / tool_search_output
+                            // in input with no tool_search declared is unknown, so this arm
+                            // keeps the text placeholder, the same as Other.
+                            let undeclared_server = self.tool_search == crate::ToolSearchMode::Server
+                                && !responses::server_declares_hosted_tool_search(
+                                    &self.tools,
+                                    &self.hosted_tools,
+                                    self.search_admission,
+                                    self.tool_search,
+                                );
+                            if undeclared_server {
+                                None
+                            } else {
+                                Some(discovery.responses_replay_value())
+                            }
                         }
                         tool_search::ToolSearchKind::ServerToolUse
                         | tool_search::ToolSearchKind::ToolSearchToolResult => None,

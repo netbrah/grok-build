@@ -3372,7 +3372,7 @@ fn admitted_route_leads_the_channel_with_the_declaration() {
         HostedTool::WebSearch { options: None },
         HostedTool::XSearch { options: None },
     ];
-    let entries = extra_tool_entries_for_route(&hosted, Some(ADMITTED_ROUTE), crate::ToolSearchMode::Off);
+    let entries = extra_tool_entries_for_route(&hosted, Some(ADMITTED_ROUTE), crate::ToolSearchMode::Off, &[]);
     assert_eq!(
         entries
             .iter()
@@ -3384,7 +3384,7 @@ fn admitted_route_leads_the_channel_with_the_declaration() {
 
     // A route with no hosted tools still gets the declaration: the typed body carries no `tools`
     // key in that shape, so the raw-JSON channel is its only way onto the wire.
-    let alone = extra_tool_entries_for_route(&[], Some(ADMITTED_ROUTE), crate::ToolSearchMode::Off);
+    let alone = extra_tool_entries_for_route(&[], Some(ADMITTED_ROUTE), crate::ToolSearchMode::Off, &[]);
     assert_eq!(
         alone.len(),
         1,
@@ -3414,7 +3414,7 @@ fn unadmitted_route_entries_stay_byte_identical() {
         Some(NOTHING_SEARCHABLE),
         Some(ROW_DECLINES),
     ] {
-        let got = extra_tool_entries_for_route(&hosted, decline, crate::ToolSearchMode::Off);
+        let got = extra_tool_entries_for_route(&hosted, decline, crate::ToolSearchMode::Off, &[]);
         assert_eq!(
             serde_json::to_string(&got).expect("entries serialize"),
             today,
@@ -3427,7 +3427,7 @@ fn unadmitted_route_entries_stay_byte_identical() {
         );
     }
     assert!(
-        extra_tool_entries_for_route(&[], None, crate::ToolSearchMode::Off).is_empty(),
+        extra_tool_entries_for_route(&[], None, crate::ToolSearchMode::Off, &[]).is_empty(),
         "no hosted tools and no admission must stay an empty channel, so the sampler's splice \
          remains a no-op and the body grows no `tools` key"
     );
@@ -3445,7 +3445,7 @@ fn unadmitted_route_entries_stay_byte_identical() {
 /// inside the request-level `tools[]`, so it must not churn per request.
 #[test]
 fn admitted_route_declaration_is_client_executed() {
-    let entries = extra_tool_entries_for_route(&[], Some(ADMITTED_ROUTE), crate::ToolSearchMode::Off);
+    let entries = extra_tool_entries_for_route(&[], Some(ADMITTED_ROUTE), crate::ToolSearchMode::Off, &[]);
     let declaration = &entries[0];
     assert_eq!(
         declaration["execution"],
@@ -3476,7 +3476,7 @@ fn admitted_route_declaration_is_client_executed() {
     );
     assert_eq!(
         serde_json::to_string(&entries).expect("entries serialize"),
-        serde_json::to_string(&extra_tool_entries_for_route(&[], Some(ADMITTED_ROUTE), crate::ToolSearchMode::Off))
+        serde_json::to_string(&extra_tool_entries_for_route(&[], Some(ADMITTED_ROUTE), crate::ToolSearchMode::Off, &[]))
             .expect("entries serialize"),
         "the declaration is byte-stable across producer calls — not churn the cached prefix"
     );
@@ -4619,7 +4619,7 @@ fn no_baked_admitting_row_drives_a_shape_the_decode_seam_refuses() {
         );
     }
 
-    let declaration = extra_tool_entries_for_route(&[], Some(ADMITTED_ROUTE), crate::ToolSearchMode::Off)
+    let declaration = extra_tool_entries_for_route(&[], Some(ADMITTED_ROUTE), crate::ToolSearchMode::Off, &[])
         .first()
         .cloned()
         .expect("the admitted route leads the channel with the tool_search declaration");
@@ -4785,5 +4785,120 @@ fn admitted_route_without_deferred_tools_moves_no_byte() {
     assert_eq!(
         wire, r#"[{"type":"function","name":"read_file","parameters":{"type":"object"}}]"#,
         "admission withholds nothing: an Immediate-only array must not move a byte"
+    );
+}
+
+fn exposure_tool(name: &str, exposure: ToolExposure) -> ToolSpec {
+    ToolSpec {
+        name: name.to_owned(),
+        description: Some(format!("{name} tool")),
+        parameters: serde_json::json!({"type": "object"}),
+        exposure,
+    }
+}
+
+/// Server row whose function tools are all Immediate. `has_searchable_tools`
+/// stays closed for the client declaration; Server is the mode under test.
+fn server_immediate_request() -> ConversationRequest {
+    let mut request = ConversationRequest::from_items(vec![ConversationItem::user("hi")])
+        .with_model("gpt-5.6-sol")
+        .with_tools(vec![
+            exposure_tool("read_file", ToolExposure::Immediate),
+            exposure_tool("grep", ToolExposure::Immediate),
+        ]);
+    request.tool_search = crate::ToolSearchMode::Server;
+    request.search_admission = Some(SearchAdmission {
+        supports_search_tool: false,
+        has_searchable_tools: true,
+    });
+    request
+}
+
+fn tool_search_entries(body: &serde_json::Value) -> Vec<serde_json::Value> {
+    body.get("tools")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|tool| tool.get("type").and_then(serde_json::Value::as_str) == Some("tool_search"))
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn server_route_without_deferred_tools_sends_no_declaration() {
+    let server = server_immediate_request();
+    let mut off = server.clone();
+    off.tool_search = crate::ToolSearchMode::Off;
+    off.search_admission = None;
+    let server_body = super::responses::responses_route_body(&server);
+    let off_body = super::responses::responses_route_body(&off);
+    assert!(
+        tool_search_entries(&server_body).is_empty(),
+        "an Immediate-only Server row must not declare tool_search: {server_body}"
+    );
+    assert_eq!(
+        serde_json::to_string(&server_body).expect("server body"),
+        serde_json::to_string(&off_body).expect("off body"),
+        "with no deferred tool the Server body is the Off body"
+    );
+}
+
+#[test]
+fn server_route_with_one_deferred_tool_sends_the_bare_declaration() {
+    let mut request = server_immediate_request();
+    request.tools = vec![
+        exposure_tool("lookup_shipping_eta", ToolExposure::Deferred),
+        exposure_tool("read_file", ToolExposure::Immediate),
+    ];
+    let body = super::responses::responses_route_body(&request);
+    let tools = body["tools"].as_array().expect("tools");
+    assert_eq!(
+        serde_json::to_string(&tools[0]).expect("declaration"),
+        r#"{"type":"tool_search"}"#,
+        "one deferred tool leads tools[] with the bare declaration"
+    );
+    let deferred = tools
+        .iter()
+        .find(|tool| tool["name"] == "lookup_shipping_eta")
+        .expect("deferred tool stays in the array");
+    assert_eq!(deferred["defer_loading"], serde_json::json!(true));
+    let immediate = tools
+        .iter()
+        .find(|tool| tool["name"] == "read_file")
+        .expect("immediate tool");
+    assert!(immediate.get("defer_loading").is_none());
+}
+
+#[test]
+fn server_route_deferred_tool_colliding_with_hosted_name_sends_no_declaration() {
+    let mut request = server_immediate_request();
+    request.tools = vec![
+        exposure_tool("web_search", ToolExposure::Deferred),
+        exposure_tool("read_file", ToolExposure::Immediate),
+    ];
+    request.hosted_tools = vec![HostedTool::WebSearch { options: None }];
+    let mut off = request.clone();
+    off.tool_search = crate::ToolSearchMode::Off;
+    off.search_admission = None;
+    let server_body = super::responses::responses_route_body(&request);
+    let off_body = super::responses::responses_route_body(&off);
+    assert!(
+        tool_search_entries(&server_body).is_empty(),
+        "a deferred tool dropped for a hosted-name collision does not count: {server_body}"
+    );
+    let names: Vec<&str> = server_body["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .filter_map(|tool| tool.get("name").and_then(serde_json::Value::as_str))
+        .collect();
+    assert!(
+        !names.contains(&"web_search"),
+        "the colliding function tool is not on the wire: {names:?}"
+    );
+    assert_eq!(
+        serde_json::to_string(&server_body).expect("server body"),
+        serde_json::to_string(&off_body).expect("off body"),
+        "collision leaves the Server body identical to Off"
     );
 }

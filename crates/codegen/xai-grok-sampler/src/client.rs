@@ -3645,6 +3645,7 @@ impl SamplingClient {
             &request.hosted_tools,
             request.search_admission,
             request.tool_search,
+            &request.tools,
         );
         let raw_input_replacements = request.raw_responses_input_replacements(
             xai_grok_sampling_types::ResponsesReplayDialect::Codex,
@@ -4683,6 +4684,7 @@ impl SamplingClient {
             &request.hosted_tools,
             request.search_admission,
             request.tool_search,
+            &request.tools,
         );
 
         // Codex compaction carriers splice their opaque provider items back in
@@ -4783,6 +4785,7 @@ impl SamplingClient {
             &request.hosted_tools,
             request.search_admission,
             request.tool_search,
+            &request.tools,
         );
 
         // Codex compaction carriers splice their opaque provider items back in
@@ -9205,6 +9208,12 @@ mod tests {
             &[],
             None,
             xai_grok_sampling_types::ToolSearchMode::Server,
+            &[xai_grok_sampling_types::ToolSpec {
+                name: "lookup_shipping_eta".to_owned(),
+                description: None,
+                parameters: serde_json::json!({"type": "object"}),
+                exposure: xai_grok_sampling_types::ToolExposure::Deferred,
+            }],
         );
         splice_extra_tool_entries(&mut body, entries);
         assert_eq!(
@@ -9230,6 +9239,7 @@ mod tests {
                 &hosted,
                 Some(admitted_route),
                 xai_grok_sampling_types::ToolSearchMode::Off,
+                &[],
             );
         let tool_types = |body: &serde_json::Value| {
             body["tools"]
@@ -9297,6 +9307,7 @@ mod tests {
                     &hosted,
                     decline,
                     xai_grok_sampling_types::ToolSearchMode::Off,
+                    &[],
                 ),
             );
             let mut current = typed_body();
@@ -9315,6 +9326,7 @@ mod tests {
                 &[],
                 None,
                 xai_grok_sampling_types::ToolSearchMode::Off,
+                &[],
             ),
         );
         assert!(
@@ -9362,6 +9374,30 @@ mod tests {
             supports_search_tool: true,
             has_searchable_tools: true,
         };
+
+    /// `tool_search` entries plus each function's name and `defer_loading`.
+    /// Hosted grants such as `external_web_access` stay out of this view.
+    fn declaration_view(body: &serde_json::Value) -> Vec<serde_json::Value> {
+        body.get("tools")
+            .and_then(serde_json::Value::as_array)
+            .map(|tools| {
+                tools
+                    .iter()
+                    .filter_map(|tool| {
+                        match tool.get("type").and_then(serde_json::Value::as_str) {
+                            Some("tool_search") => Some(tool.clone()),
+                            Some("function") => Some(serde_json::json!({
+                                "type": "function",
+                                "name": tool.get("name").cloned().unwrap_or(serde_json::Value::Null),
+                                "defer_loading": tool.get("defer_loading").cloned().unwrap_or(serde_json::Value::Null),
+                            })),
+                            _ => None,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
 
     /// The declaration types in the final top-level `tools` array, in wire order.
     fn wire_tool_types(body: &serde_json::Value) -> Vec<String> {
@@ -9438,6 +9474,182 @@ mod tests {
             .expect("deferred function tool");
         assert_eq!(function["defer_loading"], serde_json::json!(true));
         assert_eq!(function["name"], serde_json::json!("read_file"));
+    }
+
+    fn server_immediate_request() -> ConversationRequest {
+        let mut request = route_request(Some(xai_grok_sampling_types::SearchAdmission {
+            supports_search_tool: false,
+            has_searchable_tools: true,
+        }));
+        request.tool_search = xai_grok_sampling_types::ToolSearchMode::Server;
+        request
+    }
+
+    fn off_copy(request: &ConversationRequest) -> ConversationRequest {
+        let mut off = request.clone();
+        off.tool_search = xai_grok_sampling_types::ToolSearchMode::Off;
+        off.search_admission = None;
+        off
+    }
+
+    fn compaction_body(request: &ConversationRequest) -> serde_json::Value {
+        codex_compaction_body_test_client()
+            .codex_compaction_request_body(request, "", true, &mut DAnchorState::default())
+            .expect("compaction body builds")
+    }
+
+    async fn captured_send_body(request: ConversationRequest, streaming: bool) -> serde_json::Value {
+        let (client, body_rx, server) = spawn_capture_client(streaming).await;
+        let mut anchor = None;
+        if streaming {
+            let (mut stream, ..) = client
+                .conversation_stream_responses(request, &mut anchor)
+                .await
+                .expect("streaming send starts");
+            while stream.next().await.is_some() {}
+        } else {
+            client
+                .conversation_responses(request, &mut anchor)
+                .await
+                .expect("unary send completes");
+        }
+        let body = captured_body(&body_rx.await.unwrap());
+        server.abort();
+        body
+    }
+
+    /// Immediate-only Server row: compaction and both send paths omit
+    /// `tool_search` and match the same request with the mode forced Off.
+    #[tokio::test]
+    async fn server_route_without_deferred_tools_matches_off_on_all_three_bodies() {
+        let request = server_immediate_request();
+        let off = off_copy(&request);
+        let compact = compaction_body(&request);
+        let compact_off = compaction_body(&off);
+        assert!(
+            !wire_tool_types(&compact).contains(&"tool_search".to_owned()),
+            "compaction declares tool_search with no deferred tool: {compact}"
+        );
+        assert_eq!(
+            compact.get("tools"),
+            compact_off.get("tools"),
+            "compaction tools must match the Off body"
+        );
+        for streaming in [false, true] {
+            let sent = captured_send_body(request.clone(), streaming).await;
+            let sent_off = captured_send_body(off.clone(), streaming).await;
+            assert_eq!(
+                sent.get("tools"),
+                sent_off.get("tools"),
+                "the {side} tools must match the Off body",
+                side = if streaming { "streaming" } else { "unary" }
+            );
+            assert!(
+                !wire_tool_types(&sent).contains(&"tool_search".to_owned()),
+                "{side} declares tool_search with no deferred tool",
+                side = if streaming { "streaming" } else { "unary" }
+            );
+        }
+    }
+
+    /// The three body sites share one predicate. Compact and both turn bodies
+    /// agree on `tool_search` entries and each function's name plus
+    /// `defer_loading`, for a row that declares and one that does not.
+    #[tokio::test]
+    async fn compact_body_tools_equal_the_turn_body() {
+        for request in [server_immediate_request(), {
+            let mut deferred = server_immediate_request();
+            if let Some(tool) = deferred.tools.first_mut() {
+                tool.exposure = xai_grok_sampling_types::ToolExposure::Deferred;
+            }
+            deferred
+        }] {
+            let compact = compaction_body(&request);
+            let compact_view = declaration_view(&compact);
+            for streaming in [false, true] {
+                let sent = captured_send_body(request.clone(), streaming).await;
+                assert_eq!(
+                    compact_view,
+                    declaration_view(&sent),
+                    "compact declaration differs from the {side} turn body",
+                    side = if streaming { "streaming" } else { "unary" }
+                );
+            }
+        }
+    }
+
+    /// A deferred function whose name collides with a hosted tool is dropped,
+    /// so it does not license a declaration. Compaction matches Off.
+    #[test]
+    fn server_route_deferred_collision_omits_the_declaration_on_compaction() {
+        let mut request = server_immediate_request();
+        request.tools = vec![xai_grok_sampling_types::ToolSpec {
+            name: "web_search".to_owned(),
+            description: Some("local".to_owned()),
+            parameters: serde_json::json!({"type": "object"}),
+            exposure: xai_grok_sampling_types::ToolExposure::Deferred,
+        }];
+        request.hosted_tools = vec![xai_grok_sampling_types::HostedTool::WebSearch { options: None }];
+        let compact = compaction_body(&request);
+        let off = compaction_body(&off_copy(&request));
+        assert!(
+            !wire_tool_types(&compact).contains(&"tool_search".to_owned()),
+            "a dropped deferred tool must not declare: {compact}"
+        );
+        assert_eq!(compact.get("tools"), off.get("tools"));
+    }
+
+    fn stored_server_pair(request: &mut ConversationRequest) {
+        let call = serde_json::json!({
+            "id": "tsc_compact",
+            "type": "tool_search_call",
+            "status": "completed",
+            "arguments": {"paths": ["read_file"]},
+            "execution": "server",
+            "call_id": null,
+            "created_by": "server"
+        });
+        let output = serde_json::json!({
+            "id": "tso_compact",
+            "type": "tool_search_output",
+            "status": "completed",
+            "execution": "server",
+            "call_id": null,
+            "tools": [{"type": "function", "name": "read_file"}],
+            "created_by": "server"
+        });
+        request.items.extend([
+            xai_grok_sampling_types::ConversationItem::Discovery {
+                item: xai_grok_sampling_types::conversation::tool_search::ToolSearchItem::from_wire(call)
+                    .expect("call"),
+            },
+            xai_grok_sampling_types::ConversationItem::Discovery {
+                item: xai_grok_sampling_types::conversation::tool_search::ToolSearchItem::from_wire(output)
+                    .expect("output"),
+            },
+        ]);
+    }
+
+    /// No declaration: the Codex splice leaves the stored pair as the text placeholder.
+    #[test]
+    fn stored_server_pair_with_no_declaration_puts_no_tool_search_item_on_the_wire() {
+        let mut request = server_immediate_request();
+        stored_server_pair(&mut request);
+        let body = codex_compaction_body_test_client()
+            .codex_compaction_request_body(&request, "", false, &mut DAnchorState::default())
+            .expect("compaction body builds");
+        let input = body["input"].as_array().expect("input");
+        for item in input {
+            let kind = item.get("type").and_then(serde_json::Value::as_str).unwrap_or("");
+            assert!(
+                kind != "tool_search_call" && kind != "tool_search_output",
+                "undeclared Codex row spliced a hosted pair: {item}"
+            );
+        }
+        assert!(
+            !wire_tool_types(&body).contains(&"tool_search".to_owned()),
+            "undeclared row still declared tool_search: {body}"
+        );
     }
 
     /// `/responses/compact` is this body. A stored server pair carries
