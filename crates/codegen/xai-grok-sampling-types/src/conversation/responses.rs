@@ -841,6 +841,9 @@ fn lowers_responses_defer(
 /// `log_collisions` is set only by [`build_responses_tools`], so a request
 /// that also asks whether that list carries `defer_loading` does not warn twice.
 fn member_wire_name(spec: &ToolSpec) -> String {
+    // Catalog key is `<server>__<tool>`. `qualify_mcp_tool_name` rejects a
+    // segment that contains `__`, so this first-delimiter split is unambiguous
+    // (hs-f2 name rule (a)).
     spec.name
         .split_once(crate::FLAT_TOOL_NAME_DELIMITER)
         .map(|(_, tool)| tool.to_owned())
