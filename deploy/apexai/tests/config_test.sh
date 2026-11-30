@@ -100,6 +100,8 @@ assert config["hints"] == {
 assert config["features"] == {
     "remote_fetch": False,
     "web_fetch": False,
+    "image_gen": False,
+    "video_gen": False,
     "remote_compaction_v2": True,
     "multi_agent_v2": True,
     "lsp_tools": True,
