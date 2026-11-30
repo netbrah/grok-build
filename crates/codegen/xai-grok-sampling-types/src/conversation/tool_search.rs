@@ -216,8 +216,8 @@ pub const MAX_SUMMARY_QUERY_BYTES: usize = 200;
 /// carries an `error` key (checked across both trees), so an allow-list author
 /// has a contract citation and no byte. A pass that applied this set to both
 /// halves would still strip the loaded-tool set out of history — the exact
-/// A-14/A-26 failure. The output half's allow-list has never been observed and
-/// must not be guessed from this one.
+/// A-14/A-26 failure. The output half has its own measured set,
+/// [`OUTPUT_REPLAYABLE_KEYS`]. Do not reuse this call set for an output.
 ///
 /// Deciding *what to strip and where* belongs to the pairing/repair path: PLAN:1421
 /// asks the repair path (T15) for "a strip-list, not a one-off fix", and
@@ -229,6 +229,14 @@ pub const MAX_SUMMARY_QUERY_BYTES: usize = 200;
 /// [`ToolSearchItem::raw`].
 pub const CALL_REPLAYABLE_KEYS: &[&str] =
     &["arguments", "call_id", "execution", "id", "status", "type"];
+
+/// Top-level keys a replayed `tool_search_output` may carry.
+///
+/// Equal to `ToolSearchOutputItemParam` and the measured-200 replay. Nested
+/// `tools[]` entries are not filtered: `output_schema: null` is schema-valid
+/// and was in that body. `created_by` and `tools_dropped` are absent on purpose.
+pub const OUTPUT_REPLAYABLE_KEYS: &[&str] =
+    &["call_id", "execution", "id", "status", "tools", "type"];
 
 /// Which half of the discovery pair an item is.
 ///
@@ -1091,17 +1099,36 @@ impl ToolSearchItem {
         }
     }
 
-    /// The stored bytes, verbatim — the single accessor for the item's JSON.
-    ///
-    /// There is deliberately no second accessor (a `to_input_value()` used to sit
-    /// here with the same body and the opposite contract): one shape, one name.
-    /// **These are what the STORE keeps, not what a request sends.** The echoed
-    /// call carries `created_by`, whose replay is `400 Unknown parameter:
-    /// 'input[1].created_by'` (PLAN:1325-1328), so the splice path owes a strip
-    /// pass — see [`CALL_REPLAYABLE_KEYS`] for the observed call-half set and
-    /// PLAN:1421 for why that pass is T15's, not this type's.
+    /// The stored bytes, verbatim. This is what the store keeps, not what a
+    /// Codex request sends.
     pub fn raw(&self) -> &Value {
         &self.raw
+    }
+
+    /// Codex replay copy of a Responses discovery item.
+    ///
+    /// Call and output halves keep only their top-level input-param keys, in
+    /// stored order. Nested values, including `tools[]`, are copied unchanged.
+    /// Messages-family items are not Responses input items and stay [`Self::raw`].
+    /// Storage is not modified.
+    pub fn responses_replay_value(&self) -> Value {
+        let allowed: &[&str] = match self.kind {
+            ToolSearchKind::Call => CALL_REPLAYABLE_KEYS,
+            ToolSearchKind::Output => OUTPUT_REPLAYABLE_KEYS,
+            ToolSearchKind::ServerToolUse | ToolSearchKind::ToolSearchToolResult => {
+                return self.raw.clone();
+            }
+        };
+        let Some(object) = self.raw.as_object() else {
+            return self.raw.clone();
+        };
+        let mut kept = serde_json::Map::new();
+        for (key, value) in object {
+            if allowed.iter().any(|name| *name == key.as_str()) {
+                kept.insert(key.clone(), value.clone());
+            }
+        }
+        Value::Object(kept)
     }
 
     /// One bounded, human-readable line for the pager and for text extraction.
@@ -4879,6 +4906,21 @@ mod tests {
         );
     }
 
+    /// `OUTPUT_REPLAYABLE_KEYS` is `ToolSearchOutputItemParam`: `tools` stays,
+    /// `created_by` and `tools_dropped` do not. Nested `tools[]` is not this set.
+    #[test]
+    fn output_replayable_keys_are_the_input_param_set() {
+        let mut sorted = OUTPUT_REPLAYABLE_KEYS.to_vec();
+        sorted.sort_unstable();
+        assert_eq!(
+            sorted,
+            ["call_id", "execution", "id", "status", "tools", "type"]
+        );
+        assert!(!OUTPUT_REPLAYABLE_KEYS.contains(&"created_by"));
+        assert!(!OUTPUT_REPLAYABLE_KEYS.contains(&"tools_dropped"));
+        assert!(OUTPUT_REPLAYABLE_KEYS.contains(&"tools"));
+    }
+
     /// `from_wire` is the only constructor: the `{kind, raw}` envelope that
     /// derived `Deserialize` used to accept — and which could make `kind`
     /// contradict the bytes — is refused, while the wire form round-trips
@@ -6705,6 +6747,16 @@ mod tests {
         raw
     }
 
+    /// Codex replay of [`paired_output_raw`]. The passthrough key is stored
+    /// and is not an input-param field, so the splice drops it.
+    fn replayed_paired_output() -> Value {
+        let mut raw = paired_output_raw();
+        raw.as_object_mut()
+            .expect("output is an object")
+            .remove("internal_chat_message_metadata_passthrough");
+        raw
+    }
+
     /// A whole conversation carrying one complete client-executed pair, in the
     /// order the provider authored it: call, then output, same `call_id`.
     fn history_with_discovery_pair() -> Vec<ConversationItem> {
@@ -6914,9 +6966,10 @@ mod tests {
     /// `patch_raw_input_replacements`
     /// (`xai-grok-sampler/src/client.rs:740-763`) OVERWRITES `input[index]`
     /// wholesale, so the encoder must register exactly one placeholder slot per
-    /// discovery item and the splice must carry `raw()` verbatim — one extra or
+    /// discovery item and the splice must land in that slot — one extra or
     /// one missing slot silently replaces the WRONG item (the assistant turn, in
-    /// the assert below).
+    /// the assert below). The bytes are the replay allow-list, not `raw()`:
+    /// `cx3_call` is already that set; the output drops the stored passthrough key.
     #[test]
     fn discovery_encoder_flattens_one_slot_per_item_and_the_splice_lands_in_that_slot() {
         let request = ConversationRequest::from_items(history_with_discovery_pair());
@@ -6959,10 +7012,19 @@ mod tests {
         assert_eq!(
             body["input"][2],
             cx3_call(),
-            "the spliced bytes are `raw()` verbatim: no re-serialisation, no \
-             re-wrapped `arguments`, no stripped key (T15 owns the `created_by` strip)"
+            "the call's stored keys are the replay allow-list, so the splice \
+             matches `raw()`: no re-serialisation, no re-wrapped `arguments`"
         );
-        assert_eq!(body["input"][3], paired_output_raw());
+        assert_eq!(body["input"][3], replayed_paired_output());
+        assert!(
+            request.items[3]
+                .discovery()
+                .expect("output carrier")
+                .raw()
+                .get("internal_chat_message_metadata_passthrough")
+                .is_some(),
+            "storage keeps the passthrough key; the allow-list is splice-only"
+        );
         assert_eq!(
             body["input"][4]["role"],
             json!("assistant"),
@@ -7008,7 +7070,12 @@ mod tests {
             "Codex is evidenced to read the pair from history"
         );
         assert_eq!(replacements[0].value, cx3_call());
-        assert_eq!(replacements[1].value, paired_output_raw());
+        assert_eq!(replacements[1].value, replayed_paired_output());
+        assert_eq!(
+            request.items[3].discovery().expect("output carrier").raw(),
+            &paired_output_raw(),
+            "storage still holds the passthrough key the splice dropped"
+        );
 
         // Other (the Strict family): fail-closed — no wire evidence in the family
         // (U17, 2026-10-01T19:55Z ADJUDICATION round 3, bead apex-lkqs: req-004 is
