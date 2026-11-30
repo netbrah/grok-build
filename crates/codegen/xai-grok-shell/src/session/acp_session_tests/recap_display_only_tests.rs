@@ -1601,6 +1601,7 @@ async fn parent_cached_request_pins_fail_length_policy() {
         backend: crate::sampling::ApiBackend::Messages,
         conv_id: "conv".to_string(),
         req_id: "req".to_string(),
+        pending_switch: None,
     });
     assert_eq!(
         request.length_policy,

@@ -342,7 +342,7 @@ impl SessionActor {
             tool_choice: self.compaction.tool_choice,
         });
         let (cancel, _cancel_scope) = self.compaction.cancel.enter();
-        match generate_session_compact(
+        match Box::pin(generate_session_compact(
             history,
             compaction_tool_tokens,
             tool_surface,
@@ -353,7 +353,8 @@ impl SessionActor {
             wall_clock_budget_secs,
             self.compaction.tool_choice,
             &cancel,
-        )
+            None,
+        ))
         .await
         {
             Ok(out) => Some(out),
@@ -1114,6 +1115,7 @@ impl SessionActor {
         cancel: tokio_util::sync::CancellationToken,
         compaction: xai_grok_telemetry::events::CompactionScope,
         pre_compaction_ms: u64,
+        pending_switch: Option<super::SwitchTarget>,
     ) -> Result<(), acp::Error> {
         const MAX_ATTEMPTS: u32 = 3;
         let mut refreshed_auth = false;
@@ -1168,6 +1170,20 @@ impl SessionActor {
                 "rewrote trailing tool outputs before Codex remote compaction"
             );
         }
+        // Once per request build, outside the attempt loop. A retry must keep
+        // strip-once's removals; re-projecting the raw input would put Reasoning back.
+        // #17 nit 1: the installed v2 user tail comes from the raw input's user items.
+        // Only the request is projected; bytes bound for the store stay raw.
+        let raw_user_tail = pending_switch.as_ref().map(|_| {
+            compact_input
+                .iter()
+                .filter(|item| matches!(item, ConversationItem::User(_)))
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        if let Some(target) = pending_switch.as_ref() {
+            compact_input = super::project_request_items(compact_input, target);
+        }
         let mut request = xai_grok_sampling_types::ConversationRequest::from_items(compact_input)
             .with_model(sampling_config.model.clone())
             .with_tools(tool_surface.tools);
@@ -1183,6 +1199,8 @@ impl SessionActor {
         let model_wait_start = std::time::Instant::now();
         for attempt in 1..=MAX_ATTEMPTS {
             let attempt_started = std::time::Instant::now();
+            #[cfg(test)]
+            record_remote_v2_attempt(&request);
             let result = client
                 .compact_codex_conversation_v2(
                     request.clone(),
@@ -1214,7 +1232,10 @@ impl SessionActor {
                         self.signals_handle()
                             .record_token_usage(usage.completion_tokens, usage.reasoning_tokens);
                     }
-                    build_codex_remote_compaction_v2_history(&request.items, result.compaction_item)
+                    build_codex_remote_compaction_v2_history(
+                        raw_user_tail.as_deref().unwrap_or(&request.items),
+                        result.compaction_item,
+                    )
                 });
             match result {
                 Ok(items) => {
@@ -1849,28 +1870,29 @@ impl SessionActor {
         let remote_v2_cap_supported = sampling_config
             .max_completion_tokens
             .is_none_or(|cap| cap >= 20_000);
+        let pending_switch = Box::pin(self.pending_switch_target()).await;
         if remote_v2_selected && remote_v2_cap_supported {
-            return self
-                .run_codex_remote_compact(
-                    &codex_provider_conversation,
-                    &sampling_config,
-                    &mut binding,
-                    sampling_client,
-                    user_context.as_deref(),
-                    auto_trigger,
-                    estimated_input_tokens,
-                    context_window,
-                    tool_surface,
-                    compaction_tool_tokens,
-                    &segment_messages,
-                    tokens_before,
-                    auto_continue,
-                    compact_source,
-                    cancel,
-                    compaction,
-                    pre_compaction_ms,
-                )
-                .await;
+            return Box::pin(self.run_codex_remote_compact(
+                &codex_provider_conversation,
+                &sampling_config,
+                &mut binding,
+                sampling_client,
+                user_context.as_deref(),
+                auto_trigger,
+                estimated_input_tokens,
+                context_window,
+                tool_surface,
+                compaction_tool_tokens,
+                &segment_messages,
+                tokens_before,
+                auto_continue,
+                compact_source,
+                cancel,
+                compaction,
+                pre_compaction_ms,
+                pending_switch.clone(),
+            ))
+            .await;
         }
         if remote_v2_selected {
             tracing::warn!(
@@ -1897,6 +1919,7 @@ impl SessionActor {
             wall_clock_budget_secs,
             self.compaction.tool_choice,
             cancel.clone(),
+            pending_switch,
         );
         let observer =
             crate::session::helpers::full_replace_compaction::ShellFullReplaceObserver::new(
@@ -3385,6 +3408,30 @@ impl SessionActor {
 #[cfg(test)]
 #[path = "compaction_inline_auto_compact_flow_tests.rs"]
 mod inline_auto_compact_flow_tests;
+
+#[cfg(test)]
+thread_local! {
+    static REMOTE_V2_ATTEMPTS: std::cell::RefCell<Vec<xai_grok_sampling_types::ConversationRequest>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Each v2 send, including the post-strip retry. `record_remote_request` stays
+/// the single pre-loop slot the binding tests assert.
+#[cfg(test)]
+fn record_remote_v2_attempt(request: &xai_grok_sampling_types::ConversationRequest) {
+    REMOTE_V2_ATTEMPTS.with(|slot| slot.borrow_mut().push(request.clone()));
+}
+
+#[cfg(test)]
+pub(super) fn reset_remote_v2_attempts_for_test() {
+    REMOTE_V2_ATTEMPTS.with(|slot| slot.borrow_mut().clear());
+}
+
+#[cfg(test)]
+pub(super) fn take_remote_v2_attempts_for_test() -> Vec<xai_grok_sampling_types::ConversationRequest>
+{
+    REMOTE_V2_ATTEMPTS.with(|slot| std::mem::take(&mut *slot.borrow_mut()))
+}
 
 #[cfg(test)]
 pub(super) fn record_compaction_refresh(site: &'static str, model: &str, base_url: &str) {

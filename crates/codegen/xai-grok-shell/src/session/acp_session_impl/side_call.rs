@@ -77,6 +77,10 @@ pub(crate) struct AuxCall {
     pub(crate) backend: crate::sampling::ApiBackend,
     pub(crate) conv_id: String,
     pub(crate) req_id: String,
+    /// Captured in async `prepare_side_call` from `pending_switch_target`.
+    /// `parent_cached_request` is sync, so this is how the armed target reaches it.
+    /// `None` leaves the copied items untouched.
+    pub(crate) pending_switch: Option<super::switch_projection::SwitchTarget>,
 }
 
 /// Shared setup for a recap-style side-call; see [`SessionActor::prepare_side_call`].
@@ -98,12 +102,19 @@ pub(crate) struct SideCallSetup {
     /// deciding for itself. The field is private so no other module can build
     /// a setup with an entry `prepare_side_call` never approved.
     history_entry: xai_chat_state::NativeHistoryEntry,
+    /// Armed switch target, captured once per setup. `None` when the marker is
+    /// not armed. Send sites copy it onto [`AuxCall`].
+    pending_switch: Option<super::switch_projection::SwitchTarget>,
 }
 
 impl SideCallSetup {
     /// The entry this setup captured; see [`SideCallSetup::history_entry`].
     pub(crate) fn history_entry(&self) -> &xai_chat_state::NativeHistoryEntry {
         &self.history_entry
+    }
+
+    pub(crate) fn pending_switch(&self) -> Option<&super::switch_projection::SwitchTarget> {
+        self.pending_switch.as_ref()
     }
 }
 
@@ -172,8 +183,13 @@ impl SessionActor {
         let tools = bundle.specs.clone();
         let native_eligible_inputs = bundle.native_inputs.clone();
         let projection = BridgeDeclarationProjection::prepared(bundle, Default::default());
+        // Request-local only. Armed marker required; the store and the marker stay as they are.
+        let items = match call.pending_switch.as_ref() {
+            Some(target) => super::switch_projection::project_request_items(call.items, target),
+            None => call.items,
+        };
         let mut request = ConversationRequest {
-            items: xai_chat_state::compaction_utils::ModelRequestHistory::from_raw(call.items)
+            items: xai_chat_state::compaction_utils::ModelRequestHistory::from_raw(items)
                 .into_items(),
             tools,
             hosted_tools: call.hosted_tools,
@@ -235,6 +251,9 @@ impl SessionActor {
             ));
         }
         let history_entry = xai_chat_state::NativeHistoryEntry::send_only(requirement);
+        // After the Selected refusal: a refused call never builds a setup.
+        // `None` when the marker is not armed, so an unarmed side call keeps its bytes.
+        let pending_switch = Box::pin(self.pending_switch_target()).await;
         Ok(SideCallSetup {
             binding,
             client,
@@ -244,6 +263,7 @@ impl SessionActor {
             reasoning_effort,
             ultra_wire_effort,
             history_entry,
+            pending_switch,
         })
     }
 
@@ -310,6 +330,7 @@ impl SessionActor {
                 backend: setup.client.api_backend(),
                 conv_id: x_grok_conv_id,
                 req_id: x_grok_req_id,
+                pending_switch: setup.pending_switch().cloned(),
             },
             setup.history_entry(),
         )
@@ -409,6 +430,7 @@ pub(super) mod tests {
             backend: crate::sampling::ApiBackend::Responses,
             conv_id: "aux-conv".to_owned(),
             req_id: "aux-req".to_owned(),
+            pending_switch: None,
         }
     }
 
@@ -490,6 +512,22 @@ pub(super) mod tests {
 
     thread_local! {
         static AUXILIARY_TRACE: std::cell::RefCell<Option<AuxiliaryTrace>> = const { std::cell::RefCell::new(None) };
+        static CAPTURE_SIDE_BUILDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static CAPTURED_SIDE_BUILDS: std::cell::RefCell<Vec<xai_grok_sampling_types::ConversationRequest>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Record `parent_cached_request` builds without installing an auxiliary binding override.
+    pub(in crate::session::acp_session) fn set_side_build_capture(on: bool) {
+        CAPTURE_SIDE_BUILDS.with(|flag| flag.set(on));
+        if on {
+            CAPTURED_SIDE_BUILDS.with(|slot| slot.borrow_mut().clear());
+        }
+    }
+
+    pub(in crate::session::acp_session) fn take_captured_side_builds(
+    ) -> Vec<xai_grok_sampling_types::ConversationRequest> {
+        CAPTURED_SIDE_BUILDS.with(|slot| std::mem::take(&mut *slot.borrow_mut()))
     }
 
     pub(in crate::session::acp_session) struct AuxiliaryGuard;
@@ -596,6 +634,9 @@ pub(super) mod tests {
                 trace.builds.push(request.clone());
             }
         });
+        if CAPTURE_SIDE_BUILDS.with(|flag| flag.get()) {
+            CAPTURED_SIDE_BUILDS.with(|slot| slot.borrow_mut().push(request.clone()));
+        }
     }
 
     pub(in crate::session::acp_session) fn record_suggest_config(
@@ -809,6 +850,7 @@ pub(super) mod tests {
                     backend: crate::sampling::ApiBackend::Messages,
                     conv_id: "aux-conv".into(),
                     req_id: "aux-req".into(),
+                    pending_switch: None,
                 };
                 let legacy = actor.parent_cached_request(call());
                 let inactive = actor
