@@ -23,14 +23,25 @@ TEST_DEFAULTS = {"catalogue_base_url": "https://example.test/v1", "default_env_k
 
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
-BAKED_CATALOGUE = REPO_ROOT / "crates/codegen/xai-grok-models/default_models.json"
-# Catalogue ids at 586fad01ad2d8d0ca2d1e39347c4c713637e2cd6:
-# anthropic claude-opus-5.5 :8-9, claude-sonnet-5.5 :68-69 (no -1m twins on this sha)
-# openai/codex gpt-6-luna :406-407, gpt-6.1-sol :465-466, gpt-6.1-terra :525-526
+# Default: the repo catalogue. Override with VERIFY_GROK_CATALOGUE to check
+# the catalogue of the binary under test (e.g. f8d726aa / 5b1fcd2d).
+# Job-base ids at f8d726aafb24c9c50b777c64a7dacb23651caa68:
+# anthropic claude-opus-5.5 :8-9, claude-opus-5.5-1m :63-64,
+# claude-sonnet-5.5 :118-119, claude-sonnet-5.5-1m :173-174
+# openai/codex gpt-5.6-terra :320-321, gpt-5.6-terra-1m :374-375,
+# gpt-6-luna :427-428, gpt-6.1-sol :481-482, gpt-6.1-sol-1m :536-537
 
 
-def baked_anthropic_and_openai_rows(catalogue=BAKED_CATALOGUE):
-    models = json.loads(Path(catalogue).read_text())["models"]
+def catalogue_path():
+    override = os.environ.get("VERIFY_GROK_CATALOGUE")
+    if override:
+        return Path(override).expanduser()
+    return REPO_ROOT / "crates/codegen/xai-grok-models/default_models.json"
+
+
+def baked_anthropic_and_openai_rows(catalogue=None):
+    path = Path(catalogue) if catalogue is not None else catalogue_path()
+    models = json.loads(path.read_text())["models"]
     anthropic, openai = [], []
     for row in models:
         family = row.get("model_family") or ""
@@ -337,8 +348,9 @@ class Helpers(unittest.TestCase):
 
     def test_first_party_profile_overrides_every_baked_anthropic_and_openai_row(self):
         # Fail if default_models.json gains a baked anthropic or openai key with no [model.<key>] override.
-        self.assertTrue(BAKED_CATALOGUE.is_file(), BAKED_CATALOGUE)
-        anthropic, openai = baked_anthropic_and_openai_rows()
+        path = catalogue_path()
+        self.assertTrue(path.is_file(), path)
+        anthropic, openai = baked_anthropic_and_openai_rows(path)
         self.assertTrue(anthropic, "catalogue has no anthropic rows")
         self.assertTrue(openai, "catalogue has no openai rows")
         environment = load_profile("first-party")
