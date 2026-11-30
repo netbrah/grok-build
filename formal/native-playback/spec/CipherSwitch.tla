@@ -72,15 +72,31 @@
 (* same at f8d726aa and 48d5b010); on a Claude request suppress a non-Claude *)
 (* owner and a signed block with no Some owner.                              *)
 (* INITCASE: "none" | "p5" | "n1" | "n2" | "n3" (fixed starts, see Init)      *)
+(* FOR-8 r2: OWNERFIX "narrow" = add.5 narrowing on the shared helper          *)
+(*   (HANDOFF-apex-harness.md:648@b032844): the scan stops at the next User /  *)
+(*   ToolResult / System, so an item's owner is its own response's Some        *)
+(*   assistant (neutral None skipped), else unresolved; projection treats      *)
+(*   unresolved as foreign. pair with R8 "t4ppb" (encoder half, fail closed).  *)
+(* FAM3: lenient Responses row (strict_responses_input false, oai @65ab9ff,     *)
+(*   error.rs:562-566, request_task.rs:739-769, conversation.rs:1522-1570      *)
+(*   @48d5b010): a reasoning item with a non-rs id (Claude-minted: xw_) is a   *)
+(*   second 400 (family 3) after the enc strip-retry, then every Reasoning is   *)
+(*   dropped from the store (persisted) and the retry 200s. drops3 counts it.  *)
+(* PEND "impl": np-fix-h1-project @3fa7e079 (feat/h1-project): presence file   *)
+(*   + in-memory mirror (switch_projection.rs:31,231-266); armed by a mid-turn *)
+(*   model-id change (model_switch.rs:273-274); consumed before the main build *)
+(*   (turn.rs:3137 -> switch_projection.rs:273-316, cleared :316); cleared by  *)
+(*   an idle projected change (model_switch.rs:316); survives crash/resume;    *)
+(*   side calls build without it (side_call.rs:1131).                          *)
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS MODELS, CLAUDE, AZ, H1, H2, R8, DOOM, PRE, AZKEEP, MUT, OWNERFIX, POLICY, PEND, CRASH, SIDE,
-          LEGACY, GATE, PINCASE, PROV400, P5INIT, NEUT, INITCASE, MaxItems, MaxSends, MaxSwitch
+          LEGACY, GATE, PINCASE, PROV400, P5INIT, NEUT, INITCASE, FAM3, PFAIL, CLEARALL, SIDEHOOK, MaxItems, MaxSends, MaxSwitch
 ASSUME CLAUDE \subseteq MODELS /\ AZ \subseteq MODELS /\ CLAUDE \cap AZ = {}
 ASSUME H1 \in BOOLEAN /\ H2 \in {"off", "skip", "code"} /\ R8 \in {"on", "off", "item3", "t4p", "t4pp", "t4ppb"}
 ASSUME DOOM \in BOOLEAN /\ PRE \in BOOLEAN /\ AZKEEP \in BOOLEAN /\ CRASH \in BOOLEAN /\ SIDE \in BOOLEAN
-ASSUME MUT \in {"none", "noProject", "noneKept"} /\ OWNERFIX \in {"skip", "nearest"}
-ASSUME POLICY \in {"switch", "nextSend", "turnEnd"} /\ PEND \in {"mem", "persist"}
+ASSUME MUT \in {"none", "noProject", "noneKept"} /\ OWNERFIX \in {"skip", "nearest", "narrow"} /\ FAM3 \in BOOLEAN /\ PFAIL \in BOOLEAN /\ CLEARALL \in BOOLEAN /\ SIDEHOOK \in BOOLEAN
+ASSUME POLICY \in {"switch", "nextSend", "turnEnd"} /\ PEND \in {"mem", "persist", "impl"}
 ASSUME LEGACY \in BOOLEAN /\ GATE \in BOOLEAN /\ PROV400 \in BOOLEAN /\ P5INIT \in BOOLEAN /\ (LEGACY => ~DOOM)
 ASSUME NEUT \in BOOLEAN /\ INITCASE \in {"none", "p5", "n1", "n2", "n3"}
 ASSUME PINCASE \in {"untagged", "same", "mismatch", "oneT", "oneI"}
@@ -100,13 +116,14 @@ Item == [own : Owners, mint : MODELS, ct : BOOLEAN, pre : BOOLEAN, tag : BOOLEAN
 NoPj == [t0lost |-> FALSE, t0kept |-> FALSE, orphKept |-> FALSE, gateBypass |-> FALSE]
 
 VARIABLES cur, inTurn, hist, epoch, lastAct, wire, sends, switches, resumes, didWork, pend, projFor, pj,
-          errs, wipes
+          errs, wipes, drops3, dur, fails
 vars == <<cur, inTurn, hist, epoch, lastAct, wire, sends, switches, resumes, didWork, pend, projFor, pj,
-          errs, wipes>>
+          errs, wipes, drops3, dur, fails>>
 
 \* projection owner. "skip": first non-None own at or after i (projection.rs:358-363@48d5b010).
 \* "nearest": the item's own assistant, None included (= encoder, messages.rs:1149-1159,1527-1530)
-POwner(h, i) == IF OWNERFIX = "nearest" THEN (IF h[i].neut THEN "none" ELSE h[i].own) ELSE
+POwner(h, i) == IF OWNERFIX = "narrow" THEN h[i].own ELSE
+                IF OWNERFIX = "nearest" THEN (IF h[i].neut THEN "none" ELSE h[i].own) ELSE
                 LET s == {j \in i..Len(h) : h[j].own # "none"} IN
                 IF s = {} THEN "none" ELSE h[CHOOSE j \in s : \A k \in s : j <= k].own
 
@@ -130,7 +147,8 @@ ProjFacts(h, m) == LET p == ProjectP(h, m, FALSE) IN
 
 \* encoder suppression on the Messages arm (Claude target); Responses has no owner logic
 \* skip-None forward owner (projection.rs:358-363): neutral and None assistants skipped
-SOwner(h, i) == LET s == {j \in i..Len(h) : h[j].own # "none"} IN
+SOwner(h, i) == IF OWNERFIX = "narrow" THEN h[i].own ELSE
+                LET s == {j \in i..Len(h) : h[j].own # "none"} IN
                 IF s = {} THEN "none" ELSE h[CHOOSE j \in s : \A k \in s : j <= k].own
 \* encoder owner today: nearest assistant, None included (messages.rs:1149-1159,1527-1530)
 EOwner(h, i) == IF h[i].neut THEN "none" ELSE h[i].own
@@ -152,13 +170,15 @@ Wire(h, m) == [i \in 1..Len(h) |-> [own |-> EOwner(h, i), mint |-> h[i].mint, pr
                                     neut |-> h[i].neut, open |-> h[i].open, mtag |-> h[i].mtag,
                                     ct |-> h[i].ct /\ ~Supp(h, i, m) /\ ~GStrip(h[i], m)]]
 Bad(w, m) == PROV400 /\ \E i \in DOMAIN w : w[i].ct /\ Prov(w[i].mint) # Prov(m)
+\* family 3 on a lenient Responses row: any Claude-minted (non-rs id) reasoning item in the payload
+Id3(w, m) == PROV400 /\ FAM3 /\ m \notin CLAUDE /\ \E i \in DOMAIN w : w[i].mint \in CLAUDE
 Foreign(h, m) == \E i \in 1..Len(h) : h[i].ct /\ POwner(h, i) # m
-NeedProj == IF PEND = "mem" THEN pend ELSE projFor # cur
+NeedProj == IF PEND = "persist" THEN projFor # cur ELSE pend
 
 Init ==
   /\ cur \in MODELS /\ inTurn = FALSE /\ epoch = "none" /\ lastAct = "init"
   /\ wire = << >> /\ sends = 0 /\ switches = 0 /\ resumes = 0 /\ didWork = FALSE
-  /\ pend = FALSE /\ projFor = cur /\ pj = NoPj /\ errs = 0 /\ wipes = 0
+  /\ pend = FALSE /\ projFor = cur /\ pj = NoPj /\ errs = 0 /\ wipes = 0 /\ drops3 = 0 /\ fails = 0
   \* r14 generator: pre-port item owner-None, minted by the session's model (ResumePre).
   \* LEGACY: a legacy record with no model_id, minted by any model. P5INIT: exactly p5.
   /\ LET It(o, m, nt) == [own |-> o, mint |-> m, ct |-> TRUE, pre |-> FALSE, tag |-> FALSE, mtag |-> "none",
@@ -174,87 +194,113 @@ Init ==
                                      ct : BOOLEAN, pre : {FALSE}, tag : Tags, mtag : {"none"}, neut : {FALSE},
                                      open : {FALSE}]] : n \in 1..1}
                                  ELSE {})
+  /\ dur = hist
 
 Begin == /\ ~inTurn /\ sends < MaxSends /\ inTurn' = TRUE /\ lastAct' = "begin" /\ pj' = NoPj
          /\ hist' = [i \in 1..Len(hist) |-> [hist[i] EXCEPT !.open = FALSE]]
-         /\ UNCHANGED <<cur, epoch, wire, sends, switches, resumes, didWork, pend, projFor, errs, wipes>>
+         /\ dur' = [i \in 1..Len(dur) |-> [dur[i] EXCEPT !.open = FALSE]]
+         /\ UNCHANGED <<cur, epoch, wire, sends, switches, resumes, didWork, pend, projFor, errs, wipes, drops3, fails>>
 
 \* one main request; POLICY nextSend projects first. the response appends a reasoning item
+\* PFAIL (gap A, switch_projection.rs:186-217,309-316@3fa7e079): the send-path projection's outcome
+\* is not returned. "ok" = Applied/NoMatch (memory and store); "wf" = WriteFailed (stripped in memory,
+\* not persisted: xai-chat-state persistence.rs:5338-5341@3fa7e079); "au" = ActorUnavailable (nothing).
+\* CLEARALL TRUE = as implemented (marker cleared on every outcome); FALSE = cleared on ok only.
 Send == /\ inTurn /\ sends < MaxSends /\ sends' = sends + 1
-        /\ LET hook == POLICY = "nextSend" /\ NeedProj
-               h0 == IF hook THEN ProjectP(hist, cur, FALSE) ELSE hist IN
+        /\ LET hook == POLICY = "nextSend" /\ NeedProj IN
+           \* one failed projection per run (fails budget 1), so a 400 count isolates what that one failure costs
+           \E oc \in (IF hook /\ PFAIL /\ fails = 0 THEN {"ok", "wf", "au"} ELSE {"ok"}) :
+           LET h0 == IF hook /\ oc # "au" THEN ProjectP(hist, cur, FALSE) ELSE hist
+               d0 == IF hook /\ oc = "ok" THEN h0 ELSE dur
+               clr == hook /\ (CLEARALL \/ oc = "ok") IN
            /\ wire' = Wire(h0, cur) /\ lastAct' = "send"
-           /\ pj' = IF hook THEN ProjFacts(hist, cur) ELSE NoPj
-           /\ epoch' = IF hook THEN "proj" ELSE epoch
-           /\ pend' = IF hook THEN FALSE ELSE pend
-           /\ projFor' = IF hook THEN cur ELSE projFor
+           /\ pj' = IF hook /\ oc # "au" THEN ProjFacts(hist, cur) ELSE NoPj
+           /\ epoch' = IF hook /\ oc # "au" THEN "proj" ELSE epoch
+           /\ fails' = fails + (IF oc = "ok" THEN 0 ELSE 1)
+           /\ pend' = IF clr THEN FALSE ELSE pend
+           /\ projFor' = IF clr THEN cur ELSE projFor
            \* 400 on foreign-provider ciphertext: Messages = family 2 (drop all Reasoning, stored);
-           \* Responses = enc arm (payload-only strip, retry 200; store keeps it -> repeats)
+           \* Responses = enc arm (payload-only strip, retry 200; store keeps it -> repeats);
+           \* FAM3: non-rs id on a lenient row = second 400, every Reasoning dropped (stored)
            /\ LET bad == Bad(Wire(h0, cur), cur)
-                  h1s == IF bad /\ cur \in CLAUDE THEN << >> ELSE h0 IN
-              /\ errs' = errs + (IF bad THEN 1 ELSE 0)
+                  id3 == Id3(Wire(h0, cur), cur)
+                  wipe == (bad /\ cur \in CLAUDE) \/ id3
+                  h1s == IF wipe THEN << >> ELSE h0
+                  d1s == IF wipe THEN << >> ELSE d0 IN
+              /\ errs' = errs + (IF bad THEN 1 ELSE 0) + (IF id3 THEN 1 ELSE 0)
               /\ wipes' = wipes + (IF bad /\ cur \in CLAUDE THEN 1 ELSE 0)
-              /\ \/ hist' = h1s
-                 \/ /\ Len(h1s) < MaxItems
+              /\ drops3' = drops3 + (IF id3 THEN 1 ELSE 0)
+              /\ \/ hist' = h1s /\ dur' = d1s
+                 \/ /\ Len(h1s) < MaxItems /\ Len(d1s) < MaxItems
                     /\ \E t \in Tags, o \in (IF DOOM THEN {cur, "none"} ELSE {cur}),
                           nt \in (IF NEUT THEN BOOLEAN ELSE {FALSE}) :
-                         hist' = Append(h1s, [own |-> o, mint |-> cur, ct |-> TRUE, pre |-> FALSE, tag |-> t,
-                                              mtag |-> IF GATE THEN PinOf(cur) ELSE "none",
-                                              neut |-> nt /\ o # "none", open |-> TRUE])
+                         LET new == [own |-> o, mint |-> cur, ct |-> TRUE, pre |-> FALSE, tag |-> t,
+                                     mtag |-> IF GATE THEN PinOf(cur) ELSE "none",
+                                     neut |-> nt /\ o # "none", open |-> TRUE] IN
+                         \* the response item is appended in memory and to the stored file
+                         hist' = Append(h1s, new) /\ dur' = Append(d1s, new)
         /\ UNCHANGED <<cur, inTurn, switches, resumes, didWork>>
 
-\* auxiliary send (recap / title): same history, same row, no hook
+\* auxiliary send (recap / title): same history, same row. SIDEHOOK (optional, øp 10:05
+\* sitrep.md:59@eb4f0ff, brief pending oai): with the marker armed, project only the side call's
+\* copy (no store write, marker untouched)
 SideSend == /\ SIDE /\ sends < MaxSends /\ sends' = sends + 1
-            /\ wire' = Wire(hist, cur) /\ lastAct' = "side" /\ pj' = NoPj
-            \* side-call error handling not modelled: counts the 400, no store effect (unverified)
-            /\ errs' = errs + (IF Bad(Wire(hist, cur), cur) THEN 1 ELSE 0)
-            /\ UNCHANGED <<cur, inTurn, hist, epoch, switches, resumes, didWork, pend, projFor, wipes>>
+            /\ LET hs == IF SIDEHOOK /\ NeedProj THEN ProjectP(hist, cur, FALSE) ELSE hist IN
+               /\ wire' = Wire(hs, cur) /\ lastAct' = "side" /\ pj' = NoPj
+               \* side-call error handling not modelled: counts the 400, no store effect (unverified)
+               /\ errs' = errs + (IF Bad(Wire(hs, cur), cur) THEN 1 ELSE 0) + (IF Id3(Wire(hs, cur), cur) THEN 1 ELSE 0)
+            /\ UNCHANGED <<cur, inTurn, hist, dur, epoch, switches, resumes, didWork, pend, projFor, wipes, drops3, fails>>
 
 End == /\ inTurn /\ inTurn' = FALSE /\ lastAct' = "end"
        /\ LET hook == POLICY = "turnEnd" /\ NeedProj IN
           /\ hist' = IF hook THEN ProjectP(hist, cur, FALSE) ELSE hist
+          /\ dur' = IF hook THEN hist' ELSE dur
           /\ pj' = IF hook THEN ProjFacts(hist, cur) ELSE NoPj
           /\ epoch' = IF hook THEN "proj" ELSE epoch
           /\ pend' = IF hook THEN FALSE ELSE pend
           /\ projFor' = IF hook THEN cur ELSE projFor
-       /\ UNCHANGED <<cur, wire, sends, switches, resumes, didWork, errs, wipes>>
+       /\ UNCHANGED <<cur, wire, sends, switches, resumes, didWork, errs, wipes, drops3, fails>>
 
 \* a turn dies without its end hook (process exit); the in-memory pending bit is lost
-Crash == /\ CRASH /\ inTurn /\ inTurn' = FALSE /\ lastAct' = "crash" /\ pend' = FALSE /\ pj' = NoPj
-         /\ UNCHANGED <<cur, hist, epoch, wire, sends, switches, resumes, didWork, projFor, errs, wipes>>
+Crash == /\ CRASH /\ inTurn /\ inTurn' = FALSE /\ lastAct' = "crash" /\ pj' = NoPj
+         /\ pend' = (PEND = "impl" /\ pend)   \* impl: the presence file survives process death
+         /\ hist' = dur   \* restart reloads the stored file
+         /\ UNCHANGED <<cur, dur, epoch, wire, sends, switches, resumes, didWork, projFor, errs, wipes, drops3, fails>>
 
 \* model_switch.rs:269-305: real model-id change, no turn in flight
 Switch == /\ ~inTurn /\ switches < MaxSwitch /\ switches' = switches + 1
           /\ \E m \in MODELS \ {cur} :
-               /\ cur' = m /\ hist' = Project(hist, m) /\ didWork' = Foreign(hist, m)
+               /\ cur' = m /\ hist' = Project(hist, m) /\ dur' = hist' /\ didWork' = Foreign(hist, m)
                /\ pj' = ProjFacts(hist, m) /\ projFor' = m
           /\ epoch' = "proj" /\ lastAct' = "switch" /\ pend' = FALSE
-          /\ UNCHANGED <<inTurn, wire, sends, resumes, errs, wipes>>
+          /\ UNCHANGED <<inTurn, wire, sends, resumes, errs, wipes, drops3, fails>>
 
 \* h1: model_switch.rs:269 skips projection when turn_in_flight
 MidSwitch == /\ H1 /\ inTurn /\ switches < MaxSwitch /\ switches' = switches + 1
              /\ \E m \in MODELS \ {cur} : cur' = m
-             /\ hist' = MarkPre(hist) /\ epoch' = "unproj" /\ lastAct' = "midswitch"
+             /\ hist' = MarkPre(hist) /\ dur' = MarkPre(dur) /\ epoch' = "unproj" /\ lastAct' = "midswitch"
              /\ didWork' = FALSE /\ pend' = TRUE /\ pj' = NoPj
-             /\ UNCHANGED <<inTurn, wire, sends, resumes, projFor, errs, wipes>>
+             /\ UNCHANGED <<inTurn, wire, sends, resumes, projFor, errs, wipes, drops3, fails>>
 
 \* h2: resume. "skip": lands on r with no projection; "code": projection iff r # spawn model
 Resume == /\ H2 # "off" /\ ~inTurn /\ resumes = 0 /\ resumes' = 1 /\ lastAct' = "resume"
-          /\ pend' = FALSE
           /\ \E r \in MODELS :
                /\ cur' = r
-               /\ IF r = cur THEN UNCHANGED <<hist, epoch, projFor>> /\ didWork' = FALSE /\ pj' = NoPj
+               /\ pend' = (PEND = "impl" /\ pend /\ ~(r # cur /\ H2 = "code"))
+               \* resume is a new process: it loads the stored file (dur), not the old memory
+               /\ IF r = cur THEN /\ hist' = dur /\ dur' = dur /\ UNCHANGED <<epoch, projFor>>
+                                 /\ didWork' = FALSE /\ pj' = NoPj
                   ELSE IF H2 = "skip"
-                       THEN /\ hist' = MarkPre(hist) /\ epoch' = "unproj" /\ didWork' = FALSE
+                       THEN /\ hist' = MarkPre(dur) /\ dur' = hist' /\ epoch' = "unproj" /\ didWork' = FALSE
                             /\ pj' = NoPj /\ UNCHANGED projFor
-                       ELSE /\ hist' = Project(hist, r) /\ epoch' = "proj" /\ didWork' = Foreign(hist, r)
-                            /\ pj' = ProjFacts(hist, r) /\ projFor' = r
-          /\ UNCHANGED <<inTurn, wire, sends, switches, errs, wipes>>
+                       ELSE /\ hist' = Project(dur, r) /\ dur' = hist' /\ epoch' = "proj" /\ didWork' = Foreign(dur, r)
+                            /\ pj' = ProjFacts(dur, r) /\ projFor' = r
+          /\ UNCHANGED <<inTurn, wire, sends, switches, errs, wipes, drops3, fails>>
 
 Next == Begin \/ Send \/ SideSend \/ End \/ Crash \/ Switch \/ MidSwitch \/ Resume
 Spec == Init /\ [][Next]_vars
 
-TypeOK == /\ cur \in MODELS /\ hist \in Seq(Item) /\ Len(hist) <= MaxItems
+TypeOK == /\ cur \in MODELS /\ hist \in Seq(Item) /\ Len(hist) <= MaxItems /\ dur \in Seq(Item)
           /\ epoch \in {"none", "proj", "unproj"} /\ projFor \in MODELS
 
 Sent == lastAct \in {"send", "side"}
@@ -315,6 +361,9 @@ No400 == errs = 0
 Err1 == errs <= 1
 Err2 == errs <= 2
 NoWipe == wipes = 0
+NoDrop3 == drops3 = 0
+Drop1 == drops3 <= 1
+Err3 == errs <= 3
 \* finding 7 corrected: no Claude-minted ciphertext on a Responses send
 NoClaudeCtOnResponses == (Sent /\ cur \notin CLAUDE) => \A i \in DOMAIN wire : Rides(wire[i]) => wire[i].mint \notin CLAUDE
 \* p5 (np-fix-h1-project, RED): an owner-None non-Claude-minted item carries no ciphertext on a Claude send

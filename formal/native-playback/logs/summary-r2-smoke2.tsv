@@ -1,0 +1,4 @@
+FC_h1__NFC_ScopedAny	12	Error: Invariant NFC_ScopedAny is violated.	265/227/4
+FC_q3_strict_impl_h1__No400	0	No error has been found	22626/14148/13
+FC_qa_strict_implI_h1__No400	12	Error: Invariant No400 is violated.	247/181/5
+FC_n_n3_t4pp__N3_NoOwnerlessSig	0	No error has been found	153/132/7
