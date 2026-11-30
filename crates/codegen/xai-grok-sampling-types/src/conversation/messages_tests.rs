@@ -2456,6 +2456,45 @@ fn thinking_run_f1_leading_reasoning_and_golden_g_order() {
     }
 }
 
+fn assistant_text(text: &str, model: &str) -> ConversationItem {
+    ConversationItem::Assistant(AssistantItem {
+        content: text.into(),
+        tool_calls: vec![],
+        model_id: Some(model.into()),
+        model_fingerprint: None,
+        reasoning_effort: None,
+    })
+}
+
+/// f1b (harness-lead re-review of 8bb5947a): consecutive assistants merge
+/// into ONE wire message, so a following Reasoning must lead the whole
+/// message, not the last sub-assistant. Inserting at A2's start sends
+/// [A1 text, thinking, A2 text, tool_use] — thinking after text, the same
+/// stale/prefix_binding_mismatch shape harness-lab#45 flagged (RED at
+/// 8bb5947a).
+#[test]
+fn thinking_run_f1b_merged_assistants_thinking_leads_the_message() {
+    let req = ConversationRequest::from_items(vec![
+        ConversationItem::user("q1"),
+        assistant_text("first part", "claude-opus-9"),
+        assistant_with_tool_call("let me check", "call_f1b", "claude-opus-9"),
+        mk_reasoning("merged-think", Some("sig-merged")),
+        ConversationItem::tool_result("call_f1b", "fn main() {}"),
+        ConversationItem::user("q2"),
+    ])
+    .with_model("claude-sonnet-5");
+    let assistants = replay_assistant_blocks(&replay_json_messages(&req));
+    let turn = thinking_run_by_text(&assistants, "let me check");
+    assert_eq!(
+        block_types(turn),
+        vec!["thinking", "text", "text", "tool_use"],
+        "the forwarded thinking leads the merged assistant message: {turn:?}"
+    );
+    assert_eq!(turn[0]["signature"], "sig-merged");
+    assert_eq!(turn[1]["text"], "first part");
+    assert_eq!(turn[2]["text"], "let me check");
+}
+
 // ============================================================================
 // (c) Trailing-assistant repair — S-014
 // ============================================================================
