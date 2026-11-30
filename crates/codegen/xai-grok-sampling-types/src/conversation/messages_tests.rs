@@ -2288,13 +2288,15 @@ fn thinking_run_t3_claude_to_claude_thinking_forwarded() {
     );
 }
 
-/// t4 (ruling 14; re-read under t4″, øp 08:19 ET). The signed block before a
-/// `model_id: None` assistant resolves skip-None to the next `Some` owner
-/// (the claude-sonnet-5 current turn), so it is forwarded and sits in the
-/// kept run like any other block. The None-stops owner rule (naive t4′,
+/// t4 (ruling 14; re-read under t4″, øp 08:19 ET; renamed per apex r15
+/// addendum 9). NOT "owner-None is forwarded": t4″ suppresses a truly
+/// ownerless signed block (n3). This block is forwarded only because the
+/// skip-None scan crosses the `model_id: None` assistant AND the user turn
+/// to the later claude-sonnet-5 owner (the accepted n5 hole), and it sits in
+/// the kept run like any other block. The None-stops owner rule (naive t4′,
 /// fail-closed on None) goes red here and in n2.
 #[test]
-fn thinking_run_t4_owner_none_forwarded_in_kept_run() {
+fn thinking_run_t4_skip_none_crosses_turn_to_later_owner() {
     let req = ConversationRequest::from_items(vec![
         ConversationItem::user("q0"),
         mk_reasoning("prior-think", Some("sig-prior")),
@@ -2772,6 +2774,130 @@ fn thinking_run_server_block_then_assistant_then_reasoning_keeps_arrival_order()
         "{turn:?}"
     );
     assert_eq!(turn[2]["signature"], "sig-after");
+}
+
+// ----------------------------------------------------------------------------
+// apex #8 re-review @f6ac9658 (harness-lab@601d85c HANDOFF-apex-harness.md,
+// r15 addendum 9): p-A, p-B, t5c. Lifted from apex's scratch tests
+// (apex_a_*, apex_b_*, apex_m1_*), adapted.
+// ----------------------------------------------------------------------------
+
+fn last_assistant_shape(req: &ConversationRequest) -> Vec<String> {
+    let assistants = replay_assistant_blocks(&replay_json_messages(req));
+    let last = assistants.last().expect("an assistant message");
+    last.iter()
+        .map(|b| match b["type"].as_str().unwrap_or("?") {
+            "thinking" => format!("thinking:{}", b["signature"].as_str().unwrap_or("")),
+            "text" => format!("text:{}", b["text"].as_str().unwrap_or("")),
+            t => t.to_string(),
+        })
+        .collect()
+}
+
+/// p-A (apex r15 addendum 9): the neutral render of a Claude-origin turn
+/// under ef9fb87d's block-close storage, [R1, A(None), A(None), R2,
+/// A(claude, tool_use)], replays in ARRIVAL order: T2 stays after both
+/// stand-ins. The 2124b104 hoist sent [T1, T2, stand-in, stand-in,
+/// tool_use], thinking moved ahead of the search blocks (ant lab#47/#48).
+#[test]
+fn thinking_run_pa_neutral_render_keeps_arrival_order() {
+    let slug = "claude-opus-5-5";
+    let req = ConversationRequest::from_items(vec![
+        ConversationItem::user("q1"),
+        mk_reasoning("t1", Some("sig-t1")),
+        ConversationItem::assistant("[stand-in call]"),
+        ConversationItem::assistant("[stand-in result]"),
+        mk_reasoning("t2", Some("sig-t2")),
+        assistant_with_tool_call("", "call_a", slug),
+        ConversationItem::tool_result("call_a", "ok"),
+    ])
+    .with_model(slug);
+    assert_eq!(
+        last_assistant_shape(&req),
+        vec![
+            "thinking:sig-t1",
+            "text:[stand-in call]",
+            "text:[stand-in result]",
+            "thinking:sig-t2",
+            "tool_use"
+        ],
+        "provider-relative (arrival) order"
+    );
+}
+
+fn pb_web_search_btc() -> ConversationItem {
+    ConversationItem::BackendToolCall(BackendToolCallItem {
+        kind: BackendToolKind::WebSearch(rs::WebSearchToolCall {
+            id: "ws_pb".to_string(),
+            status: rs::WebSearchCallStatus::Completed,
+            action: Some(rs::WebSearchToolCallAction::Search(
+                rs::WebSearchActionSearch {
+                    query: Some("pb".to_string()),
+                    queries: None,
+                    sources: Some(vec![]),
+                },
+            )),
+        }),
+    })
+}
+
+fn pb_items(owner: &str) -> Vec<ConversationItem> {
+    vec![
+        ConversationItem::user("q1"),
+        mk_reasoning("r1", Some("sig-r1")),
+        pb_web_search_btc(),
+        ConversationItem::assistant("[stand-in call]"),
+        ConversationItem::assistant("[stand-in result]"),
+        mk_reasoning("r2", Some("sig-r2")),
+        ConversationItem::assistant_with_model("answer", owner),
+        ConversationItem::user("q2"),
+    ]
+}
+
+/// p-B (apex r15 addendum 9, optional pin): a Responses-origin neutral render
+/// keeps a same-response web_search BackendToolCall in place,
+/// [R1, ws, A(None), A(None), R2, A(owner)]. Wherever R2 is kept it lands
+/// after both stand-ins, with no panic (2124b104's debug_assert fired on all
+/// three). On a Claude row with a gpt owner, R2 is suppressed before
+/// placement.
+#[test]
+fn thinking_run_pb_responses_neutral_render_keeps_arrival_order() {
+    let r2_after_stand_ins = |req: &ConversationRequest| {
+        let msgs = replay_assistant_blocks(&replay_json_messages(req));
+        let blocks: Vec<&serde_json::Value> = msgs.iter().flatten().collect();
+        let pos = |pred: &dyn Fn(&serde_json::Value) -> bool| blocks.iter().position(|b| pred(b));
+        let r2 = pos(&|b| b["signature"] == "sig-r2").expect("R2 kept");
+        let stand_in = pos(&|b| b["text"] == "[stand-in result]").expect("stand-in");
+        assert!(r2 > stand_in, "R2 after both stand-ins: {msgs:?}");
+    };
+    for (owner, slug) in [
+        ("gpt-5.5", Some("gpt-5.5")),
+        ("claude-sonnet-5-5", Some("claude-opus-5-5")),
+        ("gpt-5.5", None),
+    ] {
+        let mut req = ConversationRequest::from_items(pb_items(owner));
+        req.model = slug.map(str::to_owned);
+        r2_after_stand_ins(&req);
+    }
+    let suppressed =
+        ConversationRequest::from_items(pb_items("gpt-5.5")).with_model("claude-opus-5-5");
+    assert!(body_sigs(&suppressed).is_empty());
+}
+
+/// t5c (apex r15 addendum 9; kills mutant `slug_is_claude := true`): on a
+/// non-"claude"-named Messages row (sonnet-5-5), a DIFFERENT Claude model's
+/// signed thinking is suppressed: the "both Claude" carve-out needs the slug
+/// itself to classify as Claude.
+#[test]
+fn thinking_run_t5c_alias_row_suppresses_foreign_claude_owner() {
+    let req = ConversationRequest::from_items(vec![
+        ConversationItem::user("q1"),
+        mk_reasoning("opus-think", Some("sig-opus")),
+        ConversationItem::assistant_with_model("opus answer", "claude-opus-5-5"),
+        ConversationItem::user("q2"),
+    ])
+    .with_model("sonnet-5-5");
+    assert!(body_sigs(&req).is_empty());
 }
 
 // ============================================================================
