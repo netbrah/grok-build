@@ -229,7 +229,8 @@ fn test_messages_request_cache_breakpoint_skips_thinking() {
     let req = ConversationRequest::from_items(vec![
         ConversationItem::user("Fix the bug"),
         ConversationItem::Reasoning(reasoning.into()),
-        ConversationItem::assistant("Fixed it."),
+        // t4″: own-slug owner; an ownerless signed block is suppressed.
+        ConversationItem::assistant_with_model("Fixed it.", "messages-compatible-model"),
     ])
     .with_model("messages-compatible-model");
 
@@ -2287,9 +2288,11 @@ fn thinking_run_t3_claude_to_claude_thinking_forwarded() {
     );
 }
 
-/// t4 (ruling 14, pin: already passes at f8d726aa). owner-None signed thinking
-/// before the current-model turn is forwarded unchanged and sits in the kept
-/// run like any other block. Fail-closed suppression of owner-None goes red.
+/// t4 (ruling 14; re-read under t4″, øp 08:19 ET). The signed block before a
+/// `model_id: None` assistant resolves skip-None to the next `Some` owner
+/// (the claude-sonnet-5 current turn), so it is forwarded and sits in the
+/// kept run like any other block. The None-stops owner rule (naive t4′,
+/// fail-closed on None) goes red here and in n2.
 #[test]
 fn thinking_run_t4_owner_none_forwarded_in_kept_run() {
     let req = ConversationRequest::from_items(vec![
@@ -2388,6 +2391,9 @@ fn thinking_run_f1_following_sibling_thinking_leads_its_assistant() {
         mk_reasoning("sibling-think", Some("sig-sibling")),
         ConversationItem::tool_result("call_f1", "fn main() {}"),
         ConversationItem::user("q2"),
+        // t4″: the owner is forward skip-None; a Claude owner after the
+        // turn keeps the block forwarded so this pins placement only.
+        ConversationItem::assistant_with_model("next answer", "claude-sonnet-5"),
     ])
     .with_model("claude-sonnet-5");
     let assistants = replay_assistant_blocks(&replay_json_messages(&req));
@@ -2410,6 +2416,9 @@ fn thinking_run_f1_following_siblings_keep_item_order() {
         mk_reasoning("second-think", Some("sig-second")),
         ConversationItem::tool_result("call_f1", "fn main() {}"),
         ConversationItem::user("q2"),
+        // t4″: the owner is forward skip-None; a Claude owner after the
+        // turn keeps the block forwarded so this pins placement only.
+        ConversationItem::assistant_with_model("next answer", "claude-sonnet-5"),
     ])
     .with_model("claude-sonnet-5");
     let assistants = replay_assistant_blocks(&replay_json_messages(&req));
@@ -2481,6 +2490,9 @@ fn thinking_run_f1b_merged_assistants_thinking_leads_the_message() {
         mk_reasoning("merged-think", Some("sig-merged")),
         ConversationItem::tool_result("call_f1b", "fn main() {}"),
         ConversationItem::user("q2"),
+        // t4″: the owner is forward skip-None; a Claude owner after the
+        // turn keeps the block forwarded so this pins placement only.
+        ConversationItem::assistant_with_model("next answer", "claude-sonnet-5"),
     ])
     .with_model("claude-sonnet-5");
     let assistants = replay_assistant_blocks(&replay_json_messages(&req));
@@ -2493,6 +2505,276 @@ fn thinking_run_f1b_merged_assistants_thinking_leads_the_message() {
     assert_eq!(turn[0]["signature"], "sig-merged");
     assert_eq!(turn[1]["text"], "first part");
     assert_eq!(turn[2]["text"], "let me check");
+}
+
+// ----------------------------------------------------------------------------
+// t4″ (øp 08:19 ET: "adopt t4″: shared skip-None owner helper, drop
+// non-Claude and ownerless signed blocks"; apex r15 addenda 3 and 5) and the
+// #8 slug blocker (apex addendum 5).
+// ----------------------------------------------------------------------------
+
+fn body_sigs(req: &ConversationRequest) -> Vec<String> {
+    replay_json_messages(req)
+        .iter()
+        .flat_map(|m| m["content"].as_array().cloned().unwrap_or_default())
+        .filter(|b| b["type"] == "thinking")
+        .filter_map(|b| b["signature"].as_str().map(str::to_owned))
+        .collect()
+}
+
+fn t4pp_search_tools() -> Vec<ToolSpec> {
+    ["search_tool", "tool_search_tool_regex", "lookup", "read_account"]
+        .into_iter()
+        .map(|name| ToolSpec {
+            name: name.into(),
+            description: Some(format!("{name} description")),
+            parameters: serde_json::json!({"type": "object", "properties": {"query": {"type": "string"}}}),
+            exposure: crate::ToolExposure::default(),
+        })
+        .collect()
+}
+
+fn t4pp_server_call() -> ConversationItem {
+    ConversationItem::Discovery {
+        item: super::tool_search::ToolSearchItem::from_wire(serde_json::json!({
+            "type": "server_tool_use", "id": "srvtoolu_t4", "name": "tool_search_tool_regex",
+            "input": {"query": "lookup account"}
+        }))
+        .unwrap(),
+    }
+}
+
+fn t4pp_server_result() -> ConversationItem {
+    ConversationItem::Discovery {
+        item: super::tool_search::ToolSearchItem::from_wire(serde_json::json!({
+            "type": "tool_search_tool_result", "tool_use_id": "srvtoolu_t4",
+            "content": {"type": "tool_search_tool_search_result", "tool_references": [
+                {"type": "tool_reference", "tool_name": "lookup"}
+            ]}
+        }))
+        .unwrap(),
+    }
+}
+
+/// t5b (apex #8 blocker; harness-lead): a Messages row whose request model id
+/// lacks "claude" keeps its OWN thinking (owner == request slug), open tool
+/// loop included. At 0937e96b the non-Vertex owner was suppressed, so the
+/// open loop sent [text, tool_use]. A foreign owner on the same row is still
+/// suppressed.
+#[test]
+fn thinking_run_t5b_own_slug_thinking_never_suppressed() {
+    let alias = "sonnet-5-5";
+    let req = ConversationRequest::from_items(vec![
+        ConversationItem::user("q1"),
+        mk_reasoning("gpt-think", Some("sig-gpt")),
+        ConversationItem::assistant_with_model("gpt answer", "gpt-5.4"),
+        ConversationItem::user("q2"),
+        mk_reasoning("own-think", Some("sig-own")),
+        assistant_with_tool_call("own answer", "call_t5b", alias),
+        ConversationItem::tool_result("call_t5b", "fn main() {}"),
+    ])
+    .with_model(alias);
+    let assistants = replay_assistant_blocks(&replay_json_messages(&req));
+    let own = thinking_run_by_text(&assistants, "own answer");
+    assert_eq!(
+        block_types(own),
+        vec!["thinking", "text", "tool_use"],
+        "own-slug thinking rides in the open tool loop: {own:?}"
+    );
+    assert_eq!(own[0]["signature"], "sig-own");
+    let gpt = thinking_run_by_text(&assistants, "gpt answer");
+    assert!(
+        gpt.iter().all(|b| b["type"] != "thinking"),
+        "a foreign owner on a non-claude-named row stays suppressed: {gpt:?}"
+    );
+}
+
+/// n1 (apex r15 addendum 3; RED at f8d726aa and at 0937e96b): gpt-owned
+/// signed reasoning behind a neutral `Assistant(None)` render resolves (skip
+/// None) to its gpt owner and is NOT forwarded to a Claude request.
+#[test]
+fn thinking_run_n1_neutral_none_does_not_hide_a_gpt_owner() {
+    let req = ConversationRequest::from_items(vec![
+        ConversationItem::user("q1"),
+        mk_reasoning("g1-think", Some("sig-g1")),
+        ConversationItem::assistant("[neutral render]"),
+        ConversationItem::assistant_with_model("gpt answer", "gpt-5.4"),
+        ConversationItem::user("q2"),
+        mk_reasoning("claude-think", Some("sig-claude")),
+        ConversationItem::assistant_with_model("claude answer", "claude-sonnet-5"),
+    ])
+    .with_model("claude-sonnet-5");
+    assert_eq!(body_sigs(&req), vec!["sig-claude".to_string()]);
+}
+
+/// n2 (pin; kills the naive t4′ mutant, stop-at-None + fail-closed): Claude's
+/// own signed reasoning behind a neutral `Assistant(None)` resolves to its
+/// real Claude owner and IS forwarded.
+#[test]
+fn thinking_run_n2_neutral_none_keeps_claude_thinking() {
+    let req = ConversationRequest::from_items(vec![
+        ConversationItem::user("q1"),
+        mk_reasoning("c1-think", Some("sig-c1")),
+        ConversationItem::assistant("[neutral render]"),
+        ConversationItem::assistant_with_model("c1 answer", "claude-sonnet-5"),
+        ConversationItem::user("q2"),
+    ])
+    .with_model("claude-sonnet-5");
+    let assistants = replay_assistant_blocks(&replay_json_messages(&req));
+    let turn = thinking_run_by_text(&assistants, "c1 answer");
+    assert_eq!(turn[0]["type"], "thinking", "{turn:?}");
+    assert_eq!(turn[0]["signature"], "sig-c1");
+}
+
+/// n3 (RED at 0937e96b; mutant: forward): a trailing signed reasoning with no
+/// `Some` owner after it is not forwarded on a Claude request.
+#[test]
+fn thinking_run_n3_trailing_ownerless_signed_not_forwarded() {
+    let req = ConversationRequest::from_items(vec![
+        ConversationItem::user("q1"),
+        mk_reasoning("a1-think", Some("sig-a1")),
+        ConversationItem::assistant_with_model("a1", "claude-sonnet-5"),
+        ConversationItem::user("q2"),
+        mk_reasoning("trailing-think", Some("sig-trailing")),
+    ])
+    .with_model("claude-sonnet-5");
+    assert_eq!(body_sigs(&req), vec!["sig-a1".to_string()]);
+}
+
+/// n4 (pin, apex r15 addendum 5): EL's two q1 permutations. The ONE helper
+/// resolves R forward (skip None) and projection and the encoder agree:
+/// prev opus / next gpt-5 → stripped and suppressed; prev gpt-5 / next
+/// sonnet-5 → kept (T0) and forwarded. At 0937e96b the two disagreed.
+#[test]
+fn thinking_run_n4_projection_and_encoder_share_the_owner() {
+    use crate::conversation::projection::{
+        Boundary, forward_owner_models, inert_route, project_switch_history,
+    };
+    let target = "claude-sonnet-5";
+    for (prev, next, forwarded) in [("claude-opus-9", "gpt-5", false), ("gpt-5", target, true)] {
+        let items = vec![
+            ConversationItem::user("q1"),
+            assistant_with_tool_call("prev answer", "call_n4", prev),
+            mk_reasoning("n4-think", Some("sig-n4")),
+            ConversationItem::tool_result("call_n4", "ok"),
+            ConversationItem::user("q2"),
+            assistant_text("next answer", next),
+            ConversationItem::user("q3"),
+        ];
+        assert_eq!(
+            forward_owner_models(&items)[2],
+            Some(next),
+            "helper verdict"
+        );
+        let projected = project_switch_history(
+            &items,
+            target,
+            Boundary::Vertex,
+            None,
+            &inert_route(Boundary::Vertex),
+        );
+        let kept = projected.items.iter().any(|i| {
+            matches!(i, ConversationItem::Reasoning(r)
+                if r.encrypted_content.as_deref() == Some("sig-n4"))
+        });
+        let encoded = body_sigs(&ConversationRequest::from_items(items.clone()).with_model(target))
+            .contains(&"sig-n4".to_string());
+        assert_eq!(kept, forwarded, "projection, prev={prev} next={next}");
+        assert_eq!(encoded, forwarded, "encoder, prev={prev} next={next}");
+    }
+}
+
+/// n6 (pin, apex r15 addendum 5; the D2-flush owner leak): a neutral
+/// `Assistant(None)` is buffered, the paired D2 discovery flush closes it,
+/// and R2 follows. R2 resolves to its gpt owner and is suppressed; the stale
+/// buffered owner (None ⇒ forwarded at 0937e96b) no longer exists.
+#[test]
+fn thinking_run_n6_d2_flush_does_not_leak_a_stale_owner() {
+    let req = ConversationRequest::from_items(vec![
+        ConversationItem::user("q1"),
+        ConversationItem::assistant("[neutral render]"),
+        t4pp_server_call(),
+        t4pp_server_result(),
+        mk_reasoning("r2-think", Some("sig-r2")),
+        ConversationItem::assistant_with_model("gpt answer", "gpt-5.4"),
+        ConversationItem::user("q2"),
+    ])
+    .with_tools(t4pp_search_tools())
+    .with_model("claude-sonnet-5");
+    let messages = replay_json_messages(&req);
+    assert!(
+        messages
+            .iter()
+            .any(|m| m["content"].as_array().is_some_and(|c| c
+                .iter()
+                .any(|b| b["type"] == "tool_result" && b["tool_use_id"] == "srvtoolu_t4"))),
+        "the D2 pair flushed: {messages:?}"
+    );
+    assert!(body_sigs(&req).is_empty(), "{messages:?}");
+}
+
+/// f1b flag pin (mutant C): a discovery server_tool_use buffered with NO
+/// assistant, then R — the flag is false, so the block is APPENDED after the
+/// tool_use (Claude's own interleaved stream order), not hoisted.
+#[test]
+fn thinking_run_f1b_no_assistant_buffer_appends() {
+    let req = ConversationRequest::from_items(vec![
+        ConversationItem::user("q1"),
+        t4pp_server_call(),
+        mk_reasoning("between-think", Some("sig-between")),
+        t4pp_server_result(),
+        ConversationItem::assistant_with_model("answer", "claude-sonnet-5"),
+        ConversationItem::user("q2"),
+    ])
+    .with_tools(t4pp_search_tools())
+    .with_model("claude-sonnet-5");
+    let messages = replay_json_messages(&req);
+    let call = messages
+        .iter()
+        .find(|m| {
+            m["role"] == "assistant"
+                && m["content"]
+                    .as_array()
+                    .is_some_and(|c| c.iter().any(|b| b["id"] == "srvtoolu_t4"))
+        })
+        .expect("the call-half message");
+    assert_eq!(
+        block_types(call["content"].as_array().unwrap()),
+        vec!["tool_use", "thinking"],
+        "{messages:?}"
+    );
+}
+
+/// f1b guard (harness-lead, apex r15 addendum 6 @18cf7c9): no producer stores
+/// [server block, A, R] in one buffer (R..., D..., then A), so the hoist must
+/// never move thinking ahead of a server block. Debug builds trip the
+/// encoder's debug_assert on this hand-built shape; release builds keep the
+/// pinned leading-run order [thinking, tool_use, text].
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    should_panic(expected = "f1b hoist with a server block")
+)]
+fn thinking_run_f1b_discovery_then_assistant_then_reasoning_leads() {
+    let req = ConversationRequest::from_items(vec![
+        ConversationItem::user("q1"),
+        t4pp_server_call(),
+        ConversationItem::assistant_with_model("answer", "claude-sonnet-5"),
+        mk_reasoning("after-think", Some("sig-after")),
+        t4pp_server_result(),
+        ConversationItem::assistant_with_model("done", "claude-sonnet-5"),
+        ConversationItem::user("q2"),
+    ])
+    .with_tools(t4pp_search_tools())
+    .with_model("claude-sonnet-5");
+    let assistants = replay_assistant_blocks(&replay_json_messages(&req));
+    let turn = thinking_run_by_text(&assistants, "answer");
+    assert_eq!(
+        block_types(turn),
+        vec!["thinking", "tool_use", "text"],
+        "{turn:?}"
+    );
+    assert_eq!(turn[0]["signature"], "sig-after");
 }
 
 // ============================================================================
@@ -3407,6 +3689,8 @@ fn unknown_scheme_image_fallback_text_is_invalid_label() {
 fn r8_fixture(model_id: Option<&str>, request_model: Option<&str>) -> ConversationRequest {
     let mut req = ConversationRequest::from_items(vec![
         ConversationItem::user("read the file"),
+        // Producer order (apex r15 addendum 5): reasoning before its assistant.
+        reasoning_sibling("rs_1", "thinking text", Some("sig_rt_1")),
         ConversationItem::Assistant(AssistantItem {
             content: "portable answer".into(),
             tool_calls: vec![ToolCall {
@@ -3419,7 +3703,6 @@ fn r8_fixture(model_id: Option<&str>, request_model: Option<&str>) -> Conversati
             model_fingerprint: None,
             reasoning_effort: None,
         }),
-        reasoning_sibling("rs_1", "thinking text", Some("sig_rt_1")),
         ConversationItem::tool_result("rt_1", "file contents"),
     ]);
     req.model = request_model.map(str::to_string);
@@ -3476,16 +3759,19 @@ fn r8_matched_model_thinking_unaffected() {
     assert_eq!(thinking["signature"], "sig_rt_1");
 }
 
-/// Fresh-written: R8 negative arm — `model_id: None` items are untouched by
-/// the identity rule (no identity to compare).
+/// t4″ (øp 08:19 ET; supersedes the r14 owner-None forward): a signed block
+/// whose only following assistant has `model_id: None` has no `Some` owner
+/// (skip-None finds none), so it is suppressed on a Messages request. The
+/// portable text and tool_use stand.
 #[test]
-fn r8_none_model_id_unaffected() {
+fn r8_none_model_id_signed_suppressed() {
     let req = r8_fixture(None, Some("claude-sonnet-5"));
     let blocks = r8_assistant_blocks(&req);
     assert!(
-        blocks.iter().any(|b| b["type"] == "thinking"),
-        "None model_id: signed thinking survives: {blocks:?}"
+        blocks.iter().all(|b| b["type"] != "thinking"),
+        "None model_id, no Some owner: signed thinking is suppressed: {blocks:?}"
     );
+    assert!(blocks.iter().any(|b| b["type"] == "tool_use"), "{blocks:?}");
 }
 
 /// Fresh-written: R8 no-op guard — a None/empty request model makes the whole
@@ -3509,8 +3795,8 @@ fn r8_none_request_model_is_noop() {
 /// The MW-2 D6 fixture (spec D6, revised per gap 7): exercises R1+R2+R3+R7+R8
 /// in one body (R4 is response-side — its own deserialize tests, not this
 /// golden). user(image) → other-Claude assistant + tool_call with
-/// parseable non-object arguments `[]` → signed sibling Reasoning (forwarded)
-/// → compaction carrier (raw sentinel never surfaces) → tool_result → user.
+/// parseable non-object arguments `[]`, preceded by its signed Reasoning
+/// (forwarded: both Claude) → compaction carrier (raw sentinel never surfaces) → tool_result → user.
 /// claude-sonnet-5; effort=None; max_tokens SET.
 fn fixture_g() -> ConversationRequest {
     ConversationRequest {
@@ -3526,6 +3812,10 @@ fn fixture_g() -> ConversationRequest {
                 ],
                 ..Default::default()
             }),
+            // Producer order (apex r15 addendum 5): the reasoning is stored
+            // before its assistant. The A-then-R shape is guarded by
+            // thinking_run_f1b_merged_assistants_thinking_leads_the_message.
+            reasoning_sibling("rs_g1", "weighing how to read it", Some("sig_g1")),
             ConversationItem::Assistant(AssistantItem {
                 content: "let me check".into(),
                 tool_calls: vec![ToolCall {
@@ -3538,7 +3828,6 @@ fn fixture_g() -> ConversationRequest {
                 model_fingerprint: None,
                 reasoning_effort: None,
             }),
-            reasoning_sibling("rs_g1", "weighing how to read it", Some("sig_g1")),
             ConversationItem::BackendToolCall(BackendToolCallItem {
                 kind: BackendToolKind::CodexRawInput(CodexRawInputItem {
                     id: "cmp_g1".to_string(),
