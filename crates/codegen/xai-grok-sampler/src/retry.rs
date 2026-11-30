@@ -585,6 +585,43 @@ mod tests {
         ));
     }
 
+    // np-fix-order-400-retry (apex ruling 15 addendum 8). Verbatim
+    // `response.body` from harness-lab@6eecc97 bk_bucketed_opus55.json.
+    const ORDER_400_OPEN_LOOP_OPUS_BODY: &str = include_str!(
+        "../../xai-grok-sampling-types/testdata/order_400/bk_bucketed_opus55_body.json"
+    );
+
+    #[test]
+    fn order_400_routes_to_model_bound_strip() {
+        let message = xai_grok_sampling_types::user_facing_api_error_message(
+            StatusCode::BAD_REQUEST,
+            ORDER_400_OPEN_LOOP_OPUS_BODY.as_bytes(),
+        );
+        let err = api_err(StatusCode::BAD_REQUEST, &message);
+        assert!(
+            matches!(
+                classify_error(&err, 0, 5, RATE_LIMIT_RETRY_THRESHOLD),
+                RetryDecision::RetryWithModelBoundStateStrip
+            ),
+            "order 400 routes to the persisted model-bound strip, got {:?}",
+            classify_error(&err, 0, 5, RATE_LIMIT_RETRY_THRESHOLD)
+        );
+        assert!(
+            matches!(
+                classify_error(&err, 0, 0, RATE_LIMIT_RETRY_THRESHOLD),
+                RetryDecision::RetryWithModelBoundStateStrip
+            ),
+            "the model-bound arm stays in front of the max_retries == 0 gate"
+        );
+        // `classify_api_400_non_encrypted_is_fatal` is unchanged: a 400 that
+        // names no model-bound family is still Fatal.
+        let unrelated = api_err(StatusCode::BAD_REQUEST, "Invalid model parameter");
+        assert!(matches!(
+            classify_error(&unrelated, 0, 5, RATE_LIMIT_RETRY_THRESHOLD),
+            RetryDecision::Fatal(_)
+        ));
+    }
+
     // XW-ORPHAN-1 (apex-ayl.74): the BRICK path itself, flipped. Both
     // phrasings hit NO classifier family today — class (a) vLLM pydantic
     // dotted-id (LIVE, verbatim fragment sha256:1f591ef070d9) and class (b)

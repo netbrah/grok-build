@@ -349,3 +349,234 @@ async fn rewind_cancels_queued_model_bound_strip() {
         })
         .await;
 }
+
+/// np-fix-order-400-retry (apex ruling 15 addendum 8), o9. The stored
+/// conversation is the family-2 full wipe: every `Reasoning` item is gone,
+/// the discovery pair stays, and the next turn replays the retried response's
+/// reasoning rather than the wiped block. Drives the real sampler so a
+/// classifier or request-local strip mutant cannot pass.
+const ORDER_400_BODY: &str = include_str!(
+    "../../../../xai-grok-sampling-types/testdata/order_400/bk_bucketed_opus55_body.json"
+);
+
+fn order_400_store_items() -> Vec<ConversationItem> {
+    use xai_grok_sampling_types as t;
+    let mut reasoning = t::synthesized_reasoning_item("OLD_ORDER_THINKING");
+    reasoning.encrypted_content = Some("sig-order-400".to_string());
+    let mut assistant = t::AssistantItem {
+        content: "portable answer".into(),
+        tool_calls: Vec::new(),
+        model_id: None,
+        model_fingerprint: None,
+        reasoning_effort: None,
+    };
+    assistant.add_tool_call(t::ToolCall {
+        namespace: None,
+        id: "toolu_order".into(),
+        name: "void_invoice".into(),
+        arguments: "{}".into(),
+    });
+    let discovery = |raw: serde_json::Value| ConversationItem::Discovery {
+        item: t::conversation::tool_search::ToolSearchItem::from_wire(raw)
+            .expect("discovery fixture"),
+    };
+    vec![
+        ConversationItem::user("question for source model"),
+        ConversationItem::Reasoning(reasoning.into()),
+        ConversationItem::Assistant(assistant),
+        ConversationItem::tool_result("toolu_order", "voided"),
+        ConversationItem::user("follow up"),
+        discovery(serde_json::json!({
+            "type": "tool_search_call",
+            "id": "tsc_02005a6c7856d15c016ab6aa70e9208194bc939a9b4707c556",
+            "call_id": "call_AOphypzlL1KKckJugyBS2PYn",
+            "status": "completed",
+            "execution": "client",
+            "arguments": { "query": "crm order management", "limit": 8 }
+        })),
+        discovery(serde_json::json!({
+            "type": "tool_search_output",
+            "id": "tso_01a0d978-6771-7420-8b21-567a1f96b61c",
+            "call_id": "call_AOphypzlL1KKckJugyBS2PYn",
+            "status": "completed",
+            "execution": "client",
+            "tools": [{
+                "type": "namespace",
+                "name": "mcp__ratchet_fixture",
+                "tools": [{ "type": "function", "name": "crm_fixture_tool_00" }]
+            }]
+        })),
+    ]
+}
+
+fn order_400_refusal() -> xai_grok_test_support::ScriptedResponse {
+    xai_grok_test_support::ScriptedResponse::json(
+        400,
+        serde_json::from_str(ORDER_400_BODY).expect("order 400 capture is json"),
+    )
+}
+
+fn order_400_success() -> xai_grok_test_support::ScriptedResponse {
+    let frames = vec![
+        serde_json::json!({"type":"message_start","message":{"id":"msg_order","type":"message","role":"assistant","model":"test","content":[],"stop_reason":null,
+            "usage":{"input_tokens":10,"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":3,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0}}}}),
+        serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}),
+        serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"NEW_TURN_REASONING"}}),
+        serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-new-turn"}}),
+        serde_json::json!({"type":"content_block_stop","index":0}),
+        serde_json::json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":"recovered"}}),
+        serde_json::json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":""}}),
+        serde_json::json!({"type":"content_block_stop","index":1}),
+        serde_json::json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},
+            "usage":{"input_tokens":10,"output_tokens":5,"thinking_tokens":4,"cache_read_input_tokens":3}}),
+        serde_json::json!({"type":"message_stop"}),
+    ];
+    xai_grok_test_support::ScriptedResponse::sse(
+        frames
+            .into_iter()
+            .map(|frame| xai_grok_test_support::SseEvent::data(frame.to_string()))
+            .collect(),
+    )
+}
+
+fn thinking_texts(req: &xai_grok_sampling_types::messages::MessagesRequest) -> Vec<String> {
+    use xai_grok_sampling_types::messages::{ContentBlock, MessageContent};
+    let mut texts = Vec::new();
+    for message in req.messages() {
+        let MessageContent::Blocks(blocks) = &message.content else {
+            continue;
+        };
+        for block in blocks {
+            if let ContentBlock::Thinking { thinking, .. } = block {
+                texts.push(thinking.clone());
+            }
+        }
+    }
+    texts
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
+async fn order_400_strip_persists_once() {
+    let _retry_env = xai_grok_test_support::EnvGuard::unset("GROK_MAX_RETRIES");
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (gateway_tx, _gateway_rx) =
+                tokio::sync::mpsc::unbounded_channel::<xai_acp_lib::AcpClientMessage>();
+            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<PersistenceMsg>();
+            let actor =
+                Arc::new(create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx).await);
+            seed(&actor, order_400_store_items()).await;
+
+            let server = xai_grok_test_support::MockInferenceServer::start()
+                .await
+                .expect("mock inference server");
+            server.enqueue_response("/v1/messages", order_400_refusal());
+            server.enqueue_response("/v1/messages", order_400_success());
+            let config = xai_grok_sampler::SamplerConfig {
+                base_url: server.url(),
+                model: "test".into(),
+                api_key: Some("test-key".into()),
+                api_backend: xai_grok_sampler::ApiBackend::Messages,
+                max_retries: Some(5),
+                max_completion_tokens: Some(4096),
+                ..Default::default()
+            };
+            let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+            let sampler = xai_grok_sampler::SamplerActor::spawn(
+                config.clone(),
+                xai_grok_sampler::RetryPolicy {
+                    max_retries: 5,
+                    ..Default::default()
+                },
+                event_tx,
+            );
+            let rid = RequestId::from("order-400-persist");
+            own_request(&actor, &rid);
+            let request = {
+                let mut items = order_400_store_items();
+                // Discovery stays in the store. The sampler request is the
+                // open tool loop, so the first body carries one signed thinking
+                // block and the strip has something to remove.
+                items.retain(|item| item.discovery().is_none());
+                xai_grok_sampling_types::ConversationRequest {
+                    items,
+                    ..Default::default()
+                }
+            };
+            let collected = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                sampler.submit_and_collect_with_config(rid.clone(), request, config),
+            )
+            .await
+            .expect("order-400 request finished");
+
+            let mut strips = 0usize;
+            let mut saw_terminal = false;
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                while let Ok(event) = event_rx.try_recv() {
+                    if matches!(event, SamplingEvent::ModelBoundStateStripped { .. }) {
+                        strips += 1;
+                        actor.handle_sampling_event(event).await;
+                    } else if matches!(
+                        event,
+                        SamplingEvent::Completed { .. } | SamplingEvent::Failed { .. }
+                    ) {
+                        saw_terminal = true;
+                        actor.handle_sampling_event(event).await;
+                    }
+                }
+                if saw_terminal || tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(strips, 1, "the persisted strip fires once");
+            assert!(
+                collected.result.is_ok(),
+                "the stripped retry succeeds: {:?}",
+                collected.result.as_ref().err()
+            );
+
+            let stripped = actor.chat_state_handle.get_conversation().await;
+            assert!(
+                stripped
+                    .iter()
+                    .all(|item| !matches!(item, ConversationItem::Reasoning(_))),
+                "the stored conversation drops every Reasoning item: {stripped:?}"
+            );
+            assert_eq!(
+                stripped
+                    .iter()
+                    .filter(|item| item.discovery().is_some())
+                    .count(),
+                2,
+                "the discovery pair is kept: {stripped:?}"
+            );
+
+            let (response, _) = collected.result.expect("checked ok");
+            actor
+                .record_response_items(response.items, response.usage.is_some())
+                .await;
+            actor
+                .chat_state_handle
+                .push_user_message(ConversationItem::user("what did you do"));
+            let stored = actor.chat_state_handle.get_conversation().await;
+            let next = xai_grok_sampling_types::build_messages_request(
+                &xai_grok_sampling_types::ConversationRequest::from_items(stored)
+                    .with_model("test"),
+            );
+            let texts = thinking_texts(&next);
+            assert!(
+                texts.iter().all(|text| text != "OLD_ORDER_THINKING"),
+                "the next request must not carry the wiped thinking: {texts:?}"
+            );
+            assert!(
+                texts.iter().any(|text| text == "NEW_TURN_REASONING"),
+                "the next request carries the retried turn's reasoning: {texts:?}"
+            );
+        })
+        .await;
+}
