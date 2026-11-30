@@ -7257,19 +7257,19 @@ mod tests {
         );
     }
 
-    /// M-D14: the switch projector keeps the pair verbatim on every boundary
-    /// (tier D0, Keep). It is NOT a `BackendToolCall`, so the Vertex T3 arm
-    /// cannot reach it, and `DropReason` has no Discovery variant — a discovery
-    /// drop is not even expressible here today. `changed == 0` also pins that no
-    /// backup-gated full-history rewrite is triggered by a pair (chat-state
-    /// `projection_changed_count`).
+    /// M-D14, with the hs-u4 hosted family arm. A same-backend switch keeps the
+    /// Responses pair verbatim: `inert_route` pairs AzStrict and VLLenient with
+    /// Responses. The pair is not a `BackendToolCall`, so the Vertex T3 arm
+    /// cannot reach it. `inert_route(Vertex)` is a Messages backend, and that
+    /// target drops the Responses pair as `ForeignHostedToolSearch`, both
+    /// halves, leaving the other items in order. Native D0–D3 demotion is still
+    /// not a `DropReason`.
     #[test]
     fn switch_projection_keeps_discovery_verbatim_on_every_boundary() {
         let items = history_with_discovery_pair();
         for boundary in [
             crate::conversation::projection::Boundary::AzStrict,
             crate::conversation::projection::Boundary::VLLenient,
-            crate::conversation::projection::Boundary::Vertex,
         ] {
             let projected = crate::conversation::projection::project_switch_history(
                 &items,
@@ -7292,6 +7292,35 @@ mod tests {
             assert_eq!(discovery[0].raw(), &cx3_call(), "{boundary:?}");
             assert_eq!(discovery[1].raw(), &paired_output_raw(), "{boundary:?}");
         }
+
+        let projected = crate::conversation::projection::project_switch_history(
+            &items,
+            "target-row",
+            crate::conversation::projection::Boundary::Vertex,
+            None,
+            &crate::conversation::projection::inert_route(
+                crate::conversation::projection::Boundary::Vertex,
+            ),
+        );
+        assert!(
+            projected
+                .drops
+                .iter()
+                .all(|drop| drop.reason.as_str() == "foreign_hosted_tool_search"),
+            "{:?}",
+            projected.drops
+        );
+        assert_eq!(
+            projected.drops.iter().map(|drop| drop.index).collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+        assert!(
+            projected
+                .items
+                .iter()
+                .all(|item| item.discovery().is_none())
+        );
+        assert_eq!(projected.items.len(), items.len() - 2);
     }
 
     /// M-D15: the ChatCompletions wire has no typed discovery item. The safe stub

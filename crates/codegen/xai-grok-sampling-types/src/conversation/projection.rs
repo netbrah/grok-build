@@ -43,8 +43,8 @@
 //! together with the result co-dropped with it — and
 //! `legacy_search_tool_discovery_round_survives_every_boundary` pins XD-2's KEEP
 //! direction for the live discovery round, the `search_tool` pair surviving every
-//! boundary. XD-6 (idempotence) is also partially pinned. No arm or test in this module reads a `ConversationItem::Discovery` item,
-//! so XD-1 is guarded outside it: a dropped pair reddens `tool_search.rs:6618`, `xai-chat-state/src/actor/tests.rs:5872`. XD-3 is unasserted here: no other test drives a `Discovery` item through this projector, and those two compare `raw()` bytes, never a loaded set. XD-4 has no subject: `project_switch_history` takes `&[ConversationItem]` and returns `ProjectedHistory { items, drops }` (:152-162), so no `tools[]` crosses the seam. XD-5 is pinned for reasoning items only: `projection_tests.rs:364` `xw_proj_id_grammar_canonical` (`reasoning_ids`, :606) and `:481` `xw_proj_no_empty_id_no_foreign_encrypted` (non-`Reasoning` items skipped at :492).
+//! boundary. XD-6 (idempotence) is also partially pinned. The hosted family arm reads a `ConversationItem::Discovery` item and drops a kind that does not belong on the target backend. A same-wire pair stays.
+//! XD-1 survival of that kept pair is still guarded outside this projector: a dropped pair reddens `tool_search.rs:6618`, `xai-chat-state/src/actor/tests.rs:5872`. XD-3 (loaded-set equality) is unasserted here: those tests compare `raw()` bytes, never a loaded set. XD-4 has no subject: `project_switch_history` takes `&[ConversationItem]` and returns `ProjectedHistory { items, drops }` (:152-162), so no `tools[]` crosses the seam. XD-5 is pinned for reasoning items only: `projection_tests.rs:364` `xw_proj_id_grammar_canonical` (`reasoning_ids`, :606) and `:481` `xw_proj_no_empty_id_no_foreign_encrypted` (non-`Reasoning` items skipped at :492).
 //!
 //! Discovery tier decision (xwire-boundary-map.md §4.1): [`discovery_tier`]
 //! decides which of the D0/D1/D2/D3 tiers a discovery record takes on a target
@@ -53,8 +53,12 @@
 //! while the admission gate is item 3's third key ("keyed on `Boundary` plus
 //! `ApiBackend`, and on the TARGET row's admission gate"), not a fourth name for
 //! a family.
-//! The projector arm itself is NOT here: `project_switch_history` (:196) is production code
-//! (`xai-chat-state/src/actor/mutations.rs:309`) with no `Discovery` arm — bead apex-waj.2.
+//! Hosted wire-family drops live in `project_switch_history`. A Responses pair
+//! (`tool_search_call` / `tool_search_output`) leaves on a non-Responses target,
+//! and a Messages pair (`server_tool_use` / `tool_search_tool_result`) leaves on
+//! a non-Messages target. Both halves of a family share that decision, so the
+//! drop is pair-atomic, and each removed item is `ForeignHostedToolSearch`.
+//! The native D0–D3 tier arm is still apex-waj.2: a same-wire pair is kept.
 //!
 //! Dependency note (sdd-71 §9 step 7, the named G3 item): the T1 id grammar
 //! needs SHA-256. `sha2` is a workspace dependency but NOT a direct
@@ -99,8 +103,8 @@ pub enum Boundary {
 /// transition MUST be recorded, never silent."), written for D3, extended to
 /// the existing Vertex arms: a removal must be visible in the projection
 /// result, never a silent skip. One variant per existing Vertex drop arm.
-/// XD-1 SURVIVAL (§4.3) is a different subject — the `Discovery` item's own
-/// presence — and no arm here reads one yet; that arm is bead apex-waj.2.
+/// `ForeignHostedToolSearch` records a hosted pair that does not belong on the
+/// target wire. The native D0–D3 tier arm is still apex-waj.2.
 /// Surfacing this type outside the crate is bead apex-waj.37.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DropReason {
@@ -114,6 +118,13 @@ pub enum DropReason {
     VertexUnpairedToolResult,
     /// Native Gemini parts belong only to their owning GenerateContent model.
     ForeignGeminiCodeExecution,
+    /// A hosted discovery item whose wire family is not the target backend.
+    /// Responses kinds (`tool_search_call`, `tool_search_output`) belong on
+    /// Responses. Messages kinds (`server_tool_use`, `tool_search_tool_result`)
+    /// belong on Messages. Both halves of a pair share a family, so removing
+    /// one family removes the pair. The function call that used the loaded
+    /// tool is not a discovery item and stays, namespace included.
+    ForeignHostedToolSearch,
 }
 
 impl DropReason {
@@ -131,6 +142,7 @@ impl DropReason {
             Self::VertexNonCarrierBackendCall => "vertex_non_carrier_backend_call",
             Self::VertexUnpairedToolResult => "vertex_unpaired_tool_result",
             Self::ForeignGeminiCodeExecution => "foreign_gemini_code_execution",
+            Self::ForeignHostedToolSearch => "foreign_hosted_tool_search",
         }
     }
 }
@@ -180,14 +192,16 @@ pub struct ProjectedHistory {
 ///
 /// `route` (apex-waj.35, SPEC-W2 PA-1) is the target row's route tuple: which API the
 /// switch lands on, which boundary regime that row is, and whether its admission gate
-/// serves native discovery. Its backend gates native Gemini code replay. The four
-/// `DiscoveryTier` arms remain apex-waj.2, and `boundary` deliberately stays a separate
-/// argument rather than folding into `route.boundary`, because it is load-bearing for the
-/// three shipped T1/T3 arms (`discovery_tier` reads the tuple, these arms read the
-/// argument) and re-deriving it here would change three shipped behaviours in one edit.
+/// serves native discovery. Its backend gates native Gemini code replay and the hosted
+/// tool-search family drop. The four `DiscoveryTier` arms remain apex-waj.2, and
+/// `boundary` deliberately stays a separate argument rather than folding into
+/// `route.boundary`, because it is load-bearing for the three shipped T1/T3 arms
+/// (`discovery_tier` reads the tuple, these arms read the argument) and re-deriving it
+/// here would change three shipped behaviours in one edit.
 /// PA-2's fail-closed on a `boundary != route.boundary()` tuple is owed to the same arms:
-/// a demotion is not expressible in this seam yet (`DropReason` has no discovery variant,
-/// so a recorded drop here could not be accounted), and a `debug_assert!` would not satisfy
+/// a native-tier demotion is not expressible in this seam yet (`ForeignHostedToolSearch`
+/// records a hosted family drop, not a D0–D3 demotion, so a recorded native drop here
+/// could not be accounted), and a `debug_assert!` would not satisfy
 /// PA-2 anyway — release builds skip it, which is exactly the hole its text warns about.
 /// Its test, `an_inconsistent_route_tuple_demotes_and_records` (SPEC-W2 §4.1 T-2 / MUT-R2),
 /// therefore belongs with the arms on **apex-waj.2**, together with PA-29's `DropReason`
@@ -286,6 +300,16 @@ pub fn project_switch_history(
                     });
                 }
             }
+            ConversationItem::Discovery { item: discovery } => {
+                if discovery_kind_belongs_on_target(discovery.kind(), &route.backend()) {
+                    projected.push(item.clone());
+                } else {
+                    drops.push(ProjectionDrop {
+                        index: idx,
+                        reason: DropReason::ForeignHostedToolSearch,
+                    });
+                }
+            }
             ConversationItem::BackendToolCall(b)
                 if boundary == Boundary::Vertex && !is_carrier(b) =>
             {
@@ -323,6 +347,24 @@ pub fn project_switch_history(
     }
 }
 
+/// Whether a hosted discovery kind is legal on `backend`.
+///
+/// Responses and Messages each own one pair. Chat and Gemini own neither, so
+/// both families drop there. The two halves of a pair are one family, which
+/// is what makes the drop pair-atomic without a second pass.
+fn discovery_kind_belongs_on_target(
+    kind: super::tool_search::ToolSearchKind,
+    backend: &ApiBackend,
+) -> bool {
+    use super::tool_search::ToolSearchKind;
+    match kind {
+        ToolSearchKind::Call | ToolSearchKind::Output => *backend == ApiBackend::Responses,
+        ToolSearchKind::ServerToolUse | ToolSearchKind::ToolSearchToolResult => {
+            *backend == ApiBackend::Messages
+        }
+    }
+}
+
 /// A route for the tests whose subject is a shipped arm keyed on `boundary` — the T1/T3
 /// reasoning and backend-call arms, and the id-grammar goldens — none of which reads the
 /// tuple yet. What such a fixture owes is only a tuple a real row could produce, with an
@@ -330,9 +372,10 @@ pub fn project_switch_history(
 /// taking an admitted route. Tests that ARE about the ladder build the tuple themselves through
 /// [`TargetRoute::new`].
 ///
-/// The backend pairing is arbitrary on purpose, not a ruled wire fact: no production code reads
-/// [`TargetRoute::backend`] until the apex-waj.2 arms land, so this only has to be a value some row
-/// could have produced. PA-6 rules the opposite direction from what is written here — that
+/// The backend pairing is a fixture choice, not a ruled wire fact. The hosted family arm
+/// reads [`TargetRoute::backend`]: Vertex is paired with Messages here, so a Responses
+/// discovery pair drops on that fixture, and the other two boundaries keep it. PA-6 rules
+/// the opposite direction from what is written here — that
 /// `Messages` x non-`Vertex` stays constructible and total — and does NOT say a `Vertex` boundary
 /// implies a `Messages` backend, so do not read these three arms as an estate claim about which wire
 /// serves which boundary.

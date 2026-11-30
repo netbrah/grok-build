@@ -763,8 +763,9 @@ pub(super) fn conversation_item_to_input_items(item: &ConversationItem) -> Vec<r
         // The placeholder is the bounded `text_summary()` (§6.7), so a dialect that
         // deliberately splices nothing (the Xai row class — no wire evidence) still
         // tells the model that tools were loaded instead of losing the turn. On a
-        // splicing dialect this exact slot is replaced by `raw()` before the request
-        // leaves, so the placeholder never reaches a row that accepts the real item.
+        // splicing dialect a Responses call or output replaces this slot with
+        // `responses_replay_value()`. Messages kinds, and every other dialect,
+        // leave the placeholder in place.
         ConversationItem::Discovery { item } => vec![rs::InputItem::EasyMessage(
             rs::EasyInputMessage {
                 r#type: rs::MessageType::Message,
