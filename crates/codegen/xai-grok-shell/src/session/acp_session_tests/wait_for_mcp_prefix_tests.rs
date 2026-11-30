@@ -811,6 +811,8 @@ async fn native_candidates_wait_for_final_mcp_prefix_snapshot() {
         let expected: Vec<_> = a.turn_base_tool_specs(&prepared.for_backend(&row.api_backend).builtin_defs).into_iter().chain(
             ["linear__early", "linear__final"].map(|name| xai_grok_sampling_types::ToolSpec {
                 name: name.into(), description: Some("Final-prefix MCP fixture".into()), parameters: schema.clone(), exposure: xai_grok_sampling_types::ToolExposure::Deferred,
+            
+                namespace: None,
             })
         ).collect();
         assert_eq!(serde_json::to_value(&tools).unwrap(), serde_json::to_value(&expected).unwrap(), "U3 post-wait candidates must include the final registered qualified schema");

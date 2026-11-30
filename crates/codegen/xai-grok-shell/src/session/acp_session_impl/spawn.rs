@@ -151,6 +151,11 @@ pub(crate) fn chat_state_sampling_config(
         server_tools: sampling_config.server_tools.clone(),
         mcp_servers: sampling_config.mcp_servers.clone(),
         mcp_toolset_server: sampling_config.mcp_toolset_server.clone(),
+        responses_dialect: Some(
+            xai_grok_sampling_types::ResponsesReplayDialect::for_model_family(
+                sampling_config.model_family.as_deref(),
+            ),
+        ),
     }
 }
 /// Prefer the model-resolved config; the separate argument remains for legacy spawn call sites.
@@ -3317,6 +3322,8 @@ mod boot_search_admission_tests {
             description: Some("a tool".to_owned()),
             parameters: serde_json::json!({ "type": "object" }),
             exposure: xai_grok_sampling_types::ToolExposure::default(),
+        
+            namespace: None,
         }]
     }
 

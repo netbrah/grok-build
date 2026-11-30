@@ -619,6 +619,13 @@ impl ModelsManager {
             .unwrap_or_default()
     }
 
+    /// Catalog `model_family` for `model_id`. A missing row is `None`.
+    /// The slug is never consulted.
+    pub(crate) fn model_family(&self, model_id: &str) -> Option<String> {
+        self.with_catalog_entry(model_id, |e| e.info().model_family.clone())
+            .flatten()
+    }
+
     /// The operator's `deferred_tools` list for `model_id`'s catalog row
     /// (apex-waj.86) — the tool NAMES to withhold (`defer_loading`) on the
     /// admitted route, resolved from the comma-separated `[model.<id>]` value

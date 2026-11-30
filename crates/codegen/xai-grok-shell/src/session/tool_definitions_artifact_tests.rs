@@ -16,6 +16,7 @@ fn spec(name: &str, description: &str) -> ToolSpec {
         description: Some(description.to_owned()),
         parameters: json!({"type": "object", "properties": {}}),
         exposure: Default::default(),
+        namespace: None,
     }
 }
 
