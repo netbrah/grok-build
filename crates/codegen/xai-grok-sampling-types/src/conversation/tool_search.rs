@@ -6712,7 +6712,7 @@ mod tests {
     //            invariant matters, not because a mutant backs it (W21R1-04).
     //   ST-M-D12 (49) the cross-provider fallback renders the pair → `codex_cross_provider_fallback_omits_discovery_state`
     //   ST-M-D13 (24) the dangling-repair walk stops at a pair → `repair_dangling_tool_calls_is_transparent_to_a_discovery_pair`
-    //   ST-M-D14 (28) switch projection drops the pair         → `switch_projection_keeps_discovery_verbatim_on_every_boundary`
+    //   ST-M-D14 (28) switch projection drops the pair         → `switch_projection_keeps_the_responses_pair_and_drops_it_on_a_messages_target`
     //   ST-M-D15 (21) the ChatCompletions stub clears the reasoning fold → `chat_completions_projection_renders_a_stub_and_keeps_the_reasoning_fold`
     //   ST-M-D16 (22) the Messages wire emits a typed block    → `messages_wire_renders_one_bounded_text_block_per_discovery_item`
     //   ST-M-D17 (05) the pair-snap split test inverted        → `snap_index_over_discovery_pairs_never_splits_a_group`
@@ -7265,7 +7265,7 @@ mod tests {
     /// halves, leaving the other items in order. Native D0–D3 demotion is still
     /// not a `DropReason`.
     #[test]
-    fn switch_projection_keeps_discovery_verbatim_on_every_boundary() {
+    fn switch_projection_keeps_the_responses_pair_and_drops_it_on_a_messages_target() {
         let items = history_with_discovery_pair();
         for boundary in [
             crate::conversation::projection::Boundary::AzStrict,
