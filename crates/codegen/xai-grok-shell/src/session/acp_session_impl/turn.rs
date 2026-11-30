@@ -3008,9 +3008,6 @@ impl SessionActor {
                 let supports_search_tool = sampling_config
                     .as_ref()
                     .is_some_and(|cfg| cfg.supports_search_tool);
-                let provably_non_xai = sampling_config
-                    .as_ref()
-                    .is_some_and(|cfg| cfg.provably_non_xai);
                 let has_searchable_tools = xai_grok_sampling_types::SearchAdmission::for_row(
                     supports_search_tool,
                     effective_tools.specs(),
@@ -3019,9 +3016,7 @@ impl SessionActor {
                 let requirement = super::switch_projection::select_native_history(
                     backend,
                     supports_search_tool,
-                    has_searchable_tools,
-                    provably_non_xai,
-                );
+                    has_searchable_tools);
                 stored_native_requirement = Some(requirement);
                 requirement
             };

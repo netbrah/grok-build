@@ -6934,12 +6934,10 @@ fn uk0d_no_surface_history_uses_summary_only_replay() {
             Some(SearchAdmission {
                 supports_search_tool: false,
                 has_searchable_tools: false,
-                provably_non_xai: true,
             }),
             Some(SearchAdmission {
                 supports_search_tool: true,
                 has_searchable_tools: false,
-                provably_non_xai: true,
             }),
         ] {
             let mut request = uk0d_request(history.clone(), Vec::new());
@@ -7029,12 +7027,10 @@ fn uk0d_tool_bearing_requests_preserve_deferred_contract() {
     let admitted = Some(SearchAdmission {
         supports_search_tool: true,
         has_searchable_tools: true,
-        provably_non_xai: true,
     });
     let unadmitted = Some(SearchAdmission {
         supports_search_tool: false,
         has_searchable_tools: true,
-        provably_non_xai: true,
     });
     let mut withheld_z = d2_tool("base_z");
     withheld_z.exposure = ToolExposure::Deferred;
@@ -7287,7 +7283,6 @@ fn k2_messages_fixture(call: serde_json::Value, result: serde_json::Value) -> K2
         search_admission: Some(crate::SearchAdmission {
             supports_search_tool: true,
             has_searchable_tools: true,
-            provably_non_xai: true,
         }),
         ..Default::default()
     };

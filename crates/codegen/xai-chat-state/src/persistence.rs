@@ -620,7 +620,6 @@ pub mod native {
             let admission = xai_grok_sampling_types::SearchAdmission {
                 supports_search_tool: metadata.original_admission.supports_search_tool,
                 has_searchable_tools: metadata.original_admission.has_searchable_tools,
-                provably_non_xai: metadata.original_admission.provably_non_xai,
             };
             let domain = metadata.target.domain();
             let route = TargetRoute::new(
@@ -970,7 +969,6 @@ pub mod native {
             original_admission: NativeProjectionAdmission {
                 supports_search_tool: context.capture().original_admission.supports_search_tool,
                 has_searchable_tools: context.capture().original_admission.has_searchable_tools,
-                provably_non_xai: context.capture().original_admission.provably_non_xai,
             },
             target: NativeProjectionDomain::from(&context.capture().target),
             versions: NativeProjectionVersions {

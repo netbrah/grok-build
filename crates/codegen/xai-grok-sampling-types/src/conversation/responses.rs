@@ -1164,9 +1164,6 @@ pub struct SearchAdmission {
     /// omitted and the donor still emits a declaration then
     /// (`core/src/tools/handlers/tool_search_spec.rs:48-49` renders "None currently enabled.").
     pub has_searchable_tools: bool,
-    /// Copied from the row. False unless `ModelInfo::provably_non_xai` is true.
-    /// `admitted` folds this in so a missing or xAI row never declares tool search.
-    pub provably_non_xai: bool,
 }
 
 impl SearchAdmission {
@@ -1195,9 +1192,6 @@ impl SearchAdmission {
         Self {
             supports_search_tool,
             has_searchable_tools: has_searchable_tools(declared_tools),
-            // Callers that know the row overwrite this. `for_row` itself is the
-            // surface half; the production writer sets the capability bit.
-            provably_non_xai: true,
         }
     }
 
@@ -1207,22 +1201,7 @@ impl SearchAdmission {
     /// The fold is symmetric, so it cannot reveal a swapped pair — only the named fields can, which
     /// is why the tests that build the tuple read the fields back.
     pub fn admitted(self) -> bool {
-        self.supports_search_tool && self.has_searchable_tools && self.provably_non_xai
-    }
-
-    /// True when an encoded Responses `tools[]` entry would send client-executed
-    /// tool search, or `defer_loading`, on a row that is not provably non-xAI.
-    pub fn client_search_blocked(entries: &[serde_json::Value], provably_non_xai: bool) -> bool {
-        if provably_non_xai {
-            return false;
-        }
-        entries.iter().any(|entry| {
-            let kind = entry.get("type").and_then(|value| value.as_str());
-            let execution = entry.get("execution").and_then(|value| value.as_str());
-            let client_search = kind == Some("tool_search") && execution == Some("client");
-            let deferred = entry.get("defer_loading").and_then(|value| value.as_bool()) == Some(true);
-            client_search || deferred
-        })
+        self.supports_search_tool && self.has_searchable_tools
     }
 }
 

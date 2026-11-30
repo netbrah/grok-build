@@ -730,7 +730,6 @@ mod tests {
                 original_admission: crate::SearchAdmission {
                     supports_search_tool: false,
                     has_searchable_tools: false,
-                    provably_non_xai: true,
                 },
                 versions: NativeHistoryVersions {
                     schema: 2,

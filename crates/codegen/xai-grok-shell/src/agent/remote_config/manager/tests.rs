@@ -2497,7 +2497,6 @@ fn make_entry_config_with_id(
         multi_agent_v2: None,
         id: id.map(|s| s.to_owned()),
         model_family: None,
-        xai_upstream: None,
         strict_responses_input: false,
         normalize_content_types: false,
         model: model.to_owned(),

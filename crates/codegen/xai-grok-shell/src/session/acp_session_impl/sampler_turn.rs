@@ -503,9 +503,7 @@ impl SessionActor {
         let selected = super::switch_projection::select_native_history(
             backend.clone(),
             admission.is_some_and(|value| value.supports_search_tool),
-            admission.is_some_and(|value| value.has_searchable_tools),
-            admission.is_some_and(|value| value.provably_non_xai),
-        );
+            admission.is_some_and(|value| value.has_searchable_tools));
         if selected
             == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected
         {
@@ -1228,7 +1226,6 @@ impl SessionActor {
                     // is not a catalog row (the un-admitted route), and it stays a derivation rather
                     // than a literal if a row is ever keyed on an empty model.
                     supports_search_tool: self.models_manager.model_supports_search_tool(""),
-                    provably_non_xai: true,
                     server_tools: None,
                     mcp_servers: None,
                     mcp_toolset_server: None,

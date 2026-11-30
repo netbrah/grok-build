@@ -670,7 +670,6 @@ mod tests {
             multi_agent_v2: None,
             model: Some("m".into()),
             model_family: None,
-            xai_upstream: None,
             strict_responses_input: false,
             base_url: Some("https://example.com".into()),
             mtls_cert_dir: Some("/run/model-identity".into()),

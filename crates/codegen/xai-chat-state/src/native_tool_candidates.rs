@@ -422,7 +422,6 @@ mod tests {
             let config = SamplingConfig {
                 api_backend,
                 supports_search_tool,
-                provably_non_xai: true,
                 base_url: "https://row.invalid/v1".into(),
                 mtls_cert_dir: None,
                 model: "candidate-test".into(),

@@ -224,25 +224,20 @@ tokio::task_local! {
 }
 
 /// Row decision for native history. `Selected` only for Messages with the
-/// catalog search flag, a non-empty declared tool surface, and a row that is
-/// provably non-xAI. Every other row is `Inactive`.
-/// `HISTORY_S3_TEST_REQUIREMENT`, when set, still wins.
+/// catalog search flag and a non-empty declared tool surface. Every other
+/// row is `Inactive`. `HISTORY_S3_TEST_REQUIREMENT`, when set, still wins.
 pub(crate) fn select_native_history(
     backend: xai_grok_sampling_types::ApiBackend,
     supports_search_tool: bool,
     has_searchable_tools: bool,
-    provably_non_xai: bool,
 ) -> NativeHistoryRequirement {
     #[cfg(test)]
     if let Ok(requirement) = HISTORY_S3_TEST_REQUIREMENT.try_with(|requirement| *requirement) {
         return requirement;
     }
-    // Selected requires the row to be provably non-xAI. The predicate is
-    // ModelInfo::provably_non_xai, never a bare URL check at this call.
     if backend == xai_grok_sampling_types::ApiBackend::Messages
         && supports_search_tool
         && has_searchable_tools
-        && provably_non_xai
     {
         NativeHistoryRequirement::Selected
     } else {
@@ -275,9 +270,7 @@ impl SessionActor {
         select_native_history(
             config.api_backend,
             config.supports_search_tool,
-            has_searchable_tools,
-            config.provably_non_xai,
-        )
+            has_searchable_tools)
     }
 }
 
