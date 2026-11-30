@@ -36,6 +36,63 @@ for (const mut of ['server_with_params', 'drop_defer_loading', 'double_declarati
   test(`u2 mutant ${mut} is caught`, () => assert.ok(u2Props(mut).some((p) => holds(p).failed)));
 }
 
+// ---- u2 / F2: MCP namespaces, bridge withheld, no double exposure ---------------
+// harness-lab PR #59 brief hs-f2-mcp-deferred.md: gate :16-21, wire shape :39-43, bridge
+// :46-49, declaration :50-52, mutants M1-M5 :85-89.
+const mcpCount = (mcp) => mcp.reduce((n, s) => n + s.tools.length, 0);
+const f2Violations = (ts, hs, mcp, dialect, mut) => {
+  const s = M.body(M.encodeTools('server', ts, hs, mut, { mcp, dialect }));
+  const c = M.body(M.encodeTools('client', ts, hs, mut, { mcp, dialect }));
+  const deferred = ts.filter((t) => t.deferred).map((t) => t.name);
+  return [...C.checkDeclaration(s, 'server'), ...C.checkDeferLoading(s, deferred), ...C.checkServerVsClient(s, c, { dialect }),
+    ...C.checkNoDoubleExposure(s, { dialect })];
+};
+const f2Contracts = (mut, rule) => fc.property(A.tools, A.hosted, A.mcp, A.dialect, (ts, hs, mcp, dialect) =>
+  !f2Violations(ts, hs, mcp, dialect, mut).some((x) => !rule || x.rule === rule));
+// every row F2 does not change (non-Codex dialect, or no MCP member) is the pre-F2 Server body, byte for byte (:25-31, :49)
+const f2Identity = (mut) => fc.property(A.tools, A.hosted, A.mcp, A.dialect, (ts, hs, mcp, dialect) =>
+  (dialect === 'codex' && mcpCount(mcp) > 0)
+  || JSON.stringify(M.encodeTools('server', ts, hs, mut, { mcp, dialect })) === JSON.stringify(M.encodeServerPreF2(ts, hs, mcp)));
+// nothing deferred anywhere (no deferred builtin, no emitted member): no declaration, Off body
+const f2ZeroDeferred = (mut) => fc.property(A.tools, A.hosted, A.mcp, A.dialect, (ts, hs, mcp, dialect) => {
+  if (ts.some((t) => t.deferred) || (dialect === 'codex' && mcpCount(mcp) > 0)) return true;
+  const s = M.encodeTools('server', ts, hs, mut, { mcp, dialect });
+  return JSON.stringify(s) === JSON.stringify(M.encodeTools('off', ts, hs, 'none', { mcp, dialect })) && C.checkDeclaration(M.body(s), 'server').length === 0;
+});
+// only deferred namespace members (no deferred builtin): still exactly one bare declaration (members count, :51)
+const f2MembersCount = (mut) => fc.property(A.tools, A.hosted, A.mcp, (ts, hs, mcp) => {
+  if (mcpCount(mcp) === 0) return true;
+  const plain = ts.map((t) => ({ ...t, deferred: false }));
+  const s = M.encodeTools('server', plain, hs, mut, { mcp, dialect: 'codex' });
+  return s.filter((t) => t.type === 'tool_search').length === 1 && C.deferredToolCount(s) === mcpCount(mcp);
+});
+test('u2/F2: the generators cover Codex rows with and without MCP members, non-Codex rows with members, and member-only deferral', () => {
+  const seen = new Set(fc.sample(fc.tuple(A.tools, A.mcp, A.dialect), { numRuns: RUNS, seed: 42 })
+    .map(([ts, mcp, d]) => `${d === 'codex' ? 'codex' : 'other'}/${mcpCount(mcp) > 0}/${ts.some((t) => t.deferred)}`));
+  for (const k of ['codex/true/true', 'codex/true/false', 'codex/false/true', 'codex/false/false', 'other/true/true', 'other/true/false'])
+    assert.ok(seen.has(k), `generator never produced ${k}`);
+});
+test('u2/F2: namespaces with deferred members, bridge withheld on Codex rows, no double exposure, other rows unchanged', () => {
+  for (const p of [f2Contracts('none'), f2Identity('none'), f2ZeroDeferred('none'), f2MembersCount('none')]) assert.equal(holds(p).failed, false);
+});
+// each F2 mutant is caught, by the rule named (or by the byte-identity property for gate mutants)
+for (const [mut, rule] of [
+  ['bridge_left_in', 'U2.NoDoubleExposure'], // M1
+  ['defer_on_namespace', 'U2.NoDoubleExposure.NamespaceDefer'], // M3
+  ['member_also_top_level', 'U2.NoDoubleExposure'],
+  ['members_not_counted', 'U2.ExactlyOneDeclaration'],
+  ['gate_too_wide', null], // M4
+  ['gate_too_wide', 'U2.OnlyDeclarationDiffers'], // M4 via the pair: F2 delta on an ineligible row
+  ['bridge_withheld_everywhere', null], // M2
+]) {
+  test(`u2/F2 mutant ${mut} is caught${rule ? ` by ${rule}` : ' by byte identity'}`, () => {
+    const p = rule ? f2Contracts(mut, rule) : f2Identity(mut);
+    assert.ok(holds(p).failed);
+  });
+}
+test('u2/F2 mutant bridge_left_in on a Codex row is also caught by U2.NoDoubleExposure.BridgeWithheld', () =>
+  assert.ok(holds(f2Contracts('bridge_left_in', 'U2.NoDoubleExposure.BridgeWithheld')).failed));
+
 // ---- u3 --------------------------------------------------------------------
 function runU3(shapes, mut, opts = {}) {
   const hist = [];
