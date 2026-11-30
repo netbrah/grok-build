@@ -76,7 +76,8 @@ pub fn parse_mcp_tool_name(name: &str) -> Option<(String, String)> {
 
 /// Qualify `server` + raw MCP `tool` for the session catalog.
 ///
-/// Segments are nonempty `[A-Za-z0-9_-]+` ([`xai_tool_protocol::ToolId`] charset).
+/// Segments are nonempty `[A-Za-z0-9_-]+` ([`xai_tool_protocol::ToolId`] charset)
+/// and must not themselves contain the `__` delimiter.
 /// The server prefixes the catalog key and must start with a letter or underscore.
 /// The raw tool segment may start with a digit (`auth__2fa_enable`).
 /// The concatenated key may exceed the 64-char provider function-name limit.
@@ -86,7 +87,20 @@ pub fn qualify_mcp_tool_name(server: &str, tool: &str) -> Result<String, McpTool
             name: server.to_owned(),
         });
     }
+    // Catalog keys are `server__tool`. A segment that itself contains `__`
+    // would make `member_wire_name`'s first-delimiter split ambiguous
+    // (`responses.rs`), so reject at registration (hs-f2 name rule (a)).
+    if server.contains(MCP_TOOL_NAME_DELIMITER) {
+        return Err(McpToolAdmissionError::InvalidServerName {
+            name: server.to_owned(),
+        });
+    }
     if !is_mcp_name_segment(tool) {
+        return Err(McpToolAdmissionError::InvalidToolName {
+            name: tool.to_owned(),
+        });
+    }
+    if tool.contains(MCP_TOOL_NAME_DELIMITER) {
         return Err(McpToolAdmissionError::InvalidToolName {
             name: tool.to_owned(),
         });

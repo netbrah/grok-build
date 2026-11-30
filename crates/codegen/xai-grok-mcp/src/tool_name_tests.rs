@@ -90,6 +90,21 @@ fn qualify_rejects_provider_invalid_segments_not_qualified_length() {
 }
 
 #[test]
+fn qualify_rejects_delimiter_in_server_or_tool_segment() {
+    // A server named `foo__bar` would otherwise become the catalog key
+    // `foo__bar__baz`, and `member_wire_name` would take `bar__baz`.
+    assert!(matches!(
+        qualify_mcp_tool_name("foo__bar", "baz"),
+        Err(McpToolAdmissionError::InvalidServerName { name }) if name == "foo__bar"
+    ));
+    assert!(matches!(
+        qualify_mcp_tool_name("foo", "bar__baz"),
+        Err(McpToolAdmissionError::InvalidToolName { name }) if name == "bar__baz"
+    ));
+    assert_eq!(qualify_mcp_tool_name("foo", "bar").as_deref(), Ok("foo__bar"));
+}
+
+#[test]
 fn qualify_admits_digit_leading_tool_when_qualified_key_is_valid() {
     assert!(parse_mcp_qualified_name("auth__2fa_enable").is_some());
     assert!(xai_tool_protocol::ToolId::new("auth__2fa_enable").is_ok());
