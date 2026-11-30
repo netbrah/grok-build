@@ -1,29 +1,30 @@
 # Gemini native backend and code execution
 
-A Gemini user runs provider-hosted Python, follows up using the executed result, then switches the same conversation to Opus without leaking Gemini code/signature parts.
+A proxy Gemini user runs hosted Python, follows up using its result and switches the same conversation to the profile's Messages target without leaking native code/signature parts.
 
 ## Sub-features
 
-- `gemini-native`: the URL is the native `/v1beta/models/MODEL:streamGenerateContent` route.
-- `gemini-code`: `codeExecution` is declared and the provider returns actual executable code/result parts.
-- `gemini-replay`: IDs, signatures and ordered code parts are equal on the second native request.
-- `gemini-opus`: the third turn answers correctly on Messages with no foreign Gemini fields.
+- `gemini-native`: native URL-based model routing.
+- `gemini-code`: declaration plus successful provider code/result parts.
+- `gemini-replay`: ordered code parts, IDs and signatures survive the second user turn exactly.
+- `gemini-switch`: the third turn answers correctly without foreign native fields.
 
 ## How to get to it (user POV)
 
-Select `gemini-3.8-flash` with `-m` or the ACP session model. Ask for native Python computation, ask a follow-up, then choose `claude-opus-5.5` through ACP `session/set_model`.
+Choose `$GEMINI_MODEL`, ask for native Python, follow up, then select `$SWITCH_TO_MODEL` through ACP `session/set_model`.
 
 ## Driving it with verify-grok
 
-Preconditions: fresh default run, source Gemini row is `generate_content` with `server_tools = "code_execution"`, doctor PASS. The bundled refprobe may be present but must not be used for this computation.
+Preconditions: proxy profile, configured native backend/code execution, fresh run and doctor PASS. The inert refprobe may exist but must not do the computation.
 
-- **Run all three turns.** Execute `python3 -B "$VERIFY" acp --run "$RUN" --journey gemini-code --max-posts 8 --timeout 180`. It computes the prime sum below 10000 (5736396), follows with +17 (5736413), then asks Opus to recall 5736413.
-- **Prove.** Execute `python3 -B "$VERIFY" evidence --run "$RUN" --check gemini-code`. Require actual native execution output, exact code-part replay including IDs/signatures, correct answers, first-attempt completed 200 streams and no `executableCode`, `codeExecutionResult` or `thoughtSignature` on Opus.
-- **Teardown.** Run cleanup, then the same offline evidence command. PASS must survive removal of the temporary home.
+- **Launch.** Use `python3 -B "$VERIFY" init --profile "$PROFILE" --name "$NAME" --fixture refprobe` and doctor.
+- **Three turns.** Run `python3 -B "$VERIFY" acp --run "$RUN" --journey gemini-code --model "$GEMINI_MODEL" --to-model "$SWITCH_TO_MODEL" --max-posts 8 --timeout 180`. Expected arithmetic is 5736396, then 5736413, then recalled 5736413.
+- **Prove/retain.** Run `python3 -B "$VERIFY" evidence --run "$RUN" --check gemini-code`, cleanup, then recheck. Require successful execution outcomes, exact actual-turn replay, complete 200 streams, answers and no foreign code/signature keys on the switched wire.
+- **First-party template.** Unsupported: its two test-key providers and upstream row set do not include this native backend. Do not substitute OpenAI code execution, normal xAI sessions or a hand-built request and call that Gemini proof.
 
 ## Gotchas
 
-- Gemini does not carry the model in `body.model`; use the captured URL-derived model and primary index.
-- A `session_title`-only native call is auxiliary even when it uses the same Gemini URL. Its missing code declaration is not a failed user turn.
-- The original three-turn commands ran in `.scratch/gemini-code-exec/live_proof.py`, documented in `GEMINI-CODE-EXEC-r1.md`. The generated skill's fresh installed-binary proof is recorded in `PROOF.md`.
-- Other Gemini rows, inherited-child execution, 1M-filled context capacity, TUI rendering and first-party direct routing are not inferred from this one row.
+- Gemini's model is in the URL, not `body.model`; title-only calls share that URL but are not user turns.
+- The full three-turn path needs the proxy budget, not the template's two-POST cap.
+- Original commands/receipt locations are owned by the proxy profile; `PROOF.md` separates fresh versus inherited checks.
+- Correct arithmetic/wire replay does not certify model narrative accuracy, inherited children, every row, TUI or filled-context capacity.

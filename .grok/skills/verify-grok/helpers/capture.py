@@ -17,6 +17,10 @@ MAX_BYTES = 32_000_000
 HOP_HEADERS = {"host", "connection", "content-length", "transfer-encoding", "accept-encoding", "proxy-connection"}
 
 
+def origin_prefix(origin):
+    return "/verify-grok-route/" + hashlib.sha256(origin.encode()).hexdigest()[:12]
+
+
 def request_model(path, body):
     route = urlsplit(path).path
     if "/models/" in route and route.rsplit(":", 1)[-1] in ("generateContent", "streamGenerateContent"):
@@ -30,13 +34,15 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class Capture:
-    def __init__(self, directory, routes, proxy, ca, max_posts=12, timeout=120):
+    def __init__(self, directory, routes, catalogue_origin, ca, max_posts=12, timeout=120):
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, mode=0o700, exist_ok=True)
         if any(self.directory.iterdir()):
             raise ValueError("capture directory is not empty; refusing to overwrite evidence")
         self.routes = routes
-        self.proxy = safe_base(proxy)
+        self.catalogue_origin = safe_base(catalogue_origin)
+        origins = {self.catalogue_origin, *[route["origin"] for route in routes.values()]}
+        self.origin_paths = {origin_prefix(origin): origin for origin in origins}
         self.redactor = Redactor()
         self.max_posts = max_posts
         self.timeout = timeout
@@ -87,14 +93,23 @@ class Capture:
                     if len(decoded) > MAX_BYTES:
                         raise ValueError("decoded request exceeds capture limit")
                     body = json.loads(decoded) if decoded else None
-                    model = request_model(self.path, body)
-                    path = urlsplit(self.path)
+                    upstream_path = self.path
+                    origin = capture.catalogue_origin
+                    for local_prefix, target in capture.origin_paths.items():
+                        if upstream_path.startswith(local_prefix + "/"):
+                            upstream_path = upstream_path[len(local_prefix):]
+                            origin = target
+                            break
+                    if upstream_path.startswith("/verify-grok-route/"):
+                        raise ValueError("unknown local origin route")
+                    model = request_model(upstream_path, body)
+                    path = urlsplit(upstream_path)
                     if any(name.lower() in ("key", "api_key", "access_token") for name, _ in urllib.parse.parse_qsl(path.query)):
                         raise ValueError("credential query parameters are not captured")
                     headers = {name: value for name, value in self.headers.items() if name.lower() not in HOP_HEADERS}
                     request_id = self.headers.get("x-grok-req-id", "")
-                    doc = {"sequence": sequence, "method": self.command, "path": self.path,
-                           "model": model, "header_names": sorted(self.headers.keys()),
+                    doc = {"sequence": sequence, "method": self.command, "path": upstream_path,
+                           "local_path": self.path, "target_origin": origin, "model": model, "header_names": sorted(self.headers.keys()),
                            "request_id": request_id, "body": body,
                            "wire_body_sha256": hashlib.sha256(raw).hexdigest(),
                            "wire_body_bytes": len(raw), "content_encoding": self.headers.get("Content-Encoding")}
@@ -107,7 +122,7 @@ class Capture:
                     if self.command == "POST":
                         suffixes = {"responses": "/responses", "messages": "/messages", "chat_completions": "/chat/completions"}
                         matches = [route for key, route in capture.routes.items()
-                                   if route.get("model", key) == model
+                                   if route.get("model", key) == model and route["origin"] == origin
                                    and ((route["backend"] == "generate_content" and "/models/" in path.path)
                                         or path.path.endswith(suffixes.get(route["backend"], "/unsupported-wire")))]
                         if len(matches) != 1:
@@ -119,14 +134,13 @@ class Capture:
                             raise ValueError("request credential does not belong to the model route")
                         origin = route["origin"]
                     else:
-                        origin = capture.proxy
                         variables = {name for route in capture.routes.values() if route["origin"] == origin
                                      for name in route.get("credential_variables", [])}
                         values = [os.environ[name] for name in variables if os.environ.get(name)]
                         auth = [value for name, value in headers.items() if name.lower() in ("authorization", "x-api-key", "x-goog-api-key")]
                         if auth and not all(any(value.split("key=", 1)[-1] in header for value in values) for header in auth):
                             raise ValueError("metadata credential does not belong to the catalogue origin")
-                    request = urllib.request.Request(origin + self.path, data=raw if self.command == "POST" else None,
+                    request = urllib.request.Request(origin + upstream_path, data=raw if self.command == "POST" else None,
                                                      headers=headers, method=self.command)
                     try:
                         response = capture.opener.open(request, timeout=capture.timeout)

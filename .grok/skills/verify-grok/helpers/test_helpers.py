@@ -12,16 +12,20 @@ import unittest
 from unittest.mock import patch
 import urllib.request
 
-from capture import Capture, request_model
-from common import child_env, private_write, sanitized_config, sweep, toml_text, write_json
+from capture import Capture, origin_prefix, request_model
+from common import child_env, digest, private_write, sanitized_config, sweep, toml_text, write_json
 from evidence import check_drive, role
-from verify_grok import cleanup, stop_group
+from profiles import load_profile, post_budget, profile_defaults, profile_source, require_live_profile, shell_variables
+from verify_grok import cleanup, doctor, stop_group
+
+TEST_DEFAULTS = {"catalogue_base_url": "https://example.test/v1", "default_env_key": "VERIFY_GROK_TEST_KEY",
+                 "disabled_catalogue_endpoints": {"xai_api_base_url": "http://127.0.0.1:1/v1", "cli_chat_proxy_base_url": "http://127.0.0.1:1/v1"}}
 
 
 class Helpers(unittest.TestCase):
     def test_path_model_and_auxiliary_roles(self):
         self.assertEqual(request_model("/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse", {}), "gemini-3.8-flash")
-        self.assertEqual(request_model("/v1/messages", {"model": "claude-opus-5.5"}), "claude-opus-5.5")
+        self.assertEqual(request_model("/v1/messages", {"model": "messages-model"}), "messages-model")
         for body in ({"tools": [{"name": "session_title"}]},
                      {"tools": [{"type": "function", "function": {"name": "session_title"}}]},
                      {"tools": [{"functionDeclarations": [{"name": "session_title"}]}]}):
@@ -34,7 +38,7 @@ class Helpers(unittest.TestCase):
         config, routes = sanitized_config({"model": {
             "qwen": {"api_backend": "responses", "model": "qwen"},
             "qwen-messages": {"api_backend": "messages", "model": "qwen"},
-        }})
+        }}, defaults=TEST_DEFAULTS)
         self.assertEqual(set(routes), {"responses:qwen", "messages:qwen"})
         self.assertEqual(set(config["model"]), {"qwen", "qwen-messages"})
 
@@ -43,12 +47,12 @@ class Helpers(unittest.TestCase):
                   "agent": {"definition": "/operator/private-agent"},
                   "model": {"gemini-3.8-flash": {"api_backend": "generate_content", "server_tools": "code_execution",
                                                 "api_key": "not-a-retained-field", "extra_headers": {"Authorization": "not-retained"}}}}
-        config, routes = sanitized_config(source)
+        config, routes = sanitized_config(source, defaults=TEST_DEFAULTS)
         self.assertNotIn("agent", config)
         self.assertNotIn("api_key", config["model"]["gemini-3.8-flash"])
         self.assertEqual(config["model"]["gemini-3.8-flash"]["extra_headers"], {})
         self.assertEqual(__import__("tomllib").loads(toml_text(config)), config)
-        baked, _routes = sanitized_config(source, [{"id": "gemini-3.8-flash", "api_backend": "generate_content", "server_tools": "code_execution"}])
+        baked, _routes = sanitized_config(source, [{"id": "gemini-3.8-flash", "api_backend": "generate_content", "server_tools": "code_execution"}], defaults=TEST_DEFAULTS)
         self.assertNotIn("models_base_url", baked["endpoints"])
         self.assertNotIn("models_list_url", baked["endpoints"])
         self.assertEqual({key: baked["endpoints"][key] for key in ("xai_api_base_url", "cli_chat_proxy_base_url")},
@@ -77,15 +81,15 @@ class Helpers(unittest.TestCase):
     def test_secret_sweep_uses_literal_patterns_and_requires_key(self):
         with tempfile.TemporaryDirectory(prefix="verify-grok-sweep-") as directory:
             key = "offline" + "credential" * 3
-            with patch.dict(os.environ, {"CODEX_LLM_PROXY_KEY": key}):
+            with patch.dict(os.environ, {"VERIFY_GROK_TEST_KEY": key}):
                 private_write(Path(directory) / "bad.txt", key)
-                result = sweep([directory])
+                result = sweep([directory], ["VERIFY_GROK_TEST_KEY"])
                 self.assertEqual(result["hit_files"], [str(Path(directory) / "bad.txt")])
                 self.assertEqual(result["pattern_file_mode"], "0600")
                 self.assertTrue(result["pattern_file_removed"])
             with patch.dict(os.environ, {}, clear=True):
                 with self.assertRaisesRegex(ValueError, "unset"):
-                    sweep([directory])
+                    sweep([directory], ["VERIFY_GROK_TEST_KEY"])
 
     def test_capture_preserves_three_wire_bodies_and_caps_posts(self):
         received = []
@@ -186,10 +190,10 @@ class Helpers(unittest.TestCase):
             parts = [{"executableCode": {"language": "PYTHON", "code": "print(5736396)"}, "thoughtSignature": "offline-signature"},
                      {"codeExecutionResult": {"outcome": "OUTCOME_FAILED", "output": "5736396\n", "id": "offline-result"}}]
             bodies = [{"tools": [{"codeExecution": {}}]}, {"tools": [{"codeExecution": {}}], "contents": [{"role": "model", "parts": parts}]},
-                      {"model": "claude-opus-5.5", "tools": [{"name": "read_file"}]}]
+                      {"model": "switch-target", "tools": [{"name": "read_file"}]}]
             paths = ["/v1beta/models/gemini-3.8-flash:streamGenerateContent", "/v1beta/models/gemini-3.8-flash:streamGenerateContent", "/v1/messages"]
             actions = [{"label": f"turn-{i}", "kind": "turn", "start_sequence": i, "end_sequence": i,
-                        "text": text, "expected": [text], "ok": True} for i, text in enumerate(("5736396", "5736413", "5736413"), 1)]
+                        "text": text, "expected": [text], "model": "gemini-3.8-flash" if i < 3 else "switch-target", "ok": True} for i, text in enumerate(("5736396", "5736413", "5736413"), 1)]
             write_json(drive / "actions.json", actions)
             for i, (path, body) in enumerate(zip(paths, bodies), 1):
                 write_json(drive / f"wire/req-{i:04}.json", {"sequence": i, "method": "POST", "path": path, "body": body})
@@ -215,7 +219,7 @@ class Helpers(unittest.TestCase):
             run = Path(directory)
             windows = [262144, 500000, 1000000]
             expected = {name: {"context_window": 1000000, "context_windows": windows}
-                        for name in ["claude-opus-5.5", *[f"row-{i}" for i in range(10)]]}
+                        for name in ["window-model", *[f"row-{i}" for i in range(10)]]}
             write_json(run / "baked-expectations.json", expected)
             write_json(run / "acp-new.json", {"result": {"models": {"availableModels": [
                 {"modelId": name, "_meta": {"totalContextTokens": values["context_window"], "contextWindows": windows}}
@@ -227,8 +231,90 @@ class Helpers(unittest.TestCase):
                     self.asserted = method == "session/set_model" and params["_meta"]["contextWindow"] in windows
                     return {"result": {}} if self.asserted else {"error": {}}
 
-            result = check_windows({"evidence": str(run)}, run, Session())
+            result = check_windows({"evidence": str(run), "environment": {"roles": {"baked_windows": "window-model"}}}, run, Session())
             self.assertEqual(result["status"], "PASS")
+
+    def test_first_party_template_is_explicit_no_proxy_and_budget_limited(self):
+        environment = load_profile("first-party")
+        self.assertEqual(environment["status"], "UNVERIFIED-ON-THIS-MACHINE")
+        self.assertIsNone(environment["paths"]["ca"])
+        prepared = profile_source(environment, {"model": {"proxy-only": {"base_url": "https://proxy.example.test/v1"}}})
+        config, routes = sanitized_config(prepared, defaults=profile_defaults(environment))
+        self.assertEqual(set(config["model"]), set(environment["rows"]))
+        self.assertEqual({name for route in routes.values() for name in route["credential_variables"]}, set(environment["required_credentials"]))
+        self.assertNotIn("proxy-only", config["model"])
+        state = {"environment": environment, "allow_unverified": False}
+        self.assertEqual(post_budget(state, None, "headless"), 2)
+        with self.assertRaisesRegex(ValueError, "profile limit"):
+            post_budget(state, 3, "headless")
+        with self.assertRaisesRegex(ValueError, "UNVERIFIED"):
+            require_live_profile(state)
+        fake = {name: "offline-not-exported-value" for name in environment["required_credentials"]}
+        with patch.dict(os.environ, fake):
+            self.assertNotIn("offline-not-exported-value", shell_variables(environment))
+
+    def test_first_party_offline_doctor_checks_presence_without_network_or_extra_ca(self):
+        environment = load_profile("first-party")
+        with tempfile.TemporaryDirectory(prefix="verify-grok-profile-doctor-") as directory:
+            parent = Path(directory).resolve()
+            root, run = parent / "owned", parent / "evidence"
+            root.mkdir()
+            source, binary = parent / "source.toml", parent / "binary"
+            private_write(source, "x = 1\n")
+            private_write(binary, "offline-only")
+            write_json(root / "owner.json", {"owner": "doctor-owner", "evidence": str(run)})
+            state = {"owner": "doctor-owner", "evidence": str(run), "temp_root": str(root), "operator_home": str(Path.home()),
+                     "binary": str(binary), "binary_sha256": digest(binary), "version": "offline-version",
+                     "source_config": str(source), "source_config_sha256": digest(source), "profile": environment["id"],
+                     "environment": environment, "routes": {}, "ca_path": None, "ca_sha256": None,
+                     "cargo_home": str(parent / "cargo"), "rustup_home": str(parent / "rustup")}
+            write_json(run / "state.json", state)
+            fake = {name: "offline-not-exported-value" for name in environment["required_credentials"]}
+            with patch.dict(os.environ, fake), patch("subprocess.check_output", return_value="offline-version"), patch("urllib.request.OpenerDirector.open", side_effect=AssertionError("network forbidden")):
+                self.assertEqual(doctor(argparse.Namespace(run=run, offline=True)), 0)
+            result = json.loads((run / "doctor.json").read_text())
+            self.assertEqual(result["status"], "OFFLINE-PASS")
+            self.assertEqual(result["metadata_statuses"], {})
+            self.assertTrue(result["checks"]["system_TLS_no_extra_CA"])
+            self.assertTrue(all(result["checks"][name + "_present"] for name in environment["required_credentials"]))
+
+    def test_metadata_origin_prefix_never_forwards_a_foreign_credential(self):
+        received = []
+        def handler(label):
+            class Upstream(BaseHTTPRequestHandler):
+                def log_message(self, *_args):
+                    pass
+                def do_GET(self):
+                    received.append((label, self.path))
+                    payload = b'{"data":[{"id":"offline-model"}]}'
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+            return Upstream
+        servers = [ThreadingHTTPServer(("127.0.0.1", 0), handler(label)) for label in ("a", "b")]
+        threads = [threading.Thread(target=server.serve_forever, daemon=True) for server in servers]
+        for thread in threads:
+            thread.start()
+        origins = [f"http://127.0.0.1:{server.server_address[1]}" for server in servers]
+        routes = {label: {"origin": origin, "backend": "responses", "credential_variables": ["VERIFY_TEST_" + label.upper() + "_KEY"]} for label, origin in zip(("a", "b"), origins)}
+        try:
+            with tempfile.TemporaryDirectory(prefix="verify-grok-origin-") as directory, patch.dict(os.environ, {"VERIFY_TEST_A_KEY": "offline-origin-a", "VERIFY_TEST_B_KEY": "offline-origin-b"}):
+                with Capture(directory, routes, origins[0], None, timeout=5) as capture:
+                    url = f"http://127.0.0.1:{capture.port}" + origin_prefix(origins[1]) + "/v1/models"
+                    with urllib.request.urlopen(urllib.request.Request(url, headers={"Authorization": "Bearer offline-origin-b"}), timeout=5) as response:
+                        self.assertEqual(response.status, 200)
+                        response.read()
+                    with self.assertRaises(urllib.error.HTTPError) as refused:
+                        urllib.request.urlopen(urllib.request.Request(url, headers={"Authorization": "Bearer offline-origin-a"}), timeout=5)
+                    refused.exception.close()
+                self.assertEqual(received, [("b", "/v1/models")])
+        finally:
+            for server in servers:
+                server.shutdown()
+                server.server_close()
+            for thread in threads:
+                thread.join(timeout=2)
 
 
 if __name__ == "__main__":
