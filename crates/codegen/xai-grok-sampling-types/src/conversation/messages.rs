@@ -12,11 +12,13 @@
 //!    blocks AND tool_result blocks) accumulates into ONE user message
 //!    (xli `append_to_role`, wire.rs:1071; Vertex/proxy-class shape
 //!    determinism), and **R8 model-identity suppression** — a Reasoning
-//!    item's Thinking block is suppressed only when its owning assistant's
-//!    `model_id` is `Some(m)` and `model_boundary_class(m)` is not
-//!    `Boundary::Vertex` (a non-Claude owner). Claude-owned blocks are
-//!    forwarded, including from a different Claude model. owner-None is
-//!    forwarded. A None/empty request model makes the rule a no-op;
+//!    item's Thinking block is suppressed when its owner (the shared
+//!    forward skip-None rule, `projection::forward_owner_models`) is
+//!    `Some(m)` with `m` not the request slug and not both Claude, or when
+//!    no owner exists and the block is signed (t4″). A row's own same-slug
+//!    thinking is never suppressed; Claude-owned blocks on a Claude row are
+//!    forwarded, including from a different Claude model. A None/empty
+//!    request model makes the rule a no-op;
 //! 3. **message-level adjacency cleanup** (MW-1 D5 stage 3,
 //!    [`clean_orphaned_blocks_by_adjacency`]) — a `tool_use` survives only
 //!    if the immediately following user message carries its `tool_result`,
@@ -1166,40 +1168,31 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
     let mut pending_user_cm = false;
     let mut pending_user_class: Option<SyntheticReason> = None;
 
-    // R8 (Messages arm only; apex ruling 14 item 3, øp 07:04 ET): suppress a
-    // Reasoning item's Thinking block only when its OWNING assistant's
-    // model_id is Some(m) and that owner is not Claude
-    // (`model_boundary_class(m) != Boundary::Vertex`). Claude-owned blocks
-    // are forwarded, including from a different Claude model; the API drops
-    // ones it cannot use. The owner is the assistant the reasoning joins:
-    // the assistant already in the current pending buffer (a Reasoning that
-    // FOLLOWS its assistant) when present, else the nearest FORWARD assistant
-    // (a Reasoning that OPENS a fresh assistant turn). owner-None / no owner
-    // ⇒ NO suppression (NOT fail-closed). A None/empty request model makes
-    // the rule a no-op (a None-model request is invalid anyway; the guard
-    // must not silently strip signed thinking). Gemini's own strip is not
-    // this arm.
+    // R8 (Messages arm only; apex ruling 14 item 3, øp 07:04 ET; t4″, øp
+    // 08:19 ET, apex r15 addenda 3 and 5): a Reasoning item's Thinking block
+    // is suppressed when its owner is
+    //   - Some(m) with m != the request slug and NOT both m and the slug
+    //     Claude (`model_boundary_class == Vertex`): a non-Claude owner on a
+    //     Claude row, or any foreign owner on a non-"claude"-named Messages
+    //     row. A row's own same-slug thinking is never suppressed, whatever
+    //     the slug is called (t5b); Claude-owned blocks ride on a Claude row
+    //     even from a different Claude model (t3; the API drops ones it
+    //     cannot use);
+    //   - None and the block is signed: no `Some` owner follows it (a legacy
+    //     orphan or a trailing run) — fail-closed (n3).
+    // The owner is `projection::forward_owner_models`, the one rule shared
+    // with switch-time projection: the next Assistant with a `Some` model_id,
+    // skipping `None` (the neutral native render). There is no backward
+    // (buffered previous assistant) branch: every producer stores reasoning
+    // before its assistant (apex r15 addendum 5). A None/empty request model
+    // makes the rule a no-op (a None-model request is invalid anyway; the
+    // guard must not silently strip signed thinking). Gemini's own strip is
+    // not this arm.
     let model_slug = req.model.as_deref().unwrap_or_default();
     let r8_active = !model_slug.is_empty();
-    // Forward-owner model (look-ahead): per item index, the nearest FORWARD
-    // Assistant's model_id — None = no forward assistant, or a forward
-    // assistant with model_id None. Consumed only when the buffer holds no
-    // assistant yet (a Reasoning that opens a fresh turn).
-    let forward_model: Vec<Option<&str>> = {
-        let mut lookup = vec![None; items.len()];
-        let mut next: Option<&str> = None;
-        for i in (0..items.len()).rev() {
-            lookup[i] = next;
-            if let ConversationItem::Assistant(a) = &items[i] {
-                next = a.model_id.as_deref();
-            }
-        }
-        lookup
-    };
-    // Buffer-owner: the model_id of the most recent Assistant added to the
-    // current pending_assistant buffer since the last flush (System/User/
-    // ToolResult). None = the buffer holds no assistant yet.
-    let mut buffer_assistant_model: Option<Option<&str>> = None;
+    let slug_is_claude =
+        projection::model_boundary_class(model_slug) == projection::Boundary::Vertex;
+    let owner_models = projection::forward_owner_models(&items);
     // f1/f1b (grok-build#8 review; ant probe harness-lab#45): whether the
     // current pending_assistant buffer holds an Assistant since the last
     // flush. When it does, a Reasoning that FOLLOWS it is inserted at the end
@@ -1212,6 +1205,14 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
     // stale) and documents as a possible 400. false = no assistant in the
     // buffer (a Reasoning that opens its turn); the block is appended.
     let mut buffer_has_assistant = false;
+    // Whether the current buffer holds a server block (a BackendToolCall or
+    // a Discovery member, native or rendered) since the last flush. The
+    // f1b hoist must never move thinking ahead of one: every producer stores
+    // R..., D..., then A (xai-grok-sampler/src/stream/messages.rs:1186-1204;
+    // apex r15 addendum 6), so the hoist fires only on the neutral render
+    // (which replaces the server blocks with `Assistant(None)`) and on
+    // hand-built A-then-R history. Debug-asserted at the insert.
+    let mut buffer_has_server_block = false;
 
     let sanitize_tool_call_id = |id: &str| -> String {
         id.chars()
@@ -1275,8 +1276,8 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
         match item {
             ConversationItem::System(s) => {
                 flush_assistant(&mut pending_assistant, &mut messages);
-                buffer_assistant_model = None;
                 buffer_has_assistant = false;
+                buffer_has_server_block = false;
                 // R1 edge: System flushes the pending user run (no message
                 // is produced).
                 flush_user(&mut pending_user, &mut messages);
@@ -1290,8 +1291,8 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
             }
             ConversationItem::User(u) => {
                 flush_assistant(&mut pending_assistant, &mut messages);
-                buffer_assistant_model = None;
                 buffer_has_assistant = false;
+                buffer_has_server_block = false;
                 // R1: accumulate instead of pushing a fresh user message per
                 // item (xli append_to_role merge, wire.rs:1071) — consecutive
                 // user-role content becomes ONE user message.
@@ -1318,7 +1319,6 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                 flush_user(&mut pending_user, &mut messages);
                 pending_user_cm = false;
                 pending_user_class = None;
-                buffer_assistant_model = Some(a.model_id.as_deref());
                 buffer_has_assistant = true;
                 if !a.content.is_empty() {
                     pending_assistant.push(ContentBlock::Text {
@@ -1341,8 +1341,8 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
             }
             ConversationItem::ToolResult(t) => {
                 flush_assistant(&mut pending_assistant, &mut messages);
-                buffer_assistant_model = None;
                 buffer_has_assistant = false;
+                buffer_has_server_block = false;
                 let content = if t.images.is_empty() {
                     ToolResultContent::Text(t.content.as_ref().to_owned())
                 } else {
@@ -1390,6 +1390,7 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                 flush_user(&mut pending_user, &mut messages);
                 pending_user_cm = false;
                 pending_user_class = None;
+                buffer_has_server_block = true;
                 pending_assistant.push(ContentBlock::Text {
                     text: b.text_summary(),
                     citations: crate::presence::WirePresence::missing(),
@@ -1418,6 +1419,7 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                 flush_user(&mut pending_user, &mut messages);
                 pending_user_cm = false;
                 pending_user_class = None;
+                buffer_has_server_block = true;
                 if native_messages_selected
                     && matches!(
                         item.kind(),
@@ -1530,6 +1532,7 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                                 // (G-20).
                                 flush_assistant(&mut pending_assistant, &mut messages);
                                 buffer_has_assistant = false;
+                                buffer_has_server_block = false;
                                 pending_user.push(ContentBlock::ToolResult {
                                     tool_use_id,
                                     content: ToolResultContent::Blocks(
@@ -1574,22 +1577,18 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                     .as_deref()
                     .map(str::to_owned)
                     .unwrap_or_default();
-                // R8: the reasoning's owner is the assistant in the current
-                // buffer (it FOLLOWS that assistant) when one is present,
-                // else the nearest FORWARD assistant (it OPENS a fresh turn).
-                // Suppress only a non-Claude owner: `Some(m)` whose
-                // `model_boundary_class` is not `Vertex`. Claude-owned blocks
-                // are forwarded even when `m` is not the request slug.
-                // owner-None / no owner ⇒ NO suppression (NOT fail-closed).
-                // The assistant's text + tool_use always stand.
-                let owner_model: Option<&str> = match buffer_assistant_model {
-                    Some(m) => m,
-                    None => forward_model[item_idx],
-                };
+                // R8 / t4″: see the rule above. The assistant's text +
+                // tool_use always stand.
                 let r8_suppressed = r8_active
-                    && matches!(owner_model, Some(m) if {
-                        projection::model_boundary_class(m) != projection::Boundary::Vertex
-                    });
+                    && match owner_models[item_idx] {
+                        Some(m) => {
+                            m != model_slug
+                                && !(slug_is_claude
+                                    && projection::model_boundary_class(m)
+                                        == projection::Boundary::Vertex)
+                        }
+                        None => !signature.is_empty(),
+                    };
                 if !r8_suppressed && (!thinking.is_empty() || !signature.is_empty()) {
                     let block = ContentBlock::Thinking {
                         thinking,
@@ -1598,6 +1597,12 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                     // f1b: lead the whole buffered assistant message, after
                     // any thinking already leading it.
                     if buffer_has_assistant {
+                        debug_assert!(
+                            !buffer_has_server_block,
+                            "f1b hoist with a server block in the buffer: no producer \
+                             stores a Reasoning after its Assistant behind a \
+                             BackendToolCall/Discovery (apex r15 addendum 6)"
+                        );
                         let at = pending_assistant
                             .iter()
                             .position(|b| !matches!(b, ContentBlock::Thinking { .. }))
