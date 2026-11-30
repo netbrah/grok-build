@@ -144,7 +144,7 @@ impl CapturedBlock {
                     .ok_or(CaptureError::LimitExceeded);
             }
             StreamDelta::TextDelta { text } => (text.as_str(), 0),
-            StreamDelta::ThinkingDelta { thinking } => (thinking.as_str(), 0),
+            StreamDelta::ThinkingDelta { thinking, .. } => (thinking.as_str(), 0),
             StreamDelta::SignatureDelta { signature } => (
                 signature.as_str(),
                 if self.raw.get("signature").is_none() {
@@ -251,7 +251,7 @@ impl CapturedBlock {
                 bytes.saturating_sub(if self.raw_json.is_empty() { 4 } else { 2 })
             }
             StreamDelta::TextDelta { text }
-            | StreamDelta::ThinkingDelta { thinking: text }
+            | StreamDelta::ThinkingDelta { thinking: text, .. }
             | StreamDelta::SignatureDelta { signature: text } => {
                 let extra = if matches!(delta, StreamDelta::SignatureDelta { .. })
                     && self.raw.get("signature").is_none()
@@ -327,7 +327,7 @@ impl CapturedBlock {
             )
             .map_err(|_| CaptureError::LimitExceeded)?,
             StreamDelta::TextDelta { text } => text.len(),
-            StreamDelta::ThinkingDelta { thinking } => thinking.len(),
+            StreamDelta::ThinkingDelta { thinking, .. } => thinking.len(),
             StreamDelta::SignatureDelta { signature } => signature.len(),
             StreamDelta::InputJsonDelta { partial_json } => {
                 if self
@@ -425,7 +425,9 @@ impl CapturedBlock {
             }
             (
                 ContentBlock::Thinking { thinking, .. },
-                StreamDelta::ThinkingDelta { thinking: fragment },
+                StreamDelta::ThinkingDelta {
+                    thinking: fragment, ..
+                },
             ) => {
                 thinking.push_str(fragment);
                 self.append_raw_string(
@@ -2874,6 +2876,344 @@ mod tests {
             .seal_native(1, status, true, 1, None)
             .expect("MSS_U3_REAL_CAPTURE_SEAL");
         (serde_json::to_value(evidence).unwrap(), output)
+    }
+
+    fn native_search_replay_request(
+        model: &str,
+        items: Vec<xai_grok_sampling_types::ConversationItem>,
+    ) -> xai_grok_sampling_types::ConversationRequest {
+        use xai_grok_sampling_types::conversation::native_search_history::*;
+        use xai_grok_sampling_types::conversation::projection::{
+            NativeReplayDialect, NativeReplayDomain,
+        };
+        use xai_grok_sampling_types::{
+            ApiBackend, ConversationRequest, SearchAdmission, ToolExposure, ToolSpec,
+        };
+
+        let admission = SearchAdmission {
+            supports_search_tool: true,
+            has_searchable_tools: true,
+        };
+        let history = NativeHistoryBoundary {
+            items: items.len() as u64,
+            digest: "0".repeat(64),
+        };
+        let context = NativeHistoryRequestContext::captured(
+            NativeHistoryRequirement::Selected,
+            NativeHistoryCapture {
+                history,
+                history_revision: 1,
+                lineage: NativeLineage {
+                    id: "replay-test".into(),
+                    source_revision: 1,
+                    source_digest: "0".repeat(64),
+                },
+                native_generation: 1,
+                high_water: 1,
+                projection_revision: 0,
+                strict_append_sequence: 1,
+                binding_generation: 1,
+                install_generation: 1,
+                issued_request: "replay-test".into(),
+                target: NativeReplayDomain {
+                    backend: ApiBackend::Messages,
+                    dialect: NativeReplayDialect::Messages,
+                    model: model.into(),
+                    row: model.into(),
+                    provider: "anthropic".into(),
+                    deployment: "test".into(),
+                    deployment_revision: "test".into(),
+                    endpoint: "https://example.invalid/v1/messages".into(),
+                    principal: "test".into(),
+                },
+                execution: NativeHistoryExecution::Server,
+                original_admission: admission,
+                versions: NativeHistoryVersions {
+                    schema: 3,
+                    policy: 1,
+                    projection: 1,
+                    reader: 3,
+                    limits: 2,
+                },
+            },
+            NativeHistoryWriteAuthority::SendOnly,
+        );
+        let mut request = ConversationRequest::from_items(items).with_model(model);
+        request.max_output_tokens = Some(512);
+        request.search_admission = Some(admission);
+        request.tools = vec![ToolSpec {
+            name: "refprobe__cluster_probe".into(),
+            description: Some("Probe the cluster".into()),
+            parameters: json!({"type":"object","properties":{"cluster":{"type":"string"},"command":{"type":"string"}},"required":["cluster","command"]}),
+            exposure: ToolExposure::Deferred,
+        }];
+        request.native_history = Some(
+            xai_grok_sampling_types::request_validation::NativeHistoryRequest::new(context, None),
+        );
+        request
+    }
+
+    async fn assert_encoded_native_search_content(
+        model: &str,
+        content: &[Value],
+        wire: Vec<Value>,
+    ) -> Vec<u8> {
+        use xai_grok_sampling_types::request_validation::validate_and_encode_messages_request;
+        use xai_grok_sampling_types::{
+            ConversationItem, ToolExposure, ToolSpec, build_messages_request,
+        };
+        let (evidence, events) = mss_u3_capture_evidence(wire).await;
+        assert_eq!(evidence["status"], json!("Accepted"));
+        let response = events
+            .iter()
+            .find_map(|event| match event {
+                SamplingEvent::Completed { response, .. } => Some(response),
+                _ => None,
+            })
+            .expect("captured native-search response completes");
+        let mut items = vec![ConversationItem::user("Probe vsim")];
+        items.extend(response.items.clone());
+        let mut names = std::collections::BTreeSet::new();
+        for raw in content {
+            if raw["type"] == "tool_use" {
+                names.insert(raw["name"].as_str().unwrap().to_owned());
+                items.push(ConversationItem::tool_result(
+                    raw["id"].as_str().unwrap(),
+                    "CLUSTER-PROBE-OK",
+                ));
+            } else if raw["type"] == "tool_search_tool_result" {
+                for reference in raw["content"]["tool_references"].as_array().unwrap() {
+                    names.insert(reference["tool_name"].as_str().unwrap().to_owned());
+                }
+            }
+        }
+        let mut request = native_search_replay_request(model, items);
+        request.tools = names
+            .into_iter()
+            .map(|name| ToolSpec {
+                name,
+                description: None,
+                parameters: json!({"type":"object"}),
+                exposure: ToolExposure::Deferred,
+            })
+            .collect();
+        let encoded =
+            validate_and_encode_messages_request(&build_messages_request(&request)).unwrap();
+        let body: Value = serde_json::from_slice(encoded.as_bytes()).unwrap();
+        assert_eq!(body["messages"][1]["content"], json!(content), "{model}");
+        for (index, raw) in content.iter().enumerate() {
+            let role = &evidence["view_roles"][index];
+            let view = &response.items[role[0].as_u64().unwrap() as usize];
+            assert_eq!(
+                evidence["view_digests"][role[0].as_u64().unwrap() as usize],
+                {
+                    use sha2::{Digest, Sha256};
+                    json!(format!(
+                        "{:x}",
+                        Sha256::digest(serde_json::to_vec(std::slice::from_ref(view)).unwrap())
+                    ))
+                }
+            );
+            if raw["type"] == "thinking" {
+                let ConversationItem::Reasoning(reasoning) = view else {
+                    panic!("thinking linkage must remain exact")
+                };
+                assert_eq!(
+                    reasoning.encrypted_content.as_deref(),
+                    raw["signature"].as_str()
+                );
+                assert_eq!(
+                    serde_json::to_value(&reasoning.summary).unwrap(),
+                    json!([{"type":"summary_text","text":raw["thinking"]}])
+                );
+            } else if raw["type"] == "tool_use" {
+                let ConversationItem::Assistant(assistant) = view else {
+                    panic!("client linkage must remain exact")
+                };
+                let call = assistant
+                    .tool_calls
+                    .iter()
+                    .find(|call| Some(call.id.as_ref()) == raw["id"].as_str())
+                    .unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&call.arguments).unwrap(),
+                    raw["input"]
+                );
+            } else {
+                let ConversationItem::Discovery { item } = view else {
+                    panic!("discovery linkage must remain exact")
+                };
+                assert_eq!(item.raw(), raw);
+            }
+        }
+        encoded.as_bytes().to_vec()
+    }
+
+    #[tokio::test]
+    async fn native_search_encoded_replay_preserves_interleaved_thinking() {
+        use sha2::{Digest, Sha256};
+
+        // Haiku's captured nine-block response, with opaque signatures replaced by test values.
+        let names = [
+            "refprobe__cluster_probe",
+            "run_terminal_command",
+            "pty__pty_spawn",
+            "monitor",
+            "weave__weave_get_entity_content",
+            "weave__weave_status",
+            "weave__weave_merge_file",
+            "pty__ssh_session_spawn",
+            "scheduler_create",
+            "weave__weave_resolve_conflict",
+        ];
+        for interleaved in [false, true] {
+            for model in ["claude-opus-5.5", "claude-sonnet-5.5", "claude-haiku-4-5"] {
+                let mut content = vec![
+                    json!({"type":"thinking","thinking":"first thought","signature":"first-signature"}),
+                ];
+                for (index, input) in [
+                    json!({"query":"refprobe cluster_probe"}),
+                    json!({"query":"refprobe","limit":10}),
+                    json!({"query":"probe cluster command version vsim","limit":10}),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if interleaved && index == 2 {
+                        content.push(json!({"type":"thinking","thinking":"second thought","signature":"second-signature"}));
+                    }
+                    let id = format!("srvtoolu_search_{index}");
+                    content.push(json!({"type":"server_tool_use","id":id,"name":"tool_search_tool_bm25","input":input}));
+                    content.push(json!({"type":"tool_search_tool_result","tool_use_id":id,"content":{
+                        "type":"tool_search_tool_search_result","tool_references":if index == 2 {
+                            names.iter().map(|name| json!({"type":"tool_reference","tool_name":name})).collect::<Vec<_>>()
+                        } else { vec![] }
+                    }}));
+                }
+                content.push(json!({"type":"tool_use","id":"toolu_probe","name":"refprobe__cluster_probe","input":{"cluster":"vsim","command":"version"}}));
+                let mut first = start();
+                first["message"]["model"] = json!(model);
+                let mut wire = vec![first];
+                for (index, raw) in content.iter().enumerate() {
+                    wire.extend([block(index as u32, raw.clone()), stop(index as u32)]);
+                }
+                wire.extend([terminal("tool_use"), json!({"type":"message_stop"})]);
+                let encoded = assert_encoded_native_search_content(model, &content, wire).await;
+                println!(
+                    "native-replay-control {model} interleaved={interleaved} sha256={:x}",
+                    Sha256::digest(&encoded)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_search_captured_opus_sonnet_encoded_replay() {
+        #[derive(serde::Deserialize)]
+        struct Fixture {
+            model: String,
+            frames: Vec<Value>,
+            content: Vec<Value>,
+        }
+        for payload in [
+            include_str!("../tests/fixtures/messages-order/claude-opus-5.5.json"),
+            include_str!("../tests/fixtures/messages-order/claude-sonnet-5.5.json"),
+            include_str!("../tests/fixtures/messages-order/claude-haiku-4-5.json"),
+        ] {
+            let fixture: Fixture = serde_json::from_str(payload).unwrap();
+            assert_encoded_native_search_content(&fixture.model, &fixture.content, fixture.frames)
+                .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn search_before_single_thinking_keeps_provider_order() {
+        let model = "claude-sonnet-5.5";
+        let content = vec![
+            json!({"type":"server_tool_use","id":"srvtoolu_delta","name":"tool_search_tool_bm25","input":{"query":"refprobe"}}),
+            json!({"type":"tool_search_tool_result","tool_use_id":"srvtoolu_delta","content":{"type":"tool_search_tool_search_result","tool_references":[{"type":"tool_reference","tool_name":"refprobe__cluster_probe"}]}}),
+            json!({"type":"thinking","thinking":"after search","signature":"delta-signature"}),
+            json!({"type":"tool_use","id":"toolu_probe","name":"refprobe__cluster_probe","input":{"cluster":"vsim","command":"version"}}),
+        ];
+        let mut first = start();
+        first["message"]["model"] = json!(model);
+        let mut call = content[0].clone();
+        call["input"] = json!({});
+        let mut client = content[3].clone();
+        client["input"] = json!({});
+        let wire = vec![
+            first,
+            block(0, call),
+            delta(
+                0,
+                json!({"type":"input_json_delta","partial_json":"{\"query\":"}),
+            ),
+            delta(
+                0,
+                json!({"type":"input_json_delta","partial_json":"\"refprobe\"}"}),
+            ),
+            stop(0),
+            block(1, content[1].clone()),
+            stop(1),
+            block(2, json!({"type":"thinking","thinking":"","signature":""})),
+            delta(2, json!({"type":"thinking_delta","thinking":"after"})),
+            delta(2, json!({"type":"thinking_delta","thinking":" search"})),
+            delta(
+                2,
+                json!({"type":"signature_delta","signature":"delta-signature"}),
+            ),
+            stop(2),
+            block(3, client),
+            delta(
+                3,
+                json!({"type":"input_json_delta","partial_json":"{\"cluster\":\"vsim\","}),
+            ),
+            delta(
+                3,
+                json!({"type":"input_json_delta","partial_json":"\"command\":\"version\"}"}),
+            ),
+            stop(3),
+            terminal("tool_use"),
+            json!({"type":"message_stop"}),
+        ];
+        assert_encoded_native_search_content(model, &content, wire).await;
+    }
+
+    #[tokio::test]
+    async fn beta_thinking_delta_presence_survives_native_capture() {
+        for estimate in [None, Some(Value::Null), Some(json!(2048))] {
+            let mut thinking = json!({"type":"thinking_delta","thinking":"plan"});
+            if let Some(value) = estimate {
+                thinking["estimated_tokens"] = value;
+            }
+            let raw = json!({"type":"content_block_delta","index":0,"delta":thinking});
+            let decoded = crate::client::parse_messages_stream_event(&raw.to_string()).unwrap();
+            assert_eq!(
+                serde_json::to_value(&decoded.event).unwrap()["delta"],
+                raw["delta"]
+            );
+            let mut first = start();
+            first["message"]["model"] = json!("claude-opus-5.5");
+            let content = vec![
+                json!({"type":"thinking","thinking":"plan","signature":"beta-signature"}),
+                json!({"type":"tool_use","id":"toolu_probe","name":"refprobe__cluster_probe","input":{"cluster":"vsim","command":"version"}}),
+            ];
+            let wire = vec![
+                first,
+                block(0, json!({"type":"thinking","thinking":"","signature":""})),
+                raw,
+                delta(
+                    0,
+                    json!({"type":"signature_delta","signature":"beta-signature"}),
+                ),
+                stop(0),
+                block(1, content[1].clone()),
+                stop(1),
+                terminal("tool_use"),
+                json!({"type":"message_stop"}),
+            ];
+            assert_encoded_native_search_content("claude-opus-5.5", &content, wire).await;
+        }
     }
 
     #[tokio::test]

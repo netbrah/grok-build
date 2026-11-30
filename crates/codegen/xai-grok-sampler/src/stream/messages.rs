@@ -205,15 +205,10 @@ pub(crate) fn stream_messages_tracked<'a>(
         // projection, names the unrecognized string
         let mut final_wire_stop_reason: Option<messages::StopReason> = None;
 
-        // Assistant-response accumulators (built up as ContentBlockStop events fire)
-        // Reasoning is collected into a synthesized `rs::ReasoningItem`
-        // It is emitted as a sibling `ConversationItem::Reasoning` before the trailing Assistant
         let mut assistant_text = String::new();
         let mut assistant_tool_calls: Vec<ToolCall> = Vec::new();
-        let mut assistant_reasoning: Vec<rs::ReasoningItem> = Vec::new();
-        // apex-xk51 (R1): discovery blocks decoded off the stream, appended in
-        // stream order before the trailing Assistant item.
-        let mut discovery_items: Vec<ConversationItem> = Vec::new();
+        // Signed thinking must keep its position relative to server search blocks.
+        let mut items: Vec<ConversationItem> = Vec::new();
 
         // Index counters
         let mut chunk_index: u64 = 0;
@@ -651,7 +646,7 @@ pub(crate) fn stream_messages_tracked<'a>(
                         } else {
                         match delta {
                             StreamDelta::CitationsDelta { .. } => {}
-                            StreamDelta::ThinkingDelta { thinking } => {
+                            StreamDelta::ThinkingDelta { thinking, .. } => {
                                 if !thinking.is_empty() {
                                     state.thinking_acc.push_str(&thinking);
                                     if !first_token_emitted {
@@ -790,7 +785,7 @@ pub(crate) fn stream_messages_tracked<'a>(
                                     } else {
                                         Some(state.signature)
                                     };
-                                    assistant_reasoning.push(rs::ReasoningItem {
+                                    items.push(ConversationItem::Reasoning(rs::ReasoningItem {
                                         // 0.42.1 widened `id` to `Option<String>`; keep the synthesized
                                         // empty id as `Some("")` so replayed bytes are unchanged.
                                         id: Some(String::new()),
@@ -798,7 +793,7 @@ pub(crate) fn stream_messages_tracked<'a>(
                                         content: None,
                                         encrypted_content,
                                         status: None,
-                                    });
+                                    }.into()));
                                 }
                             }
                             BlockType::ToolUse => {
@@ -852,7 +847,7 @@ pub(crate) fn stream_messages_tracked<'a>(
                                         if native_search {
                                             yield SamplingEvent::MessagesToolSearchDisplay { request_id: request_id.clone(), item: item.clone() };
                                         }
-                                        discovery_items.push(ConversationItem::Discovery { item });
+                                        items.push(ConversationItem::Discovery { item });
                                     }
                                 }
                             }
@@ -1193,14 +1188,6 @@ pub(crate) fn stream_messages_tracked<'a>(
             reasoning_effort: None,
         });
 
-        let mut items: Vec<ConversationItem> = Vec::new();
-        for r in assistant_reasoning {
-            items.push(ConversationItem::Reasoning(r.into()));
-        }
-        // apex-xk51 (R1): the decoded discovery blocks, in stream order, go
-        // before the trailing Assistant item (which carries the flattened
-        // text + tool_calls).
-        items.append(&mut discovery_items);
         items.push(assistant_item);
 
         let stream_end = Instant::now();
