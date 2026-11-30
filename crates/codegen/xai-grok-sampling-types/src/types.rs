@@ -1116,11 +1116,6 @@ pub struct SamplingConfig {
     /// and an un-admitted route emits byte-identically to the pre-field body.
     #[serde(default)]
     pub supports_search_tool: bool,
-    /// Row snapshot of `ModelInfo::provably_non_xai`. False unless that row
-    /// is provably non-xAI. Serde default false, so a resumed session stays
-    /// fail-closed. Never derived from the request URL here.
-    #[serde(default)]
-    pub provably_non_xai: bool,
     /// Config-selected server-tool union members (canonical dated type
     /// strings; the shell row key is the comma-separated STRING
     /// `server_tools`, resolved at config resolution) (MSGW F1, apex-ayl.115).

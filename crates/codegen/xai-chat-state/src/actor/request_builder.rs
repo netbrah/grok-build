@@ -120,11 +120,10 @@ impl ChatStateActor {
         // a preset change. That is also what makes a tool-less auxiliary request un-admitted
         // on its own: the producer, not a hand-set literal, closes the surface half. Rebuilding
         // through `for_row` keeps `has_searchable_tools` the single producer ruling D1 requires.
-        let mut search_admission = xai_grok_sampling_types::SearchAdmission::for_row(
+        let search_admission = xai_grok_sampling_types::SearchAdmission::for_row(
             self.state.sampling_config.supports_search_tool,
             &tool_definitions,
         );
-        search_admission.provably_non_xai = self.state.sampling_config.provably_non_xai;
         let search_admission = Some(search_admission);
         let request = ConversationRequest {
             items,

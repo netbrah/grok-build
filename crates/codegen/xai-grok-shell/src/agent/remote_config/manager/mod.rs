@@ -561,12 +561,6 @@ impl ModelsManager {
             .unwrap_or(false)
     }
 
-    /// `ModelInfo::provably_non_xai` for `model_id`. A missing row is not provable.
-    pub(crate) fn model_provably_non_xai(&self, model_id: &str) -> bool {
-        self.with_catalog_entry(model_id, |e| e.info().provably_non_xai())
-            .unwrap_or(false)
-    }
-
     /// The operator's `deferred_tools` list for `model_id`'s catalog row
     /// (apex-waj.86) — the tool NAMES to withhold (`defer_loading`) on the
     /// admitted route, resolved from the comma-separated `[model.<id>]` value

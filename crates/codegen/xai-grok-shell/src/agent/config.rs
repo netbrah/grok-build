@@ -4932,7 +4932,6 @@ pub(crate) fn entry_config_from_default_row(
         id: row.id.clone(),
         model: row.model.clone(),
         model_family: row.model_family.clone(),
-        xai_upstream: None,
         multi_agent_v2: row.multi_agent_v2,
         strict_responses_input: row.strict_responses_input.unwrap_or(false),
         supports_search_tool: row.supports_search_tool.unwrap_or(false),
@@ -5039,9 +5038,6 @@ pub struct ModelEntryConfig {
     /// See [`ModelInfo::model_family`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_family: Option<String>,
-    /// See [`ModelInfo::xai_upstream`]. Absent means unknown, which is not admitted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub xai_upstream: Option<bool>,
     /// Per-model native (v2) multi-agent gate (MA-3, spec Q1.2). `Some(true)`
     /// is one conjunct of the `NativeAgentsEnabled` formula; `None`/`false`
     /// ship dark. Deliberately has no endpoint- or global-level default.
@@ -5251,9 +5247,6 @@ fn is_default_laziness_detector(cfg: &LazinessDetectorPerModelConfig) -> bool {
 pub struct ConfigModelOverride {
     pub model: Option<String>,
     pub model_family: Option<String>,
-    /// See [`ModelInfo::xai_upstream`]. `None` leaves the catalog row unchanged.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub xai_upstream: Option<bool>,
     /// True when the target backend enforces the strict OpenAI/Azure
     /// Responses input schema (replayed reasoning items with a non-empty
     /// `content` array 400 with `array_above_max_length` — REPLAY-1).
@@ -5518,9 +5511,6 @@ impl ConfigModelOverride {
         if self.stream_tool_calls.is_some() {
             entry.info.stream_tool_calls = self.stream_tool_calls;
         }
-        if self.xai_upstream.is_some() {
-            entry.info.xai_upstream = self.xai_upstream;
-        }
         if self.cache_ttl.is_some() {
             entry.info.cache_ttl = self.cache_ttl.clone();
         }
@@ -5580,11 +5570,6 @@ pub struct ModelInfo {
     /// Provider family that mints this model's conversation items (e.g. "xai"); `None` means unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_family: Option<String>,
-    /// Whether a request from this row can reach xAI inference.
-    /// `Some(true)` can reach xAI. `Some(false)` asserts the upstream is never xAI.
-    /// `None` is unknown and is not admitted. A fetched catalog must not set `Some(false)`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub xai_upstream: Option<bool>,
     /// Per-model native (v2) multi-agent gate (MA-3, spec Q1.2); `None` = dark.
     /// The gate formula ANDs this row with the `multi_agent_v2` feature and
     /// the subagents-enabled disjunct (single enablement point, MA-3 Q1.3).
@@ -5741,15 +5726,6 @@ pub struct ModelInfo {
     pub mcp_toolset_server: Option<String>,
 }
 impl ModelInfo {
-    /// True only when the operator or catalog says this row never reaches xAI,
-    /// and neither the family nor the row base URL says otherwise.
-    /// `None` is not provable. The URL can veto, never prove non-xAI by itself.
-    pub fn provably_non_xai(&self) -> bool {
-        self.xai_upstream == Some(false)
-            && self.model_family.as_deref() != Some("xai")
-            && !crate::util::is_xai_api_url(&self.base_url)
-    }
-
     /// Minimal fallback descriptor for an unknown model slug.
     /// Used when a configured model ID isn't found in presets or remote models.
     pub fn fallback(slug: &str) -> Self {
@@ -5758,7 +5734,6 @@ impl ModelInfo {
             id: None,
             model: slug.to_owned(),
             model_family: None,
-            xai_upstream: None,
             multi_agent_v2: None,
             strict_responses_input: false,
             supports_search_tool: false,
@@ -5817,7 +5792,6 @@ impl ModelInfo {
             id: entry.id.clone(),
             model: entry.model.clone(),
             model_family: entry.model_family.clone(),
-            xai_upstream: entry.xai_upstream,
             multi_agent_v2: entry.multi_agent_v2.clone(),
             strict_responses_input: entry.strict_responses_input,
             supports_search_tool: entry.supports_search_tool,
@@ -6607,7 +6581,6 @@ pub(crate) fn resolve_aux_model_sampling_config(
                 user_selectable: false,
                 id: None,
                 model_family: None,
-                xai_upstream: None,
                 multi_agent_v2: None,
                 strict_responses_input: false,
                 supports_search_tool: false,
@@ -7076,7 +7049,6 @@ fn resolve_hidden_default_web_search_sampling_config(
         info: ModelInfo {
             id: None,
             model_family: None,
-            xai_upstream: None,
             multi_agent_v2: None,
             strict_responses_input: false,
             supports_search_tool: false,

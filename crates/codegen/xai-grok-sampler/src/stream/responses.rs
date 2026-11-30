@@ -2408,7 +2408,6 @@ mod tests {
             Some(xai_grok_sampling_types::SearchAdmission {
                 supports_search_tool: true,
                 has_searchable_tools: true,
-                provably_non_xai: true,
             }),
         );
         let declaration = entries

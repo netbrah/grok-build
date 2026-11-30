@@ -1023,7 +1023,6 @@ fn declaration_leads_the_raw_json_channel_when_admitted() {
         SearchAdmission {
             supports_search_tool: true,
             has_searchable_tools: true,
-            provably_non_xai: true,
         }
         .admitted(),
         "an admitted route advertises the declaration"
@@ -1031,7 +1030,6 @@ fn declaration_leads_the_raw_json_channel_when_admitted() {
     let mut admission = SearchAdmission {
         supports_search_tool: false,
         has_searchable_tools: false,
-        provably_non_xai: true,
     };
     for (supports_search_tool, has_searchable_tools) in
         [(false, false), (false, true), (true, false)]
@@ -3157,7 +3155,6 @@ fn emptyid_patch_preserves_nonempty_ids_and_is_idempotent() {
 const ADMITTED_ROUTE: SearchAdmission = SearchAdmission {
     supports_search_tool: true,
     has_searchable_tools: true,
-    provably_non_xai: true,
 };
 /// The three ways a route is NOT admitted. Named as field-named
 /// literals rather than through a positional constructor: `SearchAdmission::admitted()`
@@ -3170,17 +3167,14 @@ const ADMITTED_ROUTE: SearchAdmission = SearchAdmission {
 const NOTHING_SEARCHABLE: SearchAdmission = SearchAdmission {
     supports_search_tool: true,
     has_searchable_tools: false,
-    provably_non_xai: true,
 };
 const ROW_DECLINES: SearchAdmission = SearchAdmission {
     supports_search_tool: false,
     has_searchable_tools: true,
-    provably_non_xai: true,
 };
 const NEITHER_SIGNAL: SearchAdmission = SearchAdmission {
     supports_search_tool: false,
     has_searchable_tools: false,
-    provably_non_xai: true,
 };
 
 #[test]
