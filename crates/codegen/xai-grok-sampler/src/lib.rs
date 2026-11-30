@@ -21,6 +21,8 @@ mod doom_loop_recovery;
 pub mod events;
 pub mod handle;
 mod messages_continuation;
+#[cfg(test)]
+mod wire_order_replay;
 pub mod metrics;
 mod prewarm;
 pub mod provider;
