@@ -761,6 +761,19 @@ impl ChatStateActor {
                     }
                 }
             }
+            ChatStateCommand::RewriteHistoryAcked { reply } => {
+                let ack_rx = self
+                    .persistence
+                    .replace_history_for_strip_and_ack(&self.state.conversation);
+                // Same off-actor ack discipline as ProjectSwitchHistory.
+                tokio::spawn(async move {
+                    let outcome = match ack_rx.await {
+                        Ok(Ok(())) => crate::StripOutcome::Applied { stripped: 0 },
+                        Ok(Err(_)) | Err(_) => crate::StripOutcome::WriteFailed { stripped: 0 },
+                    };
+                    let _ = reply.send(outcome);
+                });
+            }
             ChatStateCommand::ReplaceSystemHead { prompt, reply } => {
                 let changed = self.replace_system_head(&prompt);
                 let _ = reply.send(changed);
