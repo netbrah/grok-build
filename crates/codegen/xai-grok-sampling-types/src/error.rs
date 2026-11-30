@@ -500,6 +500,16 @@ impl SamplingError {
     ///    [`Self::is_compaction_trigger_item_rejection`] to re-issue WITHOUT
     ///    the trigger item.
     ///
+    /// 10. (np-fix-order-400-retry, apex ruling 15 addendum 8; LIVE — ant
+    ///    lab#47/#48, harness-lab `6eecc97` `bk_bucketed_*.json` /
+    ///    `bk2_a_closed_bucketed_opus55.json`) the Messages thinking-order
+    ///    rejection: `` `thinking` or `redacted_thinking` blocks ... cannot
+    ///    be modified ``. Double-keyed (`redacted_thinking` + `cannot be
+    ///    modified`) so "thinking" alone and a generic "cannot be modified"
+    ///    never classify. Both needles sit inside the 280 cap even with a
+    ///    ≤140-char wrapper and a long `messages.N.content.M` index. The arm
+    ///    reuses the family-2 full wipe (`RetryWithModelBoundStateStrip`).
+    ///
     /// Pipeline note (CROSSWIRE-1 GREEN-run defect): the classifier sees the
     /// message built by [`user_facing_api_error_message`], which caps the text
     /// at [`MAX_USER_ERROR_BODY_CHARS`] (280). On the live wire shape that cut
@@ -602,8 +612,15 @@ impl SamplingError {
         // compaction chatter in error text never classifies model-bound.
         let compaction_trigger_rejection =
             normalized.contains("unsupported") && normalized.contains("compaction_trigger");
+        // Family 10 (np-fix-order-400-retry, apex ruling 15 addendum 8; LIVE —
+        // ant lab#47/#48): Messages thinking reordered around a search block.
+        // Double-keyed so "thinking" alone and a generic "cannot be modified"
+        // never classify. Reuses the family-2 full wipe.
+        let thinking_order =
+            normalized.contains("redacted_thinking") && normalized.contains("cannot be modified");
         encrypted
             || thinking_signature
+            || thinking_order
             || input_id_invalid
             || item_id_missing
             || azure_content_rejection
@@ -2127,6 +2144,135 @@ mod tests {
             error_code: None,
         };
         assert!(!thinking_only.is_model_bound_history_error());
+    }
+
+    // np-fix-order-400-retry (apex ruling 15 addendum 8). Bodies are the
+    // verbatim `response.body` objects from harness-lab@6eecc97
+    // `work/ant-harness/native-playback/bk_*.json`. The classifier sees
+    // `user_facing_api_error_message`, not the raw envelope.
+    const ORDER_400_OPEN_LOOP_OPUS_BODY: &str =
+        include_str!("../testdata/order_400/bk_bucketed_opus55_body.json");
+    const ORDER_400_CLOSED_TURN_OPUS_BODY: &str =
+        include_str!("../testdata/order_400/bk2_a_closed_bucketed_opus55_body.json");
+    const ORDER_400_OPEN_LOOP_SONNET_BODY: &str =
+        include_str!("../testdata/order_400/bk_bucketed_sonnet55_body.json");
+
+    fn order_400_from_body(status: StatusCode, body: &str) -> SamplingError {
+        SamplingError::Api {
+            status,
+            message: user_facing_api_error_message(status, body.as_bytes()),
+            model_metadata: None,
+            retry_after_secs: None,
+            should_retry: None,
+            error_code: parse_error_code(body.as_bytes()),
+        }
+    }
+
+    fn assert_order_400_model_bound(err: &SamplingError) {
+        assert!(
+            err.is_model_bound_history_error(),
+            "thinking-order 400 must be model-bound; saw {err}"
+        );
+        assert!(
+            !err.is_enc_boundary_error(),
+            "thinking-order 400 must not match the encrypted-boundary class; saw {err}"
+        );
+    }
+
+    #[test]
+    fn order_400_open_loop_body_is_model_bound() {
+        let err = order_400_from_body(StatusCode::BAD_REQUEST, ORDER_400_OPEN_LOOP_OPUS_BODY);
+        assert_order_400_model_bound(&err);
+    }
+
+    #[test]
+    fn order_400_closed_turn_body_is_model_bound() {
+        let err = order_400_from_body(StatusCode::BAD_REQUEST, ORDER_400_CLOSED_TURN_OPUS_BODY);
+        assert_order_400_model_bound(&err);
+    }
+
+    #[test]
+    fn order_400_sonnet_body_is_model_bound() {
+        let err = order_400_from_body(StatusCode::BAD_REQUEST, ORDER_400_OPEN_LOOP_SONNET_BODY);
+        assert_order_400_model_bound(&err);
+    }
+
+    /// Synthetic (not a capture): a ≤140-char wrapper plus `messages.1234.content.56`
+    /// still leaves both family-10 needles inside the 280-char cap. `server_error`
+    /// omits the type prefix, which is the proxy-wrapped shape the direct-body
+    /// `invalid_request_error:` prefix does not model.
+    #[test]
+    fn order_400_capped_long_index_still_matches() {
+        let wrapper = "w".repeat(140);
+        let core = "messages.1234.content.56: `thinking` or `redacted_thinking` blocks in the latest assistant message cannot be modified. These blocks must remain as they were in the original response.";
+        let raw = format!("{wrapper}{core}");
+        assert!(
+            raw.chars().count() > MAX_USER_ERROR_BODY_CHARS,
+            "synthetic body must exercise the 280 cap"
+        );
+        let body = serde_json::json!({
+            "type": "error",
+            "error": {"type": "server_error", "message": raw},
+            "request_id": "req_synthetic_order_400_cap"
+        })
+        .to_string();
+        let err = order_400_from_body(StatusCode::BAD_REQUEST, &body);
+        let SamplingError::Api { message, .. } = &err else {
+            panic!("expected Api, got {err:?}");
+        };
+        assert!(message.contains("redacted_thinking"), "{message}");
+        assert!(message.contains("cannot be modified"), "{message}");
+        assert_eq!(
+            message.chars().count(),
+            MAX_USER_ERROR_BODY_CHARS + 1,
+            "capped view must be the 280-char cut plus the ellipsis: {message}"
+        );
+        assert_order_400_model_bound(&err);
+    }
+
+    #[test]
+    fn order_400_near_misses_stay_unmatched() {
+        let same_text = order_400_from_body(
+            StatusCode::TOO_MANY_REQUESTS,
+            ORDER_400_OPEN_LOOP_OPUS_BODY,
+        );
+        assert!(
+            !same_text.is_model_bound_history_error(),
+            "the same order text on 429 stays a rate limit"
+        );
+        let thinking_only = SamplingError::Api {
+            status: StatusCode::BAD_REQUEST,
+            message: "thinking effort is not supported".into(),
+            model_metadata: None,
+            retry_after_secs: None,
+            should_retry: None,
+            error_code: None,
+        };
+        assert!(!thinking_only.is_model_bound_history_error());
+        let cannot_modified_without_redacted = SamplingError::Api {
+            status: StatusCode::BAD_REQUEST,
+            message: "messages.0.content: field cannot be modified".into(),
+            model_metadata: None,
+            retry_after_secs: None,
+            should_retry: None,
+            error_code: None,
+        };
+        assert!(
+            !cannot_modified_without_redacted.is_model_bound_history_error(),
+            "cannot be modified without redacted_thinking is not family 10"
+        );
+        let family_2 = SamplingError::Api {
+            status: StatusCode::BAD_REQUEST,
+            message: "thinking block signature is invalid for this model".into(),
+            model_metadata: None,
+            retry_after_secs: None,
+            should_retry: None,
+            error_code: None,
+        };
+        assert!(
+            family_2.is_model_bound_history_error(),
+            "family 2 (thinking + signature) stays matched"
+        );
     }
 
     #[test]

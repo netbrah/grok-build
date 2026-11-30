@@ -3690,6 +3690,262 @@ mod tests {
             other => panic!("expected EventStreamError, got {other:?}"),
         }
     }
+
+    // np-fix-order-400-retry (apex ruling 15 addendum 8). Verbatim
+    // `response.body` from harness-lab@6eecc97 bk_bucketed_opus55.json.
+    const ORDER_400_BODY: &str = include_str!(
+        "../../../xai-grok-sampling-types/testdata/order_400/bk_bucketed_opus55_body.json"
+    );
+
+    fn order_400_request() -> ConversationRequest {
+        use xai_grok_sampling_types as t;
+        let mut reasoning = t::synthesized_reasoning_item("OLD_ORDER_THINKING");
+        reasoning.encrypted_content = Some("sig-order-400".to_string());
+        let mut assistant = t::AssistantItem {
+            content: "portable answer".into(),
+            tool_calls: Vec::new(),
+            model_id: None,
+            model_fingerprint: None,
+            reasoning_effort: None,
+        };
+        assistant.add_tool_call(t::ToolCall {
+            namespace: None,
+            id: "toolu_order".into(),
+            name: "void_invoice".into(),
+            arguments: "{}".into(),
+        });
+        ConversationRequest {
+            items: vec![
+                t::ConversationItem::user("question for source model"),
+                t::ConversationItem::Reasoning(reasoning.into()),
+                t::ConversationItem::Assistant(assistant),
+                t::ConversationItem::tool_result("toolu_order", "voided"),
+                t::ConversationItem::user("follow up"),
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn order_400_refusal() -> xai_grok_test_support::ScriptedResponse {
+        xai_grok_test_support::ScriptedResponse::json(
+            400,
+            serde_json::from_str(ORDER_400_BODY).expect("order 400 capture is json"),
+        )
+    }
+
+    fn order_400_success() -> xai_grok_test_support::ScriptedResponse {
+        use serde_json::json;
+        let frames = vec![
+            json!({"type":"message_start","message":{"id":"msg_order","type":"message","role":"assistant","model":"test","content":[],"stop_reason":null,
+                "usage":{"input_tokens":10,"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":3,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0}}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"NEW_TURN_REASONING"}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-new-turn"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":"recovered"}}),
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":""}}),
+            json!({"type":"content_block_stop","index":1}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},
+                "usage":{"input_tokens":10,"output_tokens":5,"thinking_tokens":4,"cache_read_input_tokens":3}}),
+            json!({"type":"message_stop"}),
+        ];
+        xai_grok_test_support::ScriptedResponse::sse(
+            frames
+                .into_iter()
+                .map(|frame| xai_grok_test_support::SseEvent::data(frame.to_string()))
+                .collect(),
+        )
+    }
+
+    fn content_blocks(body: &serde_json::Value) -> Vec<&serde_json::Value> {
+        body.get("messages")
+            .and_then(|messages| messages.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|message| message.get("content").and_then(|content| content.as_array()))
+            .flatten()
+            .collect()
+    }
+
+    fn block_type(block: &serde_json::Value) -> Option<&str> {
+        block.get("type").and_then(|kind| kind.as_str())
+    }
+
+    struct Order400Run {
+        result: crate::handle::CollectedSamplingResult,
+        events: Vec<SamplingEvent>,
+        bodies: Vec<serde_json::Value>,
+    }
+
+    async fn run_order_400(replies: Vec<xai_grok_test_support::ScriptedResponse>) -> Order400Run {
+        let server = xai_grok_test_support::MockInferenceServer::start()
+            .await
+            .expect("mock inference server");
+        for reply in replies {
+            server.enqueue_response("/v1/messages", reply);
+        }
+        let config = SamplerConfig {
+            base_url: server.url(),
+            model: "test".into(),
+            api_key: Some("test-key".into()),
+            api_backend: ApiBackend::Messages,
+            max_retries: Some(5),
+            max_completion_tokens: Some(4096),
+            ..Default::default()
+        };
+        let (events_tx, mut received) = mpsc::unbounded_channel();
+        let sampler = crate::actor::SamplerActor::spawn(
+            config.clone(),
+            RetryPolicy {
+                max_retries: 5,
+                ..Default::default()
+            },
+            events_tx,
+        );
+        let result = tokio::time::timeout(
+            Duration::from_secs(30),
+            sampler.submit_and_collect_with_config(
+                RequestId::from("order-400"),
+                order_400_request(),
+                config,
+            ),
+        )
+        .await
+        .expect("order-400 request finished");
+        let mut events = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            while let Ok(event) = received.try_recv() {
+                events.push(event);
+            }
+            let terminal = events.iter().any(|event| {
+                matches!(
+                    event,
+                    SamplingEvent::Completed { .. } | SamplingEvent::Failed { .. }
+                )
+            });
+            if terminal || tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let bodies = server
+            .requests()
+            .into_iter()
+            .filter(|entry| entry.path == "/v1/messages")
+            .filter_map(|entry| entry.body)
+            .collect();
+        Order400Run {
+            result,
+            events,
+            bodies,
+        }
+    }
+
+    fn assert_keeps_text_and_tool_use(body: &serde_json::Value) {
+        let blocks = content_blocks(body);
+        assert!(
+            blocks.iter().any(|block| {
+                block_type(block) == Some("text")
+                    && block.get("text").and_then(|text| text.as_str()) == Some("portable answer")
+            }),
+            "portable assistant text must survive the strip: {body}"
+        );
+        assert!(
+            blocks
+                .iter()
+                .any(|block| block_type(block) == Some("tool_use")),
+            "tool_use must survive the strip: {body}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn order_400_strips_and_retries_once() {
+        let _retry_env = xai_grok_test_support::EnvGuard::unset("GROK_MAX_RETRIES");
+        let run = run_order_400(vec![order_400_refusal(), order_400_success()]).await;
+        assert_eq!(
+            run.bodies.len(),
+            2,
+            "400 then 200 is exactly two dispatches, got {}",
+            run.bodies.len()
+        );
+        let first = run.bodies.first().expect("first dispatch");
+        let second = run.bodies.get(1).expect("second dispatch");
+        assert!(
+            content_blocks(first).iter().any(|block| {
+                block_type(block) == Some("thinking")
+                    && block.get("thinking").and_then(|text| text.as_str())
+                        == Some("OLD_ORDER_THINKING")
+            }),
+            "the first body still carries the stored thinking block: {first}"
+        );
+        assert_keeps_text_and_tool_use(first);
+        assert!(
+            content_blocks(second).iter().all(|block| {
+                !matches!(block_type(block), Some("thinking" | "redacted_thinking"))
+            }),
+            "the retry body has no thinking content blocks: {second}"
+        );
+        assert_keeps_text_and_tool_use(second);
+        assert_eq!(
+            run.events
+                .iter()
+                .filter(|event| matches!(event, SamplingEvent::ModelBoundStateStripped { .. }))
+                .count(),
+            1,
+            "exactly one persisted strip event"
+        );
+        assert!(
+            run.result.result.is_ok(),
+            "the stripped retry succeeds: {:?}",
+            run.result.result.as_ref().err()
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn order_400_second_occurrence_fails_closed() {
+        let _retry_env = xai_grok_test_support::EnvGuard::unset("GROK_MAX_RETRIES");
+        // A third 200 is enqueued so a missing fail-closed branch (a third
+        // dispatch) is observable instead of hanging on an empty script.
+        let run = run_order_400(vec![
+            order_400_refusal(),
+            order_400_refusal(),
+            order_400_success(),
+        ])
+        .await;
+        assert_eq!(
+            run.bodies.len(),
+            2,
+            "the second order 400 fails closed; no third dispatch, got {}",
+            run.bodies.len()
+        );
+        let err = run
+            .result
+            .result
+            .as_ref()
+            .expect_err("the turn fails with the original order 400");
+        let rendered = err.to_string();
+        assert!(
+            rendered.contains("redacted_thinking"),
+            "terminal error keeps the original message: {rendered}"
+        );
+        assert!(
+            rendered.contains("cannot be modified"),
+            "terminal error keeps the original message: {rendered}"
+        );
+        assert!(
+            run.events
+                .iter()
+                .any(|event| matches!(event, SamplingEvent::Failed { .. }))
+        );
+        assert!(
+            !run.events
+                .iter()
+                .any(|event| matches!(event, SamplingEvent::Completed { .. }))
+        );
+    }
 }
 
 #[cfg(test)]
