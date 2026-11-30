@@ -117,6 +117,56 @@ fn gen_hosted(rng: &mut Rng) -> Vec<HostedTool> {
     hosted
 }
 
+/// What [`inject_hosted_collision`] did to a case.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Collision {
+    None,
+    /// A deferred tool named after a present hosted tool, beside the generated tools.
+    Beside,
+    /// The same, with every other tool forced Immediate, so the colliding tool
+    /// is the only deferred one in the request and none reaches the wire.
+    Only,
+}
+
+/// About half of the cases that have a hosted tool get a deferred function tool
+/// named after that hosted tool's wire name. The encoder drops it for the
+/// collision, so it must not count toward the Server declaration. Half of those
+/// make it the only deferred tool, which is the case a predicate over the raw
+/// request tools gets wrong.
+fn inject_hosted_collision(
+    rng: &mut Rng,
+    tools: &mut Vec<GenTool>,
+    hosted: &[HostedTool],
+) -> Collision {
+    if hosted.is_empty() || !rng.bool() {
+        return Collision::None;
+    }
+    let name = hosted[rng.below(hosted.len())].wire_name();
+    if tools.iter().any(|tool| tool.spec.name == name) {
+        return Collision::None;
+    }
+    let only = rng.bool();
+    if only {
+        for tool in tools.iter_mut() {
+            tool.spec.exposure = ToolExposure::Immediate;
+        }
+    }
+    tools.push(GenTool {
+        spec: ToolSpec {
+            name: name.to_owned(),
+            description: Some(gen_description(rng)),
+            parameters: json!({"type": "object", "properties": {}}),
+            exposure: ToolExposure::Deferred,
+        },
+        strict: rng.bool(),
+    });
+    if only {
+        Collision::Only
+    } else {
+        Collision::Beside
+    }
+}
+
 fn request_for(
     tools: Vec<ToolSpec>,
     hosted: Vec<HostedTool>,
@@ -228,10 +278,13 @@ fn specs_of(tools: &[GenTool]) -> Vec<ToolSpec> {
     tools.iter().map(|tool| tool.spec.clone()).collect()
 }
 
-fn deferred_names(tools: &[GenTool]) -> Vec<String> {
+/// Deferred tools that reach the wire. A tool named after a hosted tool is
+/// dropped by the encoder, so it is not deferred on the wire.
+fn deferred_names(tools: &[GenTool], hosted: &[HostedTool]) -> Vec<String> {
     tools
         .iter()
         .filter(|tool| tool.spec.exposure == ToolExposure::Deferred)
+        .filter(|tool| !hosted.iter().any(|h| h.wire_name() == tool.spec.name))
         .map(|tool| tool.spec.name.clone())
         .collect()
 }
@@ -291,12 +344,41 @@ fn check_bodies(bodies: &Bodies, deferred: &[String], at: &str) -> Vec<String> {
     };
 
     let server_decls = declarations(&bodies.server);
-    if server_decls.len() != 1 {
+    // Declared iff an emitted tool carries defer_loading. Zero such tools:
+    // the Server body is the Off body (hs-live 400 on an empty surface).
+    let emitted_deferred = tool_array(&bodies.server)
+        .iter()
+        .any(|tool| tool.get("defer_loading") == Some(&Value::Bool(true)));
+    if emitted_deferred {
+        if server_decls.len() != 1 {
+            fail(
+                &mut failures,
+                "U2.ExactlyOneDeclaration",
+                format!(
+                    "server found {} declarations with defer_loading on the wire",
+                    server_decls.len()
+                ),
+            );
+        }
+    } else if !server_decls.is_empty() {
         fail(
             &mut failures,
             "U2.ExactlyOneDeclaration",
-            format!("server found {}", server_decls.len()),
+            format!(
+                "server found {} declarations with zero defer_loading tools",
+                server_decls.len()
+            ),
         );
+    } else {
+        let server_text = serde_json::to_string(&bodies.server).unwrap_or_default();
+        let off_text = serde_json::to_string(&bodies.off).unwrap_or_default();
+        if server_text != off_text {
+            fail(
+                &mut failures,
+                "U2.ExactlyOneDeclaration",
+                "zero-deferred server body differs from the Off body".to_owned(),
+            );
+        }
     }
     let client_decls = declarations(&bodies.client);
     if client_decls.len() != 1 {
@@ -343,8 +425,10 @@ fn check_bodies(bodies: &Bodies, deferred: &[String], at: &str) -> Vec<String> {
     if let Err(detail) = defer_held(&bodies.server, deferred) {
         fail(&mut failures, "U2.DeferLoadingKept", detail);
     }
-    let server_rest = serde_json::to_string(&strip_declarations(&bodies.server)).unwrap_or_default();
-    let client_rest = serde_json::to_string(&strip_declarations(&bodies.client)).unwrap_or_default();
+    let server_rest =
+        serde_json::to_string(&strip_declarations(&bodies.server)).unwrap_or_default();
+    let client_rest =
+        serde_json::to_string(&strip_declarations(&bodies.client)).unwrap_or_default();
     if server_rest != client_rest {
         fail(
             &mut failures,
@@ -425,12 +509,19 @@ fn u2_hosted_declaration() {
     let mut lines = Vec::with_capacity(CASES * 2 + 4);
     let mut failures = Vec::new();
     let mut strict_seen = 0usize;
+    let mut collisions_beside = 0usize;
+    let mut collisions_only = 0usize;
 
     for index in 0..CASES {
-        let generated = gen_tools(&mut rng);
-        strict_seen += generated.iter().filter(|tool| tool.strict).count();
+        let mut generated = gen_tools(&mut rng);
         let hosted = gen_hosted(&mut rng);
-        let deferred = deferred_names(&generated);
+        match inject_hosted_collision(&mut rng, &mut generated, &hosted) {
+            Collision::None => {}
+            Collision::Beside => collisions_beside += 1,
+            Collision::Only => collisions_only += 1,
+        }
+        strict_seen += generated.iter().filter(|tool| tool.strict).count();
+        let deferred = deferred_names(&generated, &hosted);
         let bodies = encode_case(&generated, &hosted, "hi");
         push_pair(&mut lines, &bodies.client, &bodies.server, &deferred);
         if index % 2 == 0 {
@@ -442,7 +533,7 @@ fn u2_hosted_declaration() {
     }
 
     let shipping = shipping_tools();
-    let deferred = deferred_names(&shipping);
+    let deferred = deferred_names(&shipping, &[]);
     let bodies = encode_case(&shipping, &[], "when does order 7 ship?");
     push_pair(&mut lines, &bodies.client, &bodies.server, &deferred);
     push_identity(&mut lines, &bodies.client, &bodies.client_baseline);
@@ -466,14 +557,23 @@ fn u2_hosted_declaration() {
     }
 
     write_trace(&lines);
-    assert!(
-        strict_seen > 0,
-        "the generator must cover the strict axis"
+    eprintln!(
+        "u2 hosted-name collisions: {collisions_beside} beside other tools, {collisions_only} as the only deferred tool, of {CASES} cases"
     );
+    assert!(
+        collisions_only > 0 && collisions_beside > 0,
+        "the generator must cover deferred tools that collide with a hosted name"
+    );
+    assert!(strict_seen > 0, "the generator must cover the strict axis");
     assert!(
         failures.is_empty(),
         "{} u2 contract failure(s):\n{}",
         failures.len(),
-        failures.iter().take(12).cloned().collect::<Vec<_>>().join("\n")
+        failures
+            .iter()
+            .take(12)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
     );
 }
