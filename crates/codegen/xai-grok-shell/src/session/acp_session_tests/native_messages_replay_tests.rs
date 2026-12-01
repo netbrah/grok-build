@@ -18780,6 +18780,20 @@ async fn messages_live_pending_blocks_destructive_compaction() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn ap_inactive_accepted_and_fidelity_next_request_bytes_equal() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (accepted, fidelity) =
+                super::native_history_policy_tests::ap_inactive_bytes().await;
+            assert_eq!(
+                accepted, fidelity,
+                "under production Inactive the next request body is byte-equal for Accepted 5.5 and its Fidelity twin"
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn messages_local_queue_joins_held_input() {
     const CHILD: &str = "K3Q_U3_CHILD";
     if std::env::var_os(CHILD).is_none() {

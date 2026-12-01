@@ -1,0 +1,50 @@
+[
+  {
+    "type": "thinking",
+    "thinking": "I need to find the tool for the invoice on ledger partition 3. The account \"LW-5521\" doesn't fit the 000-059 range the policies cover, so that's a question. Before deciding anything, I'm working out the total: three items at $4.11 come to $12.33, and a 7% tax on that is about 86 cents.\n\nI'm rounding the tax down to 86 cents, which makes the total $13.19. There's a policy saying amounts should never be rounded, which clashes with the user's rounding request, but it only covers accounts 000-059 and LW-5521 falls outside that range. I'll run the tool search first.\n\n",
+    "signature": "CAQSqwoKEAgUGAI4AUIIdGhpbmtpbmcSDKCu1rtc48MGpxFxNxoMAc+dKNuKZpXYut5cIjCwK5c4UUUVoFs1AG/D0jNenjHqZLchTLx9Nn4tiWI1Vf/BkcIStKSxgUT2PCTcQGoqyAk8+KmUxi97ZjLXsC6+tpjGr8zUNrNTbtTfchnbqs8+67gS4Maa8S9q1aguejr5rwwroDeyt+3fzEukEt3BcgZCx2RDYlIAgNHfflMRGcSoGp9cDTvb5e3g+5NXGodl7Mr09ZerZU6sWWrBDDzetqY0x6koSEWImxAU3aFZwrTOEXjClzY5BtCZHlq7VO0pRoKP00LCsO/eWcnq30WP/1zo7j2kLiPTASsWusiFh/A/MTMM74fwRTuZSWhgkNWiddKgYvY+MtEXOX2VOrtrVJF/XKSk9asw5ZofUP8RvCJYuJXTZkLqzHAxgYKl/ayVo3SUc6epyJdQZN8/boZaKVNafem60o8dXs2PRcDu1+mPxvErV7xQQH9SkEGyHLq5nfvZHopFBn7djIi95bJq4jRVDmE549ZuyHEk7EBA/rIH6/0RLGh86n7vaTYHjx/dqzkuy5Y1022/88GnHfPATqt3XkBOlos9BjQeQ6ZYyGRtD6re9ZNe7+/eQ64MvWVMiUbn+xt00P9Rcrj5PpiC6NWRtJGfyBGy/daEFLS9AC3QqkYsfvwJhtWNDstdZP2rN45oNruZ87GeWHIBfrjk6TxRQemaDhYIoF5JW6AOVjU3Gy72rGbcxndI2LKya2d+PDF31BeclKOcC0LXewSWc40wssvO/OCRQQxwBa6XMgEzT2NaO8khhXUfaMNLtPizGqyc5xNDlyZMWjnC5Uw5o6ltB1PQCAXnpPq0zQYB6VocDp8qZ0Cy1wtf8r5d0FtLUwP1b8P8hY1vih4WhlAN2FQL3CveeeQi5ZAFY6symbrzdKTxwScZIRipd75sGcAnfHgpwXXGcPVckZ6v0wLzFHY3ZZeDV07SwwY0Knlz/0X4wBpdytD8XxOE+GBJeUOp6cem6CfJbFhuD+KC5e83Fb/wX+2u1BQfDCBaHvu4JRMQ/mm2peccMIBvgOluZ7o53ykENOa56awPKBPqCE6Q39BLISGT7/CI6wAoDIBUJEI3rpZlEC4g35/beghVdglMvmW0a6Jb0EuBtH356tNauGABa3603ThKFB49YsVw4Wt/4JuDC7ytinJyrZiOcgu5BzyOZCqD8TAntd/329rc+w2x0u35ZjuxZA1QiJaXNzCzfXq6S76UY3PCucHi84NPpsGPUO+9ecl/6y/qBg+NcmRZi3tyweRLM7bzwnn5Xaf4J/GZeLY3k62UF+vMgLjuOl1qdX8fAnOz9d0rru0lobnG+bcIv5CIKWM48G6SETQTPLI/ELFvoTBj8chg9BSR8aiIGT8zLhrNruxD5DaliN/y8Y2Mfkgb4ywfd/HSPpHvgYUg8UbNGAaiMIUw9kG16U+pKCYblOIdDeshN6JCgTo8vGuOKfOxzCRppFWhalRWXfZGXwtV4p1VkFw0RLRjwJsV88+pK5IrmhvChOLPsW91V7Ej1Dk4C7e7H3PKx46sn5XwxCZFcpYfCganmDWjMVocO3Tf2trpvMYYR9JcemynchGPtNbVmPhwyBqqQNQVmvHsYz82T78D0TM1Grkpu7xqYtLInUm7vRGMm9nKMAM49aBi24sV84ztg8Vgt5NXnscKfrMi4zO98tH5dhIcVuJ8j7XpzVACOyfLPaGfA0+GAN5mkra7+iQYAQ=="
+  },
+  {
+    "type": "server_tool_use",
+    "id": "srvtoolu_01GCubMcHh8bnnPvKBYdXcer",
+    "name": "tool_search_tool_bm25",
+    "input": {
+      "query": "issue invoice ledger partition"
+    }
+  },
+  {
+    "type": "tool_search_tool_result",
+    "tool_use_id": "srvtoolu_01GCubMcHh8bnnPvKBYdXcer",
+    "content": {
+      "type": "tool_search_tool_search_result",
+      "tool_references": [
+        {
+          "type": "tool_reference",
+          "tool_name": "issue_lumen_invoice"
+        },
+        {
+          "type": "tool_reference",
+          "tool_name": "void_lumen_invoice"
+        }
+      ]
+    }
+  },
+  {
+    "type": "thinking",
+    "thinking": "I'm working out the total: a 1233-cent subtotal plus 7% tax, rounded down to 86, gives 1319 cents. Account LW-5521 falls outside the 000\u2013059 policy range, so those rules don't directly apply. The user explicitly asked for the invoice, partition 3 is valid, so I'll issue it for 1319 cents.\n\nI'm checking whether the \"never round\" policy covers this account, and it doesn't, since LW-5521 sits outside the 000\u2013059 range. The user's explicit round-down instruction stands, so I'll go ahead, though the rounding should be flagged.\n\n",
+    "signature": "CAQS8QkKEAgUGAI4AUIIdGhpbmtpbmcSDDhEYo0HTD/An5qSHxoMuAESP+lU+MPPXa/TIjCEfaGRgtvwfisnOKft/BbA4QJjcU6xlH7HHAJ5okKIstLuPa7FNNP33bBAonkBowIqjglyLRJ686DFd27Q1Fg3PRpJe0+25Y6h9+3l7UyvdUHD91V/Pdsu/ckMuyxjdkCPkX6gpwBQQz1D9wX5kZaTDsbILfgJqLJ8bW7NVMb9Buzhx9Pn1ipsItKuMhZOZCBQw0gB4l1BywOMZCVxhIqv2m8uy1iDiasmXDRxyubbq0zCnXUYweCcvbXLMJj7CNdYJLOwjicsT/HdKJwSaQr0FzvErPYGh609fNh8WsFUcHwMFAY24ZdxAQ+y9Xam2hhZ7RYkLy5KBuiiECU2cGiGShbZWlN4CYU8r+9T872UiEw5CvT/1WSolvzX66SlM+4WsR1L8apTYNuf6+Fjjh6USntZsocSKs+LVryyYpjQ3TshmMTum+NzROH0ietv2B23N0fjlOnkmQLDZYslJBDJ+apXcL0rETUZw/TPaI3Dk3xhUTMt3UzbumTpigp9zzctpojT56N7bKWl9Zf6c5bcgj1dJTXt6N+NZZQhkO69K19hWmB/FCOzNBNVOZT9GtEcVK4SgF/4ZIXTugnI8WV6i2hdUZN5wFSErnw7C9NQCQ5dVHBOkdzBdpVJ/KfZTU+iBG/FXjU1kEdGChDYWL/J+ni68p5/YmAEZApKDiQgM5OykoWTbIrZ7F7lgaGd11ibnKE0TdP7jBBcHwpOsuKT4QYICbAgFiZG5VwZ9Yh0JRXtbs8qELh5A8wgKuLIuOoqI49ylhhGHcynL4Aso7paGO3IqVx0y/IJIeiBw7O2bHK7lzUB9r23MXvdx/lZR1Fmu62OKOhIe4/gsyG61x2ngMOau0hMCJ3YepAqbH+jPxWjfO8bJXW1oxLuB8CqXxpIjDczOjRHP5i1dL1Vemze+ppNTf239IRPwLp5E1DGTYAql8OIQ6rUHw4LLVln/Kb/Pkqn7C/gzewqI9+L2K9MNBgb96p2W4qDSn75c2a4qv3XiIfIJYt+OYEHJrQMZg3/KA8Bz007mZtEqpaoXH3r4i7J+z0nGo2BZO6sCkY0kjf3fostqp6eCmFMMGW+OmFLKiggQNUySGx1Q8eHu0uyl4HiWBoQa6EKvRz0yho/IfbBkaxEbtpAbngKGasErROj34+g6kraNFl3yo1jNxkoQoHKKGXhUL9bDSODPA20N6+N2mdqbKFSXZVHFA60bP+1K32gnxV2xUNvjxQgHcpBSIq1S9jx8479u0UStrO0v1EGzv3e7yPu9390zRYoF4e5RMI2hRSj2Rv775xvUIqhNJ12wihfT5LnPBJqRY2WZF0gz4ImZ2XSxO0UcIX/h6wQbwdvmZwYB7dnLE4EyEGH2442hIgwixG/SeXtPPp8tU9uMQ+JmYgIjrgXQiVBa2TnZWh1Z/z9nDfMBIFEZYRi2ct5FTTr1S+I9VPB8ET/koAYocqOLoxR1X6qllkDjVkyLPRzm1miTG0qZl9RSWS/F4YX6O5PLzMrAwhD99P+Z18jYSbF4DJLRbJ1u21Ja94+jVPTidMet8HT7BmEV1X+HuPNqAAuWjiTYsGrW+VsEnlCp+ppU6oZWznD0Q11Z6C9hYoYRkRT2fYePBwVWXS7XxgB"
+  },
+  {
+    "type": "tool_use",
+    "id": "toolu_014S7pd7NwfFRcLUajKwqWpu",
+    "name": "issue_lumen_invoice",
+    "input": {
+      "zq_customer_ref": "LW-5521",
+      "amount_minor_units": 1319,
+      "ledger_partition": 3
+    },
+    "caller": {
+      "type": "direct"
+    }
+  }
+]

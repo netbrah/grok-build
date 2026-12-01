@@ -8684,6 +8684,328 @@ mod tests {
     }
 
     #[test]
+    fn k1_unadmitted_accepted_5_5_has_no_keep_or_finalization() {
+        use crate::conversation::projection::NativeHistoryAction;
+        let (context, candidate) = passive_plan_candidate_for(PassiveMembers::Pair).unwrap();
+        assert!(
+            candidate
+                .core
+                .decision
+                .groups
+                .iter()
+                .all(|group| group.action != NativeHistoryAction::Keep),
+            "an unadmitted Accepted checkpoint has no Keep: {:?}",
+            candidate
+                .core
+                .decision
+                .groups
+                .iter()
+                .map(|group| group.action)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            candidate
+                .core
+                .decision
+                .groups
+                .iter()
+                .any(|group| group.action == NativeHistoryAction::F),
+            "unadmitted discovery is the F projection"
+        );
+        let request = crate::ConversationRequest {
+            items: serde_json::from_slice(&candidate.post_history_bytes).unwrap(),
+            model: Some(context.capture.target.model.clone()),
+            search_admission: Some(context.capture.original_admission),
+            max_output_tokens: Some(4096),
+            ..Default::default()
+        };
+        let input = NativeHistoryPlanInput {
+            record: candidate.record.clone(),
+            input_history_bytes: candidate.input_history_bytes.clone(),
+            ledger_bytes: candidate.ledger_bytes.clone(),
+            lowering_request: &request,
+            post_history_bytes: candidate.post_history_bytes.clone(),
+            carrier: candidate.carrier.clone(),
+            identities: candidate.identities.clone(),
+            qualification: candidate.qualification.clone(),
+            core: candidate.core.clone(),
+        };
+        let plan = NativeHistoryPlan::checked(context, input).expect("unadmitted plan uses checked");
+        assert!(
+            plan.finalization.is_none(),
+            "finalization evidence is absent, not merely a non-Keep group"
+        );
+        let f_body = serde_json::to_value(crate::conversation::messages::build_messages_request(
+            &request,
+        ))
+        .unwrap();
+        let carrier_body: Value = serde_json::from_slice(plan.carrier.bytes()).unwrap();
+        assert_eq!(
+            carrier_body["messages"], f_body["messages"],
+            "unadmitted body bytes equal the F projection"
+        );
+    }
+
+    #[test]
+    fn k1b_unadmitted_checked_bound_has_no_finalization() {
+        let (context, candidate) = passive_plan_candidate_for(PassiveMembers::Pair).unwrap();
+        let capture = context.capture().clone();
+        let issuer = NativeHistoryAuthorityIssuer::default();
+        let owner = issuer
+            .issue_owner(
+                NativeHistorySealPurpose::OwningPrimary,
+                1,
+                capture.lineage.id.clone(),
+                1,
+            )
+            .expect("owner seal");
+        let bound = issuer
+            .issue_bound(&owner, capture.clone())
+            .expect("bound seal");
+        let history = capture.history.clone();
+        assert_eq!(
+            candidate.core.accounting.history, history,
+            "checked_bound compares the send boundary to accounting.history"
+        );
+        let durable_items: Vec<crate::ConversationItem> =
+            serde_json::from_slice(&candidate.input_history_bytes).unwrap();
+        assert_eq!(durable_items.len() as u64, history.items);
+        let entries: Vec<_> = durable_items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                let digest = super::super::projection::native_content_digest(
+                    &serde_json::to_vec(item).unwrap(),
+                );
+                NativeHistoryMappingEntry::durable(
+                    index as u32,
+                    digest.clone(),
+                    digest,
+                    vec![NativeHistoryTransform::Kept],
+                    None,
+                )
+            })
+            .collect();
+        let mapping = NativeHistoryTransformMapping::checked(history.clone(), history.clone(), entries)
+            .expect("identity mapping of the unadmitted history");
+        let owning = NativeHistoryRequestContext::captured(
+            NativeHistoryRequirement::Selected,
+            capture.clone(),
+            NativeHistoryWriteAuthority::OwningPrimary {
+                lineage: capture.lineage.id.clone(),
+                binding_generation: capture.binding_generation,
+                request: capture.issued_request.clone(),
+            },
+        );
+        let durable = candidate.input_history_bytes.clone();
+        let preparation = NativeBoundPreparation::issued(
+            NativeHistoryRequirement::Selected,
+            NativePreparationGrant::OwningPrimary,
+            capture.issued_request.clone(),
+            history.clone(),
+            mapping,
+            Some(capture.history_revision),
+            Some(capture.install_generation),
+            1,
+            1,
+        )
+        .with_issued_context(owning, bound, durable.clone())
+        .expect("issued owning-primary context");
+        let digest = history.digest.clone();
+        let checkpoint = NativeBlobRef {
+            kind: "checkpoint".into(),
+            byte_len: 2,
+            digest: digest.clone(),
+        };
+        let commit = NativeCompoundCommit {
+            record_kind: "native_compound_commit".into(),
+            schema_version: 3,
+            policy_revision: 1,
+            reader_floor: 3,
+            limits_revision: 2,
+            lineage: capture.lineage.id.clone(),
+            high_water: capture.native_generation + 1,
+            checkpoint: checkpoint.clone(),
+            transaction: "k1b".into(),
+            operation: NativeCompoundOperation::NativeCheckpoint,
+            previous_generation: capture.native_generation,
+            previous_checkpoint: Some(checkpoint),
+            previous_authority_digest: Some(digest.clone()),
+            before: NativeHistoryBefore {
+                boundary: history.clone(),
+                byte_len: durable.len() as u64,
+                raw_digest: digest,
+            },
+            after_image: None,
+            projection: None,
+        };
+        let bytes = serde_json::to_vec(&commit).unwrap();
+        let ack = NativeCompoundAck::from_commit(&commit, &bytes).expect("compound ack");
+        let certificate = issuer
+            .confirm_compound(&preparation, ack, &history)
+            .expect("owning-primary certificate");
+        let request = crate::ConversationRequest {
+            items: serde_json::from_slice(&candidate.post_history_bytes).unwrap(),
+            model: Some(capture.target.model.clone()),
+            search_admission: Some(capture.original_admission),
+            max_output_tokens: Some(4096),
+            ..Default::default()
+        };
+        let input = NativeHistoryPlanInput {
+            record: candidate.record.clone(),
+            input_history_bytes: candidate.input_history_bytes.clone(),
+            ledger_bytes: candidate.ledger_bytes.clone(),
+            lowering_request: &request,
+            post_history_bytes: candidate.post_history_bytes.clone(),
+            carrier: candidate.carrier.clone(),
+            identities: candidate.identities.clone(),
+            qualification: candidate.qualification.clone(),
+            core: candidate.core.clone(),
+        };
+        let plan = NativeHistoryPlan::checked_bound(preparation, certificate, input)
+            .expect("unadmitted owning-primary checked_bound is Ok");
+        assert!(
+            plan.finalization.is_none(),
+            "an unadmitted checked_bound plan has no finalization evidence"
+        );
+        let f_body = serde_json::to_value(crate::conversation::messages::build_messages_request(
+            &request,
+        ))
+        .unwrap();
+        let carrier_body: Value = serde_json::from_slice(plan.carrier.bytes()).unwrap();
+        assert_eq!(
+            carrier_body["messages"], f_body["messages"],
+            "unadmitted checked_bound carrier equals the F body"
+        );
+    }
+
+    #[test]
+    fn o5b_abandoned_terminal_empty_tail_incomplete_system_tail_still_ends_on_user() {
+        use crate::conversation::projection::NativeHistoryAction;
+        let source = NativeSource {
+            schema_version: 2,
+            lineage: "o5b".into(),
+            source_revision: 1,
+            producing_bindings: Vec::new(),
+            responses: Vec::new(),
+            ordered_blocks: Vec::new(),
+            eligible_snapshots: Vec::new(),
+            older_sources: Vec::new(),
+        };
+        let call = json!({"type":"server_tool_use","id":"srvtoolu_o5b","name":"tool_search_tool_regex","input":{}});
+        let item = super::super::tool_search::ToolSearchItem::from_wire(call).unwrap();
+        let shape = native_item_shape(&item, NativeIdAuthorship::Provider).unwrap();
+        let coordinate = NativeSourceCoordinate {
+            lineage: "o5b".into(),
+            producing_binding: "o5b-req".into(),
+            turn: 1,
+            item: 0,
+            response: 0,
+            block: 0,
+            submember: None,
+            occurrence: 0,
+        };
+        let group = NativeValidatedGroup {
+            record: NativeGroupRecord {
+                key: "o5b".into(),
+                family: "Messages".into(),
+                execution: "server".into(),
+                origin_ref: NativeBlobRef {
+                    kind: "producing_binding".into(),
+                    byte_len: 2,
+                    digest: "ab".into(),
+                },
+                validated_join: None,
+                keyless_server_fifo: false,
+                members: vec![coordinate.clone()],
+                duplicate_observations: Vec::new(),
+                state: "AbandonedPending".into(),
+            },
+            state: NativeGroupState::AbandonedPending,
+            primary: vec![(coordinate, item, shape)],
+            accepted: true,
+        };
+        let mut source = source;
+        source.responses.push(NativeResponseBoundary {
+            occurrence: 0,
+            request: "o5b-req".into(),
+            lease: 1,
+            attempt: 1,
+            continuation: 0,
+            provider_response_id: None,
+            source_stop_reason: Some("end_turn".into()),
+            block_start: 0,
+            block_end: 1,
+            stream_complete: true,
+            status: NativeResponseStatus::Accepted,
+        });
+        let mut ledger = NativeLedger::default();
+        ledger.lifecycle.terminal.insert(
+            "o5b-req:1".into(),
+            NativeTerminalMarker {
+                outcome: NativeUnavailable::Incomplete,
+                last_accepted_response: Some(0),
+                observed_bytes: 1,
+                failed_block: None,
+            },
+        );
+        let empty = native_pending_context(&source, &ledger, &[]);
+        assert!(
+            matches!(empty.next, NativeNextInput::None),
+            "an empty tail is None, never Fresh"
+        );
+        let refused = native_pending_action(&group, &source, &ledger, &empty);
+        assert!(
+            matches!(refused, Err(NativeUnavailable::Incomplete)),
+            "abandoned+terminal with an empty tail is Err(Incomplete), never OmitSendOnly: {refused:?}"
+        );
+
+        let system = native_pending_context(
+            &source,
+            &NativeLedger::default(),
+            &[ConversationItem::system("system-only tail")],
+        );
+        assert!(
+            matches!(system.next, NativeNextInput::Fresh),
+            "a System-only tail is Fresh"
+        );
+        let planned = s3f_pending_plan_candidate(
+            NativeGroupState::AbandonedPending,
+            match system.next {
+                NativeNextInput::Fresh => NativeNextInput::Fresh,
+                NativeNextInput::None => NativeNextInput::None,
+                NativeNextInput::Results { .. } => {
+                    panic!("a System-only tail is not Results")
+                }
+            },
+        )
+        .expect("System-only tail plans");
+        assert_eq!(
+            planned.core.decision.groups[0].action,
+            NativeHistoryAction::OmitSendOnly
+        );
+        let marked = crate::ConversationRequest {
+            items: vec![
+                ConversationItem::assistant("abandoned assistant"),
+                ConversationItem::system("system-only tail"),
+            ],
+            model: Some("claude-opus-5.5".into()),
+            max_output_tokens: Some(512),
+            ..Default::default()
+        };
+        let body = serde_json::to_value(crate::conversation::messages::build_messages_request(
+            &marked,
+        ))
+        .unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(
+            messages.last().unwrap()["role"],
+            "user",
+            "build_messages_request still ends on a user message: {body}"
+        );
+    }
+
+    #[test]
     fn native_results_continuation_requires_exact_results() {
         let plan = s3f_pending_plan_candidate(NativeGroupState::LivePending, NativeNextInput::Results {
         messages: vec![json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_s3f","content":"result"}]})],

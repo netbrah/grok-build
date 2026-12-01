@@ -8129,6 +8129,305 @@ async fn admitted_completed_group_keeps_on_replay() {
     );
 }
 
+fn accepted_55_discovery_blocks() -> Vec<serde_json::Value> {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../xai-grok-sampler/tests/fixtures/messages-order/claude-opus-5.5.json"
+    ))
+    .unwrap();
+    fixture["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|block| {
+            matches!(
+                block["type"].as_str(),
+                Some("server_tool_use" | "tool_search_tool_result")
+            )
+        })
+        .cloned()
+        .collect()
+}
+
+async fn append_accepted_55(
+    admit_origin: bool,
+    admit_receipt: bool,
+    fidelity: bool,
+) -> std::sync::Arc<crate::persistence::native::NativeCheckpoint> {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let h = TestHarness::new();
+    let mut raws = accepted_55_discovery_blocks();
+    assert_eq!(raws.len(), 4, "opus 5.5 has two complete discovery groups");
+    // The 5.5 result blocks name tools this unit harness does not install.
+    // `prepare_native_history_reproject` overwrites `referenced_members` from the
+    // raw and sets `current_backing` from `native_policy_backing`
+    // (`projection.rs:1691-1701`). A non-empty reference list with an empty
+    // inventory fails that backing check, so an admitted group Demotes even when
+    // the origin is Known and the receipt is `offline-approved`. a1–a3 pin those
+    // two admission predicates, which do not read the reference list. Empty
+    // `tool_references` is the same backing shape as `capture_completed_group`.
+    for raw in &mut raws {
+        if raw["type"] == "tool_search_tool_result"
+            && let Some(references) = raw.pointer_mut("/content/tool_references")
+        {
+            *references = serde_json::json!([]);
+        }
+    }
+    let outputs: Vec<_> = raws
+        .iter()
+        .map(|raw| ConversationItem::Discovery {
+            item: xai_grok_sampling_types::tool_search::ToolSearchItem::from_wire(raw.clone())
+                .unwrap(),
+        })
+        .collect();
+    let request = "accepted-5-5";
+    let lease = h
+        .handle
+        .begin_native_capture("mock".into(), request.into(), 1)
+        .await
+        .unwrap();
+    if admit_origin {
+        h.handle
+            .admit_producing_origin(request.into(), lease.clone(), known_origin("messages"))
+            .await
+            .unwrap();
+    }
+    if admit_receipt {
+        h.handle
+            .admit_qualification_receipt(request.into(), lease.clone(), "offline-approved".into())
+            .await
+            .unwrap();
+    }
+    let status = if fidelity {
+        NativeResponseStatus::PartialTerminal(NativeUnavailable::Fidelity)
+    } else {
+        NativeResponseStatus::Accepted
+    };
+    let view_roles = if fidelity {
+        Vec::new()
+    } else {
+        outputs
+            .iter()
+            .enumerate()
+            .map(|(index, _)| Some((index as u64, "Discovery".into())))
+            .collect()
+    };
+    let view_digests = if fidelity {
+        Vec::new()
+    } else {
+        outputs
+            .iter()
+            .map(|output| {
+                crate::persistence::native::history_boundary(std::slice::from_ref(output))
+                    .unwrap()
+                    .digest
+            })
+            .collect()
+    };
+    let blocks = if fidelity {
+        Vec::new()
+    } else {
+        raws.iter()
+            .enumerate()
+            .map(|(index, raw)| NativeCapturedBlock {
+                wire_index: index as u32,
+                arrival_ordinal: index as u64,
+                raw: raw.to_string(),
+                partial_json: None,
+                state: NativeBlockState::ClosedFaithful,
+            })
+            .collect()
+    };
+    let captured = NativeAttemptEvidence {
+        attempt: 1,
+        admitted: true,
+        response_started: true,
+        provider_response_id: Some(serde_json::json!("msg_accepted_55")),
+        source_stop_reason: Some("tool_use".into()),
+        stream_complete: !fidelity,
+        status,
+        blocks,
+        usage: std::collections::BTreeMap::from([("input_tokens".into(), serde_json::json!(10))]),
+        messages_metadata: NativeMessagesCapture::CompatibilityUnrecorded,
+        latency_ms: Some(1),
+        http_dispatches: 1,
+        observed_bytes: 400,
+        failed_block: None,
+        view_roles,
+        view_digests,
+    };
+    let admitted_flag = captured.admitted;
+    let block_count = captured.blocks.len();
+    let ack = h
+        .handle
+        .append_native_evidence(
+            request.into(),
+            lease,
+            NativeEvidenceEvent::Attempt(std::sync::Arc::new(captured)),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(ack, crate::persistence::native::NativeAppendAck::Applied { .. }),
+        "the 5.5 attempt is Applied, admitted={admitted_flag} blocks={block_count} ack={ack:?}"
+    );
+    if !fidelity {
+        for output in outputs {
+            h.handle.push_model_output(output);
+        }
+    }
+    h.handle.get_conversation().await;
+    h.handle.read_native_history().await.unwrap().checkpoint.unwrap()
+}
+
+#[tokio::test]
+async fn a1_unadmitted_accepted_5_5_group_is_f() {
+    use xai_grok_sampling_types::conversation::projection::NativeHistoryAction;
+    let (route, domain) = keep_route();
+    let request = xai_grok_sampling_types::ConversationRequest::default();
+    let stored = append_accepted_55(false, false, false).await;
+    assert_eq!(stored.source.producing_bindings.len(), 1);
+    assert_eq!(stored.source.producing_bindings[0].origin["status"], "Unknown");
+    assert_eq!(stored.source.producing_bindings[0].receipt, None);
+    let actions = stored
+        .qualified_group_actions(&request, &route, &domain)
+        .unwrap();
+    assert!(
+        actions.iter().any(|action| *action == NativeHistoryAction::F),
+        "unadmitted 5.5 discovery is F, actions={actions:?}"
+    );
+    assert!(
+        !actions.contains(&NativeHistoryAction::Keep),
+        "unadmitted 5.5 discovery does not Keep, actions={actions:?}"
+    );
+    let mut receipt_only = (*stored).clone();
+    receipt_only.source.producing_bindings[0].receipt = Some("offline-approved".into());
+    let (links, accounting) = match &receipt_only.identity {
+        xai_grok_sampling_types::conversation::native_search_history::NativeIdentityExtension::Revision2 {
+            eligible_member_links,
+            eligible_member_accounting,
+        } => (eligible_member_links.clone(), eligible_member_accounting.clone()),
+        xai_grok_sampling_types::conversation::native_search_history::NativeIdentityExtension::Revision1Unknown => {
+            (Vec::new(), Vec::new())
+        }
+    };
+    let source_bytes = match receipt_only.record.schema_version {
+        1 => serde_json::to_vec(&receipt_only.source).unwrap(),
+        2 => serde_json::to_vec(
+            &xai_grok_sampling_types::conversation::native_search_history::NativeSourceV2::from_parts(
+                receipt_only.source.clone(),
+                links.clone(),
+            ),
+        )
+        .unwrap(),
+        3 => serde_json::to_vec(
+            &xai_grok_sampling_types::conversation::native_search_history::NativeSourceV3::from_parts(
+                receipt_only.source.clone(),
+                links,
+            ),
+        )
+        .unwrap(),
+        other => panic!("unexpected native schema {other}"),
+    };
+    let source_digest = crate::persistence::native::digest(&source_bytes);
+    let source_ref = xai_grok_sampling_types::conversation::native_search_history::NativeBlobRef {
+        kind: "source".into(),
+        byte_len: source_bytes.len() as u64,
+        digest: source_digest.clone(),
+    };
+    receipt_only
+        .blobs
+        .insert(source_digest.clone(), std::sync::Arc::<[u8]>::from(source_bytes));
+    receipt_only.record.source = source_ref.clone();
+    receipt_only.record.lineage.source_digest = source_digest.clone();
+    receipt_only.ledger.source_digest = source_digest;
+    let ledger_bytes = match receipt_only.record.schema_version {
+        1 => serde_json::to_vec(&receipt_only.ledger).unwrap(),
+        2 => serde_json::to_vec(
+            &xai_grok_sampling_types::conversation::native_search_history::NativeLedgerV2::from_parts(
+                receipt_only.ledger.clone(),
+                accounting,
+            ),
+        )
+        .unwrap(),
+        3 => serde_json::to_vec(
+            &xai_grok_sampling_types::conversation::native_search_history::NativeLedgerV3::from_parts(
+                receipt_only.ledger.clone(),
+                accounting,
+                Vec::new(),
+            ),
+        )
+        .unwrap(),
+        _ => unreachable!(),
+    };
+    let ledger_digest = crate::persistence::native::digest(&ledger_bytes);
+    receipt_only.record.ledger = xai_grok_sampling_types::conversation::native_search_history::NativeBlobRef {
+        kind: "ledger".into(),
+        byte_len: ledger_bytes.len() as u64,
+        digest: ledger_digest.clone(),
+    };
+    receipt_only
+        .blobs
+        .insert(ledger_digest, std::sync::Arc::<[u8]>::from(ledger_bytes));
+    assert_eq!(
+        receipt_only.source.producing_bindings[0].origin["status"],
+        "Unknown"
+    );
+    let receipt_only_actions = receipt_only
+        .qualified_group_actions(&request, &route, &domain)
+        .unwrap_or_else(|error| panic!("receipt-only direct binding is F, plan {error:?}"));
+    assert!(
+        receipt_only_actions
+            .iter()
+            .any(|action| *action == NativeHistoryAction::F)
+            && !receipt_only_actions.contains(&NativeHistoryAction::Keep),
+        "a receipt without a Known origin stays F, actions={receipt_only_actions:?}"
+    );
+    let fidelity = append_accepted_55(false, false, true).await;
+    let fidelity_actions = fidelity
+        .qualified_group_actions(&request, &route, &domain)
+        .unwrap();
+    assert!(
+        fidelity_actions.is_empty(),
+        "Fidelity has no discovery view role, so no qualifiable group: {fidelity_actions:?}"
+    );
+}
+
+#[tokio::test]
+async fn a2_test_admitted_accepted_5_5_group_keeps() {
+    use xai_grok_sampling_types::conversation::projection::NativeHistoryAction;
+    let (route, domain) = keep_route();
+    let request = xai_grok_sampling_types::ConversationRequest::default();
+    let stored = append_accepted_55(true, true, false).await;
+    let actions = stored
+        .qualified_group_actions(&request, &route, &domain)
+        .unwrap();
+    assert!(
+        actions.contains(&NativeHistoryAction::Keep),
+        "test-only known origin plus offline-approved keeps, actions={actions:?} states={:?} origin={} receipt={:?}",
+        stored.ledger.groups.iter().map(|group| group.state.as_str()).collect::<Vec<_>>(),
+        stored.source.producing_bindings[0].origin,
+        stored.source.producing_bindings[0].receipt
+    );
+}
+
+#[tokio::test]
+async fn a3_known_without_receipt_is_f() {
+    use xai_grok_sampling_types::conversation::projection::NativeHistoryAction;
+    let (route, domain) = keep_route();
+    let request = xai_grok_sampling_types::ConversationRequest::default();
+    let stored = append_accepted_55(true, false, false).await;
+    assert_eq!(stored.source.producing_bindings[0].origin["status"], "Known");
+    assert_eq!(stored.source.producing_bindings[0].receipt, None);
+    let actions = stored
+        .qualified_group_actions(&request, &route, &domain)
+        .unwrap();
+    assert!(
+        actions.iter().any(|action| *action == NativeHistoryAction::F)
+            && !actions.contains(&NativeHistoryAction::Keep),
+        "Known without a receipt is F, actions={actions:?}"
+    );
+}
+
 fn u2_native_attempt(
     attempt: u64,
     payload: String,
