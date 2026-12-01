@@ -386,6 +386,104 @@ async fn c2_unadmitted_pending_blocks_compaction() {
         .await;
 }
 
+/// add30 B (HANDOFF-apex-harness.md:2339-2490 @478cfc1, øp Q3 "compaction
+/// check: only when the new path is on"): a session whose capture holds
+/// unadmitted pending evidence, ready for a manual `run_compact` (slash
+/// `/compact` and the ext `compact` request).
+async fn add30b_pending_unadmitted_session() -> (NativeHistorySession, MockInferenceServer) {
+    let (frames, content) = load_55("opus");
+    let (session, server) = sample_script(frames).await;
+    let retained = session
+        .actor
+        .chat_state_handle
+        .read_native_history()
+        .await
+        .unwrap()
+        .checkpoint
+        .unwrap();
+    let lineage = retained.record.lineage.id.clone();
+    let request_id = xai_grok_sampler::RequestId::random();
+    let lease = session
+        .actor
+        .chat_state_handle
+        .begin_native_capture(lineage, request_id.as_str().into(), 2)
+        .await
+        .unwrap();
+    let raw = content
+        .into_iter()
+        .find(|block| block["type"] == "server_tool_use")
+        .unwrap();
+    let ack = session
+        .actor
+        .chat_state_handle
+        .append_native_evidence(
+            request_id.as_str().into(),
+            lease,
+            xai_grok_sampling_types::conversation::native_search_history::NativeEvidenceEvent::Attempt(
+                std::sync::Arc::new(parked_attempt(false, raw)),
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(ack, xai_chat_state::persistence::native::NativeAppendAck::Unchanged));
+    let mut history = session.actor.chat_state_handle.get_conversation().await;
+    if !matches!(history.first(), Some(ConversationItem::System(_))) {
+        history.insert(0, ConversationItem::system("Preserve the captured native source."));
+        session.actor.chat_state_handle.replace_conversation(history);
+    }
+    assert!(session.actor.chat_state_handle.native_source_unretained().await);
+    server.set_response(
+        "<summary>Retain the captured native server call and its backed source.</summary>"
+            .repeat(24),
+    );
+    (session, server)
+}
+
+/// add30 B, Selected: manual `run_compact` during unadmitted pending evidence
+/// refuses with `native_history_pre_loss_compaction`, like `run_compact_only`.
+#[tokio::test(flavor = "current_thread")]
+async fn add30b_selected_manual_compact_refuses_unadmitted_pending() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (session, _server) = add30b_pending_unadmitted_session().await;
+            let refused = super::switch_projection::HISTORY_S3_TEST_REQUIREMENT
+                .scope(NativeHistoryRequirement::Selected, async {
+                    tokio::time::timeout(NATIVE_TIMEOUT, session.actor.run_compact())
+                        .await
+                        .expect("manual compaction decision")
+                })
+                .await;
+            assert_eq!(
+                refused.as_ref().err().and_then(refusal_code),
+                Some("native_history_pre_loss_compaction"),
+                "Selected: unadmitted pending evidence refuses manual compaction: {refused:?}"
+            );
+        })
+        .await;
+}
+
+/// add30 B, Inactive (production today): manual `run_compact` is unaffected
+/// by unadmitted pending evidence.
+#[tokio::test(flavor = "current_thread")]
+async fn add30b_inactive_manual_compact_is_unaffected_by_unadmitted_pending() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (session, _server) = add30b_pending_unadmitted_session().await;
+            let compacted = super::switch_projection::HISTORY_S3_TEST_REQUIREMENT
+                .scope(NativeHistoryRequirement::Inactive, async {
+                    tokio::time::timeout(NATIVE_TIMEOUT, session.actor.run_compact())
+                        .await
+                        .expect("manual compaction decision")
+                })
+                .await;
+            assert!(
+                compacted.is_ok(),
+                "Inactive: manual compaction is not gated: {compacted:?}"
+            );
+        })
+        .await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn c2b_pending_then_admitted_applied_clears_pending_and_allows_compaction() {
     tokio::task::LocalSet::new()
