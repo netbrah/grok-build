@@ -923,28 +923,48 @@ impl ChatStateActor {
     /// the model already saw the first answer, and the cancel stamp and ledger
     /// stay with it. Not in [`Self::push_message`], which assistant pushes share.
     pub(super) fn push_tool_result(&mut self, item: ConversationItem) {
-        if let ConversationItem::ToolResult(result) = &item
-            && xai_grok_sampling_types::tool_call_has_result(
-                &self.state.conversation,
-                &result.tool_call_id,
-            )
-        {
-            tracing::info!(
-                tool_call_id = %result.tool_call_id,
-                "Dropped a late tool result: the call already has a result (keep-first)"
-            );
+        if self.is_late_tool_result(&item) {
             return;
         }
         self.push_message(item);
     }
 
+    /// The keep-first check shared by every append path that can carry a
+    /// `ToolResult`: [`Self::push_tool_result`], model output and the
+    /// user-message pushes (the Selected native peer flush submits its buffered
+    /// results as a user-message batch). Logs and returns `true` when `item` is a
+    /// result for a call that already has one. (b′) in the integrity pass is the
+    /// backstop for anything installed wholesale (load, replace, compaction).
+    fn is_late_tool_result(&self, item: &ConversationItem) -> bool {
+        let ConversationItem::ToolResult(result) = item else {
+            return false;
+        };
+        if !xai_grok_sampling_types::tool_call_has_result(
+            &self.state.conversation,
+            &result.tool_call_id,
+        ) {
+            return false;
+        }
+        tracing::info!(
+            tool_call_id = %result.tool_call_id,
+            "Dropped a late tool result: the call already has a result (keep-first)"
+        );
+        true
+    }
+
     /// Persist model output already included in the provider's usage total.
     pub(super) fn push_model_output(&mut self, item: ConversationItem) {
+        if self.is_late_tool_result(&item) {
+            return;
+        }
         self.persist_and_push_message(item);
     }
 
     /// Persist model output whose provider response omitted usage.
     pub(super) fn push_unreported_model_output(&mut self, item: ConversationItem) {
+        if self.is_late_tool_result(&item) {
+            return;
+        }
         self.state.estimated_tokens_since_model += super::state::estimate_item_tokens(&item);
         self.persist_and_push_message(item);
     }
@@ -967,6 +987,11 @@ impl ChatStateActor {
         item: ConversationItem,
         reason: DanglingToolCallReason,
     ) {
+        // Checked before integrity repair, so a result that answers a still-dangling
+        // call is appended exactly as before; only a second result is dropped.
+        if self.is_late_tool_result(&item) {
+            return;
+        }
         // A turn-starting or mid-turn user item landing on a trailing continue reminder
         // means the continuation is dead — the stranded reminder must not sit before the new instruction.
         // A live reminder is never trailing here: its continuation is still in flight.
