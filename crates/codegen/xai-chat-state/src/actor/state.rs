@@ -228,8 +228,8 @@ impl ChatState {
             );
         }
         let mut load_repaired = Vec::new();
-        // add31 stamp scope (i): at load no build is bound yet, so only the
-        // switch stamps here; the ids feed the load pass either way.
+        // add31 stamp scope (i), øp Q2: at load no build is bound yet; the
+        // switch is on, so every load-repaired result is stamped (R2d).
         let stamp = crate::persistence::native::NATIVE_CANCEL_TRANSITION_WRITES_IN_INACTIVE
             .then_some(xai_grok_sampling_types::ToolResultRepair::UserCancelled);
         let repaired = xai_grok_sampling_types::repair_dangling_tool_calls_stamped(

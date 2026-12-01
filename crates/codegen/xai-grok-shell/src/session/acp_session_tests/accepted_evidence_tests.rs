@@ -1165,37 +1165,6 @@ async fn kp_port_b_harness_halt_of_incomplete_accepted_tool_use_abandons_group_a
         .await;
 }
 
-/// HOLD (øp): `NATIVE_CANCEL_TRANSITION_WRITES_IN_INACTIVE` defaults to no
-/// write, so a cancel of a turn bound under Inactive records nothing and a
-/// later Selected send still meets the LivePending wedge. This pins the held
-/// consequence so flipping the switch is a visible change.
-#[tokio::test(flavor = "current_thread")]
-async fn kp_port_b_inactive_cancel_under_default_switch_keeps_the_held_wedge() {
-    assert!(!xai_chat_state::persistence::native::NATIVE_CANCEL_TRANSITION_WRITES_IN_INACTIVE);
-    tokio::task::LocalSet::new()
-        .run_until(async {
-            let drive = drive_cancel(
-                o2c_incomplete_tool_use_frames(),
-                "toolu_o2c".into(),
-                false,
-                CancelledTurn::PrimaryInactive,
-                CancelRoute::UserPrompt,
-            )
-            .await;
-            assert!(
-                drive.cancel_state.split(',').any(|state| state == "LivePending"),
-                "default switch: no Inactive cancel write, states={}",
-                drive.cancel_state
-            );
-            assert!(
-                drive.commit.starts_with("Err"),
-                "held: the next Selected send still refuses, commit={}",
-                drive.commit
-            );
-        })
-        .await;
-}
-
 /// R1 (øp Q1, 2026-12-01 14:16 ET: "flip NATIVE_CANCEL_TRANSITION_WRITES_IN_INACTIVE
 /// to true"): a cancel of a turn bound under Inactive writes the cancel
 /// transition, so a later Selected send is not wedged on LivePending.

@@ -146,12 +146,15 @@ pub mod native {
         pub checkpoint: Arc<NativeCheckpoint>,
     }
 
-    /// kp-port-b cancel transition, øp HOLD (add30 A, øp item 1): whether a
-    /// user cancel or harness halt writes the LivePending -> AbandonedPending
-    /// checkpoint transition when the cancelled turn's bound build was Inactive.
-    /// `false` (conservative): only a Selected bound build, or a Selected owner
-    /// registration for the load pass, writes it. This is the single switch.
-    pub const NATIVE_CANCEL_TRANSITION_WRITES_IN_INACTIVE: bool = false;
+    /// kp-port-b cancel transition (add30 A, øp item 1): whether a user cancel
+    /// or harness halt writes the LivePending -> AbandonedPending checkpoint
+    /// transition when the cancelled turn's bound build was Inactive.
+    /// øp, 2026-12-01 14:16 ET: Q1 "flip NATIVE_CANCEL_TRANSITION_WRITES_IN_INACTIVE
+    /// to true" and Q2 "stamp load-repaired cancel results in every mode".
+    /// `true`: the cancel write (`write_native_cancel`), the integrity-repair
+    /// stamp and the load stamp (`ChatState::new`) no longer depend on the
+    /// bound requirement.
+    pub const NATIVE_CANCEL_TRANSITION_WRITES_IN_INACTIVE: bool = true;
 
     /// Pending acknowledgement of a cancel-transition write (settled before the next command).
     pub(crate) struct NativeCancelAck {

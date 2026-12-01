@@ -13249,6 +13249,33 @@ async fn kpb_actor_with(
     actor
 }
 
+/// `kpb_actor_with`, but the bootstrap load pass is held by the test-only
+/// switch-off override (the pre-Q1 default), so the Selected owner
+/// registration pass is the one that runs. The override is cleared after the
+/// bootstrap; `ChatState::new` stamps either way (øp Q2).
+async fn kpb_actor_held(
+    conversation: Vec<ConversationItem>,
+    disk: &KpbDisk,
+    config: SamplingConfig,
+) -> ChatStateActor {
+    let (_tx, rx) = mpsc::unbounded_channel();
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let mut actor = ChatStateActor {
+        state: super::state::ChatState::new(conversation, config),
+        pruning_config: Default::default(),
+        persistence: Box::new(KpbPersistence(disk.clone())),
+        cmd_rx: rx,
+        event_tx,
+        cancellation_token: tokio_util::sync::CancellationToken::new(),
+        native_build_sequence: 0,
+        actor_nonce: 1,
+    };
+    actor.state.native.cancel_writes_in_inactive_override = Some(false);
+    actor.bootstrap_native_history().await;
+    actor.state.native.cancel_writes_in_inactive_override = None;
+    actor
+}
+
 /// An in-session actor: the conversation is installed without the load repair.
 async fn kpb_session(items: &[ConversationItem], disk: &KpbDisk) -> ChatStateActor {
     let mut actor = kpb_actor(Vec::new(), disk).await;
@@ -13312,26 +13339,40 @@ async fn kp_port_b_harness_halt_records_a_harness_halted_cancel() {
     assert!(!kpb_states(&stored).contains(&"LivePending".to_string()));
 }
 
+/// øp Q1 (2026-12-01 14:16 ET): the switch is on, so a cancel with no bound
+/// build or an Inactive one writes the transition. The `Some(false)` row is the
+/// test-only override standing in for the old held default.
 #[tokio::test]
-async fn kp_port_b_switch_default_writes_nothing_for_an_inactive_cancel() {
+async fn kp_port_b_q1_switch_on_writes_for_an_inactive_cancel() {
     assert!(
-        !crate::persistence::native::NATIVE_CANCEL_TRANSITION_WRITES_IN_INACTIVE,
-        "the øp hold defaults to no write in Inactive"
+        crate::persistence::native::NATIVE_CANCEL_TRANSITION_WRITES_IN_INACTIVE,
+        "øp Q1: the cancel transition writes in Inactive"
     );
     let (base, items, _) = kpb_live();
-    for (requirement, expect_write) in [
-        (None, false),
+    for (requirement, switch, expect_write) in [
+        (None, None, true),
         (
             Some(xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive),
+            None,
+            true,
+        ),
+        (
+            Some(xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive),
+            Some(false),
             false,
         ),
     ] {
         let disk = KpbDisk::with(&base);
         let mut actor = kpb_session(&items, &disk).await;
         actor.state.native.last_bound_requirement = requirement;
+        actor.state.native.cancel_writes_in_inactive_override = switch;
         actor.push_user_message(ConversationItem::user("next prompt"));
-        assert_eq!(disk.log().contains(&"k"), expect_write, "default switch, {requirement:?}");
-        assert!(kpb_states(&disk.stored()).contains(&"LivePending".to_string()));
+        assert_eq!(disk.log().contains(&"k"), expect_write, "{requirement:?} switch={switch:?}");
+        assert_eq!(
+            kpb_states(&disk.stored()).contains(&"LivePending".to_string()),
+            !expect_write,
+            "{requirement:?} switch={switch:?}"
+        );
     }
 }
 
@@ -13393,39 +13434,31 @@ async fn kp_port_b_c5_reload_after_a_crash_between_the_two_writes() {
         .unwrap();
     let disk = KpbDisk::with(&flipped);
     let mut actor = kpb_actor(items.clone(), &disk).await;
-    assert_eq!(actor.state.native.load_repaired, vec!["c1".to_string()]);
+    assert!(
+        actor.state.native.load_repaired.is_empty(),
+        "øp Q1: the bootstrap pass evaluated c1 (NoTarget) and cleared it"
+    );
     assert!(!disk.log().contains(&"k"), "nothing left to write");
     kpb_reload_clean(&mut actor, "k landed");
-    // Window crash-before-k: neither write landed. The load pass at the
-    // Selected owner registration applies the cancel for the load-repaired id.
+    // Window crash-before-k, bootstrap held (the test-only switch-off
+    // override): the load pass at the Selected owner registration applies the
+    // cancel for the load-repaired id.
     let disk = KpbDisk::with(&base);
-    let mut actor = kpb_actor(items.clone(), &disk).await;
+    let mut actor = kpb_actor_held(items.clone(), &disk, test_config()).await;
     assert_eq!(actor.state.native.load_repaired, vec!["c1".to_string()]);
     assert!(
         kpb_states(actor.state.native.checkpoint.as_ref().unwrap()).contains(&"LivePending".to_string()),
-        "the default switch does not write at an Inactive bootstrap"
+        "a held bootstrap writes nothing"
     );
     actor.apply_native_load_cancels(true);
     actor.settle_native_cancel_ack().await;
     assert!(disk.log().contains(&"k"), "the load pass writes the transition");
     kpb_reload_clean(&mut actor, "nothing landed");
-    // Switch on: the bootstrap pass applies it with no owner.
+    // øp Q1, switch on: the bootstrap pass applies it with no owner.
     let disk = KpbDisk::with(&base);
-    let (_tx, rx) = mpsc::unbounded_channel();
-    let (event_tx, _event_rx) = mpsc::unbounded_channel();
-    let mut actor = ChatStateActor {
-        state: super::state::ChatState::new(items.clone(), test_config()),
-        pruning_config: Default::default(),
-        persistence: Box::new(KpbPersistence(disk.clone())),
-        cmd_rx: rx,
-        event_tx,
-        cancellation_token: tokio_util::sync::CancellationToken::new(),
-        native_build_sequence: 0,
-        actor_nonce: 1,
-    };
-    actor.state.native.cancel_writes_in_inactive_override = Some(true);
-    actor.bootstrap_native_history().await;
+    let mut actor = kpb_actor(items.clone(), &disk).await;
     actor.settle_native_cancel_ack().await;
+    assert!(disk.log().contains(&"k"), "the bootstrap pass writes the transition");
     kpb_reload_clean(&mut actor, "switch on, bootstrap");
 }
 
@@ -13480,9 +13513,9 @@ async fn kp_port_b_owner_registration_runs_the_load_pass() {
     let (base, items, _) = kpb_live();
     let disk = KpbDisk::with(&base);
     let config = kpb_messages_config();
-    let mut actor = kpb_actor_with(items.clone(), &disk, config.clone()).await;
+    let mut actor = kpb_actor_held(items.clone(), &disk, config.clone()).await;
     assert_eq!(actor.state.native.load_repaired, vec!["c1".to_string()]);
-    assert!(!disk.log().contains(&"k"), "default switch: the Inactive bootstrap holds the ids");
+    assert!(!disk.log().contains(&"k"), "a held bootstrap keeps the ids");
     assert_eq!(
         actor.state.native.load_repaired,
         vec!["c1".to_string()],
@@ -13862,12 +13895,11 @@ async fn kp_port_b_r2_failed_cancel_write_heals_after_reload() {
     kpb_assert_healed(&actor, &disk, "R2");
 }
 
-/// c14 (add32 (1)): the residual wedge with the switch off. A Selected cancel
-/// crashes before k and h; the reload repairs in memory (unstamped under the
-/// default switch); the k queued by the Selected owner registration fails; a
-/// full-history write then persists the repaired history; restart. The load
-/// pass must still heal: the ids the registration k was queued for are
-/// stamped at queue time and persisted after k.
+/// c14 (add32 (1)): a Selected cancel crashes before k and h; the reload
+/// repairs in memory (stamped at load since øp Q2) with the bootstrap held;
+/// the k queued by the Selected owner registration fails; a full-history
+/// write then persists the repaired history; restart. The load pass must
+/// still heal from the durable stamp.
 #[tokio::test]
 async fn kp_port_b_c14_failed_registration_write_then_full_history_write_heals() {
     use std::sync::atomic::Ordering::SeqCst;
@@ -13878,11 +13910,15 @@ async fn kp_port_b_c14_failed_registration_write_then_full_history_write_heals()
     let disk = KpbDisk::with(&base);
     *disk.history.lock().unwrap() = items.clone();
     let config = kpb_messages_config();
-    // 2. Reload: repaired in memory, unstamped, ids held for registration.
-    let mut actor = kpb_actor_with(items.clone(), &disk, config.clone()).await;
+    // 2. Reload: repaired in memory and stamped (øp Q2), ids held for registration.
+    let mut actor = kpb_actor_held(items.clone(), &disk, config.clone()).await;
     assert_eq!(actor.state.native.load_repaired, vec!["c1".to_string()]);
-    assert_eq!(kpb_stamp_of(&actor.state.conversation, "c1"), Some(None));
-    assert!(!disk.log().contains(&"k"), "the default switch holds the bootstrap pass");
+    assert_eq!(
+        kpb_stamp_of(&actor.state.conversation, "c1"),
+        Some(Some(xai_grok_sampling_types::ToolResultRepair::UserCancelled)),
+        "øp Q2: the load stamps in every mode"
+    );
+    assert!(!disk.log().contains(&"k"), "the held bootstrap writes nothing");
     // 3. The Selected registration queues k, which fails on disk.
     disk.fail_native.store(true, SeqCst);
     let key = actor.state.native.issuer.registration_key();
@@ -13904,12 +13940,10 @@ async fn kp_port_b_c14_failed_registration_write_then_full_history_write_heals()
         kpb_states(&disk.stored()).contains(&"LivePending".to_string()),
         "the disk checkpoint is still pre-cancel"
     );
-    let log = disk.log();
-    let k = log.iter().position(|w| *w == "k");
-    let h = log.iter().position(|w| *w == "h");
-    assert!(
-        matches!((k, h), (Some(k), Some(h)) if k < h),
-        "the registration queues k, then the stamped history h: {log:?}"
+    assert_eq!(
+        disk.log(),
+        vec!["k"],
+        "the registration queues k; the load stamp already covers c1, so no h"
     );
     // 4. Any later full-history write persists the in-memory history.
     actor.rewrite_history(super::mutations::HistoryRewrite::RetainedPrune, |_| 1);
@@ -13921,7 +13955,7 @@ async fn kp_port_b_c14_failed_registration_write_then_full_history_write_heals()
         xai_grok_sampling_types::dangling_tool_call_ids(&on_disk).is_empty(),
         "nothing dangles on disk"
     );
-    let mut reloaded = kpb_actor_with(on_disk, &disk, config.clone()).await;
+    let mut reloaded = kpb_actor_held(on_disk, &disk, config.clone()).await;
     let key = reloaded.state.native.issuer.registration_key();
     let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let guard = reloaded
@@ -13958,7 +13992,7 @@ async fn kp_port_b_refused_registration_writes_no_cancel() {
     let disk = KpbDisk::with(&base);
     *disk.history.lock().unwrap() = items.clone();
     let config = kpb_messages_config();
-    let mut actor = kpb_actor_with(items.clone(), &disk, config.clone()).await;
+    let mut actor = kpb_actor_held(items.clone(), &disk, config.clone()).await;
     assert_eq!(actor.state.native.load_repaired, vec!["c1".to_string()]);
     disk.log.lock().unwrap().clear();
     let mut wrong_model = kpb_domain(&config);
@@ -13981,7 +14015,11 @@ async fn kp_port_b_refused_registration_writes_no_cancel() {
         assert_eq!(refused.err(), Some(NativeUnavailable::UnknownIdentity), "{leg}: refused");
         actor.settle_native_cancel_ack().await;
         assert!(disk.log().is_empty(), "{leg}: a refused registration writes nothing: {:?}", disk.log());
-        assert_eq!(kpb_stamp_of(&actor.state.conversation, "c1"), Some(None), "{leg}: not stamped");
+        assert_eq!(
+            kpb_stamp_of(&actor.state.conversation, "c1"),
+            Some(Some(xai_grok_sampling_types::ToolResultRepair::UserCancelled)),
+            "{leg}: only the load stamp (øp Q2)"
+        );
         assert_eq!(actor.state.native.load_repaired, vec!["c1".to_string()], "{leg}: ids kept");
         assert!(kpb_states(&disk.stored()).contains(&"LivePending".to_string()));
     }
@@ -14000,7 +14038,11 @@ async fn kp_port_b_refused_registration_writes_no_cancel() {
         .await;
     assert!(guard.is_ok(), "accepted: {:?}", guard.as_ref().err());
     actor.settle_native_cancel_ack().await;
-    assert_eq!(disk.log(), vec!["k", "h"], "the accepted registration cancels, then stamps");
+    assert_eq!(
+        disk.log(),
+        vec!["k"],
+        "the accepted registration cancels; the load stamp already covers c1 (øp Q2), so no h"
+    );
     assert!(!kpb_states(&disk.stored()).contains(&"LivePending".to_string()));
 }
 
@@ -14103,16 +14145,19 @@ async fn kp_port_b_r2d_full_history_write_before_registration_then_restart_heals
     }
 }
 
-/// add31 stamp scope (i): stamped only under the `write_native_cancel` gate
-/// (Selected bound build, or the switch); default Inactive stays unstamped.
+/// add31 stamp scope (i): stamped under the `write_native_cancel` gate. Since
+/// øp Q1/Q2 the switch is on, so every mode stamps; the `Some(false)` row is the
+/// test-only override standing in for the old held default.
 #[tokio::test]
 async fn kp_port_b_stamp_scope_follows_the_cancel_gate() {
     use xai_grok_sampling_types::ToolResultRepair;
     use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
     let (base, items, _) = kpb_live();
     for (requirement, switch, halt, expect) in [
-        (None, None, false, None),
-        (Some(NativeHistoryRequirement::Inactive), None, false, None),
+        (None, None, false, Some(ToolResultRepair::UserCancelled)),
+        (Some(NativeHistoryRequirement::Inactive), None, false, Some(ToolResultRepair::UserCancelled)),
+        (Some(NativeHistoryRequirement::Inactive), None, true, Some(ToolResultRepair::HarnessHalted)),
+        (Some(NativeHistoryRequirement::Inactive), Some(false), false, None),
         (Some(NativeHistoryRequirement::Selected), None, false, Some(ToolResultRepair::UserCancelled)),
         (Some(NativeHistoryRequirement::Selected), None, true, Some(ToolResultRepair::HarnessHalted)),
         (Some(NativeHistoryRequirement::Inactive), Some(true), false, Some(ToolResultRepair::UserCancelled)),
