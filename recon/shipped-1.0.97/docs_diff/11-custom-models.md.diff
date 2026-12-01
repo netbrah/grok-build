@@ -1,0 +1,115 @@
+--- upstream/11-custom-models.md
++++ 1.0.97/11-custom-models.md
+@@ -6,7 +6,7 @@
+ 
+ ## Default Models
+ 
+-By default, Grok uses models hosted by SpaceXAI, and new sessions start with `grok-4.5`. Default models require no configuration. Authenticate with `grok login` or an API key, then start a session.
++By default, Grok uses models hosted by SpaceXSI, and new sessions start with `grok-4.5`. Default models require no configuration. Authenticate with `grok login` or an API key, then start a session.
+ 
+ List all available models:
+ 
+@@ -109,9 +109,12 @@
+ Grok resolves the API key in this order:
+ 
+ 1. The `api_key` field in the model config
+-2. The environment variable(s) named by `env_key` — a single string or an array of names. The first set, non-empty value wins (for example `env_key = ["ANTHROPIC_AUTH_TOKEN", "LC_ANTHROPIC_AUTH_TOKEN"]` for SSH `LC_*` forwarding)
++2. The environment variable(s) named by `env_key` — a single string or an array of names. The first set, non-empty value wins (for example `env_key = ["MY_PROVIDER_API_KEY", "LC_MY_PROVIDER_API_KEY"]` for SSH `LC_*` forwarding)
+ 3. Your signed-in session token (from `grok login`), for a model with no `api_key`/`env_key` of its own
+ 4. The `XAI_API_KEY` environment variable (global fallback; Grok also accepts `GROK_CODE_XAI_API_KEY` for backward compatibility)
++
++When a model sets its own `api_key` or `env_key` but the key is empty or its variables are unset, Grok does not send your session token to a `base_url` the model set, or `XAI_API_KEY` to an `api_base_url` (`base_url` when unset) the model set, unless that URL is an xAI host or the matching `[endpoints]` URL, which every model without its own key already uses. The request then carries no key, and the log names what is missing.
++On the daemon route, such a model gets no `XAI_API_KEY` at a model endpoint that is neither an xAI host nor `[endpoints] xai_api_base_url`. A key or key helper set for that endpoint still keys it.
+ 
+ ### Context Window
+ 
+@@ -172,6 +175,27 @@
+ 
+ > **Note on `stream_tool_calls`:** this one affects request *shape*, not just sampling. A few endpoints (some BYOK providers) expect it left unset; if a global `stream_tool_calls = true` causes problems for such a model, opt that model out with `stream_tool_calls = false` in its `[model.<id>]` block.
+ 
++### Tool Schema Support
++
++Some providers accept only part of JSON Schema in tool input schemas. Declare what a model's provider lacks on its `[model.<id>]` table, and Grok adapts the schemas it sends that model. Models that declare nothing get unchanged schemas, whatever their name.
++
++- `supports_tool_schema_const = false`: the provider drops `const`, so a tool whose variants are tagged by `const` would reach the model untagged. Grok sends each `const` as a one-value `enum`.
++- `supports_tool_schema_untyped_union = false`: the provider rejects a `oneOf` or `anyOf` branch without a `type`. Grok sends such a union as one typed node.
++- `supports_tool_schema_root_union = false`: the provider rejects a root `oneOf`. `use_tool` then offers only its inline form.
++
++For example, Gemini through a gateway:
++
++```toml
++[model.gemini-4-argon]
++model = "gemini-4-argon"
++base_url = "https://gateway.example/v1"
++env_key = "GATEWAY_API_KEY"
++api_backend = "chat_completions"
++supports_tool_schema_const = false
++supports_tool_schema_untyped_union = false
++supports_tool_schema_root_union = false
++```
++
+ ### Request Query Parameters
+ 
+ Some gateways route or version on the query string. `query_params` appends percent-encoded query parameters to every request Grok makes for a model. For example, a gateway that selects an API version this way:
+@@ -213,21 +237,25 @@
+ notice = { severity = "warning", text = "This model is deprecated on Oct 15. Switch to grok-4.6.", label = "deprecated" }
+ ```
+ 
+-`severity` sets the banner color and is `info`, `warning`, or `critical`. It defaults to `info`. `text` is required, and long text wraps. `label` is an optional short tag shown before the text. A custom models endpoint can send the same object as `notice` or `_meta.notice` on a model entry. To remove a notice a built-in or remote model carries, set `notice = { text = "" }`.
++`severity` sets the banner color and is `info`, `warning`, or `critical`. It defaults to `info`. `text` is required, and long text wraps. `label` is an optional short tag shown before the text. A custom models endpoint can send the same object as `notice` or `_meta.notice` on a model entry. A `[model.<id>]` table keeps the notice and description of the built-in or remote model it names, by id or by `model`, unless it sets its own. To remove a notice a built-in or remote model carries, set `notice = { text = "" }`. With `auth_provider_command` and a models endpoint, `[model.<id>]` tables are ignored and the endpoint's notice is shown.
+ 
+ ---
+ 
+ ## Overriding Built-in Models
+ 
+-You can override specific fields of built-in models without redefining everything. Only specify the fields you want to change:
+-
+-```toml
+-# Override only the API key for a default model
+-[model.grok-4.6]
++You can override specific fields of built-in models without redefining everything. Only specify the fields you want to change. Quote a model id that contains a dot, as in `[model."grok-4.6"]` (see [Configuration](05-configuration.md#custom-models)).
++
++To override only the API key for a default model:
++
++```toml
++[model."grok-4.6"]
+ api_key = "my-api-key"
+-
+-# Override temperature and add a custom API key
+-[model.grok-4.6]
++```
++
++To override the temperature and add a custom API key:
++
++```toml
++[model."grok-4.6"]
+ temperature = 0.5
+ api_key = "sk-custom"
+ ```
+@@ -286,6 +314,8 @@
+ ```
+ 
+ On the Responses API, Grok asks for a `concise` reasoning summary by default; that is what the reasoning text shown in the UI comes from. `reasoning_summary` changes the request: `detailed` or `auto` for a fuller summary, or `none` to omit the field for gateways that reject it.
++
++Some Responses endpoints return a model's reasoning as plain text, with missing or empty encrypted content. On the daemon route, Grok sends that reasoning back on the turn's next request only when the model's table sets `supports_reasoning_text_replay` to `true`. An endpoint that refuses a plain-text reasoning item as input fails that request, so the key suits only an endpoint that accepts it.
+ 
+ ### AWS Bedrock (Mantle)
+ 
+@@ -370,7 +400,7 @@
+ models_base_url = "https://api.acme.com/v1"
+ 
+ # Override only the API key for a specific model
+-[model.grok-4.6]
++[model."grok-4.6"]
+ api_key = "my-api-key"
+ ```
+ 
+@@ -407,6 +437,8 @@
+ model = "my-custom-model"
+ supports_backend_search = true
+ ```
++
++On a model endpoint, the daemon starts without credential variables such as `XAI_API_KEY`, `GROK_AUTH` and `GROK_CODE_XAI_API_KEY`, so a web search model whose `env_key` names one of them gets no key there, and Grok warns at launch.
+ 
+ ---
+ 

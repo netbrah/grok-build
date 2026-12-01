@@ -1,0 +1,454 @@
+--- upstream/23-dashboard.md
++++ 1.0.97/23-dashboard.md
+@@ -1,10 +1,11 @@
+ # Agent Dashboard
+ 
+-The Agent Dashboard lists every top-level session in this pager process —
+-local sessions and forks — grouped by state. From one screen you can peek,
+-reply, attach, pin, rename, stop, or dispatch a new agent. Subagents are not
+-listed; they run under their parent, which already shows when work is in
+-flight.
++The Agent Dashboard lists your top-level sessions — local sessions and forks —
++grouped by state or working directory. Pagers on this computer that use the
++same Grok home share the list once each has opened its dashboard, so sessions
++another pager has open appear too. From one screen you can peek, reply, attach,
++pin, rename, stop, or dispatch a new agent. Subagents are not listed; they run
++under their parent, which already shows when work is in flight.
+ 
+ Not the agents modal (`/config-agents` / `/agents` — definitions and
+ personas), the session picker (`/resume` / `Ctrl+R`, past conversations on
+@@ -18,6 +19,10 @@
+ - **`/dashboard`** (aliases **`/agents-dashboard`**, **`/sessions`**) — open
+   from inside a session.
+ - **`Ctrl+\`** — same view as the slash command.
++- **`←` on an empty prompt** — from a session or the welcome screen, with the
++  prompt focused. A draft keeps `←` as a caret move, the scrollback keeps it
++  as collapse, and a picker or viewer open over the prompt (the rewind picker,
++  goal detail, a plan preview, a subagent's full-screen view) keeps it.
+ 
+ Hidden in minimal mode. Set `GROK_AGENT_DASHBOARD=0` or
+ `[dashboard].enabled = false` to disable.
+@@ -27,30 +32,37 @@
+ ## What you see
+ 
+ ```
+-  main ~/xai [Choose Ctrl+l]                    ◆ 2 awaiting │ ⋮ 1 working │ ◇ 1 idle
+-
+-  + New Agent                                Open Previous /resume │ Worktree Ctrl+w
+-
+-▌● reviewer · audit token flow    Awaiting your input            2m
+- ● implementer · fix login bug    Running: cargo test           12m
++  + New Agent                               Resume Session /resume │ Enable Worktree
++
++▌◆ reviewer · audit token flow    Awaiting your input            2m
++ ⋅ implementer · fix login bug    Running cargo test            12m
+  ⋅ refactor · feat/login          Responding…                   24m
+- ○ housekeeping                   idle                           1h
+- ● implementer · add login tests  8 tools · 1.2k tok            14m
+-╭─────────────────────────────────────────────────────────────────╮
++ ◇ housekeeping                   idle                           1h
++ ◆ implementer · add login tests  8 tools · 1.2k tok            14m
++╭────────────────────────────────────────── main · ~/app · Ctrl+l ╮
+ │ ❯ Dispatch a new agent                                          │
+ ╰─ dispatch ──────────────────────────────────────────────────────╯
+  ↑/↓ select (peek) · Enter open · Ctrl+R rename · Ctrl+T pin · Ctrl+X stop · ? help · Esc new
+ ```
+ 
+-The **header** shows where a new agent will run — the git branch and the
+-working directory — with state-count chips on the right (the same glyph
+-and colour as the rows, plus a label). Click the location
+-(or press `Ctrl+L`) to **choose** another directory; `/cd <path>` does the
+-same from the dispatch box.
+-
+-The **actions row** below it holds `+ New Agent` (the default cursor target
+-when no row is selected) and, on the right, `Open Previous` (the session
+-picker; workspace dashboard only) and the **worktree toggle**. `→` / `←`
++The dispatch box's **top border** shows where a new agent will run — the git
++branch and the working directory, then the `Ctrl+l` key that changes it — in
++the same dim text as the model and mode on the bottom border. On a narrow
++terminal the directory drops leading folders first (`…/app`); then the key
++hint goes, then the branch, and only then is the last folder cut. Click the
++location (or press `Ctrl+L`) to **choose** another directory; `/cd <path>` does
++the same from the dispatch box. Moving into a folder whose project settings would
++make Grok ask at startup asks the same question first. `y` saves trust and
++moves once the question has been up for half a second. Any other key stays.
++In that folder picker, typing a path or a click focuses the path field, so
++`/home/me` works right away; in vim mode, `/` or `i` focuses it first, as in `/resume`.
++Esc leaves the field, then clears the typed path, then closes the picker; in vim
++mode leaving the field also clears the path. When the chosen folder is in a git repo, a click toggles `[worktree:on/off]`. `Ctrl+W`
++deletes a word of the path you are typing.
++
++The **actions row** at the top holds `+ New Agent` (the default cursor target
++when no row is selected) and, on the right, `Resume Session` (the session
++picker) and the **worktree toggle**. `→` / `←`
+ move the cursor along the row in that order, stopping at either end. Like
+ every arrow on the dashboard, they navigate while the list has focus (`Tab`)
+ or while the dispatch box is empty, and edit the draft once you've typed
+@@ -58,39 +70,99 @@
+ vim mode `l` / `h` do the same but need the list focused, and stay inert in
+ search mode. `Enter` acts like a click on the focused item — create, open the
+ picker, or toggle worktree mode — and `Esc` steps back to `+ New Agent`. The
+-same actions are always a click or `/resume` / `Ctrl+W` away. With worktree mode on inside a git repo, the row
+-reads `+ New Agent in Worktree` / `Disable Worktree`, and the next dispatch
++same actions are a click away when the row has room (the worktree toggle needs a terminal at least 33 columns wide), and `Resume Session` is also `/resume`. `Ctrl+W` deletes a word in the dispatch box and the peek reply, as in the agent prompt; it doesn't toggle worktree mode. With worktree mode on inside a git repo, the row
++reads `+ New Agent in Worktree` / `Disable Worktree` (a narrow row keeps `+ New Agent` so `Disable Worktree` still fits), and the next dispatch
+ creates the agent in a fresh git worktree.
+ 
+-Each row is a top-level agent. Sort by state (Needs input → Working → Idle →
+-Inactive → Completed → Failed) so same-state rows sit together, or by working
+-directory (`Ctrl+G` toggles). **Inactive** is roster-only sessions owned by
+-other pager processes that this process has not loaded — background noise, so
+-the section **starts collapsed** (expand with `→` / click).
+-
+-Pinned rows keep their manual order in both grouping modes. Agent activity
+-and recent updates do not move them; `Shift+↑` / `Shift+↓` changes their order.
+-
+-To keep **Idle** scannable, only the most recent idle agents stay visible —
+-the 8 freshest, plus any active within the last hour. The rest fold into a
++Each row is a top-level agent. Sort by state (Needs input → Working → Idle) so
++same-state rows sit together, or by working directory (`Ctrl+G` toggles).
++Sessions this process has not loaded, such as those another pager has open or a
++`/fork`'s source once it closes, show as **Idle**.
++
++Pinned rows sit in their own section at the top and keep their order in both
++grouping modes: agent activity and recent updates do not move them. A new pin
++goes to the bottom of that section, and unpinning a row returns it to its
++group.
++
++`Shift+↑` / `Shift+↓` moves the selected row, pinned or not, one row up or down
++within its section: the pinned rows, a state group or a directory. It swaps
++with the next row you can see, skipping rows hidden by a search or the Idle
++fold, and those keep their order. The top and bottom rows of a section stay
++put; a move never wraps or crosses into another section. Rows below the moved
++pair that you have never moved keep sorting by status and recency.
++
++### Workspace mode
++
++With `[features] dashboard_workspace_mode` (or `GROK_DASHBOARD_WORKSPACE_MODE=1`),
++off by default, the first launch with the mode on switches the saved grouping
++to working directory, once per machine. After that the grouping is yours:
++`Ctrl+G` still switches to state grouping, and the choice persists across
++restarts. Turning the mode off leaves the saved grouping as it is. Inside a
++directory a new agent appears at the top, and after that a row moves only when
++you move it with `Shift+↑` / `Shift+↓`: status changes, finished turns and
++other activity never reorder rows. A session on another computer can't be
++moved and stays at the bottom of its directory, below the rows you have moved.
++A row that an older Grok added sorts by its last change until a newer Grok
++next opens the workspace. Pinned rows work as above.
++
++In a directory, a move gives a position to both rows of the pair and every
++row below them, except sessions on another computer. State grouping, and Grok with the mode off, sort by the same
++positions, so after `Ctrl+G` those rows lead their status group in that order
++and never fold under **Idle**. Otherwise state grouping sorts as it does
++without the mode.
++
++In either grouping, an idle agent whose turn ended since you last opened it
++shows a `●` in place of its idle icon. Opening the agent clears it; peeking
++does not. A working or awaiting-input row shows that instead. Each directory
++header names both, for example `app · 2 need input · 1 unread`, in place of its
++row count. The dot survives a restart. A turn that ends while Grok is closed,
++or starts and ends while it is disconnected, shows as idle, not unread. Grok
++is sure to keep unread marks only from the first time a launch opens the
++dashboard. In a tab that closes, or a launch that quits, before then, a turn
++that ends unseen may show as idle and an agent you open may keep its `●`.
++
++To keep **Idle** scannable, it shows its first 8 rows, every row a move has
++given a position (outside workspace mode, the moved pair and the rows above
++it), every agent active within the last hour, and every unread row (the `●`
++above). The rest fold into a
+ **"N more"** row at the bottom of the group; select it and press `Enter` /
+ `→` (or click) to expand, `←` to re-fold. The Idle header always shows the
+-true total. Folding is suspended while a filter or search is active.
++true total. Folding is suspended while a filter or search is active. A
++position lasts across restarts until the row is unpinned or deleted, and a
++move in any section or grouping can give one, so such a row never folds.
+ 
+ State icons match other session lists in Grok Build:
+ 
+ - `⋅`/`:`/`⸬`/`⁙` — animated spinner for **Working**
+-- `●` — filled circle for **Needs input**, **Completed**, **Failed**,
+-  **Blocked** (color: yellow / green / red / amber)
+-- `○` — hollow circle for **Idle** and **Inactive**
++- `◆` — filled diamond for **Needs input** (yellow)
++- `◇` — hollow diamond for **Idle**
++- `●` — filled circle for an unread **Idle** row in workspace mode (above)
++
++The legacy Windows console draws them as `.`/`:`/`·`, `♦`, `○` and `•`.
+ 
+ A row stays **Working** while it has live background work even if its turn
+-has finished — a background task, a `monitor`, or an active scheduled
+-`/loop`. The activity line says what is still running (for example
+-`1 monitor · 2 loops still running`).
+-
+-There are no inline group headers; sort order keeps same-state rows adjacent,
+-and the per-row dot + color shows the group.
++has finished — a background task, a `monitor`, an active scheduled `/loop`,
++a running subagent, or a running workflow. The row's chips count each kind.
++`Ctrl+X` on the row stops its turn, background tasks, loops, subagents and
++workflow runs. Two kinds are out of its reach: the subagents of a session
++running on another computer, and workflow runs in a session that can't manage
++them. A row with only those left can still be archived.
++A row whose workflow is paused at its agent budget waits for you: it shows
++**Needs input** with a `Pending: agent budget for <workflow>` line until the
++run gets a higher budget or you stop it. Stopping it asks once: the first
++`Ctrl+X` arms, and the second within 2s stops the session's work, the paused
++run included. While a turn or a queued prompt keeps that row Working, `Ctrl+X`
++stops that work, and any other live background work, but leaves the paused run,
++which then waits for you again. If the row changes between the two presses, the
++second press counts as a first press on the row as it is then: it stops a run
++that resumed, or a turn that started, at once, and only arms the
++archive of a session whose run ended.
++
++Each group starts with a title and its row count. When grouping by directory,
++the title is the folder's path (for example `~/code/app 3`), and pinned rows
++sit under their own `Pinned` title. Unlike the state section titles described
++below, directory titles only label the group: navigation and clicks skip them,
++and they don't collapse.
+ 
+ **Dashboard preview** is under **Appearance** in `/settings` (search for "preview").
+ The list gains space when you turn off the preview and reply panel.
+@@ -114,7 +186,7 @@
+ | `→` / `←` (on a section title) | Expand / collapse the section (`l` / `h` in vim mode) |
+ | `Enter` (on a section title) | Toggle the section collapsed / expanded |
+ | `Enter` (empty reply) | Open the selected agent full-screen (details view) |
+-| `Ctrl+S` | Send the peek reply and open the agent (or dispatch and attach a new session) |
++| `Ctrl+S` | Send the peek reply and open the agent (or dispatch and attach a new session); a row command such as `/rename` runs and stays on the dashboard |
+ | `Shift+Enter` / `Alt+Enter` | Newline in the reply / dispatch input |
+ | `1`–`9` | Answer a pending permission / ask question when peek shows options |
+ | `Enter` (typed reply) | Send / queue the reply to the selected agent |
+@@ -123,42 +195,58 @@
+ | `Ctrl+R` | Rename selected row |
+ | `Ctrl+T` | Pin / unpin |
+ | `Ctrl+G` | Toggle grouping (state ↔ directory) |
+-| `Ctrl+X` | Cancel a running turn, or press twice within 2s to permanently delete |
+-| Hover + click `[✗]` | Permanently delete an idle/done row (click again to confirm) |
+-| `Shift+↑` / `Shift+↓` | Reorder pinned rows |
++| `Ctrl+X` | Cancel a running turn or stop its background work, or press twice within 2s to archive an idle/done row |
++| Hover + click `[✗]` | Archive an idle/done row (click again to confirm) |
++| `Shift+↑` / `Shift+↓` | Move the selected row up / down within its section |
++| `Ctrl+C` | Clear the focused dispatch or reply draft; otherwise quit as elsewhere (press twice, or once with `ui.single_ctrl_c_quit`) |
+ | `Esc` | Step back: cancel search → close peek → clear filter → unfocus dispatch → unselect row → exit. Never clears a typed dispatch draft (`Ctrl+U` / `Ctrl+C` for that) |
+-| `Ctrl+\` | Return from details view, or exit dashboard |
++| `Ctrl+\` | Return from details view, or exit dashboard. Does nothing while a modal, picker or dialog is open; close it first. On the folder-trust question it declines, like any key but `y` |
+ | `Ctrl+.` (alt: `?`) | Keyboard shortcuts cheatsheet. Footer shows `?` when `Ctrl+.` cannot be delivered. Bare `?` opens help when list-focused or the draft is empty |
+ 
+ When grouping by state, each group has a **section title** (for example
+ `Working`, `Idle`) with a `▸`/`▾` marker. Select a title and press `→` /
+ `←` to expand or collapse (`l` / `h` in vim mode). Click toggles; hover
+ brightens. Collapse state is remembered while the dashboard stays open.
+-**Inactive** starts collapsed each time the pager starts; expanding it sticks
+-until you quit.
+ 
+ Opening a row shows the agent's conversation in the **details view**. The
+ session's own header row does the work — no extra title band: the agent's
+-name leads it (`name │ main ~/xai`; omitted for an unnamed session), and on
++name leads it (`name │ main ~/app`; omitted for an unnamed session), and on
+ the right, after the usual chips, sit `‹ 2/5 ›` (your position among the
+ dashboard's agents; hidden when there is only one) and `[Dashboard]`. Keys
+-go to the attached agent; `Esc` / `Ctrl+\` (or `[Dashboard]`) return to the
+-dashboard; `‹` / `›` cycle agents. The shortcuts bar shows
++go to the attached agent; `Esc` / `Ctrl+\` (or `[Dashboard]`), or `←` on an
++empty prompt, return to the dashboard; `‹` / `›` cycle agents. The shortcuts bar shows
+ `Ctrl+\: back to dashboard`. Gotcha: `Esc` only returns; `/exit` inside the
+-agent closes the session (dashboard toast: "Session closed").
++agent archives the session and returns to the dashboard; see
++[Completing or closing a session](#completing-or-closing-a-session) for
++running turns and archiving.
+ 
+ Every session with the dashboard enabled shows `[Dashboard]` in its header,
+ not just ones opened from the dashboard; clicking it is the same as `Ctrl+\`.
+ Disabling the dashboard (see the top of this page) removes the button too.
+ 
+ `Ctrl+X` in the details view is state-dependent. While a **turn is running**
+-it cancels the turn (same as `Ctrl+C`, including the keep-subagents prompt)
+-and never closes the session. Otherwise — **idle**, a slash command in
+-flight, or a cancel still pending — `Ctrl+X` arms a confirmation: press again
+-within 2 seconds to close the session and return to the dashboard. Any other
+-key cancels the confirmation; a turn that starts inside the window turns the
+-confirmed press into a cancel instead. (If `Ctrl+X` is also the cheatsheet
+-binding on your terminal, use `Ctrl+.` inside the details view.)
++it cancels the turn, drops the session's queued prompts and never closes the
++session. With subagents running it first opens the same keep-subagents panel
++as `Ctrl+C`, on **Continue to run**: the choice you pick decides what happens
++to the subagents, and any choice drops the queued prompts, while a `Ctrl+C` on
++the panel keeps them. `Ctrl+X` also cancels a `/compact`, a cross-family
++`/model` compact, a `/dream`, a cloud transfer, a worktree create or a wake
++turn, and leaves the session's background work running. `Ctrl+X` while a cancel is still pending sends it again with the
++choice already made, as `[stop]` does in a tab. In a subagent's view, these
++cancels are still the session's: `Ctrl+X` closes the view, so the panel opens
++over the session, and it never cancels only that subagent; the panel's choice
++or a saved preference decides whether that subagent stops too. With none of
++those running, `Ctrl+X` acts as `Ctrl+X` on
++the session's row in the list, but leaves running subagents alone: it stops
++the rest of the session's work, such as a `/flush` in flight, background
++tasks, scheduled tasks and workflow runs.
++While running subagents are all that's left, `Ctrl+X` there does nothing. A
++subagent stops with its own ✗ or `[stop]` (`Ctrl+C` in its view does the
++same), with **Stop running** or a saved **Always stop** on the panel, or with
++`Ctrl+X` on the session's row in the list. The confirmed stop of a run paused
++at its agent budget is the exception: like the list's, it stops the subagents
++too. (If `Ctrl+X` is also the cheatsheet binding on your terminal, use
++`Ctrl+.` inside the details view.)
+ 
+ See [Keyboard Shortcuts](03-keyboard-shortcuts.md#agent-dashboard).
+ 
+@@ -168,14 +256,32 @@
+ 
+ There is **no** “mark completed” command. Row state is derived from the agent:
+ 
+-- **Completed** / **Failed** when work ends on its own (turn finished and no
+-  background task / monitor / `/loop` still running).
++- **Idle** when work ends on its own (turn finished and no background work
++  still running).
+ - **`Ctrl+X` once** while a turn is running cancels the turn.
+-- **`Ctrl+X` twice** (within 2s) **permanently deletes** the session
+-  (same as `/delete`). Hover an idle/done row to swap age for `[✗]` and
+-  click twice to confirm.
+-- In the details view, `/exit` also closes the session (Esc only returns).
+-  `/delete` inside an attached agent wipes that session and returns to the
++- **`Ctrl+X` twice** (within 2s) on an idle or done row **archives** the
++  session: its row leaves the dashboard and its history is kept, so
++  `Resume Session` or `/resume` brings it back. Hover the row to swap age for
++  `[✗]` and click twice to do the same.
++- In the details view, `/exit` archives an idle session, even the only one
++  (Esc only returns). A running turn is stopped first, and its queued prompts are
++  dropped; while that stop is still pending, `/exit` sends it again with the
++  choice already made. Once the turn has stopped, the next `/exit` stops the
++  session's background work: a `/flush` in flight, background tasks, scheduled
++  tasks and workflow runs. It leaves running subagents alone, and while they
++  are all that's left, `/exit` does nothing; stop them from the list or with
++  their own ✗ or `[stop]`. A run paused at its
++  agent budget is left while a turn or a queued prompt is stopped; once the
++  row waits on it, `/exit` asks first, and the next `/exit` stops it with the
++  rest of the session's work, subagents included. The
++  session stays open until nothing is left to stop. While the session is
++  loading, `/exit` does nothing.
++  A session another grok window has open isn't archived, by `Ctrl+X` or
++  `/exit`: the archive only closes it here and says `Not archived: another
++  grok window has this session open`. On a shared leader its work goes on in
++  that window, though the stops before an archive still stop it for every
++  window.
++- `/delete` inside an attached agent wipes that session and returns to the
+   dashboard.
+ 
+ There is no manual complete flag. Use `/exit` to leave a session without
+@@ -185,8 +291,10 @@
+ 
+ ## Dispatch input
+ 
+-The bottom textarea **always spawns a new session**. A selected row is the
+-navigation cursor, not a reply target — open an agent to talk to it.
++The bottom textarea **spawns a new session**. A selected row is the
++navigation cursor, not a reply target — open an agent to talk to it. The one
++exception is a row command: with an agent row selected, `/rename <title>`
++(alias `/title`) renames that row's session and stays on the dashboard.
+ 
+ - Free text → new top-level session seeded with the prompt. Text is never
+   treated as a filter (even if it starts with `/`, `s:`, `a:`, or `#`);
+@@ -194,6 +302,14 @@
+   command.
+ - Empty input → open the selected row, or create a new agent when
+   `+ New Agent` is focused.
++- `/` opens the same completion menu as the agent view prompt: `↑`/`↓`,
++  `PageUp`/`PageDown`, `Tab` to complete, `Esc` to close. With multiline on,
++  `Enter` on a complete command the menu offers sends it; any other draft gets
++  a newline.
++
++`/model <name>` in the dispatch box keeps that model, with its effort and window, for every agent you start from the
++dashboard. A model, window or effort that you later save as the default in an agent (for example with
++`/context-window 1m`) replaces the kept model, so the next agent opens on the saved default.
+ 
+ `/usage` opens the usage modal over the dashboard. The dashboard has no
+ session, so the **Usage limit** tab shows your account allowance while the
+@@ -201,9 +317,14 @@
+ token totals (`/context` and `/session-info` only work inside a session).
+ `Esc` or `[✗]` closes it.
+ 
++`/release-notes`, `/docs` and `/docs <guide>` open over the dashboard the same way, and `/help` opens the shortcuts
++list that `?` opens. `Esc` returns to the dashboard; from a guide opened in the `/docs` list, it returns to the list.
++
+ `Ctrl+S` after typing dispatches **and** attaches; plain `Enter` stays on the
+ dashboard so you can dispatch several sessions. `Shift+Enter` / `Alt+Enter`
+ insert a newline; the box grows with the draft (up to a cap, then scrolls).
++With multiline on (`/multiline`, `Ctrl+M`, or `/settings` → **Start in multiline**),
++`Enter` and `Shift+Enter` / `Alt+Enter` swap in the dispatch box and the peek reply.
+ 
+ Empty or whitespace-only prompts are ignored. Prompts above 64 KiB are
+ rejected with a toast.
+@@ -255,7 +376,8 @@
+ 
+ - **Type into `❯ reply`, then `Enter`** to send. Idle agents start immediately;
+   busy agents **queue** the message (same as the agent view prompt). `Ctrl+S`
+-  replies and opens the detail view; `Shift+Enter` / `Alt+Enter` insert a
++  replies and opens the detail view (a row command such as `/rename` runs and
++  stays on the dashboard); `Shift+Enter` / `Alt+Enter` insert a
+   newline (reply grows with the draft).
+ - Empty reply + `Enter` opens the agent.
+ - **`↑`/`↓` move the caret** once the reply has content. While empty (or
+@@ -273,14 +395,39 @@
+   working directory; the dropdown floats above the panel. Dashboard chords
+   (`Ctrl+X` stop, `Ctrl+T` pin, `Shift+↑/↓` reorder, …) still win while the
+   panel is open.
++- **`/`** opens a completion menu above the panel that lists the row
++  commands (`/rename`, alias `/title`); `Tab` on `/rename ` fills in the
++  agent's current title. `↑`/`↓`, `PageUp`/`PageDown` and `Esc` work the menu
++  while it is open, and `Enter` on `/rename <title>` renames the peeked
++  session (even with multiline on) instead of sending the text to the agent.
++  Other `/…` text is sent as a reply.
+ - Pending **permission / ask-tool** question: `❯ reply` hides; options list
+-  instead. **`↑`/`↓` highlight**, **`Enter` answers**, **`1`–`9`** answer
+-  directly. Free-text **No / reject** and ask-tool **Other** accept a typed
+-  answer on the free-text row. Multi-question Ask forms walk one at a time
+-  (`(i/N)`); multi-select forms need the agent's own view.
+-
+-On very short terminals the panel may not fit; the dispatch box stays even
+-with a row selected.
++  instead. Nothing starts highlighted: **`1`–`9`** highlight that option (the
++  same key again clears it), then **`↑`/`↓`** move the highlight and **`Enter`**
++  answers. Until an option is highlighted, `↑`/`↓` switch agents. A permission
++  card's always-approve row is last and has no number: press any number key,
++  `↓` to that row, then `Enter`. Text typed, pasted, or dictated off **No** /
++  **Type your answer here** while the card is up (not added to the reply), and a reply or
++  dictation captured before the card, hold it. Digits and Enter then stop
++  answering until `Esc`, or `↑`/`↓` while an option is highlighted. A hint
++  says so.
++  A replacement card stays held.
++  While **No** / **Type your answer here** is highlighted, digits are text like any other
++  key. `↑`/`↓` pick another option. Free-text **No / reject** and ask-tool
++  **Type your answer here** accept a typed answer on the free-text row. Multi-question Ask
++  forms walk one at a time (`(i/N)`). Each question is a new card. A reply
++  already there starts that card held until its own `Esc`. Multi-select
++  forms need the agent's own view.
++
++When no peek panel is shown, the dispatch box stays even with a row selected.
++That is so on a terminal shorter than 27 rows, the default 80x24 included, in
++a box too narrow for the panel, and with the dashboard preview off. Text typed
++there is never a reply to the selected row; only a row command such as
++`/rename` acts on it. The box's top border reads
++`new agent` and the footer shows `Enter:new` while the text starts a new agent.
++The footer shows `Enter:run` for a slash command (some start a new agent)
++and `Enter:quit` for `exit`. While a completion menu is open the footer and
++the border are as on any other row.
+ 
+ ---
+ 
+@@ -305,15 +452,7 @@
+ 
+ ## Persistence
+ 
+-Per-user preferences under `[dashboard]` in `~/.grok/config.toml`:
+-
+-```toml
+-[dashboard]
+-enabled = true
+-grouping = "state"   # or "directory"
+-pinned   = ["top:<session_id>"]
+-reorder  = ["top:<session_id>"]
+-```
+-
+-Pinned/reorder entries use **session id** (not a per-process agent slot), so
+-they survive restarts.
++Pins, row order and grouping are kept with the dashboard's workspace, so they
++survive restarts. `[dashboard] enabled = false` in `~/.grok/config.toml` turns
++the dashboard off. Older builds also wrote `grouping`, `pinned` and `reorder`
++there; Grok ignores them now.

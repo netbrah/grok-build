@@ -1,0 +1,28 @@
+--- upstream/12-project-rules.md
++++ 1.0.97/12-project-rules.md
+@@ -35,6 +35,8 @@
+ | `<dir>/.claude/rules/` | Claude compatibility (configurable) |
+ | `<dir>/.cursor/rules/` | Cursor compatibility (configurable) |
+ 
++With `compat.cursor.rules` on, Grok also loads `.cursorrules`, the older single-file form of these rules, from the repo root (or the working directory outside a repo).
++
+ Grok also scans home-level rules, regardless of where it starts. These roots are already vendor-specific, so rules live directly under `rules/`:
+ 
+ | Location | Notes |
+@@ -85,6 +87,7 @@
+ ### Auto-Loading Behavior
+ 
+ - Grok loads the files from the repo root to the current working directory automatically at session start.
++- At session start, a symlinked project file or rule loads only when its target is inside the repository. Grok uses the current working directory instead when there is no repository, when a `core.worktree` setting moves the work tree away from the folder that holds its `.git`, or when that folder is your home folder or the filesystem root. Home rules and `extra_rule_dirs` follow symlinks anywhere.
+ - When Grok reads, lists, or edits files in directories outside that initial set, it detects any project instruction files there, notes their paths, and reads them when they apply to the task.
+ 
+ ---
+@@ -176,7 +179,7 @@
+ 
+ Grok appends this text to the session's system prompt. Use it for session-specific customization.
+ 
+-To replace the system prompt entirely, pass `--system-prompt-override` (alias `--system-prompt`). Grok uses the text verbatim and skips both the default system prompt and `--rules`. (Text passed with `--rules`, by contrast, is wrapped in a `<human_rules>` block and appended to the default prompt.)
++To replace the system prompt entirely, pass `--system-prompt-override`. Grok uses the text verbatim in place of the default system prompt. To read that text from a file, pass `--system-prompt-file <PATH>` instead. `--system-prompt <VALUE>` does either: when the value names a regular file that can be read, the file's text is the system prompt, and any other value is the system prompt as written. A value that looks like a path (a path separator and no whitespace) and names no file is still used as text, with a warning on stderr. Text passed with `--rules` is wrapped in a `<human_rules>` block and appended, after the default prompt or after the `--system-prompt-override` text when both are given.
+ 
+ ---
+ 

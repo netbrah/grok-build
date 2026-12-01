@@ -1,0 +1,116 @@
+--- upstream/01-getting-started.md
++++ 1.0.97/01-getting-started.md
+@@ -1,6 +1,6 @@
+ # Getting Started
+ 
+-Grok Build is a terminal-based AI coding assistant from SpaceXAI. It runs as a TUI (Terminal User Interface) that understands your codebase, executes shell commands, edits files, searches the web, and manages tasks.
++Grok Build is a terminal-based AI coding assistant from SpaceXSI. It runs as a TUI (Terminal User Interface) that understands your codebase, executes shell commands, edits files, searches the web, and manages tasks.
+ 
+ You can use it interactively as a full-screen TUI, run it headlessly for scripting and CI/CD, or integrate it into editors via the Agent Client Protocol (ACP).
+ 
+@@ -69,6 +69,8 @@
+ The default is a depth-1 checkout of the selected branch. Pass `--full-history`
+ for a complete clone. Clone enablement is independent of session / `-w` Grove
+ worktrees (the convenience above turns both on; the specific knobs still win).
++A worktree created from inside a Grove clone uses Grove automatically.
++Git credentials for the remote come from the Grove daemon, not from
+ the grok.com sign-in below — see [grok clone](27-grok-clone.md#authentication)
+ and [Configuration reference](26-config-reference.md).
+ 
+@@ -112,6 +114,7 @@
+ 
+ ```
+ @src/main.rs              # Attach a file
++@src/main.rs:10           # Attach line 10
+ @src/main.rs:10-50        # Attach lines 10-50
+ @src/                     # Browse a directory
+ ```
+@@ -123,13 +126,39 @@
+ @!.env                    # Attach a .env file
+ ```
+ 
++Typed by hand, `@!path` attaches the same file as `@path`. To attach a file whose name starts with `!`, type `@./!name`; picking it from the list sends it that way for you.
++
++A path that starts with `/`, `~/`, or `../` searches that folder instead of the working directory. It lists up to four levels deep (for example `a/b/c/file.md`), but only one level at `/`, at system folders such as `/Volumes` and `/mnt`, and at your home folder, its parents, and anywhere in `~/Library`; `/proc`, `/sys`, and `/dev` list nothing. A folder lists at most 20,000 entries (once you type part of a name, the picker's count ends in `20000+`).
++
++Below the folder you typed, the picker skips what the `.gitignore` at the root of the folder's git or jj repository ignores. The folder's own entries are listed without those rules, and `.gitignore` files in subfolders are not read. Version-control folders such as `.git`, and `node_modules`, are never listed, even with `!`. Paths with a space are not offered: a folder whose path has one is searched in the working directory instead, and so is `~/` when your home folder's path has one, while entries whose names have one are left out. If a folder has not answered within 3 seconds, Tab and Enter work as if the picker were closed, and its entries still appear when they arrive. A folder that does not exist or cannot be listed shows `Can't list` and the folder instead of entries; Tab and Enter work as if the picker were closed, and `Esc` hides the line.
++
++```
++@~/notes.md               # A file in your home folder
++@../other-repo/README.md  # A file next to the working directory
++@/etc/hosts               # An absolute path
++```
++
++Pick the file from the list to attach it; Grok sends its absolute path. Hand-typed `/`, `~/` and `../` paths resolve too, even with the outside search turned off. `!` works here too. To turn this off, set this in your `[ui]` table in `config.toml` and restart Grok:
++
++```toml
++[ui]
++at_picker_outside_workspace = false
++```
++
++A typed path that starts with two slashes or backslashes, such as `//server/share/notes.md` or `\\server\share\notes.md`, is not attached, is not searched by the picker, and does not open in the line viewer.
++
++Press `:` on a picked file to open it in the line viewer. It opens text files up to 2 MiB; a folder, a larger file, or a file that is not text shows a message saying why instead.
++
++A picked file shows as one unit. Press Backspace at its end to turn it back into the path you see (with a `!` after the `@` if you picked it from a `@!` search), one character shorter, with the picker open on it. Left at its end or Right at its start puts the cursor inside it, where typing, deleting or pasting changes the path in place. While you edit it, a path that reads exactly what it was is the picked file again and still sends the path it sent before. On a line range such as `@file.rs:10-20`, Backspace removes the range first.
++
+ ### Permissions
+ 
+-By default, Grok asks for permission before executing shell commands or editing files. You can approve individually or toggle always-approve mode:
+-
+-- Press `Ctrl+O` to toggle always-approve mode
++A new TUI session starts in [auto-review mode](22-permissions-and-safety.md#auto-review-mode). Grok checks each tool call before it runs and asks you only about the calls it does not allow. `grok -p` and `grok agent` start in ask mode.
++
++- Press `Shift+Tab` to cycle the mode: Normal (ask), Plan, Auto-review, Always-approve
++- Type `/always-approve` to toggle always-approve mode
+ - Use the `--yolo` flag at launch: `grok --yolo`
+-- Type `/always-approve` in the prompt to toggle the mode
++- Set `permission_mode = "ask"` under `[ui]` in `~/.grok/config.toml` to start every session in ask mode
+ 
+ ---
+ 
+@@ -153,7 +182,9 @@
+ - **Tool calls** -- file edits (with inline diffs), command executions, search results, and more
+ - **Task lists** -- TODO items tracking progress
+ 
+-Collapse or expand the selected entry with the `Left`/`Right` arrow keys (or `h`/`l` and `e` in Vim mode). In Vim mode, press `y` to copy its content and `Y` to copy its metadata (for example, the command that ran). Press `Enter` to open it in the fullscreen viewer (in any mode).
++Collapse or expand the selected entry with the `Left`/`Right` arrow keys (or `h`/`l` and `e` in Vim mode). In Vim mode, press `y` to copy its content and `Y` to copy its metadata (for example, the command that ran). Press `Enter` to open it in the fullscreen viewer (in any mode), or to expand or fold a long user message in place. Double-click still expands a user message that shows only part of its text. In fullscreen mode, a finished reply shows a row of buttons under each fenced code block, table, Mermaid diagram, and quote. A code block's `[Copy]` copies its code; a quote's `[Copy]` copies its markdown without its own `>` markers, so links, formatting, and quotes nested in it survive a paste. Indented code blocks, empty fences, empty or nested quotes, and Mermaid fences with `ui.render_mermaid` off get no row. In the fullscreen viewer of a finished reply, `⇧Y` copies the code block under the cursor if it has a `[Copy]` row, even in raw mode, which hides the rows.
++
++A collapsed shell command whose output asks you to open a link, as a sign-in does, shows that link on a row under its title, after the words of the output that ask for it, with a `[Copy]` that copies the whole link even where the row cuts it short. Where Grok can open your browser, the row also has an `[Open]` that opens the link in it. Such a command keeps its own row at every [`/density`](04-slash-commands.md#density) level, so a folded run doesn't hide the link. A command that moves to the background while it still runs, as a sign-in that outlasts its wait does, becomes a background task row, which has no link row.
+ 
+ ### Tools
+ 
+@@ -168,7 +199,6 @@
+ | `web_search` / `web_fetch` | Search the web and fetch URLs |
+ | `todo_write` | Create and manage task lists |
+ | `spawn_subagent` | Spawn parallel subagent sessions |
+-| `memory_search` | Search cross-session memory |
+ 
+ Tools can be extended with [MCP servers](05-configuration.md#mcp-servers) for integrations like GitHub, databases, and more.
+ 
+@@ -191,6 +221,7 @@
+ 
+ ```bash
+ # Launch the interactive TUI and submit an initial prompt as the first turn
++# In a script with no terminal, the prompt runs headless, like `grok -p`
+ grok "fix the failing auth test and run it"
+ 
+ # Initial prompt in a new git worktree. Use --worktree=<name> (with `=`) so the
+@@ -204,6 +235,9 @@
+ 
+ # Start in a specific project directory
+ grok --cwd ~/projects/my-app
++
++# Also work in other folders (repeatable); resuming the session keeps them
++grok --cwd ~/projects/my-app --add-dir ~/projects/shared-lib
+ 
+ # Add project-specific rules
+ grok --rules "Always use TypeScript. Prefer functional components."
+@@ -248,6 +282,7 @@
+ | `plain` | (default) | Human-readable text |
+ | `json` | `--output-format json` | Single JSON object with `text`, `stopReason`, `sessionId`, and `requestId` |
+ | `streaming-json` | `--output-format streaming-json` | NDJSON event stream for real-time processing |
++| `stream-json` | `--output-format stream-json` | NDJSON event stream: `system`, `user`, `assistant`, `thinking`, `tool_call`, `retry` and `result` lines |
+ 
+ Example CI/CD usage:
+ 

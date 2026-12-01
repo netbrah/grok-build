@@ -1,0 +1,196 @@
+[
+  {
+    "doc": "01-getting-started.md",
+    "bytes": 14819,
+    "upstream_bytes": 9850,
+    "added": 42,
+    "removed": 7
+  },
+  {
+    "doc": "02-authentication.md",
+    "bytes": 18497,
+    "upstream_bytes": 15556,
+    "added": 40,
+    "removed": 14
+  },
+  {
+    "doc": "03-keyboard-shortcuts.md",
+    "bytes": 77528,
+    "upstream_bytes": 32074,
+    "added": 363,
+    "removed": 81
+  },
+  {
+    "doc": "04-slash-commands.md",
+    "bytes": 54647,
+    "upstream_bytes": 25704,
+    "added": 203,
+    "removed": 49
+  },
+  {
+    "doc": "05-configuration.md",
+    "bytes": 69862,
+    "upstream_bytes": 50612,
+    "added": 170,
+    "removed": 119
+  },
+  {
+    "doc": "06-theming.md",
+    "bytes": 20238,
+    "upstream_bytes": 17096,
+    "added": 26,
+    "removed": 16
+  },
+  {
+    "doc": "07-mcp-servers.md",
+    "bytes": 36705,
+    "upstream_bytes": 24661,
+    "added": 99,
+    "removed": 6
+  },
+  {
+    "doc": "08-skills.md",
+    "bytes": 19180,
+    "upstream_bytes": 13374,
+    "added": 59,
+    "removed": 22
+  },
+  {
+    "doc": "09-plugins.md",
+    "bytes": 32050,
+    "upstream_bytes": 26949,
+    "added": 50,
+    "removed": 19
+  },
+  {
+    "doc": "10-hooks.md",
+    "bytes": 127028,
+    "upstream_bytes": 60564,
+    "added": 377,
+    "removed": 74
+  },
+  {
+    "doc": "11-custom-models.md",
+    "bytes": 20987,
+    "upstream_bytes": 18229,
+    "added": 44,
+    "removed": 12
+  },
+  {
+    "doc": "12-project-rules.md",
+    "bytes": 11425,
+    "upstream_bytes": 10451,
+    "added": 4,
+    "removed": 1
+  },
+  {
+    "doc": "13-memory.md",
+    "bytes": 17477,
+    "upstream_bytes": 18299,
+    "added": 175,
+    "removed": 223
+  },
+  {
+    "doc": "14-headless-mode.md",
+    "bytes": 88569,
+    "upstream_bytes": 41616,
+    "added": 610,
+    "removed": 32
+  },
+  {
+    "doc": "15-agent-mode.md",
+    "bytes": 15049,
+    "upstream_bytes": 13063,
+    "added": 20,
+    "removed": 10
+  },
+  {
+    "doc": "16-subagents.md",
+    "bytes": 32013,
+    "upstream_bytes": 23044,
+    "added": 58,
+    "removed": 21
+  },
+  {
+    "doc": "17-sessions.md",
+    "bytes": 40301,
+    "upstream_bytes": 22684,
+    "added": 93,
+    "removed": 31
+  },
+  {
+    "doc": "18-sandbox.md",
+    "bytes": 38516,
+    "upstream_bytes": 18667,
+    "added": 154,
+    "removed": 24
+  },
+  {
+    "doc": "19-plan-mode.md",
+    "bytes": 14121,
+    "upstream_bytes": 9299,
+    "added": 19,
+    "removed": 11
+  },
+  {
+    "doc": "20-background-tasks.md",
+    "bytes": 11277,
+    "upstream_bytes": 10507,
+    "added": 13,
+    "removed": 13
+  },
+  {
+    "doc": "21-terminal-support.md",
+    "bytes": 34109,
+    "upstream_bytes": 13414,
+    "added": 388,
+    "removed": 31
+  },
+  {
+    "doc": "22-permissions-and-safety.md",
+    "bytes": 55917,
+    "upstream_bytes": 33884,
+    "added": 76,
+    "removed": 33
+  },
+  {
+    "doc": "23-dashboard.md",
+    "bytes": 26210,
+    "upstream_bytes": 15320,
+    "added": 232,
+    "removed": 93
+  },
+  {
+    "doc": "24-monitoring-usage.md",
+    "bytes": 32146,
+    "upstream_bytes": 21108,
+    "added": 154,
+    "removed": 12
+  },
+  {
+    "doc": "25-status-line.md",
+    "bytes": 18620,
+    "upstream_bytes": 17298,
+    "added": 5,
+    "removed": 4
+  },
+  {
+    "doc": "26-config-reference.md",
+    "bytes": 178932,
+    "upstream_bytes": 68262,
+    "added": 1066,
+    "removed": 69
+  },
+  {
+    "doc": "27-grok-clone.md",
+    "bytes": 42869,
+    "upstream_bytes": 5707,
+    "added": 672,
+    "removed": 12
+  },
+  {
+    "doc": "28-moving-from-rhai-workflows.md",
+    "bytes": 31983,
+    "status": "new"
+  }
+]

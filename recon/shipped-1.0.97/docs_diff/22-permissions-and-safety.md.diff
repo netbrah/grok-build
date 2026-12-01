@@ -1,0 +1,284 @@
+--- upstream/22-permissions-and-safety.md
++++ 1.0.97/22-permissions-and-safety.md
+@@ -11,13 +11,13 @@
+ 
+ When Grok edits a file, runs a command, or calls an external tool, it may pause for approval. Permission modes control how often that happens.
+ 
+-Modes set a baseline. Allow, ask, and deny [rules](#configuring-permissions) still apply on top of any mode.
++Modes set a baseline. Allow, ask, and deny [rules](#configuring-permissions) still apply on top of any mode. For the main agent, plan mode is the exception for edits. A headless `--permission-mode plan` run holds plan and refuses every edit except the plan file, on the native route and the daemon route, even when an allow rule covers the write. Interactive plan mode (no hold) allows only the plan file on the grok toolset, and any markdown file on the compatibility toolset (its write and string-replace tools) and the daemon route. Shell and other tools still run after approval. A subagent started with Task follows the allow rules. On the native route the `workflow` tool is not gated in plan mode. The daemon route refuses a workflow in Plan.
+ 
+ ### Starting points
+ 
+ | Situation | Mode |
+ | --------- | ---- |
+-| Interactive TUI | Default (ask), or auto for fewer prompts with background checks |
++| Interactive TUI | Auto-review (the default), or ask to approve each call yourself |
+ | Scripts, SDKs, CI, agent servers | Always-approve; add [deny rules](#configuring-permissions) or hooks for hard limits |
+ 
+ ```bash
+@@ -26,24 +26,26 @@
+ grok agent --always-approve serve --bind 127.0.0.1:2419 --secret <token>
+ ```
+ 
+-ACP clients can set `"_meta": { "yoloMode": true }` on `session/new`. See [Agent mode](15-agent-mode.md#automation-and-sdks).
++ACP clients can set `"_meta": { "yoloMode": true }` on `session/new`, `session/load` or `session/resume`. See [Agent mode](15-agent-mode.md#automation-and-sdks).
+ 
+ ### Available modes
+ 
+ | Mode | What runs without asking | Best for |
+ | ---- | ------------------------ | -------- |
+-| `default` (**ask**) | Read-only tools and built-in read-only shell commands | Interactive day-to-day use |
++| `default` (**ask**) | Read-only tools and built-in read-only shell commands | Approving each edit and command yourself |
+ | `acceptEdits` | File edits without a prompt | Local coding while you review diffs later |
+-| `plan` | Accepted for compatibility; use [plan mode](19-plan-mode.md) for gated planning | Claude-compatible settings |
+-| `auto` | Work the safety check allows; other calls are blocked or escalated | Interactive sessions that want fewer prompts |
+-| `dontAsk` | Only pre-approved tools and built-in read-only handling | Strict CI allowlists |
++| `plan` | For the main agent, a headless hold refuses edits other than the plan file, even when an allow rule covers them. Interactive plan mode allows only the plan file on the grok toolset, and any markdown file on the compatibility toolset and the daemon route. Shell and other tools still run after approval. See [plan mode](19-plan-mode.md) | Launching into planning |
++| `auto` | Work the safety check allows; other calls are blocked or escalated | Interactive sessions (the TUI default) |
++| `dontAsk` | Only pre-approved tools and built-in [read-only handling](#read-only-shell-commands) (including bare `mkdir` and `touch`) | Strict CI allowlists |
+ | `bypassPermissions` (**always-approve**) | Tool calls in general (`deny` rules, hooks, and some shell `ask` rules still apply) | Trusted automation and agent servers |
+ 
+-**Always-approve** is the product name; config and Claude-compatible settings may use `bypassPermissions` for the same mode. Always-approve and auto are mutually exclusive (always-approve takes precedence when both are requested).
++`--permission-mode plan` starts a session in [plan mode](19-plan-mode.md#user-initiated-entry). That section lists which launches enter plan mode and which stay out. A settings `defaultMode` of `plan` is accepted. It does not enter plan mode.
++
++**Always-approve** is the product name; `--permission-mode` and `[ui] permission_mode` may use `bypassPermissions` for the same mode. In interactive TUI sessions, a `defaultMode` of `bypassPermissions` in Claude managed settings, or in user `~/.claude/settings.json` / `settings.local.json` (when Claude settings were not imported and no trusted project `.claude` file sets any `defaultMode`), also starts sessions in always-approve when no CLI flag or `config.toml` mode is set; a project's `.claude/settings.json` or `settings.local.json` [adds an allow rule](#3-claude-code-compatibility-claudesettingsjson) and does not turn the mode on. Always-approve and auto are mutually exclusive (always-approve takes precedence when both are requested).
+ 
+ ### How to set the mode
+ 
+-**Interactive TUI:** `Shift+Tab` / `Ctrl+O`, `/always-approve` or `/auto`, or `/settings` ([shortcuts](03-keyboard-shortcuts.md), [commands](04-slash-commands.md)).
++**Interactive TUI:** `Shift+Tab`, `/always-approve` or `/auto-review` (`/auto` still runs and is omitted from the menu), or `/settings` ([shortcuts](03-keyboard-shortcuts.md), [commands](04-slash-commands.md)).
+ 
+ **CLI:**
+ 
+@@ -69,16 +71,19 @@
+ | Mechanism | Example |
+ | --------- | ------- |
+ | CLI | `--always-approve` (alias `--yolo`), or `--permission-mode bypassPermissions` |
+-| Config | `[ui] permission_mode = "always-approve"` |
+-| Interactive | `/always-approve`, `Ctrl+O` |
+-| ACP | `_meta.yoloMode: true` on `session/new` |
++| Config | `[ui] permission_mode = "always-approve"` (or `"bypassPermissions"`) in `~/.grok/config.toml` or `managed_config.toml` |
++| Claude settings | `permissions.defaultMode = "bypassPermissions"` in Claude managed settings, or in `~/.claude/settings.json` / `settings.local.json` (interactive TUI only; `~/.claude` is ignored after Claude import and yielded to a trusted project's `defaultMode`) |
++| Interactive | `/always-approve`, `Shift+Tab` |
++| ACP | `_meta.yoloMode: true` on `session/new`, `session/load` or `session/resume` |
++
++A project's `.grok/config.toml`, `.claude/settings.json`, or `.claude/settings.local.json` can't make always-approve the default.
+ 
+ #### Always-approve with hard limits
+ 
+ Keep always-approve for automation, and add deny rules for paths or commands you never want run:
+ 
+ ```toml
+-# project .grok/config.toml
++# ~/.grok/config.toml
+ [ui]
+ permission_mode = "always-approve"
+ 
+@@ -97,9 +102,11 @@
+ 
+ ### Auto-review mode
+ 
+-`permission_mode = "auto"`, `/auto`, or `Shift+Tab`. Reduces interactive prompts by checking many tool calls before they run. Routine local work often proceeds. A call the classifier will not auto-allow surfaces a permission prompt so you can allow or reject it. In non-interactive sessions (`grok -p`, unidentified stdio), that same call fails and is reported to the model (for example `Auto mode blocked this action …`).
+-
+-For automation that must run tools without interactive approval, use always-approve (and deny rules if you need hard blocks) rather than Auto-review alone.
++A TUI session starts in this mode when no flag, `[ui] permission_mode`, user/managed Claude `defaultMode: bypassPermissions`, or remote default sets one (a user/managed settings bypass takes precedence over a remote default, matching `config.toml`). When the auto-review feature is off, it starts in ask mode. `grok -p` and `grok agent` start in ask mode.
++
++`permission_mode = "auto"`, `/auto-review`, or `Shift+Tab`. Reduces interactive prompts by checking many tool calls before they run. Routine local work often proceeds. A feedback draft the agent saves with `send_feedback` is saved without a prompt, since it stays on your machine until you send it from `/feedback`; a `deny` or `ask` rule for `send_feedback` still applies. A shell command that writes a protected path (a hook, a shell startup file, `.ssh`, a file under `/etc`, MCP or language-server config, or Cursor hooks) goes to the classifier, which is told what kind of protected path it is, instead of always prompting, when `features.auto_review_protected_paths` is on; it's off by default, and then these prompt. A file edit to a protected path still prompts, since the classifier would see only its path. A write that could change Grok's own permissions always prompts: Grok's permission or sandbox files (`config.toml`, `managed_config.toml`, `requirements.toml`, `sandbox.toml`, a session's `permission*.toml`, including the system layer in `/etc/grok`), anything in `/etc/grok` or `/etc` itself, Claude's `settings.json` and `settings.local.json`, Claude's managed settings and anything in their folder, or a protected-path write Grok can't place (a link it can't follow, or a relative path after a change of folder). A command or link that reaches one of those prompts too, even when it also writes a reviewable path; a link between two reviewable kinds goes to the classifier with both. A call the classifier will not auto-allow surfaces a permission prompt so you can allow or reject it. A prompt can say why it asks: that Auto-review blocked the call, that Auto-review couldn't review it, that a permission rule asks before it, or that Auto-review can't approve it on its own. When it says Auto-review blocked the call, it adds the reviewer's reason if there is one, and cuts a long one. `Ctrl+F` shows the whole reason under that line, long or short, where the prompt has room. Where a prompt has no room to name `Ctrl+F` beside or under the reason, it leaves the reason off its line and keeps it behind `Ctrl+F`. When the reason comes from the agent's own approval request and not from the reviewer, as it can on the daemon route, the prompt keeps it behind `Ctrl+F`. Not every prompt says one of these yet. On the daemon route, a web prompt says none of them, and a prompt for any other call but a shell command can say only that a permission rule asks. In non-interactive sessions (`grok -p`, unidentified stdio), that same call fails and is reported to the model (for example `Auto mode blocked this action …`).
++
++For automation that must run tools without interactive approval, use always-approve (and deny rules if you need hard blocks) rather than Auto-review alone. With Bash `deny` or `ask` rules, or Read or Edit `deny` rules, configured, a non-interactive session refuses a shell command Grok cannot check against them instead of waiting for an approval, even under always-approve. Under Auto-review the classifier still decides first, and only a command it would send for approval is refused (see [Bash Rules](#bash-rules)).
+ 
+ ### Disable always-approve (administrators)
+ 
+@@ -124,12 +131,12 @@
+ 
+ 2. **Permission rules** (from configuration files or `--allow`/`--deny` flags)
+    - A matching `deny` rule rejects the call. `deny` wins over every other rule.
+-   - A matching `ask` rule prompts you, including for file reads, searches, and shell commands that would otherwise be auto-approved.
+-   - A matching `allow` rule approves the call.
++   - A matching `ask` rule prompts you, including for file reads, searches, and shell commands that would otherwise be auto-approved. On the native route, a folder search with the grok toolset's `grep` leaves out the files a `Read` or `Grep` `ask` rule's path pattern covers instead of prompting (see [Read, Edit, and Grep Rules](#read-edit-and-grep-rules)).
++   - A matching `allow` rule approves the call. For the main agent, a headless plan hold does not approve an edit other than the plan file. Interactive plan mode does not approve a non-markdown edit, and on the grok toolset it also refuses markdown other than the plan file.
+ 
+ 3. **Remembered grants**. Per-command approvals you saved from earlier prompts apply here, scoped to the current project. An existing grant can satisfy an `ask` rule instead of re-prompting. Commands on the [dangerous list](#dangerous-commands) prompt again rather than using a remembered prefix. See [Interactive Approvals](#interactive-approvals-and-where-they-persist).
+ 
+-4. **Built-in auto-approvals**. Read-only tools and a fixed set of read-only shell commands run without prompting (see below).
++4. **Built-in auto-approvals**. Read-only tools and a fixed set of read-only shell commands, plus bare `mkdir` and `touch`, run without prompting (see [Read-Only Shell Commands](#read-only-shell-commands)).
+ 
+ 5. **Prompt policy** (set by the [permission mode](#permission-modes)): prompt you, auto-approve, or auto-deny the call.
+ 
+@@ -139,7 +146,7 @@
+ 
+ ## Operations That Never Prompt by Default
+ 
+-The operations below are treated as read-only and run without prompting, in every mode including `dontAsk`, unless a matching `deny` rule or a hook blocks them. An `ask` rule forces a prompt for file reads, searches, and shell commands (see [How a Tool Call Is Authorized](#how-a-tool-call-is-authorized)).
++The operations below are treated as read-only and run without prompting, in every mode including `dontAsk`, unless a matching `deny` rule or a hook blocks them. An `ask` rule forces a prompt for file reads, searches, and shell commands (see [How a Tool Call Is Authorized](#how-a-tool-call-is-authorized)), except that on the native route a folder search with the grok toolset's `grep` leaves out the files a `Read` or `Grep` `ask` rule's path pattern covers instead (see [Read, Edit, and Grep Rules](#read-edit-and-grep-rules)).
+ 
+ ### Read-Only Tools
+ 
+@@ -156,19 +163,28 @@
+ After splitting chained commands (on `&&`, `||`, `;`, and pipes), the following commands are recognized as read-only when they appear as the primary command. This list is word-boundary matched, so `ls` does not match `lsof` or `less`. (Your own `Bash(...)` rules match differently; see [Rule Matching Reference](#rule-matching-reference).)
+ 
+ **Filesystem (read-only viewing):**
+-- `ls`, `cat`, `pwd`, `date`, `whoami`, `hostname`, `uptime`, `ps`
++- `ls`, `cat`, `pwd`, `date`, `whoami`, `hostname`, `uptime`, `ps`, `which`
+ - `head`, `tail`, `wc`, `sort`, `uniq`, `tr`, `cut`
++
++**Empty file and directory creation:**
++- `mkdir`, `touch`, with any flags (they write no file content, so they are treated like the read-only commands, although flags can still set permission bits and timestamps; a protected target such as `~/.ssh` or `.git/hooks` is not auto-approved: it prompts in `default` mode and is denied under `dontAsk`). Grok does not follow folder changes, so after a `cd`, `pushd`, or `popd` a relative target is not auto-approved either; a plain `cd` to the session's working directory, written as its full path and run as the command's first step, does not count (except on Windows).
+ 
+ **Git (read-only):**
+ - `git status`, `git branch`, `git log`, `git diff`, `git ls-files`, `git show`, `git rev-parse`
+ - `git blame`, `git describe`, `git merge-base`, `git shortlog`
+ - `git check-ignore`, `git check-attr`, `git cat-file`, `git ls-tree`, `git show-ref`, `git for-each-ref`, `git rev-list`, `git name-rev`, `git count-objects`
++- `git remote`, `git remote -v` / `--verbose`, `git remote get-url [--push] [--all] <name>` (Other `git remote` forms are not on this list. `add`, `set-url` and the like change the repository's config. `show`, `prune` and `update` contact the remote.)
+ 
+ **Search and inspection:**
+ - `grep`, `rg` (not `rg --pre` / `rg --pre=…`, which spawn a preprocessor per file)
+ 
+ **Kubernetes (read-only):**
+ - `kubectl get`, `kubectl logs`, `kubectl describe`
++
++**Local inspection (daemon route):**
++- `stat`, `file`, `find`, `du`, `df`, `diff`, `strings`, `readlink`, `realpath`, `basename`, `dirname`, `which`, `type`, `true`, `false`, `uname`, `nproc`
++
++On the daemon route these also run without prompting when every command in the call is one of them or one of the read-only commands above other than `mkdir`, `touch` and `uptime`, in the form Auto mode treats as routine. That means no wrapper before it (an environment assignment Grok rates safe, such as `NO_COLOR=1`, may precede it), no option that runs a program or writes a file (such as `find -exec` or `find -delete`), no redirect to a file, no `/dev/tcp` or `/dev/udp` path however it is quoted, no `$'...'` string, no redirect to or from anything but a plain path or another descriptor, since bash expands a redirect's braces before it opens a socket path, and no `#` right after a vertical tab, form feed or carriage return, which Grok's parse would read as a comment while bash runs the rest of the line. A call that starts with `cd`, or that can read a process's environment under `/proc`, still prompts, and so does `test`, whose `-v` form can run a command, and `tree`, whose grouped options can write a file. While any `Read`, `Grep` or any-tool `deny` or `ask` rule applies, they prompt as before, since Grok checks only some of their paths against those rules. Like the commands above, they run under `dontAsk` too. `jq`, `top`, `htop` and a project's build tools still prompt. Setting `ask_local_reads = false` under `[features]` (or `GROK_ASK_LOCAL_READS=0`) makes them prompt like any other command.
+ 
+ > **Note:** `tee` is not on this list because it can write its input to arbitrary files. `cargo check` is not on this list because it compiles and runs `build.rs`, proc-macros, and any `build.rustc-wrapper` from the repo (in Ask mode it therefore prompts; Auto mode may still heuristic-allow `cargo` as a project code runner). `sort --compress-program=…` (including unique long-option abbreviations), `git -c` / `--config-env` overrides, and a git command whose local/worktree config installs an executable hook (`core.fsmonitor`, a `diff.*.command`/`textconv`/`external` driver, or a shell `alias.<safe-subcommand> = !…`) raise a request-level floor and prompt rather than auto-approve, unless the user granted that exact full script or always-approve is enabled.
+ 
+@@ -198,6 +214,8 @@
+ - Grok discovers a `.grok/config.toml` at every directory level from the repository root down to your working directory, so a subdirectory can add rules on top of the repo root's.
+ - Rules from all scopes are merged into one rule set; `deny` > `ask` > `allow` applies across scopes, so a global `deny` cannot be overridden by a project `allow`.
+ - Grok has no native `config.local.toml`. For personal, uncommitted rules in a project, use `.claude/settings.local.json`; Grok reads it directly (see [Claude Code Compatibility](#3-claude-code-compatibility-claudesettingsjson)).
++- A worktree may have no copy of this ignored file, so a worktree also applies the `deny` and `ask` rules of the main checkout's file at each folder level from your working directory up to the worktree root, under the same folder-trust gate as its own project rules, except that a Grok standalone worktree at a Windows `\` path applies them before any folder is trusted. The `allow` rules and `defaultMode` in the main checkout's file do not apply in its worktrees, though the main checkout's saved "always allow" answers do (see [Persistence Is Per Project](#persistence-is-per-project)).
++- A folder added with `--add-dir` also applies the `deny` and `ask` rules it resolves to on its own, its project files included, to the paths under it. Its rules for commands, MCP tools and URLs apply to the whole session. Its `allow` rules and `defaultMode` do not apply, so an added folder can only make the session stricter.
+ - Interactive "Always allow" decisions are stored outside the repository, scoped to the project (see [Interactive Approvals](#interactive-approvals-and-where-they-persist)).
+ 
+ To stop prompts for a specific command in one project, add a narrow allow rule to that project's `.grok/config.toml` (or `.claude/settings.json`):
+@@ -276,7 +294,7 @@
+ 
+ ### 3. Claude Code Compatibility (`.claude/settings.json`)
+ 
+-Grok reads `~/.claude/settings.json` and `~/.claude/settings.local.json`, plus the project-level `<project>/.claude/settings.json` and `settings.local.json` (walking up to the repo root). The native `.grok` source for permission rules is `config.toml`, described in the section above.
++Grok reads `~/.claude/settings.json` and `~/.claude/settings.local.json`, plus the project-level `<project>/.claude/settings.json` and `settings.local.json` (walking up to the repo root). In a worktree (a git worktree or one of Grok's standalone worktrees), Grok also reads the `deny` and `ask` rules of the main checkout's `settings.local.json` at the same folder levels (see [Where Permission Rules Live](#where-permission-rules-live-scopes)). The native `.grok` source for permission rules is `config.toml`, described in the section above.
+ 
+ Example:
+ 
+@@ -299,10 +317,18 @@
+ 
+ Supported `defaultMode` values include `default`, `auto`, `acceptEdits`, `bypassPermissions`, `dontAsk`, and `plan`. Grok reads `defaultMode` from its canonical location under `permissions`; a top-level `defaultMode` is also accepted when the nested key is absent.
+ 
++`bypassPermissions` adds an allow rule for every tool, unless [always-approve is disabled](#disable-always-approve-administrators). In interactive TUI sessions, when set in Claude managed settings — or in user `~/.claude/settings.json` / `settings.local.json` (before Claude settings are imported and when no trusted project `.claude` file sets any `defaultMode`) — with no CLI flag or `config.toml` mode overriding it, it also starts sessions in [always-approve](#always-approve). A project `.claude/settings.json` or `settings.local.json` does not turn on always-approve: a call that an allow rule does not approve, such as a write to `.git/hooks`, is still handled by the session's mode.
++
+ `permissions.allow`, `permissions.deny`, and `permissions.ask` entries are translated into native rules and then matched with the semantics in the [Rule Matching Reference](#rule-matching-reference). Translation notes:
+ 
+ - Rules for MCP tools may use either the `mcp__server__tool` form found in `.claude/settings.json` files or the native `MCPTool(server__tool)` form (see [MCP Rules](#mcp-rules)).
+ - Rules naming an unrecognized tool, and parameter rules such as `Agent(model:opus)`, are skipped with a warning rather than failing the load.
++- A `permissions.allow`, `deny`, or `ask` value that is not a list is skipped with a warning.
++  The other lists still load.
++- A non-string list entry is skipped by itself.
++- Claude's managed settings file (`/etc/claude-code/managed-settings.json` on Linux, `/Library/Application Support/ClaudeCode/managed-settings.json` on macOS) is read the same way, except that a `deny` or `ask` value that is not a list, or a non-string entry in one, also keeps that file's `allow` list from loading.
++  A `deny` or `ask` rule that fails to parse is skipped by itself.
++  `grok inspect` lists what was skipped from that file and why, except a `defaultMode` that is not a string, which is only logged.
+ - `permissions.additionalDirectories` is parsed but not supported.
+ 
+ You can import existing Claude settings interactively with **Ctrl+I** ("Import Claude settings").
+@@ -331,7 +357,9 @@
+ 
+ > **Allow rules are not a closed allowlist.** A command that matches no allow rule is not thereby denied — it falls through to the mode. In `auto` mode the classifier can approve commands your rules never mention. For deny-by-default policies, use `dontAsk` (or always-approve plus `deny` rules for hard blocks), as described under [Configuring Permissions](#configuring-permissions).
+ 
+-Commands that cannot be split into simple segments (subshells, command substitution `$(...)`, backticks, background `&`, control flow) prompt as a single unit when Bash restrictions are configured.
++Commands that cannot be split into simple segments (subshells, command substitution `$(...)`, backticks, background `&`, control flow) prompt as a single unit when Bash restrictions are configured. In a non-interactive session such as `grok -p`, nobody can answer that prompt, so the command is refused and the model is told to rewrite it. The same applies when Read or Edit `deny` rules exist and Grok cannot tell which files a command touches, for example a recursive `rg` or `grep -r`. A matching `ask` rule, or a hook that asks about a command Grok could check, still prompts and waits until the 600-second backstop rejects it.
++
++One form of `$(...)` does split: a heredoc with a quoted delimiter that a bare `cat` reads inside `"$(...)"`, as `git commit -m "$(cat <<'EOF' …)"` does, is read as one literal argument. The `"$(...)"` may follow a plain `name=` prefix of letters, digits, `_` and `-`, as in `--body="$(cat <<'EOF' …)"`. The delimiter is letters, digits or underscores, and no body line may start with it. The body may hold no quotes, parentheses, backslashes, `$`, backticks, or control characters other than tab and newline. A heredoc that would give the command a file to write, as in `sort -o "$(cat <<'EOF' …)"`, or that stands for the program or a wrapper's argument, still prompts as a single unit. `deny` and `ask` rules still match the `cat` it runs. Any other `$(...)` still prompts as a single unit.
+ 
+ Each segment is normalized before rules are matched. Leading environment assignments such as `RUST_LOG=debug` are stripped, and a fixed set of wrappers (`timeout`, `nice`, `ionice`, `chrt`, `stdbuf`, `env`) is peeled away, so rules match the inner command: `Bash(npm test *)` approves `RUST_LOG=debug timeout 30 npm test --workers=4`. This applies to `deny`, `ask`, and `allow` rules, remembered grants, and the read-only command list.
+ 
+@@ -353,10 +381,13 @@
+ 
+ - `*` and `?` do not cross `/`; `**` does. `Read(src/*)` matches `src/main.rs` but not `src/nested/mod.rs`; use `Read(src/**)` for the whole tree.
+ - A bare filename matches only that exact string. Use `**/.env` to match `.env` at any depth.
+-- There are no anchor prefixes: a leading `//` or `~/` in a pattern is treated as literal glob text. Write absolute-path patterns or `**/` patterns instead.
++- A leading `//` in a pattern is treated as literal glob text. A leading `~/` names your home directory: `Read(~/.ssh/**)` matches the files under it whether the tool path spells them with `~/` or in full. Write absolute-path, `~/` or `**/` patterns instead of `//` ones.
+ - Because `.`/`..` are collapsed before matching, rooted patterns cannot be escaped by traversal: `Read(./**)` scopes to the working directory (bare relatives like `src/main.rs` match; `./../../etc/passwd` does not), and `Read(src/**)` stays under `src/`. Unrooted patterns (`*`, or a leading `**` as in `**/*.rs`) intentionally match at any depth, anywhere.
+ - `Read` rules also govern `grep` searches; `Grep(...)` rules match only grep.
++- On the native route, a folder search with the grok toolset's `grep` leaves out the files a `Read` or `Grep` ask rule's path pattern covers instead of asking; a rule with no path pattern, such as `Grep`, `Read` or `Read(*)`, asks before every search. A search of a path an ask rule matches asks first, and once you approve, it also searches the files that rule covers there. `Read(secrets/**)` matches `secrets/app` but not `secrets`, so a search of `secrets` itself doesn't ask and finds nothing under it, and under a rule that covers every path, such as `Read(**)`, a search without a path finds nothing. Under always-approve, ask rules leave nothing out; deny rules still do. On the daemon route, and with the compatibility toolset's `grep`, a folder search still reads the files an ask rule's path pattern covers. On the daemon route, while any `Read`, `Grep` or any-tool ask rule applies, even one for an unrelated path, a `Grep` or `Glob` outside the session's folders finds nothing, without asking. A deny rule of those kinds does the same in **leader mode**, and in a session loaded again while Grok's background service still holds it, since the service may not have read that rule.
++- The folder search reads each ask pattern as the rule does: bare and with `./` from the working directory, and against the working directory's absolute and `~/` paths, so `/home/**/.env` and `~/proj/secrets/**` leave files out too. Four cases still return files a read would ask about: a search of a folder outside the working directory, under a pattern that doesn't start with `**` or `/**` and matches that folder's absolute or `~/` path, such as `/srv/data/**` or `~/.ssh/**`; a search whose path goes through a symlink, either under a pattern written for the folder the link leads to or with a `..` that leaves the link again; when the working directory itself is reached through a symlink, or a search spells the working directory's path in another letter case on a filesystem that ignores case, as macOS and Windows do by default, any pattern that doesn't start with `**` or `/**`; and, on Linux and macOS, in a folder beside the working directory whose name starts with its name, such as `app-secrets` beside `app`, a pattern that names that folder, such as `**/app-secrets/**`. Some searches leave out more than the rules cover: a pattern that matches a folder, such as `src/*` or `**/.env`, also leaves out everything in it; a `?`, a `[!...]`, or a `[...]` with a range past ASCII can stand for up to four characters; and a search of a folder above the working directory can also leave out matching files beside the working directory, such as files in `proj-old` beside `proj`.
+ - Native Read/Edit/Grep checks follow in-path symlinks for deny and ask on the resolved target. An allow that matches only the resolved target does not grant allow for the tool argument.
++- Native Read/Edit/Grep checks also judge the path the file tool opens, with stray spaces and quotes around it removed. A deny or ask rule holds if either spelling matches; an allow must match both.
+ - An in-path symlink that cannot be resolved prompts when any deny or ask file rule applies to that tool.
+ 
+ `Read` and `Edit` deny rules additionally apply to file paths that shell commands touch (for example `cat` or `sed` on a denied path), including literal inline scripts passed to `bash`, `sh`, `dash`, `zsh`, or `ksh` with `-c`. The shell-level check uses the same working-directory-aware normalization and symlink follow for deny/ask as the direct Read/Edit/Grep tools described above (an absolute operand under the working directory also matches rooted rules like `Read(src/**)`). For OS-level enforcement that covers every process, combine deny rules with the sandbox ([18-sandbox.md](18-sandbox.md)).
+@@ -369,7 +400,7 @@
+ 
+ ### WebFetch Rules
+ 
+-- `WebFetch(domain:example.com)` matches that host and every subdomain (`api.example.com`), case-insensitively, ignoring a leading `www.`. Wildcards are not supported inside `domain:` patterns.
++- `WebFetch(domain:example.com)` matches that host and every subdomain (`api.example.com`), case-insensitively. A leading `www.` is ignored only when at least two labels remain, so `www.com` is its own host, and a Unicode spelling matches its punycode host (`bücher.example` matches `xn--bcher-kva.example`). Wildcards are not supported inside `domain:` patterns.
+ - A pattern without the `domain:` prefix globs against the entire URL: `WebFetch(https://api.example.com/*)`.
+ 
+ ### Tool Names
+@@ -390,8 +421,12 @@
+ 
+ - **Allow once**: approve this single invocation.
+ - **Reject once**: reject it, optionally with a message back to the model.
+-- **Enable always-approve mode**: approves all future tool calls, not just the one being prompted.
+-- **Allow all edits this session**: shown for file edits. This grant is held in memory only and does not survive a restart.
++- **Enable always-approve mode**: approves all future tool calls, not just the one being prompted. It is always the prompt's last row and has no number key, so no number turns it on; pick it with the arrow keys and `Enter`. The other rows keep their usual numbers, so the number this row leaves free does nothing.
++- **Allow edits in this folder and memory for this session**: shown for file edits, with the session's folder named in place of "this folder". It covers files inside that folder and, while memory is on in a session on this machine, writes to that session's own memory notes. Any other edit outside the folder still asks, and so does deleting a memory note outside the folder. A subagent's writes to memory still ask. This grant is held in memory only and does not survive a restart.
++
++When approving would start or resume a subagent on the grok toolset or the daemon route, the permission prompt names it by its description and shows the session's permission mode above its choices, such as `Permission mode: Ask`, which the subagent's tool calls follow too. For a session on another machine, a prompt in a turn that this Grok didn't start, such as another client's, shows no permission mode, because this Grok's mode decides neither that prompt nor the subagent's tool calls. Press `Ctrl+F` to read its task prompt, and `Ctrl+F`, `q`, or `Esc` to go back. In minimal mode, `Ctrl+F` doesn't open the task prompt. On the daemon route, a prompt raised by a workflow, a background task, or a subagent that Grok hasn't shown yet asks to run the subagent rather than start or resume it, and has no task prompt to show. On that route, a prompt a subagent raised that is still waiting when Grok reopens the session can do the same.
++
++A message you type when you reject a prompt that a subagent raised goes to that subagent. If the subagent answers in text before it runs another tool, that answer shows in the session's transcript as a row of its own, `find callers replied: “…”`, which expands and opens the subagent's view like a [message row](16-subagents.md#sending-messages-to-subagents). An answer that a stop or a failure cuts short shows no row, nor does one the model had to start again, and neither does the answer of a subagent that a workflow or an `Execute` cell started. On the daemon route, Grok can't tell that the model started an answer again, so the part it wrote first can still show. A stop you send from the subagent's own view while it answers also leaves no row, even when the subagent goes on to finish its answer, as it does in a session on another computer. Reopening the session does not bring that row back.
+ 
+ ### Per-Command "Always Allow"
+ 
+@@ -411,13 +446,15 @@
+ 
+ The remembered prefix is limited to a short form of the command: read-only commands persist just their listed prefix (for example `git status`, not the full argument list), and other commands persist a short leading prefix. The prompt shows exactly what will be remembered before you confirm.
+ 
+-Commands on the [dangerous list](#dangerous-commands) (for example `git push` and `rm`) never honor a remembered *prefix*: only an exact grant for the entire command counts, so their "Always allow" row defaults to the full command. Approving it stops prompts for that exact invocation only; any different arguments prompt again. When no rememberable grant could stop a script from prompting again — a dangerous command behind an `env` prefix, or a chain whose other steps would still need approval — the "Always allow" row is not offered at all rather than saving a rule that would not work.
++Commands on the [dangerous list](#dangerous-commands) (for example `git push` and `rm`) never honor a remembered *prefix*: only an exact grant for the entire command counts, so their "Always allow" row defaults to the full command. Approving it stops prompts for that exact invocation only; any different arguments prompt again. Commands that run code named by their arguments get the same exact-only treatment: interpreters and runners such as `python3`, `npx` and `sudo`, and launchers such as `npm exec`, `pnpm dlx`, `yarn dlx`, `npm create` and `go run` (including forms with a leading flag, like `pnpm -C dir dlx`). A remembered prefix grant for one of them, such as `pnpm dlx` or `go run`, is ignored, so those commands prompt again. In a chain, the "Never allow" row, and the "Always allow" row unless it comes first as described below, name the first step that needs approval: the first one that is neither a setup step such as `cd` nor on the [read-only list](#read-only-shell-commands). For example, `git status && gh pr view 1` offers to always allow `gh pr view`. When no rememberable grant could stop a script from prompting again — a dangerous command behind an `env` prefix, or a chain whose other steps would still need approval — the "Always allow" row is not offered at all rather than saving a rule that would not work. No saved grant stops three kinds of prompt: one for a command that writes a protected file, one that a `Read` or `Edit` rule's `ask` raises, and one that a Bash rule's `ask` raises when the row's grant doesn't answer it, as for a command on the dangerous list. Such a prompt never offers an "Always allow" row after "Never allow". It keeps an "Always allow" row that comes first: picking it saves that step for later commands, and the same command still asks again.
++
++The "Always allow" row comes first only when always allowing the first step other than a setup step such as `cd` would also stop the prompt, counting a read-only `git remote` step as one that still needs approval, and the command has no heredoc argument. It then names that first step: `git remote && git remote add up URL` offers to always allow `git remote`. Otherwise it comes after "Never allow", so the other rows keep the number keys they would have without it. To take that first row off those three kinds of prompt as well, set `[features] hide_unanswerable_always_allow = true` (or `GROK_HIDE_UNANSWERABLE_ALWAYS_ALLOW=1`). The other rows then keep their number keys, `1` does nothing, and a prompt that would open on that row opens on "Yes, proceed".
+ 
+ ### Persistence Is Per Project
+ 
+-Interactive grants are stored in Grok's own state directory under your home directory, scoped to the git repository you launched Grok in (its repository root), so a grant accepted at the repo root also applies in sessions started from a subdirectory of the same repository. Outside a git repository, grants are scoped to the launch directory, and each git worktree keeps its own grants. A grant made in one project never applies in another, grants are not written into the repository, and they are not meant to be hand-edited.
+-
+-To inspect or reset a project's grants, open the `sessions` subdirectory of your Grok home (the `.grok` directory under your home directory, or `$GROK_HOME`): each project directory there (URL-encoded scope root) holds a `permission.toml` (plus per-client `permission_<client>.toml` variants) listing the remembered command prefixes, globs, MCP tools/servers, web-fetch domains, and "never allow" entries. Deleting the file resets that project's grants; the next matching tool call prompts again. Treat it as read-only state — to *add* rules, use the declarative `[permission]` configuration instead.
++Interactive grants are stored in Grok's own state directory under your home directory, scoped to the git repository you launched Grok in (its repository root), so a grant accepted at the repo root also applies in sessions started from a subdirectory of the same repository. Outside a git repository, grants are scoped to the launch directory. A worktree (a git worktree or one of Grok's standalone worktrees) keeps its own grants and also uses its main checkout's: the main checkout's "always allow" and "never allow" answers for commands, MCP tools and web-fetch domains apply in the worktree (a Grok standalone worktree at a Windows `\` path takes only the "never allow" ones), and a "never allow" in either one wins over an "always allow" in either. A blanket approval of every shell command in the main checkout's file doesn't carry over, and neither does an edit setting other than rejecting edits. The sharing runs one way: answers given in a worktree are saved in the worktree's own store and never apply in the main checkout. To keep the main checkout's "always allow" answers out of its worktrees everywhere, set `[features] worktree_inherits_main_approvals = false` or pin it in `requirements.toml`; its "never allow" answers still apply. `GROK_WORKTREE_INHERITS_MAIN_APPROVALS=false` does the same for the sessions it is set for, and reaches the workspace daemon's sandbox only when the daemon itself runs with it. In Grok Desktop and hosted workspaces, the tool-approval gate checks only the worktree's own answers, but the workspace daemon's per-command sandbox (see [Sandbox Mode](18-sandbox.md#direct-global-write-protection)) also refuses the web-fetch domains the main checkout denies and, while the setting below is on, allows those it allows. A grant made in one project never applies in another, grants are not written into the repository, and they are not meant to be hand-edited.
++
++To inspect or reset a project's grants, open the `sessions` subdirectory of your Grok home (the `.grok` directory under your home directory, or `$GROK_HOME`): each project directory there (URL-encoded scope root) holds a `permission.toml` (plus per-client `permission_<client>.toml` variants) listing the remembered command prefixes, globs, MCP tools/servers, web-fetch domains, and "never allow" entries. Deleting the file resets that project's grants; the next matching tool call prompts again. A reset in a worktree clears only the worktree's own answers: its main checkout's answers still apply until they are removed from the main checkout's file. Treat it as read-only state — to *add* rules, use the declarative `[permission]` configuration instead.
+ 
+ Interactive grants are personal, per-machine state. For an allowlist you can review in code review and share with teammates, use declarative rules in the project's `.grok/config.toml` instead.
+ 
+@@ -427,7 +464,7 @@
+ 
+ A `PreToolUse` hook can enforce an allow list on the `Bash` tool that applies in every permission mode. Hooks are evaluated before the permission system; a hook deny stops the call, and a hook allow falls through to the normal permission checks (so your `deny` rules still apply).
+ 
+-> **Note:** Hooks fail open. If a hook script crashes, times out, or is missing, the tool call proceeds as if the hook had allowed it, and the failure is reported in the UI. A hook used as a security boundary must handle its own errors, and must account for chained commands, as the example below does. See [10-hooks.md](10-hooks.md).
++> **Note:** Hooks fail open by default. If a hook script crashes, times out, or is missing, the tool call proceeds as if the hook had allowed it. The UI reports the failure. Set `"failClosed": true` on a `PreToolUse` or `UserPromptSubmit` handler to block on such failures. A hook used as a security boundary should set `failClosed`, handle its own errors, and account for chained commands. The example below handles its own errors and chained commands. See [10-hooks.md](10-hooks.md).
+ 
+ ### Example: Allow Only `git` and `gh`
+ 
+@@ -531,6 +568,12 @@
+ 
+ ---
+ 
++## PowerShell Execution Policy on Windows
++
++On Windows, Grok starts pwsh and Windows PowerShell with `-ExecutionPolicy Bypass` for the Shell tool's commands, including background ones, for a `command` status line, and for hooks. The policy applies to that process and to every PowerShell it starts, through `PSExecutionPolicyPreference`, so the model's `.\script.ps1` runs even where your LocalMachine or CurrentUser policy is `AllSigned` or `RemoteSigned`. A Group Policy execution policy still applies. Execution policy isn't a security boundary: the Shell tool can run any command a script could. Interactive PTY terminals don't add the flag.
++
++---
++
+ ## Combining with the Sandbox
+ 
+ Permissions control what the model is allowed to request. The OS-level sandbox (see [18-sandbox.md](18-sandbox.md)) controls what the process can do even after a command is approved.
+@@ -548,7 +591,7 @@
+ - Permission decisions appear in the transcript.
+ - The `/always-approve` command toggles always-approve mode; other modes are set through `defaultMode` (see [How to set the mode](#how-to-set-the-mode)).
+ - Permission prompts include per-command "Always allow" options that persist for the current project only (on by default; disable with `[ui] remember_tool_approvals = false`). See [Interactive Approvals](#interactive-approvals-and-where-they-persist).
+-- To manage hooks and plugins, run `/hooks` or `/plugins` (on most terminals, **Ctrl+L** also opens the Extensions modal; on VS Code, Cursor, Windsurf, and Zed, `Ctrl+L` is mid-turn interject instead). See [10-hooks.md](10-hooks.md).
++- To manage hooks and plugins, run `/hooks` or `/plugins`. See [10-hooks.md](10-hooks.md).
+ 
+ ---
+ 

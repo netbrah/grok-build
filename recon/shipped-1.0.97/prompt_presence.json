@@ -1,0 +1,14 @@
+{
+  "apply_patch_prompt.md": {
+    "long_lines": 113,
+    "found_verbatim": 0
+  },
+  "prompt.md": {
+    "long_lines": 55,
+    "found_verbatim": 0
+  },
+  "subagent_prompt.md": {
+    "long_lines": 26,
+    "found_verbatim": 0
+  }
+}

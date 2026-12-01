@@ -1,0 +1,605 @@
+--- upstream/13-memory.md
++++ 1.0.97/13-memory.md
+@@ -1,19 +1,17 @@
+ # Cross-Session Memory
+ 
+-Memory lets Grok recall facts, decisions, and patterns from earlier sessions. Grok indexes the information you save and searches it automatically, so a new session can reuse relevant context.
++Memory lets Grok recall facts, decisions, and patterns from earlier sessions. Grok saves what it learns as Markdown notes and reads the relevant ones in later sessions, so a new session can reuse context.
+ 
+ ---
+ 
+ ## What Is Memory?
+ 
+-Without memory, each Grok session starts fresh: the model knows nothing about previous sessions. When you enable memory, Grok can:
++Without memory, each Grok session starts fresh: the model knows nothing about previous sessions. With memory on, Grok can:
+ 
+ - Recall project conventions you explained before.
+ - Reuse debugging steps that worked.
+ - Carry architectural decisions forward across sessions.
+ - Avoid re-asking questions it already has answers to.
+-
+-Memory is experimental and disabled by default.
+ 
+ ### How memory is organized
+ 
+@@ -29,11 +27,11 @@
+ index of both scopes is injected into the model's context once per session so
+ it can decide which topics to open.
+ 
+-Notes you recorded with earlier versions of Grok Build are carried over
+-automatically the first time a workspace is opened after updating: each section
+-of the earlier notes becomes a topic, and sections whose name already matches a
+-topic are appended to it under a "From earlier sessions" heading. The earlier
+-files are left in place unchanged.
++Notes in the older `~/.grok/memory/` location are imported once: the first
++time a workspace is opened, each section of the old `MEMORY.md` becomes a
++topic, and sections whose name already matches a topic are appended to it
++under a "From earlier sessions" heading. The old files are left in place and
++are not used after that.
+ 
+ Memory product telemetry contains only fixed enums, booleans, counts, and
+ durations. It never includes prompts, statements, topic names, keywords,
+@@ -41,17 +39,27 @@
+ 
+ ---
+ 
+-## Enabling Memory
++## Turning Memory On or Off
+ 
+ ### Config (Persistent)
+ 
+ ```toml
+ # ~/.grok/config.toml
+ [memory]
+-enabled = true
+-```
++enabled = false
++```
++
++`enabled = false` turns memory off for new sessions, and `enabled = true` turns it on. `[memory_v2] enabled` works too. When both keys are set, `[memory_v2] enabled` wins.
++
++### Settings
++
++On the daemon route, open `/settings` and toggle **Memory**. Grok Build saves `[memory_v2] enabled` in `~/.grok/config.toml`, removes that file's `[memory] enabled`, and applies the change to the running process at once, without a restart. New sessions follow the setting, and so does an open session that you have not toggled with `/memory`. When Grok Build has joined an older background service, an open session keeps its memory until you open it again.
++
++The row refuses a change when the `requirements.toml` switch, the CLI flag, `GROK_MEMORY`, or `[memory_v2] enabled` in a config layer above your file decides memory. Resetting the row removes `[memory_v2] enabled` and `[memory] enabled` from your file, and the next setting in the [priority order](#priority-order) decides memory. When no other config file sets memory and the managed remote setting does not turn it on, the reset hides `/memory` and turns memory off in every open session, including one you turned on with `/memory`.
+ 
+ ### Environment Variable
++
++`GROK_MEMORY=1` turns memory on for the process, even when TOML turns it off:
+ 
+ ```bash
+ export GROK_MEMORY=1
+@@ -66,64 +74,100 @@
+ export GROK_MEMORY=0
+ ```
+ 
++The `--no-memory` flag does the same for one launch:
++
++```bash
++grok --no-memory
++```
++
+ ### Mid-Session Toggle
+ 
+ Toggle memory on or off during a session without restarting: open `/memory`
+ and press `t`.
+ 
+-The toggle is session-scoped -- it does not persist to `config.toml`, and it works in both directions: a session that started with `[memory] enabled = true` can turn memory off, and a session that started with `[memory] enabled = false` can turn it on. New sessions follow `config.toml` again. Toggling off removes access to memory tools and the memory instructions in the system prompt but keeps existing files on disk. Toggling on re-initializes memory storage, registers the memory tools, restores the memory instructions, and injects the memory index on the next turn. Turning memory on waits for any turn in progress to finish.
+-
+-The toggle cannot override the process-wide force-disable (`--no-memory` or `GROK_MEMORY=0`); those hide `/memory` for the whole session.
++The toggle is session-scoped. It does not change `config.toml`, and it works in both directions: a session that started with memory on can turn it off, and a session that started with `[memory] enabled = false` can turn it on. New sessions follow `config.toml` again. Turning memory off removes the memory instructions from the system prompt and stops capture, but keeps existing files on disk. Turning memory on sets up memory storage, restores the memory instructions, and injects the memory index on the next turn. Turning memory on waits for any turn in progress to finish.
++
++The toggle cannot override the process-wide force-disable (`--no-memory` or `GROK_MEMORY=0`). Those hide `/memory` for the whole session.
++
++The toggle also needs memory storage for the session. Grok sets up memory storage only when memory is on or when `config.toml` turns it off, and never in a temporary directory. When memory is off for any other reason, such as when no setting turns it on or the managed remote setting turns it off, there is nothing to turn on.
+ 
+ ### Priority Order
+ 
+-1. A process-wide force-disable (`--no-memory` compatibility flag or
+-   `GROK_MEMORY=0`) turns memory off.
+-2. An explicit `[memory] enabled = false` in effective TOML turns memory off,
+-   including anything enabled by managed remote settings. The `/memory` `t`
+-   toggle can still turn it on for the current session.
+-3. Otherwise memory is enabled by `GROK_MEMORY=1`, `[memory] enabled = true`,
+-   or a managed remote setting.
+-
+-Staged-rollout and kill-switch controls for operators are documented in the
+-internal hardening notes, not here.
++The first setting that has a value decides:
++
++1. `[memory_v2] enabled`, then `[memory] enabled`, in `requirements.toml`.
++2. The CLI flag (`--no-memory` turns memory off).
++3. `GROK_MEMORY`.
++4. `[memory_v2] enabled` in effective TOML.
++5. `[memory] enabled` in effective TOML.
++6. A managed remote setting.
++7. Otherwise memory is off.
++
++A false value in `requirements.toml` turns memory off for the whole process.
++It also hides `/memory`.
++A false value from the CLI or `GROK_MEMORY` also turns memory off for the whole
++process. A false value in TOML turns memory off for new sessions, even when a
++managed remote setting enables it, but the `/memory` `t` toggle can still turn
++it on for the current session.
++
++A running process follows a change to the managed remote setting when no setting
++above it decides memory, for example after you sign in. The change applies to
++open sessions at once. A remote setting that turns memory off also turns it off
++in a session where you turned it on with `/memory`.
++
++Memory stays off when Grok runs in a temporary directory (for example under
++`/tmp/`).
+ 
+ ---
+ 
+ ## How Memory Is Stored
+ 
+-When v2 is on (`[memory_v2] enabled`), each scope stores Markdown under `~/.grok/memory-v2/`: `topics/` for curated notes and `observations/_inbox/` for new facts. When v2 is off and legacy memory is on, files live under `~/.grok/memory/` (`MEMORY.md` plus hashed workspace directories). `[memory] enabled` and `[memory_v2] enabled` both default off.
+-
+----
+-
+-## Automatic Saves
+-
+-When a session ends, Grok saves a structured metadata summary to that session's daily log. The summary contains:
+-
+-- Message counts (user, assistant, and tool results).
+-- Topics: the first few substantive user prompts from the session, up to five.
+-- The session date and time (UTC).
+-
+-Grok builds the summary from conversation metadata without an LLM call, without added latency. Grok skips the save for trivial sessions -- those with fewer than three substantive prompts, or fewer than 50 bytes of user text.
+-
+-The summary does not record tool usage, file paths, or shell commands. The session ID forms part of the log filename. To turn automatic saves off, set `session.save_on_end = false`. For richer capture of decisions, patterns, and reasoning, use `/flush`.
+-
+----
+-
+-## Saving Rich Knowledge with /flush
+-
+-For richer capture -- decisions, patterns, debugging workflows, API discoveries -- use `/flush` in the TUI:
++Memory lives under `~/.grok/memory-v2/`:
++
++| Path | Contents |
++|------|----------|
++| `global/` | Global scope |
++| `workspaces/<project>-<hash>/` | One workspace scope per repository |
++
++Each scope has the same layout:
++
++| Path | Contents |
++|------|----------|
++| `topics/` | Curated notes, one Markdown file per subject |
++| `observations/_inbox/` | New observations waiting for Dream |
++| `MEMORY.md` | Generated index of the scope. Do not edit it. |
++
++Each scope also holds Grok's own state files (a SQLite database, a search
++index, and archived observations). Leave them alone.
++
++---
++
++## Automatic Capture
++
++After each completed turn, Grok reviews the turn in the background and saves
++new facts as observations in `observations/_inbox/`. A turn you stop early is
++captured too. Capture runs silently and does not add latency to your turn.
++
++---
++
++## Waiting for Capture with /flush
++
++Capture runs in the background, so the last turn may not be saved yet. Use
++`/flush` to wait until every finished or stopped turn is captured:
+ 
+ ```
+ /flush
+ ```
+ 
+-This triggers an LLM-generated summary of the current session's most important content and writes it to a dated session log. The summary is indexed and searchable in future sessions.
+-
+-Use `/flush` when you want to preserve important context:
+-- Before compaction (which discards old conversation turns)
++The status line shows "Flushing memory…" while it runs. When it finishes,
++scrollback reports the outcome, for example "Memory flushed through turn 12".
++
++Use `/flush` when you want the latest work saved now:
+ - At the end of a productive debugging session
+-- After discovering important patterns or conventions
++- Before you close Grok
++- Before you run `/dream`
++
++In a headless run, pass `--memory-flush` to wait for capture before the run exits.
+ 
+ ---
+ 
+@@ -131,13 +175,14 @@
+ 
+ ### Remember
+ 
+-Ask Grok to remember something, and it appends the note to a `MEMORY.md` file -- the workspace file for project-specific items, or the global `~/.grok/memory/MEMORY.md` for cross-project preferences:
++Ask Grok to remember something, and it writes the note to memory:
+ 
+ ```
+ > remember to always open PR links after pushing
+ ```
+ 
+-Grok records entries as durable statements under organized headings, such as `## Preferences`, `## Project Context`, or `## Debugging`. The file watcher reindexes the change on the next memory search, so the new entry is searchable within the current session.
++Grok can edit a topic file or add an observation. It writes project-specific
++facts to workspace memory and cross-project preferences to global memory.
+ 
+ You can also save a note directly with the `/remember` command:
+ 
+@@ -145,7 +190,7 @@
+ /remember always open PR links after pushing
+ ```
+ 
+-Run `/remember` with no text to enter remember mode, where the next line you type becomes the note. Either way, Grok opens a review panel showing the note (with an optional rewritten version you can toggle with `Tab`); the note is written only after you confirm. On save, Grok shows `Memory saved to ~/.grok/memory/MEMORY.md`.
++Run `/remember` with no text to enter remember mode, where the next line you type becomes the note. Either way, Grok opens a review panel showing the note (with an optional rewritten version you can toggle with `Tab`). The note is written only after you confirm. Grok saves it as an observation in global memory, shows `Saving memory note…`, and then `Memory note saved`. The next Dream folds it into a topic. While memory is off for the session, `/remember` says so and saves nothing.
+ 
+ ### Forget
+ 
+@@ -155,7 +200,7 @@
+ > forget the snake_case convention
+ ```
+ 
+-Forget is best-effort: the model searches memory and removes entries that match. For guaranteed removal, edit the files under `~/.grok/memory/` directly and delete the entry yourself. To locate a file, open the `/memory` browser and press `y` to copy its path.
++Forget is best-effort: the model edits the topic or note that holds the entry. For guaranteed removal, open `/memory`, select the note, and press `x`. You can also edit the file under `~/.grok/memory-v2/` yourself. To find a note's file, open the `/memory` browser and press `y` to copy its store path, such as `global/topics/deploys.md`. `global/` is the global scope and `repo/` is the repository's `workspaces/<project>-<hash>/` folder; an inbox note `inbox/<id>` is the file `observations/_inbox/<id>.md`.
+ 
+ ### Recall
+ 
+@@ -165,11 +210,17 @@
+ > what do you remember?
+ ```
+ 
+-Grok searches across all memory files and summarizes what it knows, grouped by source: global preferences, project-specific knowledge, and session history. Use `/memory` to browse the raw files.
++Grok checks the memory index and reads the matching topic files. Use `/memory` to browse the raw files.
+ 
+ ### Direct Editing
+ 
+-You can edit memory files directly under `~/.grok/memory/`. The file watcher reindexes your changes on the next memory search. Use `/flush` to save the current session now, and `/dream` to consolidate session logs into organized topics.
++You can edit or add Markdown files under `topics/` and `observations/_inbox/`
++in either scope. Do not edit `MEMORY.md`. Grok regenerates it. Use `/flush` to
++wait for capture of the current session, and `/dream` to fold observations into
++topics now.
++
++Keep a topic file under 256 KiB and an observation under 16 KiB. Grok does not
++grow a topic past 256 KiB, and Dream does not fold in a larger observation.
+ 
+ ---
+ 
+@@ -182,9 +233,11 @@
+ ```
+ 
+ Files are grouped by scope:
+-- **Global** -- cross-project memory (`MEMORY.md`).
+-- **Workspace** -- project-specific memory (`MEMORY.md`).
+-- **Sessions** -- per-session summaries, in reverse chronological order.
++- **Global**: cross-project memory.
++- **Workspace**: memory for the current repository.
++
++Each scope lists its generated `MEMORY.md` index first, then its topics, then
++its inbox observations, newest first.
+ 
+ The modal uses a split-pane layout: the file list on the left, a read-only content preview on the right. The preview updates as you move through the list.
+ 
+@@ -196,7 +249,7 @@
+ | `PgUp`/`PgDn` | Jump 10 entries |
+ | `/` | Filter the file list |
+ | `Enter` | Read the selected note: the preview takes keyboard focus (arrows, `PgUp`/`PgDn`, `Home`/`End` scroll it) |
+-| `y` | Copy the selected file's path to the clipboard |
++| `y` | Copy the selected note's store path, such as `global/topics/deploys.md` |
+ | `x` | Delete the selected note (press `x` again to confirm) |
+ | `t` | Toggle memory on or off |
+ | `Ctrl+F` | Toggle fullscreen |
+@@ -204,10 +257,12 @@
+ 
+ The filter matches note names and note contents; separate words all have to match. When you filter, the preview scrolls to the first match. If nothing matches, the list says so; `Backspace` clears the filter.
+ 
+-The preview pane is read-only. Scroll it with the mouse wheel, by dragging its scrollbar, or with the keyboard after `Enter`. Drag across the preview text to copy that text to the clipboard; a brief message under the file list confirms every copy. Generated `MEMORY.md` indexes cannot be deleted.
++The preview pane is read-only. Scroll it with the mouse wheel, by dragging its scrollbar, or with the keyboard after `Enter`. Drag across the preview text to copy that text to the clipboard; a brief message under the file list confirms every copy. Each scope's section starts with its current `MEMORY.md` index, which cannot be deleted. Dream may learn a deleted fact again from future sessions.
+ 
+ When the memory modal's content area is under 64 columns, the modal shows the file list only and hides the size column; press `Enter` to read the selected note full-width and `Esc` to return to the list.
+ 
++When memory is off, the modal explains why and, when possible, offers `t` to turn it on.
++
+ You can also open `/memory` from the command palette.
+ 
+ ---
+@@ -217,105 +272,56 @@
+ When you save a note with `/remember`, Grok confirms in the scrollback:
+ 
+ ```
+-Memory saved to ~/.grok/memory/MEMORY.md
+-```
+-
+-Background saves — automatic flush, automatic Dream, and session-end — run silently and do not post a scrollback message. `/flush` and `/dream` report their outcome in scrollback when you run them yourself. Use `/memory` at any time to browse what Grok has stored.
++Memory note saved
++```
++
++Background work (capture after each turn and automatic Dream) runs silently and does not post a scrollback message. `/flush` and `/dream` report their outcome in scrollback when you run them yourself. Use `/memory` at any time to browse what Grok has stored.
+ 
+ ---
+ 
+ ## Dream Consolidation with /dream
+ 
+-The `/dream` command consolidates scattered memory fragments into organized topics:
++The `/dream` command folds inbox observations into topics:
+ 
+ ```
+ /dream
+ ```
+ 
+-Dream reorganizes individual session logs and memory entries into a coherent, deduplicated knowledge base, which reduces noise and improves search quality over time. `/dream` requires memory to be enabled.
++Dream merges new observations into existing topics, creates new topics, and
++removes duplicates. Processed observations are archived. The status line shows
++"Consolidating memory…" while it runs. Scrollback then reports how many
++observations were merged into how many topics, that there was nothing to
++consolidate, or that another session is already consolidating. `/dream`
++requires memory to be enabled.
++
++One run can leave some observations in the inbox. The next run picks them up.
+ 
+ ### Auto-Dream
+ 
+-Dream also runs automatically. By default, Grok checks the consolidation gates at launch and periodically during a session, and runs Dream once enough time has passed and enough sessions have accumulated:
+-
+-```toml
+-[memory.dream]
+-enabled = true     # Run automatic consolidation (default: true)
+-min_hours = 24     # Minimum hours between consolidations
+-min_sessions = 5   # Minimum sessions since the last consolidation
+-check_interval_secs = 3600 # Also check the gates hourly
+-```
++Dream also runs automatically in the background once enough inbox observations
++have built up, or once the oldest one has waited long enough.
+ 
+ ---
+ 
+ ## How Memory Affects Prompts
+ 
+-### First-Turn Injection
+-
+-On the first turn of each session, Grok automatically searches memory for content relevant to the current project and injects it as context. This means Grok starts with knowledge from previous sessions without a reminder.
+-
+-First-turn injection can be configured:
+-
+-```toml
+-[memory.initial_injection]
+-enabled = true     # Enable or disable first-turn injection
+-min_score = 0.9    # Score threshold for first-turn injection
+-```
+-
+-### After Compaction
+-
+-Memory is also searched after auto-compaction to recover relevant context that may have been discarded.
+-
+----
+-
+-## Memory Search
+-
+-Grok searches memory automatically, but you can also trigger searches manually in the chat:
+-
+-```
+-Search memory for "auth middleware patterns"
+-Read my workspace MEMORY.md
+-```
+-
+-The model has access to two memory tools:
+-- `memory_search` -- Search across all memory
+-- `memory_get` -- Read a specific memory file by path
+-
+-### Search Scoring
+-
+-The default embedding model is unset, so memory starts in full-text-only mode. If you configure an embedding model, search combines vector similarity (weight `0.7`) with BM25 text similarity (weight `0.3`). Results are filtered by a minimum score threshold (default: `0.7`).
+-
+-### Source Weights
+-
+-Each memory source has a weight multiplier applied to its score. All sources default to `1.0`, and you can adjust any of them under `[memory.search.source_weights]`:
+-
+-| Source | Weight | Description |
+-|--------|--------|-------------|
+-| `workspace` | 1.0 | Project-specific memory |
+-| `session` | 1.0 | Session logs |
+-| `global` | 1.0 | Cross-project memory |
+-
+-### Temporal Decay
+-
+-Session memories decay over time so recent sessions are prioritized:
+-
+-```toml
+-[memory.search.temporal_decay]
+-enabled = true           # Enable time-based decay
+-half_life_days = 30.0    # Score halves after this many days
+-```
+-
+-Only session chunks decay. Global and workspace memories are exempt since they contain curated long-term knowledge.
+-
+-### MMR (Maximal Marginal Relevance)
+-
+-MMR re-ranking penalizes redundant results to improve diversity:
+-
+-```toml
+-[memory.search.mmr]
+-enabled = true           # Enable diversity re-ranking
+-lambda = 0.7             # 0.0 = max diversity, 1.0 = pure relevance
+-```
++When memory is on, the system prompt gets a `<memory>` section. It tells the
++model where the global and workspace memory directories are, and that it can
++read and edit Markdown files under `topics/` and `observations/_inbox/` with
++its normal file tools.
++
++Grok also injects the generated `MEMORY.md` index of both scopes once per
++session (up to 8 KiB per scope). The index lists topic titles and paths, the
++topics the agent reads most first. When the titles do not fit, the remaining
++topics are listed by file name under `More topics`. When the file names do not
++fit either, the index ends with the number of topics that it leaves out, as in
++`4812 more topics are not listed.` Those topics stay on disk, and the model can
++still find them with a search of `topics/`. Pending observations are not
++listed. The model uses the index to decide which topic files to read before it
++starts work in an area.
++
++Memory can be out of date. The prompt tells the model to check facts against
++the current repository and to trust current evidence when the two disagree.
+ 
+ ---
+ 
+@@ -324,13 +330,13 @@
+ The `grok memory` command manages memory from the shell. It has one subcommand, `clear`:
+ 
+ ```bash
+-# Clear workspace memory (MEMORY.md, sessions/, and index.sqlite). This is the default scope.
++# Clear workspace memory for the current directory. This is the default scope.
+ grok memory clear
+ 
+ # The same scope, stated explicitly
+ grok memory clear --workspace
+ 
+-# Clear the global MEMORY.md
++# Clear global memory
+ grok memory clear --global
+ 
+ # Clear both workspace and global memory
+@@ -340,7 +346,11 @@
+ grok memory clear --yes
+ ```
+ 
+-To edit memory from the shell, open the files in your editor directly -- for example, `$EDITOR ~/.grok/memory/MEMORY.md`.
++`clear` deletes the whole scope directory under `~/.grok/memory-v2/`. Grok
++creates it again the next time a session starts.
++
++To edit memory from the shell, open the files in your editor directly. For
++example, `$EDITOR ~/.grok/memory-v2/global/topics/<topic>.md`.
+ 
+ ---
+ 
+@@ -350,9 +360,16 @@
+ 
+ | Key | Default | Description |
+ |-----|---------|-------------|
+-| `enabled` | `false` | Enable memory |
+-| `session.save_on_end` | `true` | Write metadata summary on session end |
+-| `watcher.enabled` | `true` | Watch `~/.grok/memory/` for external edits and reindex |
++| `enabled` | not set | Turns memory on or off. `[memory_v2] enabled` wins when both are set. When neither is set, the next setting in the [priority order](#priority-order) decides. |
++
++### Memory Settings (`[memory_v2]`)
++
++| Key | Default | Description |
++|-----|---------|-------------|
++| `enabled` | not set | Turns memory on or off. When it is not set, `[memory] enabled` decides, then the managed remote setting. |
++
++Batch Dream, retention, and token-cap settings are in the
++[config reference](26-config-reference.md#memory).
+ 
+ ### Index Settings (`[memory.index]`)
+ 
+@@ -360,53 +377,6 @@
+ |-----|---------|-------------|
+ | `max_chunk_chars` | `1600` | Maximum chunk size in characters |
+ | `chunk_overlap_chars` | `320` | Character overlap between chunks |
+-
+-### Embedding Settings (`[memory.embedding]`)
+-
+-| Key | Default | Description |
+-|-----|---------|-------------|
+-| `provider` | `"api"` | Embedding provider (currently `"api"`) |
+-| `model` | unset | Embedding model name. Unset or `""` uses full-text-only retrieval. |
+-| `dimensions` | `1024` | Embedding vector dimensions |
+-
+-### Search Settings (`[memory.search]`)
+-
+-| Key | Default | Description |
+-|-----|---------|-------------|
+-| `max_results` | `6` | Maximum search results |
+-| `min_score` | `0.7` | Minimum relevance score |
+-| `vector_weight` | `0.7` | Weight for vector similarity |
+-| `text_weight` | `0.3` | Weight for BM25 text similarity |
+-
+-### Initial Injection Settings (`[memory.initial_injection]`)
+-
+-| Key | Default | Description |
+-|-----|---------|-------------|
+-| `enabled` | `true` | Enable first-turn memory injection |
+-| `min_score` | `0.9` | Score threshold for first-turn results |
+-
+-### Dream Settings (`[memory.dream]`)
+-
+-| Key | Default | Description |
+-|-----|---------|-------------|
+-| `enabled` | `true` | Enable automatic Dream consolidation |
+-| `min_hours` | `24` | Minimum hours between consolidations |
+-| `min_sessions` | `5` | Minimum sessions since the last consolidation |
+-| `stale_lock_secs` | `3600` | Seconds before a stale consolidation lock is reclaimed |
+-| `check_interval_secs` | `3600` | Periodic Dream-gate check interval in seconds. Set `0` to disable periodic checks. |
+-
+-### Flush Settings (`[compaction.memory_flush]`)
+-
+-You configure flush under `[compaction]`, not `[memory]`, because it is a compaction behavior.
+-
+-| Key | Default | Description |
+-|-----|---------|-------------|
+-| `enabled` | `true` | Enable the pre-compaction memory flush |
+-| `soft_threshold_tokens` | `4000` | Token headroom before the compact threshold that triggers a flush |
+-| `max_flush_write_chars` | `8000` | Maximum characters the flush may write to memory |
+-| `flush_model` | unset | Model for the flush turn. When unset or `""`, Grok uses the session's primary model. |
+-| `idle_timeout_secs` | `300` | Idle seconds before a background flush. Set `0` to disable idle flushes. |
+-| `semantic_dedup_threshold` | unset | Cosine-similarity threshold for de-duplicating flushed content. When unset, defaults to `0.92`. |
+ 
+ ### Pruning Settings (`[compaction.pruning]`)
+ 
+@@ -420,26 +390,7 @@
+ | `soft_trim_head` | `1500` | Characters kept from the start of a soft-trimmed result |
+ | `soft_trim_tail` | `1500` | Characters kept from the end of a soft-trimmed result |
+ | `hard_clear_age_turns` | `10` | Turn age after which tool results are replaced with a placeholder |
+-
+----
+-
+-## Memory Staleness
+-
+-When a session memory is old, Grok attaches a staleness note to it in search results. Older results get a stronger reminder to verify the current state before you rely on them. These notes help you spot stored facts that might no longer be accurate. Global and workspace memories never receive staleness notes, because they hold curated long-term knowledge.
+-
+----
+-
+-## File Watcher
+-
+-By default, Grok watches `~/.grok/memory/` for external file changes. If you edit memory files directly (e.g., in your editor), the changes are picked up automatically on the next memory search:
+-
+-- Created or modified files are reindexed.
+-- Deleted files have their stale chunks removed from the index.
+-
+-```toml
+-[memory.watcher]
+-enabled = true    # default
+-```
++| `retained` | `"every_prompt"` | When the saved session replaces old tool results with a placeholder. `"every_prompt"` replaces those `hard_clear_age_turns` old on every prompt. `"after_request"` replaces only the ones a pruned request already sent as the placeholder, so requests below half the context window keep their cached prefix; with a provider that reports no token usage, nothing is replaced until compaction. |
+ 
+ ---
+ 
+@@ -447,22 +398,23 @@
+ 
+ ### Memory Not Working
+ 
+-1. Verify memory is enabled: check `grok inspect` output.
+-2. Check `GROK_MEMORY` or `[memory] enabled` in effective TOML.
+-3. Check for `GROK_MEMORY=0` or a deprecated compatibility flag overriding config.
++1. Open `/memory`. When memory is off, the modal says why. When `/memory` is not offered, memory is off for the whole process or no setting turns it on. On the daemon route, the **Memory** row in `/settings` also shows whether memory is on.
++2. Check `GROK_MEMORY`, `[memory_v2] enabled`, and `[memory] enabled` in effective TOML.
++3. Check for `GROK_MEMORY=0` or `--no-memory` overriding config.
++4. Check that you are not running in a temporary directory.
+ 
+ ### Memory Not Appearing in Sessions
+ 
+-Memory is injected on the first turn. If you started a session before enabling memory, start a new session with `/new`.
++The memory index is injected once per session. If you started a session while memory was off, start a new session with `/new`, or turn memory on with `t` in `/memory`.
+ 
+ ### Viewing Memory Files
+ 
+ Use `/memory` in the TUI to browse all memory files with a preview. You can also access them directly:
+ 
+ ```bash
+-ls ~/.grok/memory/
+-cat ~/.grok/memory/MEMORY.md
+-$EDITOR ~/.grok/memory/MEMORY.md
++ls ~/.grok/memory-v2/
++cat ~/.grok/memory-v2/global/MEMORY.md
++ls ~/.grok/memory-v2/workspaces/
+ ```
+ 
+ ### Debug Logging

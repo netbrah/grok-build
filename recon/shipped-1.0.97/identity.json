@@ -1,0 +1,100 @@
+{
+  "version": "1.0.97",
+  "artifact": "https://x.ai/cli/grok-1.0.97-linux-x86_64",
+  "sha256": "35a69ef3d4d480e5c4cae199fe07c39eaa9610cf7a6b5227d77a22f4a2b50270",
+  "bytes": 210157056,
+  "elf_comment": [
+    "rustc version 1.94.0 (4a4ef493e 2026-03-02)",
+    "GCC: (GNU) 9.4.0",
+    "GCC: (Ubuntu 11.4.0-1ubuntu1~22.04.2) 11.4.0",
+    "Linker: Ubuntu LLD 14.0.0"
+  ],
+  "symbols": "stripped (empty .dynsym, no .symtab)",
+  "sections": {
+    "NULL": {
+      "size": 0
+    },
+    ".note.gnu.build-id": {
+      "size": 24
+    },
+    ".dynsym": {
+      "size": 24
+    },
+    ".gnu.hash": {
+      "size": 28
+    },
+    ".dynstr": {
+      "size": 1
+    },
+    ".relr.dyn": {
+      "size": 111112
+    },
+    ".rodata": {
+      "size": 23191336
+    },
+    ".debug_gdb_scripts": {
+      "size": 34
+    },
+    ".gcc_except_table": {
+      "size": 23016
+    },
+    ".eh_frame_hdr": {
+      "size": 2020116
+    },
+    ".eh_frame": {
+      "size": 13952044
+    },
+    ".text": {
+      "size": 163157970
+    },
+    ".init": {
+      "size": 3
+    },
+    ".fini": {
+      "size": 3
+    },
+    ".tdata": {
+      "size": 5321
+    },
+    ".tbss": {
+      "size": 5376
+    },
+    ".fini_array": {
+      "size": 16
+    },
+    ".init_array": {
+      "size": 32
+    },
+    ".data.rel.ro": {
+      "size": 7112544
+    },
+    ".dynamic": {
+      "size": 288
+    },
+    ".got": {
+      "size": 284320
+    },
+    ".got.plt": {
+      "size": 24
+    },
+    ".data": {
+      "size": 293008
+    },
+    ".bss": {
+      "size": 431536
+    },
+    ".comment": {
+      "size": 133
+    },
+    ".gnu_debuglink": {
+      "size": 28
+    },
+    ".shstrtab": {
+      "size": 261
+    }
+  },
+  "compared_upstream": {
+    "repo": "https://github.com/xai-org/grok-build",
+    "head": "2bdd1d6a6369de0e8c68132ea4539e9abd9e14a8 2026-09-29T16:57:09Z"
+  }
+}
