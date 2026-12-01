@@ -14145,6 +14145,80 @@ async fn kp_port_b_r2d_full_history_write_before_registration_then_restart_heals
     }
 }
 
+/// HL n1 (review 6138917444): since øp Q1 an Inactive cancel queues k. A
+/// failed k never fails the user's cancel or the next prompt: the repaired
+/// history and both prompts land, and the only effect is `native.unavailable`.
+/// A later Selected registration in the same process then sees native closed
+/// (the ReadNativeHistory gate and the Selected plan refuse with the reason).
+#[tokio::test]
+async fn kp_port_b_n1_failed_inactive_cancel_write_only_closes_native() {
+    use std::sync::atomic::Ordering::SeqCst;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let (base, items, _) = kpb_live();
+    let disk = KpbDisk::with(&base);
+    let config = kpb_messages_config();
+    let mut actor = kpb_session(&items, &disk).await;
+    actor.state.native.last_bound_requirement = Some(NativeHistoryRequirement::Inactive);
+    disk.fail_native.store(true, SeqCst);
+    // The cancel's repair point: the next Inactive prompt.
+    actor.push_user_message(ConversationItem::user("next prompt"));
+    actor.settle_native_cancel_ack().await;
+    assert_eq!(disk.log(), vec!["k", "h", "m"], "k is attempted, the repaired history and the prompt land");
+    assert_eq!(
+        actor.state.native.unavailable,
+        Some(S3lUnavailable::Persistence),
+        "the failed k only closes native"
+    );
+    assert!(
+        kpb_states(&disk.stored()).contains(&"LivePending".to_string()),
+        "the disk checkpoint is still pre-cancel"
+    );
+    let on_disk = disk.history.lock().unwrap().clone();
+    assert!(xai_grok_sampling_types::dangling_tool_call_ids(&on_disk).is_empty());
+    assert_eq!(
+        kpb_stamp_of(&on_disk, "c1"),
+        Some(Some(xai_grok_sampling_types::ToolResultRepair::UserCancelled)),
+        "the durable stamp is there for the restart heal (R2d)"
+    );
+    assert!(matches!(on_disk.last(), Some(ConversationItem::User(_))), "the prompt is persisted");
+    // A second Inactive prompt still works.
+    disk.log.lock().unwrap().clear();
+    actor.push_user_message(ConversationItem::user("second prompt"));
+    actor.settle_native_cancel_ack().await;
+    assert_eq!(disk.log(), vec!["m"], "the next prompt lands, nothing else is retried");
+    assert_eq!(
+        serde_json::to_string(&actor.state.conversation).unwrap(),
+        serde_json::to_string(&*disk.history.lock().unwrap()).unwrap(),
+        "memory and disk agree after the second prompt"
+    );
+    // A Selected registration later in this process sees native closed.
+    disk.fail_native.store(false, SeqCst);
+    let key = actor.state.native.issuer.registration_key();
+    let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let _ = actor
+        .register_native_history_owner(
+            key,
+            "mock".into(),
+            "owner-run".into(),
+            kpb_domain(&config),
+            NativeProjectionOwner::OwningPrimary,
+            active,
+        )
+        .await;
+    actor.settle_native_cancel_ack().await;
+    assert_eq!(actor.state.native.unavailable, Some(S3lUnavailable::Persistence), "fail-closed for the process");
+    let (reply, read) = tokio::sync::oneshot::channel();
+    actor
+        .handle_command(crate::commands::ChatStateCommand::ReadNativeHistory { reply })
+        .await;
+    assert_eq!(
+        read.await.unwrap().err(),
+        Some(S3lUnavailable::Persistence),
+        "ReadNativeHistory refuses with the stored reason"
+    );
+    assert_eq!(kpb_plan(&actor).0, Err(S3lUnavailable::Persistence), "the Selected send refuses");
+}
+
 /// add31 stamp scope (i): stamped under the `write_native_cancel` gate. Since
 /// øp Q1/Q2 the switch is on, so every mode stamps; the `Some(false)` row is the
 /// test-only override standing in for the old held default.
