@@ -15089,6 +15089,7 @@ async fn auxiliary_neutral_f_body() {
             backend: crate::sampling::ApiBackend::Messages,
             conv_id: "aux".into(),
             req_id: "aux-1".into(),
+            pending_switch: None,
         };
         let selected = xai_chat_state::NativeHistoryEntry::send_only(
             xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected,
