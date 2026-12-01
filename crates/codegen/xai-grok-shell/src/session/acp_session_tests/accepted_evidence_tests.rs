@@ -1196,6 +1196,26 @@ async fn kp_port_b_inactive_cancel_under_default_switch_keeps_the_held_wedge() {
         .await;
 }
 
+/// R1 (øp Q1, 2026-12-01 14:16 ET: "flip NATIVE_CANCEL_TRANSITION_WRITES_IN_INACTIVE
+/// to true"): a cancel of a turn bound under Inactive writes the cancel
+/// transition, so a later Selected send is not wedged on LivePending.
+#[tokio::test(flavor = "current_thread")]
+async fn kp_port_b_r1_inactive_cancel_then_selected_send_is_not_wedged() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let drive = drive_cancel(
+                o2c_incomplete_tool_use_frames(),
+                "toolu_o2c".into(),
+                false,
+                CancelledTurn::PrimaryInactive,
+                CancelRoute::UserPrompt,
+            )
+            .await;
+            assert_kp_port_b_clean(&drive);
+        })
+        .await;
+}
+
 fn assert_kp_port_b_clean(drive: &RaDrive) {
     assert!(
         drive.state.split(',').any(|state| state == "LivePending"),
