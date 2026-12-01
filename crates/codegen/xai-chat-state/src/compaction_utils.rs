@@ -586,6 +586,7 @@ fn verbatim_window_from(conversation: &[ConversationItem], raw_start: usize) -> 
                 content: std::sync::Arc::<str>::from("Tool call omitted..."),
                 images: Vec::new(),
                 is_error: false,
+                repair: t.repair,
             })),
             // Verbatim pair, never the `Tool call omitted...` stub — see
             // [`discovery_for_window`] (ruling apex-waj.18 A-26 / XT-10).
@@ -680,6 +681,7 @@ fn extract_messages_since_last_compaction_anchor(
                     content: std::sync::Arc::<str>::from("Tool call omitted..."),
                     images: Vec::new(),
                     is_error: false,
+                    repair: result.repair,
                 }))
             }
             // The discovery pair rides whole and unstubbed: placeholder-replacing it

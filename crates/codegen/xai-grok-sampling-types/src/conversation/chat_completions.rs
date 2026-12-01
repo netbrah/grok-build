@@ -60,6 +60,7 @@ impl From<ChatRequestMessage> for ConversationItem {
                     content: Arc::<str>::from(content),
                     images: Vec::new(),
                     is_error: false,
+                    repair: None,
                 })
             }
         }

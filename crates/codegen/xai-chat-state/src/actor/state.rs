@@ -228,16 +228,32 @@ impl ChatState {
             );
         }
         let mut load_repaired = Vec::new();
-        let repaired = xai_grok_sampling_types::repair_dangling_tool_calls_with(
+        // add31 stamp scope (i): at load no build is bound yet, so only the
+        // switch stamps here; the ids feed the load pass either way.
+        let stamp = crate::persistence::native::NATIVE_CANCEL_TRANSITION_WRITES_IN_INACTIVE
+            .then_some(xai_grok_sampling_types::ToolResultRepair::UserCancelled);
+        let repaired = xai_grok_sampling_types::repair_dangling_tool_calls_stamped(
             &mut conversation,
             |id, name| {
                 load_repaired.push(id.to_string());
-                xai_grok_sampling_types::synthetic_dangling_result_text(
-                    name,
-                    DanglingToolCallReason::UserCancelled,
+                (
+                    xai_grok_sampling_types::synthetic_dangling_result_text(
+                        name,
+                        DanglingToolCallReason::UserCancelled,
+                    ),
+                    stamp,
                 )
             },
         );
+        // add31: results an earlier repair stamped are durable `rep` ids too.
+        for item in &conversation {
+            if let ConversationItem::ToolResult(result) = item
+                && result.repair.is_some()
+                && !load_repaired.contains(&result.tool_call_id)
+            {
+                load_repaired.push(result.tool_call_id.clone());
+            }
+        }
         if repaired > 0 {
             tracing::info!(
                 repaired_count = repaired,

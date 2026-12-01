@@ -308,6 +308,7 @@ mod tests {
                 content: "file written".into(),
                 images: Vec::new(),
                 is_error: false,
+                repair: None,
             }),
         ];
 

@@ -13828,3 +13828,103 @@ async fn kp_port_b_r2_failed_cancel_write_heals_after_reload() {
     assert_eq!(actor.state.native.unavailable, None);
     kpb_assert_healed(&actor, &disk, "R2");
 }
+
+fn kpb_stamp_of(items: &[ConversationItem], id: &str) -> Option<Option<xai_grok_sampling_types::ToolResultRepair>> {
+    items.iter().find_map(|item| match item {
+        ConversationItem::ToolResult(result) if result.tool_call_id == id => Some(result.repair),
+        _ => None,
+    })
+}
+
+/// add31 stamp scope (i): stamped only under the `write_native_cancel` gate
+/// (Selected bound build, or the switch); default Inactive stays unstamped.
+#[tokio::test]
+async fn kp_port_b_stamp_scope_follows_the_cancel_gate() {
+    use xai_grok_sampling_types::ToolResultRepair;
+    use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
+    let (base, items, _) = kpb_live();
+    for (requirement, switch, halt, expect) in [
+        (None, None, false, None),
+        (Some(NativeHistoryRequirement::Inactive), None, false, None),
+        (Some(NativeHistoryRequirement::Selected), None, false, Some(ToolResultRepair::UserCancelled)),
+        (Some(NativeHistoryRequirement::Selected), None, true, Some(ToolResultRepair::HarnessHalted)),
+        (Some(NativeHistoryRequirement::Inactive), Some(true), false, Some(ToolResultRepair::UserCancelled)),
+    ] {
+        let disk = KpbDisk::with(&base);
+        let mut actor = kpb_session(&items, &disk).await;
+        actor.state.native.last_bound_requirement = requirement;
+        actor.state.native.cancel_writes_in_inactive_override = switch;
+        if halt {
+            actor.repair_dangling_after_harness_halt("kpb", HashMap::new());
+        } else {
+            actor.push_user_message(ConversationItem::user("next prompt"));
+        }
+        assert_eq!(
+            kpb_stamp_of(&disk.history.lock().unwrap(), "c1"),
+            Some(expect),
+            "persisted stamp, requirement={requirement:?} switch={switch:?} halt={halt}"
+        );
+        assert_eq!(kpb_stamp_of(&actor.state.conversation, "c1"), Some(expect));
+    }
+}
+
+/// c12 (add31, covers n2): a real result whose text starts with the cancel
+/// prefix, supplied through `answers` or pushed as a real tool result, is
+/// never stamped, and survives the load.
+#[tokio::test]
+async fn kp_port_b_c12_echo_of_the_cancel_text_is_never_stamped() {
+    let prefix = "Tool execution was cancelled by the user (tool `alpha__lookup` was not executed).";
+    let (base, items, _) = kpb_live();
+    // (a) a supplied answer on the harness-halt repair.
+    let disk = KpbDisk::with(&base);
+    let mut actor = kpb_session(&items, &disk).await;
+    kpb_selected(&mut actor);
+    actor.repair_dangling_after_harness_halt("kpb", HashMap::from([("c1".to_string(), prefix.to_string())]));
+    assert_eq!(kpb_stamp_of(&disk.history.lock().unwrap(), "c1"), Some(None), "(a) supplied answer");
+    let reloaded = kpb_actor(disk.history.lock().unwrap().clone(), &KpbDisk::with(&base)).await;
+    assert!(reloaded.state.native.load_repaired.is_empty(), "(a) no rep id from an answer");
+    // (b) a real tool result pushed by the tool runner.
+    let disk = KpbDisk::with(&base);
+    let mut actor = kpb_session(&items, &disk).await;
+    kpb_selected(&mut actor);
+    actor.push_message(ConversationItem::tool_result("c1", prefix));
+    actor.push_user_message(ConversationItem::user("next prompt"));
+    assert!(!disk.log().contains(&"k"), "(b) nothing dangled, nothing cancelled");
+    assert_eq!(kpb_stamp_of(&disk.history.lock().unwrap(), "c1"), Some(None), "(b) real result");
+    let mut reloaded = kpb_actor(disk.history.lock().unwrap().clone(), &disk).await;
+    assert!(reloaded.state.native.load_repaired.is_empty(), "(b) no rep id from a real result");
+    reloaded.apply_native_load_cancels(true);
+    let checkpoint = reloaded.state.native.checkpoint.clone().unwrap();
+    assert!(kpb_states(&checkpoint).contains(&"LivePending".to_string()), "(b) survives load");
+    assert_eq!(kpb_deliveries(&checkpoint), vec!["Waiting".to_string()]);
+}
+
+/// add31 ask: a Selected owner registration with no checkpoint on disk does
+/// not refuse for that reason; the load pass has nothing to evaluate and
+/// keeps the ids.
+#[tokio::test]
+async fn kp_port_b_owner_registration_without_a_checkpoint_does_not_refuse() {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let (_, items, _) = kpb_live();
+    let disk = KpbDisk::default();
+    let config = kpb_messages_config();
+    let mut actor = kpb_actor_with(items.clone(), &disk, config.clone()).await;
+    assert!(actor.state.native.checkpoint.is_none());
+    assert_eq!(actor.state.native.load_repaired, vec!["c1".to_string()]);
+    let key = actor.state.native.issuer.registration_key();
+    let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let guard = actor
+        .register_native_history_owner(
+            key,
+            "mock".into(),
+            "owner-run".into(),
+            kpb_domain(&config),
+            NativeProjectionOwner::OwningPrimary,
+            active,
+        )
+        .await;
+    assert!(guard.is_ok(), "no checkpoint is not a refusal: {:?}", guard.as_ref().err());
+    assert!(!disk.log().contains(&"k"));
+    assert_eq!(actor.state.native.unavailable, None);
+    assert_eq!(actor.state.native.load_repaired, vec!["c1".to_string()], "nothing evaluated");
+}
