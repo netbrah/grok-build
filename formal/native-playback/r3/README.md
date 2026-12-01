@@ -34,3 +34,14 @@
 - cfgs `AC_pr25b_*`, `AC_pr25bmut_cdrop_*`, `AC_pr25bfix_loadstamp_*` (stamp at load regardless of the switch). receipt `logs/summary-r3B.tsv`, traces `traces-r3B.txt`. `./summarize-f.py <summary>` prints one line per row.
 - every new constant is neutral in older cfgs. AC_pr25_* re-ran identical to r3E, and sampled F rows re-ran identical.
 - run: `./gen-cfgs.py && ./run.sh AbandonedCancel r3B 'AC_pr25b*'` (design: `./run.sh AbandonedCancel r3F 'AC_F*'`).
+
+## item G: PR #25 @8cbf6bf0 (ff dde7b6cc, ff 0afcd5ce), impl-faithful
+
+- new constants, neutral in every older cfg (LQUEUE FALSE, LUNAV FALSE, REGSTAMP queued, LATEKEEP FALSE, REGSPLIT FALSE, REGREFUSE FALSE). AC_pr25b_*, AC_pr25bmut_*, AC_pr25bfix_* and AC_pr25_* re-ran identical (646/646 rows, verdict/generated/distinct/depth), `logs/summary-r3Greg.tsv`:
+  - LQUEUE: the registration load pass is queued writes (apply_native_load_cancels, actor/mutations.rs:814-851). memory flips and the cancelled ids (:778-785) are stamped at queue time. k is queued (:795-808), then the h rewrite only if something was stamped (:834-847), on the same channel whatever k does. load_repaired is cleared on queue (:848). a crash may fall between them.
+  - LUNAV: the bootstrap checkpoint read leaves native.unavailable set (:196-197, never cleared in process), so the pass is Held.
+  - REGSTAMP: queued (as implemented) | all (candidate: stamp every load_repaired id at registration).
+  - LATEKEEP: a late real result keeps the stamped synthetic when a prompt sits between them. push_message appends (actor/mod.rs:554-556, mutations.rs:1108-1112); dedup only scans the ToolResult run after the assistant (ST/conversation.rs:3449-3507).
+  - REGSPLIT/REGREFUSE: reload and the Selected owner registration are separate steps. the pass runs only after every refusal check (actor/mod.rs:1049-1104, pass :1108). a refused registration writes nothing and keeps load_repaired. full-history writes may run before registration.
+- cfgs `AC_pr25c_*` (8cbf6bf0 semantics), `AC_pr25cdd_*` (late result always dedups), `AC_pr25cfix_{loadstamp,regall}_*`, `AC_pr25cmut_cdrop_*`. receipt `logs/summary-r3G.tsv`, traces `traces-r3G.txt`. `logs/summary-r3G-dde7.tsv` is the dde7b6cc pass (atomic reload+registration), superseded.
+- run: `./gen-cfgs.py && ./run.sh AbandonedCancel r3G 'AC_pr25c*'`.
