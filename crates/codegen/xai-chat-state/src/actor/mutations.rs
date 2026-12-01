@@ -726,28 +726,30 @@ impl ChatStateActor {
     /// Queue the kp-port-b cancel transition for `repaired` ids. Never fails the
     /// caller: a refusal or a failed write sets `native.unavailable` (as the
     /// append path does). `selected` is true for a Selected bound build or owner.
+    /// Returns whether the ids were evaluated against an available checkpoint
+    /// (written, or found to need no write); false when the gate held them back.
     pub(super) fn write_native_cancel(
         &mut self,
         repaired: &[String],
         resolution: crate::persistence::native::NativeCancelResolution,
         selected: bool,
-    ) {
+    ) -> bool {
         use crate::persistence::native::{NativeCancelAck, NativeWrite, digest};
         if !(selected || self.native_cancel_writes_in_inactive())
             || self.state.native.unavailable.is_some()
         {
-            return;
+            return false;
         }
         let Some(previous) = self.state.native.checkpoint.clone() else {
-            return;
+            return false;
         };
         let candidate =
             match previous.cancel_clients(repaired, resolution, &self.state.conversation) {
                 Ok(Some(candidate)) => std::sync::Arc::new(candidate),
-                Ok(None) => return,
+                Ok(None) => return true,
                 Err(reason) => {
                     self.state.native.unavailable = Some(reason);
-                    return;
+                    return false;
                 }
             };
         let write = NativeWrite {
@@ -767,12 +769,13 @@ impl ChatStateActor {
         } else {
             self.persistence.persist_native_generation_and_ack(write)
         };
-        self.state.native.cancel_ack = Some(NativeCancelAck {
+        self.state.native.cancel_ack.push(NativeCancelAck {
             receiver,
             generation: candidate.record.generation,
             digest: digest(&candidate.bytes),
         });
         self.state.native.checkpoint = Some(candidate);
+        true
     }
 
     /// Re-apply a cancel for the ids `ChatState::new` synthesized at load (the
@@ -782,26 +785,37 @@ impl ChatStateActor {
             return;
         }
         let repaired = self.state.native.load_repaired.clone();
-        self.write_native_cancel(
+        // The ids are kept only until one pass has evaluated them against an
+        // available checkpoint: an Inactive bootstrap under the default switch
+        // holds them for the Selected owner registration (actor/mod.rs).
+        if self.write_native_cancel(
             &repaired,
             crate::persistence::native::NativeCancelResolution::UserCancelled,
             selected,
-        );
+        ) {
+            self.state.native.load_repaired.clear();
+        }
     }
 
-    /// Await a queued cancel-transition acknowledgement; a failed or mismatched
-    /// write fails native history closed and never fails the caller.
+    /// Await every queued cancel-transition acknowledgement, under one shared
+    /// 5 s deadline; the first failed or mismatched write fails native history
+    /// closed and never fails the caller.
     pub(super) async fn settle_native_cancel_ack(&mut self) {
         use crate::persistence::native::NativeAppendAck;
         use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
-        let Some(ack) = self.state.native.cancel_ack.take() else {
-            return;
-        };
-        match tokio::time::timeout(std::time::Duration::from_secs(5), ack.receiver).await {
-            Ok(Ok(Ok(NativeAppendAck::Applied { generation, digest })))
-                if generation == ack.generation && digest == ack.digest => {}
-            Ok(Ok(Err(reason))) => self.state.native.unavailable = Some(reason),
-            _ => self.state.native.unavailable = Some(NativeUnavailable::Indeterminate),
+        let acks = std::mem::take(&mut self.state.native.cancel_ack);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        for ack in acks {
+            let failure = match tokio::time::timeout_at(deadline, ack.receiver).await {
+                Ok(Ok(Ok(NativeAppendAck::Applied { generation, digest })))
+                    if generation == ack.generation && digest == ack.digest =>
+                {
+                    continue;
+                }
+                Ok(Ok(Err(reason))) => reason,
+                _ => NativeUnavailable::Indeterminate,
+            };
+            self.state.native.unavailable.get_or_insert(failure);
         }
     }
 
