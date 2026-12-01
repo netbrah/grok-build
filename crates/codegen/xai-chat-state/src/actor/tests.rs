@@ -13097,6 +13097,21 @@ fn kp_port_b_c7_validator_refuses_forged_cancel_edits() {
 struct KpbDisk {
     checkpoint: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<S3lCheckpoint>>>>,
     log: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
+    /// The on-disk chat history as the fake persistence actor applies it.
+    history: std::sync::Arc<std::sync::Mutex<Vec<ConversationItem>>>,
+    /// Inject a failed native generation write (I/O, disk, lock timeout).
+    fail_native: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Hold native acks unanswered (a write that never acknowledges).
+    hold_native: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    held: std::sync::Arc<
+        std::sync::Mutex<
+            Vec<
+                tokio::sync::oneshot::Sender<
+                    Result<crate::persistence::native::NativeAppendAck, S3lUnavailable>,
+                >,
+            >,
+        >,
+    >,
 }
 
 impl KpbDisk {
@@ -13116,8 +13131,9 @@ impl KpbDisk {
 struct KpbPersistence(KpbDisk);
 
 impl crate::ChatPersistence for KpbPersistence {
-    fn persist_message(&mut self, _: &ConversationItem) {
+    fn persist_message(&mut self, item: &ConversationItem) {
         self.0.log.lock().unwrap().push("m");
+        self.0.history.lock().unwrap().push(item.clone());
     }
     fn persist_working_directory_switch_and_ack(
         &mut self,
@@ -13127,8 +13143,9 @@ impl crate::ChatPersistence for KpbPersistence {
         let (_, rx) = tokio::sync::oneshot::channel();
         rx
     }
-    fn replace_history(&mut self, _: &[ConversationItem]) {
+    fn replace_history(&mut self, items: &[ConversationItem]) {
         self.0.log.lock().unwrap().push("h");
+        *self.0.history.lock().unwrap() = items.to_vec();
     }
     fn replace_history_for_strip_and_ack(
         &mut self,
@@ -13158,8 +13175,38 @@ impl crate::ChatPersistence for KpbPersistence {
         Result<crate::persistence::native::NativeAppendAck, S3lUnavailable>,
     > {
         self.0.log.lock().unwrap().push("k");
+        self.0.native_write(write)
+    }
+    fn persist_native_checkpoint_and_ack(
+        &mut self,
+        write: crate::persistence::native::NativeWrite,
+        _pending: crate::persistence::native::NativePendingProtection,
+    ) -> tokio::sync::oneshot::Receiver<
+        Result<crate::persistence::native::NativeAppendAck, S3lUnavailable>,
+    > {
+        self.0.log.lock().unwrap().push("kc");
+        self.0.native_write(write)
+    }
+}
+
+impl KpbDisk {
+    fn native_write(
+        &self,
+        write: crate::persistence::native::NativeWrite,
+    ) -> tokio::sync::oneshot::Receiver<
+        Result<crate::persistence::native::NativeAppendAck, S3lUnavailable>,
+    > {
+        use std::sync::atomic::Ordering::SeqCst;
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let mut stored = self.0.checkpoint.lock().unwrap();
+        if self.hold_native.load(SeqCst) {
+            self.held.lock().unwrap().push(tx);
+            return rx;
+        }
+        if self.fail_native.load(SeqCst) {
+            let _ = tx.send(Err(S3lUnavailable::Persistence));
+            return rx;
+        }
+        let mut stored = self.checkpoint.lock().unwrap();
         let result = if stored.as_ref().map_or(0, |c| c.record.generation) != write.previous_generation {
             Err(S3lUnavailable::StaleHistory)
         } else {
@@ -13178,10 +13225,18 @@ impl crate::ChatPersistence for KpbPersistence {
 /// A chat-state actor over `disk`, built from `conversation` exactly as a
 /// reload is (`ChatState::new` repairs dangling calls), then bootstrapped.
 async fn kpb_actor(conversation: Vec<ConversationItem>, disk: &KpbDisk) -> ChatStateActor {
+    kpb_actor_with(conversation, disk, test_config()).await
+}
+
+async fn kpb_actor_with(
+    conversation: Vec<ConversationItem>,
+    disk: &KpbDisk,
+    config: SamplingConfig,
+) -> ChatStateActor {
     let (_tx, rx) = mpsc::unbounded_channel();
     let (event_tx, _event_rx) = mpsc::unbounded_channel();
     let mut actor = ChatStateActor {
-        state: super::state::ChatState::new(conversation, test_config()),
+        state: super::state::ChatState::new(conversation, config),
         pruning_config: Default::default(),
         persistence: Box::new(KpbPersistence(disk.clone())),
         cmd_rx: rx,
@@ -13388,5 +13443,225 @@ async fn kp_port_b_real_continuation_survives_load() {
     assert!(!disk.log().contains(&"k"), "NoRealAbandoned: no write for an answered id");
     let checkpoint = actor.state.native.checkpoint.clone().unwrap();
     assert!(kpb_states(&checkpoint).contains(&"LivePending".to_string()));
+    assert_eq!(kpb_deliveries(&checkpoint), vec!["Waiting".to_string()]);
+}
+
+// --- harness-lead review nits on #25 (review 6130854752) -------------------
+
+fn kpb_messages_config() -> SamplingConfig {
+    let mut config = test_config();
+    config.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+    config
+}
+
+fn kpb_domain(
+    config: &SamplingConfig,
+) -> xai_grok_sampling_types::conversation::native_search_history::NativeReplayDomain {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    NativeReplayDomain {
+        backend: config.api_backend.clone(),
+        dialect: NativeReplayDialect::Messages,
+        model: config.model.clone(),
+        row: config.model.clone(),
+        provider: "offline".into(),
+        deployment: "unit".into(),
+        deployment_revision: "1".into(),
+        endpoint: format!("{}/messages", config.base_url),
+        principal: "nonsecret-unit".into(),
+    }
+}
+
+/// Nit 1 + nit 4: the load pass at the Selected owner registration
+/// (`actor/mod.rs`, `register_native_history_owner`) cancels the ids
+/// `ChatState::new` repaired at load, and the ids are cleared once evaluated.
+#[tokio::test]
+async fn kp_port_b_owner_registration_runs_the_load_pass() {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let (base, items, _) = kpb_live();
+    let disk = KpbDisk::with(&base);
+    let config = kpb_messages_config();
+    let mut actor = kpb_actor_with(items.clone(), &disk, config.clone()).await;
+    assert_eq!(actor.state.native.load_repaired, vec!["c1".to_string()]);
+    assert!(!disk.log().contains(&"k"), "default switch: the Inactive bootstrap holds the ids");
+    assert_eq!(
+        actor.state.native.load_repaired,
+        vec!["c1".to_string()],
+        "held ids survive the bootstrap for the owner registration"
+    );
+    let key = actor.state.native.issuer.registration_key();
+    let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let guard = actor
+        .register_native_history_owner(
+            key,
+            "mock".into(),
+            "owner-run".into(),
+            kpb_domain(&config),
+            NativeProjectionOwner::OwningPrimary,
+            active,
+        )
+        .await;
+    assert!(guard.is_ok(), "registration succeeds: {:?}", guard.as_ref().err());
+    actor.settle_native_cancel_ack().await;
+    assert!(disk.log().contains(&"k"), "the owner registration writes the cancel");
+    assert!(actor.state.native.load_repaired.is_empty(), "nit 4: cleared after use");
+    let stored = disk.stored();
+    assert!(!kpb_states(&stored).contains(&"LivePending".to_string()));
+    assert_eq!(kpb_deliveries(&stored), vec!["Unavailable".to_string()]);
+    assert_eq!(actor.state.native.unavailable, None);
+}
+
+/// Nit 2: a real result whose text starts with the cancel prefix is still a
+/// real result: nothing was repaired at load, so nothing is cancelled.
+#[tokio::test]
+async fn kp_port_b_real_result_with_the_cancel_prefix_survives_load() {
+    let (base, items, _) = kpb_live();
+    let disk = KpbDisk::with(&base);
+    let mut answered = items.clone();
+    answered.push(ConversationItem::tool_result(
+        "c1",
+        "Tool execution was cancelled by the user (tool `alpha__lookup` was not executed).",
+    ));
+    let mut actor = kpb_actor(answered, &disk).await;
+    assert!(actor.state.native.load_repaired.is_empty());
+    actor.apply_native_load_cancels(true);
+    actor.state.native.cancel_writes_in_inactive_override = Some(true);
+    actor.apply_native_load_cancels(false);
+    assert!(!disk.log().contains(&"k"), "NoRealAbandoned holds for prefix-shaped text");
+    let checkpoint = actor.state.native.checkpoint.clone().unwrap();
+    assert!(kpb_states(&checkpoint).contains(&"LivePending".to_string()));
+    assert_eq!(kpb_deliveries(&checkpoint), vec!["Waiting".to_string()]);
+}
+
+/// Nit 3: `cancel_target` names only the Waiting clients of the response.
+#[test]
+fn kp_port_b_cancel_target_names_only_waiting_clients() {
+    let (mut base, _, _) = kpb_committed(vec![
+        s3l_json!({"type":"server_tool_use","id":"s1","name":"tool_search_tool_regex","input":{"query":"lookup"}}),
+        s3l_json!({"type":"tool_use","id":"c1","name":"alpha__lookup","input":{}}),
+        s3l_json!({"type":"tool_use","id":"c2","name":"alpha__lookup","input":{}}),
+    ]);
+    assert_eq!(
+        base.cancel_target_clients("r1", 1, 1),
+        Some(vec!["c1".to_string(), "c2".to_string()])
+    );
+    for waiting in &mut base.ledger.lifecycle.waiting_clients {
+        if waiting.client_id == "c2" {
+            waiting.delivery = "Unavailable".into();
+        }
+    }
+    assert_eq!(base.cancel_target_clients("r1", 1, 1), Some(vec!["c1".to_string()]));
+    assert_eq!(base.cancel_target_clients("r1", 1, 9), None, "no such attempt");
+}
+
+/// Nit 5a: two cancel acks queued before one settle; the first one's failure
+/// is not hidden by the second one's success.
+#[tokio::test]
+async fn kp_port_b_queued_cancel_acks_all_settle() {
+    use crate::persistence::native::{NativeAppendAck, NativeCancelAck};
+    let (base, items, _) = kpb_live();
+    let disk = KpbDisk::with(&base);
+    let mut actor = kpb_session(&items, &disk).await;
+    kpb_selected(&mut actor);
+    disk.fail_native.store(true, std::sync::atomic::Ordering::SeqCst);
+    actor.push_user_message(ConversationItem::user("next prompt"));
+    assert_eq!(actor.state.native.cancel_ack.len(), 1);
+    let (tx, receiver) = tokio::sync::oneshot::channel();
+    let _ = tx.send(Ok(NativeAppendAck::Applied {
+        generation: 99,
+        digest: "later".into(),
+    }));
+    actor.state.native.cancel_ack.push(NativeCancelAck {
+        receiver,
+        generation: 99,
+        digest: "later".into(),
+    });
+    actor.settle_native_cancel_ack().await;
+    assert!(actor.state.native.cancel_ack.is_empty());
+    assert_eq!(
+        actor.state.native.unavailable,
+        Some(S3lUnavailable::Persistence),
+        "the first cancel's failure fails native closed"
+    );
+}
+
+/// Nit 5b: a write that never acknowledges blocks the settle for at most one
+/// shared 5 s deadline, then fails native closed as Indeterminate.
+#[tokio::test]
+async fn kp_port_b_cancel_ack_settle_is_bounded_by_one_deadline() {
+    use crate::persistence::native::NativeCancelAck;
+    let (base, items, _) = kpb_live();
+    let disk = KpbDisk::with(&base);
+    let mut actor = kpb_session(&items, &disk).await;
+    kpb_selected(&mut actor);
+    disk.hold_native.store(true, std::sync::atomic::Ordering::SeqCst);
+    actor.push_user_message(ConversationItem::user("next prompt"));
+    let (_held, receiver) = tokio::sync::oneshot::channel();
+    actor.state.native.cancel_ack.push(NativeCancelAck {
+        receiver,
+        generation: 99,
+        digest: "held".into(),
+    });
+    let started = std::time::Instant::now();
+    actor.settle_native_cancel_ack().await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= std::time::Duration::from_millis(4900)
+            && elapsed < std::time::Duration::from_millis(7000),
+        "two held acks share one 5 s deadline, elapsed={elapsed:?}"
+    );
+    assert_eq!(actor.state.native.unavailable, Some(S3lUnavailable::Indeterminate));
+    assert_eq!(disk.held.lock().unwrap().len(), 1);
+}
+
+/// Nit 5c: a compound-lineage checkpoint routes the cancel through
+/// `persist_native_checkpoint_and_ack`, as the append and resolve paths do.
+#[tokio::test]
+async fn kp_port_b_compound_lineage_cancel_uses_the_checkpoint_write() {
+    let (mut base, items, _) = kpb_live();
+    base.compound_lineage = true;
+    let disk = KpbDisk::with(&base);
+    let mut actor = kpb_session(&items, &disk).await;
+    kpb_selected(&mut actor);
+    actor.push_user_message(ConversationItem::user("next prompt"));
+    let log = disk.log();
+    assert!(log.contains(&"kc") && !log.contains(&"k"), "log={log:?}");
+    let kc = log.iter().position(|e| *e == "kc").unwrap();
+    let h = log.iter().position(|e| *e == "h").unwrap();
+    assert!(kc < h, "checkpoint before history on the compound path too");
+    actor.settle_native_cancel_ack().await;
+    assert_eq!(actor.state.native.unavailable, None);
+    let stored = disk.stored();
+    assert!(stored.compound_lineage);
+    assert!(!kpb_states(&stored).contains(&"LivePending".to_string()));
+}
+
+/// R2 (formal kfail, V 330/206/6 and 325/205/6): RECORDS CURRENT BEHAVIOUR,
+/// not a fix. A failed cancel write still lets the repaired history land; in
+/// process native fails closed, but after a restart nothing was repaired at
+/// load, so the group stays LivePending with the client Waiting. The fix is
+/// held for apex/formal; this pin flips when it lands.
+#[tokio::test]
+async fn kp_port_b_r2_failed_cancel_write_records_current_behaviour() {
+    let (base, items, _) = kpb_live();
+    let disk = KpbDisk::with(&base);
+    *disk.history.lock().unwrap() = items.clone();
+    let mut actor = kpb_session(&items, &disk).await;
+    kpb_selected(&mut actor);
+    disk.fail_native.store(true, std::sync::atomic::Ordering::SeqCst);
+    actor.push_user_message(ConversationItem::user("next prompt"));
+    assert_eq!(disk.log(), vec!["k", "h", "m"], "the history write still runs");
+    actor.settle_native_cancel_ack().await;
+    assert_eq!(actor.state.native.unavailable, Some(S3lUnavailable::Persistence));
+    // Restart from what is on disk.
+    disk.fail_native.store(false, std::sync::atomic::Ordering::SeqCst);
+    let on_disk = disk.history.lock().unwrap().clone();
+    let mut reloaded = kpb_actor(on_disk, &disk).await;
+    assert!(reloaded.state.native.load_repaired.is_empty(), "h landed: nothing repaired at load");
+    reloaded.apply_native_load_cancels(true);
+    let checkpoint = reloaded.state.native.checkpoint.clone().unwrap();
+    assert!(
+        kpb_states(&checkpoint).contains(&"LivePending".to_string()),
+        "CURRENT BEHAVIOUR (R2 open): the reloaded group is still LivePending"
+    );
     assert_eq!(kpb_deliveries(&checkpoint), vec!["Waiting".to_string()]);
 }

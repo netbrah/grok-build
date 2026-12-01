@@ -325,7 +325,7 @@ impl ChatStateActor {
 
     /// Dispatch a command to the appropriate mutation or query handler.
     async fn handle_command(&mut self, cmd: ChatStateCommand) {
-        if self.state.native.cancel_ack.is_some() {
+        if !self.state.native.cancel_ack.is_empty() {
             self.settle_native_cancel_ack().await;
         }
         match cmd {

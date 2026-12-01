@@ -166,7 +166,7 @@ pub mod native {
         pub last_bound_requirement: Option<NativeHistoryRequirement>,
         /// Ids `ChatState::new` synthesized at load; the only ids the load-time cancel pass reads.
         pub load_repaired: Vec<String>,
-        pub cancel_ack: Option<NativeCancelAck>,
+        pub cancel_ack: Vec<NativeCancelAck>,
         #[cfg(test)]
         pub cancel_writes_in_inactive_override: Option<bool>,
         pub lineage: Option<String>,
@@ -3257,6 +3257,27 @@ pub mod native {
         /// a Waiting client of a Committed primary whose response still holds a
         /// LivePending group, apply the Rejected-arm effects and append one cancel
         /// record per response. `Ok(None)` when nothing qualifies (strict no-op).
+        /// Test probe for `cancel_target`: the clients a cancel of this attempt
+        /// would name, or `None` when it is not a cancel target.
+        #[cfg(test)]
+        pub(crate) fn cancel_target_clients(
+            &self,
+            request: &str,
+            lease: u64,
+            attempt: u64,
+        ) -> Option<Vec<String>> {
+            let records = primary_records(&self.ledger).ok()?;
+            cancel_target(
+                &records,
+                &self.ledger.lifecycle,
+                &self.ledger.groups,
+                request,
+                lease,
+                attempt,
+            )
+            .map(|(_, clients)| clients)
+        }
+
         pub fn cancel_clients(
             &self,
             repaired: &[String],
