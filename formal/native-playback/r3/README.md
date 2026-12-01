@@ -51,3 +51,9 @@
 - new constants ENC (none|messages|rcg|native) and SHAPE (same|asst), vars dup/wire, invariants No400FromDup, NoSilentRealLoss, NoDupResultShipped, witness W_NoDupHist. neutral (ENC none) in every older cfg: AC_pr25c* + AC_pr25b* + AC_pr25_* re-ran identical, 1523/1523 rows, `logs/summary-r3Hreg.tsv`.
 - cfgs `AC_pr25h_{same,asst}_{messages,rcg,native}` (8cbf6bf0 sel_ok env) and `AC_pr25h_fix_*` (+ load-time stamp). receipt `logs/summary-r3H.tsv`, traces `traces-r3H.txt`.
 - run: `./gen-cfgs.py && ./run.sh AbandonedCancel r3H 'AC_pr25h_*'`.
+
+## item I: apex add33 keep-first (design), DEDUP knob
+
+- new constants DEDUP (none|bp|a|a_bp), LEGACY (pre-fix process before the first crash), DUPREAL (true provider duplicate); actions Clean (b' in the pre-send integrity pass), RealDup; load-time b' view DV in CrashA/CrashS. invariants NoSilentRealLossKF, RealResultReachesProvider (informational, expected V under keep-first), LegacyHealed. neutral in every older cfg: AC_pr25c* + AC_pr25b* + AC_pr25_* + AC_pr25h_* re-ran identical, 1739/1739, `logs/summary-r3Ireg.tsv`.
+- cfgs `AC_I_<knob>_<row>` (1920), `AC_Ix_*` (24, provider duplicate with LATE off). receipts `logs/summary-r3I.tsv`, `logs/summary-r3Ix.tsv`, traces `traces-r3I.txt`.
+- run: `./gen-cfgs.py && ./run.sh AbandonedCancel r3I 'AC_I_*' && ./run.sh AbandonedCancel r3Ix 'AC_Ix_*'`.
