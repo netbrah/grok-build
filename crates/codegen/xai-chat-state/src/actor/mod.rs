@@ -90,6 +90,7 @@ impl ChatStateActor {
                 return None;
             }
         }
+        self.state.native.last_bound_requirement = Some(captured_entry.requirement());
         self.ensure_conversation_integrity();
         let before_builder = if captured_entry.requirement() == NativeHistoryRequirement::Selected {
             Some(crate::persistence::native::history_boundary(&self.state.conversation).ok()?)
@@ -324,6 +325,9 @@ impl ChatStateActor {
 
     /// Dispatch a command to the appropriate mutation or query handler.
     async fn handle_command(&mut self, cmd: ChatStateCommand) {
+        if self.state.native.cancel_ack.is_some() {
+            self.settle_native_cancel_ack().await;
+        }
         match cmd {
             ChatStateCommand::ProjectNativeSwitchHistory {
                 candidates,
@@ -1073,6 +1077,8 @@ impl ChatStateActor {
         }
         self.state.native.lineage = Some(read.lineage);
         self.state.native.checkpoint = read.checkpoint;
+        // kp-port-b load pass: an owner registration is a Selected send.
+        self.apply_native_load_cancels(true);
         NativeProjectionDomain::from(&target).validate()?;
         if target.model != self.state.sampling_config.model
             || target.backend != self.state.sampling_config.api_backend
