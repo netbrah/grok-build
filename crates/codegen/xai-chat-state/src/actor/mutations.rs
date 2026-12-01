@@ -33,6 +33,17 @@ fn item_kind_str(item: &ConversationItem) -> &'static str {
 /// Derived-state matrix for in-place history rewrites: each kind picks turn-capture
 /// handling and persistence flavor here. Item-count-changing rewrites use
 /// [`ChatStateActor::replace_conversation`], which also reseeds token totals.
+/// What [`ChatStateActor::write_native_cancel`] did with the repaired ids.
+#[derive(Debug, PartialEq)]
+pub(super) enum NativeCancelQueued {
+    /// The gate, an unavailable native history or a missing checkpoint held them back.
+    Held,
+    /// Evaluated against an available checkpoint: nothing to cancel.
+    NoTarget,
+    /// A cancel transition (k) was queued that cancels exactly these ids.
+    Queued(Vec<String>),
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) enum HistoryRewrite {
     /// Dedup / dangling-tool-call repair: may add or remove items ahead of
@@ -731,32 +742,47 @@ impl ChatStateActor {
     /// Queue the kp-port-b cancel transition for `repaired` ids. Never fails the
     /// caller: a refusal or a failed write sets `native.unavailable` (as the
     /// append path does). `selected` is true for a Selected bound build or owner.
-    /// Returns whether the ids were evaluated against an available checkpoint
-    /// (written, or found to need no write); false when the gate held them back.
     pub(super) fn write_native_cancel(
         &mut self,
         repaired: &[String],
         resolution: crate::persistence::native::NativeCancelResolution,
         selected: bool,
-    ) -> bool {
+    ) -> NativeCancelQueued {
         use crate::persistence::native::{NativeCancelAck, NativeWrite, digest};
         if !(selected || self.native_cancel_writes_in_inactive())
             || self.state.native.unavailable.is_some()
         {
-            return false;
+            return NativeCancelQueued::Held;
         }
         let Some(previous) = self.state.native.checkpoint.clone() else {
-            return false;
+            return NativeCancelQueued::Held;
         };
         let candidate =
             match previous.cancel_clients(repaired, resolution, &self.state.conversation) {
                 Ok(Some(candidate)) => std::sync::Arc::new(candidate),
-                Ok(None) => return true,
+                Ok(None) => return NativeCancelQueued::NoTarget,
                 Err(reason) => {
                     self.state.native.unavailable = Some(reason);
-                    return false;
+                    return NativeCancelQueued::Held;
                 }
             };
+        let delivery = |checkpoint: &crate::persistence::native::NativeCheckpoint, id: &str| {
+            checkpoint
+                .ledger
+                .lifecycle
+                .waiting_clients
+                .iter()
+                .find(|waiting| waiting.client_id == id)
+                .map(|waiting| waiting.delivery.clone())
+        };
+        let cancelled: Vec<String> = repaired
+            .iter()
+            .filter(|id| {
+                delivery(&previous, id).as_deref() == Some("Waiting")
+                    && delivery(&candidate, id).as_deref() == Some("Unavailable")
+            })
+            .cloned()
+            .collect();
         let write = NativeWrite {
             previous_generation: previous.record.generation,
             transaction: format!(
@@ -780,7 +806,7 @@ impl ChatStateActor {
             digest: digest(&candidate.bytes),
         });
         self.state.native.checkpoint = Some(candidate);
-        true
+        NativeCancelQueued::Queued(cancelled)
     }
 
     /// Re-apply a cancel for the ids `ChatState::new` synthesized at load (the
@@ -793,12 +819,34 @@ impl ChatStateActor {
         // The ids are kept only until one pass has evaluated them against an
         // available checkpoint: an Inactive bootstrap under the default switch
         // holds them for the Selected owner registration (actor/mod.rs).
-        if self.write_native_cancel(
+        match self.write_native_cancel(
             &repaired,
             crate::persistence::native::NativeCancelResolution::UserCancelled,
             selected,
         ) {
-            self.state.native.load_repaired.clear();
+            NativeCancelQueued::Held => {}
+            NativeCancelQueued::NoTarget => self.state.native.load_repaired.clear(),
+            NativeCancelQueued::Queued(cancelled) => {
+                // add32 (1): stamp exactly the ids this k cancels, at queue time,
+                // whatever the write does, and persist them after k (k before h,
+                // as at the hook). A failed k plus any later full-history write
+                // then still leaves durable `rep` ids for the next load.
+                self.rewrite_history(HistoryRewrite::IntegrityRepair, |conversation| {
+                    let mut stamped = 0;
+                    for item in conversation.iter_mut() {
+                        if let ConversationItem::ToolResult(result) = item
+                            && result.repair.is_none()
+                            && cancelled.contains(&result.tool_call_id)
+                        {
+                            result.repair =
+                                Some(xai_grok_sampling_types::ToolResultRepair::UserCancelled);
+                            stamped += 1;
+                        }
+                    }
+                    stamped
+                });
+                self.state.native.load_repaired.clear();
+            }
         }
     }
 

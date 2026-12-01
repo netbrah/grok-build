@@ -13862,6 +13862,90 @@ async fn kp_port_b_r2_failed_cancel_write_heals_after_reload() {
     kpb_assert_healed(&actor, &disk, "R2");
 }
 
+/// c14 (add32 (1)): the residual wedge with the switch off. A Selected cancel
+/// crashes before k and h; the reload repairs in memory (unstamped under the
+/// default switch); the k queued by the Selected owner registration fails; a
+/// full-history write then persists the repaired history; restart. The load
+/// pass must still heal: the ids the registration k was queued for are
+/// stamped at queue time and persisted after k.
+#[tokio::test]
+async fn kp_port_b_c14_failed_registration_write_then_full_history_write_heals() {
+    use std::sync::atomic::Ordering::SeqCst;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let (base, items, _) = kpb_live();
+    // 1. Crash before k and h: the disk holds the dangling history and the
+    //    pre-cancel checkpoint.
+    let disk = KpbDisk::with(&base);
+    *disk.history.lock().unwrap() = items.clone();
+    let config = kpb_messages_config();
+    // 2. Reload: repaired in memory, unstamped, ids held for registration.
+    let mut actor = kpb_actor_with(items.clone(), &disk, config.clone()).await;
+    assert_eq!(actor.state.native.load_repaired, vec!["c1".to_string()]);
+    assert_eq!(kpb_stamp_of(&actor.state.conversation, "c1"), Some(None));
+    assert!(!disk.log().contains(&"k"), "the default switch holds the bootstrap pass");
+    // 3. The Selected registration queues k, which fails on disk.
+    disk.fail_native.store(true, SeqCst);
+    let key = actor.state.native.issuer.registration_key();
+    let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let guard = actor
+        .register_native_history_owner(
+            key,
+            "mock".into(),
+            "owner-run".into(),
+            kpb_domain(&config),
+            NativeProjectionOwner::OwningPrimary,
+            active,
+        )
+        .await;
+    assert!(guard.is_ok(), "registration: {:?}", guard.as_ref().err());
+    actor.settle_native_cancel_ack().await;
+    assert!(actor.state.native.unavailable.is_some(), "the failed k fails native closed");
+    assert!(
+        kpb_states(&disk.stored()).contains(&"LivePending".to_string()),
+        "the disk checkpoint is still pre-cancel"
+    );
+    let log = disk.log();
+    if let Some(h) = log.iter().position(|w| *w == "h") {
+        let k = log.iter().position(|w| *w == "k").expect("k queued");
+        assert!(k < h, "k before h: {log:?}");
+    }
+    // 4. Any later full-history write persists the in-memory history.
+    actor.rewrite_history(super::mutations::HistoryRewrite::RetainedPrune, |_| 1);
+    assert_eq!(disk.log().last(), Some(&"h"));
+    disk.fail_native.store(false, SeqCst);
+    // 5. Restart and register again.
+    let on_disk = disk.history.lock().unwrap().clone();
+    assert!(
+        xai_grok_sampling_types::dangling_tool_call_ids(&on_disk).is_empty(),
+        "nothing dangles on disk"
+    );
+    let mut reloaded = kpb_actor_with(on_disk, &disk, config.clone()).await;
+    let key = reloaded.state.native.issuer.registration_key();
+    let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let guard = reloaded
+        .register_native_history_owner(
+            key,
+            "mock".into(),
+            "owner-run".into(),
+            kpb_domain(&config),
+            NativeProjectionOwner::OwningPrimary,
+            active,
+        )
+        .await;
+    let plan = kpb_plan(&reloaded).0;
+    assert!(guard.is_ok(), "re-registration: {:?}", guard.as_ref().err());
+    reloaded.settle_native_cancel_ack().await;
+    assert_eq!(reloaded.state.native.unavailable, None);
+    assert!(
+        !kpb_states(&disk.stored()).contains(&"LivePending".to_string()),
+        "c14: ReloadNotStuck, states={:?} load_repaired={:?} plan={plan:?}",
+        kpb_states(&disk.stored()),
+        reloaded.state.native.load_repaired
+    );
+    kpb_assert_healed(&reloaded, &disk, "c14");
+    kpb_assert_synthetic_result_sent(&reloaded, "c14");
+}
+
 fn kpb_stamp_of(items: &[ConversationItem], id: &str) -> Option<Option<xai_grok_sampling_types::ToolResultRepair>> {
     items.iter().find_map(|item| match item {
         ConversationItem::ToolResult(result) if result.tool_call_id == id => Some(result.repair),
