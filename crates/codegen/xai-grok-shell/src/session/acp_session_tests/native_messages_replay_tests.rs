@@ -9117,9 +9117,21 @@ async fn u6_isolated_exact(selector: &'static str) {
             command.env(name, value);
         }
     }
+    // The child runs this test's ~135-arm async body. rustc 1.94.0's
+    // state machine overflows a 64 MiB thread (campaign RUST_MIN_STACK);
+    // the parent then asserts H6_CHILD_FAILED with status=None (SIGABRT).
+    // Reproduced on 4687521b and b467d449. 128 MiB is enough to start;
+    // pin 256 MiB so a 64 MiB parent still works. A larger caller value is kept.
+    const U6_CHILD_MIN_STACK: usize = 256 * 1024 * 1024;
+    let rust_min_stack = std::env::var("RUST_MIN_STACK")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0)
+        .max(U6_CHILD_MIN_STACK);
     command
         .env(KOXD_U6_CHILD, "1")
         .env("GROK_HOME", home.path())
+        .env("RUST_MIN_STACK", rust_min_stack.to_string())
         .args(["--exact", selector, "--nocapture"])
         .stdin(std::process::Stdio::null());
     xai_tty_utils::detach_std_command(&mut command);
