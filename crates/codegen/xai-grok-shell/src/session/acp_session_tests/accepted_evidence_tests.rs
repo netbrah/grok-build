@@ -257,6 +257,11 @@ async fn c1_leg(fidelity: bool) -> (bool, bool, bool) {
         "<summary>Retain the captured native server call and its backed source.</summary>"
             .repeat(24),
     );
+    // `run_compact` (`/compact`) does not consult `native_source_unretained`.
+    // The refusal the brief cites is `run_compact_only` (`compaction.rs:3215`),
+    // which context-overflow reaches through `handle_sampling_failure`. c1 uses
+    // that path so "gate always true" turns this leg red. c3 covers the
+    // auto-compact trigger into the same function.
     let cleaned = overflow_compact(&session).await;
     let ok = matches!(cleaned, Ok(SamplerFailureRecovery::CompactAndResubmit));
     assert!(ok, "retained Accepted 5.5 compaction is Ok");
@@ -564,10 +569,13 @@ struct RaDrive {
     bodies: Vec<String>,
     count: usize,
     abandoned_id: String,
+    /// `build_messages_request` messages for the conversation at the next send.
+    f_messages: String,
+    /// Serialized conversation after the next user item, including any repair.
+    history: String,
 }
 
 async fn drive_ra(stop: &str, post: bool) -> RaDrive {
-    use xai_grok_sampling_types::conversation::native_search_history::*;
     let (mut frames, abandoned_id, _) = ra_frames("opus");
     if stop != "end_turn" {
         let terminal = frames
@@ -576,6 +584,11 @@ async fn drive_ra(stop: &str, post: bool) -> RaDrive {
             .unwrap();
         terminal["delta"]["stop_reason"] = json!(stop);
     }
+    drive_frames(frames, abandoned_id, post).await
+}
+
+async fn drive_frames(frames: Vec<Value>, abandoned_id: String, post: bool) -> RaDrive {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
     let server = MockInferenceServer::start().await.unwrap();
     server.set_capture_request_bytes(true);
     server.enqueue_response("/v1/messages", native_history_script(frames));
@@ -603,6 +616,8 @@ async fn drive_ra(stop: &str, post: bool) -> RaDrive {
         .chat_state_handle
         .push_user_message_and_ack(ConversationItem::user(prompt))
         .await;
+    let history_items = session.actor.chat_state_handle.get_conversation().await;
+    let history = serde_json::to_string(&history_items).unwrap();
     let mut config = session
         .actor
         .chat_state_handle
@@ -702,11 +717,29 @@ async fn drive_ra(stop: &str, post: bool) -> RaDrive {
                                 .collect()
                         })
                         .unwrap_or_default();
+                    let f_messages = committed
+                        .as_ref()
+                        .ok()
+                        .map(|completion| {
+                            let projected = xai_grok_sampling_types::ConversationRequest {
+                                items: completion.send_after.clone(),
+                                model: Some("test".into()),
+                                search_admission: Some(admission),
+                                max_output_tokens: Some(4096),
+                                ..Default::default()
+                            };
+                            let body = serde_json::to_value(
+                                xai_grok_sampling_types::build_messages_request(&projected),
+                            )
+                            .unwrap();
+                            serde_json::to_string(&body["messages"]).unwrap()
+                        })
+                        .unwrap_or_default();
                     drop(owner);
                     actor
                         .session_turn_active
                         .store(false, std::sync::atomic::Ordering::SeqCst);
-                    (commit, actions, omit_lost)
+                    (commit, actions, omit_lost, f_messages)
                 })
                 .await
         })
@@ -760,9 +793,11 @@ async fn drive_ra(stop: &str, post: bool) -> RaDrive {
         actions: drive.1,
         omit_lost: drive.2,
         commit: drive.0,
+        f_messages: drive.3,
         bodies: messages_raw_bodies(&server),
         count: server.messages_request_count(),
         abandoned_id,
+        history,
     }
 }
 
@@ -800,15 +835,79 @@ async fn o2_abandoned_pending_plan_is_omit_send_only() {
         .await;
 }
 
+fn o2c_incomplete_tool_use_frames() -> Vec<Value> {
+    let (mut frames, _, _) = ra_frames("opus");
+    let delta_at = frames
+        .iter()
+        .position(|frame| frame["type"] == "message_delta")
+        .expect("R-a frames end on message_delta");
+    let tool_index = frames
+        .iter()
+        .filter(|frame| frame["type"] == "content_block_start")
+        .map(|frame| frame["index"].as_u64().unwrap())
+        .max()
+        .unwrap()
+        + 1;
+    frames[delta_at]["delta"]["stop_reason"] = json!("tool_use");
+    let block = vec![
+        json!({"type":"content_block_start","index":tool_index,"content_block":{
+            "type":"tool_use","id":"toolu_o2c","name":"fleet__monitor_alert_lookup","input":{}
+        }}),
+        json!({"type":"content_block_delta","index":tool_index,"delta":{
+            "type":"input_json_delta","partial_json":"{}"
+        }}),
+        json!({"type":"content_block_stop","index":tool_index}),
+    ];
+    frames.splice(delta_at..delta_at, block);
+    frames
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn o2c_selected_plain_cancel_of_accepted_tool_use_turn_records_current_behaviour() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let drive = drive_ra("tool_use", false).await;
+            // (i) Complete discovery groups. The next user item is the cancel:
+            // `push_user_message` repairs a dangling client tool_use with
+            // `DanglingToolCallReason::UserCancelled` (`mutations.rs:939-940`),
+            // so the tail is `[ToolResult, User]` and replay stays on F.
+            let (frames, _) = load_55("opus");
+            let drive = drive_frames(frames, String::new(), false).await;
+            assert!(
+                !drive.state.is_empty()
+                    && drive.state.split(',').all(|state| state == "Completed"),
+                "complete 5.5 discovery groups stay Completed, states={}",
+                drive.state
+            );
+            assert!(
+                drive.history.contains("Tool execution was cancelled by the user"),
+                "the next user item repairs the dangling client tool_use: {}",
+                drive.history
+            );
+            assert!(
+                drive.actions.iter().any(|action| action == "F"),
+                "unadmitted completed groups replay as F, actions={:?} commit={}",
+                drive.actions,
+                drive.commit
+            );
+            assert!(
+                !drive.commit.starts_with("Err"),
+                "a completed-group cancel does not take the abandoned Incomplete branch: {}",
+                drive.commit
+            );
+
+            // (ii) Incomplete discovery plus a client tool_use. The same user
+            // repair makes the tail `[ToolResult, User]`, the context is Results,
+            // and bound_build is Err(Incomplete). This is the kp-port-b gap.
+            let drive = drive_frames(o2c_incomplete_tool_use_frames(), "toolu_o2c".into(), false).await;
             assert!(
                 drive.state.split(',').any(|state| state == "LivePending"),
                 "incomplete Accepted tool_use stays LivePending, states={}",
                 drive.state
+            );
+            assert!(
+                drive.history.contains("Tool execution was cancelled by the user"),
+                "integrity repair answers the client tool_use before the next prompt: {}",
+                drive.history
             );
             assert!(
                 drive.commit.contains("Incomplete"),
@@ -855,6 +954,11 @@ async fn o3_omit_send_only_body_drops_client_tool_use() {
             assert!(
                 !dumped.contains("\"type\":\"tool_result\""),
                 "no tool_result for any id from the R-a turn"
+            );
+            assert_eq!(
+                serde_json::to_string(&messages).unwrap(),
+                drive.f_messages,
+                "unadmitted R-a bytes equal the F projection"
             );
         })
         .await;
@@ -1200,13 +1304,136 @@ async fn k2_test_admitted_keep_and_continue_original_matches_ant_bytes() {
             let actor = session.actor.clone();
             let mut salvage = length_salvage::LengthSalvage::new(None);
             let mut sampling = Default::default();
-            let outcome = super::switch_projection::HISTORY_S3_TEST_DOMAIN
-                .scope(domain, async {
+            let (outcome, actions, finalized) = super::switch_projection::HISTORY_S3_TEST_DOMAIN
+                .scope(domain.clone(), async {
                     super::switch_projection::HISTORY_S3_TEST_REQUIREMENT
                         .scope(NativeHistoryRequirement::Selected, async {
                             actor
                                 .session_turn_active
                                 .store(true, std::sync::atomic::Ordering::SeqCst);
+                            let owner = actor
+                                .chat_state_handle
+                                .register_native_history_owner(
+                                    actor.session_id_string(),
+                                    "k2-plan".into(),
+                                    domain.clone(),
+                                    NativeProjectionOwner::OwningPrimary,
+                                    actor.session_turn_active.clone(),
+                                )
+                                .await
+                                .expect("k2 owner");
+                            let (prepared, _) = actor.prepare_native_tool_candidates_timed().await;
+                            let candidates = actor
+                                .bridge_projection_for_turn(
+                                    Some(&prepared),
+                                    None,
+                                    child_tool_projection::ChildMessagingGrant::Ungranted,
+                                )
+                                .expect("k2 next tools project")
+                                .candidates()
+                                .with_history_entry(xai_chat_state::NativeHistoryEntry::captured(
+                                    NativeHistoryRequirement::Selected,
+                                    xai_chat_state::NativeHistoryEntryIntent::OwningPrimary(
+                                        owner.token(),
+                                    ),
+                                ))
+                                .expect("k2 history entry");
+                            let (request, binding) = actor
+                                .chat_state_handle
+                                .build_request_with_binding(
+                                    candidates,
+                                    None,
+                                    false,
+                                    None,
+                                    actor.session_id_string(),
+                                    "k2-plan".into(),
+                                )
+                                .await
+                                .expect("k2 bound_build");
+                            let admission = request.search_admission.unwrap_or(
+                                xai_grok_sampling_types::SearchAdmission {
+                                    supports_search_tool: true,
+                                    has_searchable_tools: true,
+                                },
+                            );
+                            let route = TargetRoute::new(
+                                xai_grok_sampling_types::ApiBackend::Messages,
+                                Boundary::Vertex,
+                                admission,
+                            );
+                            let preparation = request.native_bound_preparation.clone().unwrap();
+                            let committed = actor
+                                .chat_state_handle
+                                .commit_native_history_projection(preparation, request, route)
+                                .await
+                                .expect("k2 commit");
+                            let actions: Vec<String> = committed
+                                .core
+                                .decision
+                                .groups
+                                .iter()
+                                .map(|group| format!("{:?}", group.action))
+                                .collect();
+                            let member_actions: Vec<String> = committed
+                                .core
+                                .decision
+                                .members
+                                .iter()
+                                .map(|member| format!("{:?}", member.action))
+                                .collect();
+                            assert!(
+                                actions.iter().any(|action| action == "Keep"),
+                                "test-admitted 5.5 discovery is Keep, groups={actions:?} members={member_actions:?}"
+                            );
+                            assert!(
+                                actions.iter().any(|action| action == "ContinueOriginal")
+                                    || member_actions.iter().any(|action| action == "ContinueOriginal"),
+                                "ContinueOriginal is not on this fixture's plan: groups={actions:?} members={member_actions:?}"
+                            );
+                            let final_request = xai_grok_sampling_types::ConversationRequest {
+                                items: committed.send_after.clone(),
+                                model: Some(model.into()),
+                                search_admission: Some(admission),
+                                max_output_tokens: Some(4096),
+                                ..Default::default()
+                            };
+                            let client = xai_grok_sampler::SamplingClient::new(
+                                xai_grok_sampler::SamplerConfig {
+                                    base_url: binding.config.base_url.clone(),
+                                    model: binding.config.model.clone(),
+                                    api_backend: xai_grok_sampler::ApiBackend::Messages,
+                                    api_key: Some("test-key".into()),
+                                    ..Default::default()
+                                },
+                            )
+                            .unwrap();
+                            let (normalized, encoded) = client
+                                .finalize_conversation_messages(&final_request)
+                                .expect("k2 finalize");
+                            let carrier = xai_grok_sampling_types::conversation::native_search_history::NativeFinalCarrier::capture(
+                                encoded.as_bytes().into(),
+                            )
+                            .unwrap();
+                            let plan = xai_grok_sampling_types::conversation::native_search_history::NativeHistoryPlan::checked_bound(
+                                committed.preparation.clone(),
+                                committed.certificate.clone(),
+                                xai_grok_sampling_types::conversation::native_search_history::NativeHistoryPlanInput {
+                                    record: committed.send_record.clone(),
+                                    input_history_bytes: committed.send_before.clone(),
+                                    ledger_bytes: committed.send_ledger_bytes.clone(),
+                                    lowering_request: &normalized,
+                                    post_history_bytes: serde_json::to_vec(&normalized.items).unwrap().into(),
+                                    carrier: carrier.clone(),
+                                    identities: Vec::new(),
+                                    qualification: committed.core.accounting.qualification.clone(),
+                                    core: committed.core.clone(),
+                                },
+                            );
+                            let finalized = match &plan {
+                                Ok(plan) => format!("{plan:?}").contains("finalization: Some("),
+                                Err(error) => panic!("k2 checked_bound: {error:?} actions={actions:?}"),
+                            };
+                            drop(owner);
                             let outcome = actor
                                 .process_conversation_turn_with_recovery(
                                     "k2-next",
@@ -1220,11 +1447,20 @@ async fn k2_test_admitted_keep_and_continue_original_matches_ant_bytes() {
                             actor
                                 .session_turn_active
                                 .store(false, std::sync::atomic::Ordering::SeqCst);
-                            outcome
+                            (outcome, actions, finalized)
                         })
                         .await
                 })
                 .await;
+            assert!(
+                actions.iter().any(|action| action == "Keep")
+                    && actions.iter().any(|action| action == "ContinueOriginal"),
+                "test-admitted 5.5 plans Keep and ContinueOriginal, actions={actions:?}"
+            );
+            assert!(
+                finalized,
+                "checked_bound finalization is present for the Keep plan"
+            );
             assert!(
                 outcome.is_ok(),
                 "Selected keep send is Ok: {}",

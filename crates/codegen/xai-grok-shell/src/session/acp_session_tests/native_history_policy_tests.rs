@@ -11473,8 +11473,11 @@ async fn abandoned_native_call_never_rearms_after_reload() {
             checkpoint.ledger.lifecycle.terminal,
             "the terminal marker for the abandoned request and attempt is unchanged"
         );
-        // Generation 1 became 2: the commit writes a new generation, so the
-        // never-rearm checks above replace the old generation assert.
+        assert_eq!(
+            reloaded.record.generation,
+            checkpoint.record.generation + 1,
+            "the owner-bound commit writes the next generation"
+        );
     }).await;
 }
 #[tokio::test(flavor = "current_thread")]
