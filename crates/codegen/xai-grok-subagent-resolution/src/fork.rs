@@ -172,6 +172,7 @@ mod tests {
                 content: Arc::from("ok"),
                 images: Vec::new(),
                 is_error: false,
+                repair: None,
             }),
         ];
         assert!(!fork_crosses_model(&no_assistants, child, child));

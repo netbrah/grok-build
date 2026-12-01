@@ -386,6 +386,104 @@ async fn c2_unadmitted_pending_blocks_compaction() {
         .await;
 }
 
+/// add30 B (HANDOFF-apex-harness.md:2339-2490 @478cfc1, øp Q3 "compaction
+/// check: only when the new path is on"): a session whose capture holds
+/// unadmitted pending evidence, ready for a manual `run_compact` (slash
+/// `/compact` and the ext `compact` request).
+async fn add30b_pending_unadmitted_session() -> (NativeHistorySession, MockInferenceServer) {
+    let (frames, content) = load_55("opus");
+    let (session, server) = sample_script(frames).await;
+    let retained = session
+        .actor
+        .chat_state_handle
+        .read_native_history()
+        .await
+        .unwrap()
+        .checkpoint
+        .unwrap();
+    let lineage = retained.record.lineage.id.clone();
+    let request_id = xai_grok_sampler::RequestId::random();
+    let lease = session
+        .actor
+        .chat_state_handle
+        .begin_native_capture(lineage, request_id.as_str().into(), 2)
+        .await
+        .unwrap();
+    let raw = content
+        .into_iter()
+        .find(|block| block["type"] == "server_tool_use")
+        .unwrap();
+    let ack = session
+        .actor
+        .chat_state_handle
+        .append_native_evidence(
+            request_id.as_str().into(),
+            lease,
+            xai_grok_sampling_types::conversation::native_search_history::NativeEvidenceEvent::Attempt(
+                std::sync::Arc::new(parked_attempt(false, raw)),
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(ack, xai_chat_state::persistence::native::NativeAppendAck::Unchanged));
+    let mut history = session.actor.chat_state_handle.get_conversation().await;
+    if !matches!(history.first(), Some(ConversationItem::System(_))) {
+        history.insert(0, ConversationItem::system("Preserve the captured native source."));
+        session.actor.chat_state_handle.replace_conversation(history);
+    }
+    assert!(session.actor.chat_state_handle.native_source_unretained().await);
+    server.set_response(
+        "<summary>Retain the captured native server call and its backed source.</summary>"
+            .repeat(24),
+    );
+    (session, server)
+}
+
+/// add30 B, Selected: manual `run_compact` during unadmitted pending evidence
+/// refuses with `native_history_pre_loss_compaction`, like `run_compact_only`.
+#[tokio::test(flavor = "current_thread")]
+async fn add30b_selected_manual_compact_refuses_unadmitted_pending() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (session, _server) = add30b_pending_unadmitted_session().await;
+            let refused = super::switch_projection::HISTORY_S3_TEST_REQUIREMENT
+                .scope(NativeHistoryRequirement::Selected, async {
+                    tokio::time::timeout(NATIVE_TIMEOUT, session.actor.run_compact())
+                        .await
+                        .expect("manual compaction decision")
+                })
+                .await;
+            assert_eq!(
+                refused.as_ref().err().and_then(refusal_code),
+                Some("native_history_pre_loss_compaction"),
+                "Selected: unadmitted pending evidence refuses manual compaction: {refused:?}"
+            );
+        })
+        .await;
+}
+
+/// add30 B, Inactive (production today): manual `run_compact` is unaffected
+/// by unadmitted pending evidence.
+#[tokio::test(flavor = "current_thread")]
+async fn add30b_inactive_manual_compact_is_unaffected_by_unadmitted_pending() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (session, _server) = add30b_pending_unadmitted_session().await;
+            let compacted = super::switch_projection::HISTORY_S3_TEST_REQUIREMENT
+                .scope(NativeHistoryRequirement::Inactive, async {
+                    tokio::time::timeout(NATIVE_TIMEOUT, session.actor.run_compact())
+                        .await
+                        .expect("manual compaction decision")
+                })
+                .await;
+            assert!(
+                compacted.is_ok(),
+                "Inactive: manual compaction is not gated: {compacted:?}"
+            );
+        })
+        .await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn c2b_pending_then_admitted_applied_clears_pending_and_allows_compaction() {
     tokio::task::LocalSet::new()
@@ -573,6 +671,12 @@ struct RaDrive {
     f_messages: String,
     /// Serialized conversation after the next user item, including any repair.
     history: String,
+    /// Checkpoint group states after the next user item (the cancel point).
+    cancel_state: String,
+    /// Terminal marker outcomes after the next user item.
+    cancel_terminal: Vec<String>,
+    /// Waiting-client deliveries after the next user item.
+    cancel_waiting: Vec<String>,
 }
 
 async fn drive_ra(stop: &str, post: bool) -> RaDrive {
@@ -587,14 +691,175 @@ async fn drive_ra(stop: &str, post: bool) -> RaDrive {
     drive_frames(frames, abandoned_id, post).await
 }
 
+/// How the turn that is later cancelled was sampled.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CancelledTurn {
+    /// The passive fixture sampler: `run_turn_via_sampler` (Legacy publication,
+    /// no primary record). No production call site samples this way.
+    Legacy,
+    /// The production primary path (`turn.rs:3364` is the only production
+    /// sampler call) under Inactive: Deferred capture, then
+    /// `record_response_items` and a `Committed` resolve (`turn.rs:3941-3946`).
+    PrimaryInactive,
+    /// The same primary path with a Selected bound build, owner, and
+    /// `finalize_native_history_primary` (`turn.rs:3186-3205`, `:3334-3337`).
+    PrimarySelected,
+}
+
+/// How the dangling client tool_use is answered before the next send.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CancelRoute {
+    /// The next user prompt repairs it (`DanglingToolCallReason::UserCancelled`).
+    UserPrompt,
+    /// A harness halt repairs it first (`DanglingToolCallReason::HarnessHalted`).
+    HarnessHalted,
+}
+
+async fn flush_native_session(session: &NativeHistorySession) {
+    let (respond_to, ack) = tokio::sync::oneshot::channel();
+    session
+        .persistence
+        .tx
+        .send(PersistenceMsg::FlushAndAck { respond_to })
+        .unwrap();
+    tokio::time::timeout(NATIVE_TIMEOUT, ack)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+async fn sample_primary(session: &NativeHistorySession, domain: &NativeReplayDomain, selected: bool) {
+    let actor = session.actor.clone();
+    actor
+        .chat_state_handle
+        .push_user_message_and_ack(ConversationItem::user("find the account"))
+        .await;
+    let requirement = if selected {
+        NativeHistoryRequirement::Selected
+    } else {
+        NativeHistoryRequirement::Inactive
+    };
+    super::switch_projection::HISTORY_S3_TEST_DOMAIN
+        .scope(domain.clone(), async {
+            super::switch_projection::HISTORY_S3_TEST_REQUIREMENT
+                .scope(requirement, async {
+                    actor
+                        .session_turn_active
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    let owner = if selected {
+                        Some(
+                            actor
+                                .chat_state_handle
+                                .register_native_history_owner(
+                                    actor.session_id_string(),
+                                    "cancelled-primary".into(),
+                                    domain.clone(),
+                                    xai_grok_sampling_types::conversation::native_search_history::NativeProjectionOwner::OwningPrimary,
+                                    actor.session_turn_active.clone(),
+                                )
+                                .await
+                                .expect("primary owner"),
+                        )
+                    } else {
+                        None
+                    };
+                    let entry = match &owner {
+                        Some(owner) => xai_chat_state::NativeHistoryEntry::captured(
+                            NativeHistoryRequirement::Selected,
+                            xai_chat_state::NativeHistoryEntryIntent::OwningPrimary(owner.token()),
+                        ),
+                        None => xai_chat_state::NativeHistoryEntry::send_only(
+                            NativeHistoryRequirement::Inactive,
+                        ),
+                    };
+                    let candidates = xai_chat_state::NativeToolCandidates::builtins_only(Vec::new())
+                        .with_history_entry(entry)
+                        .unwrap();
+                    let (mut request, mut binding) = actor
+                        .chat_state_handle
+                        .build_request_with_binding(
+                            candidates,
+                            None,
+                            false,
+                            None,
+                            actor.session_id_string(),
+                            "cancelled-primary".into(),
+                        )
+                        .await
+                        .expect("primary bound build");
+                    request.x_grok_turn_idx = Some(actor.current_turn_number.get().to_string());
+                    if selected {
+                        request = actor
+                            .finalize_native_history_primary(request, &mut binding)
+                            .await
+                            .unwrap_or_else(|error| panic!("finalize: {}", error.message));
+                    }
+                    let mut budget = actor.rate_limit_wait_budget(None);
+                    let (outcome, receipt) = actor
+                        .run_primary_turn_via_sampler(
+                            request,
+                            binding,
+                            &mut budget,
+                            sampler_turn::TransientRetryState {
+                                step_attempts: 0,
+                                prompt_attempts: 0,
+                                episode_start: None,
+                                enabled: false,
+                            },
+                            false,
+                            TurnParkState::Fresh,
+                        )
+                        .await
+                        .unwrap_or_else(|error| panic!("primary turn: {}", error.message));
+                    let SamplerTurnOutcome::Response(response, metrics) = outcome else {
+                        panic!("expected the accepted Messages response");
+                    };
+                    assert!(receipt.is_some(), "the primary turn holds a Deferred receipt");
+                    actor.record_response_token_usage(&response, Some(metrics.time_to_last_byte_ms));
+                    actor
+                        .record_response_items(response.items, response.usage.is_some())
+                        .await;
+                    actor
+                        .resolve_primary_native(
+                            receipt,
+                            xai_chat_state::persistence::native::NativePrimaryDecision::Committed,
+                        )
+                        .await;
+                    drop(owner);
+                    actor
+                        .session_turn_active
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                })
+                .await
+        })
+        .await;
+    actor.chat_state_handle.get_conversation().await;
+    flush_native_session(session).await;
+}
+
 async fn drive_frames(frames: Vec<Value>, abandoned_id: String, post: bool) -> RaDrive {
+    drive_cancel(frames, abandoned_id, post, CancelledTurn::Legacy, CancelRoute::UserPrompt).await
+}
+
+async fn drive_cancel(
+    frames: Vec<Value>,
+    abandoned_id: String,
+    post: bool,
+    cancelled: CancelledTurn,
+    route: CancelRoute,
+) -> RaDrive {
     use xai_grok_sampling_types::conversation::native_search_history::*;
     let server = MockInferenceServer::start().await.unwrap();
     server.set_capture_request_bytes(true);
     server.enqueue_response("/v1/messages", native_history_script(frames));
     server.enqueue_response("/v1/messages", native_history_script(plain_end_turn()));
     let session = NativeHistorySession::new(&server).await;
-    session.sample().await;
+    match cancelled {
+        CancelledTurn::Legacy => session.sample().await,
+        CancelledTurn::PrimaryInactive => sample_primary(&session, &replay_domain(&server), false).await,
+        CancelledTurn::PrimarySelected => sample_primary(&session, &replay_domain(&server), true).await,
+    }
     let checkpoint = session
         .actor
         .chat_state_handle
@@ -611,6 +876,12 @@ async fn drive_frames(frames: Vec<Value>, abandoned_id: String, post: bool) -> R
         .collect::<Vec<_>>()
         .join(",");
     let prompt = "next selected prompt";
+    if route == CancelRoute::HarnessHalted {
+        session
+            .actor
+            .chat_state_handle
+            .repair_dangling_after_harness_halt("kp_port_b_test", Default::default());
+    }
     session
         .actor
         .chat_state_handle
@@ -618,6 +889,35 @@ async fn drive_frames(frames: Vec<Value>, abandoned_id: String, post: bool) -> R
         .await;
     let history_items = session.actor.chat_state_handle.get_conversation().await;
     let history = serde_json::to_string(&history_items).unwrap();
+    let cancelled = session
+        .actor
+        .chat_state_handle
+        .read_native_history()
+        .await
+        .expect("cancel read")
+        .checkpoint
+        .expect("cancel checkpoint");
+    let cancel_state = cancelled
+        .ledger
+        .groups
+        .iter()
+        .map(|group| group.state.clone())
+        .collect::<Vec<_>>()
+        .join(",");
+    let cancel_terminal = cancelled
+        .ledger
+        .lifecycle
+        .terminal
+        .values()
+        .map(|marker| format!("{:?}", marker.outcome))
+        .collect::<Vec<_>>();
+    let cancel_waiting = cancelled
+        .ledger
+        .lifecycle
+        .waiting_clients
+        .iter()
+        .map(|waiting| waiting.delivery.clone())
+        .collect::<Vec<_>>();
     let mut config = session
         .actor
         .chat_state_handle
@@ -798,6 +1098,9 @@ async fn drive_frames(frames: Vec<Value>, abandoned_id: String, post: bool) -> R
         count: server.messages_request_count(),
         abandoned_id,
         history,
+        cancel_state,
+        cancel_terminal,
+        cancel_waiting,
     }
 }
 
@@ -897,27 +1200,128 @@ async fn o2c_selected_plain_cancel_of_accepted_tool_use_turn_records_current_beh
                 drive.commit
             );
 
-            // (ii) Incomplete discovery plus a client tool_use. The same user
-            // repair makes the tail `[ToolResult, User]`, the context is Results,
-            // and bound_build is Err(Incomplete). This is the kp-port-b gap.
-            let drive = drive_frames(o2c_incomplete_tool_use_frames(), "toolu_o2c".into(), false).await;
-            assert!(
-                drive.state.split(',').any(|state| state == "LivePending"),
-                "incomplete Accepted tool_use stays LivePending, states={}",
-                drive.state
-            );
-            assert!(
-                drive.history.contains("Tool execution was cancelled by the user"),
-                "integrity repair answers the client tool_use before the next prompt: {}",
-                drive.history
-            );
-            assert!(
-                drive.commit.contains("Incomplete"),
-                "current behaviour: the next Selected send is Err(Incomplete); kp-port-b gap until LivePending becomes AbandonedPending. commit={}",
-                drive.commit
-            );
+            // (ii) Incomplete discovery plus a client tool_use, sampled on the
+            // production primary path under Selected. The cancel flips the group
+            // to AbandonedPending with a Cancelled marker, and the next Selected
+            // send is Ok with OmitSendOnly (kp-port-b.md:45; was Err(Incomplete)).
+            let drive = drive_cancel(
+                o2c_incomplete_tool_use_frames(),
+                "toolu_o2c".into(),
+                false,
+                CancelledTurn::PrimarySelected,
+                CancelRoute::UserPrompt,
+            )
+            .await;
+            assert_kp_port_b_clean(&drive);
         })
         .await;
+}
+
+/// kp-port-b Selected-mode cancel gap (`kp-port-b.md:43-45`): a plain user
+/// cancel of an Accepted stop-`tool_use` turn whose search group is incomplete
+/// must flip `LivePending` to `AbandonedPending` with a `Cancelled` marker, as
+/// the `Rejected` arm of `resolve_primary` does, and must never re-arm; the
+/// next Selected send is then `Ok` with `OmitSendOnly`.
+#[tokio::test(flavor = "current_thread")]
+async fn kp_port_b_plain_cancel_of_incomplete_accepted_tool_use_abandons_group_and_next_send_is_clean() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let drive = drive_cancel(
+                o2c_incomplete_tool_use_frames(),
+                "toolu_o2c".into(),
+                false,
+                CancelledTurn::PrimarySelected,
+                CancelRoute::UserPrompt,
+            )
+            .await;
+            assert_kp_port_b_clean(&drive);
+        })
+        .await;
+}
+
+/// c8: the same wedge through `repair_dangling_after_harness_halt`
+/// (`DanglingToolCallReason::HarnessHalted`, add30 A(b)).
+#[tokio::test(flavor = "current_thread")]
+async fn kp_port_b_harness_halt_of_incomplete_accepted_tool_use_abandons_group_and_next_send_is_clean() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let drive = drive_cancel(
+                o2c_incomplete_tool_use_frames(),
+                "toolu_o2c".into(),
+                false,
+                CancelledTurn::PrimarySelected,
+                CancelRoute::HarnessHalted,
+            )
+            .await;
+            assert!(
+                drive.history.contains("Tool execution was halted by the harness"),
+                "the harness halt answers the client tool_use: {}",
+                drive.history
+            );
+            assert_kp_port_b_clean(&drive);
+        })
+        .await;
+}
+
+/// R1 (øp Q1, 2026-12-01 14:16 ET: "flip NATIVE_CANCEL_TRANSITION_WRITES_IN_INACTIVE
+/// to true"): a cancel of a turn bound under Inactive writes the cancel
+/// transition, so a later Selected send is not wedged on LivePending.
+#[tokio::test(flavor = "current_thread")]
+async fn kp_port_b_r1_inactive_cancel_then_selected_send_is_not_wedged() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let drive = drive_cancel(
+                o2c_incomplete_tool_use_frames(),
+                "toolu_o2c".into(),
+                false,
+                CancelledTurn::PrimaryInactive,
+                CancelRoute::UserPrompt,
+            )
+            .await;
+            assert_kp_port_b_clean(&drive);
+        })
+        .await;
+}
+
+fn assert_kp_port_b_clean(drive: &RaDrive) {
+    assert!(
+        drive.state.split(',').any(|state| state == "LivePending"),
+        "precondition: the Accepted stop tool_use turn stores LivePending, states={}",
+        drive.state
+    );
+    assert!(
+        drive.history.contains("Tool execution was cancelled by the user")
+            || drive.history.contains("Tool execution was halted by the harness"),
+        "precondition: the cancel repairs the dangling client tool_use: {}",
+        drive.history
+    );
+    assert!(
+        !drive.cancel_state.is_empty()
+            && drive.cancel_state.split(',').all(|state| state != "LivePending")
+            && drive.cancel_state.split(',').any(|state| state == "AbandonedPending"),
+        "the cancel flips LivePending to AbandonedPending and never re-arms, states={}",
+        drive.cancel_state
+    );
+    assert!(
+        drive.cancel_terminal.iter().any(|outcome| outcome == "Cancelled"),
+        "the cancel writes a Cancelled terminal marker, markers={:?}",
+        drive.cancel_terminal
+    );
+    assert!(
+        drive.cancel_waiting.iter().all(|delivery| delivery != "Waiting"),
+        "no waiting client stays Waiting after the cancel: {:?}",
+        drive.cancel_waiting
+    );
+    assert!(
+        !drive.commit.starts_with("Err"),
+        "the next Selected send is Ok, commit={}",
+        drive.commit
+    );
+    assert!(
+        drive.actions.iter().any(|action| action == "OmitSendOnly"),
+        "the abandoned group is OmitSendOnly on the next send, actions={:?}",
+        drive.actions
+    );
 }
 
 fn body_messages(raw: &str) -> Vec<Value> {
