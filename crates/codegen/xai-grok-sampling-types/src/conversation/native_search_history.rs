@@ -8683,6 +8683,427 @@ mod tests {
         );
     }
 
+    /// Opus 5.5 sealed content: thinking, an unpaired `server_tool_use`, and the
+    /// client `tool_use`. `estimated_tokens` stays on the fixture's thinking
+    /// deltas; this plan consumes the sealed content blocks.
+    fn opus_55_live_pending_blocks() -> (Value, Value, Value) {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../xai-grok-sampler/tests/fixtures/messages-order/claude-opus-5.5.json"
+        ))
+        .unwrap();
+        let content = fixture["content"].as_array().unwrap();
+        let thinking = content
+            .iter()
+            .find(|block| block["type"] == "thinking")
+            .unwrap()
+            .clone();
+        let server = content
+            .iter()
+            .find(|block| block["type"] == "server_tool_use")
+            .unwrap()
+            .clone();
+        let client = content
+            .iter()
+            .find(|block| block["type"] == "tool_use")
+            .unwrap()
+            .clone();
+        assert_eq!(fixture["model"], "claude-opus-5.5");
+        assert!(
+            thinking.get("estimated_tokens").is_none(),
+            "sealed thinking content has no estimated_tokens field"
+        );
+        (thinking, server, client)
+    }
+
+    fn r7_opus_55_live_pending_plan(
+        next: NativeNextInput,
+    ) -> Result<NativeHistoryPlan, NativePlanRefusal> {
+        let (thinking, server, client) = opus_55_live_pending_blocks();
+        let client_id = client["id"].as_str().unwrap().to_owned();
+        let server_id = server["id"].as_str().unwrap().to_owned();
+        let digest = super::super::projection::native_content_digest;
+        let mut blobs: BTreeMap<String, Arc<[u8]>> = BTreeMap::new();
+        let mut put = |kind: &str, value: Value| {
+            let bytes = serde_json::to_vec(&value).unwrap();
+            let reference = NativeBlobRef {
+                kind: kind.into(),
+                byte_len: bytes.len() as u64,
+                digest: digest(&bytes),
+            };
+            blobs.insert(reference.digest.clone(), bytes.into());
+            reference
+        };
+        let coordinates = |occurrence| NativeSourceCoordinate {
+            lineage: "opus55-lineage".into(),
+            producing_binding: "opus55-issued".into(),
+            turn: 1,
+            item: 0,
+            response: 0,
+            block: occurrence,
+            submember: None,
+            occurrence,
+        };
+        let raw_blocks = [thinking, server.clone(), client.clone()];
+        let blocks: Vec<_> = raw_blocks
+            .into_iter()
+            .enumerate()
+            .map(|(index, raw)| NativeRawBlock {
+                coordinates: coordinates(index as u64),
+                wire_index: index as u32,
+                arrival_ordinal: index as u64,
+                block: put("raw_block", raw),
+                partial: None,
+                state: NativeBlockState::ClosedFaithful,
+                eligible_ref: None,
+                eligible_unavailable: None,
+            })
+            .collect();
+        let mut original = vec![
+            ConversationItem::Discovery {
+                item: super::super::tool_search::ToolSearchItem::from_wire(server).unwrap(),
+            },
+            ConversationItem::assistant_tool_calls(vec![super::super::ToolCall {
+                namespace: None,
+                id: client_id.clone().into(),
+                name: client["name"].as_str().unwrap().into(),
+                arguments: client["input"].to_string().into(),
+            }]),
+        ];
+        match &next {
+            NativeNextInput::Results { .. } => {
+                original.push(ConversationItem::tool_result(
+                    client_id.clone(),
+                    "opus result",
+                ));
+            }
+            NativeNextInput::Fresh => original.push(ConversationItem::user("fresh input")),
+            NativeNextInput::None => {}
+        }
+        let source = NativeSource {
+            schema_version: 2,
+            lineage: "opus55-lineage".into(),
+            source_revision: 1,
+            producing_bindings: vec![NativeProducingBinding {
+                request: "opus55-issued".into(),
+                generation: Some(1),
+                origin: json!({"status":"Unknown"}),
+                receipt: None,
+                origin_ref: {
+                    let origin_value = json!({"request":"opus55-issued","generation":1,"origin":{"status":"Unknown"}});
+                    put("producing_binding", origin_value)
+                },
+            }],
+            responses: vec![NativeResponseBoundary {
+                occurrence: 0,
+                request: "opus55-issued".into(),
+                lease: 1,
+                attempt: 1,
+                continuation: 0,
+                provider_response_id: Some(json!("msg_opus55")),
+                source_stop_reason: Some("tool_use".into()),
+                block_start: 0,
+                block_end: 3,
+                stream_complete: true,
+                status: NativeResponseStatus::Accepted,
+            }],
+            ordered_blocks: blocks,
+            eligible_snapshots: Vec::new(),
+            older_sources: Vec::new(),
+        };
+        let origin = source.producing_bindings[0].origin_ref.clone();
+        let schema = put("eligible_schema", json!({"type":"object","properties":{}}));
+        let eligible = put(
+            "eligible_snapshot",
+            serde_json::to_value(NativeEligibleSnapshot {
+                version: 1,
+                namespace_kind: NativeNamespaceKind::Mcp,
+                qualified_namespace: "fleet".into(),
+                child_name: "monitor_alert_lookup".into(),
+                schema,
+                binding: origin.clone(),
+            })
+            .unwrap(),
+        );
+        let mut source = source;
+        source.eligible_snapshots = vec![eligible.clone()];
+        let mut client_member = coordinates(2);
+        client_member.submember = Some(0);
+        let eligible_member_links = vec![NativeEligibleMemberLink {
+            source: client_member.clone(),
+            identity: NativeEligibleMemberIdentity::Backed {
+                eligible_ref: eligible,
+            },
+        }];
+        let source_ref = put(
+            "source",
+            serde_json::to_value(NativeSourceV2::from_parts(
+                source.clone(),
+                eligible_member_links.clone(),
+            ))
+            .unwrap(),
+        );
+        let active_ref = put(
+            "active",
+            serde_json::to_value(NativeActive::default()).unwrap(),
+        );
+        let mut ledger = NativeLedger {
+            source_digest: source_ref.digest.clone(),
+            active_digest: active_ref.digest.clone(),
+            groups: vec![NativeGroupRecord {
+                key: "opus55-group".into(),
+                family: "Messages".into(),
+                execution: "server".into(),
+                origin_ref: origin.clone(),
+                validated_join: Some(server_id),
+                keyless_server_fifo: false,
+                members: vec![coordinates(1)],
+                duplicate_observations: Vec::new(),
+                state: "LivePending".into(),
+            }],
+            ..Default::default()
+        };
+        ledger
+            .lifecycle
+            .groups
+            .insert("opus55-group".into(), "LivePending".into());
+        ledger
+            .lifecycle
+            .exchanges
+            .insert("opus55-issued".into(), "LiveBound".into());
+        ledger.lifecycle.waiting_clients.push(NativeWaitingClient {
+            client_id: client_id.clone(),
+            source: coordinates(2),
+            result: None,
+            delivery: "Waiting".into(),
+        });
+        ledger.accounting = vec![
+            NativeViewLink {
+                source: coordinates(0),
+                source_digest: source_ref.digest.clone(),
+                view_item: None,
+                view_digest: None,
+                role: "SourceOnly".into(),
+                source_subrange: None,
+            },
+            NativeViewLink {
+                source: coordinates(1),
+                source_digest: source_ref.digest.clone(),
+                view_item: Some(0),
+                view_digest: Some(digest(&serde_json::to_vec(&original[0]).unwrap())),
+                role: "Discovery".into(),
+                source_subrange: None,
+            },
+            NativeViewLink {
+                source: coordinates(2),
+                source_digest: source_ref.digest.clone(),
+                view_item: None,
+                view_digest: None,
+                role: "SourceOnly".into(),
+                source_subrange: None,
+            },
+        ];
+        let eligible_member_accounting = vec![NativeEligibleMemberAccounting {
+            source: client_member,
+            source_digest: source_ref.digest.clone(),
+        }];
+        let ledger_ref = put(
+            "ledger",
+            serde_json::to_value(NativeLedgerV2::from_parts(
+                ledger.clone(),
+                eligible_member_accounting.clone(),
+            ))
+            .unwrap(),
+        );
+        let history = NativeHistoryBoundary {
+            items: original.len() as u64,
+            digest: digest(&serde_json::to_vec(&original).unwrap()),
+        };
+        let record = NativeSearchHistoryV1 {
+            schema_version: 2,
+            policy_revision: 1,
+            reader_floor: 2,
+            limits_revision: 1,
+            lineage: NativeLineage {
+                id: "opus55-lineage".into(),
+                source_revision: 1,
+                source_digest: source_ref.digest.clone(),
+            },
+            generation: 1,
+            high_water: 1,
+            source: source_ref,
+            active: active_ref,
+            ledger: ledger_ref,
+            history_boundary: history.clone(),
+            exchange_snapshot: None,
+            previous_checkpoint: None,
+            capacity: BTreeMap::new(),
+        };
+        let domain = NativeReplayDomain {
+            backend: crate::ApiBackend::Messages,
+            dialect: NativeReplayDialect::Messages,
+            model: "claude-opus-5.5".into(),
+            row: "claude-opus-5.5".into(),
+            provider: "offline".into(),
+            deployment: "loopback".into(),
+            deployment_revision: "1".into(),
+            endpoint: "https://offline.invalid/v1".into(),
+            principal: "nonsecret-fixture".into(),
+        };
+        let admission = crate::SearchAdmission {
+            supports_search_tool: false,
+            has_searchable_tools: false,
+        };
+        let target = TargetRoute::new(crate::ApiBackend::Messages, Boundary::Vertex, admission);
+        let pending = NativePendingContext {
+            live_binding: Some(origin),
+            next,
+        };
+        let identity = NativeIdentityExtension::Revision2 {
+            eligible_member_links,
+            eligible_member_accounting,
+        };
+        let selected = vec![coordinates(1)];
+        let authorship = BTreeMap::from([
+            (0, NativeIdAuthorship::Provider),
+            (1, NativeIdAuthorship::Provider),
+            (2, NativeIdAuthorship::Provider),
+        ]);
+        let core = prepare_native_history_core(
+            &NativePureHistory {
+                record: &record,
+                source: &source,
+                ledger: &ledger,
+                identity: &identity,
+                blobs: &blobs,
+                authorship: &authorship,
+            },
+            &NativeProjectionInputs {
+                target_model_id: "claude-opus-5.5",
+                target: &target,
+                tools: &[],
+                current: None,
+                selected: &selected,
+                origin_domains: &BTreeMap::new(),
+                pending: &pending,
+                prior_f: None,
+            },
+            |_| {
+                (
+                    DiscoveryOrigin {
+                        boundary: Boundary::Vertex,
+                        owner_model_id: None,
+                    },
+                    NativeQualification {
+                        source: None,
+                        target: Some(domain.clone()),
+                        request: Some(domain.clone()),
+                        original_admission: admission,
+                        shape: NativeReplayShape {
+                            family: NativeReplayFamily::MessagesServer,
+                            keyless_server: false,
+                            output_id_present: false,
+                            completed: false,
+                            result_error: false,
+                            referenced_members: 0,
+                        },
+                        receipt: None,
+                        intact_membership: true,
+                        current_backing: false,
+                        faithful_identity: false,
+                    },
+                )
+            },
+        )
+        .expect("opus 5.5 LivePending fixture reaches the policy core");
+        assert_eq!(
+            core.decision.groups[0].action,
+            crate::conversation::projection::NativeHistoryAction::AwaitResults,
+            "incomplete Accepted tool_use with a waiting client and next None is AwaitResults"
+        );
+        let mut post: Vec<_> = core
+            .decision
+            .members
+            .iter()
+            .filter_map(|member| {
+                member
+                    .neutral
+                    .as_ref()
+                    .map(|neutral| ConversationItem::assistant(neutral.text.clone()))
+                    .or_else(|| {
+                        member.raw.as_ref().map(|raw| ConversationItem::Discovery {
+                            item: super::super::tool_search::ToolSearchItem::from_wire(raw.clone())
+                                .unwrap(),
+                        })
+                    })
+            })
+            .collect();
+        post.extend_from_slice(&original[1..]);
+        let request = crate::ConversationRequest {
+            items: post.clone(),
+            model: Some(domain.model.clone()),
+            search_admission: Some(admission),
+            max_output_tokens: Some(4096),
+            ..Default::default()
+        };
+        let carrier = NativeFinalCarrier::capture(
+            serde_json::to_vec(&passive_lower(&request, crate::ApiBackend::Messages))
+                .unwrap()
+                .into(),
+        )
+        .unwrap();
+        let context = NativeHistoryRequestContext::captured(
+            NativeHistoryRequirement::Selected,
+            NativeHistoryCapture {
+                history,
+                history_revision: 1,
+                lineage: record.lineage.clone(),
+                native_generation: record.generation,
+                high_water: record.high_water,
+                projection_revision: 0,
+                strict_append_sequence: 1,
+                binding_generation: 1,
+                install_generation: 1,
+                issued_request: "opus55-issued".into(),
+                target: domain,
+                execution: NativeHistoryExecution::Server,
+                original_admission: admission,
+                versions: NativeHistoryVersions {
+                    schema: 2,
+                    policy: 1,
+                    projection: 1,
+                    reader: 2,
+                    limits: 1,
+                },
+            },
+            NativeHistoryWriteAuthority::SendOnly,
+        );
+        NativeHistoryPlan::checked(
+            context,
+            NativeHistoryPlanInput {
+                input_history_bytes: serde_json::to_vec(&original).unwrap().into(),
+                ledger_bytes: blobs[&record.ledger.digest].clone(),
+                post_history_bytes: serde_json::to_vec(&post).unwrap().into(),
+                record,
+                lowering_request: &request,
+                carrier,
+                identities: Vec::new(),
+                qualification: core.accounting.qualification.clone(),
+                core,
+            },
+        )?
+        .send_only()
+    }
+
+    #[test]
+    fn r7_opus_55_live_pending_await_results_is_invalid_qualification() {
+        let waiting = r7_opus_55_live_pending_plan(NativeNextInput::None);
+        assert_eq!(
+            waiting.as_ref().err(),
+            Some(&NativePlanRefusal::InvalidQualification),
+            "5.5 LivePending + next None is AwaitResults on an incomplete shape and stays InvalidQualification at native_search_history.rs:4806-4811"
+        );
+    }
+
     #[test]
     fn k1_unadmitted_accepted_5_5_has_no_keep_or_finalization() {
         use crate::conversation::projection::NativeHistoryAction;
