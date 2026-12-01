@@ -1871,7 +1871,29 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
         // Every 200 arm in the pinned capture declares this entry at `tools[0]`, never
         // last: the shipped position is unproven, so the §6 harness capture must
         // exercise a trailing placement before the baked flag is banked as firing.
-        if admitted
+        if admitted && let Some(variants) = &req.tool_search_variants {
+            // An explicit list owns the native search subset, not other server tools.
+            mapped.retain(|tool| !matches!(tool, ToolParam::Server(
+                crate::messages::ToolServer::ToolSearchToolBm2520251119 { .. }
+                | crate::messages::ToolServer::ToolSearchToolRegex20251119 { .. }
+            )));
+            mapped.extend(variants.as_slice().iter().map(|variant| ToolParam::Server(match variant {
+                crate::ToolSearchVariant::Bm25 => crate::messages::ToolServer::ToolSearchToolBm2520251119 {
+                    name: "tool_search_tool_bm25".to_owned(),
+                    allowed_callers: None,
+                    cache_control: None,
+                    defer_loading: None,
+                    strict: None,
+                },
+                crate::ToolSearchVariant::Regex => crate::messages::ToolServer::ToolSearchToolRegex20251119 {
+                    name: "tool_search_tool_regex".to_owned(),
+                    allowed_callers: None,
+                    cache_control: None,
+                    defer_loading: None,
+                    strict: None,
+                },
+            })));
+        } else if admitted
             && !mapped.iter().any(|tool| {
                 matches!(
                     tool,
@@ -1898,27 +1920,6 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                     // `nfdb_n1_...` pins this entry to the probe and `nfdb_n7_...` pins
                     // the map's arm to the same pair; a rename must move both sites.
                     name: "tool_search_tool_bm25".to_owned(),
-                    allowed_callers: None,
-                    cache_control: None,
-                    defer_loading: None,
-                    strict: None,
-                },
-            ));
-        }
-        // Keep BM25 first in the automatic pair to preserve its existing prefix.
-        if admitted
-            && !mapped.iter().any(|tool| {
-                matches!(
-                    tool,
-                    ToolParam::Server(
-                        crate::messages::ToolServer::ToolSearchToolRegex20251119 { .. }
-                    )
-                )
-            })
-        {
-            mapped.push(ToolParam::Server(
-                crate::messages::ToolServer::ToolSearchToolRegex20251119 {
-                    name: "tool_search_tool_regex".to_owned(),
                     allowed_callers: None,
                     cache_control: None,
                     defer_loading: None,

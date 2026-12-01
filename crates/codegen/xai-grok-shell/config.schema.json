@@ -820,6 +820,17 @@
             "null"
           ]
         },
+        "tool_search_variants": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ToolSearchVariants"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Ordered Messages native search types: bm25, regex, or both; absent inherits."
+        },
         "tools_cache_breakpoint": {
           "description": "Per-tool cache breakpoint (F5, apex-ayl.114), `off` | `last`.\nAbsent = inherit.",
           "type": [
@@ -3781,6 +3792,16 @@
           ],
           "description": "Row opt-in: per-tool cache breakpoint (F5, apex-ayl.114); the PLURAL\nrow key `tools_cache_breakpoint` (`off` | `last`) resolves to\n`Option<ToolCacheBreakpoint>` at config resolution\n(`off`/absent ⇒ `None`). SINGULAR field — do not unify."
         },
+        "tool_search_variants": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ToolSearchVariants"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "top_k": {
           "description": "Top-k sampling (docs GA L3060); row key `top_k` (u32 scalar),\nresolved by the shell (MGW F2, apex-ayl.113). `None` = absent on the wire.",
           "format": "uint32",
@@ -4483,6 +4504,22 @@
         "last"
       ],
       "type": "string"
+    },
+    "ToolSearchVariant": {
+      "enum": [
+        "bm25",
+        "regex"
+      ],
+      "type": "string"
+    },
+    "ToolSearchVariants": {
+      "description": "An ordered, non-empty selection with no repeated search variant.",
+      "items": {
+        "$ref": "#/definitions/ToolSearchVariant"
+      },
+      "maxItems": 2,
+      "minItems": 1,
+      "type": "array"
     },
     "ToolsConfig": {
       "description": "Tool behavior configuration (`[tools]` in config.toml).\nControls cross-cutting tool behavior such as `.gitignore` filtering.",

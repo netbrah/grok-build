@@ -1283,6 +1283,48 @@ fn sampling_config_validates_cache_ttl() {
     }
 }
 #[test]
+fn tool_search_variants_config_preserves_each_ordered_selection() {
+    for variants in [
+        serde_json::json!(["bm25"]),
+        serde_json::json!(["regex"]),
+        serde_json::json!(["bm25", "regex"]),
+        serde_json::json!(["regex", "bm25"]),
+    ] {
+        let raw: toml::Value = toml::from_str(&format!(
+            "[model.\"variant-row\"]\nmodel = \"claude-test\"\napi_backend = \"messages\"\nsupports_search_tool = true\ntool_search_variants = {variants}\n"
+        )).unwrap();
+        let config = Config::new_from_toml_cfg(&raw).unwrap();
+        let model = serde_json::to_value(&config.config_models["variant-row"]).unwrap();
+        assert_eq!(model["tool_search_variants"], variants);
+    }
+}
+
+#[test]
+fn tool_search_variants_config_rejects_invalid_lists_with_row_name() {
+    for invalid in ["[]", "[\"approximate\"]", "[\"bm25\", \"bm25\"]", "[\"regex\", \"regex\"]", "\"regex\"", "[1]"] {
+        let raw: toml::Value = toml::from_str(&format!(
+            "[model.\"invalid-variant-row\"]\nmodel = \"claude-test\"\ntool_search_variants = {invalid}\n"
+        )).unwrap();
+        let result = Config::new_from_toml_cfg(&raw);
+        assert!(result.is_err(), "invalid tool_search_variants accepted: {invalid}");
+        let error = result.err().unwrap();
+        assert!(error.contains("invalid-variant-row") && error.contains("tool_search_variants"), "{error}");
+    }
+}
+
+#[test]
+fn tool_search_variants_baked_row_survives_the_config_fold() {
+    let row: crate::models::DefaultModelEntry = serde_json::from_value(serde_json::json!({
+        "model": "claude-baked-test", "api_backend": "messages",
+        "supports_search_tool": true, "tool_search_variants": ["regex", "bm25"]
+    })).unwrap();
+    let config = entry_config_from_default_row(&row, &EndpointsConfig::default());
+    let info = ModelInfo::from_config(&config);
+    let encoded = serde_json::to_value(info).unwrap();
+    assert_eq!(encoded["tool_search_variants"], serde_json::json!(["regex", "bm25"]));
+}
+
+#[test]
 fn gemini_code_execution_row_resolves_by_backend() {
     for (backend, expected) in [
         (ApiBackend::GenerateContent, "code_execution"),

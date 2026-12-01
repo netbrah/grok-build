@@ -94,6 +94,7 @@ pub struct DefaultModelEntry {
     /// Native hosted tool discovery (S3a): row advertises the model-side
     /// `tool_search` contract. Additive; absent = off.
     pub supports_search_tool: Option<bool>,
+    pub tool_search_variants: Option<xai_grok_sampling_types::ToolSearchVariants>,
     /// Responses-lite declaration placement (tools ride a leading
     /// `additional_tools` input item, not top-level `tools`). Additive; absent = off.
     pub use_responses_lite: Option<bool>,
