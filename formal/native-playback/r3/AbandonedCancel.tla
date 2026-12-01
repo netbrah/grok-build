@@ -37,16 +37,23 @@
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
-CONSTANTS OPTION, FLIP, ORDER, LOADPASS, CRASH, ECHO, LATE, NOTEXT, MaxSends
+CONSTANTS OPTION, FLIP, ORDER, LOADPASS, CRASH, ECHO, LATE, NOTEXT, MaxSends,
+          INACT, SWITCHW, KFAIL
+\* (E, PR #25 @35ee7192) INACT: the cancelled turn's bound build may be Inactive (the
+\*  next send is Selected: per-turn mode flip). SWITCHW: NATIVE_CANCEL_TRANSITION_WRITES_
+\*  IN_INACTIVE (persistence.rs:154, default FALSE); with FALSE an Inactive cancel neither
+\*  writes nor flips memory (write_native_cancel returns first, mutations.rs:735-739).
+\*  KFAIL: the queued checkpoint write may fail (memory already flipped, mutations.rs:
+\*  770-775; the history repair still lands next on the channel).
 
 Clients == {"c1", "c2"}
 Kinds   == {"wait", "real", "synth"}
 
 VARIABLES cl, echo, dconv, grp, term, waitingC, dur, txt, dtxt, phase, pw,
-          didCancel, act, sent, omitted, sends, resumed, gap
+          didCancel, act, sent, omitted, sends, resumed, gap, unav
 
 vars == <<cl, echo, dconv, grp, term, waitingC, dur, txt, dtxt, phase, pw,
-          didCancel, act, sent, omitted, sends, resumed, gap>>
+          didCancel, act, sent, omitted, sends, resumed, gap, unav>>
 
 Ckpt == [g : {"live", "abandoned"}, t : {"none", "cancelled"}, w : SUBSET Clients]
 
@@ -56,7 +63,7 @@ TypeOK ==
   /\ term \in {"none", "cancelled"} /\ waitingC \subseteq Clients /\ dur \in Ckpt
   /\ txt \in BOOLEAN /\ dtxt \in BOOLEAN
   /\ phase \in {"turn", "cancelled", "reloaded", "sent"}
-  /\ act \in {"none", "cont", "omit", "err"}
+  /\ act \in {"none", "cont", "omit", "err", "unav"} /\ unav \in BOOLEAN
   /\ sent \in [Clients -> {"none", "real", "synth"}]
 
 Init ==
@@ -65,7 +72,7 @@ Init ==
   /\ dur = [g |-> "live", t |-> "none", w |-> Clients]
   /\ txt = FALSE /\ dtxt = FALSE /\ phase = "turn" /\ pw = << >>
   /\ didCancel = FALSE /\ act = "none" /\ sent = [c \in Clients |-> "none"]
-  /\ omitted = FALSE /\ sends = 0 /\ resumed = FALSE /\ gap = FALSE
+  /\ omitted = FALSE /\ sends = 0 /\ resumed = FALSE /\ gap = FALSE /\ unav = FALSE
 
 EchoSet == IF ECHO THEN BOOLEAN ELSE {FALSE}
 
@@ -75,7 +82,7 @@ Complete(c) ==
   /\ \E e \in EchoSet : echo' = [echo EXCEPT ![c] = e]
   /\ cl' = [cl EXCEPT ![c] = "real"] /\ dconv' = [dconv EXCEPT ![c] = "real"]
   /\ UNCHANGED <<grp, term, waitingC, dur, txt, dtxt, phase, pw, didCancel, act,
-                 sent, omitted, sends, resumed, gap>>
+                 sent, omitted, sends, resumed, gap, unav>>
 
 \* user cancel then the next prompt: repair synthesizes every dangling result;
 \* FLIP applies the Rejected-arm effects in memory; writes are queued.
@@ -84,17 +91,24 @@ Cancel ==
   /\ cl' = [c \in Clients |-> IF cl[c] = "wait" THEN "synth" ELSE cl[c]]
   /\ txt' \in (IF NOTEXT THEN BOOLEAN ELSE {TRUE})
   /\ didCancel' = TRUE /\ phase' = "cancelled"
-  /\ IF FLIP
+  /\ \E sel \in (IF INACT THEN BOOLEAN ELSE {TRUE}) :
+     IF FLIP /\ (sel \/ SWITCHW)
        THEN /\ grp' = "abandoned" /\ term' = "cancelled" /\ waitingC' = {}
             /\ pw' = IF ORDER = "h" THEN <<"h", "k", "u">> ELSE <<"k", "h", "u">>
        ELSE /\ UNCHANGED <<grp, term, waitingC>> /\ pw' = <<"h", "u">>
-  /\ UNCHANGED <<echo, dconv, dur, dtxt, act, sent, omitted, sends, resumed, gap>>
+  /\ UNCHANGED <<echo, dconv, dur, dtxt, act, sent, omitted, sends, resumed, gap, unav>>
 
 Write ==
   /\ pw # << >>
-  /\ CASE Head(pw) = "h" -> dconv' = cl /\ UNCHANGED <<dur, dtxt>>
-       [] Head(pw) = "k" -> dur' = [g |-> grp, t |-> term, w |-> waitingC] /\ UNCHANGED <<dconv, dtxt>>
-       [] Head(pw) = "u" -> dtxt' = txt /\ UNCHANGED <<dconv, dur>>
+  \* KFAIL: the checkpoint write fails; memory stays flipped but settle_native_cancel_ack
+  \* sets native.unavailable (in-memory only), so Selected sends in this process refuse
+  \* (ReadNativeHistory -> Err, actor/mod.rs:532-533) until restart.
+  /\ CASE Head(pw) = "h" -> dconv' = cl /\ UNCHANGED <<dur, dtxt, unav>>
+       [] Head(pw) = "k" -> /\ \E ok \in (IF KFAIL THEN BOOLEAN ELSE {TRUE}) :
+                                 /\ dur' = IF ok THEN [g |-> grp, t |-> term, w |-> waitingC] ELSE dur
+                                 /\ unav' = (unav \/ ~ok)
+                            /\ UNCHANGED <<dconv, dtxt>>
+       [] Head(pw) = "u" -> dtxt' = txt /\ UNCHANGED <<dconv, dur, unav>>
   /\ pw' = Tail(pw)
   /\ UNCHANGED <<cl, echo, grp, term, waitingC, txt, phase, didCancel, act, sent,
                  omitted, sends, resumed, gap>>
@@ -106,7 +120,7 @@ Late(c) ==
   /\ cl' = [cl EXCEPT ![c] = "real"] /\ dconv' = [dconv EXCEPT ![c] = "real"]
   /\ \E e \in EchoSet : echo' = [echo EXCEPT ![c] = e]
   /\ UNCHANGED <<grp, term, waitingC, dur, txt, dtxt, phase, pw, didCancel, act,
-                 sent, omitted, sends, resumed, gap>>
+                 sent, omitted, sends, resumed, gap, unav>>
 
 \* process death at any point, then reload from the store
 Crash ==
@@ -122,7 +136,7 @@ Crash ==
      /\ didCancel' = (didCancel \/ rep # {})
      /\ gap' = (dur.g = "live" /\ \E c \in Clients : dconv[c] = "synth")
   /\ txt' \in (IF NOTEXT THEN {dtxt, TRUE} ELSE {TRUE})
-  /\ phase' = "reloaded" /\ pw' = << >> /\ resumed' = TRUE /\ act' = "none"
+  /\ phase' = "reloaded" /\ pw' = << >> /\ resumed' = TRUE /\ act' = "none" /\ unav' = FALSE
   /\ UNCHANGED <<echo, dconv, dtxt, sent, omitted, sends>>
 
 Answered == {c \in Clients : cl[c] # "wait"}
@@ -150,14 +164,14 @@ Send ==
   /\ sends < MaxSends /\ pw = << >>
   /\ \/ phase \in {"cancelled", "reloaded"}
      \/ phase = "turn" /\ Answered = Clients     \* normal continuation, no cancel
-  /\ act' = Decide
-  /\ sent' = IF Decide \in {"cont", "omit"}
+  /\ act' = IF unav THEN "unav" ELSE Decide
+  /\ sent' = IF ~unav /\ Decide \in {"cont", "omit"}
                THEN [c \in Clients |-> IF cl[c] = "wait" THEN "none" ELSE cl[c]]
                ELSE [c \in Clients |-> "none"]
-  /\ omitted' = (omitted \/ Decide = "omit")
+  /\ omitted' = (omitted \/ (~unav /\ Decide = "omit"))
   /\ phase' = "sent" /\ sends' = sends + 1
   /\ UNCHANGED <<cl, echo, dconv, grp, term, waitingC, dur, txt, dtxt, pw, didCancel,
-                 resumed, gap>>
+                 resumed, gap, unav>>
 
 Next == \/ \E c \in Clients : Complete(c) \/ Late(c)
         \/ Cancel \/ Write \/ Send \/ Crash
@@ -194,4 +208,5 @@ W_NoMixed    == ~(didCancel /\ \E c \in Clients : cl[c] = "real" /\ act = "omit"
 W_NoLate     == ~(sent # [c \in Clients |-> "none"] /\ \E c \in Clients : sent[c] = "synth" /\ cl[c] = "real")
 W_NoReloadSend == ~(resumed /\ act # "none")
 W_NoGap      == ~gap
+W_NoUnav     == act # "unav"   \* E: in-process fail-closed after a failed cancel write
 =============================================================================

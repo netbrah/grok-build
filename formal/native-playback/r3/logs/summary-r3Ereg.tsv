@@ -1,0 +1,16 @@
+AC_allk_rep_opt3__CancelNotStuck	P	737	423	10	trace=0	fin=1
+AC_allk_rep_opt3__MarkerConsistent	P	737	423	10	trace=0	fin=1
+AC_allk_rep_opt3__MixedNotStuck	P	737	423	10	trace=0	fin=1
+AC_allk_rep_opt3__NoContAfterOmit	P	737	423	10	trace=0	fin=1
+AC_allk_rep_opt3__NoRealAbandoned	P	737	423	10	trace=0	fin=1
+AC_allk_rep_opt3__NoRealDropped	P	737	423	10	trace=0	fin=1
+AC_allk_rep_opt3__NoRewriteAfterSend	V	118	72	4	trace=4	fin=1
+AC_allk_rep_opt3__NoSynthReplay	P	737	423	10	trace=0	fin=1
+AC_allk_rep_opt3__NormalNotRefused	P	737	423	10	trace=0	fin=1
+AC_allk_rep_opt3__ReloadNotStuck	P	737	423	10	trace=0	fin=1
+AC_allk_rep_opt3__W_NoCont	V	52	34	4	trace=4	fin=1
+AC_allk_rep_opt3__W_NoGap	P	737	423	10	trace=0	fin=1
+AC_allk_rep_opt3__W_NoLate	V	118	72	4	trace=4	fin=1
+AC_allk_rep_opt3__W_NoMixed	V	66	44	4	trace=4	fin=1
+AC_allk_rep_opt3__W_NoOmit	V	46	32	3	trace=3	fin=1
+AC_allk_rep_opt3__W_NoReloadSend	V	46	32	3	trace=3	fin=1
