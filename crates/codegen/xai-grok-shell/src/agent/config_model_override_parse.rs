@@ -716,6 +716,7 @@ mod tests {
     fn fully_populated_override() -> ConfigModelOverride {
         ConfigModelOverride {
             supports_search_tool: None,
+            tool_search_variants: Some(serde_json::from_value(serde_json::json!(["regex"])).unwrap()),
             deferred_tools: None,
             use_responses_lite: false,
             multi_agent_v2: None,

@@ -144,6 +144,7 @@ impl SessionActor {
             disable_parallel_tool_use: sampling_config.disable_parallel_tool_use,
             tool_cache_breakpoint: sampling_config.tool_cache_breakpoint,
             supports_search_tool: row_supports_search_tool,
+            tool_search_variants: sampling_config.tool_search_variants.clone(),
             // MGW F1 (apex-ayl.115): the config-selected server-tool
             // surface rides the sampler carrier (F2 carrier precedent).
             server_tools: sampling_config.server_tools.clone(),
@@ -384,6 +385,7 @@ impl SessionActor {
         cfg.supports_search_tool = self
             .models_manager
             .model_supports_search_tool(cfg.model.as_str());
+        cfg.tool_search_variants = self.models_manager.model_tool_search_variants(&cfg.model);
         #[cfg(test)]
         {
             let updated = EFFORT_PAIR_PROBE.with(|probe| probe.borrow_mut().take());
@@ -439,6 +441,7 @@ impl SessionActor {
                         reasoning_effort: Some(cfg.reasoning_effort),
                         ultra_wire_effort: Some(cfg.ultra_wire_effort),
                         supports_search_tool: Some(cfg.supports_search_tool),
+                        tool_search_variants: Some(cfg.tool_search_variants),
                         ..Default::default()
                     },
                 )

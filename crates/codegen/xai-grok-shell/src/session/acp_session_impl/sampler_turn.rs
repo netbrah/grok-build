@@ -1223,6 +1223,7 @@ impl SessionActor {
                     // is not a catalog row (the un-admitted route), and it stays a derivation rather
                     // than a literal if a row is ever keyed on an empty model.
                     supports_search_tool: self.models_manager.model_supports_search_tool(""),
+                    tool_search_variants: None,
                     server_tools: None,
                     mcp_servers: None,
                     mcp_toolset_server: None,
@@ -1463,6 +1464,7 @@ impl SessionActor {
             stop_sequences: cfg.stop_sequences.clone(),
             disable_parallel_tool_use: cfg.disable_parallel_tool_use,
             tool_cache_breakpoint: cfg.tool_cache_breakpoint,
+            tool_search_variants: cfg.tool_search_variants.clone(),
             server_tools: None,
             mcp_servers: None,
             mcp_toolset_server: None,

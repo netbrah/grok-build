@@ -63,7 +63,7 @@ fn selftest_happy_path_passes() {
             .required_fields
             .contains(&"context_window".to_string())
     );
-    assert_eq!(report.schema_properties.len(), 56); // + config-only request/window/notice overrides
+    assert_eq!(report.schema_properties.len(), 57); // + native Messages search selection
     assert!(
         report
             .schema_properties
@@ -74,7 +74,11 @@ fn selftest_happy_path_passes() {
             .schema_properties
             .contains(&"temperature".to_string())
     );
-    assert_eq!(report.struct_fields.len(), 28);
+    assert_eq!(report.struct_fields.len(), 29);
+    assert!(report.struct_fields.contains(&"tool_search_variants".to_string()));
+    assert!(report.schema_properties.contains(&"tool_search_variants".to_string()));
+    assert!(!gate::SCHEMA_ONLY_ALLOWED.contains(&"tool_search_variants"));
+    assert!(!report.required_fields.contains(&"tool_search_variants".to_string()));
     assert!(report.struct_fields.contains(&"auth_scheme".to_string()));
     assert!(
         report
@@ -251,7 +255,7 @@ fn selftest_config_only_policy_fields_stay_out_of_bake() {
 fn selftest_struct_field_parser_sanity() {
     let (_schema, lib, _baked) = real_inputs();
     let fields = gate::parse_struct_fields(&lib).expect("parse DefaultModelEntry fields");
-    assert_eq!(fields.len(), 28);
+    assert_eq!(fields.len(), 29);
     assert_eq!(fields[0], "id");
     assert_eq!(fields[1], "model");
     assert_eq!(fields.last().map(String::as_str), Some("extra_headers"));

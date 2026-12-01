@@ -138,6 +138,7 @@ impl SessionActor {
                 hosted_tools: Vec::new(),
                 model: setup.model.clone(),
                 supports_search_tool: setup.binding.config.supports_search_tool,
+                tool_search_variants: setup.binding.config.tool_search_variants.clone(),
                 reasoning_effort: setup.reasoning_effort,
                 ultra_wire_effort: setup.ultra_wire_effort,
                 backend: setup.client.api_backend(),

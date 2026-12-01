@@ -4961,9 +4961,7 @@ mod binding_tests {
                     let tools = compact["tools"].as_array().unwrap();
                     let mcp = tools.iter().find(|tool| tool["name"] == "u5__lookup").unwrap();
                     assert_eq!(mcp["defer_loading"], true);
-                    for variant in ["tool_search_tool_bm25_20251119", "tool_search_tool_regex_20251119"] {
-                        assert!(tools.iter().any(|tool| tool["type"] == variant));
-                    }
+                    assert!(tools.iter().any(|tool| tool["type"] == "tool_search_tool_bm25_20251119"));
                 }
                 if remote {
                     assert_eq!(trace.remote_request.as_ref().unwrap().search_admission, primary.search_admission);
