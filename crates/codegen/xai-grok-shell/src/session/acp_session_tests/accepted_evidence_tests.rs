@@ -1304,7 +1304,8 @@ async fn k2_test_admitted_keep_and_continue_original_matches_ant_bytes() {
             let actor = session.actor.clone();
             let mut salvage = length_salvage::LengthSalvage::new(None);
             let mut sampling = Default::default();
-            let (outcome, actions, finalized) = super::switch_projection::HISTORY_S3_TEST_DOMAIN
+            let (outcome, actions, member_actions, finalized, validated) =
+                super::switch_projection::HISTORY_S3_TEST_DOMAIN
                 .scope(domain.clone(), async {
                     super::switch_projection::HISTORY_S3_TEST_REQUIREMENT
                         .scope(NativeHistoryRequirement::Selected, async {
@@ -1338,7 +1339,7 @@ async fn k2_test_admitted_keep_and_continue_original_matches_ant_bytes() {
                                     ),
                                 ))
                                 .expect("k2 history entry");
-                            let (request, binding) = actor
+                            let (mut request, binding) = actor
                                 .chat_state_handle
                                 .build_request_with_binding(
                                     candidates,
@@ -1364,7 +1365,11 @@ async fn k2_test_admitted_keep_and_continue_original_matches_ant_bytes() {
                             let preparation = request.native_bound_preparation.clone().unwrap();
                             let committed = actor
                                 .chat_state_handle
-                                .commit_native_history_projection(preparation, request, route)
+                                .commit_native_history_projection(
+                                    preparation,
+                                    request.clone(),
+                                    route,
+                                )
                                 .await
                                 .expect("k2 commit");
                             let actions: Vec<String> = committed
@@ -1381,34 +1386,20 @@ async fn k2_test_admitted_keep_and_continue_original_matches_ant_bytes() {
                                 .iter()
                                 .map(|member| format!("{:?}", member.action))
                                 .collect();
-                            assert!(
-                                actions.iter().any(|action| action == "Keep"),
-                                "test-admitted 5.5 discovery is Keep, groups={actions:?} members={member_actions:?}"
-                            );
-                            assert!(
-                                actions.iter().any(|action| action == "ContinueOriginal")
-                                    || member_actions.iter().any(|action| action == "ContinueOriginal"),
-                                "ContinueOriginal is not on this fixture's plan: groups={actions:?} members={member_actions:?}"
-                            );
-                            let final_request = xai_grok_sampling_types::ConversationRequest {
-                                items: committed.send_after.clone(),
-                                model: Some(model.into()),
-                                search_admission: Some(admission),
-                                max_output_tokens: Some(4096),
-                                ..Default::default()
-                            };
+                            request.items = committed.send_after.clone();
                             let client = xai_grok_sampler::SamplingClient::new(
                                 xai_grok_sampler::SamplerConfig {
                                     base_url: binding.config.base_url.clone(),
                                     model: binding.config.model.clone(),
                                     api_backend: xai_grok_sampler::ApiBackend::Messages,
                                     api_key: Some("test-key".into()),
+                                    max_completion_tokens: binding.config.max_completion_tokens,
                                     ..Default::default()
                                 },
                             )
                             .unwrap();
                             let (normalized, encoded) = client
-                                .finalize_conversation_messages(&final_request)
+                                .finalize_conversation_messages(&request)
                                 .expect("k2 finalize");
                             let carrier = xai_grok_sampling_types::conversation::native_search_history::NativeFinalCarrier::capture(
                                 encoded.as_bytes().into(),
@@ -1429,9 +1420,21 @@ async fn k2_test_admitted_keep_and_continue_original_matches_ant_bytes() {
                                     core: committed.core.clone(),
                                 },
                             );
-                            let finalized = match &plan {
-                                Ok(plan) => format!("{plan:?}").contains("finalization: Some("),
-                                Err(error) => panic!("k2 checked_bound: {error:?} actions={actions:?}"),
+                            let (finalized, validated) = match &plan {
+                                Ok(plan) => {
+                                    let ready = validate_native_history_plan(
+                                        plan.context(),
+                                        Some(plan),
+                                        &carrier,
+                                    );
+                                    (
+                                        format!("{plan:?}").contains("finalization: Some("),
+                                        matches!(ready, Ok(NativeHistoryReady::OwningPrimary)),
+                                    )
+                                }
+                                Err(error) => {
+                                    panic!("k2 checked_bound: {error:?} actions={actions:?}")
+                                }
                             };
                             drop(owner);
                             let outcome = actor
@@ -1447,19 +1450,32 @@ async fn k2_test_admitted_keep_and_continue_original_matches_ant_bytes() {
                             actor
                                 .session_turn_active
                                 .store(false, std::sync::atomic::Ordering::SeqCst);
-                            (outcome, actions, finalized)
+                            (outcome, actions, member_actions, finalized, validated)
                         })
                         .await
                 })
                 .await;
             assert!(
-                actions.iter().any(|action| action == "Keep")
-                    && actions.iter().any(|action| action == "ContinueOriginal"),
-                "test-admitted 5.5 plans Keep and ContinueOriginal, actions={actions:?}"
+                !actions.is_empty()
+                    && actions.iter().all(|action| action == "Keep")
+                    && !member_actions.is_empty()
+                    && member_actions.iter().all(|action| action == "Keep"),
+                "every group and member action is Keep, groups={actions:?} members={member_actions:?}"
+            );
+            assert!(
+                !actions.iter().any(|action| action == "ContinueOriginal")
+                    && !member_actions
+                        .iter()
+                        .any(|action| action == "ContinueOriginal"),
+                "this fixture has no ContinueOriginal, groups={actions:?} members={member_actions:?}"
             );
             assert!(
                 finalized,
                 "checked_bound finalization is present for the Keep plan"
+            );
+            assert!(
+                validated,
+                "validate_native_history_plan(plan.context(), Some(&plan), &carrier) is Ok(NativeHistoryReady::OwningPrimary) with a Keep group, groups={actions:?}"
             );
             assert!(
                 outcome.is_ok(),
@@ -1496,7 +1512,7 @@ async fn k2_test_admitted_keep_and_continue_original_matches_ant_bytes() {
             let want: Vec<_> = expected.iter().map(strip_caller).collect();
             assert_eq!(
                 got, want,
-                "Keep discovery and thinking raws stay in arrival order ahead of ContinueOriginal; client tool_use compared without caller: the fork re-encodes it with caller None by design, messages.rs:1308-1314"
+                "Keep discovery and thinking raws stay in arrival order; client tool_use compared without caller: the fork re-encodes it with caller None by design, messages.rs:1308-1314"
             );
             assert_eq!(server.messages_request_count(), 2);
         })
