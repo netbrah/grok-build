@@ -1,0 +1,1502 @@
+--- upstream/26-config-reference.md
++++ 1.0.97/26-config-reference.md
+@@ -19,7 +19,7 @@
+ 1. Compiled defaults.
+ 2. `/etc/grok/managed_config.toml`, then `$GROK_HOME/managed_config.toml` (fleet defaults; console-synced).
+ 3. `$GROK_HOME/config.toml` (your settings; `/settings` writes here). Default `$GROK_HOME` is `~/.grok`.
+-4. Project `.grok/config.toml`: only `[mcp_servers]`, `[plugins]`, `[permission]`, and `[mcp] max_output_bytes`.
++4. Project `.grok/config.toml`: only `[mcp_servers]`, `[plugins]`, `[permission]`, `[env]`, and `[mcp] max_output_bytes`.
+ 5. `GROK_CONFIG` (inline JSON) or `GROK_CONFIG_PATH` (JSON or TOML file). Allowlisted keys only.
+ 6. `$GROK_HOME/requirements.toml`, then `/etc/grok/requirements.toml`, then macOS MDM `ai.x.grok`. Admin layer. Keys marked `pin` in the table cannot be overridden; keys marked `yes` are also valid in this file.
+ 7. `GROK_*` environment variables.
+@@ -29,9 +29,9 @@
+ 
+ ## config.toml
+ 
+-User-level configuration lives in `$GROK_HOME/config.toml` (default `~/.grok/config.toml`; Windows `%USERPROFILE%\.grok\config.toml`). Project-scoped overrides live in `.grok/config.toml` and only contribute `[mcp_servers]`, `[plugins]`, `[permission]`, and `[mcp] max_output_bytes`.
+-
+-**Requirements** marks whether the same key can be set in `requirements.toml`: `pin` cannot be overridden (including env and CLI where the resolver honors the pin); `yes` is accepted in that file; `—` is not read from `requirements.toml`. **Managed** marks whether a fleet `managed_config.toml` value stands (`fleet`) or the user's file wins (`user`).
++User-level configuration lives in `$GROK_HOME/config.toml` (default `~/.grok/config.toml`; Windows `%USERPROFILE%\.grok\config.toml`). Project-scoped overrides live in `.grok/config.toml` and only contribute `[mcp_servers]`, `[plugins]`, `[permission]`, `[env]`, and `[mcp] max_output_bytes`.
++
++**Requirements** marks whether the same key can be set in `requirements.toml`: `pin` cannot be overridden (including env and CLI where the resolver honors the pin); `yes` is accepted in that file; `—` is not read from `requirements.toml`. **Managed** marks whether a fleet `managed_config.toml` value stands (`fleet`), the user's file wins (`user`), or no merge rule applies (`—`): the key is read from one file only, or applied to the file that holds it.
+ 
+ ### `agent`
+ 
+@@ -56,6 +56,7 @@
+ | `auth.auth_provider_label` | `string` | `yes` | `user` | Login button label for an external auth provider. Also GROK_AUTH_PROVIDER_LABEL; also valid as `grok_com_config.auth_provider_label`. |
+ | `auth.auth_token_ttl` | `number` | `yes` | `user` | Token TTL in seconds for providers that return a bare token. Also GROK_AUTH_TOKEN_TTL; also valid as `grok_com_config.auth_token_ttl`. |
+ | `auth.disable_api_key_auth` | `boolean` | `pin` | `user` | Refuse API-key auth so only the deployment IdP can log in. Also GROK_DISABLE_API_KEY_AUTH; also valid as `grok_com_config.disable_api_key_auth`. |
++| `auth.force_cursor_sign_in` | `boolean` | `yes` | `user` | Offer only Cursor's sign-in page, with a fresh login, and no Grok sign-in. Cursor builds only. Under one table name a user's `config.toml` overrides a managed value, and `[grok_com_config]` from any file overrides `[auth]` from any file, so pin it with `[grok_com_config] force_cursor_sign_in = true` in `requirements.toml`. Also valid as `grok_com_config.force_cursor_sign_in`. |
+ | `auth.force_login_team_uuid` | `string / string[]` | `pin` | `user` | Require login to this team UUID, or any of an array; empty array fails closed. Also GROK_FORCE_LOGIN_TEAM_ID; also valid as `grok_com_config.force_login_team_uuid`. |
+ | `auth.grok_ws_origin` | `string` | `yes` | `user` | Websocket origin for grok.com. Also GROK_WS_ORIGIN; also valid as `grok_com_config.grok_ws_origin`. |
+ | `auth.grok_ws_url` | `string` | `yes` | `user` | Relay websocket URL. Also GROK_WS_URL; also valid as `grok_com_config.grok_ws_url`. |
+@@ -82,36 +83,48 @@
+ 
+ ### `auto_mode`
+ 
+-| Key | Type / Values | Requirements | Managed | Details |
+-| --- | --- | --- | --- | --- |
+-| `auto_mode.enabled` | `boolean` | `yes` | `user` | Enable Auto permission mode. |
++Grok ignores `GROK_CONFIG` and `GROK_CONFIG_PATH` for every `auto_mode` key, and `[[campaigns]]` patches for every key but `enabled`; an `[[experiments]]` arm sets the other keys like any key of its file. Only `enabled` has an environment variable, `GROK_AUTO_PERMISSION_MODE`, which outranks every file except a requirements file but never turns Auto mode back on after a campaign or experiment turned it off. Remote settings fill each key nothing else sets. Once remote settings turn Auto mode off, by `enabled = false` or by a campaign, only a later answer with `enabled = true`, or one that serves that campaign's id again with overrides that don't turn it off, lifts it before Grok restarts, the login changes or remote settings are turned off; an answer that leaves either out keeps it off, and a campaign it leaves out keeps only that off. This holds on the daemon route. When a file, remote settings or a campaign turn Auto mode off, the daemon route moves sessions in Auto on this computer to Ask, and a file change to `enabled` applies at the next prompt or session open. On the shell route, the TUI reads Auto mode's inputs again when remote settings send `enabled`, and moves its sessions in Auto to Ask if they turn it off. While a config, managed or requirements file fails to load, the TUI and the daemon route can turn Auto mode off but not back on. On the shell route, a client other than the TUI, such as ACP stdio, reads only the files that load, so it can turn Auto mode on in that time. A requirements file whose `[[version_overrides]]` don't apply, without `fail_closed`, is skipped on both routes, as at startup. On the shell route a change to another key applies to sessions opened after it. On the daemon route with a model endpoint, `classifier_model`, `classify_timeout_ms`, `reasoning_effort` and `prompt_type` apply from the next time Grok's background service starts. With Grok's hosted review, `reasoning_effort` and `classify_timeout_ms` are read at every review.
++
++| Key | Type / Values | Requirements | Managed | Details |
++| --- | --- | --- | --- | --- |
++| `auto_mode.enabled` | `boolean` | `pin` | `user` | Offer Auto permission mode; default `true`. Also `GROK_AUTO_PERMISSION_MODE`. |
++| `auto_mode.classifier_model` | `string` | `pin` | `user` | Model that reviews tool calls in Auto mode, which on the daemon route must be a model the endpoint serves; unset uses each turn's model. |
++| `auto_mode.classify_timeout_ms` | `integer` | `pin` | `user` | Time limit for one review, in milliseconds; default `30000`, clamped to `1000`–`120000`. |
++| `auto_mode.reasoning_effort` | `none` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` | `pin` | `user` | Reasoning effort of the review; unset is `low` on models that support it. |
++| `auto_mode.prompt_type` | `full` / `bare_instructions` / `just_command` | `pin` | `user` | How much guidance the review gets with the conversation: `full` adds the project's `AGENTS.md`, and `just_command` leaves out the instruction to reply in JSON; default `full`. The older `no_user_tool_prefix` reads as `full`. |
++
++A `[[campaigns]]` or `[[experiments]]` patch can turn Auto mode off but never on, and only a requirements layer's own `auto_mode.enabled` overrides it. While `config.toml` or a `managed_config.toml` fails to load, a campaign from any other file or from the server keeps its Auto mode off, but its other keys don't apply, apart from the deny rules listed under [`permission`](#permission). See [`campaigns`](#campaigns) and [`experiments`](#experiments) for when a patch applies.
+ 
+ ### `campaigns`
+ 
+ | Key | Type / Values | Requirements | Managed | Details |
+ | --- | --- | --- | --- | --- |
+-| `campaigns` | `array of tables` | `yes` | `user` | Named campaign patches applied below requirements. The deployment publishes these. |
++| `campaigns` | `array of tables` | `yes` | `user` | Named campaign patches applied below requirements; one can turn `auto_mode.enabled` off but never on, and none can set a looser `ui.permission_mode`. The deployment publishes these. |
+ 
+ ### `cli`
+ 
+ | Key | Type / Values | Requirements | Managed | Details |
+ | --- | --- | --- | --- | --- |
++| `cli.artifact_base` | `string` | `pin` | `fleet` | HTTPS prefix the internal installer reads instead of the public CDN. Honored from managed config and from requirements. User `requirements.toml` counts only while its bytes match the signed envelope; `/etc/grok/requirements.toml` and macOS MDM always count. User `config.toml` and `GROK_CONFIG` cannot set or clear it. When `update_base` is set, the native build reads that prefix instead; a unified channel still reads `artifact_base`. Publish `<artifact_base>/<channel>` as one plain semver, then `<artifact_base>/grok-<version>-<os>-<arch>.zst`. When managed config or requirements selects a unified channel, it reads `<artifact_base>/unified` or `<artifact_base>/unified-alpha`, laid out like `https://x.ai/cli/unified` with each build's `.sha256`. Otherwise no unified update reads the public CDN: the native build stays native, an install Grok switched to a unified channel goes back to the native build, and any other unified install is refused until the organization selects the channel. The unified rollout does not apply. Pair with `installer = "internal"`. |
+ | `cli.auto_update` | `boolean` | `pin` | `user` | Check for CLI updates on launch. Also GROK_DISABLE_AUTOUPDATER to suppress. |
+-| `cli.channel` | `stable / alpha` | `pin` | `user` | Release channel preference. |
++| `cli.channel` | `stable` / `alpha` / `enterprise` / other | `pin` | `user` | Release channel, trimmed and lowercased; blank means stable. Unknown names follow stable version rules. `GROK_UPDATE_CHANNEL` pins the channel over this value, including any `[[experiments]]` arm that sets it, unless a requirements file sets `[cli] channel` directly; while it's set, `grok update` refuses to switch to another channel. Set it to a public channel or a custom channel `cli.channels.<name>` defines; Grok ignores any other value, and `grok inspect` shows a warning. Versions earlier than 1.0.70 ignore `GROK_UPDATE_CHANNEL`. |
++| `cli.channels.<name>` | `{ binary = string, sources = [{ url = string, auth = "anonymous" / "gcloud" }] }` | `yes` | `user` | Defines a custom update channel that installs `binary` from the first of `sources` that answers, selected with `cli.channel` or `GROK_UPDATE_CHANNEL`. |
+ | `cli.grove` | `boolean` or `grove` / `grove-fuse` / `grove-nfs` / `nfs` / `all` / `copy` / `true` / `false` / `1` / `0` / `on` / `off` | `yes` | `user` | Convenience that turns **both** `grok clone` and session / `-w` Grove on when the specific knobs are unset. Also `GROK_GROVE`. `false` / `copy` / `off` means enable-all is off (fall through); it does not force both surfaces off. `[cli] grove_worktree` and `GROK_WORKTREE_TYPE` still win for worktrees; `GROK_CLONE` still wins for clone. Remote `grove_worktree = false` still kills worktrees only. |
+-| `cli.grove_worktree` | `boolean` or `grove` / `grove-fuse` / `grove-nfs` / `nfs` / `copy` / `true` / `false` / `1` / `0` / `on` / `off` | `yes` | `user` | Session / `-w` Grove vs copy. Default copy. Distinct from creation-mode `cli.worktree_type`. Also `GROK_WORKTREE_TYPE`. Layer order: request → env → local → enable-all (`GROK_GROVE` / `[cli] grove`) → remote-true; then kill last: remote `grove_worktree = false` → copy (`remote_kill`). Missing remote settings are not a kill: local/env/request/enable-all still apply. Does not enable `grok clone`. |
++| `cli.grove_worktree` | `boolean` or `grove` / `grove-fuse` / `grove-nfs` / `nfs` / `copy` / `true` / `false` / `1` / `0` / `on` / `off` | `yes` | `user` | Session / `-w` Grove vs copy. Default copy, or Grove when the worktree's source is already inside a Grove mount (a `grok clone` checkout or a Grove worktree). Distinct from creation-mode `cli.worktree_type`. Also `GROK_WORKTREE_TYPE`. Layer order: request → env → local → enable-all (`GROK_GROVE` / `[cli] grove`) → remote-true → Grove source (`source`); then kill last: remote `grove_worktree = false` → copy (`remote_kill`). Missing remote settings are not a kill: local/env/request/enable-all/source still apply. Set `false` or `GROK_WORKTREE_TYPE=copy` to keep copy for a Grove source. Does not enable `grok clone`. |
+ | `cli.installer` | `string` | `—` | `user` | Which installer last set up this CLI, used to pick the update path. |
+-| `cli.maximum_version` | `string` | `pin` | `user` | Highest CLI version that still runs without a hard block. Also GROK_MAXIMUM_VERSION. |
+-| `cli.minimum_version` | `string` | `pin` | `user` | Lowest CLI version that still runs without a hard block. Also GROK_MINIMUM_VERSION. |
++| `cli.maximum_version` | `string` | `pin` | `user` | Highest version the updater or a channel switch installs. Also GROK_MAXIMUM_VERSION. |
++| `cli.minimum_version` | `string` | `pin` | `user` | Lowest version the updater or a channel switch lands on. Also GROK_MINIMUM_VERSION. |
+ | `cli.npm_registry` | `string` | `yes` | `user` | npm registry used by the auto-updater. |
+ | `cli.nfs_worktree` | same as `cli.grove_worktree` | `yes` | `user` | Read alias of `cli.grove_worktree`. |
+-| `cli.required_maximum_version` | `string` | `pin` | `user` | Hard maximum CLI version. Also GROK_REQUIRED_MAXIMUM_VERSION. |
+-| `cli.required_minimum_version` | `string` | `pin` | `user` | Hard minimum CLI version. Also GROK_REQUIRED_MINIMUM_VERSION. |
++| `cli.required_maximum_version` | `string` | `pin` | `user` | Hard maximum CLI version: Grok refuses to start above it, and no update or channel switch installs above it. Also GROK_REQUIRED_MAXIMUM_VERSION. |
++| `cli.required_minimum_version` | `string` | `pin` | `user` | Hard minimum CLI version: Grok refuses to start below it, and no update or channel switch lands below it. Also GROK_REQUIRED_MINIMUM_VERSION. |
+ | `cli.session_picker_grouped` | `boolean` | `yes` | `user` | Group sessions by repo in the picker and CLI listings. |
+-| `cli.session_registry` | `boolean` | `yes` | `user` | Participate in the cross-process session registry. |
++| `cli.session_registry` | `boolean` | `pin` | `user` | Participate in the cross-process session registry. A requirements pin outranks `GROK_SESSION_REGISTRY`. |
+ | `cli.show_tips` | `boolean` | `pin` | `user` | Startup tips. |
+-| `cli.use_leader` | `boolean` | `pin` | `user` | Use the leader process for config reload and MCP watches. |
++| `cli.use_leader` | `boolean` | `pin` | `user` | Use the leader process for config reload and MCP watches. On the daemon route `true` asks for nothing without `--leader`, and `false` keeps a window off the daemon that `features.shared_daemon` shares. |
+ | `cli.worktree_type` | `string` | `yes` | `user` | Creation-mode when set to `linked`, `standalone`, or `git`. The spellings `grove`, `grove-fuse`, `grove-nfs`, `nfs`, and `copy` also feed the session / `-w` Grove gate (same as `cli.grove_worktree`); they are not creation-mode values. |
++
++Every version setting compares the version `grok --version` prints first, the one Grok shows: the four `cli.*_version` bounds, `experiments.minimum_version` and `maximum_version`, and `[[version_overrides]]` ranges. An update or channel switch compares the version it would install; on a custom or unified channel it also refuses a download whose `grok --version` prints another first.
+ 
+ ### `compat`
+ 
+@@ -127,15 +140,29 @@
+ | `compat.cursor.agents` | `boolean` | `yes` | `user` | Scan agent definitions from Cursor compat sources. Also GROK_CURSOR_AGENTS_ENABLED. |
+ | `compat.cursor.hooks` | `boolean` | `yes` | `user` | Scan Cursor hooks. Also GROK_CURSOR_HOOKS_ENABLED. |
+ | `compat.cursor.mcps` | `boolean` | `yes` | `user` | Scan Cursor mcp.json. Also GROK_CURSOR_MCPS_ENABLED. |
+-| `compat.cursor.rules` | `boolean` | `yes` | `user` | Scan `.cursor/rules/`. Also GROK_CURSOR_RULES_ENABLED. |
++| `compat.cursor.rules` | `boolean` | `yes` | `user` | Scan `.cursor/rules/` and load `.cursorrules` at the repo root. Also GROK_CURSOR_RULES_ENABLED. |
+ | `compat.cursor.skills` | `boolean` | `yes` | `user` | Scan Cursor skills directories. Also GROK_CURSOR_SKILLS_ENABLED. |
+ 
++### `cursor_worker`
++
++Registers the leader as a Cursor private worker so Cursor Cloud Agents can run against this machine; requires a build with Cursor worker support. A successful start also opens a clone-pool door for git URLs that are not in `worker_dirs`. `[worker]` is an alias for this table. When one file sets both, the `[worker]` keys win.
++
++| Key | Type / Values | Requirements | Managed | Details |
++| --- | --- | --- | --- | --- |
++| `cursor_worker.auto_start` | `boolean` | `yes` | `user` | Rust-engine setting for the in-leader door. Register this leader as a Cursor private worker at startup; default `false`. The TypeScript `grok worker` does not read it. |
++| `cursor_worker.name` | `string` | `yes` | `user` | Rust-engine setting. Worker display name shown in Cursor for the in-leader door and for Rust `grok worker start`; default is the machine hostname. The TypeScript worker does not read this key. |
++| `cursor_worker.worker_dirs` | `string[]` | `yes` | `user` | Rust-engine setting. Absolute paths of the repository directories offered to Cursor Cloud Agents by the in-leader door and by Rust `grok worker start`; the first is the registered working directory. The TypeScript worker does not read this key. |
++| `cursor_worker.max_agents` | `integer` | `yes` | `user` | Rust-engine setting. Maximum concurrently claimed Cloud Agents per door (an idle claim frees its slot), beyond which a new agent fails rather than queues; unset means no cap. The TypeScript worker does not read this key. |
++| `cursor_worker.any_repo` | `boolean` | `yes` | `user` | Rust-engine setting. Also register the any-repo door, which clones whatever repository a Cloud Agent brings. Opt-in, default off. The TypeScript worker does not read this key. |
++| `cursor_worker.hub_url` | `string` | `yes` | `user` | Rust-engine setting for the in-leader door. Base URL of the hub used to obtain the Cursor session; default is derived from the leader's hub URL. |
++| `cursor_worker.rewrite_shell_output` | `boolean` | `yes` | `user` | Rust-engine setting for the in-leader door. Rewrite worktree and snapshot paths in shell output back to the registered directory; default `true`. |
++| `cursor_worker.engine` | `"rust"`, `"typescript"` | `yes` | `user` | Which worker `grok worker` runs. Default `"typescript"` on an agent-host build: Cursor's own worker, with every argument after `grok worker` passed through. A build that packs no Cursor worker falls back to `"rust"`. That CLI is `start`, `controller`, `debug` and `self-test`, the same commands as `agent worker`. It has no `status` or `stop`; end a TypeScript worker by signalling the `grok worker start` process. `"rust"` selects the in-leader door, which still has `status` and `stop`. |
++
+ ### `dashboard`
+ 
+ | Key | Type / Values | Requirements | Managed | Details |
+ | --- | --- | --- | --- | --- |
+ | `dashboard.enabled` | `boolean` | `yes` | `user` | Show the agent dashboard. |
+-| `dashboard.grouping` | `state / directory` | `yes` | `user` | How dashboard rows group. |
+ 
+ ### `default_auto_mode`
+ 
+@@ -148,6 +175,7 @@
+ | Key | Type / Values | Requirements | Managed | Details |
+ | --- | --- | --- | --- | --- |
+ | `diagnostics.crash_handler` | `boolean` | `yes` | `user` | Write a panic report under `$GROK_HOME/crash/`. Also GROK_CRASH_HANDLER. |
++| `diagnostics.error_reporting` | `boolean` | `pin` | `user` | Send crash reports; unset follows telemetry, and builds that send usage metrics send them by default. Also `GROK_ERROR_REPORTING`, and any non-empty `DISABLE_ERROR_REPORTING` turns them off. Builds without usage metrics read the pin only from the user `requirements.toml`. |
+ 
+ ### `disable_web_search`
+ 
+@@ -179,52 +207,138 @@
+ | --- | --- | --- | --- | --- |
+ | `endpoints.cli_chat_proxy_base_url` | `string` | `pin` | `user` | Session-service API base URL. |
+ | `endpoints.deployment_key` | `string` | `pin` | `user` | Management key for enterprise deployments. Also GROK_DEPLOYMENT_KEY. |
+-| `endpoints.feedback_base_url` | `string` | `yes` | `user` | Where feedback submissions go. Also GROK_FEEDBACK_BASE_URL. |
++| `endpoints.feedback_base_url` | `string` | `pin` | `user` | Where feedback submissions go. Also GROK_FEEDBACK_BASE_URL. |
+ | `endpoints.managed_config_url` | `string` | `yes` | `user` | Override managed config endpoint. Also GROK_MANAGED_CONFIG_URL. |
+ | `endpoints.models_base_url` | `string` | `pin` | `user` | Custom inference base URL. With `auth_provider_command` set, `{models_base_url}/models` decides which models are offered. Also GROK_MODELS_BASE_URL. |
+ | `endpoints.models_list_url` | `string` | `pin` | `user` | Override model-list URL. With `auth_provider_command` set, this list decides which models are offered. Also GROK_MODELS_LIST_URL. Alias `models_endpoint`. |
+-| `endpoints.trace_upload_bucket` | `string` | `yes` | `user` | Direct gs:// or s3:// bucket for traces; bypasses the proxy. Also GROK_TRACE_UPLOAD_BUCKET. |
+-| `endpoints.trace_upload_credentials` | `string` | `yes` | `user` | Inline GCS service-account JSON or AWS credentials for that bucket; wins over `trace_upload_credentials_file` and has no environment variable. |
+-| `endpoints.trace_upload_credentials_file` | `string (path)` | `yes` | `user` | Path to a GCS service-account JSON or AWS credentials file for that bucket. Also GROK_TRACE_UPLOAD_CREDENTIALS_FILE. |
+-| `endpoints.trace_upload_endpoint_url` | `string` | `yes` | `user` | Custom S3-compatible endpoint for s3:// bucket uploads. Also GROK_TRACE_UPLOAD_ENDPOINT_URL. |
+-| `endpoints.trace_upload_region` | `string` | `yes` | `user` | AWS region for s3:// bucket uploads; default us-east-1. Also GROK_TRACE_UPLOAD_REGION. |
++| `endpoints.trace_upload_bucket` | `string` | `pin` | `user` | Direct gs:// or s3:// bucket for traces; bypasses the proxy. A path after the bucket is the object-key prefix for every upload: `s3://example-traces/team-a` writes `team-a/<session>/turn_<n>/...`. Whitespace and `/` around the path are trimmed. Also GROK_TRACE_UPLOAD_BUCKET. For a gs:// bucket, GROK_TELEMETRY_GCS_BUCKET still replaces the bucket URL, even over a pin. Its path is then the prefix. |
++| `endpoints.trace_upload_credentials` | `string` | `pin` | `user` | Inline GCS service-account JSON or AWS credentials for that bucket; wins over `trace_upload_credentials_file` and has no environment variable. |
++| `endpoints.trace_upload_credentials_file` | `string (path)` | `pin` | `user` | Path to a GCS service-account JSON or AWS credentials file for that bucket. Also GROK_TRACE_UPLOAD_CREDENTIALS_FILE. |
++| `endpoints.trace_upload_endpoint_url` | `string` | `pin` | `user` | Custom S3-compatible endpoint for s3:// bucket uploads. Also GROK_TRACE_UPLOAD_ENDPOINT_URL. |
++| `endpoints.trace_upload_region` | `string` | `pin` | `user` | AWS region for s3:// bucket uploads; default us-east-1. Also GROK_TRACE_UPLOAD_REGION. |
+ | `endpoints.trace_upload_url` | `string` | `pin` | `user` | Proxy destination for traces when no direct bucket is set. Also GROK_TRACE_UPLOAD_URL. |
++| `endpoints.web_base_url` | `string` | `pin` | `user` | Grok web app for connectors: the `/mcps` link, the Managed section label, and the hosted sign-in message; default `https://grok.com`. Must be an http or https URL, or the default is used. Web-app clients read GROK_CODE_WEB_URL instead; `/usage` and billing links stay on grok.com. Also GROK_WEB_BASE_URL. |
+ | `endpoints.xai_api_base_url` | `string` | `pin` | `user` | Public xAI API base. Also GROK_XAI_API_BASE_URL. |
+ 
++### `env`
++
++| Key | Type / Values | Requirements | Managed | Details |
++| --- | --- | --- | --- | --- |
++| `env.<name>` | `string` | `—` | `—` | Sets a variable in every shell command, over the same name in Claude `env` (which `/import-claude` copies here) and `[shell_environment_policy] set`, and under a project's `.envrc`. The value is used as written, a number or boolean as its text: `$VAR` is not expanded. Project files may set this when the folder is trusted, over yours. |
++
++### `experiments`
++
++| Key | Type / Values | Requirements | Managed | Details |
++| --- | --- | --- | --- | --- |
++| `experiments` | `array of tables` | `yes` | `—` | Per-machine patches applied to the file that holds them before the files merge; see the notes below this table. The account's remote `experiments` list decides which of these entries apply. |
++| `experiments.id` | `string` | `yes` | `—` | Experiment name, `[a-z0-9._-]` and at most 64 characters, unique within the file. |
++| `experiments.percent` | `integer 0-100` | `yes` | `—` | Share of machines in each arm, default 0 and at most `100 / number of arms`. |
++| `experiments.include` | `array of strings` | `yes` | `—` | Usernames, login email addresses, or agent IDs to place in the arm unless they're excluded or outside the version range. Up to 1,000 entries; matching ignores case. |
++| `experiments.exclude` | `array of strings` | `yes` | `—` | Usernames, login email addresses, or agent IDs to keep out of every arm. `grok inspect` shows such a machine as `excluded (excluded_by_email)`, `excluded_by_username` or `excluded_by_agent_id`, and its `experiment_assigned` telemetry carries `outcome = excluded` with that reason and no arm. Up to 1,000 entries; matching ignores case. |
++| `experiments.dismissible` | `boolean` | `yes` | `—` | Lets a user leave the experiment (a managed or user config entry whose arm sets `cli.channel` can be left without it, unless another file's `dismissible` entry with the same id sets `models.default`); requires `minimum_version`, an arm that sets `models.default` or `cli.channel`, and no arm that sets the other. Default false. |
++| `experiments.minimum_version` | `string (semver)` | `yes` | `—` | Lowest CLI version the entry applies to, inclusive. |
++| `experiments.maximum_version` | `string (semver)` | `yes` | `—` | Highest CLI version the entry applies to, inclusive. Not allowed when an arm sets `cli.channel`. |
++| `experiments.arms` | `table of tables` | `yes` | `—` | Named arms, each with its own settings and optional `include`, taking equal slots in name order. |
++
++How an `[[experiments]]` entry assigns this machine:
++
++- A machine in an arm gets the arm's settings as part of the file that holds the entry, except `auto_mode.enabled`, which an arm can turn off but never on (see [`auto_mode`](#auto_mode)). A machine not in an arm keeps the file's values, and `grok inspect` and telemetry name it by its outcome: `control`, `excluded`, `dismissed` or `disabled`. These four are reserved arm names. An entry without `arms` has one arm named `treatment`, and the entry's remaining keys are its settings. With `arms`, `include` is set on each arm.
++- The rules apply in order: a CLI version outside `minimum_version..=maximum_version` is control, then a machine with no agent id, then `exclude`, then the user's dismissal of an entry they may leave, then `include`, then the bucket.
++- A user leaves a `dismissible` experiment whose arms set `models.default` by picking a default model in grok, and one whose arms set `cli.channel` with `grok update --stable`, `--alpha`, `--enterprise` or `--channel`. A `cli.channel` arm in `managed_config.toml` or `config.toml` can be left that way without `dismissible`, a requirements entry needs it, and an id whose leavable entries across files set both settings can't be left at all. A choice leaves nothing when a requirement would then set another value, and fails when the dismissal can't be saved. A default-model pick logs the reason only when grok runs with `--debug`; `grok update` logs it under `RUST_LOG=xai_grok_update=debug`. The dismissal is per experiment id and kept in `$GROK_HOME/experiments_state.json`; `grok inspect` reports `dismissed`. While that file can't be read or parsed, the machine stays out of every experiment the user may leave, reported as `dismissed (dismissals_unreadable)`. A choice that would leave one fails until the file is fixed. Deleting the file rejoins every experiment the user left. Builds older than dismissals apply the arm regardless, so set `minimum_version` to a release that has them. Leaving drops the entry's whole arm, so a dismissible entry is not a way to enforce a setting, and an id whose dismissible entries across any files set both `models.default` and `cli.channel` can't be left. Clearing the default model leaves nothing.
++- The bucket is the first eight bytes of `sha256("<id>/<agent id>")`, read as a big-endian integer, modulo 10,000, and is stable across launches. The agent id is `GROK_AGENT_ID` or the id cached in `$GROK_HOME/agent_id`. A machine's first launch is control until that cache exists. The username `include` and `exclude` match is `$USER`, then `$LOGNAME`, then `$USERNAME`. An entry also matches the email address of any login in `$GROK_HOME/auth.json` (or the file `GROK_AUTH_PATH` names) or in `GROK_AUTH`, so an entry can be a username, an agent ID, or a login email address; matching ignores case. Versions earlier than 1.0.70 don't match email addresses, so also list the person's username or agent ID, or set `minimum_version` to 1.0.70 or later.
++- Raising `percent` adds machines to an arm and never moves one between arms. Changing `id`, or adding, removing, or renaming an arm, reassigns every machine.
++- When two files reuse an `id`, both patches apply and `grok inspect` reports the operator's file's assignment over the user's, then the file that wins the merge.
++- `fail_closed` in `requirements.toml` is read from the file before any patch and cannot be ramped.
++- Both agent id sources are under the user's control. A user can pick which arm applies, never what it sets. In a requirements file every arm must be acceptable policy on its own.
++- To turn every entry in every file off, set `GROK_DISABLE_EXPERIMENTS=1`, or write `[experiments] enabled = false` in place of an entry list in any configuration file: `config.toml`, either `managed_config.toml`, a requirements file or the MDM payload. Any `enabled = false` turns experiments off; `enabled = true` doesn't override it. Each entry is then `disabled (kill_switch)`, or `disabled (env_opt_out)` under the variable, in `grok inspect` and applies nothing. Experiments you've left stay left when you turn experiments back on. Versions earlier than 1.0.70 ignore both.
++- The server defines experiments with the `experiments` key of the `/v1/settings` response: a JSON array of `[[experiments]]` entries with the schema above. Without the key, the files decide. With it, only its entries run and every entry in a file is `disabled (remote_opt_out)`, so an empty list turns every experiment off. A value that isn't an array turns every experiment off, with a warning, and a `null` field is dropped. A local switch outranks the list. Every settings fetch records the list in `$GROK_HOME/experiments_remote.json`, and the latest fetch wins. Every grok process reads that file once, when it first loads config, so a change takes effect at the next launch. The recorded list applies only while `remote_fetch` is on and the account it was fetched for is signed in; otherwise the files decide, as without the key. An unreadable file turns every experiment off. The entries apply below every file, so any file that sets a key wins over their arms, and only in the effective config campaigns reach: the updater's channel sources, `[cli] update_base` and the launch permission mode never read them. Their arms can set only what a campaign patch can, less the tables read one file at a time: `auth`, `grok_com_config`, `cli.channel`, `[permission]`, `[features]` and `[ui]` are dropped, and `auto_mode.enabled` can only be turned off. While a configuration file fails to load they are off, as campaigns are, but an arm's Auto mode off still holds. A `dismissible` entry is invalid there and skipped with a warning; the value a user picks is saved to `config.toml`, which wins over their arms anyway.
++- The first 32 entries of a file apply and the rest are ignored with a warning. An entry holds at most 10 arms. An invalid entry is skipped and logged by index and field; the rest of the file still applies.
++- `grok inspect` lists the assignments. The id of each assignment and its arm, or the outcome of a machine in no arm, are sent on every product event while telemetry is enabled. The `x-grok-experiments` header on requests to the session service carries each id with its arm, `control` for a machine in no arm, whatever the telemetry mode.
++
++```toml
++# requirements.toml: 10% of the fleet runs the alpha channel; two machines never do
++[[experiments]]
++id = "alpha-channel-2026-10"
++percent = 10
++exclude = ["build-server", "ci-runner"]
++
++[experiments.cli]
++channel = "alpha"
++```
++
++A machine in the arm has `cli.channel` pinned to `alpha`; every other machine keeps the file's value. Raise `percent` to widen the rollout, add a username or agent id to `include` to force one machine in, and delete the entry to roll back. `grok inspect` shows `alpha-channel-2026-10: treatment (bucket 731)` on a machine in the arm and `alpha-channel-2026-10: control (bucket 4301)` on one that is not.
++
++An arm that sets `cli.channel` is a temporary override of the user's own `config.toml` channel, whichever file carries the entry: it saves nothing, and `grok inspect` reports `Update channel: <name> (from an experiment arm)`. An explicit `grok update --stable`, `--alpha`, `--enterprise` or `--channel` leaves the experiment when the user may leave it, which records the dismissal in `experiments_state.json`: a `managed_config.toml` or `config.toml` channel arm, or a requirements arm when the entry is `dismissible`. An entry the user may leave sets one of `cli.channel` and `models.default`, not both; the loader rejects one that sets both, and an id whose entries across files set both can't be left. A requirements arm the user can't leave refuses the choice and tells the user to contact their administrator; the opt-outs are its `exclude` list and `GROK_DISABLE_EXPERIMENTS`. `grok update` names neither the experiment nor `experiments_state.json`; `RUST_LOG=xai_grok_update=debug` logs the experiment a choice leaves or is refused by, and the file and the cause when a dismissal can't be saved. When that arm sets a built-in unified channel (`unified`, `unified-alpha`, `unified-stable`), it follows the release line `config.toml` names while it applies: `alpha` selects `unified-alpha` and `stable` selects `unified` (under `[cli] artifact_base`, only one the organization picks). There `grok update --alpha` and `--stable` save the line instead of being refused, so later updates stay on its unified channel, and the line is the native build's again once the arm stops applying. Before 1.0.71 a channel in `config.toml` kept a machine out of a `managed_config.toml` ramp on its own. An entry without a `minimum_version` of 1.0.71 or later was written under that rule, so the first `grok update` that installs records the dismissal of every such ramp for a machine whose `config.toml` sets another channel, or installs nothing when it can't record them; a resolved switch spares the ramps to the channel its record names, or every ramp when it names none, unless the user's own channel at the switch was another one; a channel set since does not count; a public build whose config doesn't load records nothing and updates as before; `--check` reports the same; an entry with `minimum_version = "1.0.71"` or later overrides the user's channel as described above. When the arm stops applying, because the entry is gone, `percent` is lowered or the machine is excluded, the next update returns the install to the user's own channel. `GROK_UPDATE_CHANNEL` outranks the arm, and a `[cli] channel` the highest requirements file sets itself outranks both; a channel arm in a higher requirements file sets that pin aside. Use the pin only for a hard mandate. Other settings an arm patches, `models.default` included, are left only through a `dismissible` entry, in any file.
++
+ ### `features`
+ 
+ | Key | Type / Values | Requirements | Managed | Details |
+ | --- | --- | --- | --- | --- |
+-| `features.active_agent_messages` | `boolean` | `pin` | `user` | Enable or disable `active_agent_messages`. Default false. Also `GROK_ACTIVE_AGENT_MESSAGES`. |
++| `features.active_agent_messages` | `boolean` | `pin` | `user` | On the shell route, the agent can send follow-ups to its own active subagents (`send_subagent_message`). On the daemon route, when Grok's background service offers it, agents get `SendToAgent` across the session tree, so a subagent can also message the root session; Grok warns when the service does not offer it. There, the view of a subagent the root session spawned live also has a composer for messaging it, which a reconnect or a reload keeps; a view first built from a replay, as after a resume, has none (see [Subagents](16-subagents.md#fullscreen-framed-view-the-child-transcript)). Default false. Also `GROK_ACTIVE_AGENT_MESSAGES`. |
++| `features.ask_answer_rows` | `boolean` | `pin` | `user` | Draw your answers to the agent's questions as your own rows; off keeps the `Ask` tool row. Default false. Also `GROK_ASK_ANSWER_ROWS`. |
++| `features.ask_local_reads` | `boolean` | `pin` | `user` | Daemon route only: in Ask mode, run local read-only tools such as `stat`, `find` and `du` with no card, as [Read-Only Shell Commands](22-permissions-and-safety.md#read-only-shell-commands) describes. Off, they ask as other commands do. Default true. Also `GROK_ASK_LOCAL_READS`. When it's turned off remotely, neither this key nor the variable turns it back on; a requirements pin does. Read when Grok's background service starts, so a change applies after a restart; the service that every window shares reads it without a window's own environment or `GROK_CONFIG` overlay, and `grok leader kill` restarts it. A window that joins a running service answers its cards with the value that window launched with. |
+ | `features.ask_user_question` | `boolean` | `pin` | `user` | Enable or disable `ask_user_question`. Default true. Also `GROK_ASK_USER_QUESTION`. |
++| `features.auto_review_protected_paths` | `boolean` | `pin` | `user` | In Auto mode, on the shell route and the daemon route, a shell write to a protected path that may be reviewed goes to the review with its kind instead of always showing its card; [Permissions and Safety](22-permissions-and-safety.md) says which paths may be reviewed and which always keep their card. Off, every protected write shows its card. Default false. Also `GROK_AUTO_REVIEW_PROTECTED_PATHS`. When it's turned off remotely, neither this key nor the variable turns it back on; a requirements pin does. Read when Auto mode starts in a session on the shell route. On the daemon route, Grok's hosted review reads it as it reviews, so a change applies from the next turn; a model endpoint's daemon reads it when Grok starts it and keeps it until it next starts. For that daemon, a remote `false` stays until an answer sets it `true`, Grok restarts, the login changes or remote settings are turned off. |
++| `features.auto_title_border` | `boolean` | `pin` | `user` | Daemon route only: show the session's generated title on the prompt's top border; a `/rename` title replaces it until `/rename --auto` (see [Session titles](17-sessions.md#session-titles)). Off, that border names a session only after a `/rename`. Default false. Also `GROK_AUTO_TITLE_BORDER`. |
+ | `features.auto_wake` | `boolean` | `pin` | `user` | Enable or disable `auto_wake`. Default true. Also `GROK_AUTO_WAKE`. |
+ | `features.backend_tools` | `boolean` | `pin` | `user` | Enable or disable `backend_tools`. Default true. Also `GROK_BACKEND_SEARCH`. |
+ | `features.campaigns` | `boolean` | `yes` | `user` | Enable remote campaign patches. `GROK_CAMPAIGNS=0` still disables even when requirements set this true. |
+ | `features.cancel_rewind` | `boolean` | `pin` | `user` | Enable or disable `cancel_rewind`. Default true. Also `GROK_CANCEL_REWIND`. |
++| `features.cloud_agents` | `boolean` | `pin` | `user` | Cloud agents and cloud workspaces; off, or while a file that could turn them off exists but does not load (a `requirements.toml` in `$GROK_HOME` or `/etc/grok`, or a `config.toml` or `managed_config.toml` there unless a pin or the variable decides), every command or shortcut that sends this checkout or a session to one, or runs cloud agents on this machine, refuses. Default true. Also `GROK_CLOUD_AGENTS`. |
+ | `features.codebase_indexing` | `boolean / string[]` | `pin` | `user` | Codebase graph indexing; true indexes git repos, or pass include/exclude globs. |
+ | `features.compaction_detail` | `none / minimal / balanced / verbose` | `yes` | `user` | Verbatim detail level for `segments` compaction. Also GROK_COMPACTION_DETAIL. |
+ | `features.compaction_mode` | `summary / transcript / segments` | `yes` | `user` | Compaction strategy. Also GROK_COMPACTION_MODE. |
+ | `features.compaction_tool_choice` | `string` | `yes` | `user` | Tool-choice hint used during compaction. |
+ | `features.compaction_verbatim_input` | `boolean` | `pin` | `user` | Enable or disable `compaction_verbatim_input`. Default true. Also `GROK_COMPACTION_VERBATIM_INPUT`. |
++| `features.cursor_hook_entries` | `boolean` | `pin` | `user` | Run Cursor's own `preToolUse` entries, written without a `hooks` list, from `~/.cursor/hooks.json` and the project root's `.cursor/hooks.json` (see [Cursor Hook Compatibility](10-hooks.md#cursor-hook-compatibility)); off reports them as not run. Read when a session loads its hooks. A `GROK_CONFIG` overlay or a config patch can turn it off but never on. Default false. Also `GROK_CURSOR_HOOK_ENTRIES`. |
++| `features.cursor_marketplace` | `boolean` | `pin` | `user` | Offer Cursor's plugin catalog in `/plugins` Marketplace; off keeps installed catalog plugins loading. Default false. Also `GROK_CURSOR_MARKETPLACE`. |
++| `features.cursor_relay_login` | `boolean` | `pin` | `user` | Daemon route only: a `grok agent leader --no-exit-on-disconnect` (or `grok worker start`) signed in with Cursor and with no `auth_provider_command` serves the Grok Code relay as the Cursor login's linked xAI account. Leaders a client starts never do. Default true. Also `GROK_CURSOR_RELAY_LOGIN`. A remote off outranks this key and the variable; only a requirements pin overrides it. Read when the leader starts. |
++| `features.daemon_feedback_drafts` | `boolean` | `pin` | `user` | Daemon route only: Grok's background service on this machine keeps the sessions' feedback drafts, which `/feedback` lists and the `send_feedback` tool saves. Off, `/feedback` refuses its drafts on the daemon route and the agent doesn't get `send_feedback`. Default true. Also `GROK_DAEMON_FEEDBACK_DRAFTS`. When it's turned off remotely, neither this key nor the variable turns it back on; a requirements pin does. Read when Grok's background service starts, so a change applies after a restart; the service that every window shares reads it without a window's own environment or `GROK_CONFIG` overlay, and `grok leader kill` restarts it. |
++| `features.dashboard_workspace_mode` | `boolean` | `pin` | `user` | The dashboard's workspace mode: the first launch with it on switches the saved grouping to working-directory grouping once per machine, rows inside a folder keep their order, newest on top, instead of sorting by status, and a dot marks agents whose turn ended since you last opened them (see [Dashboard](23-dashboard.md#workspace-mode)). Default false. Also `GROK_DASHBOARD_WORKSPACE_MODE`. Read at launch; changing it requires a restart. |
+ | `features.dock` | `boolean` | `pin` | `user` | Enable or disable `dock`. Default false. Also `GROK_DOCK`. |
++| `features.fail_silent_opens` | `boolean` | `pin` | `user` | Once a daemon call of a session load runs out a bound of 30 seconds or more, the later daemon calls the load awaits itself fail at once instead of waiting out their own, and the open fails if that happens before it pushes the session's delivery tools. Default false. Also `GROK_FAIL_SILENT_OPENS`. |
+ | `features.feedback` | `boolean` | `pin` | `user` | Enable or disable `feedback`. Default true. Also `GROK_FEEDBACK_ENABLED`. |
+ | `features.feedback_trace_card` | `boolean` | `pin` | `user` | Show a trace-upload consent question after `/feedback`. Default false. Also `GROK_FEEDBACK_TRACE_CARD`. |
+ | `features.file_acceleration` | `boolean` | `pin` | `user` | Hand local sessions' file systems to a file accelerator when the build installs one. Default false. Also `GROK_FILE_ACCELERATION`. |
++| `features.hide_unanswerable_always_allow` | `boolean` | `pin` | `user` | Take the "Always allow" row a shell command's approval prompt would show first off the prompts no saved grant stops: a write to a protected file, a `Read` or `Edit` rule's `ask`, and a Bash rule's `ask` the row's grant doesn't answer. The row's number key then does nothing and the other rows keep theirs; [Permissions and Safety](22-permissions-and-safety.md) says what the row does while it stays. Default false. Also `GROK_HIDE_UNANSWERABLE_ALWAYS_ALLOW`. Read when a session starts on the shell route, and when the TUI launches on the daemon route. |
++| `features.history_tree` | `boolean` | `pin` | `user` | Daemon route only: `/tree`, a session's history drawn as a tree. Off, the pager offers no `/tree` and Grok's background service doesn't advertise the tree. Default false. Also `GROK_HISTORY_TREE`. When it's turned off remotely, neither this key nor the variable turns it back on; a requirements pin does. The pager reads it when it connects, and the background service when it starts, so a change applies after a restart; the service that every window shares takes it from the window that starts it, and `grok leader kill` restarts it. |
++| `features.idle_root_unload` | `boolean` | `pin` | `user` | Daemon route only: Grok's background service unloads a session that no window has open once it has sat idle for a minute, and frees it for another Grok; a finished subagent session unloads after its own grace instead. A session stays loaded while it runs or still owes work, such as background work or a waiting message, or while one of its subagents is loaded. Default true; takes effect with a background service that reports `idle_root_unload.v1`. Also `GROK_IDLE_ROOT_UNLOAD`. When it's turned off remotely, neither this key nor the variable turns it back on; a requirements pin does. Read when the background service starts, so a change applies after a restart; the service that every window shares takes it from the window that starts it, and `grok leader kill` restarts it. |
+ | `features.image_edit_model_override` | `string` | `yes` | `user` | Imagine model id for image_edit. |
+ | `features.image_gen` | `boolean` | `pin` | `user` | Enable image_gen / `/imagine`. |
+ | `features.image_gen_model_override` | `string` | `yes` | `user` | Imagine model id for image_gen. Empty defers to the remotely configured default. |
++| `features.inline_code_copy` | `boolean` | `pin` | `user` | Daemon route only: let `ui.copy_inline_code_backticks` put backticks around the inline code a copy holds, and show that setting in `/settings`. Default true. Also `GROK_INLINE_CODE_COPY`. |
++| `features.inline_turn_status` | `boolean` | `pin` | `user` | Daemon route only: let `ui.inline_turn_status` draw the turn status row under the transcript's last row, and show that setting in `/settings`. Default false. Also `GROK_INLINE_TURN_STATUS`. Read when the TUI launches. |
++| `features.keybindings` | `boolean` | `pin` | `user` | Daemon route only: read `$GROK_HOME/keybindings.toml` (default `~/.grok/keybindings.toml`) at launch to change the keys of 47 actions; see [Custom keys](03-keyboard-shortcuts.md#custom-keys). Default false. Also `GROK_KEYBINDINGS`. |
++| `features.leader_read_close` | `boolean` | `pin` | `user` | Daemon route only: a window on the leader's shared daemon closes a session it loaded only to read, such as for its history or a fork, once the read ends, so another Grok can write to the session. A session another window has open, one a phone uses through Remote Control, one with a turn or background work running in it or under it, and any session while another window serves Remote Control stay loaded. Off, such a session stays loaded until the leader exits. Only a read a daemon without the read verb answers loads a session, apart from a repair and the import a fork of a session the daemon hasn't imported yet makes. Default true. Also `GROK_LEADER_READ_CLOSE`. The key and the variable are read when Grok starts; a remote `false` turns it off over both when the next read ends, and only a requirements pin reopens it. |
++| `features.link_url_hiding` | `boolean` | `pin` | `user` | Let `ui.link_urls` hide a markdown link's URL, and show that setting in `/settings`, during its rollout. Default false. Also `GROK_LINK_URL_HIDING`. |
++| `features.load_rows_from_parent` | `boolean` | `pin` | `user` | Daemon route only: when the TUI loads a session stored on this machine, it draws each subagent row from the session's own history and opens no subagent that Grok's background service lists idle; a subagent's transcript is read when its row is opened. Off, the load opens every subagent in the background and reads its transcript; either way it does not wait for them. Default true. Also `GROK_LOAD_ROWS_FROM_PARENT`. The key and the variable are read when Grok starts; a remote `false` turns it off over both at the next load, and only a pin reopens it. |
++| `features.login_dpop` | `boolean` | `pin` | `user` | Key-bound sign-in: tie a new sign-in to a key kept in this computer's login file, and show a six-digit code to match with the approval page in the browser; a login already tied to a key keeps it. Default false. Also `GROK_LOGIN_DPOP`. A remote setting reaches only a sign-in made on the daemon route while a login is stored, even one that has expired. Unset, a sign-in in the TUI on the daemon route that no remote setting decides, or one with `grok login`, asks the `grok_build_login_dpop_sign_in` gate with no login and waits up to 2 seconds for it; anything but a pass is off. No other sign-in asks the gate. |
+ | `features.lsp_tools` | `boolean` | `pin` | `user` | Enable or disable `lsp_tools`. Default false. Also `GROK_LSP_TOOLS`. |
+ | `features.managed_config` | `boolean` | `yes` | `user` | Fetch managed_config.toml and requirements.toml from the deployment. |
+ | `features.mcp_auto_restart` | `boolean` | `yes` | `user` | Auto-restart stdio MCP servers after transport failure. Also GROK_MCP_AUTO_RESTART. |
+ | `features.mcp_liveness_watchers` | `boolean` | `yes` | `user` | Poll MCP transports and push server_status updates. Emergency kill switch when false. |
+ | `features.mcp_push_server_status` | `boolean` | `yes` | `user` | Pager subscribes to MCP server_status push. Process env GROK_MCP_PUSH_SERVER_STATUS wins at launch. |
+ | `features.mcp_recursive_config_watch` | `boolean` | `yes` | `user` | Watch `<cwd>/` and `<cwd>/.grok/` for project MCP config edits. Name is a misnomer; watches are non-recursive. |
++| `features.model_list_refresh` | `boolean` | `pin` | `user` | Read a signed-in session's model list again on a timer, about once a minute, so a changed list reaches open sessions without a restart. On the daemon route so does the list after a read of it failed, and a changed list that would change the model or a setting of that model, such as its effort level, for an open session or for new sessions applies only once three reads in a row have brought it, or at once when `/models` read it. On a `CURSOR_API_KEY` session the timer asks the daemon for a fresh list instead, and its changed list applies the same way, except that `/models` reads nothing. Such a session with no Grok login reads no remote settings, so the remote off switch doesn't reach it: only this key, the variable or a requirements pin turns its timer off. Each open session it changes then shows a notice of what it lost, unless the list it replaces is in use because a read failed or brought no models: the list cached by an earlier start, or the one model Grok falls back to. Elsewhere only the TUI reads on the timer, and only while it reads Grok's own model list with a signed-in session, not with only an API key or a deployment key, nor on a custom models endpoint: a changed list that keeps every model applies at once, and one without a model of the list in use applies once three timer reads in a row have brought it, or at once when a reply reports a changed list or `/models` read it. There, once three timer reads in a row have brought the same models, each open session with no turn running on a model the list no longer names shows a notice and moves to the model new sessions open on. Off, the list is read only at start, after a sign-in and after a token refresh, and on the daemon route `/models` reads nothing; elsewhere it is also read when a reply reports a changed list and at `/models`, and no open session there moves. Default true. Also `GROK_MODEL_LIST_REFRESH`. When it's turned off remotely, neither this key nor the variable turns it back on; a requirements pin does. The variable is read at launch. On the daemon route a remote change applies at the timer's next tick and at the next `/models`. Elsewhere a served value applies at the first tick after the TUI next reads its remote settings, which it does every 5 minutes and when it starts a new session; a removed one waits for a new session, a sign-in or a restart. |
+ | `features.non_git_warning` | `boolean` | `yes` | `user` | Show a blocking warning when Grok starts outside a Git repository. |
++| `features.overdue_reattach` | `boolean` | `pin` | `user` | Daemon route only: when a session's journal stops answering but Grok's background service still listens, keep the session open and keep reattaching for up to 10 minutes; while a turn runs, its status line shows "Not responding…". A session the service answers with not found, invalid argument, permission denied, unauthenticated, or a failed precondition other than a busy session, ends after the first 10 seconds of tries, as before. Off, every such session ends after those 10 seconds of tries, and Grok stops the service when no other session on this machine uses it, as before. Default true. Also `GROK_OVERDUE_REATTACH`. When it's turned off remotely, neither this key nor the variable turns it back on; a requirements pin does. The key and the variable are read at launch; a remote change reaches a reattach already running within about two minutes, and always before it ends. |
++| `features.paged_full_load` | `boolean` | `pin` | `user` | A load that would replay every turn, with `features.resume_pagination` off or in minimal mode, fetches the session page by page. Minimal mode prints it once the last page arrives; fullscreen draws each page as it arrives. A cloud agent's tab fetches every page only in minimal mode. A session whose agent can't list its turns still loads every turn at once. Default false. Also `GROK_PAGED_FULL_LOAD`. When it's turned off remotely, neither this key nor the variable turns it back on; a requirements pin does. Read at launch. |
++| `features.pending_steer` | `boolean` | `pin` | `user` | Daemon route only: a message you send while a turn runs shows as pending at the bottom of the transcript until the agent reads it, and Enter on the empty prompt interjects it. Default false. Also `GROK_PENDING_STEER`. |
++| `features.proc_protection` | `boolean` | `pin` | `user` | Linux only: keep other processes of your user, including Grok's commands, out of Grok's `/proc` files (environment, open files, memory). Default false. Also `GROK_PROC_PROTECTION` (`1` on, `0` off). A remote off switch outranks the environment and config files; only a pin overrides it. A remote on ranks just above the default, so `false` or `0` keeps it off. While it is on, debuggers, `gcore` and same-user `/proc/<pid>` readers cannot reach Grok. |
+ | `features.remember_mode` | `boolean` | `—` | `—` | Remember the last permission mode across sessions. Read from user `config.toml` only. |
+ | `features.remote_fetch` | `boolean` | `pin` | `fleet` | Pin remote model-catalog and asset fetch. Managed wins over the user file when both set. |
++| `features.request_compression` | `boolean` | `pin` | `user` | Compress large request bodies sent to servers known to decode them. A connection through a proxy, with a client certificate or with an extra CA bundle stays uncompressed by default. On such a connection, only a pin, the environment or a config file turns it on. An extra CA bundle is one `GROK_EXTRA_CA_BUNDLE` names, or one `NODE_EXTRA_CA_CERTS` names that adds a certificate. `SSL_CERT_FILE` doesn't count, also when `NODE_EXTRA_CA_CERTS` names the same file. The remote setting and `[[campaigns]]` patches can only turn it off. Default true. Also `GROK_REQUEST_COMPRESSION`. |
++| `features.resume_pagination` | `boolean` | `pin` | `user` | Open a resumed session at its newest turns and load earlier ones as you scroll up. A session whose agent can't list its turns, and minimal mode, load every turn. A cloud agent's tab opens this way whatever this key says. Default false. Also `GROK_RESUME_PAGINATION`. When it's turned off remotely, neither this key nor the variable turns it back on; a requirements pin does. Read at launch. |
++| `features.resume_refusals` | `boolean` | `pin` | `user` | A load refused because another Grok window holds the session says so as "This session is open in another Grok window (pid N)". A refusal that offers to fork the session here (ctrl+f or `/fork`) says it that way whatever this is set to. When an earlier Grok's background service keeps it, the offer names what keeps it instead, such as "This session is still loaded by another Grok window (pid N)", with that state's advice. Default false. Also `GROK_RESUME_REFUSALS`. |
++| `features.send_feedback_tool` | `boolean` | `pin` | `user` | Daemon route only: offer the agent the `send_feedback` tool, when the daemon's bundle has it and keeps the sessions' feedback drafts (`features.daemon_feedback_drafts`), while `features.feedback` is on too; the shell route's tool follows `features.feedback` alone. Off applies at the next prompt, except that turns another device starts in the session keep the value the daemon started with until it restarts; on applies at the next prompt, or after a restart if the daemon started with it off. Default true. Also `GROK_SEND_FEEDBACK_TOOL`. |
+ | `features.session_recap` | `boolean` | `pin` | `user` | Enable or disable `session_recap`. Default true. Also `GROK_SESSION_RECAP`. |
+ | `features.session_search` | `boolean` | `pin` | `user` | Enable or disable `session_search`. Default true. Also `GROK_SESSION_SEARCH`. |
+-| `features.subagent_model_inheritance` | `boolean` | `pin` | `user` | Hide the subagent `model` argument when every model you can pick is an xAI model, so subagents inherit the parent's model. Default false. Also `GROK_SUBAGENT_MODEL_INHERITANCE`. Read when a session starts; changing it requires a restart. |
++| `features.shared_daemon` | `boolean` | `pin` | `user` | Daemon route only: windows join Grok's leader and share its daemon and storage; off gives each window a daemon of its own. A window whose model turns don't go to Grok's hosted backend, such as one that runs on `XAI_API_KEY` with no Cursor login, keeps a daemon of its own whatever this key says, and so does a window opened in a folder with a rule that denies a read. Only the folder a window opens in counts: a session it opens later in another folder with such a rule runs on the shared daemon, where a read past the session's folders asks first and grep and glob find nothing past them. `--leader` still asks such a window to share. A window that joins shares only a daemon that was started with its own model route, starting model, `GROK_CONFIG_PATH` file and environment, and runs a daemon of its own otherwise. Default false. `--leader` asks for it in one window, and `--no-leader` keeps one window out of it. Also `GROK_SHARED_DAEMON`. `cli.use_leader = false` keeps windows on daemons of their own: in a requirement it outranks everything but `--leader`, and in config it outranks this key in config; `cli.use_leader = true` turns nothing on here. A requirement or the variable outranks both keys in config. A remote rollout turns it on only where none of those is set, and turns none of them off. Read at launch. |
++| `features.shared_daemon_keep_alive` | `boolean` | `pin` | `user` | Daemon route only, for windows in leader mode (`features.shared_daemon` or `--leader`): once the last window leaves Grok's background service and its 10-second grace ends, the leader stops the service only if no work runs there, meaning a turn running, queued or waiting on you, or a background shell or subagent; while work runs it keeps the service and the work up with no window, asks again every 10 seconds, and after 12 hours with no window stops the service with the work, unless an earlier leader started the service, which is then asked to stop as before. Off, the service stops at the end of the grace and cancels a running turn, as before. `grok leader kill` stops it at once either way. Default false. Also `GROK_SHARED_DAEMON_KEEP_ALIVE`. Read when the leader starts, from its config and the environment of the window that started it. |
++| `features.sign_in_chooser` | `boolean` | `pin` | `user` | Whether signing in shows the chooser of Cursor, Grok and a pasted API key, Cursor's or, with neither `XAI_API_KEY` nor `GROK_CODE_XAI_API_KEY` holding a key and no requirement pinning `models_base_url`, xAI's (with `CURSOR_API_KEY` set, that row checks the variable's key instead), whether a key pasted there signs in, and whether `grok login` run in a terminal asks on a menu which page to open when the chooser offers both Cursor's and Grok's, asking again after a sign-in that timed out, and otherwise opens the page the chooser would preselect, the one used last or else Cursor's; off, signing in opens the browser on Cursor's standard sign-in link, and a pasted key stays saved but doesn't sign in. Unset, Cursor's `grok_build_sign_in_chooser` gate decides, using the answer saved by the last launch; with none saved, a signed-out launch, `grok login` unless an `[auth]` command signs it in, or a launch with a pasted key waits up to 2 seconds for the gate, though a TUI launch already signed in, or serving on an xAI API key with no Cursor login, waits only when it opens a sign-in screen (`/login`, `--force-login`, a sign-in after a logout or a rejected login). Default false. Also `GROK_SIGN_IN_CHOOSER`. Read at launch by the TUI on the hosted route and on the route an xAI API key takes with no Cursor login, by `grok login`, and wherever a saved pasted key would sign in, including `grok -p` and `grok cloud`. |
++| `features.slow_link_paint_floor` | `boolean` | `pin` | `user` | Over SSH and on Windows, WSL included, keep the paint clock that `GROK_MIN_DRAW_MS=50` sets: streamed output waits at least 50 ms after the last frame, so typing keeps up better where the terminal shows frames later than Grok writes them. Animation and typed keys still paint outside that clock, and a set `GROK_MIN_DRAW_MS` keeps its own interval. Default false. Also `GROK_SLOW_LINK_PAINT_FLOOR`. Read at launch. |
++| `features.subagent_bundle` | `boolean` | `pin` | `user` | Load the daemon route's built-in skills from the versioned skill bundle; the shell route ignores it. Default true. Also `GROK_SUBAGENT_BUNDLE`. Read at launch. |
++| `features.subagent_model_inheritance` | `boolean` | `pin` | `user` | Hide the subagent `model` argument when every model you can pick is an xAI model, so subagents inherit the parent's model. Default false. Also `GROK_SUBAGENT_MODEL_INHERITANCE`. Read when a session starts; changing it requires a restart. On the daemon route it leaves the argument and runs the built-in `explore` subagent on the parent's model, read at launch. |
+ | `features.subagent_worktree_snapshot` | `boolean` | `pin` | `user` | Enable or disable `subagent_worktree_snapshot`. Default false. Also `GROK_SUBAGENT_WORKTREE_SNAPSHOT`. |
+ | `features.support_permission` | `boolean` | `yes` | `user` | Allow the agent to ask permission for tool executions. |
+ | `features.telemetry` | `boolean / session_metrics / off` | `pin` | `user` | Product telemetry mode. Enterprise default is off. |
+@@ -232,11 +346,16 @@
+ | `features.title_refresh` | `boolean` | `pin` | `user` | Early-session auto-title refresh. Pin this in requirements to beat GROK_TITLE_REFRESH. |
+ | `features.turn_summary` | `boolean` | `pin` | `user` | Enable or disable `turn_summary`. Default true. Also `GROK_TURN_SUMMARY`. |
+ | `features.two_pass_compaction` | `boolean` | `pin` | `user` | Enable or disable `two_pass_compaction`. Default true. Also `GROK_TWO_PASS_COMPACTION`. |
++| `features.unified_session_import` | `boolean` | `pin` | `user` | Native `--resume <id>`, `/resume <id>` and the `/resume` picker open sessions from Grok's unified build, local or saved to xAI's session store, as native copies: a new native session with the unified session's model history, one per unified head, never rewritten. `--continue` sees only native sessions. Off, native refuses those sessions and the picker doesn't list them. Default true. Also `GROK_UNIFIED_SESSION_IMPORT`. When it's turned off remotely, neither this key nor the variable turns it back on; a requirements pin does. Read at each resume. |
++| `features.unify_ask` | `boolean` | `pin` | `user` | Daemon route only: after a sign-in, the welcome screen shows a SuperGrok or X Premium+ account that has not unified where its plan stands. Default false. Also `GROK_UNIFY_ASK`. Read at each sign-in, remote settings change and config reload. |
++| `features.unify_team_ask` | `boolean` | `pin` | `user` | Daemon route only, and only while `features.unify_ask` is on: the welcome screen also shows a member of a Grok team that has not unified where their plan stands. Default false. Also `GROK_UNIFY_TEAM_ASK`. Read at each sign-in. |
+ | `features.video_gen` | `boolean` | `pin` | `user` | Enable video tools / `/imagine-video`. |
+ | `features.voice_mode` | `boolean` | `pin` | `user` | Enable or disable `voice_mode`. Default true. Also `GROK_VOICE_MODE`. |
+ | `features.web_fetch` | `boolean` | `pin` | `user` | Enable or disable `web_fetch`. Default false. Also `GROK_WEB_FETCH`. |
+-| `features.write_file` | `boolean` | `pin` | `user` | Enable or disable `write_file`. Default true. Also `GROK_WRITE_FILE`. |
+-| `features.zdr_access_enabled` | `boolean` | `pin` | `user` | Advertise ZDR-incompatible tools when the team is on Zero Data Retention. Also `GROK_ZDR_ACCESS_ENABLED`. |
++| `features.workflow_conversion` | `boolean` | `pin` | `user` | Daemon route only: running a legacy `.rhai` workflow by name asks the model to convert it to a JavaScript module beside it and start it, when the daemon's bundle has the conversion skill. Default true. Also `GROK_WORKFLOW_CONVERSION`. |
++| `features.worktree_inherits_main_approvals` | `boolean` | `pin` | `user` | A worktree also uses its main checkout's saved "always allow" answers, except a Grok standalone worktree at a Windows `\` path; its "never allow" answers apply either way. Default true. Also `GROK_WORKTREE_INHERITS_MAIN_APPROVALS`. Read when a session starts, each time Grok starts its daemon on the daemon route, and when the workspace daemon connects a folder. |
++| `features.wrap_image_relay` | `boolean` | `pin` | `user` | Grok inside tmux on a Linux remote sends its image paste request to the tmux client's terminal, and a `grok wrap` with no image of its own passes it on to the `grok wrap` it runs under, so `Ctrl+V` pastes the outer computer's image. Off, Grok sends no copy through tmux and that wrap answers that it has no image. Set it on the computer where Grok or the inner `grok wrap` runs. Default true. Also `GROK_WRAP_IMAGE_RELAY`. When it's turned off remotely, neither this key nor the variable turns it back on; a requirements pin does. If `config.toml`, `managed_config.toml` or the system managed config on that computer can't be read or parsed, it stays off unless `GROK_WRAP_IMAGE_RELAY` or a requirements pin turns it on, and if `requirements.toml` can't be read or parsed, or has a malformed `version_overrides` bound, it stays off whatever is set. Read each time either is about to send; the remote off comes from the settings a Grok login cached on that computer. |
++| `features.write_file` | `boolean` | `pin` | `user` | Enable or disable `write_file`. Default true. Also `GROK_WRITE_FILE`. On the daemon route, a daemon bundle that doesn't record `turn_tool_identifiers` can't withhold Write alone, and turning it off withholds StrReplace, EditNotebook and Delete too. A `-p` run prints a notice when that happens. |
+ 
+ ### `feedback`
+ 
+@@ -256,7 +375,7 @@
+ 
+ | Key | Type / Values | Requirements | Managed | Details |
+ | --- | --- | --- | --- | --- |
+-| `goal.enabled` | `boolean` | `yes` | `user` | Enable `/goal`. |
++| `goal.enabled` | `boolean` | `yes` | `user` | Enable `/goal` (default on). Also `GROK_GOAL`. |
+ 
+ ### `grok_com_config`
+ 
+@@ -267,6 +386,7 @@
+ | `grok_com_config.auth_provider_label` | `string` | `yes` | `user` | Login button label for an external auth provider. Also GROK_AUTH_PROVIDER_LABEL. |
+ | `grok_com_config.auth_token_ttl` | `number` | `yes` | `user` | Token TTL in seconds for providers that return a bare token. Also GROK_AUTH_TOKEN_TTL. |
+ | `grok_com_config.disable_api_key_auth` | `boolean` | `pin` | `user` | Refuse API-key auth so only the deployment IdP can log in. Also GROK_DISABLE_API_KEY_AUTH. |
++| `grok_com_config.force_cursor_sign_in` | `boolean` | `yes` | `user` | Offer only Cursor's sign-in page, with a fresh login, and no Grok sign-in. Cursor builds only. Under one table name a user's `config.toml` overrides a managed value, and `[grok_com_config]` from any file overrides `[auth]` from any file, so pin it with `[grok_com_config] force_cursor_sign_in = true` in `requirements.toml`. |
+ | `grok_com_config.force_login_team_uuid` | `string / string[]` | `pin` | `user` | Require login to this team UUID, or any of an array; empty array fails closed. Also GROK_FORCE_LOGIN_TEAM_ID. |
+ | `grok_com_config.grok_ws_origin` | `string` | `yes` | `user` | Websocket origin for grok.com. Also GROK_WS_ORIGIN. |
+ | `grok_com_config.grok_ws_url` | `string` | `yes` | `user` | Relay websocket URL. Also GROK_WS_URL. |
+@@ -296,6 +416,7 @@
+ 
+ | Key | Type / Values | Requirements | Managed | Details |
+ | --- | --- | --- | --- | --- |
++| `hints.api_key_models_note_seen` | `boolean` | `yes` | `user` | Set once a `/model` list has shown that its models come from `XAI_API_KEY`, so the note shows once per machine. |
+ | `hints.fork_worktree_mode` | `ask / always / never` | `yes` | `user` | Whether `/fork` offers a worktree. |
+ | `hints.new_session_worktree_mode` | `ask / always / never` | `yes` | `user` | Whether `/new` offers a worktree. |
+ 
+@@ -308,6 +429,12 @@
+ | `hooks.<event>[].hooks[].type` | `command` | `yes` | `user` | Hook handler type. Command hooks are supported. |
+ | `hooks.<event>[].matcher` | `string` | `yes` | `user` | Tool-name matcher for this hook group. |
+ 
++### `keys`
++
++| Key | Type / Values | Requirements | Managed | Details |
++| --- | --- | --- | --- | --- |
++| `keys.vim` | `off / nav / all` | `pin` | `user` | `nav`: vim keys in the scrollback, the dashboard and pickers. `all`: `nav` plus vim editing in the agent prompt. Default `off`. Also `/vim-mode` and `/settings` → Vim keys. A `[[campaigns]]` patch ranks below your `config.toml`. |
++
+ ### `long_reasoning_reminder`
+ 
+ | Key | Type / Values | Requirements | Managed | Details |
+@@ -322,6 +449,7 @@
+ | --- | --- | --- | --- | --- |
+ | `managed_mcps.enabled` | `boolean` | `pin` | `user` | Fetch managed MCP configs at startup. Also GROK_MANAGED_MCPS_ENABLED. |
+ | `managed_mcps.gateway_tools_enabled` | `boolean` | `yes` | `user` | Expose managed MCP gateway tools. Also GROK_MANAGED_MCP_GATEWAY_TOOLS_ENABLED. |
++| `managed_mcps.allow_external_auth` | `boolean` | `yes` | `user` | Let gateway tools run when you sign in through an OIDC provider or `auth.auth_provider_command` whose issuer isn't xAI's. The deployment's `endpoints.cli_chat_proxy_base_url` must accept that token. API keys still don't qualify. Default false. Also GROK_MANAGED_MCP_ALLOW_EXTERNAL_AUTH. |
+ 
+ ### `marketplace`
+ 
+@@ -349,6 +477,8 @@
+ | `mcp_servers.<name>.env` | `table` | `yes` | `user` | `[mcp_servers.<name>]` `env` on a stdio or HTTP MCP server. |
+ | `mcp_servers.<name>.expose_image_base64` | `boolean` | `yes` | `user` | `[mcp_servers.<name>]` `expose_image_base64` on a stdio or HTTP MCP server. |
+ | `mcp_servers.<name>.headers` | `table` | `yes` | `user` | `[mcp_servers.<name>]` `headers` on a stdio or HTTP MCP server. |
++| `mcp_servers.<name>.headersHelper` | `string` | `yes` | `user` | `headersHelper` in a `.mcp.json` HTTP or SSE server: the camelCase spelling of `headers_helper`. |
++| `mcp_servers.<name>.headers_helper` | `string` | `yes` | `user` | `[mcp_servers.<name>]` `headers_helper` on an HTTP or SSE MCP server: a shell command whose stdout, a JSON object, adds headers at every connect. |
+ | `mcp_servers.<name>.oauth` | `table` | `yes` | `user` | `[mcp_servers.<name>]` `oauth` on a stdio or HTTP MCP server. |
+ | `mcp_servers.<name>.oauth_client_id` | `string` | `yes` | `user` | `[mcp_servers.<name>]` `oauth_client_id` on a stdio or HTTP MCP server. |
+ | `mcp_servers.<name>.oauth_client_secret_env_var` | `string` | `yes` | `user` | `[mcp_servers.<name>]` `oauth_client_secret_env_var` on a stdio or HTTP MCP server. |
+@@ -364,52 +494,48 @@
+ 
+ | Key | Type / Values | Requirements | Managed | Details |
+ | --- | --- | --- | --- | --- |
+-| `memory.enabled` | `boolean` | `pin` | `user` | Legacy memory switch. Also `GROK_MEMORY`; superseded when the v2 gate is enabled. |
+-| `memory_v2.enabled` | `boolean` | `pin` | `user` | Primary memory-v2 switch. When true, v2 takes precedence over legacy `memory.enabled`. When false or absent, legacy enablement is resolved normally. Default: `false`. |
+-| `memory_v2.rollout` | `"off"`, `"record_only"`, `"shadow"`, `"active"` | — | `user` | Advanced staged-rollout control for new v2 sessions. Default: `"active"` after enabling v2. Most users should leave this unset. |
+-| `memory_v2.capture_status_enabled` | `boolean` | — | `user` | Shows memory-v2 capture lifecycle messages in the UI for debugging. Successful captures are expandable and include generated content plus links to committed observation files. Telemetry and debug logs are always recorded. Default: `false`. |
+-| `memory_v2.capture_enabled` | `boolean` | — | `user` | Enables memory-v2 extraction and observation capture. Default: `true`. |
+-| `memory_v2.automatic_dream_enabled` | `boolean` | — | `user` | Enables event-driven memory-v2 Dream. Default: `true`. |
+-| `memory_v2.manual_dream_enabled` | `boolean` | — | `user` | Enables explicitly requested memory-v2 Dream. Default: `true`. |
+-| `memory_v2.batch_dream_enabled` | `boolean` | — | `user` | Runs active memory-v2 Dream as batch Dream, which folds notes into topics in batches with the full topic catalog; a local value wins over remote `memory_v2.batch_dream_enabled`, then defaults to `false`. |
++| `memory.enabled` | `boolean` | `pin` | `user` | Turns memory on or off. Used when `memory_v2.enabled` is not set. A pin here also outranks an unpinned `memory_v2.enabled`. Unless the key is pinned, `GROK_MEMORY` and the `--no-memory` flag win over it. Default: `false`. |
++| `memory_v2.enabled` | `boolean` | `pin` | `user` | Turns memory on or off. Wins over `memory.enabled` when set. Unless the key is pinned, `GROK_MEMORY` and the `--no-memory` flag win over it. An unpinned `false` turns memory off for new sessions. The `/memory` toggle can still turn it on for one session. Default: `false`. |
++| `memory_v2.batch_dream_enabled` | `boolean` | — | `user` | Runs memory-v2 Dream as batch Dream, which folds notes into topics in batches with the full topic catalog; a local value wins over remote `memory_v2.batch_dream_enabled`, then defaults to `false`. |
+ | `memory_v2.batch_dream_max_run_secs` | `number` | — | `user` | Caps one batch Dream run in seconds, default `1800`, clamped to `60`–`3600`; unfinished notes stay in the inbox. A local value wins over remote `memory_v2.batch_dream_max_run_secs`. |
+ | `memory_v2.batch_dream_max_calls_per_batch` | `number` | — | `user` | Caps model calls per batch Dream batch, default `6`, clamped to `2`–`16`. A local value wins over remote `memory_v2.batch_dream_max_calls_per_batch`. |
+ | `memory_v2.batch_dream_max_batch_note_bytes` | `number` | — | `user` | Caps note bytes in one batch Dream batch, default `98304`, clamped to `16384`–`262144`. A local value wins over remote `memory_v2.batch_dream_max_batch_note_bytes`. |
+-| `memory_v2.compact_index_enabled` | `boolean` | — | `user` | Injects a titles-only memory index into the system prompt (no topic descriptions, no pending observations) so more topics fit the 8 KiB budget; titled entries are ordered by how often the agent has read each topic, and the on-disk `MEMORY.md` is rendered the same way. A local value wins over the remote `memory_v2.compact_index_enabled`. Default: `false`. |
+-| `memory_v2.file_writes_enabled` | `boolean` | — | `user` | Enables all memory-v2 file mutation; `false` fails closed before scaffold creation. Default: `true`. |
+ | `memory_v2.archived_retention_days` | `number` | — | `user` | Retains archived memory-v2 observation files for this many days. Default: `30`. |
+ | `memory_v2.job_retention_days` | `number` | — | `user` | Retains terminal memory-v2 capture-job metadata for this many days. Default: `14`. |
++| `memory_v2.daily_token_cap` | `number` | — | `user` | Model tokens the memory server may spend for you in a rolling 24 hours; past it, capture pauses until the window frees while notes, edits and forgets keep working. A remote `memory_v2.daily_token_cap` lowers it further; never below `1000000`. Default: `20000000`. |
+ 
+ ### `model`
+ 
+ | Key | Type / Values | Requirements | Managed | Details |
+ | --- | --- | --- | --- | --- |
+ | `model.<id>` | `table` | `yes` | `user` | Per-model override or BYOK definition. Prefer `env_key` over inline `api_key`. |
+-| `model.<id>.agent_type` | `string` | `yes` | `user` | Agent definition type associated with this model. |
++| `model.<id>.agent_type` | `string` | `yes` | `user` | Agent definition type associated with this model. Grok's background service gives every model the same tools whatever agent_type says. When this names a harness that brings its own tools, such as `codex`, it warns once, when the first session opens or loads; a command that opens no session doesn't warn. |
+ | `model.<id>.api_backend` | `chat_completions / responses / messages` | `yes` | `user` | Wire protocol for this model. |
+ | `model.<id>.api_base_url` | `string` | `yes` | `user` | Alternate API base used with XAI_API_KEY resolution. |
+ | `model.<id>.api_key` | `string` | `yes` | `user` | Inline API key. Prefer `env_key`. Not a secret to put in a shared repo. |
+ | `model.<id>.auth_provider` | `string` | `yes` | `user` | Name of a `[auth_provider.<name>]` helper that mints this model's bearer token. |
+ | `model.<id>.auto_compact_threshold_percent` | `integer` | `yes` | `user` | Per-model auto-compact threshold (0-100). |
+ | `model.<id>.base_url` | `string` | `yes` | `user` | Provider endpoint base URL. |
+-| `model.<id>.compaction_at_tokens` | `number / table` | `yes` | `user` | Token threshold that triggers compaction for this model. |
+-| `model.<id>.compactions_remaining` | `string / table` | `yes` | `user` | How compaction leftover context is sent. Alias `send_compactions_remaining`. |
++| `model.<id>.compaction_at_tokens` | `boolean / integer` | `yes` | `user` | Sets the `x-compaction-at` request header to this token count. `true` sends `auto_compact_threshold_percent` of `context_window`. `false` sends none. Compaction itself starts at `auto_compact_threshold_percent`. |
++| `model.<id>.compactions_remaining` | `boolean / integer` | `yes` | `user` | Sets the `x-compactions-remaining` request header. `true` sends `1` until the conversation's first summary and `0` after it. An integer from 0 to 255 sends that count. `false` sends none. Alias `send_compactions_remaining`. |
+ | `model.<id>.context_window` | `number` | `yes` | `user` | Context window tokens; drives auto-compact timing. |
+ | `model.<id>.description` | `string` | `yes` | `user` | Optional description shown in the picker. |
+ | `model.<id>.env_http_headers` | `map<string,string>` | `yes` | `user` | HTTP headers populated from environment variables when set. |
+ | `model.<id>.env_key` | `string / string[]` | `yes` | `user` | Environment variable name(s) holding the provider API key. |
+ | `model.<id>.extra_headers` | `map<string,string>` | `yes` | `user` | Per-request headers for this model. |
+-| `model.<id>.hidden` | `boolean` | `yes` | `user` | Hide this model from the picker. Still usable via `-m`. |
++| `model.<id>.hidden` | `boolean` | `yes` | `user` | Hide this model from the picker; `models.default` skips it, but `-m` still selects it. |
+ | `model.<id>.inference_idle_timeout_secs` | `number` | `yes` | `user` | Idle timeout for streaming inference on this model. |
++| `model.<id>.interjection_reply_nudge` | `boolean` | `yes` | `user` | Once per send-now, mid-turn message or first prompt after you stop a turn, hold back this model's background waits that come with reasoning but no reply text, and tell it to reply first. |
+ | `model.<id>.max_completion_tokens` | `number` | `yes` | `user` | Per-model max completion tokens. |
+ | `model.<id>.max_request_bytes` | `number` | `yes` | `user` | Provider request-body cap that inline images are evicted to stay under. Unset inherits the `[model_providers.<id>]` value, then the `api_backend` default: 30 MB for `messages`, 50 MiB otherwise. |
+ | `model.<id>.max_retries` | `number` | `yes` | `user` | Inference retries for this model. |
+ | `model.<id>.model` | `string` | `yes` | `user` | Model id sent to the API. |
+ | `model.<id>.model_family` | `string` | `yes` | `user` | Family id used for compaction and capability grouping. |
+-| `model.<id>.model_provider` | `string` | `yes` | `user` | Named `[model_providers.<name>]` provider id for this model. |
++| `model.<id>.model_provider` | `string` | `yes` | `user` | Named `[model_providers.<name>]` provider id for this model; configuration is rejected when that provider table does not parse. |
+ | `model.<id>.mtls_cert_dir` | `string` | `yes` | `user` | Directory containing the model endpoint's mTLS identity as `client.crt` and `client.key`, or `tls.crt` and `tls.key`; configuration is rejected unless the same model has one HTTPS `base_url` and no `api_base_url`, and requests do not follow redirects. |
+ | `model.<id>.name` | `string` | `yes` | `user` | Label shown in the model picker. |
+ | `model.<id>.notice` | `table` (`severity` = `info / warning / critical`, `text`, `label`) | `yes` | `user` | Message shown above the prompt while this model is selected, cleared for this model by a blank `text`. |
++| `model.<id>.prompt_harness` | `string` | `yes` | `user` | Daemon route only: the prompt and tool set that Grok's background service builds this model's turns with when it serves the model from a model endpoint, `latest` by default; a value that the service does not build is ignored. |
+ | `model.<id>.query_params` | `map<string,string>` | `yes` | `user` | Extra query parameters on this model's requests. |
+ | `model.<id>.rate_limit_retry_threshold` | `number` | `yes` | `user` | Total-attempt ceiling for rate-limited requests, capped by the resolved `max_retries`; when configured, it disables the separate subagent 429 wait loop. |
+ | `model.<id>.reasoning_effort` | `string` | `yes` | `user` | Deprecated per-model effort; prefer `reasoning_efforts`. |
+@@ -421,10 +547,15 @@
+ | `model.<id>.supported_in_api` | `boolean` | `yes` | `user` | Whether this catalog entry is offered as a public API model. |
+ | `model.<id>.supports_backend_search` | `boolean` | `yes` | `user` | Whether the endpoint supports Grok-hosted server-side search tools. |
+ | `model.<id>.supports_reasoning_effort` | `boolean` | `yes` | `user` | Deprecated; prefer `reasoning_efforts`. An explicit `false` keeps the model out of any menu it would otherwise inherit from the endpoint or from a same-model catalog entry. |
++| `model.<id>.supports_reasoning_text_replay` | `boolean` | `yes` | `user` | Whether the text of a reasoning item the endpoint returned as plain text, with missing or empty encrypted content, goes back on the turn's next request, on the daemon route's Responses API only; default `false`, and an endpoint that refuses such an item fails that request. |
++| `model.<id>.supports_tool_schema_const` | `boolean` | `yes` | `user` | Default `true`; `false` sends each `const` in tool input schemas as a one-value `enum`, for providers that drop `const`, such as Gemini. |
++| `model.<id>.supports_tool_schema_root_union` | `boolean` | `yes` | `user` | Default `true`; `false` offers only `use_tool`'s inline form, for providers that reject a root `oneOf`, `anyOf` or `allOf`. |
++| `model.<id>.supports_tool_schema_untyped_union` | `boolean` | `yes` | `user` | Default `true`; `false` sends each `oneOf` or `anyOf` with an untyped branch as one typed node, for providers that reject untyped branches. |
+ | `model.<id>.system_prompt_label` | `string` | `yes` | `user` | Per-model system-prompt identity label. |
+ | `model.<id>.temperature` | `number` | `yes` | `user` | Per-model sampling temperature. |
+ | `model.<id>.top_p` | `number` | `yes` | `user` | Per-model top_p. |
+ | `model.<id>.use_concise` | `boolean` | `yes` | `user` | Use the concise tool-description pack for this model. |
++| `model.<id>.vision` | `boolean` | `yes` | `user` | Whether this custom endpoint model accepts image input. On the daemon route, `false` keeps attached and tool images from it. Unset sends them whatever the gateway's `/models` says. |
+ 
+ ### `model_providers`
+ 
+@@ -436,13 +567,14 @@
+ 
+ | Key | Type / Values | Requirements | Managed | Details |
+ | --- | --- | --- | --- | --- |
+-| `models.agent_type` | `string` | `yes` | `user` | Fallback agent_type for models without a per-model override. |
++| `models.agent_type` | `string` | `yes` | `user` | Fallback agent_type for models without a per-model override. Grok's background service gives every model the same tools whatever agent_type says. When this names a harness that brings its own tools, such as `codex`, it warns once, when the first session opens or loads; a command that opens no session doesn't warn. |
+ | `models.allowed_models` | `string[]` | `pin` | `user` | Glob allowlist for the model picker, default, and `-m`, ignored outside `requirements.toml` when `auth_provider_command` and a custom models endpoint are set. Empty means no restriction. |
+-| `models.default` | `string` | `pin` | `user` | Model used for new sessions. Also `GROK_DEFAULT_MODEL`, `--model`, `-m`. |
++| `models.default` | `string` | `pin` | `user` | Model used for new sessions; with none set, the daemon route opens on the first listed model other than the router model (Auto), unless Auto is the only one. If the model list can't be fetched, it uses the list cached by an earlier start of this version (up to 7 days old) before falling back to Auto. Also `GROK_DEFAULT_MODEL`, `--model`, `-m`. With none set, the `XAI_API_KEY` route opens on Grok Build's default model instead, when the key lists and offers it, no `[model]` table of that id names a URL, and no other `[model]` table at the key's URL opens first. |
+ | `models.default_reasoning_effort` | `string` | `yes` | `user` | Default reasoning effort for the default model when the model supports it. |
+ | `models.disabled_models` | `string[]` | `yes` | `user` | Remove these model IDs from the catalog. Wins over `hidden_models`. |
+ | `models.extra_headers` | `map<string,string>` | `yes` | `user` | Request headers applied to every model; per-model keys win. |
+-| `models.hidden_models` | `string[]` | `yes` | `user` | Hide these model IDs from the picker; `-m` can still select them. |
++| `models.headless_retry_deadline_secs` | `number` | `yes` | `user` | Seconds a headless run's model call may go without output, across its retries, before the run ends with exit `1`; 300 when unset, and `0` turns it off. It covers model calls this machine makes, and not calls the service makes for a signed-in run. Only output counts, so silent thinking past it ends the run, and a resubmit after a stall gets only what is left of it. A remote setting can turn it off for sessions that start after it changes. `GROK_HEADLESS_RETRY_DEADLINE_SECS` outranks the user setting, and a requirements pin outranks both. |
++| `models.hidden_models` | `string[]` | `yes` | `user` | Hide these model IDs from the picker; `models.default` skips them, but `-m` still selects them. |
+ | `models.image_description` | `string` | `yes` | `user` | Vision model used to transcribe user-supplied images. |
+ | `models.inference_idle_timeout_secs` | `number` | `yes` | `user` | Global idle timeout for streaming inference when a model leaves it unset. |
+ | `models.max_completion_tokens` | `number` | `yes` | `user` | Global max completion tokens default when a model leaves it unset. |
+@@ -478,6 +610,10 @@
+ | `permission.deny` | `string[]` | `yes` | `user` | Compact deny rules. Project files may set this. |
+ | `permission.rules` | `array of tables` | `yes` | `user` | Verbose action/tool/pattern object rules. Project files may set this. |
+ 
++While `config.toml` or a `managed_config.toml` fails to load, a [`campaigns`](#campaigns) patch from any other file or from the server keeps only its `permission` deny rules on `WebFetch`, `WebSearch` and `AgentMessage`. Its other rules don't apply, and `grok inspect` lists them as skipped.
++
++An `AgentMessage` rule names the subagent a message goes to. `AgentMessage(<subagent id>)` matches that id as a glob or as a prefix, and a bare `AgentMessage` matches every message. `SendSubagentMessage(...)` and `SendAgentMessage(...)` are other spellings of the same rule.
++
+ ### `plugins`
+ 
+ | Key | Type / Values | Requirements | Managed | Details |
+@@ -503,7 +639,7 @@
+ | Key | Type / Values | Requirements | Managed | Details |
+ | --- | --- | --- | --- | --- |
+ | `sandbox.auto_allow_bash` | `boolean` | `pin` | `user` | Skip bash permission prompts when a sandbox profile is active. Also GROK_SANDBOX_AUTO_ALLOW_BASH. |
+-| `sandbox.profile` | `off / workspace / read-only / strict / string` | `pin` | `user` | Filesystem sandbox profile. Also `--sandbox` and GROK_SANDBOX. |
++| `sandbox.profile` | `off / workspace / read-only / strict / minimal / string` | `pin` | `user` | Filesystem sandbox profile. Also `--sandbox` and GROK_SANDBOX. |
+ 
+ ### `session`
+ 
+@@ -533,7 +669,7 @@
+ 
+ | Key | Type / Values | Requirements | Managed | Details |
+ | --- | --- | --- | --- | --- |
+-| `storage.cleanup_ttl_days` | `integer` | `yes` | `user` | Days a session may stay idle before its folder is deleted; media and terminal logs older than this are pruned from live sessions; unset or `0` disables cleanup. |
++| `storage.cleanup_ttl_days` | `integer` | `yes` | `user` | Days a session may stay idle before its folder is deleted; media and terminal logs older than this are pruned from live sessions; unset or `0` disables cleanup. Shell route only; the daemon route doesn't clean up its sessions. |
+ 
+ ### `subagents`
+ 
+@@ -542,7 +678,7 @@
+ | `subagents.enabled` | `boolean` | `pin` | `user` | Subagent / task tool master switch, default true even when other `subagents.*` keys are set. Also GROK_SUBAGENTS or `--no-subagents`. |
+ | `subagents.limit_behavior` | `queue / fail` | `yes` | `user` | What to do when the concurrent subagent cap is hit. |
+ | `subagents.max_concurrent` | `integer` | `yes` | `user` | Max concurrent subagents. |
+-| `subagents.max_depth` | `integer` | `yes` | `user` | Max nested subagent depth (clamped ≥1). |
++| `subagents.max_depth` | `integer` | `yes` | `user` | Max nested subagent depth (default 5 on the daemon route and 1 on the shell route, clamped ≥1; 1 lets only the top-level session spawn). Also GROK_SUBAGENTS_MAX_DEPTH. |
+ | `subagents.models.<name>` | `string` | `yes` | `user` | Per-subagent model id override. |
+ | `subagents.toggle.<name>` | `boolean` | `yes` | `user` | Enable or disable an individual subagent type. Omitted agents default on. |
+ 
+@@ -561,6 +697,7 @@
+ | `telemetry.otel_metrics_protocol` | `http/protobuf / grpc` | `pin` | `user` | Metrics-signal OTLP protocol. Also OTEL_EXPORTER_OTLP_METRICS_PROTOCOL. |
+ | `telemetry.otel_timeout` | `number` | `pin` | `user` | Export timeout in milliseconds. Also OTEL_EXPORTER_OTLP_TIMEOUT. |
+ | `telemetry.otel_metric_export_interval` | `number` | `pin` | `user` | Metric export interval in milliseconds. Also OTEL_METRIC_EXPORT_INTERVAL. |
++| `telemetry.otel_shutdown_timeout` | `number` | `pin` | `user` | Milliseconds exit waits for the exporters to send what they still hold. The default is 2000. In the TUI, the exit timer (`GROK_EXIT_TIMEOUT_SECS`, 20 s by default) still ends a longer quit. Also GROK_OTEL_SHUTDOWN_TIMEOUT_MS. |
+ | `telemetry.otel_certificate` | `string` | `pin` | `user` | PEM path of extra CA certs for the collector. Also OTEL_EXPORTER_OTLP_CERTIFICATE. CA pin does **not** strip endpoints. |
+ | `telemetry.otel_logs_certificate` | `string` | `pin` | `user` | Logs-signal CA PEM path. Also OTEL_EXPORTER_OTLP_LOGS_CERTIFICATE. |
+ | `telemetry.otel_metrics_certificate` | `string` | `pin` | `user` | Metrics-signal CA PEM path. Also OTEL_EXPORTER_OTLP_METRICS_CERTIFICATE. |
+@@ -574,6 +711,7 @@
+ | `telemetry.otel_log_user_prompts` | `boolean` | `pin` | `user` | Content gate for prompt text on grok_code.user_prompt. Also OTEL_LOG_USER_PROMPTS. Pinning any content gate without listing a sibling defaults the omitted sibling off. |
+ | `telemetry.otel_log_tool_details` | `boolean` | `pin` | `user` | Metadata gate for tool-arg preview, paths, and verbatim names. Recommended on for SIEM join. Also OTEL_LOG_TOOL_DETAILS. Does not include full bodies. |
+ | `telemetry.otel_log_assistant_responses` | `boolean` | `pin` | `user` | Content gate for grok_code.assistant_response text. Unset follows otel_log_user_prompts unless a sibling gate is pinned in requirements. Env-only OTEL_LOG_USER_PROMPTS=1 must set this to 0 (or pin it false) for a prompts-only stream. Also OTEL_LOG_ASSISTANT_RESPONSES. |
++| `telemetry.otel_headers_helper` | `string` | `pin` | `user` | Shell command printing a JSON object of collector headers, run at startup, every 20 minutes and after an HTTP export's 401 or 403, whose headers replace same-named OTEL_EXPORTER_OTLP_HEADERS; read only from requirements/MDM, config.toml and managed_config.toml. |
+ | `telemetry.otel_log_tool_content` | `boolean` | `pin` | `user` | Body gate for tool_input, tool_output, full_command, and error_message. Independent of details; default off. CONTENT-only loses verbatim MCP names and paths. Also OTEL_LOG_TOOL_CONTENT. |
+ | `telemetry.trace_upload` | `boolean` | `pin` | `user` | Upload session traces. Requirements pin beats user config. |
+ 
+@@ -592,14 +730,17 @@
+ | Key | Type / Values | Requirements | Managed | Details |
+ | --- | --- | --- | --- | --- |
+ | `toolset.ask_user_question.timeout_secs` | `number` | `yes` | `user` | Timeout for the ask_user_question tool. |
+-| `toolset.bash.auto_background_on_timeout` | `boolean` | `yes` | `user` | Background the command when the foreground timeout fires. |
+-| `toolset.bash.login_shell_capture` | `boolean` | `yes` | `user` | Capture the user's login shell environment for bash. Overlay-allowlisted. |
++| `toolset.bash.login_shell_capture` | `boolean` | `yes` | `user` | Capture the user's login shell environment for bash. When `false`, commands run without the aliases and functions from the login profile, `.zshrc` or `.bashrc`, and may also run without their `PATH` and exports. Overlay-allowlisted. |
+ | `toolset.bash.max_timeout_secs` | `number` | `yes` | `user` | Cap on model-requested foreground timeouts. |
+ | `toolset.bash.output_byte_limit` | `number` | `yes` | `user` | Max captured bash output in bytes. |
+ | `toolset.bash.timeout_secs` | `number` | `yes` | `user` | Foreground bash command timeout in seconds. |
+ | `toolset.file_toolset` | `standard / hashline` | `yes` | `user` | File edit tool scheme. |
++| `toolset.image_gen.base_url` | `string` | `yes` | `user` | On a model endpoint, the image endpoint (xAI's image API routes) for image_gen and image_edit. Unset, both go to `endpoints.xai_api_base_url` when it isn't an xAI host. Their requests carry the own key of a served model's table whose `base_url` is exactly that URL. A table qualifies only when a media request to it needs nothing but that `base_url`, its own `api_key` or `env_key` sent as a bearer, and the headers Grok's media client adds. `extra_headers`, `mtls_cert_dir`, `query_params` or `env_http_headers` disqualify it. A key from an `auth_provider` doesn't count. Settings a table inherits from `[models]` or its `model_provider` count as its own. With no qualifying table, both stay off. xAI's API is never used in its place. |
++| `toolset.image_gen.env_key` | `string / string[]` | `yes` | `user` | Variables holding the bearer for `toolset.image_gen.base_url`; the first set one wins. The daemon starts without credential variables such as `XAI_API_KEY`, `GROK_AUTH`, `GROK_CODE_XAI_API_KEY` and the model endpoint's key variables, so a name here among them finds no key, and Grok warns at launch. |
++| `toolset.video_gen.base_url` | `string` | `yes` | `user` | On a model endpoint, the video endpoint (xAI's video API routes) for the video tools. Unset, they go to `endpoints.xai_api_base_url` when it isn't an xAI host. Their requests carry the own key of a served model's table whose `base_url` is exactly that URL. A table qualifies only when a media request to it needs nothing but that `base_url`, its own `api_key` or `env_key` sent as a bearer, and the headers Grok's media client adds. `extra_headers`, `mtls_cert_dir`, `query_params` or `env_http_headers` disqualify it. A key from an `auth_provider` doesn't count. Settings a table inherits from `[models]` or its `model_provider` count as its own. With no qualifying table, they stay off. xAI's API is never used in its place. |
++| `toolset.video_gen.env_key` | `string / string[]` | `yes` | `user` | Variables holding the bearer for `toolset.video_gen.base_url`; the first set one wins. The daemon starts without credential variables such as `XAI_API_KEY`, `GROK_AUTH`, `GROK_CODE_XAI_API_KEY` and the model endpoint's key variables, so a name here among them finds no key, and Grok warns at launch. |
+ | `toolset.web_fetch.allowed_domains` | `string[]` | `yes` | `user` | Domain allowlist override for web_fetch. |
+-| `toolset.web_fetch.proxy_endpoint` | `string` | `yes` | `user` | Egress proxy URL for web_fetch. Also GROK_WEB_FETCH_PROXY. |
++| `toolset.web_fetch.proxy_endpoint` | `string` | `yes` | `user` | Egress proxy URL for web_fetch. Also GROK_WEB_FETCH_PROXY. On a model endpoint, web_fetch runs only through this proxy, with `features.web_fetch` on; unset, it stays off and xAI's proxy is never used in its place. |
+ | `toolset.web_search.allowed_domains` | `string[]` | `yes` | `user` | Domain allowlist for client web_search. Overlay-allowlisted. |
+ | `toolset.web_search.excluded_domains` | `string[]` | `yes` | `user` | Domain denylist for client web_search. Overlay-allowlisted. |
+ 
+@@ -608,63 +749,92 @@
+ | Key | Type / Values | Requirements | Managed | Details |
+ | --- | --- | --- | --- | --- |
+ | `ui.approval_mode` | `string` | `yes` | `user` | Deprecated; use `ui.permission_mode`. |
++| `ui.at_picker_outside_workspace` | `boolean` | `yes` | `user` | `@` paths that start with `/`, `~/`, or `../` list files outside the working directory. Default true. Restart required. |
+ | `ui.auto_dark_theme` | `string` | `yes` | `user` | Theme when `theme = auto` and the OS is dark. |
+ | `ui.auto_light_theme` | `string` | `yes` | `user` | Theme when `theme = auto` and the OS is light. |
+ | `ui.cancel_subagents_on_turn_cancel` | `ask / always_stop / always_continue` | `yes` | `user` | What to do with running subagents when cancelling a parent turn. |
+-| `ui.collapsed_edit_blocks` | `boolean` | `yes` | `user` | Show edits as one-line +N/-M summaries. Also GROK_COLLAPSED_EDIT_BLOCKS. |
+ | `ui.combine_queued_prompts` | `boolean` | `yes` | `user` | Merge consecutive plain follow-ups into one turn. |
+ | `ui.compact_mode` | `boolean` | `yes` | `user` | Denser message padding. Also `/compact-mode`. |
+ | `ui.confirm_before_rewind` | `boolean` | `yes` | `user` | Ask before rewinding conversation history. |
++| `ui.copy_inline_code_backticks` | `boolean` | `yes` | `user` | Daemon route only, while `features.inline_code_copy` is on: a copy of a reply, a `/btw` answer, a thinking block or a question card puts backticks around the inline code it holds, unless the copy lies inside one inline code span. Default true. Also Mouse in `/settings`. |
+ | `ui.dashboard_preview` | `boolean` | `yes` | `user` | The dashboard preview and reply panel appear by default (Appearance in `/settings`). |
++| `ui.debug_panels` | `array of strings` | `yes` | `user` | `/debug` panels to open at startup (`tps`, `fps`, `scroll`); toggling a panel with `/debug tps`, `/debug fps` or `/debug scroll` rewrites the list. |
+ | `ui.contextual_hints.image_input` | `boolean` | `yes` | `user` | Clipboard image paste tip when the model accepts images. |
+ | `ui.contextual_hints.plan_mode` | `boolean` | `yes` | `user` | Suggest plan mode (Shift+Tab) for planning-style prompts. |
+ | `ui.contextual_hints.send_now` | `boolean` | `yes` | `user` | After queuing a mid-turn follow-up, Enter on an empty prompt sends now. |
+ | `ui.contextual_hints.small_screen` | `boolean` | `yes` | `user` | Suggest `/compact-mode` on short terminals. |
+ | `ui.contextual_hints.ssh_wrap` | `boolean` | `yes` | `user` | Recommend `grok wrap` when SSH lacks a clipboard sink. |
++| `ui.contextual_hints.thinking_collapse` | `boolean` | `yes` | `user` | After three closed thoughts while expand-all thinking is on, remind you of the key that turns that off. |
+ | `ui.contextual_hints.undo` | `boolean` | `yes` | `user` | Ctrl+Z restores a wiped prompt draft tip. |
+ | `ui.contextual_hints.word_select` | `boolean` | `yes` | `user` | After double-click with fold/nav selection, point at Word select in settings. |
+-| `ui.cursor_blink` | `boolean` | `yes` | `user` | Force blinking (true) or steady (false) block cursor. Unset inherits the terminal. |
+-| `ui.default_selected_permission` | `string` | `yes` | `user` | Preselected approval row on the first prompt of a session. Also GROK_DEFAULT_SELECTED_PERMISSION. |
++| `ui.cursor_blink` | `boolean` | `yes` | `user` | Force a blinking (true) or steady (false) block cursor, which also sets whether the vim prompt's Normal-mode block and Insert-mode bar blink; unset inherits the terminal's cursor and keeps those shapes steady. |
++| `ui.default_selected_permission` | `string` | `yes` | `user` | Preselected approval row on the first approval prompt after Grok starts. Also GROK_DEFAULT_SELECTED_PERMISSION. |
+ | `ui.display_refresh.auto_cadence_enabled` | `boolean` | `yes` | `user` | Match stream/scroll cadence to display refresh rate. Also GROK_DISPLAY_REFRESH_AUTO_CADENCE. |
+ | `ui.follow_up_behavior` | `queue / steer` | `yes` | `user` | Mid-turn follow-up routing. |
+ | `ui.fork_secondary_model` | `string` | `yes` | `user` | Model for the secondary agent when forking. Defaults to the main default model. |
+-| `ui.group_tool_verbs` | `boolean` | `yes` | `user` | Fold consecutive read/search/list tool rows. Also GROK_GROUP_TOOL_VERBS. |
+ | `ui.hunk_tracker_mode` | `agent_only / all_dirty / off` | `yes` | `user` | File-change hunk tracking. Also GROK_HUNK_TRACKER and `--hunk-tracker-mode`. |
++| `ui.inline_turn_status` | `boolean` | `yes` | `user` | Daemon route only, while `features.inline_turn_status` is on: draw the turn status row (the spinner, the activity, the timers and `[stop]`) under the transcript's last row. The row stays above the prompt once the transcript fills its pane or you scroll up. Default true. Also Appearance in `/settings`. |
+ | `ui.invert_scroll` | `boolean` | `yes` | `user` | Reverse vertical scroll direction. Also GROK_INVERT_SCROLL. |
+-| `ui.keep_text_selection` | `flash / hold / word_select` | `yes` | `user` | In-app selection: brief flash, hold, or double-click word select. |
++| `ui.keep_text_selection` | `flash / hold / word_select` | `yes` | `user` | In-app selection: brief flash, hold, or word select on messages (line items still expand). Default `word_select`. |
++| `ui.kitty_keyboard` | `auto / query` | `yes` | `user` | `query` also asks terminals Grok can't identify, and Windows Terminal, whether they support the Kitty keyboard protocol, which Grok enables only if the terminal says yes. Default `auto`. Restart required. Also GROK_KITTY_KEYBOARD. |
++| `ui.link_urls` | `auto / show` | `pin` | `user` | Whether a markdown link's URL shows after its label: `auto` hides it where the terminal renders links, only while `features.link_url_hiding` is on. Default `auto`. Also `GROK_LINK_URLS`. A remote default applies only when nothing sets it locally. |
+ | `ui.max_thoughts_width` | `number` | `yes` | `user` | Column width for the thoughts panel (40–500). |
+ | `ui.mouse_reporting_toggle` | `boolean` | `yes` | `user` | Ctrl+R in scrollback toggles terminal mouse capture. Also GROK_MOUSE_REPORTING_TOGGLE. |
++| `ui.multiline_default` | `boolean` | `yes` | `user` | Start sessions and the dashboard in multiline input, where Enter inserts a newline and Shift+Enter or Alt+Enter sends (Editor in `/settings`). |
+ | `ui.page_flip_on_send` | `boolean` | `yes` | `user` | Snap the sent prompt to the top of the viewport. |
+-| `ui.permission_mode` | `default / ask / auto / always-approve` | `yes` | `user` | Default tool-permission behavior. Enterprise locks use requirements.toml. |
++| `ui.permission_mode` | `default / ask / auto / always-approve / bypassPermissions` | `yes` | `user` | Permission mode new sessions start in; `bypassPermissions` means `always-approve`. Default `auto` in the TUI and `ask` for `grok -p` and `grok agent`. Enterprise locks use requirements.toml. |
+ | `ui.prompt_suggestions` | `boolean` | `yes` | `user` | Next-prompt ghost text after each turn. Also GROK_PROMPT_SUGGESTIONS; a remote kill-switch can disable it fleet-wide. |
+ | `prompt_suggestions.max_output_tokens` | `number` | `yes` | `user` | Visible-output tokens for the suggestion call; clamped to 16–256, default 64, with a separate reserve for reasoning. Remote-overridable. |
+ | `prompt_suggestions.temperature` | `number` | `yes` | `user` | Sampling temperature for the suggestion call (default 0.2). Remote-overridable. |
+ | `prompt_suggestions.reasoning_effort` | `none / minimal / low / medium / high` | `yes` | `user` | Reasoning effort for the suggestion call; default and `none` disable reasoning, while other values use a supported model effort. Remote-overridable. |
+-| `ui.remember_tool_approvals` | `boolean` | `yes` | `user` | Show per-tool Always allow options. Also GROK_REMEMBER_TOOL_APPROVALS. |
++| `ui.remember_tool_approvals` | `boolean` | `yes` | `user` | Show per-tool Always allow options. Also GROK_REMEMBER_TOOL_APPROVALS. On the daemon route a change applies at the next prompt, except that Grok's background service keeps the value it started with, until it restarts, in its own check of whether a saved approval answers an ask rule. There a remote `false` stays until an answer sets it `true`, Grok restarts, the login changes or remote settings are turned off. While a config, managed or requirements file fails to load, it can turn off but not back on in a session that is already open; a session that opens, or a background service that starts, while a config or managed file fails reads only the requirements, `GROK_REMEMBER_TOOL_APPROVALS` and remote settings, and while only a requirements file fails it reads the other files, as before. On the shell route a change applies to sessions opened after it. |
+ | `ui.render_mermaid` | `auto / on / off` | `yes` | `user` | How mermaid fences render: clickable open row or raw source. |
+ | `ui.screen_mode` | `fullscreen / minimal` | `yes` | `user` | Default render mode for plain `grok`. Restart required. |
+ | `ui.scroll_lines` | `integer` | `yes` | `user` | Lines per scroll tick (1–10). Also GROK_SCROLL_LINES. |
+ | `ui.scroll_mode` | `auto / wheel / trackpad` | `yes` | `user` | Scroll input classification. Also GROK_SCROLL_MODE. |
+ | `ui.scroll_speed` | `integer` | `yes` | `user` | Mouse/trackpad scroll speed multiplier (1–100). Also GROK_SCROLL_SPEED. |
+-| `ui.show_thinking_blocks` | `boolean` | `yes` | `user` | Show thinking/reasoning blocks while streaming. Also GROK_SHOW_THINKING_BLOCKS. |
+-| `ui.show_timeline` | `boolean` | `yes` | `user` | Per-turn tick rail instead of the scrollbar. |
+-| `ui.show_timestamps` | `boolean` | `yes` | `user` | Clock time next to messages. Also `/timestamps`. |
+-| `ui.simple_mode` | `boolean` | `yes` | `user` | Readline prompt editing when true; experimental vim prompt keys when false. |
++| `ui.show_thinking_blocks` | `boolean` | `pin` | `user` | Show thinking/reasoning blocks while streaming. Default true. Also `GROK_SHOW_THINKING_BLOCKS`. A remote default applies only when nothing sets it locally. |
++| `ui.show_timeline` | `boolean` | `pin` | `user` | Per-turn tick rail instead of the scrollbar. Default false. Also `GROK_SHOW_TIMELINE`. A remote default applies at the next start, and only when nothing sets it locally. |
++| `ui.show_timestamps` | `boolean` | `pin` | `user` | Legacy on/off mirror of `ui.timestamps` that every write keeps in sync; see the timestamps note under this table. |
++| `ui.simple_mode` | `boolean` | `—` | `user` | Retired and has no effect; Grok ignores it and no longer writes it. `grok doctor` flags it in your `config.toml`, and for `false` points at `keys.vim = "all"`. |
++| `ui.single_ctrl_c_quit` | `boolean` | `yes` | `user` | One `Ctrl+C` quits when that would drop no draft or unfinished work (Editor in `/settings`); default false asks for a second press. |
+ | `ui.status_line.command` | `string` | `yes` | `user` | Script for a `command` status line. Campaigns strip this path; a requirements layer still merges it. |
+-| `ui.status_line.type` | `disabled / command` | `yes` | `user` | Optional status-line row above the shortcuts bar. Off by default. See the status-line user guide. |
++| `ui.status_line.type` | `builtin / command / disabled` | `yes` | `user` | Optional status-line row above the shortcuts bar. Off by default. See the status-line user guide. |
+ | `ui.theme` | `string` | `yes` | `user` | Color theme name, or `auto`/`system` to follow the OS. Also `/theme` and GROK_THEME. |
++| `ui.timestamp_format` | `12h / 24h` | `yes` | `user` | Clock style of the short message time: `8:23 PM` or `20:23`. Default `12h`. Daemon route only; the shell route ignores it. The hover time is always 24-hour. Restart required. |
++| `ui.timestamps` | `off / minimal / on` | `pin` | `user` | Which rows show the clock time: none, only your prompts and each turn's `Worked for …` line, or every message. Default `on`. Also `/timestamps` and `GROK_TIMESTAMPS` (a mode or a boolean). A remote default applies at the next start, and only when nothing sets it locally. |
++| `ui.tool_call_density` | `detailed / compact-shells / compact-ungrouped / compact-grouped / compact-all-grouped` | `pin` | `user` | How much of each tool call the transcript shows, from edit diffs and shell output to folded summary rows. Default `compact-all-grouped`. The retired `group_tool_verbs`, `collapsed_edit_blocks` and pager.toml `expanded_by_default` still pick a starting level; see the migration note under this table. A remote `ui_defaults.tool_call_density` (same values) applies at the next start, and only when nothing sets it locally. Also `/density` and `GROK_TOOL_CALL_DENSITY`. |
++| `ui.turn_token_count` | `boolean` | `yes` | `user` | Daemon route only: the count beside the turn timer is the tokens the running turn added (the model's output and its tools' results), not the session's tokens in context. Default false. Also Appearance in `/settings`. |
+ | `ui.ui_theme` | `string` | `yes` | `user` | Legacy alias for `ui.theme`. |
+-| `ui.vim_mode` | `boolean` | `yes` | `user` | Vim keys in the scrollback, not the prompt. Also `/vim-mode`. |
++| `ui.vim_mode` | `boolean` | `pin` | `user` | Deprecated; use `keys.vim`. `false` reads as `off` and `true` as `nav`, unless the same file sets a valid `keys.vim` (an unrecognized value counts as unset). `grok doctor` flags it in your `config.toml`. |
+ | `ui.voice_capture_mode` | `hold / toggle` | `yes` | `user` | Hold-to-talk or press-to-toggle voice capture. |
+ | `ui.voice_keybind_enabled` | `boolean` | `yes` | `user` | Enable Ctrl+Space / F8 for voice dictation. `/voice` still works when false. |
+ | `ui.voice_stt_language` | `string` | `yes` | `user` | Speech-to-text language code or `auto`. Overrides `[voice].language` for the session. |
+ | `ui.yolo` | `boolean` | `pin` | `user` | Always-approve tool calls. Requirements can pin false and block `--yolo`. |
+ 
++How `ui.timestamps` and the legacy `ui.show_timestamps` combine:
++
++- A file that sets only `show_timestamps` counts as setting `timestamps` to `on` or `off`, so it overrides lower files.
++- When one file sets both and they contradict (`false` with `minimal` or `on`, `true` with `off`), the top-level `[ui]` table of your `config.toml` resolves to `show_timestamps`; every other file, and every `[[version_overrides]]`, `[[experiments]]` or `[[campaigns]]` patch, resolves to `timestamps`.
++- When you edit your `config.toml` by hand, change both keys or delete `show_timestamps`.
++
++How the retired `ui.group_tool_verbs`, `ui.collapsed_edit_blocks` and pager.toml `scrollback.blocks.edit.expanded_by_default` pick a starting `ui.tool_call_density` (admins who pin or manage either `[ui]` key should set `ui.tool_call_density` instead):
++
++- `collapsed_edit_blocks = true` or `expanded_by_default = false` starts at `compact-ungrouped`; otherwise `collapsed_edit_blocks = false`, `expanded_by_default = true` or `group_tool_verbs = false` starts at `compact-shells`. `group_tool_verbs = true` maps to no level and is logged once.
++- Grouping can't be turned off: reads and searches fold at every level, so `group_tool_verbs = false` gets the level that groups least.
++- The tiers rank highest first: a requirements or MDM pin, the environment (GROK_TOOL_CALL_DENSITY, then GROK_COLLAPSED_EDIT_BLOCKS and GROK_GROUP_TOOL_VERBS), your `config.toml` with `pager.toml`, then a managed file or campaign. Each retired key takes its value from the highest tier that sets it, so keys in different tiers combine as they did before. A tier's own `tool_call_density` supersedes the retired keys of its tier and every tier below it; retired keys set above it outrank it, mapped without the keys below. A pinned retired key therefore outranks a user's own `tool_call_density`.
++- Remote values of the retired keys are ignored.
++
++How campaigns and broken files affect `ui.timestamps`, `ui.show_timeline`, `ui.show_thinking_blocks`, `ui.tool_call_density`, and `ui.link_urls`:
++
++- A `[[campaigns]]` patch ranks below your `config.toml` and above `managed_config.toml`, so a key you set yourself keeps your value while the campaign's other patches still apply.
++- If a config file cannot be parsed, the files that still parse keep applying, and campaigns and remote defaults are skipped until it is fixed.
++
+ ### `version_overrides`
+ 
+ | Key | Type / Values | Requirements | Managed | Details |
+ | --- | --- | --- | --- | --- |
+-| `version_overrides` | `array of tables` | `yes` | `user` | Per-CLI-version config patches applied before merge. See `[[version_overrides]]`. |
++| `version_overrides` | `array of tables` | `yes` | `—` | Per-CLI-version config patches applied to the file that holds them before the files merge; see `[[version_overrides]]`. They cannot set `cli.channel`. |
+ 
+ ### `voice`
+ 
+@@ -678,7 +848,8 @@
+ 
+ | Key | Type / Values | Requirements | Managed | Details |
+ | --- | --- | --- | --- | --- |
+-| `workflows.enabled` | `boolean` | `yes` | `user` | Enable workflows. |
++| `workflows.enabled` | `boolean` | `yes` | `user` | Enable workflows. Default true. Also `GROK_WORKFLOWS`. When it's turned off remotely, neither this key nor the variable turns it back on. |
++| `workflows.runtime` | `node / deno` | `pin` | `user` | Daemon route only: the runtime workflow scripts and Execute cells run on. `node` runs them on Node in Grok's script sandbox, or on Grok's bundled Deno where that sandbox can't run them; `deno` runs them on the bundled Deno. A runtime this build doesn't know reads as unset, and config.toml warns about one. Default `deno`. Also `GROK_WORKFLOWS_RUNTIME`, and a remote setting. Read at launch. |
+ 
+ ### `worktree`
+ 
+@@ -700,6 +871,13 @@
+ 
+ The **Managed** column on the tables above is the per-key answer: `fleet` means the fleet value stands, `user` means the user's file wins, `—` means this file is ignored.
+ 
++Example fleet default for a custom channel (a developer's `config.toml` still wins on this key):
++
++```toml
++[cli]
++channel = "nightly"
++```
++
+ ## requirements.toml
+ 
+ `requirements.toml` is an admin-enforced file. Locations: `$GROK_HOME/requirements.toml` (signed cache) then `/etc/grok/requirements.toml`, then macOS MDM `ai.x.grok`. The **Requirements** column on the `config.toml` tables lists every `config.toml` key this file accepts (`pin` or `yes`). Omitted keys stay unconstrained.
+@@ -708,23 +886,842 @@
+ 
+ | Key | Type / Values | Default | Details |
+ | --- | --- | --- | --- |
+-| `fail_closed` | `boolean` | `false` | Refuse to start when signed requirements or version_overrides cannot be applied; default false. |
++| `fail_closed` | `boolean` | `false` | Refuse to start when signed requirements or version_overrides cannot be applied; default false. Grok Build always refuses to start when `requirements.toml` cannot be read or parsed. |
+ | `features.image_edit` | `boolean` | — | Pin image_edit availability. Requirements only; a user-file entry is unrecognized and unset leaves the remotely configured default. |
++| `features.writeback` | `boolean` | — | Pin session writeback, which syncs session history to code.grok.com. `false` keeps sessions local whatever `--storage-mode`, `GROK_STORAGE_MODE`, or remote settings say. `true` still needs grok.com auth. Requirements only. |
+ | `ui.disable_bypass_permissions_mode` | `boolean` | — | Lock always-approve off. The lock is enforced only from a requirements layer; true in user or managed files is ignored. |
+ 
+ Policy pins such as `allow_managed_hooks_only` (see [Hooks](10-hooks.md#allow-only-managed-hooks)) and the MCP and marketplace lists (see [Plugins](09-plugins.md#restrict-which-mcp-servers-can-run)) are accepted in `requirements.toml` and `managed_config.toml` alike and only ever tighten.
+ 
+ `[[hooks.<Event>]]` tables are accepted in every config file. Hooks from the signed requirements cache and the root-owned `/etc/grok` files are enforced; see [Hooks](10-hooks.md#enforced-hooks).
++
++## Admin-only keys
++
++These keys are read only from `requirements.toml` and `managed_config.toml`. A `config.toml` value changes nothing, and `grok inspect` warns about it.
++
++| Key | Type / Values | Default | Details |
++| --- | --- | --- | --- |
++| `allow_hosted_models` | `boolean` | `true` | `false` keeps the daemon route off hosted inference, so a launch no model endpoint serves is refused. `false` in any of these files wins. A file naming a model endpoint turns it off unless `true` is set at that file's rank or above: macOS MDM `ai.x.grok`, then `/etc/grok/requirements.toml`, then a signed `~/.grok/requirements.toml`, then `/etc/grok/managed_config.toml`, then `~/.grok/managed_config.toml` and an unsigned `~/.grok/requirements.toml`. `[endpoints]` model URLs count only off xAI's hosts. While hosted inference is off, the `[auth]` login can still serve at a `cli_chat_proxy_base_url` off xAI's hosts that one of these files sets. A model entry, provider entry or URL the loader skips for not parsing, or an `[endpoints]` model URL or `cli_chat_proxy_base_url` that doesn't parse, counts as naming one. |
+ 
+ ## What happens when a setting is refused
+ 
+ | Situation | What Grok Build does |
+ | --- | --- |
+ | A developer sets a key you pinned | The pinned value applies. `grok inspect` lists the requirements file that contributed. |
++| A developer sets an admin-only key in `config.toml` | It changes nothing, and `grok inspect` says to set it in `requirements.toml` or `managed_config.toml`. |
+ | A developer sets a key you shipped in `managed_config.toml` | Their value applies, except `features.remote_fetch`. Pin the key instead if it must hold. |
+ | `requirements.toml` is missing or its signature does not verify | The pins do not apply, and Grok Build starts without them. Set `fail_closed = true` to refuse to start instead. |
++| `requirements.toml` exists but cannot be read or parsed, or the MDM payload cannot be decoded | Grok Build refuses to start and names the file. A broken `~/.grok/requirements.toml` must be fixed or deleted on the machine; the deployment sync writes it again at the next start. |
+ | A pinned key names a value this version does not recognise | The key is ignored and the rest of the file still applies. |
+ 
+ ## Check what is in effect
+ 
+ Run `grok inspect` on the developer's machine. It lists every config file that contributed, including requirements and managed layers, so a policy that is not applying is visible in one command.
++grok cloneDepth-1 Grove clone, --full-history, and safe deepen/switch commands# grok clone
++
++`grok clone` fetches a Git repository into a Grove content store and mounts a
++projected working tree (NFS on macOS, FUSE on Linux). Each invocation reads
++`GROK_CLONE` / `GROVE_CLONE` in this process, then grok enable-all
++(`GROK_GROVE` or `[cli] grove` in `~/.grok/config.toml`), then `[clone] enabled`
++in Grove config (`~/.config/grove/config.toml`). The Grove daemon does not
++authorize Clone IPC.
++
++This does **not** enable Grove for session / `-w` worktrees. Those use a
++separate gate (`GROK_WORKTREE_TYPE` and `[cli] grove_worktree` in
++`~/.grok/config.toml`; see [Configuration reference](26-config-reference.md)).
++`GROK_WORKTREE_TYPE` and `[cli] grove_worktree` do **not** enable `grok clone`.
++`GROK_CLONE` / `GROVE_CLONE` / `[clone] enabled` do **not** enable session /
++`-w` Grove for other checkouts. A worktree created from inside a Grove clone
++uses Grove without any flag; `GROK_WORKTREE_TYPE=copy` or
++`[cli] grove_worktree = false` keeps it on copy.
++
++To turn **both** surfaces on without touching the specific knobs:
++
++```bash
++export GROK_GROVE=1
++# or in ~/.grok/config.toml:
++# [cli]
++# grove = true
++```
++
++Specific knobs still win: `GROK_WORKTREE_TYPE=copy` keeps session worktrees on
++copy while clone can stay on; `GROK_CLONE=0` keeps `grok clone` off while
++worktrees can stay on.
++
++```bash
++grok clone <url> [dir] [--branch NAME] [--full-history]
++```
++
++## History
++
++**Default is a depth-1 bootstrap** of the selected branch (`blob:none` +
++`--depth=1`). Only that branch is advertised as a remote-tracking ref.
++
++Use `--full-history` when you need complete commit history, tags, or every
++remote branch at clone time (the previous default).
++
++After a depth-1 clone, these commands deepen **only the selected branch**:
++
++```bash
++git fetch --deepen=N origin
++git fetch --unshallow origin
++```
++
++Fetching another branch needs an explicit depth-limited refspec. An ordinary
++`git fetch origin` or `git fetch origin other` will not pull that branch's
++full history through the default refspec:
++
++```bash
++git fetch --depth=1 origin refs/heads/NAME:refs/remotes/origin/NAME
++```
++
++A default shallow clone requires a Grove daemon that understands the
++`clone_shallow` RPC. If the client refuses, restart or update the daemon (or
++pass `--full-history`):
++
++```bash
++grove daemon --foreground
++```
++
++On macOS you can also install a KeepAlive agent:
++
++```bash
++grove doctor --install-agent
++```
++
++## Authentication
++
++Git credentials for a clone belong to the **Grove daemon**, not to `grok login`.
++The two are separate worlds:
++
++| World | Covers | Commands | Store |
++|-------|--------|----------|-------|
++| Grok | the model and API | `grok login`, `grok logout` | `~/.grok/auth.json` |
++| Grove Git | the remote this clone fetches from | `grove status`, `grove reload-credentials` | the daemon's credential cell, built from `auth_mode` in Grove config (`git credential` helper, a carrier token file, or `GROVE_AUTH_TOKEN`) |
++
++`grok clone` never reads `~/.grok/auth.json` for Git. Signing into Grok does not
++give the daemon a credential for the remote, and neither does
++`[clone] enabled = true`: that flag is a **product gate** deciding whether
++`grok clone` runs at all, not authorization for GitHub.
++
++When Grove classifies a failure as a credential problem, the clone prints the
++class and the commands that own it, without the remote URL:
++
++```
++Grove Git credentials rejected (unavailable).
++Grove Git credentials belong to the Grove daemon, not `grok login`.
++Check `grove status` then `grove reload-credentials`.
++```
++
++| Class | Meaning | Next step |
++|-------|---------|-----------|
++| `unavailable` | the daemon had no usable credential, or the remote rejected it | `grove status --json \| jq .auth.live_provider` names the live provider; fix that source, then `grove reload-credentials` |
++| `expired-static` | the token expired and this deployment does not refresh tokens | start a new session, or enable `GROVE_TOKEN_ROTATION=expected` |
++| `carrier-stale` | the daemon waited for a carrier rewrite and still holds the rejected token | wait for the rewrite, or `grove reload-credentials` |
++| `other` | the credential provider failed for another reason | `grove status`, then `grove reload-credentials` |
++
++Only `expired-static` and `carrier-stale` add their own line to the message. The
++advice for `unavailable` depends on which provider the daemon holds, and the
++clone never reads that, so it stays on `grove status` and `grove doctor`.
++
++One credential rejection stays unclassified: when a token cannot see a private
++repository, GitHub answers as if the repository did not exist. That is
++indistinguishable from a typo in a public URL, so the clone reports it as a
++missing repository rather than guessing at credentials.
++
++`grove status` prints the daemon's credential health on its first line, even
++with no mounts, and lists a degraded or unavailable cell under ATTENTION with
++its hint, and the command that loads the fixed credentials as its fix:
++
++```
++grove 0.1.0 · daemon up 12m46s, pid 1846444 · auth degraded
++...
++ATTENTION
++  warn  daemon  Git credentials degraded (carrier-stale): wait for carrier rewrite, or grove reload-credentials
++                > grove reload-credentials
++```
++
++`grove status --json | jq .auth` prints the whole block:
++
++```json
++{
++  "configured_mode": "auto",
++  "live_provider": "git-delegate",
++  "health": "ok",
++  "reload": "supported",
++  "hint": "credentials look healthy",
++  "summary": "mode=auto live=git-delegate health=ok last=- reload=supported"
++}
++```
++
++`configured_mode` is the configured `auth_mode`; `live_provider` is the provider
++the daemon actually holds. They can disagree — that is the case
++`grove reload-credentials` exists to fix. For example, with `auth_mode = auto`,
++a daemon that started before a token file was written stays on `git-delegate`
++until the cell is rebuilt.
++
++```bash
++grove reload-credentials
++# grove: credentials reloaded → token-file
++```
++
++Reload rebuilds the cell from env and disk and prints the provider it landed on;
++it prints no secrets. It cannot create a login: with `auto` or `git` and no
++carrier token, configure `git credential` or `gh auth` first, then reload.
++
++`grove doctor` reports the same fields as one finding: `auth.ok`,
++`auth.degraded`, `auth.unavailable`, `auth.daemon-down`, or `auth.old-daemon`.
++
++## Daemon
++
++`grok clone` uses a live Grove daemon. If the control socket is down, it starts
++`grove daemon --foreground` as a detached process (so exiting or Ctrl-C on
++`grok` does not take the daemon or its mounts down) and waits for the socket.
++
++The `grove` binary is resolved from `PATH`, then from the directory of the
++`grok` executable (for example `~/.grok/bin/grove` next to `grok`). There is
++no separate install location. macOS has no PATH package for grove; build it
++in a checkout that has the grove crate:
++
++```bash
++cargo build -p grove --release
++```
++
++On Linux, clone needs a usable FUSE before it starts a daemon: `/dev/fuse` must
++exist, and either this user can open it or a setuid `fusermount3` / `fusermount`
++helper is on `PATH` (Grove mounts through either route). Missing FUSE is a hard
++error with install commands, not a hang. When a daemon is already running the
++check is skipped, since that daemon may hold privileges this process does not.
++
++On Windows, clone mounts through ProjFS (Windows Projected File System),
++which needs the `Client-ProjFS` optional feature; `grove doctor` reports
++whether it is enabled. Build-output directories such as `target` and
++`node_modules` are redirected out of the projected tree as NTFS junctions
++(`[redirects] windows_junction`, on by default).
++
++## Managing clones
++
++grok keeps no record of a clone. The Grove daemon that mounted it owns it, and
++the worktree commands ask every running daemon for its clones:
++
++```bash
++grok worktree list                 # registry worktrees, then unfinished copies, then a Grove clones table
++grok worktree list --type clone    # clones only (add --json for machine output)
++grok worktree show <path-or-store-id>
++grok du                            # clones get their own section, outside the total
++grok worktree rm <path-or-store-id>
++grok worktree rm --keep-store <path-or-store-id>
++grok worktree rm --dry-run <path-or-store-id>   # says what would happen to the store
++```
++
++Each clone row names the daemon that owns it, its state (`mounted`,
++`unmounted`, or `orphaned store` for a store the daemon keeps with no mount),
++the origin URL the daemon recorded at clone time (credentials, query and
++fragment removed) and the history it produced. Sizes come from the daemon and
++are shown only for mounted clones; grok never walks a clone or its store. When
++no daemon is running, no clones are listed; a daemon too old to list its clones
++is named with a hint to restart it.
++
++`rm` sends the request to the daemon that listed the clone. The daemon
++unmounts it, drops it from its registry and moves the store out of its
++`repos/` directory in one step, then deletes it in the background (a delete
++cut short is finished once the daemon that owns the data directory starts
++again, including after `grove restart`). With `--keep-store` the store stays
++on disk and shows up as an orphaned store; `rm` of that store path or id
++deletes it later. A store id that two daemons share is refused; pass the path
++instead. A store the daemon did not create under its data directory (for
++example one mounted with `grove mount --store`) is never deleted.
++
++Only one daemon runs on a data directory: it holds the directory's lock for
++its whole life, and another daemon started on the same directory (for example
++under another `XDG_RUNTIME_DIR` or `GROVE_CONTROL_SOCK`) refuses to start and
++names the one that holds it. `grove restart` hands the lock to the new daemon. The
++daemon also refuses to start when the data directory is a symlink (set
++`data_dir` in the grove config to its target) or sits on a filesystem without
++working advisory locks.
++
++grok never deletes Grove files itself. `rm` refuses a path inside a Grove data
++directory that no running daemon lists (start that daemon and retry), a path
++inside a mount of a daemon too old to list clones (restart it), and any path it
++cannot place while a running daemon does not answer.
++
++`rm` refuses, before anything changes, while a grok worktree was made from the
++clone, while Grove worktrees were forked from it, and, unless `--keep-store`
++is given, while other mounts or linked worktrees keep data in its store
++(entries under the store's `git/worktrees/`, including ones made with plain
++`git worktree add`; stale entries that `git worktree prune` would drop do not
++count). `--dry-run` reports the same refusals.
++
++`grok worktree gc` never touches clones. Local-view clones (made from a
++checkout of the same URL) created before clones were recorded are not listed;
++remove one with `grove unmount --forget <dir>`.
++Moving from Rhai WorkflowsConverting .rhai workflows to JavaScript modules, and what replaces pause, save, and budget()# Moving from Rhai Workflows
++
++On the daemon route a workflow is a JavaScript module, and `.rhai` workflows don't run. When you run a `.rhai` workflow, Grok converts it into a module. This page covers that conversion and what replaces the parts of Rhai workflows that are gone. To write a module yourself, see [Workflows on the daemon route](04-slash-commands.md#workflows-on-the-daemon-route).
++
++## Running a `.rhai` workflow
++
++`/workflow list` lists the `.rhai` files in `.grok/workflows/` and `~/.grok/workflows/` with the modules. When you run one by name, `/<name> [args]` or `/workflow <name> [args]`:
++
++1. When the conversion's turn starts, a line in the conversation says that `/<name>` converts `<name>.rhai` into `<name>.js` beside it, whether it starts it, and how to undo the conversion.
++2. The model writes `<name>.js` beside the script, checks that it loads, and starts it with your args, unless they ask for an agent budget under 1,024.
++3. You approve the write and the start, if any, as you would any file write and any workflow the model starts.
++
++The conversion never edits, moves, or deletes the `.rhai` file. Once `<name>.js` is a valid workflow, `/<name>` and `/workflow list` use it instead of the script. To undo the conversion, delete `<name>.js`.
++
++A run a conversion starts gets the default agent budget of 1,024, the most a run may start: past it, further agents are refused and the run doesn't pause. If your args ask for less, with `--agent-budget N` first or an `agent_budget` key, the model writes and checks `<name>.js` but doesn't start it, and its reply gives the command that starts it with that budget.
++
++If you change `<name>.rhai` after the conversion, starting `/<name>` says so. `/migrate-workflow <name>` converts it again, replacing `<name>.js` and any edits you made to it, unless your edits removed its `Converted from` line, in which case it stops and says so.
++
++## Converting without running
++
++- `/migrate-workflow <name>` converts one script and doesn't start it. `/migrate-workflow <name> [args]` also starts it with those args, unless they ask for an agent budget under 1,024.
++- `/migrate-workflow --dry-run` checks every `.rhai` file in the project and user workflows folders, and `/migrate-workflow --dry-run <name or path>` checks one. It writes and starts nothing. Each script gets one line, starting with its path, that says whether it converts, what blocks it and what to change, or that a `.js` module is already there.
++- `/migrate-workflow --all` converts the `.rhai` files that have no `.js` module yet, a batch at a time, and starts none of them. A script that is blocked or fails its check gets a line saying why, and the others still convert; one that fails its check keeps the `<name>.js` it wrote. In a project folder you haven't trusted, it writes nothing there and says to trust the folder. A script your read rules refuse gets a line saying so and is skipped. Its last line says how many are left; run it again for the rest.
++
++## When a script can't convert
++
++Some Rhai features have no counterpart in a module, such as `budget()`, `await_user`, or an agent that runs in its own worktree. When a script uses one, the conversion stops before it writes anything and says what blocks it and what to change so it converts. If you can't make that change, port the script by hand as `<name>.js`.
++
++## What replaces what
++
++| In a Rhai workflow | On the daemon route |
++|---|---|
++| `/workflow pause <run>` | `/workflow stop <run>`, then `/workflow <name>` starts the workflow again from the beginning |
++| `/workflow save <run>` | Your own and the project's workflows are already `.js` files in their workflows folder, so edit one there. To keep a script the model ran without a file, ask the model to write it as a workflow |
++| `budget()` | Fixed numbers in place of the values the script reads from it, and `--agent-budget N` when you start the run. A module can't read its budget |
++| `meta.name`, `meta.description` | `name` and `description` in the module's front matter |
++| `--effort` | Not available on this route yet. Set the session's effort before you start a workflow: its agents that name no model run the session's model and settings. An agent can name its own model and settings in `host.agent` (see [Workflows on the daemon route](04-slash-commands.md#workflows-on-the-daemon-route)) |
++
++## Turning conversion off
++
++Set `workflow_conversion = false` under `[features]` in `config.toml`, or `GROK_WORKFLOW_CONVERSION=0` (see the [Configuration Reference](26-config-reference.md#features)). Running a `.rhai` workflow by name then tells you to port it as `<name>.js`. `/migrate-workflow` still converts when you ask.
++
++## Headless runs
++
++In a `grok -p` run, Grok sends a `.rhai` workflow run by name to the model as text rather than converting it, and `/workflow list` says so (see [Workflows and Background Work](14-headless-mode.md#workflows-and-background-work)). To convert your scripts from a shell script or CI, run `grok -p '/migrate-workflow --all' --always-approve --trust`, and run it again while its last line says some are left. A headless run can't ask you anything, so pass `--always-approve` (or set rules that allow its writes and checks) and `--trust`, which lets it read and import the project's workflows (see [Always-approve for automation](14-headless-mode.md#always-approve-for-automation)). `--trust` also turns on the folder's hooks, MCP servers, and project instructions, so use it only on a checkout you trust (see [Permissions and Safety](22-permissions-and-safety.md)).
++hooks-and-plugins.mdHooks & Plugins GuideUsing hooks, plugins, and marketplace# Hooks & Plugins Guide
++
++Grok Build supports **hooks** (event-driven shell commands) and **plugins** (bundles of skills, agents, hooks, and MCP servers). Both are managed through a unified modal interface.
++
++## Opening the Modal
++
++| Method | Opens on tab |
++|--------|-------------|
++| `/plugins` | Plugins |
++| `/hooks` | Hooks |
++
++## Tabs
++
++The modal has six tabs: **Hooks**, **Plugins**, **Marketplace**, **Skills**, **Workflows**, and **MCP Servers**. Switch with `Tab` or `Shift+Tab`.
++
++---
++
++## Hooks Tab
++
++Hooks are shell commands (or HTTP calls) that run automatically on events like `session_start`, `post_tool_use`, `notification`, etc. See [Creating Custom Hooks](custom-hooks.md) for how to write your own.
++
++Hooks are grouped by source:
++- **Global hooks** — from `~/.grok/hooks/`
++- **Project hooks** — from `.grok/hooks/` in your repo
++- **Plugin hooks** — bundled with installed plugins
++- **Custom hooks** — added manually via a path
++
++Each hook's row names the file it came from and its event (`session-notify · Prompt Submit`), with ` /<matcher>` when it has one, `[disabled]` when it is off, and `[policy]` when managed policy pins it. Expanding a row shows its matcher, the **command** or **URL** that runs (line breaks joined, cut off after 120 columns), its timeout and its folder.
++
++### Shortcuts (Hooks tab)
++
++| Key | Action |
++|-----|--------|
++| `l` | Reload all hooks |
++| `a` | Add hook from path |
++| `r` | Remove selected hook |
++| `e` | Enable / disable selected hook |
++| `Space` | Expand / collapse group |
++
++---
++
++## Plugins Tab
++
++Plugins are directories containing any combination of skills, agents, hooks, and MCP server configs.
++
++Each plugin shows (when expanded):
++- **Name** and **version**
++- **Scope** — `user`, `project`, `cli`, or marketplace source name
++- **Skills** — names or count
++- **Agents** — names or count
++- **Hooks** — count
++- **MCP servers** — count (or "blocked" if not trusted)
++- **Description**
++- **Conflicts** — ⚠ warning if any
++
++Plugin hooks automatically receive `GROK_PLUGIN_ROOT` and `GROK_PLUGIN_DATA` environment variables (see the [Plugins guide](user-guide/09-plugins.md#environment-variables-in-plugin-hooks)).
++
++### Shortcuts (Plugins tab)
++
++| Key | Action |
++|-----|--------|
++| `r` | Reload all plugins |
++| `i` | Install plugin from path |
++| `e` | Enable / disable selected plugin |
++| `Space` | Expand / collapse plugin details |
++| `/` | Search plugins by name |
++
++---
++
++## Marketplace Tab
++
++Browse and install plugins from configured marketplace sources.
++
++Sources are loaded from:
++1. **config.toml** — `[[marketplace.sources]]` entries
++2. **settings.json** — `extraKnownMarketplaces` from `~/.grok/settings.json` or `~/.claude/settings.json`
++
++Each source shows its plugins with:
++- **Name** and **version**
++- **Description**
++- **Install status** — `[installed]`, `[installed • update: v1 → v2]`, or not installed
++
++### Shortcuts (Marketplace tab)
++
++| Key | Action |
++|-----|--------|
++| `i` | Install selected plugin |
++| `d` | Uninstall selected plugin |
++| `r` | Refresh marketplace sources (re-clone/pull git repos) |
++| `u` | Update all installed marketplace plugins |
++| `Space` | Expand / collapse source or plugin |
++| `/` | Search plugins by name |
++
++### Adding Marketplace Sources
++
++Press `a` on the Marketplace tab (or run `grok plugin marketplace add <source>`)
++with a git URL, a GitHub shorthand (`owner/repo`), or a local directory path
++(`/absolute`, `~/dir`, or `./relative`). Local paths are stored as `path`
++sources — handy for developing a marketplace from an existing checkout.
++
++Sources land in `~/.grok/config.toml`:
++
++```toml
++[[marketplace.sources]]
++name = "My Team Plugins"
++git = "https://github.com/my-org/plugins.git"
++
++[[marketplace.sources]]
++name = "Local Dev"
++path = "~/dev/my-plugins"
++```
++
++Or in `~/.grok/settings.json` / `~/.claude/settings.json`:
++
++```json
++{
++  "extraKnownMarketplaces": {
++    "my-marketplace": {
++      "source": { "source": "git", "url": "git@github.com:my-org/plugins.git" },
++      "autoUpdate": true
++    }
++  }
++}
++```
++
++---
++
++## General Keyboard Shortcuts
++
++These work across all tabs:
++
++| Key | Action |
++|-----|--------|
++| `Tab` / `→` | Next tab |
++| `Shift+Tab` / `←` | Previous tab |
++| `j` / `↓` | Move selection down |
++| `k` / `↑` | Move selection up |
++| `Space` | Toggle expand / collapse |
++| `/` | Start search (Plugins & Marketplace) |
++| `Backspace` | Delete search char, or re-enter search |
++| `Esc` | Clear search, or close modal |
++| `q` | Close modal |
++
++## Confirmation & Errors
++
++Some actions (like uninstalling a plugin) may ask for confirmation:
++- Press `y` to confirm
++- Press `Esc` or any other key to cancel
++
++Errors are shown as a message overlay — press any key to dismiss.
++
++While an action is in progress, the modal shows "Processing…" and blocks input until the operation completes.
++
++## See Also
++
++- [Creating Custom Hooks](custom-hooks.md) — step-by-step guide to writing your own hooks and scripts
++- [Hooks user guide](user-guide/10-hooks.md) — events, matchers, trust model
++- [Hook Examples](../../xai-grok-hooks/examples/README.md) — ready-to-use sample hooks
++- [Plugins user guide](user-guide/09-plugins.md) — install, trust, and marketplace
++custom-hooks.mdCreating Custom HooksWriting your own hooks and matchers# Custom Hooks Guide
++
++Hooks let you run custom scripts or HTTP requests at key moments during a Grok session, for example before or after a tool runs, when a session starts or ends, or when the agent sends a notification.
++
++Use them for automation, safety checks, logging, notifications, and integrating with your own tools.
++
++## Why Use Hooks?
++
++Common use cases:
++
++- **Safety guards**: Block dangerous commands like `rm -rf /` before they execute.
++- **Audit logging**: Record every tool use or session to a file or external service.
++- **Notifications**: Send a Slack/Discord message when a long-running task finishes.
++- **Auto-formatting**: Run `cargo fmt` or `prettier` automatically after edits.
++- **Environment setup**: Export secrets or set variables at session start.
++- **Custom workflows**: Trigger builds, tests, or deployments on specific events.
++
++## Quick Start
++
++1. Create the hooks directory:
++   ```sh
++   mkdir -p ~/.grok/hooks
++   ```
++
++2. Create a simple hook file, e.g. `~/.grok/hooks/session-start.json`:
++   ```json
++   {
++     "hooks": {
++       "SessionStart": [
++         {
++           "hooks": [
++            { "type": "command", "command": "echo \"🚀 Grok session started in workspace $GROK_WORKSPACE_ROOT\"" }
++           ]
++         }
++       ]
++     }
++   }
++   ```
++
++3. Start (or restart) a Grok session. The hook runs automatically on `SessionStart`.
++
++   The hook runs in the workspace root (the git repository or worktree root). Outside a repository, the workspace root is the launch directory. When you launch Grok from a subdirectory, `$(pwd)` in this hook still prints that root. The event's `cwd` field holds the directory the session started in.
++
++   To confirm it loaded, run `/hooks` to open the Hooks tab.
++
++## Hook Locations
++
++Hooks are discovered from several places (all are merged):
++
++| Scope     | Path                              | Trusted?     | Notes |
++|-----------|-----------------------------------|--------------|-------|
++| Global    | `~/.grok/hooks/*.json`            | After folder trust | Best for personal hooks |
++| Global    | `~/.claude/settings.json`         | After folder trust | Claude compatibility |
++| Project   | `<project>/.grok/hooks/*.json`    | Requires trust | Per-repo automation |
++| Project   | `<project>/.claude/settings.json` | Requires trust | Claude compatibility |
++| Config    | `config.toml`, an unsigned `~/.grok/requirements.toml` | After folder trust | Hooks shipped in your config |
++| Config    | `managed_config.toml`, a signed or `/etc/grok` `requirements.toml` | Always | Hooks shipped in your organization's config |
++| Plugin    | Bundled inside installed plugins  | Per-plugin, after folder trust | Shared team hooks |
++
++Config-file hooks use the same schema in TOML form; see the [Hooks user guide](user-guide/10-hooks.md#hooks-in-config-files) for details.
++
++**Trusting a project**: The first time you open a project with hooks, open the hooks modal with `/hooks` or run `/hooks-trust`. This is the same folder-trust gate as `--trust`, recorded in `~/.grok/trusted_folders.toml`. A folder that isn't trusted runs only your organization's `managed_config.toml` and `requirements.toml` hooks. Your own hook files, `config.toml` hooks, agents' frontmatter hooks and plugins' hooks wait for trust. While you have one, folder trust asks in every folder but your home directory and filesystem or drive roots, which count as trusted. A headless run counts the folder as trusted for your own hooks, but project hooks and a project agent's own hooks still need the folder trusted. In that run, a command in your `~/.claude` settings or an agent's `hooks:` that is only a relative path, such as `.claude/hooks/check.sh`, fails with a message saying the folder isn't trusted, while one with arguments or shell syntax still runs. Trust prevents untrusted repos from running arbitrary code.
++
++## The Hook JSON Format
++
++Each `.json` file can define multiple hooks:
++
++```json
++{
++  "hooks": {
++    "PreToolUse": [
++      {
++        "matcher": "Bash",
++        "hooks": [
++          { "type": "command", "command": "bin/safety-check.sh", "timeout": 10 }
++        ]
++      }
++    ],
++    "PostToolUse": [
++      {
++        "hooks": [
++          { "type": "command", "command": "bin/log-activity.sh" }
++        ]
++      }
++    ]
++  }
++}
++```
++
++Key fields:
++
++- **Event name** (top-level key): `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop`, `Notification`, `SessionEnd`, etc.
++- **matcher** (optional): Regex tested against the event's match value: the tool name on tool events, and per-event values elsewhere (see the user guide's Hooks chapter). Empty matches everything.
++- **type**: `"command"` (run a script or shell one-liner) or `"http"` (POST the event to a URL).
++- **command**: Path to executable (relative to the JSON file, or to the workspace root in a Claude settings file) or inline shell command.
++- **timeout**: Seconds before killing the hook (default: 5, or 600 for `Stop`/`SubagentStop`/`PostToolUse` gates). Hooks fail open on timeout.
++
++**Tool name aliases**: Claude-style names like `Bash`, `Edit`, `Read` automatically match Grok's internal names (`run_terminal_cmd`, `search_replace`, `read_file`).
++
++## Writing Hook Scripts
++
++### Input
++The full event is sent as JSON on **stdin**. Example for a `PreToolUse` hook:
++
++```json
++{
++  "hookEventName": "pre_tool_use",
++  "hook_event_name": "PreToolUse",
++  "sessionId": "abc-123",
++  "cwd": "/Users/you/project",
++  "workspaceRoot": "/Users/you/project",
++  "toolName": "run_terminal_cmd",
++  "toolInput": { "command": "npm test" },
++  "timestamp": "2026-04-14T12:00:00Z"
++}
++```
++
++The `hook_event_name` (snake_case key) carries Claude's PascalCase value; `hookEventName` (camelCase key) carries grok's snake_case value.
++
++### Output (for blocking hooks like PreToolUse)
++Write JSON to **stdout**:
++
++- Allow: `{"decision": "allow"}`
++- Deny: `{"decision": "deny", "reason": "Unsafe command detected"}`
++
++**Exit codes** (behavior differs by hook type):
++- `0`: success / allow (for blocking hooks).
++- `2`: explicit deny (`PreToolUse`), block-stop with stderr as feedback (`Stop`/`SubagentStop`; see Stop Decision Control in the user guide), or feedback to the model (`PostToolUse`, whose stderr reaches the model even though the tool has already run).
++- Any other (including timeout or crash): **fail-open**. The failure is logged and gets one line in the scrollback, but the tool call is not blocked. To block a tool call, return JSON `{"decision":"deny","reason":"..."}` on stdout.
++
++### PostToolUse output
++`PostToolUse` runs after the tool finished, so it blocks nothing, but its stdout decides what the model sees next. `{"decision":"block","reason":"..."}` feeds the reason to the model alongside the result. `hookSpecificOutput.additionalContext` adds a note. `hookSpecificOutput.updatedToolOutput` (built-in tools; text or a grok tool output) or `hookSpecificOutput.updatedMCPToolOutput` (MCP tools; not shape-checked) replaces the output the model reads, while the scrollback and telemetry keep the original. Every hook's block reason and context are delivered in call order, each naming its hook. Only the replacements are last-writer-wins, and a hook that exits non-zero keeps only its block reason. Output replacement is settings-file only: an SDK-registered `PostToolUse` hook can contribute a `block` reason and `additionalContext` but cannot replace the tool output. See PostToolUse Output in the user guide.
++
++### Passive hooks
++For events like `SessionStart` or `Notification`, stdout is ignored. Just exit 0 on success.
++
++### Useful Environment Variables
++
++Grok injects the following variables into every hook process:
++
++- `GROK_HOOK_EVENT`: the event name (e.g. `pre_tool_use`, `session_start`, `post_tool_use`).
++- `GROK_HOOK_NAME`: the full configured name of this hook.
++- `GROK_SESSION_ID`: the current session identifier.
++- `GROK_WORKSPACE_ROOT`: absolute path to the workspace root.
++
++For hooks provided by plugins, the following are also set:
++
++- `GROK_PLUGIN_ROOT`: absolute path to the plugin's installation directory.
++- `GROK_PLUGIN_DATA`: absolute path to the plugin's writable data directory.
++
++These runner- and plugin-injected variables always take precedence. Attempts to override the reserved runner keys via the `env` field are stripped at load time (with a warning logged). For plugin hooks, `GROK_PLUGIN_ROOT` and `GROK_PLUGIN_DATA` similarly override any user-supplied values for those keys.
++
++### Custom Environment Variables (`env` field)
++
++Each handler can declare additional env vars to inject into the child process:
++
++```json
++{
++  "type": "command",
++  "command": "bin/check.sh",
++  "env": {
++    "MY_API_TOKEN": "secret-here",
++    "LOG_LEVEL": "debug"
++  }
++}
++```
++
++Values must be **strings**. JSON numbers and bools currently fail to parse; wrap
++them in quotes if you need them.
++
++For plugin hooks, the plugin adapter additionally injects
++`GROK_PLUGIN_ROOT` and `GROK_PLUGIN_DATA`. These keys override any user-declared
++values for the same names (the plugin contract is non-negotiable).
++
++### Variable Substitution
++
++`command` and `url` strings support `$VAR` and `${VAR}` substitution at
++config-load time:
++
++```json
++{
++  "type": "command",
++  "command": "${HOME}/.config/grok-hooks/check.sh"
++}
++```
++
++Lookup order for each reference:
++1. The handler's own `env` map.
++2. The current process environment (the env Grok itself sees).
++
++If a reference is unset in both, it's **preserved verbatim** (e.g. `${UNSET}`
++stays as the literal string). In a `url`, a reference whose process variable
++is unset or empty stays as written. Runner-injected names (`CLAUDE_PROJECT_DIR`,
++`GROK_WORKSPACE_ROOT`, `GROK_HOOK_EVENT`, `GROK_HOOK_NAME`,
++`GROK_SESSION_ID`) are not taken from the Grok process environment at
++load. Unix `sh -c` expands them from the child env; Windows PowerShell
++rewrites `$VAR` to `$env:VAR`. HTTP `url` substitutes them at request
++time. When `args` is absent, the shell expands an unset command ref to an empty string.
++When `args` is present, an unset name stays as written.
++
++The load-time pass does not read shell quoting. A name that Grok's
++environment or the handler's `env` map defines is substituted even inside
++single quotes, or where the command uses it as a variable of its own
++(`'$HOME'`, a loop variable named `PWD`). Write `${NAME:-}` to leave the
++reference to the shell, since modifier forms are never expanded at load time.
++
++For HTTP hooks specifically, `url` is also re-expanded **at request time**
++(immediately before SSRF validation), so plugin-injected vars like
++`${GROK_PLUGIN_ROOT}/check` resolve against the plugin's actual path.
++A reference that only a process variable set to an empty string would fill
++keeps the hook from sending, and its run error reads
++`http hook not sent: url names $NAME, which is empty`. Filling it in empty
++could leave the host part empty, and the request would go to the host named
++in the path. The handler's `env` map, plugin variables and runner variables
++still fill in empty.
++
++#### Parameter-expansion modifiers
++
++POSIX parameter-expansion forms are **never** expanded at load time. They are
++left verbatim for the runtime `sh -c` branch to handle: `${VAR:-default}`,
++`${VAR-default}`, `${VAR:=x}`, `${VAR:?msg}`, `${VAR:+x}`, `${VAR%pat}`,
++`${VAR#pat}`, `${VAR/pat/repl}`, `${VAR:N:M}`. This avoids subtle divergences
++between the load-time expander and POSIX shell semantics (notably, the
++empty-string behaviour of `:-`).
++
++When `args` is absent and your hook command contains shell metacharacters (spaces, pipes, `&&`,
++redirects, `$`, etc.), the runner routes it through `sh -c` and you get full
++shell-expansion semantics. A present `args` array, including `[]`, runs `command` as one program with no shell (see the hooks guide). When `args` is absent and your command is a path with no metachars, the
++runner spawns it directly, relative to the hook file. Even then, `$VAR` /
++`${VAR}` references in the path are still resolved at load time, so
++direct-exec paths like `${HOME}/bin/check.sh` work without being wrapped in
++`sh -c`. A bare name with no `/` and no file of that name next to the hook
++file (`my-guard`, `true`) runs from `PATH`, as a shell would find it, but
++without a shell: only absolute `PATH` directories are searched, so relative
++entries (`.`, an empty entry, `node_modules/.bin`) are skipped. An absolute
++entry inside the workspace, such as one that `npx` or direnv adds, is still
++searched. A name found in none of them fails with a "command not found" error
++that says where the runner looked.
++Quotes around a whole command that is one path only group it, as in a shell,
++spaces included. `"/opt/my hooks/guard.sh"` runs `/opt/my hooks/guard.sh`.
++The runner spawns such a path directly, as it does an unquoted one, so on Linux
++and macOS a script needs a `#!` line, where `sh -c` once ran one without it.
++`"bin/check.sh"` runs the same file as `bin/check.sh`, and
++`".claude/my hooks/check.sh"` in a Claude settings file is taken from the
++workspace root like any relative path. Single quotes keep everything inside as
++it is, so `'bin/R&D; $5 | tools/check.sh'` is one path too, and so is
++`"bin/R&D/check.sh"`. A double-quoted path that holds `$` or a backtick still
++runs in the shell, which expands it. Under `sh` and Git Bash, so does one with a
++`\` before another `\` or a line break, or at its end, while `"bin\check.sh"`
++names the file `bin\check.sh`. Under cmd, so does one that holds `%`, such as
++`"%ProgramFiles%\My Tool\guard.exe"`. `sh` and cmd read a `~` inside quotes as a
++folder of that name, so `"~/guard.sh"` is a relative path like any other.
++PowerShell reads a leading `~` as your home folder, so there a quoted word that
++starts with `~` runs in the shell, and so does one that isn't a program path,
++such as a message or a JSON reply. See
++[Shell Commands Under PowerShell](user-guide/10-hooks.md#shell-commands-under-powershell).
++In a Claude settings file (`.claude/settings.json` or
++`.claude/settings.local.json`), a relative path with a `/`
++(`.claude/hooks/check.sh`, `./check.sh`) runs from the workspace root, the
++folder Claude runs it from, not from the settings file's folder.
++A bare name there still runs the file beside the settings file before `PATH`.
++On Windows both the check beside the hook file and the `PATH` search also try
++each `PATHEXT` extension, so a `my-guard.cmd` shim runs as `my-guard`.
++A `.ps1` path or bare name runs with `-File` under the detected PowerShell, so
++its `exit 2` still blocks. Under Git Bash or cmd that is pwsh when it is on
++`PATH`, else Windows PowerShell. Windows starts an `.exe`, `.cmd`, `.bat` or
++`.com` path or bare name itself. Under Git Bash, any other one, such as a `.sh`
++or `.py` script or a file with no extension, runs through Git Bash, which reads
++its `#!` line. Under PowerShell or cmd, a file with another extension fails with
++a message instead, since they would open it with its file type's app and pass
++it none of the hook's input. That holds whatever your `PATHEXT` lists: under
++PowerShell, start the command with `&`, as in `& 'C:\hooks\guard.py'`, to call
++a file whose extension it adds.
++Every hook gets `PSExecutionPolicyPreference=Bypass` in its env, before its own
++`env`, and Grok starts the PowerShell with `-ExecutionPolicy Bypass`, so a
++script runs under Windows PowerShell's default Restricted policy. A Group Policy
++execution policy still applies.
++An admin's managed or requirements hook should give its command as an absolute
++path. A bare name there runs a file of that name beside the policy file before
++`PATH`.
++
++Hooks written inline in an agent definition have no hook file, so they never
++look beside one. A bare name there always runs from `PATH`, and a command with
++a `/` (`./guard.sh`, `bin/check.sh`) runs from the session's working
++directory; for a subagent, that is its worktree or `cwd` override, else the
++top-level session's working directory. Write `./name` to run a workspace file
++on purpose.
++
++#### What is NOT expanded
++
++- **`matcher`** is a regex (`$` is the regex anchor for end-of-line). It is
++  never env-expanded. Substituting `$VAR` would silently change the regex's
++  semantics and likely produce an invalid pattern. If you need a dynamic
++  matcher, generate the JSON file at write time.
++- **`timeout`** is numeric, so there is nothing to expand.
++- **The values of the `env` map itself**: these are stored verbatim and
++  passed to the child as-is, so `"BAR": "${HOME}/x"` injects the literal
++  string `${HOME}/x` into the child's environment.
++
++## Managing Hooks in the TUI
++
++Run `/hooks` to open the Hooks & Plugins modal.
++
++In the **Hooks** tab you can:
++- `l`: Reload all hooks.
++- `a`: Add a custom hook by path (great for testing).
++- `e`: Enable or disable.
++- `r`: Remove.
++- `Space`: Expand groups.
++
++Hooks from `~/.grok/hooks/` appear under **Global**, project ones under **Project**, etc.
++
++## HTTP Hooks
++
++Instead of a local script, call a remote endpoint:
++
++```json
++{ "type": "http", "url": "https://hooks.example.com/grok-event", "timeout": 15 }
++```
++
++The full event envelope is POSTed as JSON. Useful for webhooks, analytics, or serverless functions.
++
++The URL must use `https://`, or plain `http://` to a loopback host (`127.0.0.0/8`, `::1` or `localhost`). The non-public ranges `web_fetch` refuses, other than loopback, are refused under either scheme. A refused URL is a load error for its handler. [HTTP Hooks](user-guide/10-hooks.md#http-hooks) in the user guide has the full rules.
++
++## Best Practices
++
++1. **Keep hooks fast**: long-running hooks block the UI. Use background `&` or async where possible.
++2. **Use explicit `deny` to block**: hooks fail-open on any error (timeout, crash, etc.), so a hook that crashes will not block the tool call. To enforce policy, your hook must run to completion and emit `{"decision":"deny","reason":"..."}` on stdout.
++3. **Guard the variables a command depends on**: an unset variable expands to an empty string, so `rm -rf "$CACHE_DIR"/*` runs `rm -rf /*` when `CACHE_DIR` is unset. Start the command with `[ -n "$CACHE_DIR" ] || exit 1` so it stops with a plain failure. `${CACHE_DIR:?}` and `set -u` also stop it, but their exit status depends on the shell: dash, the usual `sh` on Debian and Ubuntu, exits 2, which makes a `PreToolUse` hook deny the tool and a `Stop` hook block.
++4. **Use absolute paths or paths relative to the hook file**: scripts in `bin/` next to the JSON are portable.
++5. **Test with the Hooks tab**: run `/hooks` to verify loading and matching before relying on them.
++6. **Version control project hooks**: commit `.grok/hooks/` (but never secrets).
++
++## Security Notes
++
++- Global hooks (`~/.grok/...`) run with your user permissions. Treat them like shell scripts.
++- Project hooks require explicit trust (run `/hooks-trust` or use the modal) to prevent supply-chain attacks from malicious repos.
++- HTTP hooks send session data. Only use trusted endpoints.
++
++## Troubleshooting
++
++- **Hook not running?** Run `/hooks` to see if it's loaded and matched.
++- **Hooks ignored?** Trust the folder first.
++- **Script not found?** Check the path is relative to the `.json` file, or to the workspace root in a Claude settings file, and executable (`chmod +x`).
++- **`The argument '/.claude/hooks/….ps1' to the -File parameter does not exist`?** PowerShell treated `$CLAUDE_PROJECT_DIR` as empty. Grok rewrites it to `$env:CLAUDE_PROJECT_DIR` unless `GROK_SHELL=cmd`.
++- **See errors?** Check the pager logs (usually in the tracing pane or `~/.grok/logs`).
++
++## More Examples
++
++See the built-in examples in the `xai-grok-hooks` crate:
++
++- [Safe Shell Guard](../../../xai-grok-hooks/examples/hooks/safe-shell.json)
++- [No Recursive Grep](../../../xai-grok-hooks/examples/hooks/no-recursive-grep.json): hard-blocks `grep -r`/`grep -R`/`rgrep` (OOM guard)
++- [Session Audit Log](../../../xai-grok-hooks/examples/hooks/session-log.json)
++- [Tool Activity Logger](../../../xai-grok-hooks/examples/hooks/tool-logger.json)
++
++Copy them to `~/.grok/hooks/` and customize.
++
++## Full Reference
++
++For the complete event list, matcher semantics, trust model, and advanced details, see the [Hooks user guide](user-guide/10-hooks.md).
++
++---
++
++*Happy hooking!* If you build something cool, consider sharing it as a plugin.
++event crates/codegen/xai-grok-pager/src/docs.rs:262xai_grok_pager::docscrates/codegen/xai-grok-pager/src/docs.rsevent crates/codegen/xai-grok-pager/src/docs.rs:253event crates/codegen/xai-grok-pager/src/docs.rs:282Failed to create user-guide docs directory.mdFailed to remove stale user-guide docWorkflow: skillcancelled, Usage: /copy [N] [file] where N is 1 (latest), 2, 3, …--at is not supported in this version--no-worktree specified twice--worktree and --no-worktree are mutually exclusive--worktree specified twicemodelPick context windowPick reasoning effortLaunch a saved workflow, list runs, or manage a run (pause, resume, stop, save)<name> [--agent-budget N] [--effort LEVEL] [args] | runs | pause|resume|stop|save [name]pausePause a running workflowresumeResume a paused workflowStop a workflow runSave a run's script as a named workflow--agent-budgetSet the cumulative child-agent cap (1–1,024)Show workflow runs (dashboard; text overview in minimal)recapvoiceflushdreamslash.registry.skippedhookspluginsdashboardauto-review

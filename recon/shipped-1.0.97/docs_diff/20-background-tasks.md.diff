@@ -1,0 +1,70 @@
+--- upstream/20-background-tasks.md
++++ 1.0.97/20-background-tasks.md
+@@ -6,11 +6,11 @@
+ 
+ ## Background Commands
+ 
+-Set `background: true` on the `run_terminal_command` tool to run a command in the background. It returns a task ID immediately; retrieve output with `get_command_or_subagent_output`.
++Set `block_until_ms` to `0` on the `run_terminal_command` tool to run a command in the background. It returns a task ID immediately. Retrieve output with `get_command_or_subagent_output`.
+ 
+ ### How It Works
+ 
+-1. The agent calls `run_terminal_command` with `background: true`.
++1. The agent calls `run_terminal_command` with `block_until_ms` set to `0`.
+ 2. The command starts in the background.
+ 3. The agent receives a `task_id` for later reference.
+ 4. When the command completes, a notification appears in the conversation.
+@@ -178,7 +178,7 @@
+ - Monitor and `/loop` tasks, each with a live line-count badge
+ - The task ID for each entry
+ 
+-To toggle the prompt queue instead, press `Ctrl+;`.
++To toggle the prompt queue instead, press `Ctrl+;`, or the terminal's queue key listed in [Keyboard Shortcuts](03-keyboard-shortcuts.md#agent-level).
+ 
+ ---
+ 
+@@ -187,18 +187,18 @@
+ Whenever background work is still running while the agent looks idle — between turns, or while a turn is blocked on a user-interruptible wait — a persistent status line appears above the prompt:
+ 
+ ```
+-◎ 1 command · 2 monitors · 1 loop · 1 subagent still running
+-```
+-
+-It counts running background commands, monitors, scheduled `/loop` tasks, and background subagents, and updates live as each finishes. Any of them can wake the agent for a new turn (commands and subagents on completion, monitors on events, loops on their timer), so the cue stays up until nothing is left. The running counts live only on this status line: completions land in the transcript as a single "Task completed" chip, and "Worked for" markers stay plain — the transcript never repeats or restates the running counts.
++◎  1 command · 2 monitors · 1 loop · 1 subagent still running
++```
++
++It counts running background commands, monitors, scheduled `/loop` tasks, and background subagents, and updates live as each finishes. Any of them can wake the agent for a new turn (commands and subagents on completion, monitors on events, loops on their timer), so the cue stays up until nothing is left. In the full-screen view, while the agent sits idle, the newest "Worked for" marker of a completed turn also names the work still running (`Worked for 2.0s · 1 command still running`), until that work ends or a newer turn or `!` command draws rows below it; earlier markers stay plain. With the dock on and not hidden (`Ctrl+G`), the dock lists that work instead, so neither this status line nor the marker repeats it. Minimal mode prints rows into the terminal's own history, where they can't change, so its markers stay plain. Completions land in the transcript as a single "Task completed" chip (a background command's chip folds into the shell commands beside it at the Grouped density of `/density`, and into any tool calls beside it at Compact; a monitor's or a failed task's keeps its own row), and the running counts add no rows of their own.
+ 
+ While a turn is waiting on background work (blocked in `get_command_or_subagent_output`), the status line adds a hint that typing takes over immediately:
+ 
+ ```
+-◎ 1 command still running · send a message to interrupt
+-```
+-
+-The same hint appears as `◎ waiting · send a message to interrupt` when the agent is waiting on something with no live counter (a sleep, or work that already finished). Sending a message interrupts the wait and runs your message right away. The transcript keeps its usual shape throughout: one "Worked for" marker when the turn ends. When a completion wakes the agent and it replies, that reply gets its own "Worked for" marker; a wake the agent answers silently leaves no trace in the transcript — unless it fails, in which case a "Turn failed" line appears even for a silent wake, so a standing instruction never stops executing invisibly.
++◎  1 command still running · send a message to interrupt
++```
++
++The same hint appears as `◎  waiting · send a message to interrupt` when the agent is waiting on something with no live counter (a sleep, or work that already finished). Sending a message interrupts the wait and runs your message right away. The transcript keeps its usual shape throughout: one "Worked for" marker when the turn ends. When a completion wakes the agent and it replies, that reply gets its own "Worked for" marker; a wake the agent answers silently leaves no trace in the transcript — unless it fails, in which case a "Turn failed" line appears even for a silent wake, so a standing instruction never stops executing invisibly.
+ 
+ ---
+ 
+@@ -212,7 +212,7 @@
+ Start the dev server with `npm run dev` in the background, then implement the login form.
+ ```
+ 
+-The agent runs the dev server with `background: true` and continues writing code. When the server starts, you see a notification.
++The agent runs the dev server with `block_until_ms` set to `0` and continues writing code. When the server starts, you see a notification.
+ 
+ ### Continuous Test Monitoring
+ 
+@@ -243,7 +243,7 @@
+ 
+ ## Best Practices
+ 
+-- **Use `background` for one-shot long commands** (builds, test suites, server starts)
++- **Use `block_until_ms` set to `0` for one-shot long commands** (builds, test suites, server starts)
+ - **Use `/loop` for periodic checks** (CI status, test runs, health checks)
+ - **Use `monitor` for real-time event streams** (log tailing, file watching)
+ - **Use `scheduler_create` with `recurring: false`** for delayed one-shot tasks

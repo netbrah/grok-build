@@ -1,0 +1,93 @@
+--- upstream/15-agent-mode.md
++++ 1.0.97/15-agent-mode.md
+@@ -16,7 +16,7 @@
+ grok agent --always-approve serve --bind 127.0.0.1:2419 --secret <token>
+ ```
+ 
+-You can also set always-approve per session on `session/new`:
++You can also set always-approve per session on `session/new`, `session/load` or `session/resume`:
+ 
+ ```json
+ {
+@@ -26,7 +26,9 @@
+ }
+ ```
+ 
+-Interactive TUI users typically leave the default ask mode (or use auto). See [Permissions and safety](22-permissions-and-safety.md).
++Under `grok agent --leader`, a stdio session comes back asking after the leader restarts, even if its load named `yoloMode: true`. Turn always-approve on again, for example with `/always-approve`.
++
++With no mode set, an agent session starts in ask mode, and the interactive TUI starts in auto-review mode. See [Permissions and safety](22-permissions-and-safety.md).
+ 
+ ---
+ 
+@@ -66,7 +68,7 @@
+ | `-m, --model <MODEL>` | Model ID (for example `grok-4.6`). |
+ | `--always-approve` | Run without interactive tool-permission prompts. Alias: `--yolo`. |
+ | `--reauth` | Authenticate before the agent starts. |
+-| `--agent-profile <PATH>` | Load an agent profile from a file. |
++| `--agent-profile <PATH>` | Load an agent profile from a file. On the daemon route the file is not loaded, and sessions skip `[agent]` and `GROK_AGENT`, so they run the default agent unless the client names one. |
+ | `--leader` / `--no-leader` | Connect to a shared leader process, or force a local agent. When a non-`off` sandbox profile is requested, leader mode is refused so tools stay in-process (see [Sandbox Mode](18-sandbox.md)). |
+ 
+ ---
+@@ -141,7 +143,7 @@
+ 
+ ## Extension methods
+ 
+-Beyond the base ACP protocol, Grok defines extension methods under the `x.ai/` prefix for SpaceXAI-specific functionality. These cover:
++Beyond the base ACP protocol, Grok defines extension methods under the `x.ai/` prefix for SpaceXSI-specific functionality. These cover:
+ 
+ | Category                   | Prefix               | Examples                                         |
+ | -------------------------- | -------------------- | ------------------------------------------------ |
+@@ -155,7 +157,7 @@
+ | **Authentication**         | `x.ai/auth/*`        | `get_url`, `submit_code`                         |
+ | **Feedback & Telemetry**   | `x.ai/*`             | `feedback`, `telemetry/*`                        |
+ 
+-The tables here show representative methods in each category. The `x.ai/*` set is SpaceXAI-specific and may expand across releases, so treat it as non-exhaustive and discover the available methods from the agent's `initialize` response.
++The tables here show representative methods in each category. The `x.ai/*` set is SpaceXSI-specific and may expand across releases, so treat it as non-exhaustive and discover the available methods from the agent's `initialize` response.
+ 
+ ### Notifications (agent to client)
+ 
+@@ -171,6 +173,14 @@
+ | `x.ai/session_notification`| Session-specific updates (diff review, retry state, auto-compact) |
+ | `x.ai/session/update`      | Session update (tool calls, content) |
+ 
++`x.ai/fs/index` can arrive again mid-session, after the watcher drops changes. A notification with `chunk: 0` starts a new list. The client replaces its list with that chunk and the ones after it, through the one marked `complete`. No `x.ai/fs/index/delta` arrives before the first `x.ai/fs/index`.
++
++`root` in `x.ai/fs/index` names the folder the watcher walks.
++Index and delta paths are relative to it and separate folders with `/`, on Windows too.
++On the daemon route the watcher walks the daemon's folder for the session, or the session's `cwd` when the daemon names none.
++Otherwise it walks the session's `cwd`.
++The root can differ by route for one session, for example `/repo` on the daemon route and `/repo/sub` otherwise.
++
+ ---
+ 
+ ## Session config options
+@@ -179,7 +189,7 @@
+ 
+ | `configId` | Category | Effect |
+ |------------|----------|--------|
+-| `model` | `model` | Switches the session model (`allowed_models`, chat gateway routing). Value must be a string id. |
++| `model` | `model` | Switches the session model (`allowed_models`, model routing). Value must be a string id. |
+ | `reasoning_effort` | `thought_level` | Applies effort to the current model without changing the model (no prompt rewrite, no `allowed_models` gate). Value must be a string id (`minimal`, `low`, `medium`, `high`, `xhigh`). Dropped with a warning when the model does not advertise `supportsReasoningEffort`. |
+ 
+ ```json
+@@ -196,15 +206,15 @@
+ 
+ ## Session `_meta` options
+ 
+-Optional fields on `session/new`:
++Optional fields on `session/new` (`yoloMode` and `autoMode` also on `session/load` and `session/resume`):
+ 
+ | Field | Description |
+ | ----- | ----------- |
+ | `rules` | Extra rules appended to the system prompt. |
+ | `systemPromptOverride` | Replacement system prompt. |
+-| `agentProfile` | Agent profile name or JSON object. |
+-| `yoloMode` | When `true`, always-approve for this session. |
+-| `autoMode` | When `true`, auto permission mode for this session. Superseded when always-approve is already on. |
++| `agentProfile` | Agent profile name or JSON object. On the daemon route, a user or bundled agent's name runs that agent's prompt and hooks, but not yet its `mcpServers:` or `model:`. A Task child runs without that agent's hooks, unlike on the shell. A daemon that does not report `grok_session_main_agent.v1` may run the default agent instead. A built-in name and an object run the default agent. So does a name that a project agent file shares, unless the folder is trusted and that file does not parse. A name only the project has, or an object that does not parse, falls through to `[agent]` and `GROK_AGENT`. |
++| `yoloMode` | When `true`, always-approve for this session. On a load of a session that is already running, `false` turns always-approve off. |
++| `autoMode` | When `true`, auto permission mode for this session. On `session/new`, always-approve supersedes it. On a load or resume, it turns auto on even for a session in always-approve, unless the same request also writes `yoloMode: true`. |
+ 
+ ```json
+ {

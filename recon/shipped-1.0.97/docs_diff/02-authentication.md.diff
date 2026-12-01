@@ -1,0 +1,108 @@
+--- upstream/02-authentication.md
++++ 1.0.97/02-authentication.md
+@@ -30,11 +30,11 @@
+ grok login
+ ```
+ 
+-Running `grok login` starts the sign-in flow again, replacing your cached session. By default, it opens your browser and signs in through SpaceXAI OAuth at `auth.x.ai`. Pass a flag to select a different flow:
++Running `grok login` starts the sign-in flow again, replacing your cached session. By default, it opens your browser and signs in through SpaceXSI OAuth at `auth.x.ai`. Pass a flag to select a different flow:
+ 
+ | Flag | Description |
+ |------|-------------|
+-| `--oauth` | Sign in through SpaceXAI OAuth at `auth.x.ai`. This is the default, so the flag is optional. |
++| `--oauth` | Sign in through SpaceXSI OAuth at `auth.x.ai`. This is the default, so the flag is optional. |
+ | `--device-auth` (alias `--device-code`) | Sign in with the device-code flow for headless or remote environments. |
+ 
+ To sign out, run `grok logout`. It takes no flags and clears your cached credentials.
+@@ -132,6 +132,8 @@
+ 
+ **Do not print anything to stdout except the token.** No progress messages, no debug output. Grok reads stdout, trims surrounding whitespace, and parses the result as a token.
+ 
++**Print the token before your binary exits.** A sign-in, which is a run without `GROK_AUTH_EXPIRED=1` (see [Token Refresh](#token-refresh)), then returns soon after that exit, without waiting for a process the binary leaves running. If the binary instead exits with 0, prints nothing to stdout and leaves the token to such a process, the sign-in still reads the token once that process closes stdout, if it does so within 300 seconds of the binary's start, which is the limit of a sign-in. That process must print the whole token in one write: Grok decides whether to wait from what it has read 250 ms after the binary's exit, so it takes only the start of a token that is begun by then and finished in a later write.
++
+ ### stdout Token Format
+ 
+ **Bare string** -- just the raw token:
+@@ -185,13 +187,33 @@
+ 
+ - **`GROK_AUTH_EXPIRED=1` — a headless refresh.** Grok is re-minting over a
+   credential it already holds: a near-expiry rotation, or a token the server
+-  rejected. Nobody is watching. stdin is closed, your stderr is swallowed, and
+-  the binary is given a few seconds before it is killed. Mint silently or exit
+-  non-zero — never block.
+-- **Unset — a sign-in.** `grok login`, the sign-in screen, or the escalation
+-  Grok performs when a headless run couldn't mint. A user is waiting, your
+-  stderr reaches them, and you have 300 seconds — enough for a browser round
+-  trip or a device code.
++  rejected. Nobody is watching. stdin is closed and the binary is given a few
++  seconds before it is killed. A failed run's error quotes the end of your
++  stderr, so keep secrets off it. Mint silently or exit non-zero — never block.
++  A process your binary leaves running doesn't hold up the refresh once the
++  binary has printed its token and exited. Print the whole token before you
++  exit: Grok may stop reading your output soon after the exit. Redirect the
++  output of a process you leave running, for example with `>/dev/null 2>&1`:
++  Grok closes stdout and stderr when it stops reading, and that process's next
++  write to either usually ends it.
++- **Unset — a sign-in.** `grok login`, the sign-in screen, a `grok -p` run
++  that starts with no usable session and no `XAI_API_KEY` it is allowed to
++  use, or the escalation Grok performs when a headless run couldn't mint. A
++  user may be waiting. Your stderr reaches them. You have 300 seconds, enough
++  for a browser round trip or a device code. When the binary is still
++  running at 300 seconds in one of these four sign-ins, on Linux or macOS
++  Grok sends SIGTERM to the binary's process group, which is the binary and
++  the processes it started that have not moved to a group of their own, and
++  SIGKILL 2 seconds later to what is left of that group. On Windows, Grok
++  immediately ends the binary and the processes it started. When the binary
++  exits in one of these sign-ins and leaves a process running, Grok does not
++  stop that process, also not at 300 seconds. Grok stops reading the
++  binary's output soon after that exit, so a later write to stdout or stderr
++  can end the process. The exception is a binary that exited with 0 and
++  printed nothing to stdout: that process may still print the token, so
++  Grok reads on until the process closes stdout, and the sign-in fails if
++  stdout is still open at 300 seconds. If a `grok -p` sign-in fails, Grok
++  prints a warning and stops with "Not signed in".
+ 
+ ```bash
+ #!/bin/sh
+@@ -294,7 +316,7 @@
+ 
+ 1. **External auth provider** (`auth_provider_command`)
+ 2. **Enterprise OIDC** -- when OIDC is configured, through `[grok_com_config.oidc]` in `config.toml` or the `GROK_OIDC_ISSUER` and `GROK_OIDC_CLIENT_ID` environment variables
+-3. **SpaceXAI OAuth2 browser login** -- the default
++3. **SpaceXSI OAuth2 browser login** -- the default
+ 
+ During a session, the active method handles all mid-session refreshes.
+ 
+@@ -302,6 +324,7 @@
+ 
+ ## Grove Git credentials (not this page's `grok login`)
+ 
++Everything on this page authenticates Grok to the model API. Git remotes behind a Grove mount -- what [`grok clone`](27-grok-clone.md) fetches from -- are a separate world, owned by the Grove daemon.
+ 
+ **`~/.grok/auth.json` is never read for Git.** `grok login` does not create a Git credential and `grok logout` does not revoke one; the daemon builds its own credential cell from `auth_mode` in Grove config. Those credentials are managed with `grove status` and `grove reload-credentials` -- see [grok clone](27-grok-clone.md#authentication) for the failure classes and their next steps.
+ 
+@@ -318,8 +341,11 @@
+ | `[telemetry] trace_upload` | `config.toml` or `GROK_TELEMETRY_TRACE_UPLOAD` |
+ | External OpenTelemetry | `GROK_EXTERNAL_OTEL` / `[telemetry] otel_*`. See [Monitoring Usage](24-monitoring-usage.md). |
+ 
+-On team accounts, only a team admin can change coding-data sharing.
+-Team admins can also enable or disable Zero Data Retention (ZDR) for their team.
++A personal account can opt in or out of coding-data sharing.
++A team login can opt the team out from Settings. Only a team admin can opt the team out; a non-admin's attempt is refused and locks the row. Opting out applies to every member of the team, and a team can't opt back in.
++On organization and API-key logins, and on a user login on a shared team, the row is locked because the login uses its team's setting. Sign in with your personal account to change your own.
++On a Cursor login, Grok can't change the setting, so the row is locked and shows `Account managed`.
++Team admins can enable or disable Zero Data Retention (ZDR) for their team.
+ See [How to enable ZDR](https://docs.x.ai/developers/faq/security#how-to-enable-zdr).
+ When ZDR is on, coding-data sharing cannot be changed at all — the settings
+ row shows `ZDR` in place of the value. ZDR does not turn off external OTEL
+@@ -357,8 +383,8 @@
+ | `auth: running external auth provider (headless refresh)` / `(interactive login)` | Grok is running your binary, and on which contract |
+ | `auth: external auth provider returned fresh token` | Grok parsed and stored the token |
+ | `auth: external auth provider failed` | Binary exited non-zero or stdout was empty |
+-| `auth: external auth provider timed out (likely needs interactive auth), killing` | Binary did not exit before the timeout and was killed |
+-| `auth: failed to start external auth provider` | Command could not be spawned (binary not found) |
++| `auth: external auth provider timed out (a timeout usually means it needs interactive sign-in)` | Binary did not exit before the timeout and was killed |
++| `auth: external auth provider failed to start` | Command could not be spawned |
+ 
+ ### Common fixes
+ 

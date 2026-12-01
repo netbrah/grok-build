@@ -1,0 +1,252 @@
+--- upstream/17-sessions.md
++++ 1.0.97/17-sessions.md
+@@ -43,7 +43,7 @@
+ 
+ ### Session titles
+ 
+-The session title shown in the dashboard and `/resume` is generated automatically from the conversation. The prompt border shows a title only after a manual `/rename`, alongside the `Stashed` caption when a draft is stashed. Title generation starts right after your first prompt so a session always has a title, and then the title is regenerated from the whole conversation at a couple of early turns and frozen. This lets the title move past a vague first prompt to reflect what the session is really about, while staying stable afterward so you don't lose track of your sessions. A manual `/rename` always wins: once you rename a session, automatic generation never overrides it. Use `/rename --auto` to hand the title back to automatic generation.
++The session title shown in the dashboard and `/resume` is generated automatically from the conversation. By default the prompt border shows a title only after a manual `/rename`, alongside the `Stashed` caption when a draft is stashed. On the daemon route, with `[features] auto_title_border` on, the border shows the generated title until you `/rename` the session. Title generation starts right after your first prompt so a session always has a title, and then the title is regenerated from the whole conversation at a couple of early turns and frozen. This lets the title move past a vague first prompt to reflect what the session is really about, while staying stable afterward so you don't lose track of your sessions. A manual `/rename` always wins: once you rename a session, automatic generation never overrides it. Use `/rename --auto` to hand the title back to automatic generation.
+ 
+ ---
+ 
+@@ -69,13 +69,15 @@
+ 
+ Alias: `/exit`. To leave the current session but stay in Grok, use `/home` to return to the welcome screen.
+ 
++In an agent you attached from the [Agent Dashboard](23-dashboard.md), `/quit` and `/exit` archive the session and return to the dashboard instead of quitting. If the session is still working, the command stops that work instead and the session stays open; once nothing is left to stop, the next one archives it. See [Completing or closing a session](23-dashboard.md#completing-or-closing-a-session).
++
+ ### Delete the current session
+ 
+ ```
+ /delete
+ ```
+ 
+-Confirms, then permanently removes the session history. Returns to the welcome screen, or to the dashboard when you opened the session from the dashboard. From `/resume` or the welcome session list, press `d` then `y`. On the [Agent Dashboard](23-dashboard.md), `Ctrl+X` twice (or hover `[✗]`) permanently deletes.
++Confirms, then permanently removes the session history. Returns to the welcome screen, or to the dashboard when you opened the session from the dashboard. From `/resume` or the welcome session list, press `d` then `y`. In the [Agent Dashboard](23-dashboard.md) list, `Ctrl+X` twice (or clicking `[✗]` twice) archives instead: the history is kept and `/resume` reopens it.
+ 
+ ---
+ 
+@@ -86,14 +88,14 @@
+ Use the `/resume` command to browse and resume previous sessions:
+ 
+ ```
+-/resume
+-```
+-
+-This opens a session picker that lists recent sessions for the current workspace. Select a session to resume it. The command takes no arguments.
+-
+-Typing in the picker filters the list by title and also searches your conversation content as you type; content matches appear under an "Extended search results" heading. Press `Ctrl+/` to search immediately without the brief pause.
+-
+-For the live top-level sessions in this pager (parent and forks) — switch, rename, peek, dispatch, or close — use the [Agent Dashboard](23-dashboard.md): `/dashboard` (aliases `/sessions`, `/agents-dashboard`) or `Ctrl+\`.
++/resume [session-id-or-title]
++```
++
++Without an argument, this opens a session picker that lists recent sessions for the current workspace. Select a session to resume it. A session ID, or a title that picks exactly one session by the [`grok --resume` rules](#from-the-command-line), resumes that session directly. If Grok was started with `--restore-code`, a remote session's ID says why instead when that session was restored in this directory: as with `grok --resume`, a remote session's code is checked out only into a worktree. On the daemon route, if the session the daemon finds was started under another sandbox profile, `/resume` says why instead, unless `requirements.toml` pins the profile (see [Resuming Sessions in Sandbox Mode](18-sandbox.md#resuming-sessions)). The daemon looks in the session store of the profile Grok runs under: `strict` and each custom profile keep their own, and the other built-in profiles share one (see [Built-in Profiles](18-sandbox.md#built-in-profiles)). Anything else (a title several sessions share, a title no session has, an ID that isn't found, a session kept in another profile's store, or a session that can't be resumed from this directory) opens the picker with your text already typed as its search. In chat mode, `/resume <text>` always opens the picker that way, even for a session ID. On the dashboard, `/resume <text>` opens the dashboard's picker filtered by the text instead.
++
++Typing in the picker narrows the sessions it has already listed to those whose session ID or title holds what you type, or whose title has each word you type at the start of one of its words, in any order and whatever separates them, so `login-fix` keeps a listed "Fix login bug". Chinese, Japanese, Thai and other scripts written without spaces between words run several words into one, so a word you type may also start inside one of the title's words, at a character of such a script or right after one: `登录 问题` keeps a listed "修复登录问题", and `rust 重写` keeps "使用Rust重写" but not "使用Trust重写". When each word you type is a single character outside those scripts, as in `c++` or `C#`, a title must hold the text as typed or have the same words in the same order, so `C#` keeps a listed "C++" but not "C notes". It also searches your conversation content as you type; content matches appear under a "Content matches" heading. Press `Ctrl+/` to search immediately without the brief pause.
++
++For your top-level sessions, shared by the pagers on this computer that use the same Grok home (parents and forks) — switch, rename, peek, dispatch, or archive — use the [Agent Dashboard](23-dashboard.md): `/dashboard` (aliases `/sessions`, `/agents-dashboard`) or `Ctrl+\`.
+ 
+ ### From the Command Line
+ 
+@@ -103,10 +105,14 @@
+ grok --resume <session-id-or-title>
+ ```
+ 
+-A value that is not a session ID is matched against session titles for the current directory, ignoring letter case (a simple lowercase comparison) — handy after `/rename`. If several sessions share the title, a single manually renamed session wins over auto-generated duplicates; otherwise the command errors and lists the matching IDs. UUID-shaped values are always treated as session IDs, never titles. Scripts should prefer IDs.
++A value that is not a session ID is matched against session titles for the current directory, ignoring letter case (a simple lowercase comparison) — handy after `/rename`. When no title matches exactly, a title with the same words in the same order matches too, whatever separates them, so `grok --resume fix-login-bug` finds "Fix login bug"; quote a name that contains spaces. If several sessions match, a single manually renamed session wins over auto-generated duplicates; otherwise the command errors and lists up to ten matches, newest first, each with its ID, title, and last update time. When no title matches, the error suggests up to five similar titles (every word you typed starts a word of the title, or starts inside one at a character of a script written without spaces between words or right after one) with their IDs. UUID-shaped values are always treated as session IDs, never titles. Scripts should prefer IDs.
++
++On the daemon route, a session ID also finds a session the daemon holds at the same place in the repository's main checkout or one of its `grok -w` worktrees (at its root, or in the subfolder you run from), and opens it in that folder. The same goes for a session an earlier Grok or the Cursor CLI saved there.
+ 
+ Run `grok --resume` without a value to resume the most recent session for the current directory.
+ 
++On the daemon route, when `grok --resume` or `grok -c` finds no session to open (no match, a title several sessions share, a deleted session, or a lookup that timed out), Grok stays open: it shows why in a new session and opens the session picker with your text already typed as its search. Pick a session there, or close the picker to keep working in the new session. With `--fork-session` or `-w`, the session you pick there is forked, or resumed in a new worktree, as the flag asks; it is never resumed in place. If it found the session but couldn't open it (it was started under another sandbox profile, another Grok has it open, restoring a remote session failed, or the fork or worktree failed), it shows why in a new session without the picker. Nothing you passed on the command line or typed while the lookup ran is sent: one prompt goes back to the new session's composer, and more are listed there as not sent. If the daemon's list of local sessions (Cursor CLI chats and earlier Grok sessions) is incomplete, for example because the folder has too many of them, `grok -c` still opens the newest session listed, with or without `--fork-session` or `-w`.
++
+ ### From the Welcome Screen
+ 
+ When you launch `grok`, the welcome screen lists recent sessions for the current directory. Select one to resume it.
+@@ -124,6 +130,12 @@
+ ```
+ 
+ Pass an optional `directive` to set the new session's first prompt. Use `--worktree` or `--no-worktree` to choose whether the fork runs in a new git worktree; omit both to be asked each time. The `--at <turn>` flag is not supported in this version.
++
++A `/fork` keeps its source's model and effort, even when grok was launched with `-m` or `--effort`.
++
++The fork opens with a notice that names both sessions and gives the `/resume <session-id>` command that returns to the session you forked from.
++
++On the daemon route, once the fork has loaded, the session you forked from closes in this window when it is idle in the background with nothing unsent in its prompt and no unseen error, so another window can open it. Its dashboard row stays, as **Idle**, and opening it from the dashboard loads it again.
+ 
+ ### Rename
+ 
+@@ -153,7 +165,7 @@
+ 2. Lets you select which point to rewind to
+ 3. Truncates the conversation history to that point
+ 
+-When **Confirm before rewind** is on (default in `/settings`), every pick asks for confirmation (Yes / Yes, and don't ask again / No). **Yes, and don't ask again** turns that setting off. With the setting off, picks run immediately.
++When **Confirm before rewind** is on (default in `/settings`), every pick asks for confirmation (Yes / Yes, and don't ask again / No). **Yes, and don't ask again** turns that setting off. With the setting off, picks run immediately. A cloud agent's tab always asks, with Yes and No only, because a rewind of a cloud agent can't be undone.
+ 
+ **Important:** `/rewind` does not restore files on disk. Only conversation history is truncated.
+ 
+@@ -211,9 +223,9 @@
+ grok -p "What were we doing?" -c
+ ```
+ 
+-In headless mode, resume an existing session with `-r`/`--resume`, which errors if the session does not exist, or continue the most recent session in the current directory with `-c`/`--continue`. A non-ID value is matched against session titles for the current directory, ignoring letter case (a sole manually renamed match wins among duplicates; remaining duplicates error with their IDs; UUID-shaped values always take the ID path) — scripts should pass the session ID from JSON output (see below) to `-r`.
+-
+-Use `-s`/`--session-id` only to **create** a new session with a **UUID** (errors if the value is not a UUID, or if that ID already has a session under the target session directory). It does **not** resume an existing session — that was the old hidden upsert behavior; use `-r`/`-c` instead. Combine `-s` with `-r`/`-c` only when also passing `--fork-session` (forks history into a new ID; optional `-s` names the child UUID). This matches Claude Code’s anti-overwrite model (client preflight under the write cwd; sequential use is reliable, concurrent same-ID is best-effort).
++In headless mode, resume an existing session with `-r`/`--resume`, which errors if the session does not exist, or continue the most recent session in the current directory with `-c`/`--continue`. A non-ID value is matched against session titles for the current directory, ignoring letter case; without an exact match, the same words joined by any separators also match, so `-r fix-login-bug` finds "Fix login bug" (a sole manually renamed match wins among duplicates; remaining duplicates error with up to ten of them, newest first, with IDs and last update times; a miss suggests up to five similar titles with their IDs; UUID-shaped values always take the ID path) — scripts should pass the session ID from JSON output (see below) to `-r`.
++
++Use `-s`/`--session-id` only to **create** a new session with a **UUID** (errors if the value is not a UUID, or if that ID already has a session under the target session directory). It does **not** resume an existing session: that was the old hidden upsert behavior; use `-r`/`-c` instead. Combine `-s` with `-r`/`-c` only when also passing `--fork-session` (forks history into a new ID; optional `-s` names the child UUID). This keeps an existing session from being overwritten (client preflight under the write cwd; sequential use is reliable, concurrent same-ID is best-effort).
+ 
+ To read the session ID back, request JSON output:
+ 
+@@ -275,9 +287,12 @@
+ 
+ ## The grok usage Subcommand
+ 
+-Print persisted token and cost usage for a session. Use this instead of reading session files:
+-
+-```bash
++Print your plan's usage limit, or persisted token and cost usage for a session. Use this instead of reading session files:
++
++```bash
++# Your plan's usage limit, on the daemon route
++grok usage
++
+ # Session totals plus every recorded turn
+ grok usage <session-id>
+ 
+@@ -285,7 +300,11 @@
+ grok usage <session-id> 3
+ ```
+ 
+-Output is JSON with `sessionId`, `updatedAt`, `session`, and `turns`. A specific turn uses the same envelope with one element in `turns`. Session totals cover the whole conversation, including history inherited by resume or fork. `costUsdTicks` is 10¹⁰ ticks per USD (divide by `1e10` for dollars). A missing turn number is an error. Interactive credit and billing stay on `/usage` in the TUI.
++Without a session ID, `grok usage` reads your plan's usage from Grok's background service, on the daemon route. A background service too old to report usage makes `grok usage` say that Grok's background service can't report usage yet, and exit 1.
++
++On the daemon route, `grok usage` without a session ID and without a login says you are not signed in, on stderr, and exits 1 with nothing on stdout. On the shell route, `grok usage` without a session ID prints `` Error: `grok usage` can't show your plan's usage here yet. Run /usage inside grok instead. `` on stderr and exits 1, without reading your account; `/usage` in the TUI shows the plan's usage there. A deployment that meters its own turns prints `Usage limits are managed by your team.` on either route, and exits 0.
++
++With a session ID, output is JSON with `sessionId`, `updatedAt`, `session`, and `turns`. A specific turn uses the same envelope with one element in `turns`. Session totals cover the whole conversation, including history inherited by resume or fork. `costUsdTicks` is 10¹⁰ ticks per USD (divide by `1e10` for dollars). A missing turn number is an error.
+ 
+ ---
+ 
+@@ -300,6 +319,10 @@
+ - **Remove**: Clean up a worktree when the session is done
+ 
+ Resume a session in a fresh worktree with `grok -w -r <session-id>`.
++
++A worktree also applies the `deny` and `ask` rules of the main checkout's ignored `.claude/settings.local.json` (see [Where Permission Rules Live](22-permissions-and-safety.md#where-permission-rules-live-scopes)).
++
++A worktree also uses its main checkout's saved "never allow" answers, and its saved "always allow" answers while `[features] worktree_inherits_main_approvals` is on, as it is by default, except a Grok standalone worktree at a Windows `\` path. Grok Desktop and hosted workspaces are the exception: their tool-approval gate checks only the worktree's own answers (see [Persistence Is Per Project](22-permissions-and-safety.md#persistence-is-per-project)).
+ 
+ `grok worktree create [NAME]` creates the same worktree `grok -w [NAME]` would, without starting a session. It prints the directory the session would have opened in. That path is the only output on stdout, so `cd "$(grok worktree create my-fix)"` works. By default the worktree starts from HEAD with your uncommitted changes copied over. Pass `--ref <ref>` to start from a clean checkout of a branch, tag, or commit. If the new worktree lacks the directory you ran from, such as a `--ref` checkout that predates it or an ignored directory, the command prints the worktree root.
+ 
+@@ -318,6 +341,7 @@
+ 
+ `list` prints `repo_path`, `type`, `mechanism`, `target`, `source`, and `state`. Run `unmount` without a repo-relative path to take down every redirect on the mount. Use `fixup --force` to replace Grove-owned residue. Use `fixup --strict` to refuse a populated plain directory.
+ 
++To enable the safe allowlist on a new Grove clone, pass `--redirect-ignored`. Add repeatable entries with `--redirect-dir`. A redirect directory stays inactive unless redirects are enabled by the command or Grove configuration.
+ 
+ ```bash
+ grok clone https://example.com/org/repo.git --redirect-ignored
+@@ -342,36 +366,65 @@
+ 
+ Worktrees
+         SIZE  TYPE                AGE        LABEL  PATH
+-    380.0 GB  session             12d ago    my-fix ~/.grok/worktrees/xai/worktree-abc
+-     32.3 GB  untracked (session) 40d ago           ~/.grok/worktrees/xai/worktree-old
++    380.0 GB  session             12d ago    my-fix ~/.grok/worktrees/app/worktree-abc
++     32.3 GB  untracked (session) 40d ago           ~/.grok/worktrees/app/worktree-old
+ 
+ To reclaim space, run `grok worktree gc --max-age 7d --dry-run`, then the same command without `--dry-run`. Without `--max-age`, gc expires nothing, and it keeps a worktree whose work it cannot find elsewhere, naming each one.
+ Untracked rows are not in the registry, so gc never visits them. Remove one with `grok worktree rm --dry-run <path>`, then without `--dry-run`.
+ ```
+ 
+-After the grok-home table, `grok du` may print **Redirections**, **Orphaned redirections**, and **Unattributed redirect directories**. Those bytes live in Grove escape jails, not in the grok-home total. An empty scan prints nothing. Reclaim a live jail with `grok worktree clean-artifacts`. Purge live jails plus proven orphans with `grok du --clean --yes`. Delete only proven orphans with `grok du --clean-orphaned --yes`.
++After the grok-home table, `grok du` may print **Redirections**, **Orphaned redirections**, and **Unattributed redirect directories**. Those bytes live in Grove escape jails, not in the grok-home total. An empty scan prints nothing. Reclaim a live jail with `grok worktree clean-artifacts`. Purge live jails plus proven orphans with `grok du --clean --yes`. Delete only proven orphans with `grok du --clean-orphaned --yes`. The running Grove daemon classifies and measures the jails, and only those in its own data dir, which the report names. Jails in other Grove data dirs, or in every dir when no daemon is running, are listed read-only under their data dir with sizes only. `--clean`, `--clean-orphaned` and `grok worktree clean-artifacts` ask the daemon to do the deleting; without a running daemon they refuse, so start it with `grove daemon` and retry.
+ 
+ `AGE` is the value `grok worktree gc` measures: time since the worktree was last accessed, or since it was created when that is more recent. Session and agent activity update it; a shell or editor left open in the directory does not. An untracked worktree has no registry entry, so its age comes from the newest file underneath it.
+ 
+-Sizes are physical block counts on Unix and logical file sizes elsewhere, matching what `grok worktree show` reports. A worktree clone shares storage with its source and each copy counts in full, so the total can exceed both `du -sh` and the space actually in use. When the total exceeds the used space on the volume, the report says so. `--json` carries the same figures as `volume_capacity_bytes` and `volume_available_bytes`.
++Sizes are physical block counts on Unix and logical file sizes elsewhere, matching what `grok worktree show` reports. A worktree clone shares storage with its source and each copy counts in full, so the total can exceed both `du -sh` and the space actually in use. When the total exceeds the used space on the volume, the report says so. `--json` carries the same figures as `volume_capacity_bytes` and `volume_available_bytes`. For a Grove worktree, `grok worktree show` instead asks the Grove daemon that owns it for the disk usage of its backing (upper, git and other) and its redirections, and never walks the mount; when no daemon answers, it prints `unavailable` with the reason, and a path no Grove mount serves (for example after `detach`) also gets a `Local Size:` line with the directory's own size.
+ 
+ The report measures a single filesystem, the one holding the grok home. A directory on any other filesystem stays out of the total and is counted in `other_filesystem_dirs`, and its worktree rows show `-` for size (`null` in `--json`). A top-level symlink to a directory, such as a relocated `worktrees`, is counted in `unfollowed_dir_symlinks`; its target stays out of the total, though the rows below it are still sized. Directories and entries the report could not read are counted in `unreadable_dirs` and `unstatable_entries`. Run `RUST_LOG=debug grok du` to name each one.
+ 
+ Every worktree row in `--json` also carries `created_at`, `last_accessed_at`, and `last_modified_at` in unix seconds, plus `repo_name` and `git_ref`. Registry fields are `null` for untracked rows. `git_ref` is the branch recorded when the worktree was registered, not the branch checked out now.
+ 
+-When the registry is unavailable, every row appears as `untracked` and the report names the reason. The `--json` `registry` field carries the same value: `read`, `absent`, `busy`, `unopenable`, or `corrupt`. A `busy` registry is held by another process, so retry. An `unopenable` one has a permission or I/O problem, so check the file. A `corrupt` one is the only case that calls for deletion: remove the file the report names, then run `grok worktree db rebuild`.
+-
+-To reclaim space, run `grok worktree gc --max-age 7d`, which removes tracked worktrees older than the age you give. Without `--max-age`, gc expires nothing, and it visits only worktrees the registry tracks. Remove an untracked worktree with `grok worktree rm <path>`. Both commands take `--dry-run` and report what they would do: gc counts the worktrees it would remove, and `rm` names the path.
++When the registry is unavailable, every row appears as `untracked` and the report names the reason. The `--json` `registry` field carries the same value: `read`, `absent`, `busy`, `unopenable`, or `corrupt`. A `busy` registry is held by another process, so retry. An `unopenable` one has a permission or I/O problem, so check the file. A `corrupt` one is the only case that calls for deletion: remove the file the report names, then run `grok worktree db rebuild`. The rebuild registers only the worktrees under the grok home's `worktrees` and `worktree_pool` folders, plain or Grove. It skips anything it finds outside them, such as another grok home's Grove worktree or one created at a path outside those folders, and counts those under `Skipped`.
++
++To reclaim space, run `grok worktree gc --max-age 7d`, which removes tracked worktrees older than the age you give. Without `--max-age`, gc expires nothing, and it visits only worktrees the registry tracks. One exception applies on macOS and Linux with the grok home on a local disk. If grok exits or is killed while copying a worktree, the next gc run removes it. This happens with or without `--max-age`. The gc report counts it under `Unfinished copies removed`. A Grove or overlay worktree that was already mounted when grok exited stays, and gc lists it as kept (`mounted`). So does a copy killed before it wrote its `.git`, such as a plain copy's first files: gc lists it as kept (`no-repo`) on every run. Remove that folder with `grok worktree rm <path>`, and the next gc run stops listing it. Remove an untracked worktree with `grok worktree rm <path>`. Both commands take `--dry-run` and report what they would do: gc counts the worktrees it would remove, and `rm` names the path and marks a worktree with unsaved work, for example `(unsaved work: dirty)`. That includes `reflog-only-commits`: commits that only a linked worktree's own reflog still names (after an amend, rebase, or reset), or only a `FETCH_HEAD` line a fetch asked for, such as `git fetch <url> <branch>`. Removing the worktree loses those commits. Without `-f`, `rm --dry-run` also marks a worktree that a running process or a session open in the grok TUI works inside (a headless run counts only with `GROK_TRACK_HEADLESS` set), as `(in use: a process or a session open in the grok TUI works inside it)`. It prints `would keep:` for each worktree that `rm` would keep. A Grove worktree is judged by its Grove daemon, which can also answer `(removal refused: ...)`. It prints `unsaved work unknown` when it cannot judge: a FUSE or NFS mount, such as a Grove mount (git never runs inside one), a directory that is not a git worktree, or a check that could not finish or tell. A Grove clone is marked `unsaved work not checked`.
+ 
+ Each run judges as many worktrees as it can in about a minute, because the same pass runs on a timer beside your session and reading a whole working tree is not free. Anything it did not reach is counted as `Not judged this pass` and waits for the next run, so on a machine with a lot to reclaim, run gc again until that number is zero.
+ 
+-Before removing an expired worktree, gc checks whether the removal would destroy work: uncommitted, untracked or ignored files, a commit no surviving ref holds, or state kept only in that worktree's git directory. A worktree it cannot check is kept as well. The report counts kept worktrees and names the reason, separately from the ones a live process held back. `--force` does not skip the check, and `grok worktree rm` does not apply it: it removes the path you name.
++Before removing an expired worktree, gc checks whether the removal would destroy work: uncommitted, untracked or ignored files, a commit no surviving ref holds, or state kept only in that worktree's git directory. A worktree it cannot check is kept as well. The report counts kept worktrees and names the reason, separately from the ones a live process or a session open in the grok TUI held back. `--force` does not skip the check.
++
++Without `-f`, `grok worktree rm` keeps a worktree that a running process or a session open in the grok TUI works inside, or one with unsaved work. A running creator alone does not keep it, because one Desktop or TUI process creates worktrees for many sessions and outlives them. `rm` prints `kept: <path>  (reason); pass -f to remove it anyway` for each worktree it keeps, then exits 1. Sometimes grok can't tell whether the folder is still mounted. The line then says `-f` won't remove it either. For a worktree in use, the line also names any unsaved work that `-f` would discard.
++
++Without `-f`, `rm` also keeps a worktree when its own check failed or did not finish, since the check may have missed unsaved work. The kept line names:
++
++- `unsaved work unknown: check-failed` (for example a folder it can't read, or a partial clone that lacks an object the check needs, since the check fetches nothing)
++- `unsaved work unknown: gate-timed-out` (the check took longer than 30 seconds)
++- `unsaved work unknown: check did not finish: ...` (the check stopped before it answered; not a timeout)
++- `unsaved work unknown: mount table unreadable, not inspected`
++- `unsaved work unknown: path could not be resolved in time, not inspected`
++- `unsaved work unknown: unreadable symlink (...), not inspected`
++
++Other notes do not keep a worktree by themselves:
++
++- `in use unknown`, whatever reason follows it, such as the process scan's `check did not finish: ...`
++- an `unsaved work unknown` reason other than those six, such as `not a git worktree` or `FUSE or NFS mount, not inspected`
++- an unknown answer from a Grove worktree's daemon, even `unsaved work unknown: gate-timed-out`
++
++When no running daemon has the Grove worktree, or asking its daemon fails, `rm` refuses instead, as described below. A Grove clone is not checked. `rm -f` skips these checks and removes the worktree you name. It still fails when grok can't read the mount table, because grok won't delete a folder that may still be mounted.
++
++On jj 0.46.0, `jj workspace add` in a repository that keeps jj and git in the same checkout also makes the new workspace a git worktree. Without `-f`, `rm` keeps that workspace, and the line says `unsaved work: ignored-content: .jj`.
++
++A session counts as open until its tab is closed or grok quits. `grok worktree gc --force` ignores open sessions. Without it, a `gc --max-age` run that cannot read grok's list of open sessions expires nothing and its report says why under `Age expiry skipped`. When a new session finds malformed JSON in `~/.grok/active_sessions.json`, Grok preserves the original as `active_sessions.json.corrupt`, salvages complete session rows, and registers the new session. Rows damaged by the corruption may be missing. While the backup exists, age-based gc remains disabled so those missing rows cannot expose another running session's worktree to expiry. Reopen other running sessions, then remove `~/.grok/active_sessions.json.corrupt` to re-enable age expiry. Grok leaves well-formed JSON with an incompatible session schema untouched. On Windows no session counts. Grok cannot check that the process still runs there. gc does not read the list. `rm` still reads it. With no process list on Windows its `removed:` line already says `in use unknown`. A list it cannot read adds its reason there.
++
++`rm` also refuses a name or path that the registry does not track, with or without `-f`. It still removes an untracked folder at `~/.grok/worktrees/<repo>/<name>` or `~/.grok/worktree_pool/<repo>/<name>`. For example, once the `docs` worktree is gone, `grok worktree rm docs` reports `not a grok worktree: docs; grok removes only worktrees it made`. It leaves your checkout's `docs` folder alone. To delete a folder grok did not make, use `rm -r` or `git worktree remove`. A repository's own checkout (such as `.` in a repository's root) and an unregistered path with `..` are refused too, with or without `-f`.
++
++A Grove worktree gets the same check from its Grove daemon, mounted or not; gc never reads its mount or storage itself. The daemon also keeps a worktree its write journal saw change within the age window (`recently-written`, even with `--force`), one with files open through its mount (`in-use`), and one it would refuse to remove, such as a worktree another was forked from or one with a fetch running. The removal is a single daemon step that checks again first, so a write that lands after gc's check keeps the worktree. These removals are counted as `Grove worktrees removed`, and the automatic pass makes them too. When no Grove daemon answers, or none of the running daemons has a row for the worktree, gc leaves it and counts it as `Skipped (no Grove daemon)`; start the daemon that owns it and run gc again. A worktree no daemon will ever own again (its data dir is gone) stays in that count on every pass until `grok worktree rm --force` drops grok's entry for it. `grok worktree rm --dry-run` asks the daemon the same question for a Grove worktree and marks the line, for example `(unsaved work: dirty)` or `(removal refused: ...)`. `grok worktree rm` removes a Grove worktree only through the daemon that has it, and a refusal from that daemon is final. When no running daemon has the worktree, `rm` refuses: the daemon that owns it may be stopped, so start it and retry. It also refuses when a daemon's check fails; restart or upgrade that daemon and retry. `rm --force` then drops only grok's registry entry and says so; it leaves the directory and Grove's storage untouched. gc never drops a Grove worktree on its own guess.
+ 
+ Ignored files count as work, with one exception: a directory the repository's own ignore rules exclude and that either carries a tool's cache tag or is named like one of its output directories (`target`, `node_modules`, `.venv`, and the rest). A name alone is never enough, so a hand-written `build/` nobody excluded still keeps the worktree.
+ 
+-A commit that only a worktree's own reflog names, which is what a `reset --hard` or an amend leaves behind, gets a lasting name under `refs/grok/reclaimed/<worktree>/<commit>` in the repository the worktree came from. Git counts a reflog as reachability when it prunes, so without that name removing the worktree is what would make the commit unreachable. Recover one with `git log refs/grok/reclaimed/` and `git branch <name> <commit>`.
+-
+-Those names do not accumulate. Each gc pass drops the ones that no longer hold anything: the commit is reachable from a real ref now, or it is more than 30 days old. The report counts them as `names_collected`.
++A commit that only a worktree's own reflog names, which is what a `reset --hard` or an amend leaves behind, gets a lasting name under `refs/grok/reclaimed/<worktree>/<reclaim-ts>/<object>` in the repository the worktree came from. Git counts a reflog as reachability when it prunes, so without that name removing the worktree is what would make the commit unreachable. Names also cover a commit named only by a `FETCH_HEAD` line a fetch asked for, such as `git fetch <url> <branch>`, a stopped notes-merge resolution, a tag that only the worktree reaches, and any tree or blob it names directly. Browse the named commits with `git log --glob=refs/grok/reclaimed`, and list every name, including those at tags, trees and blobs, with `git for-each-ref refs/grok/reclaimed`. Recover one with `git branch <name> <commit>`. `git branch` needs a commit, so for a name at a tag, tree or blob use `git tag <name> <id>`. A notes-merge resolution commit has a fixed 1970 date, so `git log` lists it under 1970.
++
++Those names do not accumulate. Each gc pass drops the ones that no longer hold anything: its commit is now reachable from a real ref, its tag is now reachable from a ref, or it is more than 30 days old. A name at a tree or blob can stay until it is 30 days old, even once a ref reaches it. The report counts them as `names_collected`.
++
++A plain `grok worktree list` (no `--json`, `--repo` or `--type`) names each unfinished copy that `grok worktree gc --dry-run` counts. It says that gc removes it. It leaves out a copy gc keeps (`mounted`, `no-repo`, `check-failed`) and a tree a running process is inside. If the whole listing does not finish within 10 seconds, for example on a hung network mount, list names none. It also names none when the registry is still busy after a short wait at open. A failed registry lookup for one copy leaves out only that copy.
+ 
+ ---
+ 
+@@ -384,6 +437,15 @@
+ - Incremental writes (append-only during a session)
+ - Efficient streaming reads (for session restore)
+ - Easy debugging (each line is valid JSON)
++
++Each line is an object with these fields:
++
++- `timestamp` -- when the line was written, in whole seconds since the Unix epoch
++- `timestamp_us` -- the same time in microseconds since the Unix epoch. Use it to order events within a second, for example as Splunk's `_time` (`TIME_PREFIX = "timestamp_us":`, `TIME_FORMAT = %s%6N`). Lines written by older versions, and lines pulled from a remote session that recorded no time, omit it.
++- `method` -- `session/update` for an ACP update, `_x.ai/session/update` for a Grok extension update
++- `params` -- the update. Most updates carry `_meta.eventId` (`<session-id>-<counter>`, where the counter increases with every event the agent sends) and `_meta.agentTimestampMs`.
++
++Lines are appended in the order they were written, so line order is event order. A copied or pulled session's lines can share one `timestamp_us`.
+ 
+ The smaller state files -- `summary.json`, `plan.json`, and `signals.json` -- are plain JSON rather than JSONL. JSONL is the source of truth for session content; `grok sessions search` additionally maintains a local SQLite FTS5 index over session titles and prompts for fast keyword search.
+ 
+@@ -399,7 +461,7 @@
+ - `current_model_id` -- the model in use
+ - `parent_session_id` -- the source session for a fork or restore
+ - `agent_name` -- named agents persist this only; an inline `--agent-profile` session also persists `agent_profile` JSON
+-- `last_turn_summary` -- an ultra-short summary of the most recent turn
++- `last_turn_summary` -- an ultra-short summary of the most recent turn; `-p` runs don't write it
+ - `last_recap` -- a bounded preview of the latest session recap
+ 
+ ### Disk Usage

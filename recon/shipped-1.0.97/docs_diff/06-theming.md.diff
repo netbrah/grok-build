@@ -1,0 +1,155 @@
+--- upstream/06-theming.md
++++ 1.0.97/06-theming.md
+@@ -6,24 +6,27 @@
+ 
+ ## Available Themes
+ 
+-Grok includes six built-in themes, plus an `auto` option that follows your system appearance:
++Grok includes seven built-in themes, plus an `auto` option that follows your system appearance:
+ 
+ | Theme | Config Names | Description | Truecolor Required |
+ |-------|-------------|-------------|--------------------|
+ | **GrokNight** | `groknight`, `grok-night`, `dark` | Neutral dark base with a magenta accent. Default theme. Survives quantization cleanly on 256-color and 16-color terminals. | No |
+ | **GrokDay** | `grokday`, `grok-day`, `light`, `day` | Light theme for bright terminal backgrounds. | No |
+ | **TokyoNight** | `tokyonight`, `tokyo-night`, `tokyo` | Dark, blue-tinted backgrounds from the Tokyo Night palette. Loses its character when quantized. | Yes |
++| **GruvboxDarkHard** | `gruvbox-dark-hard` | Warm, earthy dark palette from Gruvbox, at hard contrast. | Yes |
+ | **RosePineMoon** | `rosepine`, `rose-pine`, `rosepine-moon`, `rose-pine-moon` | Muted dark palette with mauve accents, from the Rosé Pine family. | Yes |
+ | **OscuraMidnight** | `oscura`, `oscura-midnight` | Deep dark base with purple accents. | Yes |
+-| **Terminal** | `terminal`, `terminal-default`, `transparent`, `native` | Your terminal's own colors: no background of its own, so the terminal canvas (translucency, background images) shows through. | No |
++| **Terminal** | `terminal`, `terminal-default`, `transparent`, `native` | Your terminal's own colors: everything but the band behind your messages sits on the terminal canvas, so translucency and background images show through. | No |
+ 
+ Theme names are case-insensitive. The `auto` option (alias `system`) is documented under [Auto Theme (System Appearance)](#auto-theme-system-appearance).
+ 
+ ### Terminal Theme
+ 
+-`terminal` paints no surface backgrounds and defines almost no colors of its own — everything comes from your terminal profile. The scrollback, composer, modals, and status line leave the terminal's canvas visible (a translucent or image-backed window shows through Grok the way it shows through your shell), body text uses the terminal's default foreground, and accents (errors, diffs, links, syntax) come from your profile's 16-color ANSI palette. Because it borrows your profile's colors instead of assuming a light or dark background, it stays readable on any profile with no appearance detection, and it renders identically at every color depth.
+-
+-The theme paints no backgrounds at all: your messages render in bold instead of on a band, menus and prompt panels sit directly on the terminal canvas, and the selected or hovered row in any menu uses reverse video (your terminal's own foreground/background swap), so every combination stays readable on any profile. Decoration — idle borders, dividers, the scrollbar thumb — uses ANSI *bright black* as a foreground, the palette slot your profile tunes as its own dimmed tone. Focused chrome, like the active composer border, stays at the full default foreground so focus still pops. Grok also leaves your cursor color alone on this theme (other themes recolor it to their accent).
++`terminal` defines almost no colors of its own — everything comes from your terminal profile. The scrollback, composer, modals, and status line leave the terminal's canvas visible (a translucent or image-backed window shows through Grok the way it shows through your shell), body text uses the terminal's default foreground, and accents (errors, diffs, links, syntax) come from your profile's 16-color ANSI palette. Because it borrows your profile's colors instead of assuming a light or dark background, it stays readable on any profile with no appearance detection.
++
++Besides reverse video, the only background the theme paints is a band behind your messages. At startup Grok asks your terminal for its default foreground and background colors without waiting for the answer; once the terminal answers, your messages render in that foreground, in bold, on a band one small step from the background toward the foreground. Grok asks only Kitty, WezTerm, Ghostty, iTerm2, Rio, Rex, Herdr 2, and terminals it does not recognize (such as xterm), and never inside tmux, GNU screen, Zellij, or herdr (the multiplexer that came before Herdr 2). Menus and prompt panels sit directly on the terminal canvas, and the selected or hovered row in any menu uses reverse video (your terminal's own foreground/background swap, never dimmed), so every combination stays readable on any profile. Decoration — idle borders, dividers, the scrollbar thumb — uses ANSI *bright black* as a foreground, the palette slot your profile tunes as its own dimmed tone. Focused chrome, like the active composer border, stays at the full default foreground so focus still pops. Grok also leaves your cursor color alone on this theme (other themes recolor it to their accent).
++
++Your messages render in bold with no band in terminals Grok does not ask, when the terminal does not answer with both colors, when its foreground and background are too close for text to stay readable on a band (below 5.4:1, as in Solarized), on terminals with fewer than 256 colors, on 256-color terminals whose nearest palette colors would leave your text or the band too faint, with `NO_COLOR`, on Windows, and when `bg` under [`[scrollback.blocks.prompt]`](#block-styling-user-prompts-scrollback) is `"none"` or `"dark"` instead of the default `"light"`. Grok asks only when it starts on `terminal`, so if you switch to it from another theme, the band first appears the next time you start Grok. The band and everything on it (the prompt marker, your message, its time, and skill names, which are underlined there) come from the same answer, so they stay readable together even if you switch terminal profiles mid-session; the band only looks off-tone until you restart Grok.
+ 
+ ```toml
+ [ui]
+@@ -46,7 +49,7 @@
+ 
+ ### In the TUI
+ 
+-Run the `/theme` slash command (alias `/t`) to open the theme picker. As you move through the list with the arrow keys, Grok previews each theme in real time. Press Enter to apply and save your choice, or press Escape to revert. Typing filters the list by any of a theme's config names, so `/theme transparent` narrows it to the Terminal row.
++Run the `/theme` slash command (alias `/t`) to open the theme picker. As you move through the list with the arrow keys, Grok previews each theme in real time. Press Enter to apply and save your choice, or press Escape to revert. Leaving the picker any other way, such as clearing the line or moving focus away, also restores the theme you had; only Enter saves. Typing filters the list by any of a theme's config names, so `/theme transparent` narrows it to the Terminal row.
+ 
+ To switch without the picker, pass a name directly:
+ 
+@@ -94,7 +97,7 @@
+ | **macOS** | Reads `AppleInterfaceStyle` system preference |
+ | **Linux** | Queries XDG Desktop Portal (`org.freedesktop.appearance.color-scheme`) |
+ | **Windows** | Reads the system personalization registry |
+-| **SSH / tmux / headless** | `GROK_APPEARANCE` or `LC_GROK_APPEARANCE` (`dark`/`light`), then `COLORFGBG`, then a startup OSC 11 background query. `grok wrap ssh …` stamps `LC_GROK_APPEARANCE` from the local OS theme so it survives SSH into the login shell. New tmux sessions inherit it only if the tmux server/session was created with that env (or `update-environment` includes it). OSC 11 is DCS-wrapped for tmux ≥ 3.3 when tmux is the immediate terminal (not an editor `:terminal`); reaching the outer emulator also needs `allow-passthrough`, and replies are best-effort. |
++| **SSH / tmux / headless** | `GROK_APPEARANCE` or `LC_GROK_APPEARANCE` (`dark`/`light`), then `ANSI_LIGHT=1`, `TERM_THEME` (`light`/`dark`) or `VSCODE_THEME` (a name containing `light` or `dark`), then a startup OSC 11 background query, then `COLORFGBG`. `grok wrap ssh …` stamps `LC_GROK_APPEARANCE` from the local OS theme so it survives SSH into the login shell. New tmux sessions inherit it only if the tmux server/session was created with that env (or `update-environment` includes it). OSC 11 is DCS-wrapped for tmux ≥ 3.3 when tmux is the immediate terminal (not an editor `:terminal`); reaching the outer emulator also needs `allow-passthrough`, and replies are best-effort. |
+ 
+ Once running, Grok polls desktop APIs and env hints every 5 seconds. Toggling your OS between light and dark mode on a local desktop takes effect within seconds without restarting. Over SSH the wrap-stamped env is fixed for that hop.
+ 
+@@ -118,6 +121,8 @@
+ 
+ When you set `NO_COLOR`, Grok emits no color and renders in monochrome.
+ 
++On a Linux host, behind a mosh-server 1.3.2 or older, which can't show 24-bit color, Grok uses 256 colors unless `FORCE_COLOR` is 3 or more.
++
+ Run `/doctor` to see the detected color level and the themes available on this terminal. If truecolor is unavailable, Doctor shows the relevant setup steps or explains the terminal limitation.
+ 
+ ### Automatic Quantization
+@@ -128,7 +133,7 @@
+ - On **256-color** terminals, each RGB value is mapped to the nearest indexed palette entry.
+ - On **16-color** terminals, colors map to ANSI names.
+ 
+-GrokNight and GrokDay use neutral grays that quantize cleanly. TokyoNight, RosePineMoon, and OscuraMidnight use distinctive tinted backgrounds that lose their character when quantized, which is why the theme picker hides them on non-truecolor terminals.
++GrokNight and GrokDay use neutral grays that quantize cleanly. TokyoNight, GruvboxDarkHard, RosePineMoon, and OscuraMidnight use distinctive tinted backgrounds that lose their character when quantized, which is why the theme picker hides them on non-truecolor terminals.
+ 
+ ### Runtime-Generated Colors
+ 
+@@ -151,9 +156,12 @@
+ 
+ Toggle compact mode with the `/compact-mode` slash command. Compact mode:
+ 
+-- Removes outer vertical padding (top/bottom margins become 0).
++- Removes outer vertical padding (top/bottom margins become 0). On terminals taller than 20 rows, a blank row still sits below the status bar and, unless a status line is configured, above the shortcuts bar.
+ - Reduces horizontal padding to the minimum (1 column).
+ - Reduces top padding in the prompt area and info blocks.
++- Collapses recaps to a one-line preview (press `e` on one to expand it).
++- Hides the dock, or the tasks pane when the dock is off, the same as `Ctrl+G`; `Ctrl+G` shows it again.
++- Shows only the shortcuts hint in the bottom bar while the prompt or the scrollback has focus. Search, editing a queued prompt, and the other panes still show their keys.
+ 
+ The setting is persisted in `~/.grok/config.toml` under `[ui].compact_mode` and survives restarts.
+ 
+@@ -163,11 +171,12 @@
+ 
+ ## Syntax Highlighting
+ 
+-Grok bundles three `.tmTheme` files for code-block syntax highlighting and selects one based on the active theme:
++Grok bundles four `.tmTheme` files for code-block syntax highlighting and selects one based on the active theme:
+ 
+ - `grok-night.tmTheme` -- GrokNight, RosePineMoon, and OscuraMidnight
+ - `grok-day.tmTheme` -- GrokDay
+ - `tokyo-night.tmTheme` -- TokyoNight
++- `gruvbox-dark-hard.tmTheme` -- GruvboxDarkHard
+ 
+ Grok selects the matching file automatically when you switch themes. The `.tmTheme` files are built into the binary, so you cannot replace them with your own.
+ 
+@@ -210,7 +219,7 @@
+ follow_indicator = "center" # "center" = show the ▼/▲ scroll arrows, "none" = hidden
+ follow_auto_select = true   # Auto-select latest entry when following
+ follow_by_overscroll = true # Scrolling past bottom engages follow mode
+-anchor_on_fold = true       # Keep block header at same screen position when folding
++anchor_on_fold = true       # Keep block header at same screen position when folding; an expand that ends follow mode scrolls just far enough to show the block, when all of it can show
+ ```
+ 
+ ### Display Options
+@@ -220,7 +229,7 @@
+ sticky_headers = true              # Pin user prompts as headers when scrolled past
+ tab_width = 4                      # Spaces per tab character (0 = pass through)
+ expandable_indicator = true        # Show "›" on foldable collapsed entries
+-expandable_indicator_char = "›"    # Character to use (default: "›")
++expandable_indicator_char = "›"    # Character to use (default: "›", falls back to ">" on the legacy Windows console)
+ collapsed_accent_char = "❙"        # Accent for collapsed groupable blocks (falls back to "|" on the legacy Windows console)
+ dim_accent = 0.5                   # Blend factor for dimmed accents (0.0-1.0)
+ line_under_last_entry = false      # Horizontal line below last entry
+@@ -235,17 +244,16 @@
+ wave_rows = 32     # Rows per wave cycle for accent animation
+ ```
+ 
++Spinners and the "still running" cue step on wall time, so they keep the same rate at any `fps`. At `fps` 7 or lower, while a spinner shows, the pager ticks every 66 ms (half a spinner step) so it shows every step. At `fps` 3 or lower, while the unfocused "Action required" title blinks, it ticks every 250 ms so the blink stays even. The accent wave, which counts ticks, speeds up to match while it does: to 15 ticks a second under a spinner, and 4 under the blinking title.
++
+ ### Block Styling: Edit Diffs
+ 
+ ```toml
+ [scrollback.blocks.edit]
+ indent = true                   # Indent diff content
+ vpad = false                    # Vertical padding around diffs
+-# expanded_by_default = true    # Unset follows Collapsed edit blocks. When that setting is on,
+-                                # edits start collapsed even if this line is true.
+ hunk_separator = "…"            # Separator between hunks ("…", "───", "⋯", or "" for none)
+ dual_line_numbers = false       # Two-column line numbers (old + new, like GitHub)
+-# line_summary = false          # Show +N/-M in the collapsed header; unset follows the same flag
+ # bg = "none"                   # Block background ("none", "light", "dark")
+ ```
+ 
+@@ -289,7 +297,7 @@
+ first_lines = 2                   # Output lines shown at start in truncated mode
+ last_lines = 3                    # Output lines shown at end in truncated mode
+ accent_enabled = true             # Show accent line (animated while running)
+-header_style = "label"            # "shell" ($ prefix) or "label" (Run prefix)
++header_style = "label"            # "shell" ($ prefix) or "label" (Running / Ran prefix)
+ muted_command_collapsed = true    # Mute command text when collapsed
+ ```
+ 
+@@ -338,6 +346,8 @@
+ 
+ **Backgrounds:** `bg_base`, `bg_light`, `bg_dark`, `bg_highlight`, `bg_hover`, `bg_terminal`, `bg_visual`
+ 
++Text you select with the mouse (a drag, or a double- or triple-click) is drawn in inverse colors: each cell swaps its own foreground and background, so body text, code and links invert in place. A cell with no colors uses `text_primary` on `bg_visual`. The terminal-native theme uses reverse video instead.
++
+ **Accents:** `accent_user`, `accent_assistant`, `accent_thinking`, `accent_tool`, `accent_system`, `accent_error`, `accent_success`, `accent_running`, `accent_skill`, `accent_plan`, `accent_verify`, `accent_remember`, `accent_model`
+ 
+ **Text:** `text_primary`, `text_secondary`

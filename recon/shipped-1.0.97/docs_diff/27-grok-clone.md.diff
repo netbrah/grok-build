@@ -1,0 +1,776 @@
+--- upstream/27-grok-clone.md
++++ 1.0.97/27-grok-clone.md
+@@ -4,6 +4,7 @@
+ projected working tree (NFS on macOS, FUSE on Linux). Each invocation reads
+ `GROK_CLONE` / `GROVE_CLONE` in this process, then grok enable-all
+ (`GROK_GROVE` or `[cli] grove` in `~/.grok/config.toml`), then `[clone] enabled`
++in Grove config (`~/.config/grove/config.toml`). The Grove daemon does not
+ authorize Clone IPC.
+ 
+ This does **not** enable Grove for session / `-w` worktrees. Those use a
+@@ -11,7 +12,9 @@
+ `~/.grok/config.toml`; see [Configuration reference](26-config-reference.md)).
+ `GROK_WORKTREE_TYPE` and `[cli] grove_worktree` do **not** enable `grok clone`.
+ `GROK_CLONE` / `GROVE_CLONE` / `[clone] enabled` do **not** enable session /
+-`-w` Grove.
++`-w` Grove for other checkouts. A worktree created from inside a Grove clone
++uses Grove without any flag; `GROK_WORKTREE_TYPE=copy` or
++`[cli] grove_worktree = false` keeps it on copy.
+ 
+ To turn **both** surfaces on without touching the specific knobs:
+ 
+@@ -53,24 +56,29 @@
+ git fetch --depth=1 origin refs/heads/NAME:refs/remotes/origin/NAME
+ ```
+ 
++A default shallow clone requires a Grove daemon that understands the
+ `clone_shallow` RPC. If the client refuses, restart or update the daemon (or
+ pass `--full-history`):
+ 
+ ```bash
++grove daemon --foreground
+ ```
+ 
+ On macOS you can also install a KeepAlive agent:
+ 
+ ```bash
++grove doctor --install-agent
+ ```
+ 
+ ## Authentication
+ 
++Git credentials for a clone belong to the **Grove daemon**, not to `grok login`.
+ The two are separate worlds:
+ 
+ | World | Covers | Commands | Store |
+ |-------|--------|----------|-------|
+ | Grok | the model and API | `grok login`, `grok logout` | `~/.grok/auth.json` |
++| Grove Git | the remote this clone fetches from | `grove status`, `grove reload-credentials` | the daemon's credential cell, built from `auth_mode` in Grove config (`git credential` helper, a carrier token file, or `GROVE_AUTH_TOKEN`) |
+ 
+ `grok clone` never reads `~/.grok/auth.json` for Git. Signing into Grok does not
+ give the daemon a credential for the remote, and neither does
+@@ -82,33 +90,53 @@
+ 
+ ```
+ Grove Git credentials rejected (unavailable).
++Grove Git credentials belong to the Grove daemon, not `grok login`.
+ Check `grove status` then `grove reload-credentials`.
+ ```
+ 
+ | Class | Meaning | Next step |
+ |-------|---------|-----------|
+-| `unavailable` | the daemon had no usable credential, or the remote rejected it | `grove status` names the live provider; fix that source, then `grove reload-credentials` |
++| `unavailable` | the daemon had no usable credential, or the remote rejected it | `grove status --json \| jq .auth.live_provider` names the live provider; fix that source, then `grove reload-credentials` |
+ | `expired-static` | the token expired and this deployment does not refresh tokens | start a new session, or enable `GROVE_TOKEN_ROTATION=expected` |
+ | `carrier-stale` | the daemon waited for a carrier rewrite and still holds the rejected token | wait for the rewrite, or `grove reload-credentials` |
+ | `other` | the credential provider failed for another reason | `grove status`, then `grove reload-credentials` |
+ 
+ Only `expired-static` and `carrier-stale` add their own line to the message. The
+ advice for `unavailable` depends on which provider the daemon holds, and the
++clone never reads that, so it stays on `grove status` and `grove doctor`.
+ 
+ One credential rejection stays unclassified: when a token cannot see a private
+ repository, GitHub answers as if the repository did not exist. That is
+ indistinguishable from a typo in a public URL, so the clone reports it as a
+ missing repository rather than guessing at credentials.
+ 
+-`grove status` prints a daemon-scoped auth block even with no mounts:
+-
+-```
+-  auth: mode=auto live=git-delegate health=ok last=- reload=supported
+-        hint=credentials look healthy
+-```
+-
+-`mode` is the configured `auth_mode`; `live` is the provider the daemon actually
+-holds. `mode` and `live` can disagree — that is the case
++`grove status` prints the daemon's credential health on its first line, even
++with no mounts, and lists a degraded or unavailable cell under ATTENTION with
++its hint, and the command that loads the fixed credentials as its fix:
++
++```
++grove 0.1.0 · daemon up 12m46s, pid 1846444 · auth degraded
++...
++ATTENTION
++  warn  daemon  Git credentials degraded (carrier-stale): wait for carrier rewrite, or grove reload-credentials
++                > grove reload-credentials
++```
++
++`grove status --json | jq .auth` prints the whole block:
++
++```json
++{
++  "configured_mode": "auto",
++  "live_provider": "git-delegate",
++  "health": "ok",
++  "reload": "supported",
++  "hint": "credentials look healthy",
++  "summary": "mode=auto live=git-delegate health=ok last=- reload=supported"
++}
++```
++
++`configured_mode` is the configured `auth_mode`; `live_provider` is the provider
++the daemon actually holds. They can disagree — that is the case
+ `grove reload-credentials` exists to fix. For example, with `auth_mode = auto`,
+ a daemon that started before a token file was written stays on `git-delegate`
+ until the cell is rebuilt.
+@@ -122,16 +150,19 @@
+ it prints no secrets. It cannot create a login: with `auto` or `git` and no
+ carrier token, configure `git credential` or `gh auth` first, then reload.
+ 
++`grove doctor` reports the same fields as one finding: `auth.ok`,
+ `auth.degraded`, `auth.unavailable`, `auth.daemon-down`, or `auth.old-daemon`.
+ 
+ ## Daemon
+ 
++`grok clone` uses a live Grove daemon. If the control socket is down, it starts
++`grove daemon --foreground` as a detached process (so exiting or Ctrl-C on
+ `grok` does not take the daemon or its mounts down) and waits for the socket.
+ 
+ The `grove` binary is resolved from `PATH`, then from the directory of the
+ `grok` executable (for example `~/.grok/bin/grove` next to `grok`). There is
+ no separate install location. macOS has no PATH package for grove; build it
+-from the monorepo:
++in a checkout that has the grove crate:
+ 
+ ```bash
+ cargo build -p grove --release
+@@ -139,10 +170,639 @@
+ 
+ On Linux, clone needs a usable FUSE before it starts a daemon: `/dev/fuse` must
+ exist, and either this user can open it or a setuid `fusermount3` / `fusermount`
++helper is on `PATH` (Grove mounts through either route). Missing FUSE is a hard
+ error with install commands, not a hang. When a daemon is already running the
+ check is skipped, since that daemon may hold privileges this process does not.
+ 
+ On Windows, clone mounts through ProjFS (Windows Projected File System),
++which needs the `Client-ProjFS` optional feature; `grove doctor` reports
+ whether it is enabled. Build-output directories such as `target` and
+ `node_modules` are redirected out of the projected tree as NTFS junctions
+ (`[redirects] windows_junction`, on by default).
++
++## Managing clones
++
++grok keeps no record of a clone. The Grove daemon that mounted it owns it, and
++the worktree commands ask every running daemon for its clones:
++
++```bash
++grok worktree list                 # registry worktrees, then unfinished copies, then a Grove clones table
++grok worktree list --type clone    # clones only (add --json for machine output)
++grok worktree show <path-or-store-id>
++grok du                            # clones get their own section, outside the total
++grok worktree rm <path-or-store-id>
++grok worktree rm --keep-store <path-or-store-id>
++grok worktree rm --dry-run <path-or-store-id>   # says what would happen to the store
++```
++
++Each clone row names the daemon that owns it, its state (`mounted`,
++`unmounted`, or `orphaned store` for a store the daemon keeps with no mount),
++the origin URL the daemon recorded at clone time (credentials, query and
++fragment removed) and the history it produced. Sizes come from the daemon and
++are shown only for mounted clones; grok never walks a clone or its store. When
++no daemon is running, no clones are listed; a daemon too old to list its clones
++is named with a hint to restart it.
++
++`rm` sends the request to the daemon that listed the clone. The daemon
++unmounts it, drops it from its registry and moves the store out of its
++`repos/` directory in one step, then deletes it in the background (a delete
++cut short is finished once the daemon that owns the data directory starts
++again, including after `grove restart`). With `--keep-store` the store stays
++on disk and shows up as an orphaned store; `rm` of that store path or id
++deletes it later. A store id that two daemons share is refused; pass the path
++instead. A store the daemon did not create under its data directory (for
++example one mounted with `grove mount --store`) is never deleted.
++
++Only one daemon runs on a data directory: it holds the directory's lock for
++its whole life, and another daemon started on the same directory (for example
++under another `XDG_RUNTIME_DIR` or `GROVE_CONTROL_SOCK`) refuses to start and
++names the one that holds it. `grove restart` hands the lock to the new daemon. The
++daemon also refuses to start when the data directory is a symlink (set
++`data_dir` in the grove config to its target) or sits on a filesystem without
++working advisory locks.
++
++grok never deletes Grove files itself. `rm` refuses a path inside a Grove data
++directory that no running daemon lists (start that daemon and retry), a path
++inside a mount of a daemon too old to list clones (restart it), and any path it
++cannot place while a running daemon does not answer.
++
++`rm` refuses, before anything changes, while a grok worktree was made from the
++clone, while Grove worktrees were forked from it, and, unless `--keep-store`
++is given, while other mounts or linked worktrees keep data in its store
++(entries under the store's `git/worktrees/`, including ones made with plain
++`git worktree add`; stale entries that `git worktree prune` would drop do not
++count). `--dry-run` reports the same refusals.
++
++`grok worktree gc` never touches clones. Local-view clones (made from a
++checkout of the same URL) created before clones were recorded are not listed;
++remove one with `grove unmount --forget <dir>`.
++Moving from Rhai WorkflowsConverting .rhai workflows to JavaScript modules, and what replaces pause, save, and budget()# Moving from Rhai Workflows
++
++On the daemon route a workflow is a JavaScript module, and `.rhai` workflows don't run. When you run a `.rhai` workflow, Grok converts it into a module. This page covers that conversion and what replaces the parts of Rhai workflows that are gone. To write a module yourself, see [Workflows on the daemon route](04-slash-commands.md#workflows-on-the-daemon-route).
++
++## Running a `.rhai` workflow
++
++`/workflow list` lists the `.rhai` files in `.grok/workflows/` and `~/.grok/workflows/` with the modules. When you run one by name, `/<name> [args]` or `/workflow <name> [args]`:
++
++1. When the conversion's turn starts, a line in the conversation says that `/<name>` converts `<name>.rhai` into `<name>.js` beside it, whether it starts it, and how to undo the conversion.
++2. The model writes `<name>.js` beside the script, checks that it loads, and starts it with your args, unless they ask for an agent budget under 1,024.
++3. You approve the write and the start, if any, as you would any file write and any workflow the model starts.
++
++The conversion never edits, moves, or deletes the `.rhai` file. Once `<name>.js` is a valid workflow, `/<name>` and `/workflow list` use it instead of the script. To undo the conversion, delete `<name>.js`.
++
++A run a conversion starts gets the default agent budget of 1,024, the most a run may start: past it, further agents are refused and the run doesn't pause. If your args ask for less, with `--agent-budget N` first or an `agent_budget` key, the model writes and checks `<name>.js` but doesn't start it, and its reply gives the command that starts it with that budget.
++
++If you change `<name>.rhai` after the conversion, starting `/<name>` says so. `/migrate-workflow <name>` converts it again, replacing `<name>.js` and any edits you made to it, unless your edits removed its `Converted from` line, in which case it stops and says so.
++
++## Converting without running
++
++- `/migrate-workflow <name>` converts one script and doesn't start it. `/migrate-workflow <name> [args]` also starts it with those args, unless they ask for an agent budget under 1,024.
++- `/migrate-workflow --dry-run` checks every `.rhai` file in the project and user workflows folders, and `/migrate-workflow --dry-run <name or path>` checks one. It writes and starts nothing. Each script gets one line, starting with its path, that says whether it converts, what blocks it and what to change, or that a `.js` module is already there.
++- `/migrate-workflow --all` converts the `.rhai` files that have no `.js` module yet, a batch at a time, and starts none of them. A script that is blocked or fails its check gets a line saying why, and the others still convert; one that fails its check keeps the `<name>.js` it wrote. In a project folder you haven't trusted, it writes nothing there and says to trust the folder. A script your read rules refuse gets a line saying so and is skipped. Its last line says how many are left; run it again for the rest.
++
++## When a script can't convert
++
++Some Rhai features have no counterpart in a module, such as `budget()`, `await_user`, or an agent that runs in its own worktree. When a script uses one, the conversion stops before it writes anything and says what blocks it and what to change so it converts. If you can't make that change, port the script by hand as `<name>.js`.
++
++## What replaces what
++
++| In a Rhai workflow | On the daemon route |
++|---|---|
++| `/workflow pause <run>` | `/workflow stop <run>`, then `/workflow <name>` starts the workflow again from the beginning |
++| `/workflow save <run>` | Your own and the project's workflows are already `.js` files in their workflows folder, so edit one there. To keep a script the model ran without a file, ask the model to write it as a workflow |
++| `budget()` | Fixed numbers in place of the values the script reads from it, and `--agent-budget N` when you start the run. A module can't read its budget |
++| `meta.name`, `meta.description` | `name` and `description` in the module's front matter |
++| `--effort` | Not available on this route yet. Set the session's effort before you start a workflow: its agents that name no model run the session's model and settings. An agent can name its own model and settings in `host.agent` (see [Workflows on the daemon route](04-slash-commands.md#workflows-on-the-daemon-route)) |
++
++## Turning conversion off
++
++Set `workflow_conversion = false` under `[features]` in `config.toml`, or `GROK_WORKFLOW_CONVERSION=0` (see the [Configuration Reference](26-config-reference.md#features)). Running a `.rhai` workflow by name then tells you to port it as `<name>.js`. `/migrate-workflow` still converts when you ask.
++
++## Headless runs
++
++In a `grok -p` run, Grok sends a `.rhai` workflow run by name to the model as text rather than converting it, and `/workflow list` says so (see [Workflows and Background Work](14-headless-mode.md#workflows-and-background-work)). To convert your scripts from a shell script or CI, run `grok -p '/migrate-workflow --all' --always-approve --trust`, and run it again while its last line says some are left. A headless run can't ask you anything, so pass `--always-approve` (or set rules that allow its writes and checks) and `--trust`, which lets it read and import the project's workflows (see [Always-approve for automation](14-headless-mode.md#always-approve-for-automation)). `--trust` also turns on the folder's hooks, MCP servers, and project instructions, so use it only on a checkout you trust (see [Permissions and Safety](22-permissions-and-safety.md)).
++hooks-and-plugins.mdHooks & Plugins GuideUsing hooks, plugins, and marketplace# Hooks & Plugins Guide
++
++Grok Build supports **hooks** (event-driven shell commands) and **plugins** (bundles of skills, agents, hooks, and MCP servers). Both are managed through a unified modal interface.
++
++## Opening the Modal
++
++| Method | Opens on tab |
++|--------|-------------|
++| `/plugins` | Plugins |
++| `/hooks` | Hooks |
++
++## Tabs
++
++The modal has six tabs: **Hooks**, **Plugins**, **Marketplace**, **Skills**, **Workflows**, and **MCP Servers**. Switch with `Tab` or `Shift+Tab`.
++
++---
++
++## Hooks Tab
++
++Hooks are shell commands (or HTTP calls) that run automatically on events like `session_start`, `post_tool_use`, `notification`, etc. See [Creating Custom Hooks](custom-hooks.md) for how to write your own.
++
++Hooks are grouped by source:
++- **Global hooks** — from `~/.grok/hooks/`
++- **Project hooks** — from `.grok/hooks/` in your repo
++- **Plugin hooks** — bundled with installed plugins
++- **Custom hooks** — added manually via a path
++
++Each hook's row names the file it came from and its event (`session-notify · Prompt Submit`), with ` /<matcher>` when it has one, `[disabled]` when it is off, and `[policy]` when managed policy pins it. Expanding a row shows its matcher, the **command** or **URL** that runs (line breaks joined, cut off after 120 columns), its timeout and its folder.
++
++### Shortcuts (Hooks tab)
++
++| Key | Action |
++|-----|--------|
++| `l` | Reload all hooks |
++| `a` | Add hook from path |
++| `r` | Remove selected hook |
++| `e` | Enable / disable selected hook |
++| `Space` | Expand / collapse group |
++
++---
++
++## Plugins Tab
++
++Plugins are directories containing any combination of skills, agents, hooks, and MCP server configs.
++
++Each plugin shows (when expanded):
++- **Name** and **version**
++- **Scope** — `user`, `project`, `cli`, or marketplace source name
++- **Skills** — names or count
++- **Agents** — names or count
++- **Hooks** — count
++- **MCP servers** — count (or "blocked" if not trusted)
++- **Description**
++- **Conflicts** — ⚠ warning if any
++
++Plugin hooks automatically receive `GROK_PLUGIN_ROOT` and `GROK_PLUGIN_DATA` environment variables (see the [Plugins guide](user-guide/09-plugins.md#environment-variables-in-plugin-hooks)).
++
++### Shortcuts (Plugins tab)
++
++| Key | Action |
++|-----|--------|
++| `r` | Reload all plugins |
++| `i` | Install plugin from path |
++| `e` | Enable / disable selected plugin |
++| `Space` | Expand / collapse plugin details |
++| `/` | Search plugins by name |
++
++---
++
++## Marketplace Tab
++
++Browse and install plugins from configured marketplace sources.
++
++Sources are loaded from:
++1. **config.toml** — `[[marketplace.sources]]` entries
++2. **settings.json** — `extraKnownMarketplaces` from `~/.grok/settings.json` or `~/.claude/settings.json`
++
++Each source shows its plugins with:
++- **Name** and **version**
++- **Description**
++- **Install status** — `[installed]`, `[installed • update: v1 → v2]`, or not installed
++
++### Shortcuts (Marketplace tab)
++
++| Key | Action |
++|-----|--------|
++| `i` | Install selected plugin |
++| `d` | Uninstall selected plugin |
++| `r` | Refresh marketplace sources (re-clone/pull git repos) |
++| `u` | Update all installed marketplace plugins |
++| `Space` | Expand / collapse source or plugin |
++| `/` | Search plugins by name |
++
++### Adding Marketplace Sources
++
++Press `a` on the Marketplace tab (or run `grok plugin marketplace add <source>`)
++with a git URL, a GitHub shorthand (`owner/repo`), or a local directory path
++(`/absolute`, `~/dir`, or `./relative`). Local paths are stored as `path`
++sources — handy for developing a marketplace from an existing checkout.
++
++Sources land in `~/.grok/config.toml`:
++
++```toml
++[[marketplace.sources]]
++name = "My Team Plugins"
++git = "https://github.com/my-org/plugins.git"
++
++[[marketplace.sources]]
++name = "Local Dev"
++path = "~/dev/my-plugins"
++```
++
++Or in `~/.grok/settings.json` / `~/.claude/settings.json`:
++
++```json
++{
++  "extraKnownMarketplaces": {
++    "my-marketplace": {
++      "source": { "source": "git", "url": "git@github.com:my-org/plugins.git" },
++      "autoUpdate": true
++    }
++  }
++}
++```
++
++---
++
++## General Keyboard Shortcuts
++
++These work across all tabs:
++
++| Key | Action |
++|-----|--------|
++| `Tab` / `→` | Next tab |
++| `Shift+Tab` / `←` | Previous tab |
++| `j` / `↓` | Move selection down |
++| `k` / `↑` | Move selection up |
++| `Space` | Toggle expand / collapse |
++| `/` | Start search (Plugins & Marketplace) |
++| `Backspace` | Delete search char, or re-enter search |
++| `Esc` | Clear search, or close modal |
++| `q` | Close modal |
++
++## Confirmation & Errors
++
++Some actions (like uninstalling a plugin) may ask for confirmation:
++- Press `y` to confirm
++- Press `Esc` or any other key to cancel
++
++Errors are shown as a message overlay — press any key to dismiss.
++
++While an action is in progress, the modal shows "Processing…" and blocks input until the operation completes.
++
++## See Also
++
++- [Creating Custom Hooks](custom-hooks.md) — step-by-step guide to writing your own hooks and scripts
++- [Hooks user guide](user-guide/10-hooks.md) — events, matchers, trust model
++- [Hook Examples](../../xai-grok-hooks/examples/README.md) — ready-to-use sample hooks
++- [Plugins user guide](user-guide/09-plugins.md) — install, trust, and marketplace
++custom-hooks.mdCreating Custom HooksWriting your own hooks and matchers# Custom Hooks Guide
++
++Hooks let you run custom scripts or HTTP requests at key moments during a Grok session, for example before or after a tool runs, when a session starts or ends, or when the agent sends a notification.
++
++Use them for automation, safety checks, logging, notifications, and integrating with your own tools.
++
++## Why Use Hooks?
++
++Common use cases:
++
++- **Safety guards**: Block dangerous commands like `rm -rf /` before they execute.
++- **Audit logging**: Record every tool use or session to a file or external service.
++- **Notifications**: Send a Slack/Discord message when a long-running task finishes.
++- **Auto-formatting**: Run `cargo fmt` or `prettier` automatically after edits.
++- **Environment setup**: Export secrets or set variables at session start.
++- **Custom workflows**: Trigger builds, tests, or deployments on specific events.
++
++## Quick Start
++
++1. Create the hooks directory:
++   ```sh
++   mkdir -p ~/.grok/hooks
++   ```
++
++2. Create a simple hook file, e.g. `~/.grok/hooks/session-start.json`:
++   ```json
++   {
++     "hooks": {
++       "SessionStart": [
++         {
++           "hooks": [
++            { "type": "command", "command": "echo \"🚀 Grok session started in workspace $GROK_WORKSPACE_ROOT\"" }
++           ]
++         }
++       ]
++     }
++   }
++   ```
++
++3. Start (or restart) a Grok session. The hook runs automatically on `SessionStart`.
++
++   The hook runs in the workspace root (the git repository or worktree root). Outside a repository, the workspace root is the launch directory. When you launch Grok from a subdirectory, `$(pwd)` in this hook still prints that root. The event's `cwd` field holds the directory the session started in.
++
++   To confirm it loaded, run `/hooks` to open the Hooks tab.
++
++## Hook Locations
++
++Hooks are discovered from several places (all are merged):
++
++| Scope     | Path                              | Trusted?     | Notes |
++|-----------|-----------------------------------|--------------|-------|
++| Global    | `~/.grok/hooks/*.json`            | After folder trust | Best for personal hooks |
++| Global    | `~/.claude/settings.json`         | After folder trust | Claude compatibility |
++| Project   | `<project>/.grok/hooks/*.json`    | Requires trust | Per-repo automation |
++| Project   | `<project>/.claude/settings.json` | Requires trust | Claude compatibility |
++| Config    | `config.toml`, an unsigned `~/.grok/requirements.toml` | After folder trust | Hooks shipped in your config |
++| Config    | `managed_config.toml`, a signed or `/etc/grok` `requirements.toml` | Always | Hooks shipped in your organization's config |
++| Plugin    | Bundled inside installed plugins  | Per-plugin, after folder trust | Shared team hooks |
++
++Config-file hooks use the same schema in TOML form; see the [Hooks user guide](user-guide/10-hooks.md#hooks-in-config-files) for details.
++
++**Trusting a project**: The first time you open a project with hooks, open the hooks modal with `/hooks` or run `/hooks-trust`. This is the same folder-trust gate as `--trust`, recorded in `~/.grok/trusted_folders.toml`. A folder that isn't trusted runs only your organization's `managed_config.toml` and `requirements.toml` hooks. Your own hook files, `config.toml` hooks, agents' frontmatter hooks and plugins' hooks wait for trust. While you have one, folder trust asks in every folder but your home directory and filesystem or drive roots, which count as trusted. A headless run counts the folder as trusted for your own hooks, but project hooks and a project agent's own hooks still need the folder trusted. In that run, a command in your `~/.claude` settings or an agent's `hooks:` that is only a relative path, such as `.claude/hooks/check.sh`, fails with a message saying the folder isn't trusted, while one with arguments or shell syntax still runs. Trust prevents untrusted repos from running arbitrary code.
++
++## The Hook JSON Format
++
++Each `.json` file can define multiple hooks:
++
++```json
++{
++  "hooks": {
++    "PreToolUse": [
++      {
++        "matcher": "Bash",
++        "hooks": [
++          { "type": "command", "command": "bin/safety-check.sh", "timeout": 10 }
++        ]
++      }
++    ],
++    "PostToolUse": [
++      {
++        "hooks": [
++          { "type": "command", "command": "bin/log-activity.sh" }
++        ]
++      }
++    ]
++  }
++}
++```
++
++Key fields:
++
++- **Event name** (top-level key): `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop`, `Notification`, `SessionEnd`, etc.
++- **matcher** (optional): Regex tested against the event's match value: the tool name on tool events, and per-event values elsewhere (see the user guide's Hooks chapter). Empty matches everything.
++- **type**: `"command"` (run a script or shell one-liner) or `"http"` (POST the event to a URL).
++- **command**: Path to executable (relative to the JSON file, or to the workspace root in a Claude settings file) or inline shell command.
++- **timeout**: Seconds before killing the hook (default: 5, or 600 for `Stop`/`SubagentStop`/`PostToolUse` gates). Hooks fail open on timeout.
++
++**Tool name aliases**: Claude-style names like `Bash`, `Edit`, `Read` automatically match Grok's internal names (`run_terminal_cmd`, `search_replace`, `read_file`).
++
++## Writing Hook Scripts
++
++### Input
++The full event is sent as JSON on **stdin**. Example for a `PreToolUse` hook:
++
++```json
++{
++  "hookEventName": "pre_tool_use",
++  "hook_event_name": "PreToolUse",
++  "sessionId": "abc-123",
++  "cwd": "/Users/you/project",
++  "workspaceRoot": "/Users/you/project",
++  "toolName": "run_terminal_cmd",
++  "toolInput": { "command": "npm test" },
++  "timestamp": "2026-04-14T12:00:00Z"
++}
++```
++
++The `hook_event_name` (snake_case key) carries Claude's PascalCase value; `hookEventName` (camelCase key) carries grok's snake_case value.
++
++### Output (for blocking hooks like PreToolUse)
++Write JSON to **stdout**:
++
++- Allow: `{"decision": "allow"}`
++- Deny: `{"decision": "deny", "reason": "Unsafe command detected"}`
++
++**Exit codes** (behavior differs by hook type):
++- `0`: success / allow (for blocking hooks).
++- `2`: explicit deny (`PreToolUse`), block-stop with stderr as feedback (`Stop`/`SubagentStop`; see Stop Decision Control in the user guide), or feedback to the model (`PostToolUse`, whose stderr reaches the model even though the tool has already run).
++- Any other (including timeout or crash): **fail-open**. The failure is logged and gets one line in the scrollback, but the tool call is not blocked. To block a tool call, return JSON `{"decision":"deny","reason":"..."}` on stdout.
++
++### PostToolUse output
++`PostToolUse` runs after the tool finished, so it blocks nothing, but its stdout decides what the model sees next. `{"decision":"block","reason":"..."}` feeds the reason to the model alongside the result. `hookSpecificOutput.additionalContext` adds a note. `hookSpecificOutput.updatedToolOutput` (built-in tools; text or a grok tool output) or `hookSpecificOutput.updatedMCPToolOutput` (MCP tools; not shape-checked) replaces the output the model reads, while the scrollback and telemetry keep the original. Every hook's block reason and context are delivered in call order, each naming its hook. Only the replacements are last-writer-wins, and a hook that exits non-zero keeps only its block reason. Output replacement is settings-file only: an SDK-registered `PostToolUse` hook can contribute a `block` reason and `additionalContext` but cannot replace the tool output. See PostToolUse Output in the user guide.
++
++### Passive hooks
++For events like `SessionStart` or `Notification`, stdout is ignored. Just exit 0 on success.
++
++### Useful Environment Variables
++
++Grok injects the following variables into every hook process:
++
++- `GROK_HOOK_EVENT`: the event name (e.g. `pre_tool_use`, `session_start`, `post_tool_use`).
++- `GROK_HOOK_NAME`: the full configured name of this hook.
++- `GROK_SESSION_ID`: the current session identifier.
++- `GROK_WORKSPACE_ROOT`: absolute path to the workspace root.
++
++For hooks provided by plugins, the following are also set:
++
++- `GROK_PLUGIN_ROOT`: absolute path to the plugin's installation directory.
++- `GROK_PLUGIN_DATA`: absolute path to the plugin's writable data directory.
++
++These runner- and plugin-injected variables always take precedence. Attempts to override the reserved runner keys via the `env` field are stripped at load time (with a warning logged). For plugin hooks, `GROK_PLUGIN_ROOT` and `GROK_PLUGIN_DATA` similarly override any user-supplied values for those keys.
++
++### Custom Environment Variables (`env` field)
++
++Each handler can declare additional env vars to inject into the child process:
++
++```json
++{
++  "type": "command",
++  "command": "bin/check.sh",
++  "env": {
++    "MY_API_TOKEN": "secret-here",
++    "LOG_LEVEL": "debug"
++  }
++}
++```
++
++Values must be **strings**. JSON numbers and bools currently fail to parse; wrap
++them in quotes if you need them.
++
++For plugin hooks, the plugin adapter additionally injects
++`GROK_PLUGIN_ROOT` and `GROK_PLUGIN_DATA`. These keys override any user-declared
++values for the same names (the plugin contract is non-negotiable).
++
++### Variable Substitution
++
++`command` and `url` strings support `$VAR` and `${VAR}` substitution at
++config-load time:
++
++```json
++{
++  "type": "command",
++  "command": "${HOME}/.config/grok-hooks/check.sh"
++}
++```
++
++Lookup order for each reference:
++1. The handler's own `env` map.
++2. The current process environment (the env Grok itself sees).
++
++If a reference is unset in both, it's **preserved verbatim** (e.g. `${UNSET}`
++stays as the literal string). In a `url`, a reference whose process variable
++is unset or empty stays as written. Runner-injected names (`CLAUDE_PROJECT_DIR`,
++`GROK_WORKSPACE_ROOT`, `GROK_HOOK_EVENT`, `GROK_HOOK_NAME`,
++`GROK_SESSION_ID`) are not taken from the Grok process environment at
++load. Unix `sh -c` expands them from the child env; Windows PowerShell
++rewrites `$VAR` to `$env:VAR`. HTTP `url` substitutes them at request
++time. When `args` is absent, the shell expands an unset command ref to an empty string.
++When `args` is present, an unset name stays as written.
++
++The load-time pass does not read shell quoting. A name that Grok's
++environment or the handler's `env` map defines is substituted even inside
++single quotes, or where the command uses it as a variable of its own
++(`'$HOME'`, a loop variable named `PWD`). Write `${NAME:-}` to leave the
++reference to the shell, since modifier forms are never expanded at load time.
++
++For HTTP hooks specifically, `url` is also re-expanded **at request time**
++(immediately before SSRF validation), so plugin-injected vars like
++`${GROK_PLUGIN_ROOT}/check` resolve against the plugin's actual path.
++A reference that only a process variable set to an empty string would fill
++keeps the hook from sending, and its run error reads
++`http hook not sent: url names $NAME, which is empty`. Filling it in empty
++could leave the host part empty, and the request would go to the host named
++in the path. The handler's `env` map, plugin variables and runner variables
++still fill in empty.
++
++#### Parameter-expansion modifiers
++
++POSIX parameter-expansion forms are **never** expanded at load time. They are
++left verbatim for the runtime `sh -c` branch to handle: `${VAR:-default}`,
++`${VAR-default}`, `${VAR:=x}`, `${VAR:?msg}`, `${VAR:+x}`, `${VAR%pat}`,
++`${VAR#pat}`, `${VAR/pat/repl}`, `${VAR:N:M}`. This avoids subtle divergences
++between the load-time expander and POSIX shell semantics (notably, the
++empty-string behaviour of `:-`).
++
++When `args` is absent and your hook command contains shell metacharacters (spaces, pipes, `&&`,
++redirects, `$`, etc.), the runner routes it through `sh -c` and you get full
++shell-expansion semantics. A present `args` array, including `[]`, runs `command` as one program with no shell (see the hooks guide). When `args` is absent and your command is a path with no metachars, the
++runner spawns it directly, relative to the hook file. Even then, `$VAR` /
++`${VAR}` references in the path are still resolved at load time, so
++direct-exec paths like `${HOME}/bin/check.sh` work without being wrapped in
++`sh -c`. A bare name with no `/` and no file of that name next to the hook
++file (`my-guard`, `true`) runs from `PATH`, as a shell would find it, but
++without a shell: only absolute `PATH` directories are searched, so relative
++entries (`.`, an empty entry, `node_modules/.bin`) are skipped. An absolute
++entry inside the workspace, such as one that `npx` or direnv adds, is still
++searched. A name found in none of them fails with a "command not found" error
++that says where the runner looked.
++Quotes around a whole command that is one path only group it, as in a shell,
++spaces included. `"/opt/my hooks/guard.sh"` runs `/opt/my hooks/guard.sh`.
++The runner spawns such a path directly, as it does an unquoted one, so on Linux
++and macOS a script needs a `#!` line, where `sh -c` once ran one without it.
++`"bin/check.sh"` runs the same file as `bin/check.sh`, and
++`".claude/my hooks/check.sh"` in a Claude settings file is taken from the
++workspace root like any relative path. Single quotes keep everything inside as
++it is, so `'bin/R&D; $5 | tools/check.sh'` is one path too, and so is
++`"bin/R&D/check.sh"`. A double-quoted path that holds `$` or a backtick still
++runs in the shell, which expands it. Under `sh` and Git Bash, so does one with a
++`\` before another `\` or a line break, or at its end, while `"bin\check.sh"`
++names the file `bin\check.sh`. Under cmd, so does one that holds `%`, such as
++`"%ProgramFiles%\My Tool\guard.exe"`. `sh` and cmd read a `~` inside quotes as a
++folder of that name, so `"~/guard.sh"` is a relative path like any other.
++PowerShell reads a leading `~` as your home folder, so there a quoted word that
++starts with `~` runs in the shell, and so does one that isn't a program path,
++such as a message or a JSON reply. See
++[Shell Commands Under PowerShell](user-guide/10-hooks.md#shell-commands-under-powershell).
++In a Claude settings file (`.claude/settings.json` or
++`.claude/settings.local.json`), a relative path with a `/`
++(`.claude/hooks/check.sh`, `./check.sh`) runs from the workspace root, the
++folder Claude runs it from, not from the settings file's folder.
++A bare name there still runs the file beside the settings file before `PATH`.
++On Windows both the check beside the hook file and the `PATH` search also try
++each `PATHEXT` extension, so a `my-guard.cmd` shim runs as `my-guard`.
++A `.ps1` path or bare name runs with `-File` under the detected PowerShell, so
++its `exit 2` still blocks. Under Git Bash or cmd that is pwsh when it is on
++`PATH`, else Windows PowerShell. Windows starts an `.exe`, `.cmd`, `.bat` or
++`.com` path or bare name itself. Under Git Bash, any other one, such as a `.sh`
++or `.py` script or a file with no extension, runs through Git Bash, which reads
++its `#!` line. Under PowerShell or cmd, a file with another extension fails with
++a message instead, since they would open it with its file type's app and pass
++it none of the hook's input. That holds whatever your `PATHEXT` lists: under
++PowerShell, start the command with `&`, as in `& 'C:\hooks\guard.py'`, to call
++a file whose extension it adds.
++Every hook gets `PSExecutionPolicyPreference=Bypass` in its env, before its own
++`env`, and Grok starts the PowerShell with `-ExecutionPolicy Bypass`, so a
++script runs under Windows PowerShell's default Restricted policy. A Group Policy
++execution policy still applies.
++An admin's managed or requirements hook should give its command as an absolute
++path. A bare name there runs a file of that name beside the policy file before
++`PATH`.
++
++Hooks written inline in an agent definition have no hook file, so they never
++look beside one. A bare name there always runs from `PATH`, and a command with
++a `/` (`./guard.sh`, `bin/check.sh`) runs from the session's working
++directory; for a subagent, that is its worktree or `cwd` override, else the
++top-level session's working directory. Write `./name` to run a workspace file
++on purpose.
++
++#### What is NOT expanded
++
++- **`matcher`** is a regex (`$` is the regex anchor for end-of-line). It is
++  never env-expanded. Substituting `$VAR` would silently change the regex's
++  semantics and likely produce an invalid pattern. If you need a dynamic
++  matcher, generate the JSON file at write time.
++- **`timeout`** is numeric, so there is nothing to expand.
++- **The values of the `env` map itself**: these are stored verbatim and
++  passed to the child as-is, so `"BAR": "${HOME}/x"` injects the literal
++  string `${HOME}/x` into the child's environment.
++
++## Managing Hooks in the TUI
++
++Run `/hooks` to open the Hooks & Plugins modal.
++
++In the **Hooks** tab you can:
++- `l`: Reload all hooks.
++- `a`: Add a custom hook by path (great for testing).
++- `e`: Enable or disable.
++- `r`: Remove.
++- `Space`: Expand groups.
++
++Hooks from `~/.grok/hooks/` appear under **Global**, project ones under **Project**, etc.
++
++## HTTP Hooks
++
++Instead of a local script, call a remote endpoint:
++
++```json
++{ "type": "http", "url": "https://hooks.example.com/grok-event", "timeout": 15 }
++```
++
++The full event envelope is POSTed as JSON. Useful for webhooks, analytics, or serverless functions.
++
++The URL must use `https://`, or plain `http://` to a loopback host (`127.0.0.0/8`, `::1` or `localhost`). The non-public ranges `web_fetch` refuses, other than loopback, are refused under either scheme. A refused URL is a load error for its handler. [HTTP Hooks](user-guide/10-hooks.md#http-hooks) in the user guide has the full rules.
++
++## Best Practices
++
++1. **Keep hooks fast**: long-running hooks block the UI. Use background `&` or async where possible.
++2. **Use explicit `deny` to block**: hooks fail-open on any error (timeout, crash, etc.), so a hook that crashes will not block the tool call. To enforce policy, your hook must run to completion and emit `{"decision":"deny","reason":"..."}` on stdout.
++3. **Guard the variables a command depends on**: an unset variable expands to an empty string, so `rm -rf "$CACHE_DIR"/*` runs `rm -rf /*` when `CACHE_DIR` is unset. Start the command with `[ -n "$CACHE_DIR" ] || exit 1` so it stops with a plain failure. `${CACHE_DIR:?}` and `set -u` also stop it, but their exit status depends on the shell: dash, the usual `sh` on Debian and Ubuntu, exits 2, which makes a `PreToolUse` hook deny the tool and a `Stop` hook block.
++4. **Use absolute paths or paths relative to the hook file**: scripts in `bin/` next to the JSON are portable.
++5. **Test with the Hooks tab**: run `/hooks` to verify loading and matching before relying on them.
++6. **Version control project hooks**: commit `.grok/hooks/` (but never secrets).
++
++## Security Notes
++
++- Global hooks (`~/.grok/...`) run with your user permissions. Treat them like shell scripts.
++- Project hooks require explicit trust (run `/hooks-trust` or use the modal) to prevent supply-chain attacks from malicious repos.
++- HTTP hooks send session data. Only use trusted endpoints.
++
++## Troubleshooting
++
++- **Hook not running?** Run `/hooks` to see if it's loaded and matched.
++- **Hooks ignored?** Trust the folder first.
++- **Script not found?** Check the path is relative to the `.json` file, or to the workspace root in a Claude settings file, and executable (`chmod +x`).
++- **`The argument '/.claude/hooks/….ps1' to the -File parameter does not exist`?** PowerShell treated `$CLAUDE_PROJECT_DIR` as empty. Grok rewrites it to `$env:CLAUDE_PROJECT_DIR` unless `GROK_SHELL=cmd`.
++- **See errors?** Check the pager logs (usually in the tracing pane or `~/.grok/logs`).
++
++## More Examples
++
++See the built-in examples in the `xai-grok-hooks` crate:
++
++- [Safe Shell Guard](../../../xai-grok-hooks/examples/hooks/safe-shell.json)
++- [No Recursive Grep](../../../xai-grok-hooks/examples/hooks/no-recursive-grep.json): hard-blocks `grep -r`/`grep -R`/`rgrep` (OOM guard)
++- [Session Audit Log](../../../xai-grok-hooks/examples/hooks/session-log.json)
++- [Tool Activity Logger](../../../xai-grok-hooks/examples/hooks/tool-logger.json)
++
++Copy them to `~/.grok/hooks/` and customize.
++
++## Full Reference
++
++For the complete event list, matcher semantics, trust model, and advanced details, see the [Hooks user guide](user-guide/10-hooks.md).
++
++---
++
++*Happy hooking!* If you build something cool, consider sharing it as a plugin.
++event crates/codegen/xai-grok-pager/src/docs.rs:262xai_grok_pager::docscrates/codegen/xai-grok-pager/src/docs.rsevent crates/codegen/xai-grok-pager/src/docs.rs:253event crates/codegen/xai-grok-pager/src/docs.rs:282Failed to create user-guide docs directory.mdFailed to remove stale user-guide docWorkflow: skillcancelled, Usage: /copy [N] [file] where N is 1 (latest), 2, 3, …--at is not supported in this version--no-worktree specified twice--worktree and --no-worktree are mutually exclusive--worktree specified twicemodelPick context windowPick reasoning effortLaunch a saved workflow, list runs, or manage a run (pause, resume, stop, save)<name> [--agent-budget N] [--effort LEVEL] [args] | runs | pause|resume|stop|save [name]pausePause a running workflowresumeResume a paused workflowStop a workflow runSave a run's script as a named workflow--agent-budgetSet the cumulative child-agent cap (1–1,024)Show workflow runs (dashboard; text overview in minimal)recapvoiceflushdreamslash.registry.skippedhookspluginsdashboardauto-review

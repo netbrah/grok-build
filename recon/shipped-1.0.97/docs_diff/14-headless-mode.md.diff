@@ -1,0 +1,874 @@
+--- upstream/14-headless-mode.md
++++ 1.0.97/14-headless-mode.md
+@@ -13,6 +13,31 @@
+ ```
+ 
+ Grok processes the prompt, runs any necessary tools, and prints the result to stdout. The process exits when the response is complete.
++
++A prompt without `-p` also runs headless when the interactive UI cannot read keys. That happens when stdin is not a terminal and the process has no controlling terminal. It is the usual case in CI, in cron jobs and over `ssh` without `-t`:
++
++```bash
++grok "List the TODO comments in src/" > todos.txt
++```
++
++Such a run behaves like `grok -p`. A tool call that needs approval is refused unless you pass `--always-approve`. `-c` and `-r` also pick from headless sessions. At a terminal the UI opens as before, whatever is redirected. `grok "..." > out.txt` draws the UI on stderr and leaves the file empty. Pass `-p` to write the answer to `out.txt`.
++
++`-p` also works as a switch: other flags can follow it, and the prompt's words are joined with spaces in the order you typed them.
++
++```bash
++grok -p --always-approve fix the failing test
++```
++
++Two things to watch for when the prompt is not the value right after `-p`:
++
++- **Command names.** A word that comes right after `-p`'s own value, or right after any flag, is read as a grok command when it names one, such as `update`. Quotes don't change that for a single word. Grok refuses the run rather than run the command and drop the prompt. Put `--` before the words, or put the prompt right after `-p`:
++
++  ```bash
++  grok -p --always-approve -- update the changelog
++  grok -p "update the changelog" --always-approve
++  ```
++
++- **Flags with an optional value.** `-w`, `-r` and `--local-workspace` take the next word as their value, so `grok -p -w fix the test` names the worktree `fix`. Write `-w=name`, or put the flag after the prompt's words.
+ 
+ ---
+ 
+@@ -20,22 +45,23 @@
+ 
+ | Flag                    | Description                                           |
+ | ----------------------- | ----------------------------------------------------- |
+-| `-p, --single <PROMPT>` | The prompt to send (or use `--prompt-json` / `--prompt-file`) |
++| `-p, --single [PROMPT]` | The prompt to send (or use `--prompt-json` / `--prompt-file`). The prompt words around it are joined to it. With no prompt, it is read from stdin |
+ | `-m, --model <MODEL>`   | Model to use (e.g., `grok-4.6`)              |
+ | `-s, --session-id <ID>` | Create a **new** session with this **UUID** (errors if invalid UUID or already in use under the target session directory; does not resume, use `-r`/`-c`) |
+-| `--fork-session`        | With `-r`/`-c`, fork into a new session ID instead of appending to the original |
+-| `-r, --resume <ID_OR_TITLE>` | Resume an existing session by ID, or by title for the current directory, ignoring letter case (a sole manually renamed match wins among duplicates; remaining duplicates error with their IDs; UUID-shaped values always take the ID path; scripts should prefer IDs) |
++| `--fork-session`        | With `-r`/`-c`, fork into a new session ID instead of appending to the original. Without them it is ignored with a warning on stderr |
++| `-r, --resume <ID_OR_TITLE>` | Resume an existing session by ID, or by title for the current directory, ignoring letter case (without an exact match, the same words joined by any separators also match, so `fix-login-bug` finds "Fix login bug"; a sole manually renamed match wins among duplicates; remaining duplicates error with up to ten of them, newest first, with IDs and last update times; a miss suggests up to five similar titles with their IDs; UUID-shaped values always take the ID path; scripts should prefer IDs) |
+ | `-c, --continue`        | Continue the most recent session in current directory  |
+ | `--cwd <PATH>`          | Set working directory                                 |
+-| `--output-format <FMT>` | Output format: `plain`, `json`, `streaming-json`, `streaming-messages-json` |
+-| `--include-partial-messages` | Emit raw `stream_event` deltas. Only affects `--output-format streaming-messages-json`; ignored (with a warning) otherwise. |
++| `--add-dir <DIR>`       | Also work in this folder (repeatable). A relative path starts from the working directory. Refused if the folder isn't trusted or the agent works only in its working directory. Can't be combined with `-r`/`-c`: a resumed session keeps the folders it was created with. |
++| `--output-format <FMT>` | Output format: `plain` (alias `text`), `json`, `streaming-json`, `streaming-messages-json`, `stream-json` |
++| `--include-partial-messages` | Emit deltas as they arrive: raw `stream_event` lines in `streaming-messages-json`, and `assistant` delta lines in `stream-json`. Alias `--stream-partial-output`. Only affects those two formats; ignored (with a warning) otherwise. |
+ | `--yolo`                | Auto-approve all tool executions                      |
+ | `--rules <TEXT>`        | Custom rules for the system prompt                    |
+-| `--tools <TOOLS>`       | Allowlist of built-in tools (comma-separated). MCP meta-tools remain available unless denied. Headless only. |
+-| `--disallowed-tools <TOOLS>` | Denylist of built-in tools to remove (comma-separated). Supports `Agent` entries. Headless only. |
++| `--tools <TOOLS>`       | Allowlist of built-in tools (comma-separated). MCP meta-tools remain available unless denied. |
++| `--disallowed-tools <TOOLS>` | Denylist of built-in tools to remove (comma-separated). Supports `Agent` entries. |
+ | `--max-turns <N>`       | Maximum number of agentic turns before stopping. Headless only. |
+ | `--reasoning-effort` / `--effort <LEVEL>` | Reasoning effort for reasoning models. Canonical levels: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` (each a distinct tier; a model only accepts the levels its menu advertises). Also accepts per-model menu option ids (e.g. `deep` → mapped wire value), same as `/effort`. Works in TUI and headless. |
+-| `--permission-mode <MODE>` | Permission mode. `bypassPermissions` enables always-approve (see [Permissions and safety](22-permissions-and-safety.md#permission-modes)); for deny-by-default use `defaultMode` in `.claude/settings.json`. |
++| `--permission-mode <MODE>` | Permission mode. `bypassPermissions` enables always-approve (see [Permissions and safety](22-permissions-and-safety.md#permission-modes)). `plan` starts the session in [plan mode](19-plan-mode.md). For deny-by-default use `defaultMode` in `.claude/settings.json`. |
+ | `--allow <RULE>`        | Permission allow rule with glob patterns (repeatable). Works in TUI and headless. |
+ | `--deny <RULE>`         | Permission deny rule with glob patterns (repeatable). Works in TUI and headless. |
+ | `--prompt-json <JSON>`  | Prompt as JSON content blocks                         |
+@@ -44,24 +70,65 @@
+ | `--no-auto-update`      | Disable update checks for this session                |
+ | `--sandbox <PROFILE>`   | Sandbox profile for filesystem/network access         |
+ 
+-> **Note:** `--tools`, `--disallowed-tools`, `--max-turns`, and `--agents` are headless-only flags. If used in the interactive TUI, a warning is printed and the flag is ignored. `--reasoning-effort`/`--effort`, `--permission-mode`, `--allow`, and `--deny` work in both modes. For more flags (agents and worktrees), see [Additional Headless Flags](#additional-headless-flags).
++> **Note:** `--max-turns` and `--agents` are headless-only flags. If used in the interactive TUI, a warning is printed and the flag is ignored. `--tools`, `--disallowed-tools`, `--reasoning-effort`/`--effort`, `--permission-mode`, `--allow`, and `--deny` work in both modes. For more flags (agents and worktrees), see [Additional Headless Flags](#additional-headless-flags).
+ 
+ ### Tool Filtering
+ 
+ Use `--tools` to restrict the agent to an explicit set of tools (allowlist), or `--disallowed-tools` to remove specific tools from the default set (denylist). Both accept comma-separated tool names.
+ 
+-Tool names are internal tool IDs (e.g. the shell tool is `run_terminal_cmd`, not `bash`).
++Tool names are internal tool IDs (e.g. the shell tool is `run_terminal_cmd`, not `bash`). On the daemon route, the names that route shows work too: `Shell`, `Await`, `Execute`, `StrReplace`, `EditNotebook`, `Delete`, `ReadLints`, `SwitchMode`, `AskQuestion`, `CreatePlan`, `CallMcpTool`, `GetMcpTools`, `FetchMcpResource`, `ListMcpResources`, `GenerateImage`, `GenerateVideo`, `CreateGoal`, `UpdateGoal`, `XSearch`, and `SendFeedback`. On that route, `--disallowed-tools` also takes the daemon's own id for a tool, such as `shell_tool_call` or `read_tool_call`. An id removes only the tool it names. `edit_tool_call` keeps `Delete`. `StrReplace` removes `Delete` along with the edit tool.
++`StrReplace` and `EditNotebook` both name the one edit tool, so `--tools EditNotebook` allows edits
++to any file.
+ 
+ ```bash
+ # Only allow read-only tools
+ grok -p "Explain this codebase" --tools "read_file,grep,list_dir"
+ 
+ # Remove web access and file editing
+-grok -p "Review this code" --disallowed-tools "web_search,web_fetch,search_replace"
++grok -p "Review this code" --disallowed-tools "web_search,web_fetch,write,search_replace"
+ 
+ # Remove shell access
+ grok -p "Review this code" --disallowed-tools "run_terminal_cmd"
+ ```
++
++A `--disallowed-tools` entry may also be the name the model is shown, which is what a transcript
++displays. Five tools are offered under a name that differs
++from their ID: `run_terminal_cmd` as `run_terminal_command`, `task` as `spawn_subagent`,
++`get_task_output` as `get_command_or_subagent_output`, `wait_tasks` as `wait_commands_or_subagents`,
++and `kill_task` as `kill_command_or_subagent`. Either spelling removes the tool on the shell route.
++On the daemon route, an entry removes nothing, with a warning, when the tools it names have no
++daemon equivalent, such as `get_task_output`, `wait_tasks`, `lsp`,
++`enter_plan_mode`, `monitor`, and the `scheduler_*` tools. `workflow` also removes nothing there,
++with the same warning: the model has no `workflow` tool on that route, and it starts workflows with
++`Execute`. Turning workflows off (`[workflows] enabled = false` or `GROK_WORKFLOWS=0`) removes
++`Execute`. A `--disallowed-tools`
++entry naming a subagent type such as `Agent(explore)` removes nothing and warns too, unless
++the list also has a bare `Agent` or `Task`, which already removes the task tool.
++`run_terminal_cmd` and `task` remove the daemon's shell and task tools.
++`StrReplace`, `EditNotebook` or `search_replace` removes the edit tool, and `Delete` goes
++with it. `write` removes Write alone. Where the bundle on the daemon route can't name Write
++alone, `write` removes the whole edit tool and `Delete` with it, as `grok -p` warns.
++`read_file` and `hashline_read`, `grep` and `hashline_grep`, and `search_replace` and
++`hashline_edit` name the same file tool, whichever file toolset is on.
++On the daemon route `image_edit` names the same image tool as `image_gen`.
++`CreateGoal` leaves when `UpdateGoal` does, and `/goal` goes with it.
++A kept `UpdateGoal` stays, so `--tools CreateGoal` needs `UpdateGoal` as well.
++That route also shows `Read`, `Grep`, `Glob`, `TodoWrite`,
++`WebSearch`, `WebFetch`, and the edit tool as `Write`. An entry of one of
++those names removes nothing and warns; use `StrReplace` for the edit tool.
++`Await` and `kill_command_or_subagent` are removed once the shell tool and the task tool are both removed.
++An entry that names no tool removes nothing, and `grok -p` prints a warning for it on stderr.
++A `--tools` entry that names no tool leaves the other tools available. That entry warns too.
++A `--tools` entry that names a tool outside the built-in toolsets grants nothing unless the agent
++adds it, and on the shell route it warns.
++The TUI prints these warnings on stderr before it opens, and its welcome banner also shows them
++above any other startup warning. In the TUI a set list keeps the session off the
++shared leader. On the daemon route no session can open on another computer while either list is set,
++and no workflow can start or resume then. When this computer is a Remote Control target (`/remote`),
++a turn a controlling device starts here follows the `--tools` and `--disallowed-tools` of the grok
++window whose worker holds the connection.
++On the daemon route a `--tools` entry naming a subagent type, such as `Agent(explore)`,
++stops `grok -p` and the TUI with an error.
+ 
+ `--disallowed-tools` also supports special `Agent` entries to control subagent spawning:
+ 
+@@ -111,12 +178,18 @@
+ ```
+ 
+ `--allow` and `--deny` can be repeated. Deny rules take precedence over allow rules.
++One value can also hold several rules, separated by commas or by a space after a closing parenthesis: `--deny "Bash(rm *) Edit(.env)"`.
++Write a `)` inside a pattern as `\)` so it is not read as the end of the rule.
++
++`--allowedTools` and `--allowed-tools` are aliases of `--allow`.
++`--disallowedTools` is an alias of `--deny`.
++`--disallowed-tools` removes tools from the offered list (see [Tool Filtering](#tool-filtering)).
+ 
+ ---
+ 
+ ## Output Formats
+ 
+-Headless mode supports four output formats, selected with `--output-format`.
++Headless mode supports five output formats, selected with `--output-format`: `plain`, `json`, `streaming-json`, `streaming-messages-json` and `stream-json`.
+ 
+ ### plain (default)
+ 
+@@ -126,13 +199,24 @@
+ Here's a summary of the codebase...
+ ```
+ 
++Text the model writes after a tool call starts a new paragraph, so it doesn't run on from the text before the call.
++Plain leaves out the text of a subagent that a Task call started. The parent repeats its answer.
++A workflow agent's text still prints.
++
+ ### json
+ 
+ A single JSON object emitted after the response completes: response text,
+-stop reason, session ID, request ID (plus `thought` when reasoning is present).
++stop reason, session ID, request ID, and the folder the session ran in (plus
++`thought` when reasoning is present).
+ When the prompt reached the model, the same object also carries spend fields
+ (`usage`, `num_turns`, `modelUsage`, cost). `stopReason` is the snake_case
+-ACP/Messages token (`end_turn`, `max_tokens`, …).
++ACP/Messages token (`end_turn`, `max_tokens`, …), or `hook_blocked` or
++`hook_stopped` when a hook ended the turn (see [Exit Codes](#exit-codes)).
++New stop reasons may be added; treat one you do not recognize as not a success.
++A hook stop adds `error`, the hook's message.
++`text` is the run's text as plain output prints it, with the same paragraph breaks, and leaves out a Task subagent's text.
++`thought` holds every agent's reasoning, a subagent's included.
++It starts a new paragraph where an agent's reasoning resumes after its own text or tool call, and where a subagent's first reasoning follows another agent's.
+ 
+ ```json
+ {
+@@ -140,6 +224,7 @@
+   "stopReason": "end_turn",
+   "sessionId": "abc123",
+   "requestId": "xyz789",
++  "cwd": "/repo",
+   "num_turns": 7,
+   "usage": {
+     "input_tokens": 7210,
+@@ -165,9 +250,18 @@
+ 
+ Usage notes:
+ 
+-- `usage` sums tokens for the prompt, including subagents that finished
++- `usage` sums tokens for the prompt, including, on the shell route, subagents that finished
+   before turn end (also under their own `modelUsage` keys). Compaction and
+   other side-model calls are excluded.
++- The spend fields cover every turn the run made: the prompt's and each later
++  turn in the session, such as a wake or goal turn. They add up as a kept plan's
++  two turns do (see [Kept plans](#kept-plans-on-the-daemon-route)). On the
++  daemon route, the closing spend sets `usage_is_incomplete` and omits the cost
++  when it may miss a model call: a later turn was interrupted or failed, or
++  ended before its usage reached the run; exit stopped a started turn, or could
++  not stop the work after a signal or with no wait answered; or a goal was still
++  going at exit. On the shell route, a wake turn still running at exit is left
++  out without that flag. On either route, a closed connection sets it too.
+ - **Token field policy (headless result / `end` / error spend):**
+   - `usage.input_tokens` and `modelUsage.*.inputTokens` are **uncached only**.
+   - `cache_read_input_tokens` / `cacheReadInputTokens` are cache hits.
+@@ -198,9 +292,15 @@
+   (token totals may under-count subagents). Cancel snapshots without that long
+   drain and marks incomplete while subagents are still live. Incomplete with
+   no recorded tokens emits only `usage_is_incomplete` (no zero `usage` object).
+-- A prompt that never reached the model omits the spend fields.
++- A prompt that never reached the model adds no spend; the fields are omitted unless another turn or a cause above sets them.
+ 
+ The `sessionId` field is useful for resuming the conversation later.
++
++`cwd` is the folder the session ran in.
++With `--worktree NAME`, it is inside the new worktree.
++When a worktree named `NAME` exists, Grok exits with an error that names its folder and creates nothing.
++A `NAME` whose folder you deleted by hand is used again, unless git still holds its registration; the error then says how to free it.
++In a jj repository, a taken `NAME` still becomes `NAME-2`, `NAME-3`, and so on.
+ 
+ On failure, Grok emits an error object (process exit non-zero). Prompt-level
+ failures may also include frozen spend fields when usage was recorded:
+@@ -208,6 +308,11 @@
+ ```json
+ {"type":"error","message":"Couldn't start session: ..."}
+ ```
++
++Once the session has started, the error object also carries `cwd`.
++When the run printed part of a reply before it failed, the error object carries the partial reply as `text`.
++`"type": "error"` and the non-zero exit code mark the reply as partial.
++Any reasoning the run streamed is carried as `thought`, even when no reply text was printed.
+ 
+ ### streaming-json
+ 
+@@ -219,7 +324,7 @@
+ {"type":"tool_call_update","toolCallId":"call_1","status":"completed","content":[],"rawOutput":{"lines":42},"locations":[]}
+ {"type":"text","data":"Here's a summary"}
+ {"type":"usage","messageId":"resp_1","stopReason":"end_turn","usage":{"input_tokens":812,"output_tokens":45,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"reasoning_tokens":0},"signature":"..."}
+-{"type":"end","stopReason":"end_turn","sessionId":"abc123","requestId":"xyz789","usage":{...},"num_turns":7,"modelUsage":{...}}
++{"type":"end","stopReason":"end_turn","sessionId":"abc123","requestId":"xyz789","cwd":"/repo","usage":{...},"num_turns":7,"modelUsage":{...}}
+ ```
+ 
+ Event types:
+@@ -230,19 +335,32 @@
+ | `thought`          | Internal reasoning (thinking tokens)                                                          |
+ | `tool_call`        | A tool call the agent started (`toolCallId`, `toolName`, `kind`, `status`, `rawInput`, `content`, `locations`) |
+ | `tool_call_update` | Progress or result for a tool call (`status`, `rawOutput`, `content`, `locations`)            |
+-| `usage`            | Per-response boundary (`messageId`, `stopReason`, `usage`, `signature`), one per model response |
++| `usage`            | Per-response boundary (`messageId`, `stopReason`, `usage`, `signature`), one per model response. On the daemon route, a response that called tools ends with one, before its tool calls, whose `usage` counts are 0 until the daemon reports usage per model call, and a turn ends with one carrying that turn's total `usage`, a subagent's turns included |
+ | `plan`             | The agent's current plan (`entries`)                                                          |
+ | `available_commands` | Tool and slash command lists (`tools`, `commands`)                                          |
+-| `end`              | Final event with metadata and spend fields when available                                    |
+-| `error`            | An error occurred (carries `message`, and spend fields if any)                               |
+-
+-`end` is always the last event. Spend fields on `end` match the json object
++| `end`              | Final event with the session folder, metadata, and spend fields when available, and `error` after a hook stop |
++| `error`            | An error occurred (carries `message`, the session folder once the session has started, and spend fields if any) |
++
++`end` is the last event. A run that fails ends with `error` instead, except a
++hook stop, whose `end` carries `error` (see [Exit Codes](#exit-codes)). A run
++also ends with `error` when SIGINT or
++SIGTERM stops the run after its prompt was sent (see
++[Interrupted Headless Runs](#interrupted-headless-runs)).
++Spend fields on `end` match the json object
+ shape (snake_case uncached `input_tokens`, safe cost floats). `end.stopReason`
+ is the turn stop reason in snake_case (`end_turn`, `max_tokens`,
+-`max_turn_requests`, `refusal`, `cancelled`); the verbatim per-response provider
++`max_turn_requests`, `refusal`, `cancelled`, `hook_blocked`, `hook_stopped`); the verbatim per-response provider
+ reason (e.g. `tool_use`, `pause_turn`) is on the `usage` line's `stopReason`.
++New stop reasons may be added; treat one you do not recognize as not a success.
++After a hook stop, `end` also carries `error`, the hook's message, as the json
++object does.
+ Per-response `message_id`/`stopReason`/`signature` are populated on the Messages
+ API backend; other backends report what they carry.
++
++`end`'s spend already sums every turn the run made, so don't add the `usage`
++lines to it. A later turn's `text`, such as a wake turn's reply, gets no
++paragraph break of its own, and a `usage` line doesn't mark where it starts: a
++subagent's turns send `usage` lines too, which only the shell route's `end` counts.
+ 
+ Grok may also emit `max_turns_reached` and `auto_compact_*` events; treat the list as non-exhaustive and switch on `type`.
+ 
+@@ -276,6 +394,8 @@
+ 
+ Text and reasoning chunks are grouped into one assistant message per model response. A response's parallel `tool_result` blocks are grouped into a single `user` message. `result.result` is the final assistant message text. A model response that produces no content blocks emits no `assistant` line in the default mode. Only `--include-partial-messages` surfaces such a response, as its empty `message_start` … `message_stop` envelope.
+ 
++A `tool_result.content` is the tool output as a string. When the tool's update carried images, which are the MCP images the model was shown and the images of an image or PDF `read_file` read, `content` is a block array instead. It holds a `text` block with that output, without the image data and left out when the output is empty, then one base64 `image` block per image in the Messages API shape: `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"..."}}`. `media_type` is the type the tool returned, which can be one the Messages API does not accept, such as `image/bmp`.
++
+ On `init`, `skills` is live. It lists the session's user-invocable skill names, a subset of `slash_commands` sourced from the session's advertised commands, or `[]` when the session surfaces no skills. The `init` line is emitted once, deferred to the first output line so it captures the session's advertised `tools`, `slash_commands`, and `skills`. The Messages schema defines no second `init`, so a command list that changes after streaming begins is not re-advertised.
+ 
+ The other `init` fields carry real data:
+@@ -292,9 +412,9 @@
+ 
+ The assistant frame's `stop_sequence` is wired end-to-end. It carries the provider's matched stop sequence when the model stopped on a configured one (`stop_reason: "stop_sequence"`), and is `null` on every other stop reason and backend. In `--include-partial-messages` framing, the matched sequence rides both the flushed `assistant` frame and the partial `message_delta.stop_sequence`, so a partial rebuild matches the frame. Only the partial `message_start.stop_sequence` stays `null`, because the matched sequence is not known at message open.
+ 
+-The emitted error subtypes are `error_max_turns`, `error_during_execution`, and `error_max_structured_output_retries`. The schema's `error_max_budget_usd` subtype is never emitted, because grok has no budget feature.
+-
+-`result.usage` reports the Messages `message.usage` shape with the three token buckets disjoint: `input_tokens` (uncached), `cache_read_input_tokens`, and `cache_creation_input_tokens`. Grok derives these from the turn's aggregate ledger, reshaped into those buckets. Subagent cache creation is included in `cache_creation_input_tokens`. The aggregate ledger tracks it as its own bucket, so it is no longer folded into `input_tokens`.
++The emitted error subtypes are `error_max_turns`, `error_during_execution`, and `error_max_structured_output_retries`. A hook that blocked the prompt ends with `error_during_execution`, `stop_reason` `hook_blocked` and the hook's message in `errors`; a hook that stopped the agent at a tool ends the same way with `stop_reason` `hook_stopped`. The schema's `error_max_budget_usd` subtype is never emitted, because grok has no budget feature. A run that SIGINT or SIGTERM stops after its prompt was sent ends with a `result` of subtype `error_during_execution`, with `stop_reason` `cancelled` and `errors` `["cancelled"]`, or, after a failed prompt, that prompt's error result; another outcome decided before the signal, such as `error_max_turns` or a turn that stopped for `refusal` or `max_tokens`, keeps its own `result` (see [Interrupted Headless Runs](#interrupted-headless-runs)).
++
++`result.usage` reports the Messages `message.usage` shape with the three token buckets disjoint: `input_tokens` (uncached), `cache_read_input_tokens`, and `cache_creation_input_tokens`. Grok derives these from the aggregate ledger of every turn the run made, as `end` does, reshaped into those buckets. Subagent cache creation is included in `cache_creation_input_tokens`. The aggregate ledger tracks it as its own bucket, so it is no longer folded into `input_tokens`.
+ 
+ `result.usage` always emits numeric buckets, even when data is missing. This happens when the turn's usage ledger is incomplete (the same condition that surfaces `usage_is_incomplete` in the `json` format), or when no aggregate ledger reached the reducer at all. Any bucket grok cannot account for falls back to `0`, because the Messages API schema has no marker for incomplete or absent usage. The reducer logs a warning to stderr in both cases. Read an all-zero `usage` here as "unknown", not "free".
+ 
+@@ -323,6 +443,48 @@
+ `modelUsage` carries the per-model token and cost fields grok tracks, plus `webSearchRequests` attributed to the active model. The reducer tracks a single global web-search count rather than per-model, so the whole count lands on the current or last model and other rows stay `0`. A per-model `modelUsage.*.costUSD` is `0` when that model's cost is unknown or withheld. This is the same fail-closed-to-zero behavior as the top-level `total_cost_usd`. The `json` format omits cost floats entirely when partial, but this stream keeps the field present and `0`. `contextWindow` is the current model's real total context window (the same value grok uses for auto-compaction), and it appears only on the current model's row. Other rows omit it, and so does the current row when the window is unknown. `maxOutputTokens` has no grok catalog, so that key is omitted entirely. `modelUsage` is `{}` when no per-model breakdown is available.
+ 
+ Like `streaming-json`, this stream is read only. Tool approvals and other bidirectional flows use the ACP interface (`grok agent`).
++
++### stream-json
++
++Newline-delimited JSON for scripts that follow a run as it happens. Each line is one event. Consume it by switching on `type`, then `subtype`.
++
++```json
++{"type":"system","subtype":"init","apiKeySource":"env","cwd":"/repo","session_id":"sess-1","model":"grok-4","permissionMode":"default"}
++{"type":"user","message":{"role":"user","content":[{"type":"text","text":"list the files"}]},"session_id":"sess-1"}
++{"type":"thinking","subtype":"delta","text":"The user wants a listing.","session_id":"sess-1","timestamp_ms":1700000000000}
++{"type":"thinking","subtype":"completed","session_id":"sess-1","timestamp_ms":1700000000000}
++{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Listing them."}]},"session_id":"sess-1","model_call_id":"msg-1","timestamp_ms":1700000000000}
++{"type":"tool_call","subtype":"started","call_id":"call-1","tool_call":{"function":{"name":"bash","arguments":"{\"command\":\"ls\"}"},"startedAtMs":"1700000000000"},"model_call_id":"msg-1","session_id":"sess-1","timestamp_ms":1700000000000}
++{"type":"tool_call","subtype":"completed","call_id":"call-1","tool_call":{"function":{"name":"bash","arguments":"{\"command\":\"ls\"}","result":{"success":{"stdout":"a.rs\n"}}},"startedAtMs":"1700000000000","completedAtMs":"1700000000000"},"model_call_id":"msg-1","session_id":"sess-1","timestamp_ms":1700000000000}
++{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"One file: a.rs"}]},"session_id":"sess-1"}
++{"type":"result","subtype":"success","duration_ms":4242,"duration_api_ms":4242,"is_error":false,"result":"Listing them.One file: a.rs","session_id":"sess-1","request_id":"req-1","usage":{"inputTokens":30,"outputTokens":7,"cacheReadTokens":60,"cacheWriteTokens":10,"reasoningTokens":3}}
++```
++
++Every event carries `session_id`. `timestamp_ms` is Unix time in milliseconds.
++
++| Type | Subtype | Fields |
++| ---- | ------- | ------ |
++| `system` | `init` | The first line. `apiKeySource` (`env` for API-key auth, `login` otherwise), `cwd`, `model` (`unknown` when no model is known), `permissionMode` (always `default`) |
++| `user` | | The prompt. `message` has `role` `user` and `content`, one `text` block per text block of the prompt |
++| `thinking` | `delta` | A chunk of reasoning in `text`, with `timestamp_ms` |
++| `thinking` | `completed` | The reasoning ended. `timestamp_ms`, no `text` |
++| `assistant` | | A whole message. `message` has `role` `assistant` and `content` with one `text` block. `model_call_id` when the model call named one. `timestamp_ms` on a message written before a tool call; the run's last message has neither |
++| `tool_call` | `started` | `call_id`, and `tool_call.function` with the tool's `name` and its `arguments` as a JSON string (`"{}"` when it has none). `tool_call.startedAtMs`, the start time in milliseconds as a decimal string. `model_call_id` when known, `timestamp_ms` |
++| `tool_call` | `completed` | The same fields, `tool_call.completedAtMs`, and `tool_call.function.result`: `{"success": <output>}`, or `{"error": <output>}` for a failed call |
++| `retry` | `starting` | A model call of the run's own session is sent again, after it failed or its reply was thrown away. `attempt` counts from 1, `timestamp_ms`. `is_resume` is always `false`. Steps finished earlier in the turn are kept and are not written again. The text held so far comes first, as an `assistant` message |
++| `result` | `success` | The last line of a run that finished. `duration_ms` and `duration_api_ms` (the run's wall-clock time; both hold the same number), `is_error` `false`, `result` (all the run's assistant text, joined with nothing added), `request_id`, and `usage` when the run reported it |
++
++Notes:
++
++- Text is held and written as one `assistant` message when a tool call starts, when a model call is sent again, and when the run ends. Text before and after a tool call are separate messages.
++- `result.usage` holds `inputTokens` (uncached), `outputTokens`, `cacheReadTokens`, `cacheWriteTokens`, and `reasoningTokens` when it is above 0.
++- With `--json-schema`, the `result` line also carries the answer as `structured_output`. When the model gave no answer that fits the schema, the line has no `structured_output`: its `subtype` is `error_max_structured_output_retries`, `is_error` is `true`, and `errors` holds the reason.
++- `--include-partial-messages` (alias `--stream-partial-output`) adds an `assistant` line for each text chunk as it arrives, with `timestamp_ms` and no `model_call_id`. The whole messages are still written, so the text of a message appears twice: once in its chunks and once whole. A whole message written before a tool call has the same keys as a chunk when the run reports no model call id.
++- A run that fails writes no `result` line. The stream stops after the last event, the error is on stderr, and the exit code is not `0`. A run that was cancelled, hit the turn limit (`--max-turns`) or was stopped by a hook writes no `result` line either. An answer the model cut short (`refusal`, `max_tokens`) still ends with a `success` result. So a stream with no `result` line did not finish.
++- Each tool call is written in the generic `function` form above, whatever the tool.
++- The output of a subagent that a Task call started is left out: its text, reasoning and tool calls, and its text in `result`. The tool call that started it is written like any other. A workflow agent's output is still written.
++
++Like `streaming-json`, this stream is read only.
+ 
+ ---
+ 
+@@ -349,7 +511,7 @@
+ 
+ ### Resume (`-r`)
+ 
+-The `-r/--resume` flag resumes a specific session by ID, or by title for the current directory when the value is not an ID, ignoring letter case (a sole manually renamed match wins among duplicates; remaining duplicates error with their IDs; UUID-shaped values always take the ID path, so scripts should prefer IDs). It errors if the session does not exist:
++The `-r/--resume` flag resumes a specific session by ID, or by title for the current directory when the value is not an ID, ignoring letter case (without an exact match, the same words joined by any separators also match, so `fix-login-bug` finds "Fix login bug"; a sole manually renamed match wins among duplicates; remaining duplicates error with up to ten of them, newest first, with IDs and last update times; a miss suggests up to five similar titles with their IDs; UUID-shaped values always take the ID path, so scripts should prefer IDs). It errors if the session does not exist:
+ 
+ ```bash
+ # Get the session ID from a previous JSON response
+@@ -360,6 +522,10 @@
+ grok -p "What's the secret number?" --resume abc123
+ ```
+ 
++On the daemon route, when another grok has the session open, `-r` fails with an error that suggests `--fork-session`, which branches off a copy and leaves the session in the other grok.
++
++In headless mode `-r` needs a value. A bare or empty `-r` (such as `-r "$ID"` with `ID` unset) exits 1 before any session opens, instead of resuming the most recent session. Use `-c` for that. A flag conflict on the same command line, such as `--session-id` without `--fork-session`, is reported instead. On the daemon route, a bare or empty `-r` with `-w` exits 1 with a different error: the background service resumes into a worktree only by session id.
++
+ ### Continue (`-c`)
+ 
+ The `-c/--continue` flag continues the most recent session in the current working directory:
+@@ -394,7 +560,13 @@
+ 
+ ### Standard Input
+ 
+-Headless mode does not read piped stdin into the prompt. Pass external content through command substitution or `--prompt-file`:
++`-p` with no prompt, or `-p -`, reads the prompt from piped stdin. `-p -` can't be combined with prompt words:
++
++```bash
++echo "Summarize README.md" | grok -p
++```
++
++A prompt given on the command line is sent as is, and piped stdin is not added to it. Pass external content through command substitution or `--prompt-file`:
+ 
+ ```bash
+ # Include git diff as context via command substitution
+@@ -438,7 +610,7 @@
+ 
+ ### Python Wrapper
+ 
+-Grok's headless mode can be wrapped as an OpenAI-compatible chat completion API:
++Grok's headless mode can be wrapped as a chat completion style API:
+ 
+ ```python
+ import asyncio
+@@ -446,7 +618,7 @@
+ import os
+ 
+ class GrokChat:
+-    """Simple OpenAI-compatible wrapper using headless mode."""
++    """Simple chat completion style wrapper using headless mode."""
+ 
+     def __init__(self, cwd="."):
+         self.cwd = cwd
+@@ -528,12 +700,25 @@
+ 
+ `--always-approve` (alias `--yolo`, same as `--permission-mode bypassPermissions`) runs tool calls without interactive permission prompts. Deny rules, hooks, and admin locks still apply (see [Permissions and safety](22-permissions-and-safety.md#permission-modes)).
+ 
++Without always-approve, including `--permission-mode plan`, a tool call that needs approval is refused, since a headless run cannot ask, and stderr names the call once: `permission required: Edit calc.py was not run, as a headless run cannot ask for approval`. The note prints only when the run gets an approval request, and plan-mode refusals happen before that. The exit code stays `0`.
++
++On the daemon route, an approval that a background workflow run's own `host` call needs is decided the same way. While the headless run waits for its background work after its turn, stderr names the workflow: `permission required: Edit REVIEW.md (workflow "review") was not run, as a headless run cannot ask for approval`. While the turn runs, the run's approval is asked on that turn like the turn's own tool calls, and the line names only the call. The run gets the refusal, and how it then ends doesn't change the exit code (see [Workflows and Background Work](#workflows-and-background-work)).
++
+ ```bash
+ grok -p "Format all files" --always-approve
+ grok -p "Run the tests and fix any failures" --cwd ~/projects/my-app --always-approve
+ ```
+ 
+ For agent servers and SDKs, see [Agent mode](15-agent-mode.md#automation-and-sdks).
++
++---
++
++## Kept plans on the daemon route
++
++On the daemon route, a `grok -p` turn that keeps a plan sends one follow-up that asks the agent to build the plan. The follow-up is sent when the turn ends with `end_turn`. `--permission-mode plan`, `--json-schema`, and `--max-turns` send no follow-up, and the kept plan stays unbuilt. A plan kept during the build stays unbuilt.
++
++When the follow-up is sent, the result's `usage` sums both turns and `requestId` names the build turn. The result includes a cost when both turns name one and neither bill is partial or incomplete. When one turn names a cost and the other billed tokens and named none, or either bill is already partial, the result omits the cost and sets `cost_is_partial`. When both turns billed tokens and neither named a cost, and neither bill is partial or incomplete, the result omits the cost and sets neither flag. An incomplete bill omits the cost and sets `usage_is_incomplete`. A recorded planning bill omits the cost and sets `usage_is_incomplete` when the build turn brings no bill. A planning turn that brings no bill leaves the result incomplete, with no cost, whether or not the build turn brings a bill. When neither turn brings a bill, the result sets `usage_is_incomplete` and has no cost. The result omits `num_turns` when only one turn names it. A model only one turn used keeps that turn's call count. A model both turns used keeps a call count only when both turns named one.
++
+ ---
+ 
+ ## Environment Variables for Headless
+@@ -556,14 +741,53 @@
+ 
+ ---
+ 
++## Workflows and Background Work
++
++A headless run waits for the background work it started before it exits, for up to 10 minutes after the latest turn ends. `--background-wait-timeout <secs>` sets another limit. When a background shell task or subagent finishes, the model gets its result in a new turn (an auto-wake turn, or the notification turn the idle drain runs when auto-wake is off); the headless run prints that reply after the first turn's text, as its own paragraph, and waits for that turn to end. The wait limit never cuts a running turn short: it counts from the end of the latest turn and applies only while the run is waiting on background work.
++
++Work still running when the wait runs out is stopped, and the run then exits `1` and says what it stopped, such as `the wait for background work ran out after 600s and exit stopped 1 background task (…)`, or that exit could not stop it. Pass `--no-wait-for-background` to exit as soon as the first turn ends. Exit stops the work still running, and stderr says nothing about it, as on the native route. That work was asked for and does not change the exit code: no `error` event is written, and the closing line keeps the turn's stop reason.
++
++`--background-shell-timeout <secs>` limits only background shells, and only when the session runs on the daemon: once shells have run that long after the latest turn ended, with no new turn or finished background task since, the run stops them without starting a turn for them and keeps waiting on background subagents with no limit. The run does not fail because of the stopped shells. It replaces the overall wait limit, so it can't be combined with `--background-wait-timeout`, and it doesn't limit the wait on an active goal.
++
++A workflow run is not background work the run waits for, on either route. Once the first turn and the other background work end, the run exits, and the results of the workflow runs still going never reach the output. On the daemon route, the exit stops those runs, except two kinds it leaves, as the native route's exit does. A deep research run gets up to 7 seconds to end by itself once the output is written, so the process exits up to that much later, and one still going after that reads `interrupted` afterwards. A run that SIGINT or SIGTERM ends, before or during that wait, exits at once with the signal's code, as on the native route. A paused run is left as it is. When the run shares Grok's background service with other windows, the service outlives the run, so a deep research run still going after the 7 seconds, or when a signal ends the run, is stopped instead, and reads `cancelled`.
++
++Workflow commands work in a headless run on the daemon route:
++
++- `grok -p '/<name> [--agent-budget N] [args]'` and `grok -p '/workflow <name> [args]'` start a listed workflow directly, with the budget you pass. The run exits once the start is answered, and the exit stops the workflow run, or leaves it as above. A start that is refused or fails, such as `/deep-research` with no query, or `/workflow <name>` with a name nothing lists (`Workflow 'nosuchwf' unavailable: unknown workflow: nosuchwf`), answers with the reason and exits `0`, as on the native route. A `.rhai` workflow the daemon cannot start still goes to the model as text, and `/workflow list` says so.
++- `grok -p '/workflow list'` and `grok -p '/workflow help'` answer at once, with no model turn. So do `/workflow runs`, `stop` and `resume`, but each headless run starts its own daemon, so they see no run of an earlier headless run. A `/workflow` command that fails, such as `stop` with no run to stop, answers with the reason, as on the native route.
++- In a folder you have not trusted, Grok does not read the project's `.grok/workflows`. `/workflow list` names the workflows it left out, and `/<name>` or `/workflow <name>` for one of them answers with that reason. Pass `--trust` to trust the folder.
++
++A workflow run's outcome doesn't change the exit code, and stderr names no run, as on the native route: a run that failed, including one that failed to start, paused at its agent budget, or was still going at exit leaves the exit code to the rest of the run. Background work stopped when the wait runs out fails the run (`… exit stopped 2 background tasks (…)`), and so does an exit that could not stop it. Outside a goal, if a turn the agent runs after the prompt fails, such as the turn that answers with a workflow's result or a finished background task's, the run exits `1` and stderr says why: `a turn the agent ran after the prompt failed: …`. A turn cut off at its output limit fails the run too, as a truncated prompt does: `a turn the agent ran after the prompt stopped at its output limit, so its reply is cut short`. A turn that ends normally does not. A goal's own turns are reported by the goal's outcome.
++
++With `--output-format json` or a streaming format, the output ends with the error object in place of the result, without the session ID. `stream-json` has no error object: its output ends with no `result` line, and the reason is on stderr. To resume such a session, choose its ID up front with `-s <uuid>`. A run stopped when the wait runs out leaves no result.
++
++---
++
++## Model Retries
++
++A model call that fails is retried before the run gives up:
++
++- A 5xx, a refused or dropped connection, or an empty reply is sent again up to `max_retries` times (15 in a headless run when neither `max_retries` nor `GROK_MAX_RETRIES` sets it), with waits of 2, 4, 8 and 16 seconds and then 30 seconds.
++- A response that sends no bytes within `inference_idle_timeout_secs`, before or after its headers, is resubmitted up to 3 times.
++- A run whose model call goes 300 seconds without output, across its retries, ends at that deadline. The deadline covers model calls this machine makes; it does not cover calls the service makes for a signed-in run. Each turn keeps its own clock, a Task child's turn included. Only output counts, so a model that thinks silently for longer than the deadline also ends the run, and after a stall the resubmit gets only what is left of the deadline. A remote setting your organization controls can turn the deadline off for sessions that start after it changes. Set `GROK_HEADLESS_RETRY_DEADLINE_SECS` or `[models] headless_retry_deadline_secs` to change it, or `0` to turn it off; a value in `requirements.toml` wins over both.
++
++A run that runs out of retries, or reaches the deadline, exits `1` with the error: on stderr in `plain`, and as the error object in `json` and `streaming-json`. In `stream-json`, each retry writes a `retry` line, and a run that gives up ends with no `result` line and the error on stderr.
++
+ ## Exit Codes
+ 
+ | Code | Meaning                              |
+ | ---- | ------------------------------------ |
+ | `0`  | Success. The prompt completed normally |
+-| `1`  | Error. Authentication failure, network error, or runtime error |
++| `1`  | Error. Authentication failure, network error, or runtime error. Also background work still running when the wait ran out, or, outside a goal, a failed turn the agent ran after the prompt (see [Workflows and Background Work](#workflows-and-background-work)), or a hook that blocked the prompt or stopped the agent |
+ | `130` | Interrupted by SIGINT (Ctrl+C)                                   |
+ | `143` | Terminated by SIGTERM                                            |
++
++A hook that ends the prompt's own turn exits `1` (see [Hooks](10-hooks.md)):
++
++- A `UserPromptSubmit` hook that blocks the prompt ends it with stop reason `hook_blocked`, and stderr's last line is the hook's message, such as `Error: Prompt blocked by global/50-guard: no secrets in prompts`.
++- A `PreToolUse`, `PostToolUse` or `PostToolUseFailure` hook's `continue: false` ends it with stop reason `hook_stopped`, and stderr's last line is `Error: Agent stopped by global/50-guard: build is frozen`.
++
++The `json` object and the `streaming-json` `end` line carry the message as `error`, and `streaming-messages-json` ends with a `result` of subtype `error_during_execution` whose `errors` holds it. `stream-json` ends with no `result` line. A memory flush still runs. A `Stop` or `SubagentStop` hook's `continue: false` still ends the turn `end_turn` with exit `0`, and a hook that stops a wake or goal turn the agent runs after the prompt does not change the exit code.
+ 
+ ---
+ 
+@@ -586,6 +810,7 @@
+ - The `--output-format json` response always includes a `sessionId` you can use with `--resume` for follow-up calls.
+ - Combine `--yolo` with `--rules` to set guardrails: `grok -p "..." --yolo --rules "Never delete files"`.
+ - For debugging, raise the log level and capture stderr: `RUST_LOG=debug grok -p "..." 2> debug.log`.
++- `--debug` prints nothing more to stderr. It writes the debug log to `$GROK_HOME/debug/<session-id>.txt`, and lines logged outside a session to `$GROK_HOME/debug/<role>-<pid>.txt`. On macOS and Linux, `latest.txt` there links to the newest session log. When `GROK_LOG_FILE` is set, `--debug` writes the debug log there instead. `--debug-file FILE` writes it to `FILE`, even with `GROK_LOG_FILE` set. `--debug` also writes the hooks log to `$GROK_HOME/logs/hooks.log`.
+ 
+ ---
+ 
+@@ -664,12 +889,14 @@
+ | `--agent <NAME>`              | Agent name or definition file path                |
+ | `--agents <JSON>`             | Inline subagent definitions as JSON               |
+ | `--system-prompt-override`    | Override the agent's system prompt                |
++| `--system-prompt <VALUE>`     | Override the agent's system prompt with the text of the file the value names (at most 512 KiB), or with the value itself when it names no readable file |
++| `--system-prompt-file <PATH>` | Override the agent's system prompt with the text of a file, at most 512 KiB |
+ | `--no-plan`                   | Disable plan mode                                 |
+ | `--no-subagents`              | Disable subagent spawning                         |
+ | `GROK_MEMORY=0`                | Disable cross-session memory for the process      |
+ | `--disable-web-search`        | Disable web search and fetch tools                |
+ | `--no-alt-screen`             | Run inline (no alternate screen)                  |
+-| `--worktree [NAME]`           | Create a git worktree from the current checkout (dirty changes included) and run the session there. Launching from a subdirectory lands in the same subdirectory of the worktree. With `-r`, the session is resumed into the new worktree. Not combinable with `--fork-session`. |
++| `--worktree [NAME]`           | Create a git worktree from the current checkout (dirty changes included) and run the session there. Launching from a subdirectory lands in the same subdirectory of the worktree. For a new session, if the worktree lacks that directory, such as an ignored directory or one the `--worktree-ref` commit predates, the session opens at the worktree root and grok prints a note saying so. With `-r`, the session is resumed into the new worktree. Not combinable with `--fork-session` on a resume or continue. Under a sandbox profile that can't make worktrees, such as `strict`, grok exits with an error before the session starts (see [Sandbox Mode](18-sandbox.md#worktrees)). |
+ | `--ref <REF>` / `--worktree-ref <REF>` | Branch/tag/commit to base the worktree on (with `--worktree`); a clean checkout, no dirty overlay |
+ 
+ ---
+@@ -681,6 +908,357 @@
+ - Session state saved up to the last completed tool call
+ - File modifications by tools are **not rolled back**
+ - Exit code is **130** for SIGINT (`128 + 2`) and **143** for SIGTERM (`128 + 15`); CI pipelines can distinguish these from a normal error (exit code `1`)
++- Once the prompt was sent, the run stops the background work it started, ends its output, then exits. Stopping that work can hold the closing line for up to 10 s, and the exit can come later while the agent shuts down; on the shell route the agent first finishes the stop requests it was sent. A harness that sends SIGTERM should wait longer than `docker stop`'s default 10 s before it sends SIGKILL. An outcome decided before the signal ends the output with the line it would have without the signal, such as a failed prompt's error, a turn that stopped for `refusal` or `max_tokens`, a hook that blocked the prompt or stopped the agent, the turn limit, a failed turn the agent ran after the prompt, a goal that had already ended without completing, even before the wait answered, a wait that had already run out, or a run already done waiting. A workflow run's outcome is never one of them. Anything else ends `cancelled`: `streaming-json` with `end` whose `stopReason` is `cancelled`, `streaming-messages-json` with a `result` of subtype `error_during_execution` and `stop_reason` `cancelled`, and `json` with its object's `stopReason` `cancelled`. `stream-json` writes no `result` line. `json` prints nothing when the prompt never answered, and plain prints nothing more. Under `--no-wait-for-background` on the daemon route, the run still lists on stderr what exit stopped when a signal comes after the turn ended
++- Stopped during the turn, that `end` has an empty `requestId` and `usage_is_incomplete: true`, and the `result`'s `usage` leaves out the cut-off turn (all zeros when it was the run's only turn), so read it as a lower bound. Stopped while waiting for background work, the closing line carries the spend fields of every turn that ended, and `end` and the json object carry the answered turn's `requestId`. On the daemon route, a turn the stop cut off after it started, a goal still going, or a stop that failed, makes them `usage_is_incomplete: true` with no cost
++- A signal while the session is still starting exits at once, with no closing line. A second signal forces the exit: the run does not wait for its background work to stop, and the output may end without its closing line
+ - Resume: `grok -p "continue" --resume "<id>"` or `grok -p "continue" --continue`
+ 
+ See [Session Management in Headless Mode](#session-management-in-headless-mode) for details on named sessions and the `-s`/`-r`/`-c` flags.
++Agent Mode and IDE IntegrationACP stdio transport, WebSocket relay, SDK integration# Agent mode (ACP) and IDE integration
++
++Agent mode runs Grok as a long-lived server that clients talk to over [ACP](https://agentclientprotocol.com) (JSON-RPC). Use it from IDEs, SDKs, eval harnesses, and custom apps. For a one-shot prompt that prints and exits, use `grok -p` instead ([headless mode](14-headless-mode.md)).
++
++---
++
++## Automation and SDKs
++
++For scripts, CI, evals, and agent servers, start with always-approve so tools run without interactive permission prompts. Deny rules and hooks still apply.
++
++```bash
++# stdio (local process / many SDKs)
++grok agent --always-approve stdio
++
++# WebSocket server
++grok agent --always-approve serve --bind 127.0.0.1:2419 --secret <token>
++```
++
++You can also set always-approve per session on `session/new`, `session/load` or `session/resume`:
++
++```json
++{
++  "cwd": "/path/to/project",
++  "mcpServers": [],
++  "_meta": { "yoloMode": true }
++}
++```
++
++Under `grok agent --leader`, a stdio session comes back asking after the leader restarts, even if its load named `yoloMode: true`. Turn always-approve on again, for example with `/always-approve`.
++
++With no mode set, an agent session starts in ask mode, and the interactive TUI starts in auto-review mode. See [Permissions and safety](22-permissions-and-safety.md).
++
++---
++
++## What is ACP?
++
++The [Agent Client Protocol (ACP)](https://agentclientprotocol.com) defines how clients talk to coding agents over JSON-RPC. With Grok it covers:
++
++- Sessions (create, load, resume)
++- Prompts and streamed replies
++- Tool call updates
++- Reasoning / thought streams
++- Permission prompts when the session is not always-approve
++
++---
++
++## stdio transport
++
++stdio is the common local integration path. The agent speaks JSON-RPC on stdin and stdout:
++
++```bash
++grok agent --always-approve stdio
++```
++
++Typical clients: IDE extensions (Zed, Neovim, Emacs), custom tools, and ACP SDKs.
++
++### Options
++
++Agent options apply to every transport (`stdio`, `serve`, `headless`, `leader`). They go after `agent` and before the mode name. Mode-specific flags go after the mode (for example `serve --bind`).
++
++```bash
++grok agent --always-approve --model grok-4.6 stdio
++grok agent --always-approve serve --bind 127.0.0.1:2419 --secret <token>
++```
++
++| Flag | Description |
++| ---- | ----------- |
++| `-m, --model <MODEL>` | Model ID (for example `grok-4.6`). |
++| `--always-approve` | Run without interactive tool-permission prompts. Alias: `--yolo`. |
++| `--reauth` | Authenticate before the agent starts. |
++| `--agent-profile <PATH>` | Load an agent profile from a file. On the daemon route the file is not loaded, and sessions skip `[agent]` and `GROK_AGENT`, so they run the default agent unless the client names one. |
++| `--leader` / `--no-leader` | Connect to a shared leader process, or force a local agent. When a non-`off` sandbox profile is requested, leader mode is refused so tools stay in-process (see [Sandbox Mode](18-sandbox.md)). |
++
++---
++
++## Server mode
++
++```bash
++grok agent --always-approve serve --bind 127.0.0.1:2419 --secret <token>
++```
++
++Clients connect over WebSocket and authenticate with the secret token. If you omit `--secret`, the agent prints a generated token at startup, or set `GROK_AGENT_SECRET`. The process keeps state across client reconnects. Permissions match other entry points; see [Permissions and safety](22-permissions-and-safety.md).
++
++This is a server you run yourself — Grok's hosted cloud sandboxes do not run `grok agent serve`.
++
++---
++
++## WebSocket relay
++
++To reach the agent over the internet, connect the agent to a relay and point browsers at the same relay:
++
++```bash
++grok agent --always-approve headless --grok-ws-url wss://your-relay.example.com/ws
++```
++
++---
++
++## ACP protocol basics
++
++Communication follows the JSON-RPC 2.0 format. A typical session lifecycle:
++
++1. **Initialize** -- client sends `initialize` with capabilities
++2. **Create session** -- client sends `session/new` with working directory
++3. **Send prompts** -- client sends `session/prompt` with user messages
++4. **Receive updates** -- agent sends `session/update` notifications with streamed content
++5. **Handle permissions** -- agent may request tool execution approval (or allow or deny based on permission mode)
++
++### Architecture
++
++```
+++------------------------------------------+
++|           ACP Client                     |
++|  (IDE, Editor, Custom Application)       |
+++-------------------+----------------------+
++                    | JSON-RPC over stdio
+++-------------------v----------------------+
++|           grok agent stdio               |
++|                                          |
++|  +---------+  +---------+  +---------+   |
++|  | Session |  |  Tools  |  |   MCP   |   |
++|  | Manager |  | Registry|  | Servers |   |
++|  +---------+  +---------+  +---------+   |
+++------------------------------------------+
++```
++
++---
++
++## Streaming updates
++
++ACP streams structured events. Each `session/update` notification carries a `sessionUpdate` field that identifies the update type:
++
++| `sessionUpdate` value | Description                                            |
++| --------------------- | ----------------------------------------------------- |
++| `agent_message_chunk` | A chunk of the agent's response text.                 |
++| `agent_thought_chunk` | A chunk of the agent's internal reasoning.            |
++| `tool_call`           | A new tool invocation (title, kind, status, input).   |
++| `tool_call_update`    | A status or result update for an in-flight tool call. |
++| `plan`                | The agent's execution plan.                           |
++
++Each update names its type, so a client can render distinct panels for reasoning, tool calls, and response text.
++
++---
++
++## Extension methods
++
++Beyond the base ACP protocol, Grok defines extension methods under the `x.ai/` prefix for SpaceXSI-specific functionality. These cover:
++
++| Category                   | Prefix               | Examples                                         |
++| -------------------------- | -------------------- | ------------------------------------------------ |
++| **Filesystem**             | `x.ai/fs/*`          | `list`, `exists`, `read_file`, `write_file`      |
++| **Git**                    | `x.ai/git/*`         | `status`, `stage`, `commit`, `diffs`, `discard`  |
++| **Git Worktree**           | `x.ai/git/worktree/*`| `create`, `remove`, `apply`, `list`, `gc`        |
++| **Search**                 | `x.ai/search/*`      | `fuzzy/open`, `fuzzy/change`, `content`          |
++| **Terminal**               | `x.ai/terminal/*`    | `create`, `kill`, `output`, `wait_for_exit`      |
++| **Session Management**     | `x.ai/session/*`     | `fork`, `resolve_local_for_worktree_resume`      |
++| **Conversation & History** | `x.ai/*`             | `prompt_history`, `rewind/*`, `compact_conversation` |
++| **Authentication**         | `x.ai/auth/*`        | `get_url`, `submit_code`                         |
++| **Feedback & Telemetry**   | `x.ai/*`             | `feedback`, `telemetry/*`                        |
++
++The tables here show representative methods in each category. The `x.ai/*` set is SpaceXSI-specific and may expand across releases, so treat it as non-exhaustive and discover the available methods from the agent's `initialize` response.
++
++### Notifications (agent to client)
++
++The agent sends push notifications to clients for real-time updates:
++
++| Notification               | Description                          |
++| -------------------------- | ------------------------------------ |
++| `x.ai/search/fuzzy/status` | Fuzzy search results update          |
++| `x.ai/git/worktree/status` | Worktree creation progress           |
++| `x.ai/fs_notify`           | Filesystem change notification       |
++| `x.ai/fs/index`            | Full file index update               |
++| `x.ai/fs/index/delta`      | Incremental file index update        |
++| `x.ai/session_notification`| Session-specific updates (diff review, retry state, auto-compact) |
++| `x.ai/session/update`      | Session update (tool calls, content) |
++
++`x.ai/fs/index` can arrive again mid-session, after the watcher drops changes. A notification with `chunk: 0` starts a new list. The client replaces its list with that chunk and the ones after it, through the one marked `complete`. No `x.ai/fs/index/delta` arrives before the first `x.ai/fs/index`.
++
++`root` in `x.ai/fs/index` names the folder the watcher walks.
++Index and delta paths are relative to it and separate folders with `/`, on Windows too.
++On the daemon route the watcher walks the daemon's folder for the session, or the session's `cwd` when the daemon names none.
++Otherwise it walks the session's `cwd`.
++The root can differ by route for one session, for example `/repo` on the daemon route and `/repo/sub` otherwise.
++
++---
++
++## Session config options
++
++`session/new` and `session/load` responses include a typed `configOptions` list (standard ACP, not an `x.ai/` extension). Change a live option with `session/set_config_option`.
++
++| `configId` | Category | Effect |
++|------------|----------|--------|
++| `model` | `model` | Switches the session model (`allowed_models`, model routing). Value must be a string id. |
++| `reasoning_effort` | `thought_level` | Applies effort to the current model without changing the model (no prompt rewrite, no `allowed_models` gate). Value must be a string id (`minimal`, `low`, `medium`, `high`, `xhigh`). Dropped with a warning when the model does not advertise `supportsReasoningEffort`. |
++
++```json
++{
++  "sessionId": "…",
++  "configId": "reasoning_effort",
++  "value": { "value": "high" }
++}
++```
++
++The response is the **complete, updated** option list. A `config_option_update` session notification mirrors it to every subscribed client. In leader mode the proxy snoops `configId: model` so each client's `default_model` stays in sync. Boolean values are rejected; exposing boolean options is not implemented yet.
++
++---
++
++## Session `_meta` options
++
++Optional fields on `session/new` (`yoloMode` and `autoMode` also on `session/load` and `session/resume`):
++
++| Field | Description |
++| ----- | ----------- |
++| `rules` | Extra rules appended to the system prompt. |
++| `systemPromptOverride` | Replacement system prompt. |
++| `agentProfile` | Agent profile name or JSON object. On the daemon route, a user or bundled agent's name runs that agent's prompt and hooks, but not yet its `mcpServers:` or `model:`. A Task child runs without that agent's hooks, unlike on the shell. A daemon that does not report `grok_session_main_agent.v1` may run the default agent instead. A built-in name and an object run the default agent. So does a name that a project agent file shares, unless the folder is trusted and that file does not parse. A name only the project has, or an object that does not parse, falls through to `[agent]` and `GROK_AGENT`. |
++| `yoloMode` | When `true`, always-approve for this session. On a load of a session that is already running, `false` turns always-approve off. |
++| `autoMode` | When `true`, auto permission mode for this session. On `session/new`, always-approve supersedes it. On a load or resume, it turns auto on even for a session in always-approve, unless the same request also writes `yoloMode: true`. |
++
++```json
++{
++  "cwd": "/path/to/project",
++  "mcpServers": [],
++  "_meta": { "yoloMode": true }
++}
++```
++
++---
++
++## ACP SDKs
++
++Official SDK libraries are available for multiple languages:
++
++| Language   | Package                                                                                  |
++| ---------- | ---------------------------------------------------------------------------------------- |
++| TypeScript | [`@agentclientprotocol/sdk`](https://www.npmjs.com/package/@agentclientprotocol/sdk)     |
++| Rust       | [`agent-client-protocol`](https://crates.io/crates/agent-client-protocol)                |
++| Python     | [`agent-client-protocol-python`](https://github.com/PsiACE/agent-client-protocol-python) |
++| Go         | [`acp-go-sdk`](https://github.com/coder/acp-go-sdk)                                     |
++| Kotlin     | [`acp`](https://github.com/agentclientprotocol/kotlin-sdk)                               |
++
++---
++
++## Compatible clients
++
++| Client                                                   | Status      |
++| -------------------------------------------------------- | ----------- |
++| [Zed](https://zed.dev/docs/ai/external-agents)           | Supported   |
++| [Neovim](https://neovim.io) (CodeCompanion, avante.nvim) | Supported   |
++| [Emacs](https://github.com/xenodium/agent-shell)         | Supported   |
++| [marimo notebook](https://github.com/marimo-team/marimo) | Supported   |
++| JetBrains                                                | Coming soon |
++
++---
++
++## Integration example: a TypeScript ACP client
++
++```typescript
++import { spawn, ChildProcess } from "child_process";
++import * as readline from "readline";
++
++class GrokACPChat {
++  private proc!: ChildProcess;
++  private sessionId!: string;
++  private rl!: readline.Interface;
++
++  constructor(private cwd = ".") {}
++
++  async init() {
++    this.proc = spawn("grok", ["agent", "--always-approve", "stdio"]);
++    this.rl = readline.createInterface({ input: this.proc.stdout! });
++
++    await this.request("initialize", {
++      protocolVersion: 1,
++      clientCapabilities: {
++        fs: { readTextFile: true, writeTextFile: true },
++        terminal: true,
++      },
++    });
++
++    const { sessionId } = await this.request("session/new", {
++      cwd: this.cwd,
++      mcpServers: [],
++      _meta: { yoloMode: true },
++    });
++    this.sessionId = sessionId;
++    return this;
++  }
++
++  private async request(method: string, params: any): Promise<any> {
++    return new Promise((resolve) => {
++      const msg = JSON.stringify({ jsonrpc: "2.0", id: 1, method, params });
++      this.proc.stdin!.write(msg + "\n");
++
++      this.rl.once("line", (line) => {
++        resolve(JSON.parse(line).result || {});
++      });
++    });
++  }
++
++  async *streamPrompt(text: string) {
++    const msg = JSON.stringify({
++      jsonrpc: "2.0",
++      id: 1,
++      method: "session/prompt",
++      params: {
++        sessionId: this.sessionId,
++        prompt: [{ type: "text", text }],
++      },
++    });
++    this.proc.stdin!.write(msg + "\n");
++
++    for await (const line of this.rl) {
++      const data = JSON.parse(line);
++
++      if (data.method === "session/update") {
++        const update = data.params.update;
++        yield update; // { sessionUpdate, content, title, ... }
++      } else if (data.result) {
++        break; // Final response
++      }
++    }
++  }
++}
++
++// Usage
++const client = await new GrokACPChat(".").init();
++
++for await (const update of client.streamPrompt("List the files in this project")) {
++  switch (update.sessionUpdate) {
++    case "agent_message_chunk":
++      process.stdout.write(update.content?.text || "");
++      break;
++    case "agent_thought_chunk":
++      console.log(`\n[Thinking: ${update.content?.text}]`);
++      break;
++    case "tool_call":
++      console.log(`\n[Tool: ${update.title}]`);
++      break;
++  }
++}
++```
++
++---
++
++## Resources
++
++- [ACP Specification](https://agentclientprotocol.com/protocol/prompt-turn)
++- [Protocol Introduction](https://agentclientprotocol.com/overview/introduction)

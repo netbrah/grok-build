@@ -1,0 +1,88 @@
+--- upstream/19-plan-mode.md
++++ 1.0.97/19-plan-mode.md
+@@ -13,7 +13,9 @@
+ 3. May use `ask_user_question` to clarify specific questions
+ 4. Calls `exit_plan_mode` to present the plan for your approval
+ 
+-Plan mode is read-only except for the plan file: plan-file edits (`plan.md` in the session directory) are auto-approved, and edits to any other file are rejected outright — the tool call fails with a short message naming the plan file as the only editable path. This holds in every permission mode, including always-approve. Separating planning from implementation lets you review and correct the approach before any code is written.
++For the main agent, a headless `--permission-mode plan` run holds plan and rejects every edit except the plan file, on the native route and the daemon route. The tool call fails with a short message that only the plan file can be edited. The native route names that file's path. Interactive plan mode (no hold) does the same on the grok toolset. On the compatibility toolset (its write and string-replace tools) and the daemon route it allows any markdown edit and rejects the rest. This holds in every permission mode, including always-approve. Separating planning from implementation lets you review and correct the approach before any code is written.
++
++On the daemon route, how a headless run treats a kept plan is described in [Kept plans on the daemon route](14-headless-mode.md#kept-plans-on-the-daemon-route).
+ 
+ ---
+ 
+@@ -39,10 +41,11 @@
+ 
+ ### User-Initiated Entry
+ 
+-You can enter plan mode yourself in two ways:
++You can enter plan mode yourself in three ways:
+ 
+-- **`/plan`** -- Enter plan mode. Plan mode activates when you send your next prompt. Run `/plan <description>` to enter plan mode and start a turn with that description in one step.
+-- **Shift+Tab** -- Cycle the session mode: Normal, then Plan, then Always-approve, then back to Normal. From Normal, a single press lands on Plan.
++- **`--permission-mode plan`** -- The flag applies to the TUI and to `grok -p`. `grok agent stdio` and `grok agent serve` ignore `plan`. The welcome session, `/new`, a fresh worktree, a cloud session, the settings placeholder, a named id (`--session-id`, or a worktree created with a preferred session id), a resume that falls back to a fresh session, and a foreign pick start in plan only when plan can start (plan tools on, not a chat, and for a new id no connected `/remote` computer), and start in Ask otherwise, with always-approve and auto off. `--chat` does not create the welcome session. A named id stays on this machine. A dashboard spawn follows its mode chip. A Plan chip that cannot start becomes Ask, and that agent starts in Ask. A TUI resume or fork keeps the saved mode. A replacement of a session that is in plan starts in plan when plan can start, and in Ask when it can't. Any other replacement keeps the mirror and does not start in plan. A session bound to a remote machine does not start in plan mode. Under the flag, a `/new` on a remote tab and a session opened on the connected computer start in Ask. An empty session that is in plan is remade in plan when plan can start, and in Ask when it can't. Only a session that is not in plan keeps an explicitly picked Always-approve or Auto. Moving onto a computer starts any other empty session in Ask, and moving back off starts it in plan when plan can start and in Ask when it can't. Headless sets plan mode on the session it opens when that run has a prompt, including a resume or a fork, and a headless `exit_plan_mode` is not approved, so plan holds for the run. A memory flush with no prompt sends no hold, and a resumed plan approval stays parked. On the daemon, `-r <id or title> --fork-session` and `-c --fork-session` fork and plan holds for that run. `--session-id` together with `--fork-session` is refused.
++- **`/plan`** -- Enter plan mode. When the session is idle, plan mode waits for your next prompt. When a turn is running, plan mode activates immediately. Run `/plan <description>` to enter plan mode and start a turn with that description in one step.
++- **Shift+Tab** -- Cycle the session mode: Normal, then Plan, then Auto-review, then Always-approve, then Normal. The cycle skips Auto-review when the auto-mode gate is off. From Normal, a single press lands on Plan.
+ 
+ After a plan exists, run **`/view-plan`** (aliases `/show-plan`, `/plan-view`) to reopen its saved preview.
+ 
+@@ -82,6 +85,10 @@
+ 
+ Press `Tab` to move focus between the plan preview and the prompt.
+ 
++In the prompt every letter types, `a` included, so a note can start with any letter. To approve from the prompt, press `Tab` to move to the preview, then press `a`. When the review opens while you are typing and no permission prompt is waiting, focus starts in the prompt. An open `/feedback` form, an edited queued prompt, or the block viewer's search, filter, or goto bar counts as typing. While the tasks pane or dock holds the preview closed, focus stays where it was.
++
++The review after a turn waits while `/feedback`, a question, an elicitation, or a queued-prompt edit is open. A running command such as `/compact` holds it until the command ends. A model turn that starts keeps the wait, and the review opens when that turn ends, on the preview if the composer is empty. Closing `/feedback` or a queued prompt edit while a turn runs works the same way. The review that opens when the plan is written (`exit_plan_mode`) never waits. A permission card holds a review that was already waiting. It does not stop a review from opening underneath it. A prompt put back in the composer, because the agent never acknowledged it, holds the plan review while that prompt sits in the composer, a question, an elicitation, a permission card, an open inline comment, or a queued-prompt edit. The hold ends once the composer and those stashes are empty, after a send or a clear. A review that becomes due while that prompt is still there waits the same way. Clearing the composer counts as typing, so the review opens in the notes. A `/remember` note stays open over a review the agent opened with `exit_plan_mode`, and over the review that opens after the turn.
++
+ While the plan approval view is open, `Ctrl+P` (command palette → model) still works for switching model before you press `a` to approve.
+ 
+ ### Providing Feedback
+@@ -92,11 +99,11 @@
+ - **Commenting**: Add an inline comment to the selected line range (press `c`, or `Enter` on a line).
+ - **Prompt**: Type freeform revision notes.
+ 
+-Press `Tab` to switch between the preview and the prompt. When you send feedback -- inline comments, freeform notes, or both -- the agent receives it and revises the plan. Plan mode stays active so you can iterate. A complete pager command typed in the prompt (for example `/feedback <text>` or `/compact`) runs as a command instead of being sent as notes; the review stays open. Pressing `a` while such a command sits in the prompt is refused until you run it with Enter or delete it.
++Press `Tab` to switch between the preview and the prompt. When you send feedback -- inline comments, freeform notes, or both -- the agent receives it and revises the plan. Plan mode stays active so you can iterate. A complete pager command typed in the prompt (for example `/feedback <text>` or `/compact`) runs as a command instead of being sent as notes; the review stays open. Pressing `a` on the preview while such a command sits in the prompt is refused until you run it with Enter or delete it.
+ 
+ ### Leaving the Approval View
+ 
+-Press `Esc` to return focus from the prompt to the plan preview. To dismiss the approval without approving or sending feedback, press `q` to quit the plan. Quitting abandons the proposed plan and turns plan mode off.
++Press `Esc` to return focus from the prompt to the plan preview. In the dashboard overlay, `Esc` on empty notes with the preview closed returns to the dashboard instead; the review stays pending. To dismiss the approval without approving or sending feedback, press `q` to quit the plan. Quitting abandons the proposed plan and turns plan mode off.
+ 
+ ---
+ 
+@@ -108,14 +115,15 @@
+ | -------------- | -------------------------------------------------------------- |
+ | `Inactive`     | Normal operating mode. No plan mode constraints.               |
+ | `Pending`      | Client toggled plan mode ON, but no prompt has been sent yet.  |
+-| `Active`       | Plan mode is active. Plan-file edits are auto-approved; edits to other files are rejected. |
++| `Active`       | Plan mode is active for the main agent. A headless hold allows only the plan file. Interactive plan mode allows only the plan file on the grok toolset, and any markdown file on the compatibility toolset and the daemon route. |
+ | `ExitPending`  | User toggled plan mode OFF while a turn is in-flight.          |
+ 
+ Transitions:
+ 
+ ```
+ Inactive    --> Active   (enter_plan_mode tool called and approved -- skips Pending)
+-Inactive    --> Pending  (you toggle plan mode on with /plan or Shift+Tab)
++Inactive    --> Pending  (you toggle plan mode on while the session is idle)
++Inactive    --> Active   (you toggle plan mode on while a turn is running)
+ Pending     --> Active   (your first prompt activates plan mode)
+ Active      --> Inactive (exit_plan_mode approved, or you toggle plan mode off when idle)
+ Active      --> ExitPending (you toggle plan mode off while a turn is in-flight)
+@@ -128,13 +136,13 @@
+ 
+ ## Edits During Plan Mode
+ 
+-During active plan mode, edits to the plan file are auto-approved without prompting, so the agent can iterate on the plan freely. Edits to **any other file are rejected** before they run — the agent receives a short message naming the plan file as the only editable path.
++During active plan mode, edits to the plan file are auto-approved without prompting, so the agent can iterate on the plan freely. Under a headless plan hold, the main agent's edits to any other file are rejected on both routes, with a short message that only the plan file can be edited. The native route names that file's path. Interactive plan mode rejects non-plan-file edits on the grok toolset, and rejects non-markdown edits on the compatibility toolset and the daemon route.
+ 
+ This enforcement is independent of the permission mode:
+ 
+-- **Always-approve (yolo) stays armed underneath plan mode.** Non-edit tools (bash commands, reads, MCP tools) still auto-run, but file edits are blocked until you approve exiting plan mode. Once the plan is approved, always-approve resumes for implementation.
++- **Always-approve (yolo) stays armed underneath plan mode.** Non-edit tools (bash commands, reads, MCP tools) still auto-run, but the main agent's file edits are blocked until you approve exiting plan mode. Once the plan is approved, always-approve resumes for implementation.
+ - Bash commands are not inspected for file writes — plan mode blocks the edit tools, not shell redirection.
+-- Subagents are not covered by the parent session's plan-mode edit gate. Each subagent starts with a fresh plan-mode tracker (`Inactive`), so a `general-purpose` (or other write-capable) subagent can edit files while the parent is still in plan mode — and it inherits the parent's permission mode (including always-approve). Read-only types such as `explore` remain limited by their own toolset.
++- Subagents are not covered by the parent session's plan-mode edit gate. Each subagent starts with a fresh plan-mode tracker (`Inactive`), so a `general-purpose` (or other write-capable) subagent can edit files while the parent is still in plan mode — and it inherits the parent's permission mode (including always-approve). Read-only types such as `explore` remain limited by their own toolset. A subagent started with Task follows the allow rules. On the native route the `workflow` tool is not gated in plan mode. The daemon route refuses a workflow in Plan.
+ 
+ The status flag shows `plan` while plan mode is active. If always-approve is enabled underneath, its flag reappears when plan mode exits.
+ 

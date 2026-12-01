@@ -1,0 +1,182 @@
+--- upstream/07-mcp-servers.md
++++ 1.0.97/07-mcp-servers.md
+@@ -124,6 +124,12 @@
+ grok mcp enable github
+ grok mcp disable github
+ 
++# List a server's tools and their argument names
++grok mcp list-tools github
++
++# Sign in to a server in the browser; the sign-in URL is printed first
++grok mcp login github
++
+ # Diagnose a server's configuration and connectivity
+ grok mcp doctor               # Check every configured server
+ grok mcp doctor github        # Check one server
+@@ -132,7 +138,7 @@
+ 
+ The transport defaults to `stdio`; pass `--transport http` or `--transport sse` for remote servers.
+ 
+-By default `grok mcp add` writes to `~/.grok/config.toml` (`--scope user`). Use `--scope project` to write to `.grok/config.toml` in the current directory instead, which can be committed and shared with your team (see [Project-Scoped MCP Servers](#project-scoped-mcp-servers)). Header and environment variable values are stored verbatim, so reference secrets as `${VAR}` instead of pasting them into a committed project config (see [Example Configurations](#example-configurations)). `grok mcp list` shows servers from both scopes, marking project-scoped ones with `(project)` and disabled ones with `(disabled)`.
++By default `grok mcp add` writes to `~/.grok/config.toml` (`--scope user`). Use `--scope project` to write to `.grok/config.toml` in the current directory instead, which can be committed and shared with your team (see [Project-Scoped MCP Servers](#project-scoped-mcp-servers)). Header and environment variable values are stored verbatim, so reference secrets as `${VAR}` instead of pasting them into a committed project config (see [Example Configurations](#example-configurations)). `grok mcp list` shows servers from both scopes, marking project-scoped ones with `(project)` and disabled ones with `(disabled)`. After them it lists the servers a session loads from `.cursor/mcp.json` and `~/.cursor/mcp.json` (see [Compatibility](#compatibility)), marked `(project, .cursor/mcp.json)` for the project's file and `(~/.cursor/mcp.json)` for yours; `--json` gives each of those a `source` field with the same text. A project `.grok/config.toml` outranks the user file: organization policy judges a user-scope add of a name it defines as project-scoped, and the refusal names that file.
+ 
+ `grok mcp remove` searches both scopes and exits 0 after removing the server. It exits 1 when the name is not found, or when the name is defined in both user and project scope — pass `--scope` to say which one to remove.
+ 
+@@ -175,7 +181,7 @@
+ | `<repo-root>/.grok/config.toml` | This repository | Medium |
+ | `<cwd>/.grok/config.toml` | Current directory | Highest |
+ 
+-If a project defines a server with the same name as a global one, the project version replaces it entirely (fields are not merged).
++If a project defines a server with the same name as a global one, the project version replaces it entirely (fields are not merged). `requirements.toml` and MDM are the exception: when they set a server's `command` or `url`, the org definition wins over every project file, and when they set `enabled = false`, the project's server stays off. Across `~/.grok/config.toml`, managed config and requirements files, a higher-priority file that sets `command`, `url` or `urlTemplate` for a server replaces the lower file's whole transport, including its `args`, `env`, `cwd`, `type`, `headers`, tokens, `oauth` and `setup`; only `enabled`, `expose_image_base64` and the timeout settings carry over from the lower file. The same applies to campaign patches and to a file's own `[[version_overrides]]` and `[[experiments]]`, so an override that retargets `url` also drops that file's headers and tokens.
+ 
+ Project-scoped files contribute `[mcp_servers]`, `[plugins]`, and `[permission]` entries. Grok reads most other config sections only from `~/.grok/config.toml`.
+ 
+@@ -214,14 +220,14 @@
+ 
+ ## Toggle Servers at Runtime
+ 
+-You can enable or disable MCP servers without restarting Grok (TUI `/mcps` or CLI — see [CLI Management](#cli-management)).
++You can enable or disable MCP servers without restarting Grok: with `/mcps` in the TUI, or with the CLI (see [CLI Management](#cli-management)), which reaches running TUI sessions. On the daemon route, a running session reads the change when it restarts, and so does a `grok agent stdio` session.
+ 
+ ### The /mcps Modal
+ 
+ Open the MCP servers modal in the TUI:
+ 
+-- Run `/mcps` as a slash command
+-- Or press `Ctrl+L` (non–VS Code family) and navigate to the MCP Servers tab; on VS Code family use `/plugins` or `/mcp` and open the MCP Servers tab
++- Run `/mcps` (alias `/connectors`) as a slash command
++- Or run `/plugins` and open the MCP Servers tab
+ 
+ From the modal you can:
+ 
+@@ -229,7 +235,8 @@
+ - Enable or disable a server with `Space`
+ - Expand a server to view the tools it provides
+ - Refresh the list with `r` after you edit `config.toml`
+-- Authenticate an OAuth server with `i`
++- Authenticate an OAuth server with `i`. On a server with a [`headers_helper`](#headers-from-a-command), `i` (`i rerun helper` in the footer) runs the command again and reconnects instead
++- Sign in again to a ready hosted connector with `i`, to choose its permissions again. The modal asks first, since it signs you out before the new sign-in: press lowercase `y` to go on, or any other key to stay signed in. A managed connector changes on its connectors page instead.
+ - Add a server with `a`, or remove a local server with `x` (the modal asks for confirmation; press lowercase `y` to remove, or any other key to cancel)
+ 
+ ### Tool Discovery
+@@ -268,6 +275,8 @@
+ 
+ Nested JSON strings are not decoded again; remote `file` and `tool_input_file` keys remain server data. Do not mix forms, delegate to another file, or name a native tool. On-disk invocation keys stay canonical even when wrapper parameters are renamed.
+ 
++Every model on the Anthropic Messages API sees only the inline form, and so do Claude models on every API and base URL, and models that declare `supports_tool_schema_root_union = false`: those providers reject the file forms' schema (a root-level `oneOf`) with HTTP 400, which would fail every turn. Some OpenAI-compatible providers, such as Azure OpenAI, reject a root-level `oneOf` too, so on chat completions and the Responses API a model sees the file forms only when its base URL is an `https` URL on `x.ai` or a `*.x.ai` host, Grok's chat proxy (`[endpoints] cli_chat_proxy_base_url` or `GROK_CLI_CHAT_PROXY_BASE_URL`), or `[endpoints] xai_api_base_url` (`GROK_XAI_API_BASE_URL`). A configured chat proxy or xAI API URL must match the base URL exactly; a trailing `/` does not match. `models_base_url` adds no trust of its own: models served from it keep the file forms only when that URL is also one of the above.
++
+ Sources must be complete regular UTF-8 JSON objects, at most **8 MiB**. Malformed/trailing JSON, duplicate envelope keys, missing fields, null paths, and non-object invocation arguments are rejected. Each prepared batch permits **16 MiB** of source input and **32 MiB** of serialized effective invocations, including hook rewrites. File operations have a **10-second** deadline excluding permission waits. These limits do not change ordinary read windows, guarantee remote acceptance, or interrupt kernel I/O.
+ 
+ Read authorization and path, memory, symlink, and opted-in ignored-file restrictions apply before loading; transport reads do not satisfy read-before-edit. Target hooks then see loaded arguments, and separate MCP approval shows the resolved target and source. Hooks may rewrite arguments, not retarget or load another file. Authentication retries reuse the approved snapshot even if the file changes. History retains the authored reference; capped hooks/approvals see effective arguments. Server echoes and hook-added context remain unchanged.
+@@ -289,6 +298,8 @@
+ 
+ All sources are merged in priority order: config.toml > Claude > Cursor > `.mcp.json`. Servers from higher-priority sources take precedence when names conflict.
+ 
++A Cursor `mcp.json` may hold comments and trailing commas, and `${env:NAME}` is replaced with that environment variable when it is set. On the daemon route, a server's `startupTimeoutSec` is its start timeout, rounded up to whole seconds. The shell route starts every server on the timeouts that `config.toml` sets.
++
+ The Claude and Cursor MCP sources are scanned by default. To disable scanning for a specific vendor, set `[compat.<vendor>] mcps = false` in `~/.grok/config.toml` or the corresponding environment variable (`GROK_CURSOR_MCPS_ENABLED`, `GROK_CLAUDE_MCPS_ENABLED`). See [Configuration](05-configuration.md#harness-compatibility) for details. Use `grok inspect` to see which MCP servers were loaded and their vendor origin (`[cursor]`, `[claude]`).
+ 
+ ---
+@@ -296,6 +307,38 @@
+ ## MCP OAuth
+ 
+ For MCP servers that require OAuth authentication, Grok handles the credential flow automatically. When an MCP server requests OAuth credentials, Grok opens a browser-based authorization flow and stores the resulting tokens for future use.
++
++The browser comes back to a listener Grok runs on the loopback interface. By default that listener takes a free port and the sign-in sends `redirect_uri=http://127.0.0.1:<port>/callback`, which suits any authorization server that accepts a loopback redirect on any port.
++
++A server that registers one fixed redirect ahead of time — a Jira or Bitbucket Data Center application link, an Azure app registration, a Google OAuth client — needs the redirect to match what you registered there, byte for byte. The `oauth` table pins both halves of it. Set the client id inside that table: the older top-level `oauth_client_id` replaces the table whole, so a server that sets it gets neither key below.
++
++| Key | Default | What it does |
++| --- | --- | --- |
++| `clientId` | none | The client id you registered. Without it Grok registers a client for each sign-in, with the redirect the keys below name. |
++| `clientSecretEnvVar` | none | Environment variable holding that client's secret, read when the sign-in starts. |
++| `scopes` | the server's own | Scopes to ask for. |
++| `callbackPort` | a free port | The port the listener takes, so the redirect's port is stable. |
++| `redirectHost` | `127.0.0.1` | How the redirect spells the loopback host: `127.0.0.1`, `localhost`, or `::1`. Any other value is a config error and the server does not start. |
++
++```toml
++[mcp_servers.jira]
++url = "https://jira.example.com/mcp"
++oauth = { clientId = "grok-jira", callbackPort = 33419, redirectHost = "localhost" }
++```
++
++That sends `redirect_uri=http://localhost:33419/callback`. With `redirectHost = "::1"` it is `http://[::1]:33419/callback`. A server whose client Grok registers for itself pins the same redirect with the port and host alone, which is the usual shape in a plugin's `.mcp.json`:
++
++```json
++{"mcpServers":{"confluence":{"type":"http","url":"https://confluence.example.com/mcp","oauth":{"callbackPort":33422,"redirectHost":"localhost"}}}}
++```
++
++Prefer the default `127.0.0.1`: RFC 8252 recommends the address literal, which no host-name lookup can redirect. Use `localhost` for an authorization server that accepts an `http` redirect only under that name, as Jira and Bitbucket Data Center do. Because `localhost` can resolve to either address family, Grok then listens on `127.0.0.1` and `::1` at once, and takes a family only this machine lacks as absent.
++
++On the daemon route these keys take effect in a session new enough to read them, whether or not the block names a `clientId`; an older one signs in on `127.0.0.1` on a free port.
++
++If another program already holds one of those addresses on the port, the sign-in fails rather than listening on what is left: the browser chooses the family, so the other program could be handed the sign-in. Grok's log names the address it could not take; close that program, or give the server a `callbackPort` nobody else uses. Without a `callbackPort`, Grok simply takes another free port.
++
++Whatever you set has to match the redirect registered at the authorization server exactly, since it is compared both when the browser opens and when Grok trades the code for a token. A registered redirect names a port as well as a host, so set `callbackPort` whenever you set `redirectHost`.
+ 
+ ---
+ 
+@@ -352,6 +395,52 @@
+ The path must be absolute or start with `~/`, and it may reference `${VAR}`; any other path fails the server with an error. `bearer_token_file` works for HTTP and SSE servers and replaces an `Authorization` header or `bearer_token_env_var`. Servers with a token file skip OAuth discovery. A request fails with an error naming the path when the file is missing, empty, larger than 16 KiB, not UTF-8, or holds characters that are not allowed in an HTTP header.
+ 
+ Replace the token file atomically: write the new token to a temporary file in the same directory, then rename it over the old one. A writer that truncates and rewrites the file in place can race a request, which then fails or sends a partial token.
++
++### Headers from a command
++
++When a server needs a credential that is minted on demand, such as a short-lived token from a corporate SSO tool, set `headers_helper` to a command that prints the headers. Grok runs it each time it connects to the server, including reconnects:
++
++```toml
++[mcp_servers.internal-api]
++url = "https://mcp.internal.example.com/mcp"
++headers_helper = "~/bin/internal-api-headers"
++```
++
++In `.mcp.json` the key may also be spelled `headersHelper`, so an existing `.mcp.json` entry works unchanged:
++
++```json
++{
++  "mcpServers": {
++    "internal-api": {
++      "type": "http",
++      "url": "https://mcp.internal.example.com/mcp",
++      "headersHelper": "~/bin/internal-api-headers"
++    }
++  }
++}
++```
++
++The command runs through `sh -c`, or `cmd.exe /d /s /c "<command>"` on Windows, and must print a JSON object whose values are strings, such as `{"Authorization": "Bearer eyJ...", "X-Team": "core"}`. `cmd.exe` doesn't expand `~`, so on Windows give the full path, such as `%USERPROFILE%\bin\internal-api-headers.cmd`. The command doesn't inherit Grok's own credential variables. It sees these environment variables:
++
++| Variable | Value |
++| --- | --- |
++| `GROK_MCP_SERVER_NAME`, `CLAUDE_CODE_MCP_SERVER_NAME` | The server's name |
++| `GROK_MCP_SERVER_URL`, `CLAUDE_CODE_MCP_SERVER_URL` | The server's URL |
++
++- A header from the command replaces a `headers` entry of the same name, whatever its case.
++- The command runs each time the server connects, not when it starts, so a slow command delays only its own server. When a connection's output includes `Authorization`, that header is the connection's credential and OAuth recovery is off for the server; otherwise the connection uses the server's stored OAuth sign-in, if any. A server that requires an OAuth sign-in still starts without one when it has a command, so the command's answer can authenticate it.
++- When a tool call fails with HTTP 401 or 403, Grok runs the command again, reconnects and retries the call once.
++- In `/mcps`, `i` on the server runs the command again and reconnects, rather than opening an OAuth sign-in. It opens the OAuth sign-in only when the server still turns the connection down and nothing from the command is its credential (the output has no `Authorization`, or the command fails or isn't allowed to run), since the server's stored OAuth sign-in is then its credential. Otherwise it reports a command that fails. On the daemon route the background service runs the command at each connect and `i` can't make it reconnect: on a server that needs a sign-in, `i` starts the background service's sign-in; otherwise the footer leaves `i` off and pressing it says so.
++- The command may take up to 10 seconds. When it times out, exits non-zero, or prints anything other than a JSON object of string values, Grok logs one warning naming the server and connects with the static `headers` alone. Its output is never logged.
++- `headers_helper` works for HTTP and SSE servers and may reference `${VAR}`; quote such a value (`"\"${TOOLS_DIR}/mint\""` in TOML), since the expanded line runs through the shell. A value that isn't a non-blank string is ignored with a warning, as is `headersHelper` when `headers_helper` is also set; the server still starts, with its static headers only. Under `--conversation-isolation` the helper joins the conversation's cgroup, like a stdio server. `grok inspect --json` lists it as `headersHelper`.
++- Set `headers_helper` in the same entry as the server's `url`. A file or campaign that names the server without setting its `url` or `command` can't add a helper (it is ignored with a warning), and one that sets the `url` or `command` again, even to the same value, replaces the earlier entry's helper with its own, or with none.
++- A project's helper runs only once you trust the folder, like every other project server. Helpers from your user config and from plugins run without a prompt.
++- On the daemon route, the background service runs the helper itself; a service that predates `headers_helper` connects with the static `headers` alone. The service gets the helper when it reads the configuration, so a restriction deployed later reaches it the next time it reads the configuration, not at its next reconnect.
++- When managed settings restrict MCP servers (any allow or deny list, or `allowManagedMcpServersOnly`), no helper runs: each server connects with its static `headers` alone, and Grok logs a warning naming the server and the policy file. Grok checks before every run, so a restriction deployed while a server is connected applies at its next reconnect or retry. Org policy can't grant a helper yet. See [Restrict which MCP servers can run](09-plugins.md#restrict-which-mcp-servers-can-run).
++- On Linux, under a sandbox profile that keeps child programs off the network (read-only, strict, minimal, or a custom profile with `restrict_network`), no helper runs, including one from your own config: Grok would send what the helper printed to the server, past the network filter. Each server connects with its static `headers` alone, and Grok logs a warning naming the server.
++- When either restriction is in force, `i` in `/mcps` doesn't run the command. On a server that needs a sign-in it opens the OAuth sign-in; otherwise the footer leaves `i` off, and pressing it names the restriction.
++
++To turn the helper off, remove the field.
+ 
+ ### Local stdio
+ 
+@@ -414,6 +503,10 @@
+ 2. The agent’s `mcpInheritance` is not `none` or a filter that excludes the server
+ 3. Plugin agents cannot declare their own `mcpServers` in frontmatter — they only see parent-connected servers
+ 
++## MCP in Execute Cells
++
++On the daemon route, the model's `Execute` cells can call MCP tools through `host.mcp`, under the same rules, hooks and approval cards as `CallMcpTool`. [Workflows on the daemon route](04-slash-commands.md#workflows-on-the-daemon-route) lists the API and the exceptions.
++
+ ---
+ 
+ ## Troubleshooting

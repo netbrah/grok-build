@@ -1,0 +1,164 @@
+--- upstream/09-plugins.md
++++ 1.0.97/09-plugins.md
+@@ -11,7 +11,7 @@
+ 1. **Add the marketplace** so Grok can show what it offers. Nothing installs yet.
+ 2. **Install the plugins you want**, one at a time.
+ 
+-Plugins stay off until you install and enable them, and a plugin's hooks and MCP servers stay inactive until you [trust](#trust-and-security) it.
++Install turns a plugin on. Its hooks and MCP servers stay inactive until you [trust](#trust-and-security) it.
+ 
+ ---
+ 
+@@ -23,9 +23,12 @@
+ grok plugin marketplace add my-org/team-plugins                  # GitHub shorthand (owner/repo)
+ grok plugin marketplace add https://gitlab.com/acme/plugins.git  # any git host, include https:// and .git
+ grok plugin marketplace add ./my-marketplace                     # a local folder
+-```
+-
+-List, refresh, and remove sources with `grok plugin marketplace list`, `grok plugin marketplace update [<name>]`, and `grok plugin marketplace remove <url>`.
++grok plugin marketplace add my-org/team-plugins --git-ref v2     # track a branch or tag instead of the default branch
++```
++
++`--git-ref` takes a branch, a tag, or a full commit SHA (not a shortened one), and is saved as the source's `branch`. A branch or tag is saved under its full name (`refs/heads/main`, `refs/tags/v2`), so a tag is never replaced by a branch of the same name; a name that is both a branch and a tag is refused until you give the full name. A source added at a commit stays on that commit. `HEAD` or an empty value means the default branch. With `--force` nothing is checked against the repository, and a short name is taken as a branch.
++
++List, refresh, and remove sources with `grok plugin marketplace list`, `grok plugin marketplace update [<name-or-url>]`, and `grok plugin marketplace remove <name-or-url>`.
+ 
+ You can also declare sources in config so they are always present.
+ 
+@@ -96,7 +99,7 @@
+ 
+ ### In the terminal UI
+ 
+-Open the plugins modal with `Ctrl+L` (outside the VS Code family) or `/plugins` (any terminal, and required on the VS Code family). It has six tabs, **Hooks**, **Plugins**, **Marketplace**, **Skills**, **Workflows**, and **MCP Servers**; switch with `Tab` / `Shift+Tab`. The `/hooks`, `/marketplace`, `/skills`, `/workflows`, and `/mcps` commands open the modal on the matching tab.
++Open the plugins modal with `/plugins`. It has six tabs, **Hooks**, **Plugins**, **Marketplace**, **Skills**, **Workflows**, and **MCP Servers**; switch with `Tab` / `Shift+Tab`. The `/hooks`, `/marketplace`, `/skills`, `/workflows`, and `/mcps` commands open the modal on the matching tab.
+ 
+ In the **Plugins** tab, press `Enter` to expand a plugin and see its name, version, scope (`cli`, `project`, `user`, `custom path`, or the marketplace source name), skills, agents, hooks, MCP servers (shown as `blocked` when the plugin is not trusted), description, and path. Then:
+ 
+@@ -122,7 +125,19 @@
+ 
+ Component summaries in the Marketplace tab appear only for marketplaces that publish a [`plugin-index.json`](#add-a-catalog-optional) catalog. Destructive actions ask for confirmation: press lowercase `y` to confirm, any other key (including `Esc`) to cancel.
+ 
+-In the **Workflows** tab (open it directly with `/workflows`, or `Tab` from the commands above), browse the saved workflows Grok discovered: built-ins, project `.grok/workflows/`, and user `~/.grok/workflows/`. Each row shows the workflow's name, source, and description; press `Enter` to expand its path and when-to-use notes, `r` to reload the list, and `/` to search. Rows are browse-only — run one with `/workflow <name>` or its own slash command.
++In the **Skills** tab, skills are grouped under headers by where they come from:
++
++| Key | Action |
++|-----|--------|
++| `Space` | Enable or disable the selected skill; on a group header, expand or collapse the group |
++| `Enter` | Expand the selected skill's details, or expand or collapse a group |
++| `f` | Filter by status (all, enabled, or disabled) |
++| `r` | Reload skills |
++| `/` | Search by name, description, or author |
++
++Typing a letter does not start a search on this tab, and the arrow keys move between the list and the tab bar without entering the search bar; press `/` or click the search bar to search. While the search bar holds text, every group stays expanded and headers don't fold.
++
++In the **Workflows** tab (open it directly with `/workflows`, or `Tab` from the commands above), browse the saved workflows Grok discovered: built-ins, project `.grok/workflows/`, and user `~/.grok/workflows/`. Each row shows the workflow's name, source, and description. Press `Enter` to open the workflow's file in the line viewer (in minimal mode, `Enter` expands the row instead), `e` or `→` to expand its path and when-to-use notes, `r` to reload the list, and `/` to search. Run a workflow with `/workflow <name>` or its own slash command.
+ 
+ ### Turn plugins on or off in config
+ 
+@@ -135,7 +150,9 @@
+ enabled = ["project/9f8e7d6c/team-tools"]    # names or IDs to force on
+ ```
+ 
+-Plugins are off by default, so list one in `enabled` to turn it on, or in `disabled` to discover it but skip loading it. Each entry is a plain plugin name (from `grok plugin list`) or a full ID (`<scope>/<hash>/<name>`).
++Plugins are off by default, so list one in `enabled` to turn it on, or in `disabled` to discover it but skip loading it. Installing a plugin adds it to `enabled` for you, and plugins from `[plugins].paths` or `--plugin-dir` start enabled (they still load only once [trusted](#trust-and-security)); a plugin you copy into `~/.grok/plugins/` or `.grok/plugins/` yourself stays off until you enable it. Each entry is a plain plugin name (from `grok plugin list` or `grok inspect`) or a full ID (`<scope>/<hash>/<name>`).
++
++A leading `~` in a `paths` entry is your home directory; environment variables such as `$HOME` expand too.
+ 
+ To hide the plugins and hooks interface entirely, set `disable_plugins = true` in `~/.grok/pager.toml`.
+ 
+@@ -145,7 +162,7 @@
+ 
+ Plugins run with your privileges, so treat them like any software you install: only add marketplaces and install plugins from sources you trust.
+ 
+-Enabled plugins require trust to load skills, commands, hooks, MCP servers, and LSP servers. Untrusted plugin agents remain listed with frontmatter only. Grok trusts plugins in `~/.grok/plugins/` automatically; project plugins in `.grok/plugins/` require trust. Install with `--trust` to grant it:
++Enabled plugins require trust to load skills, commands, agents, hooks, MCP servers, and LSP servers. Grok trusts plugins in `~/.grok/plugins/` automatically; project plugins in `.grok/plugins/` require trust. Trust does not turn a plugin on: a plugin in `~/.grok/plugins/` is trusted but loads nothing until it is [enabled](#turn-plugins-on-or-off-in-config). Install with `--trust` to grant trust:
+ 
+ ```bash
+ grok plugin install <source> --trust
+@@ -163,7 +180,7 @@
+ 
+ ### Set up the repository
+ 
+-1. **Create a git repository.** A private repository is fine; access uses each person's own git credentials.
++1. **Create a git repository.** A private repository is fine; access uses each person's own git credentials. The session-start update check never asks git for credentials (no keychain or credential-manager dialog), so a private source that needs them refreshes when you open `/plugins` or run `grok plugin marketplace update`.
+ 2. **Add each plugin as a folder.** A plugin folder holds any of `skills/`, `commands/`, `agents/`, `hooks/hooks.json`, `.mcp.json`, and an optional `plugin.json` manifest (see [What a plugin contains](#what-a-plugin-contains)).
+ 3. **List the plugins in `.grok-plugin/marketplace.json`.** This is the index Grok reads.
+ 4. **Push the repository.**
+@@ -246,7 +263,7 @@
+ Admins control plugins, marketplaces, and MCP servers through grok's TOML layers plus an optional Claude policy file:
+ 
+ - **`managed_config.toml` / `requirements.toml`** (and macOS MDM) are **native** policy. Put allowlists, denylists, and pins here when grok should enforce them on every server and marketplace, including ones defined in the user's own config or by plugins. `requirements.toml` / MDM is the tamper-resistant tier; user-writable `~/.grok` copies are self-imposed only.
+-- **Claude `managed-settings.json`** is **advisory**. Its MCP and marketplace restrictions bind **foreign** subjects only — project files (`.grok/config.toml`, `.mcp.json`), imported Claude configs, CLI overrides, and client-injected servers. They never bind grok-native subjects (user/system `config.toml`, plugin-provided definitions, admin pins). **Adding** a marketplace or installing a new source is always treated as foreign, so an advisory strict list still refuses unlisted `marketplace add` / `plugin install` sources.
++- **Claude `managed-settings.json`** is **advisory**. Its MCP and marketplace restrictions bind **foreign** subjects only — project files (`.grok/config.toml`, `.mcp.json`), imported Claude configs, CLI overrides, and client-injected servers. They never bind grok-native subjects (user/system `config.toml`, plugin-provided definitions, admin pins). A user-scope `grok mcp add` or `/mcps` add of a name that a project `.grok/config.toml` defines is judged as that project file, which outranks the user config, and the refusal names the file. **Adding** a marketplace or installing a new source is always treated as foreign, so an advisory strict list still refuses unlisted `marketplace add` / `plugin install` sources.
+ 
+ Layers combine **strictest-wins**: any deny wins, every restricted source must allow, and boolean pins only tighten (`false` sticks; a later `true` cannot unpin). CamelCase Claude keys and snake_case grok keys are both accepted in TOML.
+ 
+@@ -267,7 +284,7 @@
+ enabled = ["gdrive"]
+ ```
+ 
+-For a hands-off install with no per-person step, also place the plugin's files where Grok discovers and trusts them automatically: `~/.grok/plugins/`, or a directory your device-management tool manages that you point to with `[plugins].paths`. Then enable them with `[plugins].enabled`.
++For a hands-off install with no per-person step, also place the plugin's files where Grok discovers and trusts them automatically: `~/.grok/plugins/`, or a directory inside each user's home that your device-management tool manages and that you point to with `[plugins].paths`. A `[plugins].paths` directory outside the user's home (after resolving symbolic links) is not trusted automatically, so its plugins stay inactive. Plugins under `[plugins].paths` start enabled; enable the ones in `~/.grok/plugins/` with `[plugins].enabled`.
+ 
+ A managed workspace can also sync skills to users directly, without a plugin. Synced skills appear with the `server` scope and are administered by the workspace; a user's own skill of the same name shadows the synced one. See [Skills](08-skills.md).
+ 
+@@ -320,6 +337,8 @@
+ 
+ `enableAllProjectMcpServers = false` drops project-scoped MCP unless the server also matches an allow entry.
+ 
++**No `headers_helper` runs under an MCP policy.** An HTTP or SSE server can name a command that prints its request headers ([Headers from a command](07-mcp-servers.md#headers-from-a-command)), which runs on the machine like a stdio server does, and no allow entry can grant one yet. So while any source sets an allow or deny list or `allowManagedMcpServersOnly`, every helper is left out: the server keeps its verdict and connects with its static `headers` alone, and Grok logs a warning naming the server and the policy file.
++
+ ```toml
+ # /etc/grok/requirements.toml
+ allow_managed_mcp_servers_only = true
+@@ -379,9 +398,11 @@
+ 
+ ## Troubleshooting
+ 
+-**A plugin you installed isn't showing up.** Plugins are off until enabled. Check `grok plugin list`, then add the plugin's name or ID to `[plugins].enabled`, or press `Space` on it in the Plugins tab. Reload with `r` in the Plugins tab or start a new session.
+-
+-**A plugin's skills, hooks, or MCP servers don't load.** They stay inactive until the plugin is trusted. Reinstall with `--trust`, or place the plugin under `~/.grok/plugins/` (auto-trusted). See [Trust and security](#trust-and-security).
++**A plugin you installed isn't showing up.** Plugins are off until enabled, including ones you copy into `~/.grok/plugins/`. Check `grok plugin list` (installed plugins) or `grok inspect` (every discovered plugin, marked `enabled` or `disabled`), then add the plugin's name or ID to `[plugins].enabled`, or press `Space` on it in the Plugins tab. Reload with `r` in the Plugins tab or start a new session.
++
++**A plugin's skills, hooks, or MCP servers don't load.** They stay inactive until the plugin is enabled and trusted. `grok inspect` marks an enabled plugin that is not trusted as `enabled, untrusted`. Reinstall with `--trust`, or place the plugin under `~/.grok/plugins/` (auto-trusted, but still off until enabled). See [Trust and security](#trust-and-security).
++
++**The Plugins tab says some skills were not loaded because they link outside the plugin folder.** A skill or command in the plugin is a symbolic link, or sits in a linked folder, that points outside the plugin's own folder. Grok loads a plugin's skills and commands only from the plugin's own folder, the folder you trusted (see [Trust and security](#trust-and-security)), so it skips those files: they do not load and are not counted among the plugin's skills, and the note counts them instead. Links that stay inside the plugin folder still work. On Windows, a skill file whose full path is longer than 260 characters is also skipped, and the note counts it too. Update the plugin, or ask its author to keep skill files inside the plugin folder, for example by copying shared skills into the plugin instead of linking to a `skills/` folder elsewhere in the marketplace repository.
+ 
+ **A skill or MCP server from a marketplace is missing.** Refresh the source with `grok plugin marketplace update`, confirm the plugin is installed and enabled, and, if your organization restricts sources, check that the marketplace is still allowed (see [Distribute across an organization](#distribute-across-an-organization)). Some MCP servers require a sign-in and will not appear until you authenticate.
+ 
+@@ -418,13 +439,21 @@
+ 
+ | Location | Scope | Trust |
+ |----------|-------|-------|
+-| `_meta.pluginDirs` (`session/new` / `session/load`) | Session, that session only | Trusted automatically |
++| `_meta.pluginDirs` (`session/new`, and `session/load` on the native shell route) | Session, that session only | Trusted automatically |
+ | `--plugin-dir` (the `grok agent … stdio` flag) | Process, that agent process only | Trusted automatically |
+-| `.grok/plugins/` | Project, shared through version control | Requires trust |
+-| `~/.grok/plugins/` | User, every project | Trusted automatically |
++| `.grok/plugins/` | Project, shared through version control | Requires trust, off until enabled |
++| `~/.grok/plugins/` | User, every project | Trusted automatically, off until enabled |
+ | `[plugins].paths` (config) | Custom directories you add | Depends on location |
+ 
+-The `_meta.pluginDirs` field on the `session/new` and `session/load` requests loads plugins for a single session; because the caller supplies the directory, those plugins are trusted automatically and do not persist after the session. `--plugin-dir` is the process-wide equivalent for a dedicated `grok agent … stdio` process, repeatable (`grok agent --no-leader --plugin-dir A --plugin-dir B stdio`), and ignored in leader mode, where the shared leader discovers its own plugins.
++The `_meta.pluginDirs` field on `session/new`, and on `session/load` on the native shell route, loads plugins for a single session; because the caller supplies the directory, those plugins are trusted automatically and do not persist after the session. On the daemon route, a client may echo the field on `session/load`, but the loaded session keeps the directories it was created with and ignores the echoed values. `--plugin-dir` is the process-wide equivalent for a dedicated `grok agent … stdio` process, repeatable (`grok agent --no-leader --plugin-dir A --plugin-dir B stdio`), and ignored in leader mode, where the shared leader discovers its own plugins.
++
++On the daemon route, plugin dirs load only on a daemon that reports `grok_session_plugin_dir_hooks.v1`.
++There they bind at `session/new` in a session on this machine.
++Only their hooks load there.
++On a daemon without it, `session/new` refuses `_meta.pluginDirs`.
++The launch's `--plugin-dir` dirs are left out with one warning.
++`session/load` accepts but ignores `_meta.pluginDirs`; the session keeps the dirs bound at `session/new`.
++`session/new` on another machine refuses plugin dirs from either source.
+ 
+ ### Environment variables in plugin hooks
+ 
+@@ -445,6 +474,8 @@
+ |-----|--------|
+ | `Tab` / `Shift+Tab` | Next / previous tab |
+ | `j` / `k` or arrow keys | Move the selection |
+-| `Enter` | Expand or collapse the selected item |
++| `PageUp` / `PageDown` | Move the selection one page |
++| `Home` / `End` | Jump to the first / last item |
++| `Enter` | Expand or collapse the selected item (on the Workflows tab outside minimal mode, open its file) |
+ | `/` | Search the current tab by name |
+ | `Esc` | Clear the search, or close the modal |

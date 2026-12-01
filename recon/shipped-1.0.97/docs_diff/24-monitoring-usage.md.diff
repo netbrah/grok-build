@@ -1,0 +1,254 @@
+--- upstream/24-monitoring-usage.md
++++ 1.0.97/24-monitoring-usage.md
+@@ -7,15 +7,17 @@
+ Grok CLI can export usage **metrics** and **events** to your organization's
+ own OpenTelemetry collector, so platform teams can monitor adoption, token
+ consumption, tool-permission decisions, and errors across the fleet — without
+-any data flowing through SpaceXAI.
++any data flowing through SpaceXSI.
+ 
+ ## Related settings
+ 
+-These knobs are independent of each other (and of this guide's external OTEL stream):
++These knobs are independent of each other (and of this guide's external OTEL stream), except that turning telemetry off also turns off usage metrics and crash reports:
+ 
+ | Setting | How to set it |
+ |---------|---------------|
+ | Telemetry master switch | `[features] telemetry` / `GROK_TELEMETRY_ENABLED` |
++| Usage metrics (some builds; on by default) | Off with telemetry or `DISABLE_TELEMETRY=1`; read when Grok starts ([details](05-configuration.md#telemetry)) |
++| Crash reports (some builds; on by default) | Sent only when your account's privacy setting allows diagnostic data; off with telemetry, `[diagnostics] error_reporting = false`, or `DISABLE_ERROR_REPORTING=1` ([details](05-configuration.md#telemetry)) |
+ | Coding data, retention, and training | Settings — `/privacy` opens the row |
+ | Trace upload | `[telemetry] trace_upload` / `GROK_TELEMETRY_TRACE_UPLOAD` |
+ | External OpenTelemetry | `GROK_EXTERNAL_OTEL` / `[telemetry] otel_*` (this guide) |
+@@ -32,17 +34,17 @@
+ - **Content-free by default**: no prompts, no assistant prose, no code, no file
+   paths (extension only), no tool arguments, no bash commands, and MCP/skill/plugin
+   names collapsed to categories. Optional content gates re-enable some of these.
+-- **Structurally separate** from SpaceXAI-internal telemetry: its exporters carry
+-  only the headers you configure, never SpaceXAI credentials.
+-- **Independent of SpaceXAI data-retention opt-outs**: it works even when
++- **Structurally separate** from SpaceXSI-internal telemetry: its exporters carry
++  only the headers you configure, never SpaceXSI credentials.
++- **Independent of SpaceXSI data-retention opt-outs**: it works even when
+   `telemetry` is disabled and for ZDR (zero-data-retention) teams. Those
+-  settings govern SpaceXAI-side retention; the external stream is governed solely
++  settings govern SpaceXSI-side retention; the external stream is governed solely
+   by your own OTEL configuration.
+ 
+ ### ZDR and this stream
+ 
+ `/privacy` and Zero Data Retention do **not** disable this stream. ZDR turns
+-off SpaceXAI-side retention (product analytics, session-trace upload,
++off SpaceXSI-side retention (product analytics, session-trace upload,
+ coding-data sharing). It does not mute `GROK_EXTERNAL_OTEL`.
+ 
+ When the stream is on:
+@@ -78,17 +80,19 @@
+ 
+ | Variable | Default | Meaning |
+ |---|---|---|
+-| `GROK_EXTERNAL_OTEL` | `0` | Master switch. Distinct from `GROK_TELEMETRY_ENABLED`, which controls SpaceXAI-internal product analytics — the two govern opposite-pointing data flows. |
++| `GROK_EXTERNAL_OTEL` | `0` | Master switch. Distinct from `GROK_TELEMETRY_ENABLED`, which controls SpaceXSI-internal product analytics — the two govern opposite-pointing data flows. |
+ | `OTEL_METRICS_EXPORTER` | `none` | `otlp` \| `console` \| `none`. |
+ | `OTEL_LOGS_EXPORTER` | `none` | `otlp` \| `console` \| `none`. Gates the event stream. |
+ | `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/protobuf` | `http/protobuf` \| `grpc`. Base protocol for both signals. |
+ | `OTEL_EXPORTER_OTLP_LOGS_PROTOCOL` / `..._METRICS_PROTOCOL` | — | Per-signal protocol overrides (same values as the base protocol). Unrecognized values disable the stream. |
+ | `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://localhost:4318` for HTTP, `http://localhost:4317` for gRPC | Base endpoint. For `http/protobuf`, `/v1/logs` and `/v1/metrics` are appended per the OTLP spec; for `grpc`, the collector endpoint is used as-is. Path appending uses **that signal’s** protocol. |
+ | `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` / `..._METRICS_ENDPOINT` | — | Signal-specific overrides, used verbatim. For gRPC these should normally be collector endpoints without `/v1/...` paths. |
+-| `OTEL_EXPORTER_OTLP_HEADERS` (+ signal-specific variants) | — | Collector auth (`k=v,k2=v2`). The **only** headers the external exporters send, and the only supported collector-auth mechanism (no config-file headers key — tokens never live on disk). |
++| `OTEL_EXPORTER_OTLP_HEADERS` (+ signal-specific variants) | — | Collector auth (`k=v,k2=v2`). With `otel_headers_helper` ([Headers from a command](#headers-from-a-command)), the only headers the external exporters send (no config-file headers key — tokens never live on disk). |
+ | `OTEL_EXPORTER_OTLP_CERTIFICATE` (+ signal-specific variants) | — | Path to a PEM bundle with additional trusted CA certificate(s) for verifying the collector — for collectors behind a private/corporate CA. Additive to the default trust roots (system store and embedded Mozilla roots). Also settable via `[telemetry] otel_certificate`. |
+ | `OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE` / `OTEL_EXPORTER_OTLP_CLIENT_KEY` (+ signal-specific `…_LOGS_…` / `…_METRICS_…` variants) | — | PEM **paths** for mTLS client identity. Both cert and key must be set (base or same signal); half-config is ignored with a warning. Unencrypted PEM keys only. Also settable via `[telemetry] otel_client_certificate` / `otel_client_key`. |
+ | `OTEL_EXPORTER_OTLP_TIMEOUT` | `10000` (ms) | Export timeout. |
++| `GROK_OTEL_SHUTDOWN_TIMEOUT_MS` | `2000` (ms) | How long exit waits for the exporters to send the records they still hold. Records not sent by then are dropped. Raise it for a slow collector. In the TUI, the exit timer (`GROK_EXIT_TIMEOUT_SECS`, 20 s by default) still ends a longer quit. Also settable via `[telemetry] otel_shutdown_timeout`. |
++| `OTEL_EXPORTER_OTLP_COMPRESSION` (or `..._LOGS_COMPRESSION` / `..._METRICS_COMPRESSION`) | — (uncompressed) | `gzip` \| `zstd`, for both transports. Leave it unset for no compression: any other value, including `none`, disables the stream. The SpaceXSI-internal trace export ignores it. |
+ | `OTEL_METRIC_EXPORT_INTERVAL` | `60000` (ms) | Metric export interval. |
+ | `OTEL_BLRP_SCHEDULE_DELAY` (or alias `OTEL_LOGS_EXPORT_INTERVAL`) | `5000` (ms) | Log batch interval. |
+ | `OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE` | `delta` | `delta` \| `cumulative`. |
+@@ -160,6 +164,31 @@
+ and key config keys are **paths only** — never embed private key material
+ in TOML.
+ 
++### Headers from a command
++
++When your collector's token expires (a short-lived SSO token, for one), set
++`otel_headers_helper = "~/bin/collector-headers"` under `[telemetry]`. The
++command runs through `sh -c` (`cmd.exe /d /s /c` on Windows) and prints a JSON
++object of string values, such as `{"Authorization": "Bearer eyJ..."}`: the
++format an MCP server's `headers_helper` prints, so one script serves both.
++
++- Grok runs it when the stream starts, every 20 minutes, and after an HTTP
++  export gets a 401 or 403, which it then sends once more with the new
++  headers. gRPC exports get the timed refresh only.
++- Its headers replace same-named `OTEL_EXPORTER_OTLP_HEADERS` entries.
++- A run may take 10 seconds. When one fails, Grok logs a warning and keeps
++  the last headers that worked. It never logs the output.
++- The command doesn't see Grok's credential variables. On Linux, a sandbox
++  profile that keeps child programs off the network refuses it.
++- Grok reads the key only from `requirements.toml` or MDM (a pin), your
++  `config.toml` and `managed_config.toml`, never from a campaign or a
++  `GROK_CONFIG` overlay. A pin that isn't a non-blank string turns the
++  helper off.
++- On the daemon route, Grok hands the background service each new set of
++  headers, which it uses for its own records' exports from then on. The
++  service doesn't run the helper on its own 401s or 403s, and each hand-off
++  restarts its export stream, so its cumulative metric series restart too.
++
+ Every **present** `[telemetry] otel_*` key in signed `requirements.toml` is a
+ **pin** (env cannot override it). `managed_config.toml` is not a lock — env
+ still wins there. Pinning `otel_endpoint` strips developer generic and
+@@ -210,9 +239,11 @@
+ |---|---|
+ | `service.name` | `grok-cli` |
+ | `service.version`, `client.version` | build/client versions |
+-| `app.entrypoint` | `cli` \| `headless` \| `agent` |
++| `app.entrypoint` | `tui` \| `cli` \| `headless` \| `agent` |
+ | `terminal.type` | terminal emulator brand |
+ | `grok_code.schema.version` | `v1` |
++| `grok_code.release_line` | the build line the binary ships on, such as `public` |
++| `grok_code.release_channel` | the release channel, such as `stable` or `alpha`; absent when the channel is unknown |
+ 
+ Identity attributes (`user.id`, and `organization.id` / `team.id` /
+ `deployment.id` when known) are attached per metric data point and per event
+@@ -220,7 +251,8 @@
+ whenever the session is signed in with OAuth or a gateway account that has a
+ non-empty address — it is identity, not a content gate, and is never taken from
+ git, an API key, or a deployment key. `prompt.id` (per-prompt UUID) appears on
+-events only, never metrics.
++events only, never metrics. `grok_code.release_line` is repeated on metric data
++points because many metric backends drop resource attributes.
+ 
+ ## Metrics (meter scope `ai.xai.grok_code`)
+ 
+@@ -234,13 +266,28 @@
+ | `grok_code.tool.decision` | `{decision}` | `tool_name`, `decision` = `allow` \| `deny` \| `cancelled` \| `followup`, `access_kind`, `permission_mode` |
+ | `grok_code.tool.usage` | `{call}` | `tool_name`, `outcome` |
+ | `grok_code.error.count` | `{error}` | `error_category`, `model` |
+-| `grok_code.startup.total` | `ms` | `outcome` = `ok` \| `timeout` \| `error`; `auth_mode` |
++| `grok_code.startup.total` | `ms` | `outcome` = `ok` \| `timeout` \| `error`; `auth_mode`; `error_kind`, `failed_phase`, `reason` |
+ | `grok_code.startup.interactive` | `ms` | `auth_mode` |
+ | `grok_code.startup.phase_duration` | `ms` | `phase`, `outcome`, `auth_mode` |
+ | `grok_code.startup.timeout` | `{timeout}` | `stuck_in`, `auth_mode` |
++| `grok_code.sandbox.apply` | `{process}` | `profile`, `enforcement`, `mechanism`, `failure_kind` (`none` unless the profile failed), `applied_by` |
++| `grok_code.sandbox.sessions` | `{session}` | `profile`, `enforcement`, `observed_partial` |
++| `grok_code.sandbox.shell_calls` | `{call}` | `profile`, `confined` = `true` \| `false` |
++| `grok_code.sandbox.denials` | `{denial}` | `profile`, `denial_kind` = `fs_write` \| `fs_read` \| `net` \| `capability` \| `unknown` |
++| `grok_code.sandbox.permission_outcomes` | `{decision}` | `enforcement`, `reason` = `prompt_allow` \| `prompt_deny` \| `yolo` \| `policy_deny` \| `auto_classifier` |
+ 
+ `startup.total` measures process start to a usable session, recorded once per
+ process; `outcome` = `timeout` or `error` means startup ended without one.
++On those, `error_kind` names the step that failed (`invalid_flags`,
++`session_lookup`, `session_open`, ...). `failed_phase` is `session_create` for
++`session_lookup` and `session_open`, even when another phase is open or none
++is, and for any other kind the startup phase still open, or `none`. `reason`
++is set exactly for `invalid_flags`, `session_lookup` and `session_open`
++(`not_found`, `duplicate_id`, `flag_conflict`, ..., or `unknown` when the
++error named none) and is `none` for every other kind.
++Headless runs name the failed connect step (`spawn`, `initialize`, `sign_in`,
++`daemon_start`); the interactive app reports its whole connect step as
++`connect`, with `failed_phase` naming where it stopped.
+ `startup.interactive` records process start to the first frame the live loop
+ confirmed written, once per process.
+ `phase_duration` breaks the connect attempt down by step (`config_load`,
+@@ -302,6 +349,101 @@
+ | `grok_code.auth` | `auth_method` |
+ | `grok_code.internal_error` | `error_type` (class only — no message, no location) |
+ | `grok_code.model_switched` | `from_model`, `to_model`, `success`, `error_code?` |
++| `grok_code.sandbox_profile_applied` | `profile`, `profile_source`, `enforcement`, `mechanism`, `failure_kind?`, `applied_by`, `child_net_restricted`, `has_deny_list` |
++| `grok_code.sandbox_session_summary` | `profile`, `enforcement`, `apply_failed`, `shell_calls_total`, `shell_calls_confined`, `shell_calls_unconfined`, `denials_fs_write`, `denials_fs_read`, `denials_net`, `denials_capability`, `denials_unknown`, `perm_prompts`, `perm_user_allowed`, `perm_user_denied`, `perm_yolo`, `perm_policy_deny`, `perm_auto_classifier`, `duration_bucket`, `observed_partial` |
++
++## Sandbox telemetry
++
++The two `grok_code.sandbox_*` events and the five `grok_code.sandbox.*` metrics show how
++[Sandbox Mode](18-sandbox.md) behaves across the fleet. Only the TUI on the daemon route sends
++them. Headless runs, `grok agent stdio` and the shell route send none.
++
++They carry enums, booleans and counts only. No attribute names a command, a path, a file, a
++host or a tool argument, and none of the content gates adds any.
++
++### Startup profile (`sandbox_profile_applied`, `sandbox.apply`)
++
++Sent once per TUI process, when its first session connects to a daemon.
++
++- `profile`: `off`, `workspace`, `devbox`, `read_only`, `strict`, `minimal` or `custom`. These are
++  the wire spellings; the `read-only` profile exports as `read_only`.
++- `profile_source`: where the profile was chosen: `requirement` (a `requirements.toml` pin),
++  `cli` (`--sandbox`, or a session resumed with `grok --resume`, whose saved profile comes in
++  through the same layer), `env` (`GROK_SANDBOX`), `config` or `default`. `resume` is defined but
++  never sent.
++- `enforcement`:
++  - `applied`: the process applied the profile itself.
++  - `inherited`: an ancestor process applied it, and this one runs inside it.
++  - `failed_continued`: the profile failed to apply and Grok went on without it.
++  - `unsupported_build`: the build has no enforcement compiled in.
++  - `off`: no confining profile was asked for.
++
++  A profile that fails and stops Grok from starting (`refused_start`, as a custom profile does)
++  is never sent, because the process ends before it connects.
++- `mechanism`: what still confines the process: `landlock`, `bwrap`, `seatbelt` or `none`. Inside
++  Grok's bubblewrap it is `bwrap` even with `failed_continued`, when only bubblewrap's mounts
++  still apply.
++- `failure_kind`: why the profile failed. The TUI sends `kernel_too_old` (a Linux kernel older
++  than Landlock), `seatbelt_denied` (macOS refused the profile) or `other` for the rest, Landlock
++  off or blocked included. `bwrap_missing` and `userns_disabled` are defined but not sent from
++  here. The event sets this only for `failed_continued`; the metric always sets it, to `none` when
++  the profile applied.
++- `applied_by`: `client`, the TUI process itself. `host_server` is reserved for the daemon's own
++  report, which no build sends yet.
++
++### Per-session counts (`sandbox_session_summary` and the other metrics)
++
++Sent once per session, when its conversation ends. For a TUI tab that is when Grok exits, not
++when you close the tab, so a long-running Grok reports every session it opened at once. A deleted
++session reports when it is deleted. `profile` and `enforcement` are the startup profile's, as
++above. `apply_failed` is true for `failed_continued`
++and `unsupported_build`. `duration_bucket` is `under_5m`, `5m_to_30m`, `30m_to_2h` or `over_2h`.
++The metrics count the same values: `sandbox.sessions` one per summary, and the other three by
++each nonzero count.
++
++- **Shell calls.** Every shell command the agent ran in the session. A call counts as confined
++  when the profile holds, meaning `enforcement` is `applied` or `inherited`. Otherwise it counts as
++  unconfined.
++- **Denials.** Grok reads the output of a shell command that failed (any exit but 0, 126 and 127)
++  for permission errors ("Permission denied", "Operation not permitted" and the like), and keeps
++  only the kind of thing refused. Denials count
++  only while the profile holds, and only where that profile could have refused:
++  - `fs_write`, `capability` and `unknown` count under any profile that holds.
++  - `fs_read` counts only under a profile that refuses reads: one that reads nothing by default
++    (`strict`, `minimal`, or a custom profile built on them), or one with a `deny` list.
++  - `net` counts only where the profile blocks a command's network, which Grok enforces on Linux
++    only: `read-only`, `strict`, `minimal`, or a custom profile with `restrict_network = true`.
++- **Permission cards.**
++  - `perm_prompts` counts the approval cards a person saw. A card counts in `perm_user_allowed`
++    or `perm_user_denied` only once the person picks an allow or a reject. A card closed
++    unanswered, answered with a follow-up, or whose prompt failed counts only as a prompt.
++  - Decisions no person made count by their reason: `perm_yolo` for an always-approve mode,
++    `perm_policy_deny` for a rule or policy refusal, and `perm_auto_classifier` for an auto-mode
++    decision. An allow from a rule, a grant or the allowlist counts in none of these.
++  - `sandbox.permission_outcomes` carries these five counts as its `reason` values.
++- **`observed_partial`.** True when part of the session ran while this TUI couldn't count it,
++  such as a turn it took over from a replay, or a reopened tab that may have missed turns.
++
++### Known limits
++
++These counts are best effort. They are not an audit log:
++
++- **`fs_write` and `unknown` read high under `devbox`.** Telling a write the operating system
++  refused from one the sandbox refused needs the command's own policy, which the counter doesn't
++  have. Under a profile whose writable roots cover most of the filesystem, most refused writes are
++  the operating system's, but they still count. `unknown` carries the same caveat, because a
++  refusal that names no verb is most often a write.
++- **Denials come from command output.** A command that hides or rewrites its error text can be
++  missed or classed `unknown`. One shell call counts at most one denial.
++- **Bubblewrap-only sessions count as unconfined.** With `failed_continued` and `mechanism =
++  bwrap`, bubblewrap's mounts still apply, but every shell call counts as unconfined and no denial
++  counts.
++- **A window on another Grok's daemon** counts under its own startup profile, not the profile of
++  the daemon that runs its commands.
++- **A closed tab reloaded before Grok releases it** can start its sandbox counts from zero. A tab
++  reopened after Grok released it, after a daemon restart, or after a lost connection keeps them.
++- **Answers to another device's cards** count on the device that answered. A card on another
++  device's turn that closes unanswered counts nowhere here.
+ 
+ ## Privacy model
+ 
