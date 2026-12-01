@@ -26,6 +26,8 @@ for env, (fl, order, lp, cr, ec, la, nt) in envs.items():
         f.write(f'CONSTANTS\n  OPTION = "{opt}"\n  FLIP = {B(fl)}\n  ORDER = "{order}"\n  LOADPASS = "{lp}"\n'
                 f'  CRASH = {B(cr)}\n  ECHO = {B(ec)}\n  LATE = {B(la)}\n  NOTEXT = {B(nt)}\n  MaxSends = 2\n'
                 f'  INACT = FALSE\n  SWITCHW = TRUE\n  KFAIL = FALSE\n'
+                f'  BR = "ok"\n  STAMP = "off"\n  MUT = "none"\n  MAXCRASH = 1\n  LATEPOST = TRUE\n'
+                f'  LOADSTAMP = "any"\n  LFAIL = FALSE\n  FULLW = FALSE\n  COMPACTDROP = FALSE\n'
                 f'SPECIFICATION Spec\nINVARIANT TypeOK\nINVARIANT {inv}\n')
       n += 1
 # E: PR #25 @35ee7192 impl-faithful: opt3, FLIP, k before h, rep load pass, full adversary + crash
@@ -42,6 +44,56 @@ for env, (ia, sw, kf) in pr25.items():
       f.write(f'CONSTANTS\n  OPTION = "opt3"\n  FLIP = TRUE\n  ORDER = "k"\n  LOADPASS = "repaired"\n'
               f'  CRASH = TRUE\n  ECHO = TRUE\n  LATE = TRUE\n  NOTEXT = TRUE\n  MaxSends = 2\n'
               f'  INACT = {B(ia)}\n  SWITCHW = {B(sw)}\n  KFAIL = {B(kf)}\n'
+              f'  BR = "ok"\n  STAMP = "off"\n  MUT = "none"\n  MAXCRASH = 1\n  LATEPOST = TRUE\n'
+                f'  LOADSTAMP = "any"\n  LFAIL = FALSE\n  FULLW = FALSE\n  COMPACTDROP = FALSE\n'
               f'SPECIFICATION Spec\nINVARIANT TypeOK\nINVARIANT {inv}\n')
     n += 1
+# F: apex add31 (stamp + marked load pass) vs 35ee7192 (rep), per write_native_cancel branch
+def fcfg(name, lp, stamp, ia, sw, kf, br, mut, inv):
+  with open(f"cfg/{name}__{inv}.cfg", "w") as f:
+    f.write(f'CONSTANTS\n  OPTION = "opt3"\n  FLIP = TRUE\n  ORDER = "k"\n  LOADPASS = "{lp}"\n'
+            f'  CRASH = TRUE\n  ECHO = TRUE\n  LATE = TRUE\n  NOTEXT = TRUE\n  MaxSends = 2\n'
+            f'  INACT = {B(ia)}\n  SWITCHW = {B(sw)}\n  KFAIL = {B(kf)}\n'
+            f'  BR = "{br}"\n  STAMP = "{stamp}"\n  MUT = "{mut}"\n  MAXCRASH = 2\n  LATEPOST = FALSE\n'
+            f'  LOADSTAMP = "any"\n  LFAIL = FALSE\n  FULLW = FALSE\n  COMPACTDROP = FALSE\n'
+            f'SPECIFICATION Spec\nINVARIANT TypeOK\nINVARIANT {inv}\n')
+fsafety = safety + ["NoRealAbandonedLP", "ReloadNotStuckS", "NoSynthReplayR", "NoAllRealAbandonLP"]
+fwits = ["W_NoOmit", "W_NoCont", "W_NoLate", "W_NoUnav", "W_NoPlain", "W_NoMarkedFire", "W_NoSecondCrash"]
+lps = {"rep": ("repaired", "off"), "mg": ("marked", "gated"), "ma": ("marked", "always")}
+fenvs = {"sel": (0, 0, 0), "inact_w": (1, 1, 0), "inact_nw": (1, 0, 0)}
+for lpn, (lp, st) in lps.items():
+  rows = [(e, br, ia, sw, kf) for e, (ia, sw, kf) in fenvs.items() for br in ["ok", "U", "N", "B", "D"]]
+  rows.append(("kfail", "ok", 0, 0, 1))
+  for e, br, ia, sw, kf in rows:
+    for inv in fsafety + fwits:
+      fcfg(f"AC_F_{lpn}_{e}_{br}", lp, st, ia, sw, kf, br, "none", inv); n += 1
+for mut in ["keepstamp", "textstamp"]:
+  for br in ["U", "D"]:
+    for inv in ["NoRealAbandonedLP", "NoAllRealAbandonLP", "NoRealAbandoned", "ReloadNotStuck", "ReloadNotStuckS", "NoSynthReplay"]:
+      fcfg(f"AC_Fmut_{mut}_sel_{br}", "marked", "always", 0, 0, 0, br, mut, inv); n += 1
+# F': PR #25 @0afcd5ce impl-faithful (add31 landed): marked, stamp gated sel||switch at cancel,
+# switch-only at load, full-history writes on, crash x2
+def bcfg(name, ia, sw, kf, br, lf, cd, inv, ls="switch"):
+  with open(f"cfg/{name}__{inv}.cfg", "w") as f:
+    f.write(f'CONSTANTS\n  OPTION = "opt3"\n  FLIP = TRUE\n  ORDER = "k"\n  LOADPASS = "marked"\n'
+            f'  CRASH = TRUE\n  ECHO = TRUE\n  LATE = TRUE\n  NOTEXT = TRUE\n  MaxSends = 2\n'
+            f'  INACT = {B(ia)}\n  SWITCHW = {B(sw)}\n  KFAIL = {B(kf)}\n'
+            f'  BR = "{br}"\n  STAMP = "gated"\n  MUT = "none"\n  MAXCRASH = 2\n  LATEPOST = FALSE\n'
+            f'  LOADSTAMP = "{ls}"\n  LFAIL = {B(lf)}\n  FULLW = TRUE\n  COMPACTDROP = {B(cd)}\n'
+            f'SPECIFICATION Spec\nINVARIANT TypeOK\nINVARIANT {inv}\n')
+brows = [(f"{e}_{br}", ia, sw, 0, br, 0) for e, (ia, sw, _) in fenvs.items() for br in ["ok", "U", "N", "B", "D"]]
+brows += [("kfail_ok", 0, 0, 1, "ok", 0)]
+brows += [(f"{e}_lfail", ia, sw, kf, "ok", 1) for e, (ia, sw, kf) in {"sel": (0, 0, 0), "inact_w": (1, 1, 0), "inact_nw": (1, 0, 0), "kfail": (0, 0, 1)}.items()]
+brows += [("swon_lfail", 0, 1, 0, "ok", 1)]
+for name, ia, sw, kf, br, lf in brows:
+  for inv in fsafety + fwits:
+    bcfg(f"AC_pr25b_{name}", ia, sw, kf, br, lf, 0, inv); n += 1
+for name, ia, sw, kf, br, lf in [("sel_lfail", 0, 0, 0, "ok", 1), ("sel_U", 0, 0, 0, "U", 0), ("swon_lfail", 0, 1, 0, "ok", 1)]:
+  for inv in ["NoSynthReplay", "ReloadNotStuck", "ReloadNotStuckS", "NoRealAbandoned", "NoAllRealAbandonLP"]:
+    bcfg(f"AC_pr25bmut_cdrop_{name}", ia, sw, kf, br, lf, 1, inv); n += 1
+# candidate fix: stamp what ChatState::new synthesizes regardless of the switch (state.rs:233)
+for name, ia, sw, kf, br, lf in [("sel_lfail", 0, 0, 0, "ok", 1), ("sel_B", 0, 0, 0, "B", 0), ("sel_D", 0, 0, 0, "D", 0),
+                                 ("kfail_lfail", 0, 0, 1, "ok", 1), ("inact_nw_lfail", 1, 0, 0, "ok", 1)]:
+  for inv in fsafety + fwits:
+    bcfg(f"AC_pr25bfix_loadstamp_{name}", ia, sw, kf, br, lf, 0, inv, "any"); n += 1
 print(n)
