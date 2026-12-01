@@ -40,13 +40,22 @@ EXTENDS Naturals, Sequences, FiniteSets
 CONSTANTS OPTION, FLIP, ORDER, LOADPASS, CRASH, ECHO, LATE, NOTEXT, MaxSends,
           INACT, SWITCHW, KFAIL, BR, STAMP, MUT, MAXCRASH, LATEPOST,
           LOADSTAMP, LFAIL, FULLW, COMPACTDROP, LQUEUE, LUNAV, REGSTAMP, LATEKEEP,
-          REGSPLIT, REGREFUSE, ENC, SHAPE, DEDUP, LEGACY, DUPREAL, COMPGATE
+          REGSPLIT, REGREFUSE, ENC, SHAPE, DEDUP, LEGACY, DUPREAL, COMPGATE, REDECL
 \* (J, PR #25 @482405ff) COMPGATE: add30 B. Selected manual run_compact refuses while
 \*  native_source_unretained (a lease holds pending evidence, CS/actor/mod.rs:522-529),
 \*  SH/session/compaction.rs:802-813. Inactive manual compact is unchanged. Auto
 \*  run_compact_only already refused while unretained in every mode (:3227-3231, pre-existing
 \*  at 8cbf6bf0). ev is that unretained bit (in-memory; a crash clears it). Neutral (FALSE)
 \*  in every older cfg: ev stays FALSE and CompactRefuse never fires.
+\* (K, PR #26 @29a8ab69, ff 570d438f; still off c5cb35a7, #25 not merged) REDECL: a later
+\*  assistant re-declares a tool-call id (per-declaration scope, add34). tool_call_has_result
+\*  and dedup_out_of_run_keep_first walk back to the latest declaring assistant
+\*  (ST/conversation.rs:3389, :3410; answered.remove on redeclare). is_late_tool_result
+\*  (CS/actor/mutations.rs:938) is the keep-first check shared by push_tool_result :925,
+\*  push_model_output :956, push_unreported_model_output :964, and the user-message pushes
+\*  (before integrity repair). Neutral (FALSE) in every older cfg: Redeclare never fires.
+\*  c23: the new declaration's result is accepted. c24 residual: a late result for the old
+\*  call that arrives after the re-declaration is kept as the new call's answer.
 \* (I, apex add33 @f530c5e, design) DEDUP: "none" (8cbf6bf0); "bp" (b': dedup_duplicate_tool_
 \*  results ST/conversation.rs:3449 also drops an out-of-run result whose id already has one,
 \*  keep-first; in-run keep-last unchanged; runs at load state.rs:223 and in the pre-send
@@ -122,11 +131,11 @@ Kinds   == {"wait", "real", "synth"}
 
 VARIABLES cl, echo, dconv, grp, term, waitingC, dur, txt, dtxt, phase, pw,
           didCancel, act, sent, omitted, sends, resumed, gap, unav,
-          stp, dstp, nock, nc, lpReal, lpm, lpAll, lr, lrr, reg, dup, wire, dupc, dupr, kfDrop, encDrop, ev, cstag
+          stp, dstp, nock, nc, lpReal, lpm, lpAll, lr, lrr, reg, dup, wire, dupc, dupr, kfDrop, encDrop, ev, cstag, rd, rdup
 
 vars == <<cl, echo, dconv, grp, term, waitingC, dur, txt, dtxt, phase, pw,
           didCancel, act, sent, omitted, sends, resumed, gap, unav,
-          stp, dstp, nock, nc, lpReal, lpm, lpAll, lr, lrr, reg, dup, wire, dupc, dupr, kfDrop, encDrop, ev, cstag>>
+          stp, dstp, nock, nc, lpReal, lpm, lpAll, lr, lrr, reg, dup, wire, dupc, dupr, kfDrop, encDrop, ev, cstag, rd, rdup>>
 
 Ckpt == [g : {"live", "abandoned"}, t : {"none", "cancelled"}, w : SUBSET Clients]
 
@@ -140,6 +149,7 @@ TypeOK ==
   /\ stp \subseteq Clients /\ dstp \subseteq Clients /\ nock \in BOOLEAN /\ lpReal \in BOOLEAN /\ lpm \in BOOLEAN /\ lpAll \in BOOLEAN
   /\ sent \in [Clients -> {"none", "real", "synth"}]
   /\ ev \in BOOLEAN /\ cstag \in BOOLEAN
+  /\ rd \subseteq Clients /\ rdup \subseteq Clients
 
 Init ==
   /\ cl = [c \in Clients |-> "wait"] /\ dconv = cl /\ echo = [c \in Clients |-> FALSE]
@@ -152,6 +162,7 @@ Init ==
   /\ lr = {} /\ lrr = {} /\ reg = TRUE /\ dup = "no" /\ wire = "none"
   /\ dupc = {} /\ dupr = {} /\ kfDrop = FALSE /\ encDrop = FALSE
   /\ ev = FALSE /\ cstag = FALSE
+  /\ rd = {} /\ rdup = {}
 
 EchoSet == IF ECHO THEN BOOLEAN ELSE {FALSE}
 
@@ -161,7 +172,7 @@ Complete(c) ==
   /\ \E e \in EchoSet : echo' = [echo EXCEPT ![c] = e]
   /\ cl' = [cl EXCEPT ![c] = "real"] /\ dconv' = [dconv EXCEPT ![c] = "real"]
   /\ UNCHANGED <<grp, term, waitingC, dur, txt, dtxt, phase, pw, didCancel, act,
-                 sent, omitted, sends, resumed, gap, unav, stp, dstp, nock, nc, lpReal, lpm, lpAll, lr, lrr, reg, dup, wire, dupc, dupr, kfDrop, encDrop, ev, cstag>>
+                 sent, omitted, sends, resumed, gap, unav, stp, dstp, nock, nc, lpReal, lpm, lpAll, lr, lrr, reg, dup, wire, dupc, dupr, kfDrop, encDrop, ev, cstag, rd, rdup>>
 
 \* user cancel then the next prompt: repair synthesizes every dangling result;
 \* FLIP applies the Rejected-arm effects in memory; writes are queued.
@@ -182,7 +193,7 @@ Cancel ==
      /\ nock' = (nock \/ (wr /\ BR = "N"))
      /\ stp' = IF stamping THEN stp \cup {c \in Clients : cl[c] = "wait"} ELSE stp
   /\ UNCHANGED <<echo, dconv, dur, dtxt, act, sent, omitted, sends, resumed, gap,
-                 dstp, nc, lpReal, lpm, lpAll, lr, lrr, reg, dup, wire, dupc, dupr, kfDrop, encDrop, ev, cstag>>
+                 dstp, nc, lpReal, lpm, lpAll, lr, lrr, reg, dup, wire, dupc, dupr, kfDrop, encDrop, ev, cstag, rd, rdup>>
 
 Write ==
   /\ pw # << >>
@@ -200,7 +211,7 @@ Write ==
        [] Head(pw) = "u" -> dtxt' = txt /\ UNCHANGED <<dconv, dur, unav, dstp>>
   /\ pw' = Tail(pw)
   /\ UNCHANGED <<cl, echo, grp, term, waitingC, txt, phase, didCancel, act, sent,
-                 omitted, sends, resumed, gap, stp, nock, nc, lpReal, lpm, lpAll, lr, lrr, reg, dup, wire, dupc, dupr, kfDrop, encDrop, ev, cstag>>
+                 omitted, sends, resumed, gap, stp, nock, nc, lpReal, lpm, lpAll, lr, lrr, reg, dup, wire, dupc, dupr, kfDrop, encDrop, ev, cstag, rd, rdup>>
 
 \* a cancel racing a real completion: the real result lands after the
 \* synthetic one; dedup keeps the last (real), in memory and store.
@@ -211,7 +222,7 @@ Guarded  == DMode \in {"a", "a_bp"}
 DV == [c \in Clients |-> IF DEDUP \in {"bp", "a_bp"} /\ c \in dupc THEN "synth" ELSE dconv[c]]
 
 Late(c) ==
-  /\ LATE /\ pw = << >> /\ phase \in {"cancelled", "sent", "reloaded"} /\ cl[c] = "synth"
+  /\ LATE /\ pw = << >> /\ phase \in {"cancelled", "sent", "reloaded"} /\ cl[c] = "synth" /\ c \notin rd
   /\ IF LATEPOST THEN TRUE ELSE nc = 0
   /\ LET outrun  == LATEKEEP /\ txt
          track   == ENC # "none" /\ outrun
@@ -233,7 +244,7 @@ Late(c) ==
                /\ UNCHANGED kfDrop
   /\ UNCHANGED <<grp, term, waitingC, dur, txt, dtxt, phase, pw, didCancel, act,
                  sent, omitted, sends, resumed, gap, unav, nock, nc, lpReal, lpm, lpAll, lr, lrr, reg, wire,
-                 dupr, encDrop, ev, cstag>>
+                 dupr, encDrop, ev, cstag, rd, rdup>>
 
 \* I: a second real result for an id whose first result is real (true provider duplicate)
 RealDup(c) ==
@@ -249,7 +260,7 @@ RealDup(c) ==
                /\ dupr' = dupr \cup {c}
   /\ UNCHANGED <<cl, echo, dconv, grp, term, waitingC, dur, txt, dtxt, phase, pw, didCancel, act,
                  sent, omitted, sends, resumed, gap, unav, stp, dstp, nock, nc, lpReal, lpm, lpAll,
-                 lr, lrr, reg, wire, dupc, kfDrop, encDrop, ev, cstag>>
+                 lr, lrr, reg, wire, dupc, kfDrop, encDrop, ev, cstag, rd, rdup>>
 
 \* I (b'): the integrity pass before every request build drops out-of-run duplicates,
 \* keeping the first result (and its stamp); persisted by replace_history (mutations.rs:131-135)
@@ -261,7 +272,7 @@ Clean ==
   /\ dup' = "no" /\ dupc' = {} /\ dupr' = {}
   /\ UNCHANGED <<echo, grp, term, waitingC, dur, txt, dtxt, phase, pw, didCancel, act,
                  sent, omitted, sends, resumed, gap, unav, stp, dstp, nock, nc, lpReal, lpm, lpAll,
-                 lr, lrr, reg, wire, encDrop, ev, cstag>>
+                 lr, lrr, reg, wire, encDrop, ev, cstag, rd, rdup>>
 
 \* process death at any point, then reload from the store
 CrashA ==
@@ -306,7 +317,7 @@ CrashA ==
   /\ phase' = "reloaded" /\ resumed' = TRUE /\ act' = "none"
   /\ nock' = FALSE /\ nc' = nc + 1
   /\ ev' = FALSE
-  /\ UNCHANGED <<echo, dconv, dtxt, sent, omitted, sends, dstp, lr, lrr, reg, dup, wire, dupc, dupr, kfDrop, encDrop, cstag>>
+  /\ UNCHANGED <<echo, dconv, dtxt, sent, omitted, sends, dstp, lr, lrr, reg, dup, wire, dupc, dupr, kfDrop, encDrop, cstag, rd, rdup>>
 
 \* the queued load pass (apply_native_load_cancels, mutations.rs:814-851) over ids with
 \* repaired-now subset rp; base/cur = in-memory stamps/results; u0 = native.unavailable
@@ -358,7 +369,7 @@ CrashS ==
   /\ phase' = "reloaded" /\ resumed' = TRUE /\ act' = "none"
   /\ nock' = FALSE /\ nc' = nc + 1
   /\ ev' = FALSE
-  /\ UNCHANGED <<echo, dconv, dtxt, sent, omitted, sends, dstp, dup, wire, dupc, dupr, kfDrop, encDrop, cstag>>
+  /\ UNCHANGED <<echo, dconv, dtxt, sent, omitted, sends, dstp, dup, wire, dupc, dupr, kfDrop, encDrop, cstag, rd, rdup>>
 
 \* G': the Selected owner registration (mod.rs:1039-1114): refused before the pass, or
 \* accepted and the pass runs over the kept ids
@@ -374,7 +385,7 @@ Register ==
         /\ ev' \in (IF COMPGATE THEN BOOLEAN ELSE {FALSE})
         /\ UNCHANGED <<act, sent, sends, phase>>
   /\ UNCHANGED <<cl, echo, dconv, txt, dtxt, didCancel, omitted, resumed, gap, dstp, nock, nc, dup, wire,
-                 dupc, dupr, kfDrop, encDrop, cstag>>
+                 dupc, dupr, kfDrop, encDrop, cstag, rd, rdup>>
 
 Answered == {c \in Clients : cl[c] # "wait"}
 LooksSynth(c) == cl[c] = "synth" \/ (cl[c] = "real" /\ echo[c])   \* text match only
@@ -405,7 +416,8 @@ Send ==
   /\ (NewCode /\ DEDUP \in {"bp", "a_bp"}) => (dupc \cup dupr) = {}   \* I: b' runs first (Clean)
   /\ act' = IF unav THEN "unav" ELSE IF nock THEN "plain" ELSE Decide
   \* H: what the encoder ships for the duplicate id on this request
-  /\ wire' = IF dup = "no" \/ act' \in {"err", "unav"} THEN "none"
+  /\ wire' = IF rd # {} /\ ENC # "none" /\ act' \notin {"err", "unav"} THEN "orphan_400"
+             ELSE IF dup = "no" \/ act' \in {"err", "unav"} THEN "none"
              ELSE CASE ENC = "messages" /\ dup = "same" -> "dup_400"     \* both blocks in one user msg (set-based adjacency keeps both)
                     [] ENC = "messages" /\ dup = "asst" -> IF dupc # {} \/ ~DUPREAL THEN "loss" ELSE "none"      \* real stripped as non-adjacent (:222-271), synthetic kept
                     [] ENC = "rcg"                      -> "dup_ok"      \* both outputs shipped; provider reaction not probed
@@ -419,7 +431,7 @@ Send ==
   /\ phase' = "sent" /\ sends' = sends + 1
   /\ UNCHANGED <<cl, echo, dconv, grp, term, waitingC, dur, txt, dtxt, pw, didCancel,
                  resumed, gap, unav, stp, dstp, nock, nc, lpReal, lpm, lpAll, lr, lrr, reg, dup,
-                 dupc, dupr, kfDrop, ev, cstag>>
+                 dupc, dupr, kfDrop, ev, cstag, rd, rdup>>
   /\ encDrop' = (encDrop \/ wire' = "loss")
 
 \* a later full-history write of the in-memory conversation (stamps ride along)
@@ -429,7 +441,7 @@ FullWrite ==
      /\ (dconv # cl \/ dstp # nd)
      /\ dconv' = cl /\ dstp' = nd
   /\ UNCHANGED <<cl, echo, grp, term, waitingC, dur, txt, dtxt, phase, pw, didCancel, act,
-                 sent, omitted, sends, resumed, gap, unav, stp, nock, nc, lpReal, lpm, lpAll, lr, lrr, reg, dup, wire, dupc, dupr, kfDrop, encDrop, ev, cstag>>
+                 sent, omitted, sends, resumed, gap, unav, stp, nock, nc, lpReal, lpm, lpAll, lr, lrr, reg, dup, wire, dupc, dupr, kfDrop, encDrop, ev, cstag, rd, rdup>>
 
 \* add30 B: Selected manual compact refuses while unretained (compaction.rs:802-813).
 \* Other full-history writes (FullWrite: integrity, prune, Inactive compact) are unchanged.
@@ -438,7 +450,7 @@ CompactRefuse ==
   /\ cstag' = TRUE
   /\ UNCHANGED <<cl, echo, dconv, grp, term, waitingC, dur, txt, dtxt, phase, pw, didCancel, act,
                  sent, omitted, sends, resumed, gap, unav, stp, dstp, nock, nc, lpReal, lpm, lpAll,
-                 lr, lrr, reg, dup, wire, dupc, dupr, kfDrop, encDrop, ev>>
+                 lr, lrr, reg, dup, wire, dupc, dupr, kfDrop, encDrop, ev, rd, rdup>>
 
 \* pending evidence is admitted / the lease is retained (unretained becomes false)
 Retain ==
@@ -446,9 +458,33 @@ Retain ==
   /\ ev' = FALSE
   /\ UNCHANGED <<cl, echo, dconv, grp, term, waitingC, dur, txt, dtxt, phase, pw, didCancel, act,
                  sent, omitted, sends, resumed, gap, unav, stp, dstp, nock, nc, lpReal, lpm, lpAll,
-                 lr, lrr, reg, dup, wire, dupc, dupr, kfDrop, encDrop, cstag>>
+                 lr, lrr, reg, dup, wire, dupc, dupr, kfDrop, encDrop, cstag, rd, rdup>>
 
-Next == \/ \E c \in Clients : Complete(c) \/ Late(c) \/ RealDup(c)
+
+\* K: a later assistant re-declares an already-answered id (add34, c23/c24 @29a8ab69).
+\* The new declaration is unanswered; tool_call_has_result returns FALSE (walk hits the
+\* new assistant). Persisted immediately (push_assistant_response).
+Redeclare(c) ==
+  /\ REDECL /\ pw = << >> /\ phase \in {"cancelled", "sent", "reloaded"}
+  /\ cl[c] # "wait" /\ c \notin rd /\ txt
+  /\ rd' = rd \cup {c}
+  /\ UNCHANGED <<cl, echo, dconv, grp, term, waitingC, dur, txt, dtxt, phase, pw, didCancel, act,
+                 sent, omitted, sends, resumed, gap, unav, stp, dstp, nock, nc, lpReal, lpm, lpAll,
+                 lr, lrr, reg, dup, wire, dupc, dupr, kfDrop, encDrop, ev, cstag, rdup>>
+
+\* c23 / c24: the first result for the new declaration is accepted, even under (a).
+\* If it is a late result for the *old* call, it is still kept as the new call's answer (c24).
+\* The earlier result stays in history (rdup); cl becomes the latest result.
+LateRedecl(c) ==
+  /\ REDECL /\ LATE /\ c \in rd /\ pw = << >> /\ phase \in {"cancelled", "sent", "reloaded"}
+  /\ cl' = [cl EXCEPT ![c] = "real"] /\ dconv' = [dconv EXCEPT ![c] = "real"]
+  /\ \E e \in EchoSet : echo' = [echo EXCEPT ![c] = e]
+  /\ rd' = rd \ {c} /\ rdup' = rdup \cup {c}
+  /\ UNCHANGED <<grp, term, waitingC, dur, txt, dtxt, phase, pw, didCancel, act,
+                 sent, omitted, sends, resumed, gap, unav, stp, dstp, nock, nc, lpReal, lpm, lpAll,
+                 lr, lrr, reg, dup, wire, dupc, dupr, kfDrop, encDrop, ev, cstag>>
+
+Next == \/ \E c \in Clients : Complete(c) \/ Late(c) \/ RealDup(c) \/ Redeclare(c) \/ LateRedecl(c)
         \/ Clean
         \/ Cancel \/ Write \/ Send \/ CrashA \/ CrashS \/ Register \/ FullWrite
         \/ CompactRefuse \/ Retain
@@ -508,6 +544,8 @@ NoSilentRealLoss   == wire # "loss"
 NoDupResultShipped == wire \notin {"dup_ok", "dup_400"}
 W_NoDupHist        == dup = "no"
 W_NoCompactRefuse  == ~cstag
+W_NoRedeclGap       == rd = {}
+W_NoRedeclDup       == rdup = {}
 \* ---- I (add33 keep-first) -----------------------------------------------------
 \* a real result is only ever dropped by keep-first for an id that already had a result
 NoSilentRealLossKF        == ~encDrop

@@ -18,7 +18,7 @@ safety = ["NoSynthReplay", "NoContAfterOmit", "NoRealAbandoned", "NoRealDropped"
           "CancelNotStuck", "MixedNotStuck", "ReloadNotStuck", "NormalNotRefused", "MarkerConsistent"]
 wits = ["W_NoOmit", "W_NoCont", "W_NoMixed", "W_NoLate", "W_NoReloadSend", "W_NoGap"]
 B = lambda b: "TRUE" if b else "FALSE"
-NEUTRAL = '  LQUEUE = FALSE\n  LUNAV = FALSE\n  REGSTAMP = "queued"\n  LATEKEEP = FALSE\n  REGSPLIT = FALSE\n  REGREFUSE = FALSE\n  ENC = "none"\n  SHAPE = "same"\n  DEDUP = "none"\n  LEGACY = FALSE\n  DUPREAL = FALSE\n  COMPGATE = FALSE\n'
+NEUTRAL = '  LQUEUE = FALSE\n  LUNAV = FALSE\n  REGSTAMP = "queued"\n  LATEKEEP = FALSE\n  REGSPLIT = FALSE\n  REGREFUSE = FALSE\n  ENC = "none"\n  SHAPE = "same"\n  DEDUP = "none"\n  LEGACY = FALSE\n  DUPREAL = FALSE\n  COMPGATE = FALSE\n  REDECL = FALSE\n'
 os.makedirs("cfg", exist_ok=True); n = 0
 for env, (fl, order, lp, cr, ec, la, nt) in envs.items():
   for opt in opts:
@@ -74,14 +74,14 @@ for mut in ["keepstamp", "textstamp"]:
       fcfg(f"AC_Fmut_{mut}_sel_{br}", "marked", "always", 0, 0, 0, br, mut, inv); n += 1
 # F': PR #25 @0afcd5ce impl-faithful (add31 landed): marked, stamp gated sel||switch at cancel,
 # switch-only at load, full-history writes on, crash x2
-def bcfg(name, ia, sw, kf, br, lf, cd, inv, ls="switch", lq=0, lu=0, rs="queued", lk=0, rg=0, enc="none", shape="same", dd="none", lg=0, dr=0, late=1, cg=0):
+def bcfg(name, ia, sw, kf, br, lf, cd, inv, ls="switch", lq=0, lu=0, rs="queued", lk=0, rg=0, enc="none", shape="same", dd="none", lg=0, dr=0, late=1, cg=0, rd=0):
   with open(f"cfg/{name}__{inv}.cfg", "w") as f:
     f.write(f'CONSTANTS\n  OPTION = "opt3"\n  FLIP = TRUE\n  ORDER = "k"\n  LOADPASS = "marked"\n'
             f'  CRASH = TRUE\n  ECHO = TRUE\n  LATE = {B(late)}\n  NOTEXT = TRUE\n  MaxSends = 2\n'
             f'  INACT = {B(ia)}\n  SWITCHW = {B(sw)}\n  KFAIL = {B(kf)}\n'
             f'  BR = "{br}"\n  STAMP = "gated"\n  MUT = "none"\n  MAXCRASH = 2\n  LATEPOST = FALSE\n'
             f'  LOADSTAMP = "{ls}"\n  LFAIL = {B(lf)}\n  FULLW = TRUE\n  COMPACTDROP = {B(cd)}\n'
-            f'  LQUEUE = {B(lq)}\n  LUNAV = {B(lu)}\n  REGSTAMP = "{rs}"\n  LATEKEEP = {B(lk)}\n  REGSPLIT = {B(rg)}\n  REGREFUSE = {B(rg)}\n  ENC = "{enc}"\n  SHAPE = "{shape}"\n  DEDUP = "{dd}"\n  LEGACY = {B(lg)}\n  DUPREAL = {B(dr)}\n  COMPGATE = {B(cg)}\n'
+            f'  LQUEUE = {B(lq)}\n  LUNAV = {B(lu)}\n  REGSTAMP = "{rs}"\n  LATEKEEP = {B(lk)}\n  REGSPLIT = {B(rg)}\n  REGREFUSE = {B(rg)}\n  ENC = "{enc}"\n  SHAPE = "{shape}"\n  DEDUP = "{dd}"\n  LEGACY = {B(lg)}\n  DUPREAL = {B(dr)}\n  COMPGATE = {B(cg)}\n  REDECL = {B(rd)}\n'
             f'SPECIFICATION Spec\nINVARIANT TypeOK\nINVARIANT {inv}\n')
 brows = [(f"{e}_{br}", ia, sw, 0, br, 0) for e, (ia, sw, _) in fenvs.items() for br in ["ok", "U", "N", "B", "D"]]
 brows += [("kfail_ok", 0, 0, 1, "ok", 0)]
@@ -183,4 +183,21 @@ for dd in ["none", "a_bp"]:
     for enc in ["messages", "rcg", "native"]:
       for inv in jinv_h:
         bcfg(f"AC_pr25j_{dd}_h_{shape}_{enc}", 0, 1, 0, "ok", 0, 0, inv, "any", lq=1, lk=1, rg=1, enc=enc, shape=shape, dd=dd, cg=1); n += 1
+
+# K @29a8ab69 (PR #26 head, ff 570d438f; still off c5cb35a7, #25 not merged).
+# a+b' (DEDUP=a_bp) + REDECL {off,on}, on the 482405ff env (SWITCHW=true, LOADSTAMP=any, COMPGATE=true).
+# bcfg already takes sw, ls, cg, rd, stamp knobs: parameterized for a quick re-run when #25 is
+# merged into #26 and c15/c17 stamp legs land.
+kinv_env = fsafety + ["No400FromDup", "NoSilentRealLoss", "NoDupResultShipped", "LegacyHealed"]
+kinv_h = jinv_h
+krows = [("sel_ok",0,0,"ok",0,0), ("sel_lunav",0,0,"ok",0,1), ("inact_nw_ok",1,0,"ok",0,0), ("sel_D",0,0,"D",0,0)]
+for rd in [0, 1]:
+  tag = "on" if rd else "off"
+  for name, ia, kf, br, lf, lu in krows:
+    for inv in kinv_env + (["W_NoRedeclGap", "W_NoRedeclDup"] if rd else []):
+      bcfg(f"AC_K_{tag}_{name}", ia, 1, kf, br, lf, 0, inv, "any", lq=1, lu=lu, lk=1, rg=1, dd="a_bp", cg=1, rd=rd); n += 1
+  for shape in ["same", "asst"]:
+    for enc in ["messages", "rcg", "native"]:
+      for inv in kinv_h + (["W_NoRedeclGap", "W_NoRedeclDup"] if rd else []):
+        bcfg(f"AC_K_{tag}_h_{shape}_{enc}", 0, 1, 0, "ok", 0, 0, inv, "any", lq=1, lk=1, rg=1, enc=enc, shape=shape, dd="a_bp", cg=1, rd=rd); n += 1
 print(n)
