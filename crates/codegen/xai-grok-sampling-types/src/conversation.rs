@@ -5625,6 +5625,85 @@ mod tests {
         assert_eq!(conv.len(), 2);
     }
 
+    // ====================================================================
+    // R3 late-result dedup (apex add33 b′): keep-first for out-of-run results
+    // ====================================================================
+
+    fn r3_results_for<'a>(conv: &'a [ConversationItem], id: &str) -> Vec<&'a str> {
+        conv.iter()
+            .filter_map(|item| match item {
+                ConversationItem::ToolResult(tr) if tr.tool_call_id == id => {
+                    Some(tr.content.as_ref())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn r3_bprime_same_shape_out_of_run_dup_keeps_first() {
+        // [asst c1, syn, user, real c1]: the late real result sits after the prompt.
+        let mut conv = vec![
+            assistant_with_calls(&[("c1", "run_terminal_cmd")]),
+            ConversationItem::tool_result_error("c1", "cancelled synthetic"),
+            ConversationItem::user("next prompt"),
+            ConversationItem::tool_result("c1", "late real output"),
+        ];
+        assert_eq!(dedup_duplicate_tool_results(&mut conv), 1);
+        assert_eq!(r3_results_for(&conv, "c1"), vec!["cancelled synthetic"]);
+        assert_eq!(conv.len(), 3);
+        assert_eq!(dedup_duplicate_tool_results(&mut conv), 0, "idempotent");
+    }
+
+    #[test]
+    fn r3_bprime_asst_shape_out_of_run_dup_keeps_first() {
+        // [asst c1, syn, user, asst, real c1]: the late real result lands in another
+        // assistant's run, which does not declare c1.
+        let mut conv = vec![
+            assistant_with_calls(&[("c1", "run_terminal_cmd")]),
+            ConversationItem::tool_result_error("c1", "cancelled synthetic"),
+            ConversationItem::user("next prompt"),
+            assistant_with_calls(&[("c2", "grep")]),
+            ConversationItem::tool_result("c1", "late real output"),
+            ConversationItem::tool_result("c2", "found"),
+        ];
+        assert_eq!(dedup_duplicate_tool_results(&mut conv), 1);
+        assert_eq!(r3_results_for(&conv, "c1"), vec!["cancelled synthetic"]);
+        assert_eq!(r3_results_for(&conv, "c2"), vec!["found"]);
+    }
+
+    #[test]
+    fn r3_c22_lone_non_adjacent_result_without_sibling_is_kept() {
+        // A non-adjacent result with no earlier result for its id is not a duplicate:
+        // b′ must leave it alone (that is strip_displaced_tool_results' job, not dedup's).
+        let mut conv = vec![
+            assistant_with_calls(&[("c1", "run_terminal_cmd")]),
+            ConversationItem::user("next prompt"),
+            ConversationItem::tool_result("c1", "only result"),
+        ];
+        assert_eq!(dedup_duplicate_tool_results(&mut conv), 0);
+        assert_eq!(conv.len(), 3);
+        assert_eq!(r3_results_for(&conv, "c1"), vec!["only result"]);
+    }
+
+    #[test]
+    fn r3_bprime_redeclared_id_starts_a_new_answer() {
+        // A later assistant that declares the same id again is a new call: its own
+        // in-run result is not a duplicate of the older call's result.
+        let mut conv = vec![
+            assistant_with_calls(&[("c1", "read_file")]),
+            ConversationItem::tool_result("c1", "first call"),
+            ConversationItem::user("again"),
+            assistant_with_calls(&[("c1", "read_file")]),
+            ConversationItem::tool_result("c1", "second call"),
+        ];
+        assert_eq!(dedup_duplicate_tool_results(&mut conv), 0);
+        assert_eq!(
+            r3_results_for(&conv, "c1"),
+            vec!["first call", "second call"]
+        );
+    }
+
     // ========== strip_images tests ==========
 
     #[test]
