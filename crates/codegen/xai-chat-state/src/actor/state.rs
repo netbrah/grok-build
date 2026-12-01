@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use xai_grok_sampling_types::{
     ConversationItem, DanglingToolCallReason, SamplingConfig, TokenUsage, ToolSpec,
-    dedup_duplicate_tool_results, repair_dangling_tool_calls,
+    dedup_duplicate_tool_results,
 };
 
 use crate::types::Credentials;
@@ -227,8 +227,17 @@ impl ChatState {
                 "Removed duplicate tool results in initial conversation"
             );
         }
-        let repaired =
-            repair_dangling_tool_calls(&mut conversation, DanglingToolCallReason::UserCancelled);
+        let mut load_repaired = Vec::new();
+        let repaired = xai_grok_sampling_types::repair_dangling_tool_calls_with(
+            &mut conversation,
+            |id, name| {
+                load_repaired.push(id.to_string());
+                xai_grok_sampling_types::synthetic_dangling_result_text(
+                    name,
+                    DanglingToolCallReason::UserCancelled,
+                )
+            },
+        );
         if repaired > 0 {
             tracing::info!(
                 repaired_count = repaired,
@@ -240,7 +249,10 @@ impl ChatState {
 
         Self {
             conversation,
-            native: crate::persistence::native::NativeActorState::default(),
+            native: crate::persistence::native::NativeActorState {
+                load_repaired,
+                ..Default::default()
+            },
             sampling_config,
             prompt_index: 0,
             prompt_texts: Vec::new(),

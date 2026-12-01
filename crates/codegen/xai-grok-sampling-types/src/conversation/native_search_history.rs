@@ -856,6 +856,53 @@ fn native_continuation_member(
         && (result.status, result.stream_complete) == (NativeResponseStatus::Accepted, true)
 }
 
+/// kp-port-b (add30 A(a)): a `Results` tail may cross an abandoned, terminal
+/// group only when every `tool_result` answers a client call that the ledger
+/// already closed (`Unavailable`) for the same response and producing binding,
+/// and every other part is text. Reads only the ledger, never result text.
+pub fn native_cancelled_results_tail(
+    response: u64,
+    producing_binding: &str,
+    ledger: &NativeLedger,
+    next: &NativeNextInput,
+) -> bool {
+    let NativeNextInput::Results {
+        messages,
+        client_outputs,
+    } = next
+    else {
+        return false;
+    };
+    if !client_outputs.is_empty() || messages.len() != 1 {
+        return false;
+    }
+    let Some(parts) = messages[0].get("content").and_then(Value::as_array) else {
+        return false;
+    };
+    let mut results = 0usize;
+    for part in parts {
+        match part.get("type").and_then(Value::as_str) {
+            Some("tool_result") => {
+                let Some(id) = part.get("tool_use_id").and_then(Value::as_str) else {
+                    return false;
+                };
+                if !ledger.lifecycle.waiting_clients.iter().any(|client| {
+                    client.client_id == id
+                        && client.source.response == response
+                        && client.source.producing_binding == producing_binding
+                        && client.delivery == "Unavailable"
+                }) {
+                    return false;
+                }
+                results += 1;
+            }
+            Some("text") => {}
+            _ => return false,
+        }
+    }
+    results > 0
+}
+
 pub(super) fn native_pending_action(
     group: &NativeValidatedGroup,
     source: &NativeSource,
@@ -875,7 +922,15 @@ pub(super) fn native_pending_action(
         .contains_key(&format!("{}:{}", response.request, response.attempt));
     let abandoned = group.state == NativeGroupState::AbandonedPending || terminal;
     if abandoned {
-        return if matches!(context.next, NativeNextInput::Fresh) && terminal {
+        return if terminal
+            && (matches!(context.next, NativeNextInput::Fresh)
+                || native_cancelled_results_tail(
+                    call.0.response,
+                    &call.0.producing_binding,
+                    ledger,
+                    &context.next,
+                ))
+        {
             Ok((NativeHistoryAction::OmitSendOnly, Vec::new()))
         } else {
             Err(NativeUnavailable::Incomplete)

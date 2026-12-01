@@ -179,6 +179,8 @@ impl ChatStateActor {
                     Some(floor) => { self.state.native.install_generation = floor; self.state.native.binding_generation = floor; }
                     None => self.state.native.unavailable = Some(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Capacity),
                 }
+                // kp-port-b load pass; with no bound build yet this is Inactive.
+                self.apply_native_load_cancels(false);
             }
             Ok(Ok(Err(reason))) => self.state.native.unavailable = Some(reason),
             _ => self.state.native.unavailable = Some(NativeUnavailable::Indeterminate),
@@ -666,6 +668,22 @@ impl ChatStateActor {
         reason: DanglingToolCallReason,
         mut answers: HashMap<String, String>,
     ) {
+        // kp-port-b (add30 A(b), formal condition 1): the checkpoint transition is
+        // queued before the repaired history, on the same ordered persistence channel.
+        let dangling = xai_grok_sampling_types::dangling_tool_call_ids(&self.state.conversation);
+        if !dangling.is_empty() {
+            let resolution = match reason {
+                DanglingToolCallReason::UserCancelled => {
+                    crate::persistence::native::NativeCancelResolution::UserCancelled
+                }
+                DanglingToolCallReason::HarnessHalted { .. } => {
+                    crate::persistence::native::NativeCancelResolution::HarnessHalted
+                }
+            };
+            let selected = self.state.native.last_bound_requirement
+                == Some(xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected);
+            self.write_native_cancel(&dangling, resolution, selected);
+        }
         self.rewrite_history(HistoryRewrite::IntegrityRepair, |conversation| {
             let deduped = dedup_duplicate_tool_results(conversation);
             if deduped > 0 {
@@ -692,6 +710,98 @@ impl ChatStateActor {
                 leftover = answers.len(),
                 "answers for tool calls that already had a result were not written"
             );
+        }
+    }
+
+    /// The single øp switch (`NATIVE_CANCEL_TRANSITION_WRITES_IN_INACTIVE`), with a
+    /// unit-test override so both settings are exercised.
+    fn native_cancel_writes_in_inactive(&self) -> bool {
+        #[cfg(test)]
+        if let Some(value) = self.state.native.cancel_writes_in_inactive_override {
+            return value;
+        }
+        crate::persistence::native::NATIVE_CANCEL_TRANSITION_WRITES_IN_INACTIVE
+    }
+
+    /// Queue the kp-port-b cancel transition for `repaired` ids. Never fails the
+    /// caller: a refusal or a failed write sets `native.unavailable` (as the
+    /// append path does). `selected` is true for a Selected bound build or owner.
+    pub(super) fn write_native_cancel(
+        &mut self,
+        repaired: &[String],
+        resolution: crate::persistence::native::NativeCancelResolution,
+        selected: bool,
+    ) {
+        use crate::persistence::native::{NativeCancelAck, NativeWrite, digest};
+        if !(selected || self.native_cancel_writes_in_inactive())
+            || self.state.native.unavailable.is_some()
+        {
+            return;
+        }
+        let Some(previous) = self.state.native.checkpoint.clone() else {
+            return;
+        };
+        let candidate =
+            match previous.cancel_clients(repaired, resolution, &self.state.conversation) {
+                Ok(Some(candidate)) => std::sync::Arc::new(candidate),
+                Ok(None) => return,
+                Err(reason) => {
+                    self.state.native.unavailable = Some(reason);
+                    return;
+                }
+            };
+        let write = NativeWrite {
+            previous_generation: previous.record.generation,
+            transaction: format!(
+                "cancel:{}:{}",
+                resolution.as_str(),
+                candidate.record.generation
+            ),
+            checkpoint: candidate.clone(),
+        };
+        let receiver = if previous.compound_lineage {
+            self.persistence.persist_native_checkpoint_and_ack(
+                write,
+                crate::persistence::native::NativePendingProtection::default(),
+            )
+        } else {
+            self.persistence.persist_native_generation_and_ack(write)
+        };
+        self.state.native.cancel_ack = Some(NativeCancelAck {
+            receiver,
+            generation: candidate.record.generation,
+            digest: digest(&candidate.bytes),
+        });
+        self.state.native.checkpoint = Some(candidate);
+    }
+
+    /// Re-apply a cancel for the ids `ChatState::new` synthesized at load (the
+    /// `rep` pass, formal r3A). Never reads ids answered in the loaded history.
+    pub(super) fn apply_native_load_cancels(&mut self, selected: bool) {
+        if self.state.native.load_repaired.is_empty() {
+            return;
+        }
+        let repaired = self.state.native.load_repaired.clone();
+        self.write_native_cancel(
+            &repaired,
+            crate::persistence::native::NativeCancelResolution::UserCancelled,
+            selected,
+        );
+    }
+
+    /// Await a queued cancel-transition acknowledgement; a failed or mismatched
+    /// write fails native history closed and never fails the caller.
+    pub(super) async fn settle_native_cancel_ack(&mut self) {
+        use crate::persistence::native::NativeAppendAck;
+        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+        let Some(ack) = self.state.native.cancel_ack.take() else {
+            return;
+        };
+        match tokio::time::timeout(std::time::Duration::from_secs(5), ack.receiver).await {
+            Ok(Ok(Ok(NativeAppendAck::Applied { generation, digest })))
+                if generation == ack.generation && digest == ack.digest => {}
+            Ok(Ok(Err(reason))) => self.state.native.unavailable = Some(reason),
+            _ => self.state.native.unavailable = Some(NativeUnavailable::Indeterminate),
         }
     }
 

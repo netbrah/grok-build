@@ -3349,6 +3349,48 @@ pub fn has_dangling_tool_calls(conversation: &[ConversationItem]) -> bool {
     false
 }
 
+/// Ids [`repair_dangling_tool_calls`] would answer, in call order, without mutating.
+/// Same scan as [`has_dangling_tool_calls`]; lets a caller act on the ids before the repair is written.
+pub fn dangling_tool_call_ids(conversation: &[ConversationItem]) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut i = 0;
+    while i < conversation.len() {
+        if let Some(ConversationItem::Assistant(a)) = conversation.get(i)
+            && !a.tool_calls.is_empty()
+        {
+            let mut answered = std::collections::HashSet::new();
+            let mut j = i + 1;
+            while j < conversation.len() {
+                match conversation.get(j) {
+                    Some(ConversationItem::ToolResult(tr)) => {
+                        answered.insert(tr.tool_call_id.clone());
+                        j += 1;
+                    }
+                    Some(ConversationItem::Discovery { .. }) => j += 1,
+                    Some(
+                        ConversationItem::System(_)
+                        | ConversationItem::User(_)
+                        | ConversationItem::Assistant(_)
+                        | ConversationItem::BackendToolCall(_)
+                        | ConversationItem::Reasoning(_),
+                    )
+                    | None => break,
+                }
+            }
+            ids.extend(
+                a.tool_calls
+                    .iter()
+                    .filter(|tc| !answered.contains(tc.id.as_ref()))
+                    .map(|tc| tc.id.to_string()),
+            );
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    ids
+}
+
 pub fn synthetic_dangling_result_text(name: &str, reason: DanglingToolCallReason) -> String {
     // Exhaustive match (no `_ =>` guard) so adding a new variant is a compile-time error at every call site that renders these messages
     match reason {

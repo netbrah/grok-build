@@ -146,8 +146,29 @@ pub mod native {
         pub checkpoint: Arc<NativeCheckpoint>,
     }
 
+    /// kp-port-b cancel transition, øp HOLD (add30 A, øp item 1): whether a
+    /// user cancel or harness halt writes the LivePending -> AbandonedPending
+    /// checkpoint transition when the cancelled turn's bound build was Inactive.
+    /// `false` (conservative): only a Selected bound build, or a Selected owner
+    /// registration for the load pass, writes it. This is the single switch.
+    pub const NATIVE_CANCEL_TRANSITION_WRITES_IN_INACTIVE: bool = false;
+
+    /// Pending acknowledgement of a cancel-transition write (settled before the next command).
+    pub(crate) struct NativeCancelAck {
+        pub receiver: tokio::sync::oneshot::Receiver<Result<NativeAppendAck, NativeUnavailable>>,
+        pub generation: u64,
+        pub digest: String,
+    }
+
     #[derive(Default)]
     pub(crate) struct NativeActorState {
+        /// Requirement of the most recent bound build (read by the cancel transition gate).
+        pub last_bound_requirement: Option<NativeHistoryRequirement>,
+        /// Ids `ChatState::new` synthesized at load; the only ids the load-time cancel pass reads.
+        pub load_repaired: Vec<String>,
+        pub cancel_ack: Option<NativeCancelAck>,
+        #[cfg(test)]
+        pub cancel_writes_in_inactive_override: Option<bool>,
         pub lineage: Option<String>,
         pub checkpoint: Option<Arc<NativeCheckpoint>>,
         pub unavailable: Option<NativeUnavailable>,
@@ -2682,6 +2703,131 @@ pub mod native {
         }
     }
 
+    /// The Rejected-arm effects on one response, shared by `resolve_primary`'s
+    /// non-Committed arm, its validator, and the kp-port-b cancel transition
+    /// (add30 A(b)): its Waiting clients become Unavailable, its LivePending
+    /// groups AbandonedPending, its exchange Terminal, and a Cancelled marker
+    /// is inserted once.
+    fn abandon_response_effects(
+        lifecycle: &mut NativeLifecycle,
+        groups: &mut [NativeGroupRecord],
+        record: &NativePrimaryRecord,
+        response_occurrence: u64,
+    ) {
+        for waiting in &mut lifecycle.waiting_clients {
+            if waiting.source.response == record.occurrence
+                && waiting.source.producing_binding == record.request
+            {
+                waiting.delivery = "Unavailable".into();
+            }
+        }
+        for group in groups.iter_mut() {
+            if group
+                .members
+                .iter()
+                .any(|member| member.response == record.occurrence)
+                && group.state == "LivePending"
+            {
+                group.state = "AbandonedPending".into();
+                lifecycle
+                    .groups
+                    .insert(group.key.clone(), group.state.clone());
+            }
+        }
+        lifecycle
+            .exchanges
+            .insert(record.request.clone(), "Terminal".into());
+        lifecycle
+            .terminal
+            .entry(format!("{}:{}", record.request, record.attempt))
+            .or_insert(NativeTerminalMarker {
+                outcome: NativeUnavailable::Cancelled,
+                last_accepted_response: Some(response_occurrence),
+                observed_bytes: record.observed_bytes,
+                failed_block: None,
+            });
+    }
+
+    /// Why a Committed primary's client calls were answered synthetically.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum NativeCancelResolution {
+        UserCancelled,
+        HarnessHalted,
+    }
+
+    impl NativeCancelResolution {
+        pub fn as_str(self) -> &'static str {
+            match self {
+                Self::UserCancelled => "UserCancelled",
+                Self::HarnessHalted => "HarnessHalted",
+            }
+        }
+    }
+
+    /// One cancel transition record. `primary_records` skips it (no `primary_resolution`).
+    #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    struct NativeCancelRecord {
+        cancel_resolution: String,
+        request: String,
+        lease: u64,
+        attempt: u64,
+        clients: Vec<String>,
+    }
+
+    fn cancel_record(value: &serde_json::Value) -> Result<Option<NativeCancelRecord>, NativeUnavailable> {
+        if value.get("cancel_resolution").is_none() {
+            return Ok(None);
+        }
+        let record: NativeCancelRecord = serde_json::from_value(value.clone())
+            .map_err(|_| NativeUnavailable::InvalidReference)?;
+        if !matches!(record.cancel_resolution.as_str(), "UserCancelled" | "HarnessHalted")
+            || record.request.is_empty()
+            || record.clients.is_empty()
+        {
+            return Err(NativeUnavailable::InvalidReference);
+        }
+        Ok(Some(record))
+    }
+
+    /// The Committed primary a cancel may close: its response must still hold a
+    /// LivePending group and the given Waiting clients (add30 A(b)).
+    fn cancel_target<'a>(
+        records: &'a [(usize, NativePrimaryRecord)],
+        lifecycle: &NativeLifecycle,
+        groups: &[NativeGroupRecord],
+        request: &str,
+        lease: u64,
+        attempt: u64,
+    ) -> Option<(&'a NativePrimaryRecord, Vec<String>)> {
+        let (_, record) = records.iter().find(|(_, record)| {
+            record.request == request
+                && record.lease == lease
+                && record.attempt == attempt
+                && record.primary_resolution == "Committed"
+        })?;
+        if !groups.iter().any(|group| {
+            group.state == "LivePending"
+                && group
+                    .members
+                    .iter()
+                    .any(|member| member.response == record.occurrence)
+        }) {
+            return None;
+        }
+        let clients: Vec<String> = lifecycle
+            .waiting_clients
+            .iter()
+            .filter(|waiting| {
+                waiting.source.response == record.occurrence
+                    && waiting.source.producing_binding == record.request
+                    && waiting.delivery == "Waiting"
+            })
+            .map(|waiting| waiting.client_id.clone())
+            .collect();
+        (!clients.is_empty()).then_some((record, clients))
+    }
+
     fn primary_records(
         ledger: &NativeLedger,
     ) -> Result<Vec<(usize, NativePrimaryRecord)>, NativeUnavailable> {
@@ -2887,15 +3033,14 @@ pub mod native {
                 }
             }
             let Some((old, new)) = changed else {
-                return if self
+                if !self
                     .ledger
                     .accounting
                     .starts_with(&previous.ledger.accounting)
                 {
-                    Ok(())
-                } else {
-                    Err(NativeUnavailable::InvalidReference)
-                };
+                    return Err(NativeUnavailable::InvalidReference);
+                }
+                return self.cancel_extends(previous, &old_records);
             };
             if self.source != previous.source
                 || self.identity != previous.identity
@@ -2990,38 +3135,12 @@ pub mod native {
             let mut expected_lifecycle = previous.ledger.lifecycle.clone();
             let mut expected_groups = previous.ledger.groups.clone();
             if new.primary_resolution == "Rejected" {
-                for waiting in &mut expected_lifecycle.waiting_clients {
-                    if waiting.source.response == old.occurrence
-                        && waiting.source.producing_binding == old.request
-                    {
-                        waiting.delivery = "Unavailable".into();
-                    }
-                }
-                for group in &mut expected_groups {
-                    if group
-                        .members
-                        .iter()
-                        .any(|member| member.response == old.occurrence)
-                        && group.state == "LivePending"
-                    {
-                        group.state = "AbandonedPending".into();
-                        expected_lifecycle
-                            .groups
-                            .insert(group.key.clone(), group.state.clone());
-                    }
-                }
-                expected_lifecycle
-                    .exchanges
-                    .insert(old.request.clone(), "Terminal".into());
-                expected_lifecycle
-                    .terminal
-                    .entry(format!("{}:{}", old.request, old.attempt))
-                    .or_insert(NativeTerminalMarker {
-                        outcome: NativeUnavailable::Cancelled,
-                        last_accepted_response: Some(response.occurrence),
-                        observed_bytes: old.observed_bytes,
-                        failed_block: None,
-                    });
+                abandon_response_effects(
+                    &mut expected_lifecycle,
+                    &mut expected_groups,
+                    old,
+                    response.occurrence,
+                );
             }
             if self.ledger.lifecycle != expected_lifecycle || self.ledger.groups != expected_groups
             {
@@ -3088,41 +3207,12 @@ pub mod native {
                 }
                 next.record.history_boundary = history_boundary(items)?;
             } else {
-                for waiting in &mut next.ledger.lifecycle.waiting_clients {
-                    if waiting.source.response == original.occurrence
-                        && waiting.source.producing_binding == original.request
-                    {
-                        waiting.delivery = "Unavailable".into();
-                    }
-                }
-                for group in &mut next.ledger.groups {
-                    if group
-                        .members
-                        .iter()
-                        .any(|member| member.response == original.occurrence)
-                        && group.state == "LivePending"
-                    {
-                        group.state = "AbandonedPending".into();
-                        next.ledger
-                            .lifecycle
-                            .groups
-                            .insert(group.key.clone(), group.state.clone());
-                    }
-                }
-                next.ledger
-                    .lifecycle
-                    .exchanges
-                    .insert(original.request.clone(), "Terminal".into());
-                next.ledger
-                    .lifecycle
-                    .terminal
-                    .entry(format!("{}:{}", original.request, original.attempt))
-                    .or_insert(NativeTerminalMarker {
-                        outcome: NativeUnavailable::Cancelled,
-                        last_accepted_response: Some(response.occurrence),
-                        observed_bytes: original.observed_bytes,
-                        failed_block: None,
-                    });
+                abandon_response_effects(
+                    &mut next.ledger.lifecycle,
+                    &mut next.ledger.groups,
+                    &original,
+                    response.occurrence,
+                );
             }
             let mut resolved = original;
             resolved.primary_resolution = decision.as_str().into();
@@ -3159,6 +3249,171 @@ pub mod native {
             next.validate()?;
             next.matches_history(items)?;
             Ok(next)
+        }
+    }
+
+    impl NativeCheckpoint {
+        /// kp-port-b cancel transition (add30 A(b)): for each `repaired` id that is
+        /// a Waiting client of a Committed primary whose response still holds a
+        /// LivePending group, apply the Rejected-arm effects and append one cancel
+        /// record per response. `Ok(None)` when nothing qualifies (strict no-op).
+        pub fn cancel_clients(
+            &self,
+            repaired: &[String],
+            resolution: NativeCancelResolution,
+            items: &[ConversationItem],
+        ) -> Result<Option<Self>, NativeUnavailable> {
+            let records = primary_records(&self.ledger)?;
+            let mut targets: Vec<(NativePrimaryRecord, Vec<String>)> = Vec::new();
+            for waiting in &self.ledger.lifecycle.waiting_clients {
+                if waiting.delivery != "Waiting" || !repaired.contains(&waiting.client_id) {
+                    continue;
+                }
+                let Some((_, record)) = records.iter().find(|(_, record)| {
+                    record.occurrence == waiting.source.response
+                        && record.request == waiting.source.producing_binding
+                }) else {
+                    continue;
+                };
+                if targets.iter().any(|(target, _)| *target == *record) {
+                    continue;
+                }
+                if let Some((record, clients)) = cancel_target(
+                    &records,
+                    &self.ledger.lifecycle,
+                    &self.ledger.groups,
+                    &record.request,
+                    record.lease,
+                    record.attempt,
+                ) {
+                    targets.push((record.clone(), clients));
+                }
+            }
+            if targets.is_empty() {
+                return Ok(None);
+            }
+            self.validate()?;
+            self.matches_history(items)?;
+            let mut next = self.clone();
+            next.compound_proof = None;
+            next.authority_digest = None;
+            for (record, clients) in targets {
+                let response = self.validate_primary_record(&record)?;
+                abandon_response_effects(
+                    &mut next.ledger.lifecycle,
+                    &mut next.ledger.groups,
+                    &record,
+                    response.occurrence,
+                );
+                next.ledger.transitions.push(
+                    serde_json::to_value(NativeCancelRecord {
+                        cancel_resolution: resolution.as_str().into(),
+                        request: record.request.clone(),
+                        lease: record.lease,
+                        attempt: record.attempt,
+                        clients,
+                    })
+                    .map_err(|_| NativeUnavailable::Fidelity)?,
+                );
+            }
+            next.record.active = add_json(
+                &mut next.blobs,
+                &mut next.blob_kinds,
+                "active",
+                &next.active,
+                NATIVE_ACTIVE_BYTES,
+            )?;
+            next.ledger.active_digest = next.record.active.digest.clone();
+            next.record.ledger = add_blob(
+                &mut next.blobs,
+                &mut next.blob_kinds,
+                "ledger",
+                ledger_profile_encoding(&next.ledger, &next.identity, &next.messages_metadata)?,
+            )?;
+            next.record.previous_checkpoint = Some(add_raw_blob(
+                &mut next.blobs,
+                &mut next.blob_kinds,
+                "checkpoint",
+                &self.bytes,
+            )?);
+            next.record.generation = self
+                .record
+                .generation
+                .checked_add(1)
+                .ok_or(NativeUnavailable::Capacity)?;
+            next.record.high_water = next.record.generation;
+            next.bytes = encode_native(&next.record, NATIVE_CONTROL_BYTES)?.into();
+            next.seal_capacity()?;
+            next.validate()?;
+            next.matches_history(items)?;
+            Ok(Some(next))
+        }
+
+        /// The cancel validator arm (add30 A(b)), reached when no primary record
+        /// changed. A generation that edits lifecycle or groups without a new
+        /// source must carry cancel records whose effects it is exactly.
+        fn cancel_extends(
+            &self,
+            previous: &Self,
+            old_records: &[(usize, NativePrimaryRecord)],
+        ) -> Result<(), NativeUnavailable> {
+            let added = self
+                .ledger
+                .transitions
+                .get(previous.ledger.transitions.len()..)
+                .ok_or(NativeUnavailable::InvalidReference)?;
+            let mut cancels = Vec::new();
+            for value in added {
+                if let Some(record) = cancel_record(value)? {
+                    cancels.push(record);
+                }
+            }
+            let same_source = self.source == previous.source
+                && self.ledger.observations == previous.ledger.observations
+                && self.ledger.usage == previous.ledger.usage;
+            if cancels.is_empty() {
+                return if same_source
+                    && (self.ledger.lifecycle != previous.ledger.lifecycle
+                        || self.ledger.groups != previous.ledger.groups)
+                {
+                    Err(NativeUnavailable::InvalidReference)
+                } else {
+                    Ok(())
+                };
+            }
+            if cancels.len() != added.len()
+                || !same_source
+                || self.identity != previous.identity
+                || self.record.source != previous.record.source
+                || self.ledger.accounting != previous.ledger.accounting
+                || self.active.view_links != previous.active.view_links
+                || self.active.dispositions != previous.active.dispositions
+                || self.active.loaded_invalidations != previous.active.loaded_invalidations
+            {
+                return Err(NativeUnavailable::InvalidReference);
+            }
+            let mut lifecycle = previous.ledger.lifecycle.clone();
+            let mut groups = previous.ledger.groups.clone();
+            for cancel in &cancels {
+                let (record, clients) = cancel_target(
+                    old_records,
+                    &lifecycle,
+                    &groups,
+                    &cancel.request,
+                    cancel.lease,
+                    cancel.attempt,
+                )
+                .ok_or(NativeUnavailable::InvalidReference)?;
+                if clients != cancel.clients {
+                    return Err(NativeUnavailable::InvalidReference);
+                }
+                let response = previous.validate_primary_record(record)?;
+                abandon_response_effects(&mut lifecycle, &mut groups, record, response.occurrence);
+            }
+            if self.ledger.lifecycle != lifecycle || self.ledger.groups != groups {
+                return Err(NativeUnavailable::InvalidReference);
+            }
+            Ok(())
         }
     }
 
