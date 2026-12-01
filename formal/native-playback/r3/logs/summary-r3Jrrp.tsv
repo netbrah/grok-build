@@ -1,0 +1,4 @@
+AC_r1r2d_a_bp_sel_ok__RealResultReachesProvider	V	572	318	6	trace=6	fin=1
+AC_r1r2d_a_bp_inact_nw_ok__RealResultReachesProvider	V	584	318	6	trace=6	fin=1
+AC_r1r2d_a_bp_sel_D__RealResultReachesProvider	V	1052	518	6	trace=6	fin=1
+AC_r1r2d_a_bp_kfail_ok__RealResultReachesProvider	V	642	358	6	trace=6	fin=1

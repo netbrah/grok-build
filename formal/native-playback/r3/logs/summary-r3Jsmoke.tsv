@@ -1,0 +1,10 @@
+AC_r1r2d_none_inact_nw_ok__NoSynthReplay	P	3795	2073	13	trace=0	fin=1
+AC_r1r2d_none_sel_ok__NoSynthReplay	P	3783	2073	13	trace=0	fin=1
+AC_r1r2d_none_sel_ok__NoRewriteAfterSend	V	1087	543	7	trace=7	fin=1
+AC_r1r2d_none_h_same_messages__No400FromDup	V	1095	551	7	trace=7	fin=1
+AC_r1r2d_a_bp_h_same_messages__No400FromDup	P	2825	1501	13	trace=0	fin=1
+AC_r1r2d_a_bp_h_same_messages__RealResultReachesProvider	V	572	318	6	trace=6	fin=1
+AC_r1r2d_a_bp_sel_ok__NoRewriteAfterSend	P	2837	1501	13	trace=0	fin=1
+AC_r1r2d_a_bp_inact_nw_ok__NoSynthReplay	P	2849	1501	13	trace=0	fin=1
+AC_pr25c_sel_ok__NoSynthReplay	V	910	601	6	trace=6	fin=1
+AC_pr25c_inact_nw_ok__NoSynthReplay	V	424	284	5	trace=5	fin=1
