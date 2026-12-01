@@ -13756,11 +13756,31 @@ fn kpb_assert_healed(actor: &ChatStateActor, disk: &KpbDisk, leg: &str) {
     );
 }
 
+/// NoRealDropped (HL n4): the synthetic result still goes out as an ordinary
+/// `tool_result` for the cancelled call, so a body cannot pass the
+/// no-continuation check by dropping everything.
+fn kpb_assert_synthetic_result_sent(actor: &ChatStateActor, leg: &str) {
+    let (_, body) = kpb_plan(actor);
+    let messages: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+    let result = messages
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .flat_map(|message| message["content"].as_array().cloned().unwrap_or_default())
+        .find(|part| part["type"] == "tool_result" && part["tool_use_id"] == "c1")
+        .unwrap_or_else(|| panic!("{leg}: the synthetic tool_result goes out: {body}"));
+    assert!(
+        result.to_string().contains("was not executed"),
+        "{leg}: it carries the synthesized text: {result}"
+    );
+    assert!(!body.contains("repair"), "{leg}: no stamp on the wire: {body}");
+}
+
 /// c9 (add31): failed k + reload, no prompt (harness-halt cancel).
 #[tokio::test]
 async fn kp_port_b_c9_failed_cancel_write_reload_without_prompt_is_omit_send_only() {
     let (actor, disk) = kpb_fault_and_reload(KpbCancelRoute::HarnessHalt, KpbFault::DiskWrite).await;
     kpb_assert_healed(&actor, &disk, "c9");
+    kpb_assert_synthetic_result_sent(&actor, "c9");
 }
 
 /// c10 (add31): c9 with a prompt.
@@ -13768,6 +13788,7 @@ async fn kp_port_b_c9_failed_cancel_write_reload_without_prompt_is_omit_send_onl
 async fn kp_port_b_c10_failed_cancel_write_reload_with_prompt_is_omit_send_only() {
     let (actor, disk) = kpb_fault_and_reload(KpbCancelRoute::Prompt, KpbFault::DiskWrite).await;
     kpb_assert_healed(&actor, &disk, "c10");
+    kpb_assert_synthetic_result_sent(&actor, "c10");
 }
 
 /// c11 U leg (add31): native unavailable in process (no k queued at all).
