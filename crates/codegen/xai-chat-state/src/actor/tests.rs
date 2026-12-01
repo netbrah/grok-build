@@ -14011,6 +14011,98 @@ fn kpb_stamp_of(items: &[ConversationItem], id: &str) -> Option<Option<xai_grok_
     })
 }
 
+/// R2d (formal G @5f8a558; øp Q2, 2026-12-01 14:16 ET: "stamp load-repaired
+/// cancel results in every mode"). A crash leaves dangling calls; the reload
+/// repairs them in memory and its bootstrap cancel (k) does not land; a
+/// full-history write persists the repaired history before any Selected
+/// registration; a second crash. Nothing dangles on disk any more, so the ids
+/// can only come back from the durable stamp. The Selected register + send
+/// must heal: the group is abandoned and no ContinueOriginal re-sends the
+/// synthetic results.
+/// - leg "first prompt": the resume install (`spawn.rs` `replace_conversation`)
+///   puts the dangling history back, and the first prompt's integrity pass
+///   (`push_user_message` -> `ensure_conversation_integrity_answering` ->
+///   `rewrite_history(IntegrityRepair)` -> `replace_history`) writes it.
+/// - leg "prune": a `RetainedPrune` write persists the load-repaired history
+///   as `ChatState::new` left it (the load stamp, `state.rs`).
+#[tokio::test]
+async fn kp_port_b_r2d_full_history_write_before_registration_then_restart_heals() {
+    use std::sync::atomic::Ordering::SeqCst;
+    use xai_grok_sampling_types::ToolResultRepair;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let config = kpb_messages_config();
+    for leg in ["first prompt", "prune"] {
+        let (base, items, _) = kpb_live();
+        // 1. Crash with dangling calls: the disk holds the dangling history
+        //    and the pre-cancel checkpoint.
+        let disk = KpbDisk::with(&base);
+        *disk.history.lock().unwrap() = items.clone();
+        // 2. Reload; whatever k the bootstrap queues fails on disk.
+        disk.fail_native.store(true, SeqCst);
+        let mut actor = kpb_actor_with(items.clone(), &disk, config.clone()).await;
+        actor.settle_native_cancel_ack().await;
+        disk.fail_native.store(false, SeqCst);
+        assert!(
+            kpb_states(&disk.stored()).contains(&"LivePending".to_string()),
+            "{leg}: the disk checkpoint is still pre-cancel after the reload"
+        );
+        // 3. A full-history write before any Selected registration.
+        if leg == "first prompt" {
+            actor.replace_conversation(items.clone(), false);
+            disk.log.lock().unwrap().clear();
+            actor.push_user_message(ConversationItem::user("first prompt after resume"));
+        } else {
+            disk.log.lock().unwrap().clear();
+            actor.rewrite_history(super::mutations::HistoryRewrite::RetainedPrune, |_| 1);
+        }
+        actor.settle_native_cancel_ack().await;
+        assert!(
+            disk.log().contains(&"h"),
+            "{leg}: the full-history write lands: {:?}",
+            disk.log()
+        );
+        // 4. Crash again: nothing dangles on disk and nothing was cancelled.
+        let on_disk = disk.history.lock().unwrap().clone();
+        assert!(
+            xai_grok_sampling_types::dangling_tool_call_ids(&on_disk).is_empty(),
+            "{leg}: nothing dangles on disk"
+        );
+        assert!(
+            kpb_states(&disk.stored()).contains(&"LivePending".to_string()),
+            "{leg}: the disk checkpoint is still pre-cancel before the second restart"
+        );
+        let stamp = kpb_stamp_of(&on_disk, "c1");
+        let recovered = super::state::ChatState::new(on_disk.clone(), config.clone())
+            .native
+            .load_repaired;
+        // 5. Restart, register the Selected owner, send.
+        let mut reloaded = kpb_actor_with(on_disk, &disk, config.clone()).await;
+        let key = reloaded.state.native.issuer.registration_key();
+        let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let guard = reloaded
+            .register_native_history_owner(
+                key,
+                "mock".into(),
+                "owner-run".into(),
+                kpb_domain(&config),
+                NativeProjectionOwner::OwningPrimary,
+                active,
+            )
+            .await;
+        assert!(guard.is_ok(), "{leg}: registration: {:?}", guard.as_ref().err());
+        reloaded.settle_native_cancel_ack().await;
+        assert_eq!(reloaded.state.native.unavailable, None, "{leg}: native stays available");
+        kpb_assert_healed(&reloaded, &disk, leg);
+        kpb_assert_synthetic_result_sent(&reloaded, leg);
+        assert_eq!(
+            stamp,
+            Some(Some(ToolResultRepair::UserCancelled)),
+            "{leg}: the synthetic result was stamped on disk"
+        );
+        assert_eq!(recovered, vec!["c1".to_string()], "{leg}: the ids came back from the stamp");
+    }
+}
+
 /// add31 stamp scope (i): stamped only under the `write_native_cancel` gate
 /// (Selected bound build, or the switch); default Inactive stays unstamped.
 #[tokio::test]
