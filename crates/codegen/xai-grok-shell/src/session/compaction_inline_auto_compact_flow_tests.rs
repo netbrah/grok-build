@@ -960,6 +960,7 @@ async fn family_switch_responses_target_skips_compact_and_preserves_history() {
                     content: std::sync::Arc::<str>::from("file listing"),
                     images: Vec::new(),
                     is_error: false,
+                    repair: None,
                 }),
                 ConversationItem::assistant("done"),
             ]);
@@ -1296,6 +1297,7 @@ async fn family_switch_compacts_lossy_with_new_model() {
                     content: std::sync::Arc::<str>::from("file listing"),
                     images: Vec::new(),
                     is_error: false,
+                    repair: None,
                 }),
                 ConversationItem::assistant("done"),
             ]);
@@ -1477,6 +1479,7 @@ async fn e2e_auto_compact_413_steps_ladder_then_sticky_size_suppress() {
                     content: std::sync::Arc::<str>::from("file listing"),
                     images: Vec::new(),
                     is_error: false,
+                    repair: None,
                 }),
                 ConversationItem::assistant("hi"),
                 ConversationItem::user("compact me"),

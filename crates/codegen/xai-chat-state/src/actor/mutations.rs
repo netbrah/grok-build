@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use xai_grok_sampling_types::{
     ContentPart, ConversationItem, DanglingToolCallReason, dedup_duplicate_tool_results,
-    repair_dangling_tool_calls_with, synthetic_dangling_result_text,
+    repair_dangling_tool_calls_stamped, synthetic_dangling_result_text,
 };
 
 use super::ChatStateActor;
@@ -671,6 +671,11 @@ impl ChatStateActor {
         // kp-port-b (add30 A(b), formal condition 1): the checkpoint transition is
         // queued before the repaired history, on the same ordered persistence channel.
         let dangling = xai_grok_sampling_types::dangling_tool_call_ids(&self.state.conversation);
+        let selected = self.state.native.last_bound_requirement
+            == Some(xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected);
+        // add31 stamp scope (i): the same gate as `write_native_cancel`.
+        let stamp = (selected || self.native_cancel_writes_in_inactive())
+            .then(|| xai_grok_sampling_types::ToolResultRepair::from(reason));
         if !dangling.is_empty() {
             let resolution = match reason {
                 DanglingToolCallReason::UserCancelled => {
@@ -680,8 +685,6 @@ impl ChatStateActor {
                     crate::persistence::native::NativeCancelResolution::HarnessHalted
                 }
             };
-            let selected = self.state.native.last_bound_requirement
-                == Some(xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected);
             self.write_native_cancel(&dangling, resolution, selected);
         }
         self.rewrite_history(HistoryRewrite::IntegrityRepair, |conversation| {
@@ -692,10 +695,12 @@ impl ChatStateActor {
                     "Removed duplicate tool results in conversation"
                 );
             }
-            let repaired = repair_dangling_tool_calls_with(conversation, |id, name| {
-                answers
-                    .remove(id)
-                    .unwrap_or_else(|| synthetic_dangling_result_text(name, reason))
+            // add31: stamp only the synthesized fallback, never a supplied answer.
+            let repaired = repair_dangling_tool_calls_stamped(conversation, |id, name| {
+                match answers.remove(id) {
+                    Some(answer) => (answer, None),
+                    None => (synthetic_dangling_result_text(name, reason), stamp),
+                }
             });
             if repaired > 0 || deduped > 0 {
                 tracing::info!(

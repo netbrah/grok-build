@@ -137,6 +137,7 @@ fn flatten_truncates_long_fields() {
         content: long.into(),
         images: vec![],
         is_error: false,
+        repair: None,
     })];
     let out = flatten_transcript_for_classifier(&items, true);
     assert!(
