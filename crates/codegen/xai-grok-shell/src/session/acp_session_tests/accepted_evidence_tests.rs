@@ -573,6 +573,12 @@ struct RaDrive {
     f_messages: String,
     /// Serialized conversation after the next user item, including any repair.
     history: String,
+    /// Checkpoint group states after the next user item (the cancel point).
+    cancel_state: String,
+    /// Terminal marker outcomes after the next user item.
+    cancel_terminal: Vec<String>,
+    /// Waiting-client deliveries after the next user item.
+    cancel_waiting: Vec<String>,
 }
 
 async fn drive_ra(stop: &str, post: bool) -> RaDrive {
@@ -618,6 +624,35 @@ async fn drive_frames(frames: Vec<Value>, abandoned_id: String, post: bool) -> R
         .await;
     let history_items = session.actor.chat_state_handle.get_conversation().await;
     let history = serde_json::to_string(&history_items).unwrap();
+    let cancelled = session
+        .actor
+        .chat_state_handle
+        .read_native_history()
+        .await
+        .expect("cancel read")
+        .checkpoint
+        .expect("cancel checkpoint");
+    let cancel_state = cancelled
+        .ledger
+        .groups
+        .iter()
+        .map(|group| group.state.clone())
+        .collect::<Vec<_>>()
+        .join(",");
+    let cancel_terminal = cancelled
+        .ledger
+        .lifecycle
+        .terminal
+        .values()
+        .map(|marker| format!("{:?}", marker.outcome))
+        .collect::<Vec<_>>();
+    let cancel_waiting = cancelled
+        .ledger
+        .lifecycle
+        .waiting_clients
+        .iter()
+        .map(|waiting| waiting.delivery.clone())
+        .collect::<Vec<_>>();
     let mut config = session
         .actor
         .chat_state_handle
@@ -798,6 +833,9 @@ async fn drive_frames(frames: Vec<Value>, abandoned_id: String, post: bool) -> R
         count: server.messages_request_count(),
         abandoned_id,
         history,
+        cancel_state,
+        cancel_terminal,
+        cancel_waiting,
     }
 }
 
@@ -915,6 +953,57 @@ async fn o2c_selected_plain_cancel_of_accepted_tool_use_turn_records_current_beh
                 drive.commit.contains("Incomplete"),
                 "current behaviour: the next Selected send is Err(Incomplete); kp-port-b gap until LivePending becomes AbandonedPending. commit={}",
                 drive.commit
+            );
+        })
+        .await;
+}
+
+/// kp-port-b Selected-mode cancel gap (`kp-port-b.md:43-45`): a plain user
+/// cancel of an Accepted stop-`tool_use` turn whose search group is incomplete
+/// must flip `LivePending` to `AbandonedPending` with a `Cancelled` marker, as
+/// the `Rejected` arm of `resolve_primary` does, and must never re-arm; the
+/// next Selected send is then `Ok` with `OmitSendOnly`.
+#[tokio::test(flavor = "current_thread")]
+async fn kp_port_b_plain_cancel_of_incomplete_accepted_tool_use_abandons_group_and_next_send_is_clean() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let drive = drive_frames(o2c_incomplete_tool_use_frames(), "toolu_o2c".into(), false).await;
+            assert!(
+                drive.state.split(',').any(|state| state == "LivePending"),
+                "precondition: the Accepted stop tool_use turn stores LivePending, states={}",
+                drive.state
+            );
+            assert!(
+                drive.history.contains("Tool execution was cancelled by the user"),
+                "precondition: the cancel repairs the dangling client tool_use: {}",
+                drive.history
+            );
+            assert!(
+                !drive.cancel_state.is_empty()
+                    && drive.cancel_state.split(',').all(|state| state != "LivePending")
+                    && drive.cancel_state.split(',').any(|state| state == "AbandonedPending"),
+                "the cancel flips LivePending to AbandonedPending and never re-arms, states={}",
+                drive.cancel_state
+            );
+            assert!(
+                drive.cancel_terminal.iter().any(|outcome| outcome == "Cancelled"),
+                "the cancel writes a Cancelled terminal marker, markers={:?}",
+                drive.cancel_terminal
+            );
+            assert!(
+                drive.cancel_waiting.iter().all(|delivery| delivery != "Waiting"),
+                "no waiting client stays Waiting after the cancel: {:?}",
+                drive.cancel_waiting
+            );
+            assert!(
+                !drive.commit.starts_with("Err"),
+                "the next Selected send is Ok, commit={}",
+                drive.commit
+            );
+            assert!(
+                drive.actions.iter().any(|action| action == "OmitSendOnly"),
+                "the abandoned group is OmitSendOnly on the next send, actions={:?}",
+                drive.actions
             );
         })
         .await;
