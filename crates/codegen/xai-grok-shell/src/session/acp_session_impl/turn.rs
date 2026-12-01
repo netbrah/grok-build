@@ -5113,7 +5113,7 @@ impl SessionActor {
 }
 
 impl SessionActor {
-    async fn finalize_native_history_primary(
+    pub(super) async fn finalize_native_history_primary(
         &self,
         mut request: ConversationRequest,
         binding: &mut xai_chat_state::RequestTransportBinding,

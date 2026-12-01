@@ -542,6 +542,29 @@ pub struct ToolResultItem {
     /// `serde(default)`: pre-existing session JSONL deserializes as success.
     #[serde(default)]
     pub is_error: bool,
+    /// Provenance stamp (kp-port-b add31): set only when the dangling-call repair
+    /// synthesized this result, never on a supplied answer or a real result, and
+    /// never inferred from the text. History-only: no provider encoder reads it.
+    /// Absent when `None`, so unstamped items keep their persisted bytes; older
+    /// binaries ignore it (no `deny_unknown_fields`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair: Option<ToolResultRepair>,
+}
+
+/// Why the dangling-call repair synthesized a [`ToolResultItem`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToolResultRepair {
+    UserCancelled,
+    HarnessHalted,
+}
+
+impl From<DanglingToolCallReason> for ToolResultRepair {
+    fn from(reason: DanglingToolCallReason) -> Self {
+        match reason {
+            DanglingToolCallReason::UserCancelled => Self::UserCancelled,
+            DanglingToolCallReason::HarnessHalted { .. } => Self::HarnessHalted,
+        }
+    }
 }
 
 /// A server-side tool call from the backend agentic sampler.
@@ -2322,6 +2345,7 @@ impl ConversationItem {
             content: Arc::<str>::from(content.into()),
             images: Vec::new(),
             is_error: false,
+            repair: None,
         })
     }
 
@@ -2338,6 +2362,7 @@ impl ConversationItem {
             content: Arc::<str>::from(content.into()),
             images,
             is_error: false,
+            repair: None,
         })
     }
 
@@ -2349,6 +2374,7 @@ impl ConversationItem {
             content: Arc::<str>::from(content.into()),
             images: Vec::new(),
             is_error: true,
+            repair: None,
         })
     }
 
@@ -2364,6 +2390,7 @@ impl ConversationItem {
             content: Arc::<str>::from(content.into()),
             images,
             is_error: true,
+            repair: None,
         })
     }
 
@@ -3231,6 +3258,15 @@ pub fn repair_dangling_tool_calls_with(
     conversation: &mut Vec<ConversationItem>,
     mut resolve: impl FnMut(&str, &str) -> String,
 ) -> usize {
+    repair_dangling_tool_calls_stamped(conversation, |id, name| (resolve(id, name), None))
+}
+
+/// [`repair_dangling_tool_calls_with`] where `resolve` also returns the
+/// provenance stamp for the result it supplies (`None` for a supplied answer).
+pub fn repair_dangling_tool_calls_stamped(
+    conversation: &mut Vec<ConversationItem>,
+    mut resolve: impl FnMut(&str, &str) -> (String, Option<ToolResultRepair>),
+) -> usize {
     // Phase 1: forward scan to find every assistant with unanswered tool calls.
     // We record (insert_position, synthetic_items) for each repair site.
     let mut repairs: Vec<(usize, Vec<ConversationItem>)> = Vec::new();
@@ -3275,15 +3311,19 @@ pub fn repair_dangling_tool_calls_with(
                 .iter()
                 .filter(|(id, _)| !answered.contains(id.as_ref()))
                 .map(|(id, name)| {
-                    let content = resolve(id.as_ref(), name);
+                    let (content, stamp) = resolve(id.as_ref(), name);
                     // merge: halt/cancel synthetic text stays is_error; real answers stay success
-                    if content.starts_with("Tool execution was cancelled by the user")
+                    let mut item = if content.starts_with("Tool execution was cancelled by the user")
                         || content.starts_with("Tool execution was halted by the harness")
                     {
                         ConversationItem::tool_result_error(id.as_ref(), content)
                     } else {
                         ConversationItem::tool_result(id.as_ref(), content)
+                    };
+                    if let ConversationItem::ToolResult(result) = &mut item {
+                        result.repair = stamp;
                     }
+                    item
                 })
                 .collect();
 
@@ -3347,6 +3387,48 @@ pub fn has_dangling_tool_calls(conversation: &[ConversationItem]) -> bool {
         i += 1;
     }
     false
+}
+
+/// Ids [`repair_dangling_tool_calls`] would answer, in call order, without mutating.
+/// Same scan as [`has_dangling_tool_calls`]; lets a caller act on the ids before the repair is written.
+pub fn dangling_tool_call_ids(conversation: &[ConversationItem]) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut i = 0;
+    while i < conversation.len() {
+        if let Some(ConversationItem::Assistant(a)) = conversation.get(i)
+            && !a.tool_calls.is_empty()
+        {
+            let mut answered = std::collections::HashSet::new();
+            let mut j = i + 1;
+            while j < conversation.len() {
+                match conversation.get(j) {
+                    Some(ConversationItem::ToolResult(tr)) => {
+                        answered.insert(tr.tool_call_id.clone());
+                        j += 1;
+                    }
+                    Some(ConversationItem::Discovery { .. }) => j += 1,
+                    Some(
+                        ConversationItem::System(_)
+                        | ConversationItem::User(_)
+                        | ConversationItem::Assistant(_)
+                        | ConversationItem::BackendToolCall(_)
+                        | ConversationItem::Reasoning(_),
+                    )
+                    | None => break,
+                }
+            }
+            ids.extend(
+                a.tool_calls
+                    .iter()
+                    .filter(|tc| !answered.contains(tc.id.as_ref()))
+                    .map(|tc| tc.id.to_string()),
+            );
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    ids
 }
 
 pub fn synthetic_dangling_result_text(name: &str, reason: DanglingToolCallReason) -> String {
@@ -7645,5 +7727,205 @@ mod enc_affinity_mf6_tests {
         let back: ToolSpec = serde_json::from_value(v).unwrap();
         assert_eq!(back.exposure, ToolExposure::Deferred);
         assert_eq!(serde_json::to_value(back.exposure).unwrap(), "deferred");
+    }
+}
+
+#[cfg(test)]
+mod kp_port_b_stamp_tests {
+    use super::*;
+
+    fn stamped_history(stamp: Option<ToolResultRepair>) -> Vec<ConversationItem> {
+        let mut result = ConversationItem::tool_result_error(
+            "c1",
+            synthetic_dangling_result_text("alpha__lookup", DanglingToolCallReason::UserCancelled),
+        );
+        if let ConversationItem::ToolResult(item) = &mut result {
+            item.repair = stamp;
+        }
+        vec![
+            ConversationItem::user("look it up"),
+            ConversationItem::assistant_tool_calls(vec![ToolCall {
+                namespace: None,
+                id: "c1".into(),
+                name: "alpha__lookup".into(),
+                arguments: "{}".into(),
+            }]),
+            result,
+            ConversationItem::user("next prompt"),
+        ]
+    }
+
+    fn request(items: Vec<ConversationItem>) -> ConversationRequest {
+        ConversationRequest {
+            items,
+            model: Some("test".into()),
+            max_output_tokens: Some(4096),
+            ..Default::default()
+        }
+    }
+
+    /// c13 (add31): the stamp is history-only; the Messages, Responses,
+    /// ChatCompletions and GenerateContent request bodies are byte-identical
+    /// with and without it.
+    #[test]
+    fn kp_port_b_c13_stamp_never_reaches_the_wire() {
+        let plain = request(stamped_history(None));
+        for stamp in [ToolResultRepair::UserCancelled, ToolResultRepair::HarnessHalted] {
+            let stamped = request(stamped_history(Some(stamp)));
+            let history = serde_json::to_string(&stamped.items).unwrap();
+            assert!(
+                history.contains(&format!("\"repair\":\"{stamp:?}\"")),
+                "the stamp is persisted in history: {history}"
+            );
+            let messages_plain = serde_json::to_vec(&build_messages_request(&plain)).unwrap();
+            let messages_stamped = serde_json::to_vec(&build_messages_request(&stamped)).unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&messages_stamped),
+                String::from_utf8_lossy(&messages_plain),
+                "Messages body is byte-identical ({stamp:?})"
+            );
+            assert!(!String::from_utf8_lossy(&messages_stamped).contains("repair"));
+            let responses_plain = serde_json::to_vec(&rs::CreateResponse::from(&plain)).unwrap();
+            let responses_stamped =
+                serde_json::to_vec(&rs::CreateResponse::from(&stamped)).unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&responses_stamped),
+                String::from_utf8_lossy(&responses_plain),
+                "Responses body is byte-identical ({stamp:?})"
+            );
+            assert!(!String::from_utf8_lossy(&responses_stamped).contains("repair"));
+            let chat_plain = serde_json::to_vec(&ChatCompletionRequest::from(plain.clone())).unwrap();
+            let chat_stamped =
+                serde_json::to_vec(&ChatCompletionRequest::from(stamped.clone())).unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&chat_stamped),
+                String::from_utf8_lossy(&chat_plain),
+                "ChatCompletions body is byte-identical ({stamp:?})"
+            );
+            assert!(!String::from_utf8_lossy(&chat_stamped).contains("repair"));
+            let gemini_plain = serde_json::to_vec(&build_generate_content_request(&plain)).unwrap();
+            let gemini_stamped =
+                serde_json::to_vec(&build_generate_content_request(&stamped)).unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&gemini_stamped),
+                String::from_utf8_lossy(&gemini_plain),
+                "GenerateContent body is byte-identical ({stamp:?})"
+            );
+            assert!(!String::from_utf8_lossy(&gemini_stamped).contains("repair"));
+            for (name, body) in [
+                ("Messages", &messages_plain),
+                ("Responses", &responses_plain),
+                ("ChatCompletions", &chat_plain),
+                ("GenerateContent", &gemini_plain),
+            ] {
+                assert!(
+                    String::from_utf8_lossy(body).contains("Tool execution was cancelled by the user"),
+                    "{name}: the synthetic result still goes out"
+                );
+            }
+        }
+    }
+
+    /// add31: unstamped items keep their persisted bytes, and a stamped item
+    /// decodes under the old shape (no `repair` field, no
+    /// `deny_unknown_fields`) exactly as an older binary reads it.
+    #[test]
+    fn kp_port_b_stamp_is_backward_compatible() {
+        #[derive(Deserialize)]
+        struct OldToolResultItem {
+            tool_call_id: String,
+            content: Arc<str>,
+            #[serde(default)]
+            images: Vec<serde_json::Value>,
+            #[serde(default)]
+            is_error: bool,
+        }
+        let plain = &stamped_history(None)[2];
+        let plain_json = serde_json::to_value(plain).unwrap();
+        assert!(
+            !serde_json::to_string(&plain_json).unwrap().contains("repair"),
+            "an unstamped item serializes without the field: {plain_json}"
+        );
+        let stamped = &stamped_history(Some(ToolResultRepair::HarnessHalted))[2];
+        let stamped_json = serde_json::to_value(stamped).unwrap();
+        // The item payload, whether the enum is externally or internally tagged.
+        let inner = |value: &serde_json::Value| -> serde_json::Value {
+            match value.as_object() {
+                Some(object) if object.len() == 1 && object.values().all(|v| v.is_object()) => {
+                    object.values().next().unwrap().clone()
+                }
+                _ => value.clone(),
+            }
+        };
+        let payload = inner(&stamped_json);
+        let old: OldToolResultItem = serde_json::from_value(payload).unwrap();
+        assert_eq!(old.tool_call_id, "c1");
+        assert!(old.content.starts_with("Tool execution was cancelled by the user"));
+        assert!(old.images.is_empty() && old.is_error);
+        let reread: ConversationItem = serde_json::from_value(stamped_json.clone()).unwrap();
+        assert!(matches!(
+            reread,
+            ConversationItem::ToolResult(ToolResultItem { repair: Some(ToolResultRepair::HarnessHalted), .. })
+        ));
+        let mut future = plain_json.clone();
+        let external = future
+            .as_object()
+            .is_some_and(|object| object.len() == 1 && object.values().all(|v| v.is_object()));
+        let target = if external {
+            future.as_object_mut().unwrap().values_mut().next().unwrap()
+        } else {
+            &mut future
+        };
+        target
+            .as_object_mut()
+            .unwrap()
+            .insert("a_future_field".into(), serde_json::json!(1));
+        assert!(
+            serde_json::from_value::<ConversationItem>(future).is_ok(),
+            "unknown fields are ignored (no deny_unknown_fields)"
+        );
+    }
+
+    /// add31: only the result the resolver marks synthesized is stamped.
+    #[test]
+    fn kp_port_b_repair_stamps_only_the_synthesized_fallback() {
+        let mut conversation = vec![ConversationItem::assistant_tool_calls(vec![
+            ToolCall { namespace: None, id: "c1".into(), name: "a".into(), arguments: "{}".into() },
+            ToolCall { namespace: None, id: "c2".into(), name: "b".into(), arguments: "{}".into() },
+        ])];
+        let repaired = repair_dangling_tool_calls_stamped(&mut conversation, |id, name| {
+            if id == "c1" {
+                (
+                    "Tool execution was cancelled by the user (supplied answer)".into(),
+                    None,
+                )
+            } else {
+                (
+                    synthetic_dangling_result_text(name, DanglingToolCallReason::UserCancelled),
+                    Some(ToolResultRepair::UserCancelled),
+                )
+            }
+        });
+        assert_eq!(repaired, 2);
+        let stamps: Vec<_> = conversation
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::ToolResult(result) => Some((result.tool_call_id.clone(), result.repair)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            stamps,
+            vec![("c1".into(), None), ("c2".into(), Some(ToolResultRepair::UserCancelled))],
+            "provenance, never the text prefix"
+        );
+        let mut legacy = vec![ConversationItem::assistant_tool_calls(vec![ToolCall {
+            namespace: None,
+            id: "c3".into(),
+            name: "a".into(),
+            arguments: "{}".into(),
+        }])];
+        repair_dangling_tool_calls(&mut legacy, DanglingToolCallReason::UserCancelled);
+        assert!(matches!(&legacy[1], ConversationItem::ToolResult(result) if result.repair.is_none()));
     }
 }

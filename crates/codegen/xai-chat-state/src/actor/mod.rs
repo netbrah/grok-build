@@ -90,6 +90,7 @@ impl ChatStateActor {
                 return None;
             }
         }
+        self.state.native.last_bound_requirement = Some(captured_entry.requirement());
         self.ensure_conversation_integrity();
         let before_builder = if captured_entry.requirement() == NativeHistoryRequirement::Selected {
             Some(crate::persistence::native::history_boundary(&self.state.conversation).ok()?)
@@ -324,6 +325,9 @@ impl ChatStateActor {
 
     /// Dispatch a command to the appropriate mutation or query handler.
     async fn handle_command(&mut self, cmd: ChatStateCommand) {
+        if !self.state.native.cancel_ack.is_empty() {
+            self.settle_native_cancel_ack().await;
+        }
         match cmd {
             ChatStateCommand::ProjectNativeSwitchHistory {
                 candidates,
@@ -1098,6 +1102,10 @@ impl ChatStateActor {
             lineage,
             self.state.native.next_run,
         )?;
+        // kp-port-b load pass: an owner registration is a Selected send. It runs
+        // only after every refusal above, so a refused registration writes no
+        // cancel (k) and no stamped history (h); nothing above reads its effects.
+        self.apply_native_load_cancels(true);
         let token = crate::NativeHistoryOwnerToken::new(seal);
         self.state.native.owner = Some(token.clone());
         self.state.native.owner_target = Some(target);

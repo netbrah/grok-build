@@ -799,6 +799,18 @@ impl SessionActor {
         )
     )]
     pub(crate) async fn run_compact(self: &Arc<Self>) -> Result<(), acp::Error> {
+        // add30 B (øp Q3): the `run_compact_only` pre-loss refusal, scoped to
+        // Selected. Inactive manual compaction (slash `/compact`, ext
+        // `compact`) is unchanged.
+        if super::switch_projection::select_native_history()
+            == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected
+            && self.chat_state_handle.native_source_unretained().await
+        {
+            return Err(crate::sampling::error::local_error(
+                "native_history_pre_loss_compaction",
+                "compaction refused until the native source is retained",
+            ));
+        }
         let (_cancel, _cancel_scope) = self.compaction.cancel.enter();
         self.record_compaction_variant();
         let total_tokens = self.chat_state_handle.get_total_tokens().await;

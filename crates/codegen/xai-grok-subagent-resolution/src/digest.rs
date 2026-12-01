@@ -308,6 +308,7 @@ mod tests {
             content: content.into(),
             images: Vec::new(),
             is_error: false,
+            repair: None,
         })
     }
 
