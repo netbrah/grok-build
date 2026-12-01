@@ -8157,9 +8157,14 @@ async fn append_accepted_55(
     let h = TestHarness::new();
     let mut raws = accepted_55_discovery_blocks();
     assert_eq!(raws.len(), 4, "opus 5.5 has two complete discovery groups");
-    // Referenced tools need a live eligible inventory for current_backing.
-    // This unit harness has none, so the 5.5 pairs keep their ids and calls
-    // with empty tool_references, the same backing shape as the existing Keep test.
+    // The 5.5 result blocks name tools this unit harness does not install.
+    // `prepare_native_history_reproject` overwrites `referenced_members` from the
+    // raw and sets `current_backing` from `native_policy_backing`
+    // (`projection.rs:1691-1701`). A non-empty reference list with an empty
+    // inventory fails that backing check, so an admitted group Demotes even when
+    // the origin is Known and the receipt is `offline-approved`. a1–a3 pin those
+    // two admission predicates, which do not read the reference list. Empty
+    // `tool_references` is the same backing shape as `capture_completed_group`.
     for raw in &mut raws {
         if raw["type"] == "tool_search_tool_result"
             && let Some(references) = raw.pointer_mut("/content/tool_references")
