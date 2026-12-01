@@ -8718,6 +8718,9 @@ async fn u6_handoff_with_salvage(
             };
         let mut salvage = super::length_salvage::LengthSalvage::new(budget);
         let mut sampling = Default::default();
+        // H6 OVERRIDE PATH (test-only): the send path's `select_native_history()` is
+        // still `Inactive`, so this arm forces Selected through the task-local. The row
+        // predicate is pinned separately by `h6_u6_row_selector_selects_from_declared_tools`.
         let future = super::switch_projection::HISTORY_S3_TEST_DOMAIN.scope(
             domain,
             super::switch_projection::HISTORY_S3_TEST_REQUIREMENT.scope(
@@ -9076,6 +9079,12 @@ fn u6_write_proof(records: &[Value]) {
 }
 
 async fn u6_isolated() {
+    u6_isolated_exact(KOXD_U6_SELECTOR).await;
+}
+
+/// Runs one exact-named test in a child with a private `GROK_HOME`, the isolation
+/// `u6_session` asserts (`H6_R7_PRIVATE_TITLE_HOME`).
+async fn u6_isolated_exact(selector: &'static str) {
     let home = tempfile::tempdir().unwrap();
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     command.env_clear();
@@ -9123,7 +9132,7 @@ async fn u6_isolated() {
         .env(KOXD_U6_CHILD, "1")
         .env("GROK_HOME", home.path())
         .env("RUST_MIN_STACK", rust_min_stack.to_string())
-        .args(["--exact", KOXD_U6_SELECTOR, "--nocapture"])
+        .args(["--exact", selector, "--nocapture"])
         .stdin(std::process::Stdio::null());
     xai_tty_utils::detach_std_command(&mut command);
     let output = tokio::task::spawn_blocking(move || command.output())
@@ -9298,6 +9307,196 @@ async fn messages_pending_holds_harness_user_content() {
             );
         })
         .await;
+}
+
+const H6_ROW_SELECTOR: &str = "session::acp_session::native_messages_replay_tests::h6_u6_row_selector_selects_from_declared_tools";
+
+/// D-a1 (H6): the u6 session row is Selected under the row predicate
+/// (Messages ∧ sst ∧ hst), with sst read off the installed transport binding and hst
+/// computed from the fixture's real declared tools. No task-local override is in scope.
+/// With the declarations removed, or with sst cleared, the same row is Inactive.
+/// sst is the flag the fixture forces on the binding (`u6_session`,
+/// `binding.config.supports_search_tool = true`), so this pins the fixture's row, not
+/// production row resolution. hst here is the session's declared-tool snapshot; the
+/// request-tools derivation is the cutover's to pin (review n3).
+/// The arm must actually run: a group filter that skips it fails loudly (`H6_ROW_ARM_SKIPPED`).
+#[tokio::test(flavor = "current_thread")]
+async fn h6_u6_row_selector_selects_from_declared_tools() {
+    if std::env::var_os(KOXD_U6_CHILD).is_none() {
+        u6_isolated_exact(H6_ROW_SELECTOR).await;
+        return;
+    }
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut records = Vec::new();
+            u6_arm(&mut records, "D-a1-row-selector", h6_u6_row_selector_arm()).await;
+            for record in &records {
+                println!("KOXD_U6_ARM {record}");
+            }
+            assert_eq!(records.len(), 1, "H6_ROW_ARM_COUNT");
+            assert!(
+                records[0]["status"] != "SKIPPED_OTHER_GROUP",
+                "H6_ROW_ARM_SKIPPED group={:?}",
+                std::env::var("KOXD_U6_GROUP").ok()
+            );
+            assert!(
+                records[0]["passed"] == true,
+                "H6_ROW_ARM_FAILED {}",
+                records[0]["assertion"]
+            );
+        })
+        .await;
+}
+
+/// The D-a1 arm body. Runs inside `u6_arm` so the u6 fixture's task-locals are set.
+async fn h6_u6_row_selector_arm() -> Value {
+    use super::switch_projection::{select_native_history, select_native_history_for_row};
+    use k2_history::NativeHistoryRequirement::{Inactive, Selected};
+    let fixture = u6_fixture(None, K2lgNOptions::default()).await;
+    assert!(
+        super::switch_projection::HISTORY_S3_TEST_REQUIREMENT
+            .try_with(|_| ())
+            .is_err(),
+        "H6_ROW_NO_OVERRIDE"
+    );
+    let actor = fixture.fx.session.actor.clone();
+    let binding = actor
+        .chat_state_handle
+        .capture_transport_binding()
+        .await
+        .unwrap();
+    let backend = binding.config.api_backend;
+    let sst = binding.config.supports_search_tool;
+    let bridge = actor.agent.borrow().tool_bridge().clone();
+    let declared = bridge.tool_definitions().await;
+    let admission = xai_grok_sampling_types::SearchAdmission::for_row(sst, &declared);
+    let names: Vec<&str> = declared
+        .iter()
+        .map(|tool| tool.function.name.as_str())
+        .collect();
+    let facts = json!({"backend":format!("{backend:?}"),"sst":sst,"hst":admission.has_searchable_tools,"declared":names});
+    println!("H6_ROW {facts}");
+    assert_eq!(
+        backend,
+        xai_grok_sampling_types::ApiBackend::Messages,
+        "H6_ROW_MESSAGES"
+    );
+    assert!(sst, "H6_ROW_SST");
+    assert!(
+        names.contains(&"alpha__lookup") && names.contains(&"zeta__fetch"),
+        "H6_ROW_DECLARED_MCP_TOOLS"
+    );
+    assert!(admission.has_searchable_tools, "H6_ROW_HST");
+    assert_eq!(
+        select_native_history_for_row(
+            backend.clone(),
+            admission.supports_search_tool,
+            admission.has_searchable_tools
+        ),
+        Selected,
+        "H6_ROW_SELECTED"
+    );
+    let stripped = xai_grok_sampling_types::SearchAdmission::for_row(sst, &declared[..0]);
+    assert!(!stripped.has_searchable_tools, "H6_ROW_STRIPPED_HST");
+    assert_eq!(
+        select_native_history_for_row(
+            backend.clone(),
+            stripped.supports_search_tool,
+            stripped.has_searchable_tools
+        ),
+        Inactive,
+        "H6_ROW_STRIPPED_INACTIVE"
+    );
+    let no_sst = xai_grok_sampling_types::SearchAdmission::for_row(false, &declared);
+    assert!(no_sst.has_searchable_tools, "H6_ROW_NO_SST_KEEPS_HST");
+    assert_eq!(
+        select_native_history_for_row(
+            backend,
+            no_sst.supports_search_tool,
+            no_sst.has_searchable_tools
+        ),
+        Inactive,
+        "H6_ROW_NO_SST_INACTIVE"
+    );
+    assert_eq!(
+        select_native_history(),
+        Inactive,
+        "H6_ROW_SEND_PATH_STAYS_INACTIVE"
+    );
+    facts
+}
+
+/// H6 OVERRIDE PATH (test-only). `HISTORY_S3_TEST_REQUIREMENT` forces Selected through
+/// `select_native_history()` whatever the row. The H6 arms that drive Selected turns
+/// (`u6_handoff_with_salvage`, `u6_l2_late_bookkeeping`) rely on it because the send path
+/// stays Inactive. This is not production selection, and it does not reach the row predicate.
+#[tokio::test(flavor = "current_thread")]
+async fn h6_override_path_task_local_forces_selected() {
+    use super::switch_projection::{select_native_history, select_native_history_for_row};
+    use k2_history::NativeHistoryRequirement::{Inactive, Selected};
+    assert_eq!(select_native_history(), Inactive, "H6_OVERRIDE_UNSCOPED_INACTIVE");
+    let (forced, row) = super::switch_projection::HISTORY_S3_TEST_REQUIREMENT
+        .scope(Selected, async {
+            (
+                select_native_history(),
+                select_native_history_for_row(
+                    xai_grok_sampling_types::ApiBackend::Messages,
+                    true,
+                    false,
+                ),
+            )
+        })
+        .await;
+    assert_eq!(forced, Selected, "H6_OVERRIDE_FORCES_SELECTED");
+    assert_eq!(row, Inactive, "H6_OVERRIDE_DOES_NOT_REACH_ROW_PREDICATE");
+    assert_eq!(select_native_history(), Inactive, "H6_OVERRIDE_SCOPED");
+}
+
+/// The production mode is still Inactive: the const, and the send-path selector with no
+/// override in scope. Wiring the row predicate into a send path is the cutover, not this change.
+#[test]
+fn native_history_production_mode_stays_inactive() {
+    use k2_history::NativeHistoryRequirement::Inactive;
+    assert_eq!(
+        super::switch_projection::PRODUCTION_NATIVE_HISTORY_MODE,
+        Inactive,
+        "PROD_CONST_INACTIVE"
+    );
+    assert!(
+        super::switch_projection::HISTORY_S3_TEST_REQUIREMENT
+            .try_with(|_| ())
+            .is_err(),
+        "PROD_NO_OVERRIDE"
+    );
+    assert_eq!(
+        super::switch_projection::select_native_history(),
+        Inactive,
+        "PROD_SELECTOR_INACTIVE"
+    );
+}
+
+/// Negative controls for the row predicate: not Selected without hst (no declared tools),
+/// without sst, or on any non-Messages backend.
+#[test]
+fn native_history_row_selector_negative_controls() {
+    use super::switch_projection::select_native_history_for_row as row;
+    use k2_history::NativeHistoryRequirement::{Inactive, Selected};
+    use xai_grok_sampling_types::ApiBackend::{ChatCompletions, GenerateContent, Messages, Responses};
+    let none: [xai_grok_sampling_types::types::ToolDefinition; 0] = [];
+    let empty = xai_grok_sampling_types::SearchAdmission::for_row(true, &none);
+    assert!(!empty.has_searchable_tools, "NEG_EMPTY_SURFACE_NO_HST");
+    assert_eq!(
+        row(Messages, empty.supports_search_tool, empty.has_searchable_tools),
+        Inactive,
+        "NEG_NO_TOOLS"
+    );
+    assert_eq!(row(Messages, true, false), Inactive, "NEG_HST_FALSE");
+    assert_eq!(row(Messages, false, true), Inactive, "NEG_SST_FALSE");
+    assert_eq!(row(Messages, false, false), Inactive, "NEG_BOTH_FALSE");
+    for backend in [ChatCompletions, Responses, GenerateContent] {
+        assert_eq!(row(backend.clone(), true, true), Inactive, "NEG_NON_MESSAGES {backend:?}");
+    }
+    assert_eq!(row(Messages, true, true), Selected, "POS_CONTROL");
 }
 
 async fn u6_interject(fx: &K2lgN, text: &str, images: Vec<acp::ImageContent>) {
@@ -10138,6 +10337,7 @@ async fn u6_l2_late_bookkeeping() -> Value {
         |_: &mut ConversationRequest, _: &xai_chat_state::RequestTransportBinding| Ok(());
     let mut salvage = super::length_salvage::LengthSalvage::new(None);
     let mut sampling = Default::default();
+    // H6 OVERRIDE PATH (test-only): see `h6_override_path_task_local_forces_selected`.
     let turn = super::switch_projection::HISTORY_S3_TEST_DOMAIN.scope(
         fx.session.domain(&fx.server),
         super::switch_projection::HISTORY_S3_TEST_REQUIREMENT.scope(

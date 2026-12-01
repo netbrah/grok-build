@@ -493,6 +493,34 @@ pub(crate) fn select_native_history() -> NativeHistoryRequirement {
     PRODUCTION_NATIVE_HISTORY_MODE
 }
 
+/// Row predicate for native history (D-a1), ported by hand from the per-row
+/// `select_native_history` at `switch_projection.rs:227-246@5b1fcd2d` (commit 4771c9f1).
+///
+/// `Selected` only for a Messages row with the catalog search flag (`sst`) and a
+/// non-empty declared tool surface (`hst`, see `has_searchable_tools`). Every other
+/// row is `Inactive`. Pure: it reads no task-local and no process-wide state, so the
+/// `HISTORY_S3_TEST_REQUIREMENT` override cannot reach it.
+///
+/// Not wired into any send path. `select_native_history()` above is still the only
+/// selector callers use, and it stays `PRODUCTION_NATIVE_HISTORY_MODE` (`Inactive`)
+/// outside tests. Wiring this predicate in is the cutover, which is a separate change.
+/// `#[cfg(test)]` until then, so a production caller is a compile error before the cutover.
+#[cfg(test)]
+pub(crate) fn select_native_history_for_row(
+    backend: xai_grok_sampling_types::ApiBackend,
+    supports_search_tool: bool,
+    has_searchable_tools: bool,
+) -> NativeHistoryRequirement {
+    if backend == xai_grok_sampling_types::ApiBackend::Messages
+        && supports_search_tool
+        && has_searchable_tools
+    {
+        NativeHistoryRequirement::Selected
+    } else {
+        NativeHistoryRequirement::Inactive
+    }
+}
+
 /// Adapter for an explicitly captured entry whose build produced no native
 /// preparation (the Inactive route, and every legacy-shaped request).
 ///
