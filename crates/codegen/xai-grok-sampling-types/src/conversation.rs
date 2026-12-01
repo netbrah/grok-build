@@ -7764,8 +7764,9 @@ mod kp_port_b_stamp_tests {
         }
     }
 
-    /// c13 (add31): the stamp is history-only; the Messages and Responses
-    /// request bodies are byte-identical with and without it.
+    /// c13 (add31): the stamp is history-only; the Messages, Responses,
+    /// ChatCompletions and GenerateContent request bodies are byte-identical
+    /// with and without it.
     #[test]
     fn kp_port_b_c13_stamp_never_reaches_the_wire() {
         let plain = request(stamped_history(None));
@@ -7793,6 +7794,35 @@ mod kp_port_b_stamp_tests {
                 "Responses body is byte-identical ({stamp:?})"
             );
             assert!(!String::from_utf8_lossy(&responses_stamped).contains("repair"));
+            let chat_plain = serde_json::to_vec(&ChatCompletionRequest::from(plain.clone())).unwrap();
+            let chat_stamped =
+                serde_json::to_vec(&ChatCompletionRequest::from(stamped.clone())).unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&chat_stamped),
+                String::from_utf8_lossy(&chat_plain),
+                "ChatCompletions body is byte-identical ({stamp:?})"
+            );
+            assert!(!String::from_utf8_lossy(&chat_stamped).contains("repair"));
+            let gemini_plain = serde_json::to_vec(&build_generate_content_request(&plain)).unwrap();
+            let gemini_stamped =
+                serde_json::to_vec(&build_generate_content_request(&stamped)).unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&gemini_stamped),
+                String::from_utf8_lossy(&gemini_plain),
+                "GenerateContent body is byte-identical ({stamp:?})"
+            );
+            assert!(!String::from_utf8_lossy(&gemini_stamped).contains("repair"));
+            for (name, body) in [
+                ("Messages", &messages_plain),
+                ("Responses", &responses_plain),
+                ("ChatCompletions", &chat_plain),
+                ("GenerateContent", &gemini_plain),
+            ] {
+                assert!(
+                    String::from_utf8_lossy(body).contains("Tool execution was cancelled by the user"),
+                    "{name}: the synthetic result still goes out"
+                );
+            }
         }
     }
 

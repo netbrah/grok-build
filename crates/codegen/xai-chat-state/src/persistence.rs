@@ -3278,10 +3278,6 @@ pub mod native {
     }
 
     impl NativeCheckpoint {
-        /// kp-port-b cancel transition (add30 A(b)): for each `repaired` id that is
-        /// a Waiting client of a Committed primary whose response still holds a
-        /// LivePending group, apply the Rejected-arm effects and append one cancel
-        /// record per response. `Ok(None)` when nothing qualifies (strict no-op).
         /// Test probe for `cancel_target`: the clients a cancel of this attempt
         /// would name, or `None` when it is not a cancel target.
         #[cfg(test)]
@@ -3303,6 +3299,10 @@ pub mod native {
             .map(|(_, clients)| clients)
         }
 
+        /// kp-port-b cancel transition (add30 A(b)): for each `repaired` id that is
+        /// a Waiting client of a Committed primary whose response still holds a
+        /// LivePending group, apply the Rejected-arm effects and append one cancel
+        /// record per response. `Ok(None)` when nothing qualifies (strict no-op).
         pub fn cancel_clients(
             &self,
             repaired: &[String],
