@@ -3764,6 +3764,7 @@ fn tool_result_images_use_unified_source_parse() {
                 },
             ],
             is_error: false,
+            repair: None,
         }),
     ])
     .with_model("claude-sonnet-5");
@@ -4199,6 +4200,7 @@ fn tool_result_error_projects_is_error_true() {
             content: "boom".into(),
             images: Vec::new(),
             is_error: true,
+            repair: None,
         }),
     ])
     .with_model("claude-sonnet-5");

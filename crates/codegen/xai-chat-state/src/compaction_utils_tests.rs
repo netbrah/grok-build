@@ -4220,3 +4220,45 @@ fn last_resort_tail_recovery_never_returns_a_bare_discovery_half() {
         "recovery returned half a pair: {kept:?}"
     );
 }
+
+/// add32 (3): both stub builders keep the add31 `repair` stamp on the
+/// "Tool call omitted..." stub, and never invent one.
+#[test]
+fn kp_port_b_compaction_stub_keeps_the_repair_stamp() {
+    use xai_grok_sampling_types::ToolResultRepair;
+    let mut stamped = ConversationItem::tool_result_error("c1", "Tool execution was cancelled by the user");
+    if let ConversationItem::ToolResult(result) = &mut stamped {
+        result.repair = Some(ToolResultRepair::UserCancelled);
+    }
+    let conv = vec![
+        ConversationItem::system("sys"),
+        ConversationItem::user("q1"),
+        ConversationItem::assistant("a1"),
+        stamped,
+        ConversationItem::tool_result("c2", "real result"),
+        ConversationItem::assistant("a2"),
+    ];
+    for (builder, window) in [
+        ("since_last_user", extract_messages_since_last_user(&conv)),
+        ("since_last_real_user", extract_messages_since_last_real_user(&conv)),
+        ("since_last_compaction_anchor", extract_messages_since_last_compaction_anchor(&conv)),
+    ] {
+        let stubs: Vec<_> = window
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::ToolResult(result) => {
+                    Some((result.tool_call_id.as_str(), result.content.as_ref(), result.repair))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            stubs,
+            vec![
+                ("c1", "Tool call omitted...", Some(ToolResultRepair::UserCancelled)),
+                ("c2", "Tool call omitted...", None),
+            ],
+            "{builder}"
+        );
+    }
+}
