@@ -917,6 +917,27 @@ impl ChatStateActor {
         self.persist_and_push_message(item);
     }
 
+    /// Push a tool result, keeping the first result for a call.
+    /// A result for a call that already has one (a late real result after a
+    /// cancel or harness halt answered it) is neither persisted nor appended:
+    /// the model already saw the first answer, and the cancel stamp and ledger
+    /// stay with it. Not in [`Self::push_message`], which assistant pushes share.
+    pub(super) fn push_tool_result(&mut self, item: ConversationItem) {
+        if let ConversationItem::ToolResult(result) = &item
+            && xai_grok_sampling_types::tool_call_has_result(
+                &self.state.conversation,
+                &result.tool_call_id,
+            )
+        {
+            tracing::info!(
+                tool_call_id = %result.tool_call_id,
+                "Dropped a late tool result: the call already has a result (keep-first)"
+            );
+            return;
+        }
+        self.push_message(item);
+    }
+
     /// Persist model output already included in the provider's usage total.
     pub(super) fn push_model_output(&mut self, item: ConversationItem) {
         self.persist_and_push_message(item);
