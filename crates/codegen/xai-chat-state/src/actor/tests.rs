@@ -12891,6 +12891,1452 @@ fn native_continuation_join_preflight_matches_capture_at_last_fit() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// kp-port-b cancel transition (apex add30 A(b), formal r3A conditions).
+// ---------------------------------------------------------------------------
+
+use crate::persistence::native::NativeCancelResolution as KpbResolution;
+
+/// A Committed Deferred primary whose response holds `raw` (stop tool_use).
+fn kpb_committed(raw: Vec<S3lValue>) -> (S3lCheckpoint, Vec<ConversationItem>, S3lAttempt) {
+    let attempt = s3l_attempt(S3lProfile::Observed, 1, "tool_use", raw);
+    let lease = s3l_lease("r1", 1);
+    let pending = S3lCheckpoint::append_with_publication(
+        None,
+        &lease,
+        std::slice::from_ref(&attempt),
+        &[],
+        None,
+        S3lPublication::Deferred,
+        None,
+        None,
+    )
+    .unwrap();
+    let intent = pending
+        .pending_primary(&lease, std::slice::from_ref(&attempt), &[])
+        .unwrap()
+        .unwrap();
+    let items = s3l_output_items(&attempt);
+    let committed = pending
+        .resolve_primary(&intent, NativePrimaryDecision::Committed, &items)
+        .unwrap();
+    (committed, items, attempt)
+}
+
+fn kpb_live() -> (S3lCheckpoint, Vec<ConversationItem>, S3lAttempt) {
+    kpb_committed(vec![
+        s3l_json!({"type":"server_tool_use","id":"s1","name":"tool_search_tool_regex","input":{"query":"lookup"}}),
+        s3l_json!({"type":"tool_use","id":"c1","name":"alpha__lookup","input":{}}),
+    ])
+}
+
+fn kpb_completed() -> (S3lCheckpoint, Vec<ConversationItem>, S3lAttempt) {
+    kpb_committed(vec![
+        s3l_json!({"type":"server_tool_use","id":"s1","name":"tool_search_tool_regex","input":{"query":"lookup"}}),
+        s3l_json!({"type":"tool_search_tool_result","tool_use_id":"s1","content":{"type":"tool_search_tool_search_result","tool_references":[]}}),
+        s3l_json!({"type":"tool_use","id":"c1","name":"alpha__lookup","input":{}}),
+    ])
+}
+
+fn kpb_states(checkpoint: &S3lCheckpoint) -> Vec<String> {
+    checkpoint.ledger.groups.iter().map(|group| group.state.clone()).collect()
+}
+
+fn kpb_deliveries(checkpoint: &S3lCheckpoint) -> Vec<String> {
+    checkpoint
+        .ledger
+        .lifecycle
+        .waiting_clients
+        .iter()
+        .map(|waiting| waiting.delivery.clone())
+        .collect()
+}
+
+fn kpb_cancel_count(checkpoint: &S3lCheckpoint) -> usize {
+    checkpoint
+        .ledger
+        .transitions
+        .iter()
+        .filter(|value| value.get("cancel_resolution").is_some())
+        .count()
+}
+
+#[test]
+fn kp_port_b_c3_cancel_marker_copies_the_rejected_arm() {
+    let (base, items, attempt) = kpb_live();
+    assert!(kpb_states(&base).contains(&"LivePending".to_string()), "fixture is LivePending");
+    assert_eq!(kpb_deliveries(&base), vec!["Waiting".to_string()]);
+    let next = base
+        .cancel_clients(&["c1".into()], KpbResolution::UserCancelled, &items)
+        .unwrap()
+        .expect("a LivePending Committed response is cancelled");
+    let occurrence = base.source.responses.last().unwrap().occurrence;
+    let marker = &next.ledger.lifecycle.terminal["r1:1"];
+    assert_eq!(marker.outcome, S3lUnavailable::Cancelled);
+    assert_eq!(marker.last_accepted_response, Some(occurrence));
+    assert_eq!(marker.observed_bytes, attempt.observed_bytes);
+    assert_eq!(marker.failed_block, None);
+    assert_eq!(next.active.loaded_invalidations, base.active.loaded_invalidations);
+    assert!(!kpb_states(&next).contains(&"LivePending".to_string()));
+    assert!(kpb_states(&next).contains(&"AbandonedPending".to_string()));
+    assert_eq!(kpb_deliveries(&next), vec!["Unavailable".to_string()]);
+    assert_eq!(next.ledger.lifecycle.exchanges["r1"], "Terminal");
+    let record = next.ledger.transitions.last().unwrap();
+    assert_eq!(
+        record,
+        &s3l_json!({"cancel_resolution":"UserCancelled","request":"r1","lease":1,"attempt":1,"clients":["c1"]})
+    );
+    assert_eq!(next.record.generation, base.record.generation + 1);
+    assert_eq!(next.extends(&base), Ok(()));
+    assert_eq!(next.validate(), Ok(()));
+    let reread = mss_u3_decode(&next).unwrap();
+    assert_eq!(reread.ledger.lifecycle, next.ledger.lifecycle, "the cancel survives decode");
+    // Byte-for-byte the Rejected arm's effects on the same response.
+    let lease = s3l_lease("r1", 1);
+    let pending = S3lCheckpoint::append_with_publication(
+        None,
+        &lease,
+        std::slice::from_ref(&attempt),
+        &[],
+        None,
+        S3lPublication::Deferred,
+        None,
+        None,
+    )
+    .unwrap();
+    let intent = pending
+        .pending_primary(&lease, std::slice::from_ref(&attempt), &[])
+        .unwrap()
+        .unwrap();
+    let rejected = pending
+        .resolve_primary(&intent, NativePrimaryDecision::Rejected, &[])
+        .unwrap();
+    assert_eq!(next.ledger.lifecycle, rejected.ledger.lifecycle, "same lifecycle as Rejected");
+    assert_eq!(next.ledger.groups, rejected.ledger.groups, "same groups as Rejected");
+}
+
+#[test]
+fn kp_port_b_c4_cancel_is_idempotent() {
+    let (base, items, _) = kpb_live();
+    let next = base
+        .cancel_clients(&["c1".into()], KpbResolution::UserCancelled, &items)
+        .unwrap()
+        .unwrap();
+    let again = next
+        .cancel_clients(&["c1".into()], KpbResolution::UserCancelled, &items)
+        .unwrap();
+    assert!(again.is_none(), "a second cancel finds no Waiting id and writes no generation");
+    assert_eq!(kpb_cancel_count(&next), 1);
+}
+
+#[test]
+fn kp_port_b_c6_cancel_without_a_live_pending_group_is_a_strict_no_op() {
+    let (base, items, _) = kpb_completed();
+    assert!(!kpb_states(&base).contains(&"LivePending".to_string()));
+    assert_eq!(kpb_deliveries(&base), vec!["Waiting".to_string()]);
+    let outcome = base
+        .cancel_clients(&["c1".into()], KpbResolution::UserCancelled, &items)
+        .unwrap();
+    assert!(outcome.is_none(), "Completed groups: no generation, no marker, no flip");
+    let (live, items, _) = kpb_live();
+    assert!(
+        live.cancel_clients(&["not-a-client".into()], KpbResolution::UserCancelled, &items)
+            .unwrap()
+            .is_none(),
+        "an id that is no Waiting client is a no-op"
+    );
+}
+
+#[test]
+fn kp_port_b_c7_validator_refuses_forged_cancel_edits() {
+    let (base, items, _) = kpb_live();
+    let next = base
+        .cancel_clients(&["c1".into()], KpbResolution::UserCancelled, &items)
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.extends(&base), Ok(()));
+    let mut bare = next.clone();
+    bare.ledger.transitions.pop();
+    assert_eq!(
+        bare.extends(&base),
+        Err(S3lUnavailable::InvalidReference),
+        "a LivePending->AbandonedPending edit with no cancel record is refused"
+    );
+    let mut wrong_clients = next.clone();
+    *wrong_clients.ledger.transitions.last_mut().unwrap() =
+        s3l_json!({"cancel_resolution":"UserCancelled","request":"r1","lease":1,"attempt":1,"clients":["zz"]});
+    assert_eq!(wrong_clients.extends(&base), Err(S3lUnavailable::InvalidReference));
+    let mut wrong_attempt = next.clone();
+    *wrong_attempt.ledger.transitions.last_mut().unwrap() =
+        s3l_json!({"cancel_resolution":"UserCancelled","request":"r1","lease":1,"attempt":9,"clients":["c1"]});
+    assert_eq!(wrong_attempt.extends(&base), Err(S3lUnavailable::InvalidReference));
+    let mut no_live = base.clone();
+    for group in &mut no_live.ledger.groups {
+        group.state = "AbandonedPending".into();
+        no_live
+            .ledger
+            .lifecycle
+            .groups
+            .insert(group.key.clone(), group.state.clone());
+    }
+    assert_eq!(
+        next.extends(&no_live),
+        Err(S3lUnavailable::InvalidReference),
+        "a cancel record naming a response with no LivePending group is refused"
+    );
+    let mut extra = next.clone();
+    extra.ledger.lifecycle.exchanges.insert("r9".into(), "Terminal".into());
+    assert_eq!(
+        extra.extends(&base),
+        Err(S3lUnavailable::InvalidReference),
+        "the generation is exactly the record's effects"
+    );
+}
+
+#[derive(Clone, Default)]
+struct KpbDisk {
+    checkpoint: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<S3lCheckpoint>>>>,
+    log: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
+    /// The on-disk chat history as the fake persistence actor applies it.
+    history: std::sync::Arc<std::sync::Mutex<Vec<ConversationItem>>>,
+    /// Inject a failed native generation write (I/O, disk, lock timeout).
+    fail_native: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Hold native acks unanswered (a write that never acknowledges).
+    hold_native: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Inject a failed native read (the bootstrap leaves native unavailable).
+    fail_read: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    held: std::sync::Arc<
+        std::sync::Mutex<
+            Vec<
+                tokio::sync::oneshot::Sender<
+                    Result<crate::persistence::native::NativeAppendAck, S3lUnavailable>,
+                >,
+            >,
+        >,
+    >,
+}
+
+impl KpbDisk {
+    fn with(checkpoint: &S3lCheckpoint) -> Self {
+        let disk = Self::default();
+        *disk.checkpoint.lock().unwrap() = Some(std::sync::Arc::new(checkpoint.clone()));
+        disk
+    }
+    fn log(&self) -> Vec<&'static str> {
+        self.log.lock().unwrap().clone()
+    }
+    fn stored(&self) -> std::sync::Arc<S3lCheckpoint> {
+        self.checkpoint.lock().unwrap().clone().unwrap()
+    }
+}
+
+struct KpbPersistence(KpbDisk);
+
+impl crate::ChatPersistence for KpbPersistence {
+    fn persist_message(&mut self, item: &ConversationItem) {
+        self.0.log.lock().unwrap().push("m");
+        self.0.history.lock().unwrap().push(item.clone());
+    }
+    fn persist_working_directory_switch_and_ack(
+        &mut self,
+        _: &ConversationItem,
+    ) -> tokio::sync::oneshot::Receiver<Result<crate::StrictAppendAck, crate::StrictAppendError>>
+    {
+        let (_, rx) = tokio::sync::oneshot::channel();
+        rx
+    }
+    fn replace_history(&mut self, items: &[ConversationItem]) {
+        self.0.log.lock().unwrap().push("h");
+        *self.0.history.lock().unwrap() = items.to_vec();
+    }
+    fn replace_history_for_strip_and_ack(
+        &mut self,
+        _: &[ConversationItem],
+    ) -> tokio::sync::oneshot::Receiver<std::io::Result<()>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = tx.send(Ok(()));
+        rx
+    }
+    fn flush(&mut self) {}
+    fn read_native_history(
+        &mut self,
+    ) -> tokio::sync::oneshot::Receiver<
+        Result<crate::persistence::native::NativeRead, S3lUnavailable>,
+    > {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self.0.fail_read.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = tx.send(Err(S3lUnavailable::Persistence));
+            return rx;
+        }
+        let _ = tx.send(Ok(crate::persistence::native::NativeRead {
+            lineage: "mock".into(),
+            checkpoint: self.0.checkpoint.lock().unwrap().clone(),
+        }));
+        rx
+    }
+    fn persist_native_generation_and_ack(
+        &mut self,
+        write: crate::persistence::native::NativeWrite,
+    ) -> tokio::sync::oneshot::Receiver<
+        Result<crate::persistence::native::NativeAppendAck, S3lUnavailable>,
+    > {
+        self.0.log.lock().unwrap().push("k");
+        self.0.native_write(write)
+    }
+    fn persist_native_checkpoint_and_ack(
+        &mut self,
+        write: crate::persistence::native::NativeWrite,
+        _pending: crate::persistence::native::NativePendingProtection,
+    ) -> tokio::sync::oneshot::Receiver<
+        Result<crate::persistence::native::NativeAppendAck, S3lUnavailable>,
+    > {
+        self.0.log.lock().unwrap().push("kc");
+        self.0.native_write(write)
+    }
+}
+
+impl KpbDisk {
+    fn native_write(
+        &self,
+        write: crate::persistence::native::NativeWrite,
+    ) -> tokio::sync::oneshot::Receiver<
+        Result<crate::persistence::native::NativeAppendAck, S3lUnavailable>,
+    > {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self.hold_native.load(SeqCst) {
+            self.held.lock().unwrap().push(tx);
+            return rx;
+        }
+        if self.fail_native.load(SeqCst) {
+            let _ = tx.send(Err(S3lUnavailable::Persistence));
+            return rx;
+        }
+        let mut stored = self.checkpoint.lock().unwrap();
+        let result = if stored.as_ref().map_or(0, |c| c.record.generation) != write.previous_generation {
+            Err(S3lUnavailable::StaleHistory)
+        } else {
+            let ack = crate::persistence::native::NativeAppendAck::Applied {
+                generation: write.checkpoint.record.generation,
+                digest: crate::persistence::native::digest(&write.checkpoint.bytes),
+            };
+            *stored = Some(write.checkpoint);
+            Ok(ack)
+        };
+        let _ = tx.send(result);
+        rx
+    }
+}
+
+/// A chat-state actor over `disk`, built from `conversation` exactly as a
+/// reload is (`ChatState::new` repairs dangling calls), then bootstrapped.
+async fn kpb_actor(conversation: Vec<ConversationItem>, disk: &KpbDisk) -> ChatStateActor {
+    kpb_actor_with(conversation, disk, test_config()).await
+}
+
+async fn kpb_actor_with(
+    conversation: Vec<ConversationItem>,
+    disk: &KpbDisk,
+    config: SamplingConfig,
+) -> ChatStateActor {
+    let (_tx, rx) = mpsc::unbounded_channel();
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let mut actor = ChatStateActor {
+        state: super::state::ChatState::new(conversation, config),
+        pruning_config: Default::default(),
+        persistence: Box::new(KpbPersistence(disk.clone())),
+        cmd_rx: rx,
+        event_tx,
+        cancellation_token: tokio_util::sync::CancellationToken::new(),
+        native_build_sequence: 0,
+        actor_nonce: 1,
+    };
+    actor.bootstrap_native_history().await;
+    actor
+}
+
+/// `kpb_actor_with`, but the bootstrap load pass is held by the test-only
+/// switch-off override (the pre-Q1 default), so the Selected owner
+/// registration pass is the one that runs. The override is cleared after the
+/// bootstrap; `ChatState::new` stamps either way (øp Q2).
+async fn kpb_actor_held(
+    conversation: Vec<ConversationItem>,
+    disk: &KpbDisk,
+    config: SamplingConfig,
+) -> ChatStateActor {
+    let (_tx, rx) = mpsc::unbounded_channel();
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let mut actor = ChatStateActor {
+        state: super::state::ChatState::new(conversation, config),
+        pruning_config: Default::default(),
+        persistence: Box::new(KpbPersistence(disk.clone())),
+        cmd_rx: rx,
+        event_tx,
+        cancellation_token: tokio_util::sync::CancellationToken::new(),
+        native_build_sequence: 0,
+        actor_nonce: 1,
+    };
+    actor.state.native.cancel_writes_in_inactive_override = Some(false);
+    actor.bootstrap_native_history().await;
+    actor.state.native.cancel_writes_in_inactive_override = None;
+    actor
+}
+
+/// An in-session actor: the conversation is installed without the load repair.
+async fn kpb_session(items: &[ConversationItem], disk: &KpbDisk) -> ChatStateActor {
+    let mut actor = kpb_actor(Vec::new(), disk).await;
+    actor.state.conversation = items.to_vec();
+    assert_eq!(
+        actor.state.native.checkpoint.as_ref().unwrap().matches_history(&actor.state.conversation),
+        Ok(())
+    );
+    actor.state.native.unavailable = None;
+    disk.log.lock().unwrap().clear();
+    actor
+}
+
+fn kpb_selected(actor: &mut ChatStateActor) {
+    actor.state.native.last_bound_requirement = Some(
+        xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected,
+    );
+}
+
+#[tokio::test]
+async fn kp_port_b_cancel_writes_the_checkpoint_before_the_repaired_history() {
+    let (base, items, _) = kpb_live();
+    let disk = KpbDisk::with(&base);
+    let mut actor = kpb_session(&items, &disk).await;
+    kpb_selected(&mut actor);
+    actor.push_user_message(ConversationItem::user("next prompt"));
+    let log = disk.log();
+    let k = log.iter().position(|e| *e == "k").expect("the cancel transition is written");
+    let h = log.iter().position(|e| *e == "h").expect("the repaired history is written");
+    assert!(k < h, "formal condition 1: checkpoint before history, log={log:?}");
+    actor.settle_native_cancel_ack().await;
+    assert_eq!(actor.state.native.unavailable, None);
+    let stored = disk.stored();
+    assert!(!kpb_states(&stored).contains(&"LivePending".to_string()));
+    assert_eq!(kpb_deliveries(&stored), vec!["Unavailable".to_string()]);
+    assert_eq!(stored.record.generation, actor.state.native.checkpoint.as_ref().unwrap().record.generation);
+    assert_eq!(
+        actor.state.native.checkpoint.as_ref().unwrap().matches_history(&actor.state.conversation),
+        Ok(()),
+        "the flipped checkpoint still matches the repaired history"
+    );
+    // c4 at the actor: a second repair point writes nothing.
+    disk.log.lock().unwrap().clear();
+    actor.push_user_message(ConversationItem::user("another prompt"));
+    assert!(!disk.log().contains(&"k"), "idempotent: no second generation");
+}
+
+#[tokio::test]
+async fn kp_port_b_harness_halt_records_a_harness_halted_cancel() {
+    let (base, items, _) = kpb_live();
+    let disk = KpbDisk::with(&base);
+    let mut actor = kpb_session(&items, &disk).await;
+    kpb_selected(&mut actor);
+    actor.repair_dangling_after_harness_halt("kpb", HashMap::new());
+    actor.settle_native_cancel_ack().await;
+    let stored = disk.stored();
+    assert_eq!(
+        stored.ledger.transitions.last().unwrap()["cancel_resolution"],
+        "HarnessHalted"
+    );
+    assert!(!kpb_states(&stored).contains(&"LivePending".to_string()));
+}
+
+/// øp Q1 (2026-12-01 14:16 ET): the switch is on, so a cancel with no bound
+/// build or an Inactive one writes the transition. The `Some(false)` row is the
+/// test-only override standing in for the old held default.
+#[tokio::test]
+async fn kp_port_b_q1_switch_on_writes_for_an_inactive_cancel() {
+    assert!(
+        crate::persistence::native::NATIVE_CANCEL_TRANSITION_WRITES_IN_INACTIVE,
+        "øp Q1: the cancel transition writes in Inactive"
+    );
+    let (base, items, _) = kpb_live();
+    for (requirement, switch, expect_write) in [
+        (None, None, true),
+        (
+            Some(xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive),
+            None,
+            true,
+        ),
+        (
+            Some(xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive),
+            Some(false),
+            false,
+        ),
+    ] {
+        let disk = KpbDisk::with(&base);
+        let mut actor = kpb_session(&items, &disk).await;
+        actor.state.native.last_bound_requirement = requirement;
+        actor.state.native.cancel_writes_in_inactive_override = switch;
+        actor.push_user_message(ConversationItem::user("next prompt"));
+        assert_eq!(disk.log().contains(&"k"), expect_write, "{requirement:?} switch={switch:?}");
+        assert_eq!(
+            kpb_states(&disk.stored()).contains(&"LivePending".to_string()),
+            !expect_write,
+            "{requirement:?} switch={switch:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn kp_port_b_switch_on_writes_for_an_inactive_cancel() {
+    let (base, items, _) = kpb_live();
+    let disk = KpbDisk::with(&base);
+    let mut actor = kpb_session(&items, &disk).await;
+    actor.state.native.last_bound_requirement = Some(
+        xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive,
+    );
+    actor.state.native.cancel_writes_in_inactive_override = Some(true);
+    actor.push_user_message(ConversationItem::user("next prompt"));
+    assert!(disk.log().contains(&"k"), "switch on: an Inactive cancel writes");
+    assert!(!kpb_states(&disk.stored()).contains(&"LivePending".to_string()));
+}
+
+fn kpb_reload_clean(actor: &mut ChatStateActor, leg: &str) {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    actor.push_user_message(ConversationItem::user("next prompt after reload"));
+    let checkpoint = actor.state.native.checkpoint.clone().unwrap();
+    assert!(
+        !kpb_states(&checkpoint).contains(&"LivePending".to_string())
+            && kpb_states(&checkpoint).contains(&"AbandonedPending".to_string()),
+        "{leg}: ReloadNotStuck, states={:?}",
+        kpb_states(&checkpoint)
+    );
+    assert_eq!(
+        checkpoint.ledger.lifecycle.terminal["r1:1"].outcome,
+        NativeUnavailable::Cancelled,
+        "{leg}: marker"
+    );
+    assert!(
+        kpb_deliveries(&checkpoint).iter().all(|d| d != "Waiting"),
+        "{leg}: NoSynthReplay, no Waiting client can ContinueOriginal the synthetic result"
+    );
+    let context = native_pending_context(
+        &checkpoint.source,
+        &checkpoint.ledger,
+        &actor.state.conversation,
+    );
+    assert!(matches!(context.next, NativeNextInput::Results { .. }), "{leg}: the tail is Results");
+    let occurrence = checkpoint.source.responses.last().unwrap().occurrence;
+    assert!(
+        native_cancelled_results_tail(occurrence, "r1", &checkpoint.ledger, &context.next),
+        "{leg}: the abandoned arm admits the cancelled tail (OmitSendOnly)"
+    );
+    assert_eq!(checkpoint.matches_history(&actor.state.conversation), Ok(()), "{leg}: history");
+    assert_eq!(actor.state.native.unavailable, None, "{leg}: native stays available");
+}
+
+#[tokio::test]
+async fn kp_port_b_c5_reload_after_a_crash_between_the_two_writes() {
+    let (base, items, _) = kpb_live();
+    // Window k-then-crash: the transition landed, the repaired history did not.
+    let flipped = base
+        .cancel_clients(&["c1".into()], KpbResolution::UserCancelled, &items)
+        .unwrap()
+        .unwrap();
+    let disk = KpbDisk::with(&flipped);
+    let mut actor = kpb_actor(items.clone(), &disk).await;
+    assert!(
+        actor.state.native.load_repaired.is_empty(),
+        "øp Q1: the bootstrap pass evaluated c1 (NoTarget) and cleared it"
+    );
+    assert!(!disk.log().contains(&"k"), "nothing left to write");
+    kpb_reload_clean(&mut actor, "k landed");
+    // Window crash-before-k, bootstrap held (the test-only switch-off
+    // override): the load pass at the Selected owner registration applies the
+    // cancel for the load-repaired id.
+    let disk = KpbDisk::with(&base);
+    let mut actor = kpb_actor_held(items.clone(), &disk, test_config()).await;
+    assert_eq!(actor.state.native.load_repaired, vec!["c1".to_string()]);
+    assert!(
+        kpb_states(actor.state.native.checkpoint.as_ref().unwrap()).contains(&"LivePending".to_string()),
+        "a held bootstrap writes nothing"
+    );
+    actor.apply_native_load_cancels(true);
+    actor.settle_native_cancel_ack().await;
+    assert!(disk.log().contains(&"k"), "the load pass writes the transition");
+    kpb_reload_clean(&mut actor, "nothing landed");
+    // øp Q1, switch on: the bootstrap pass applies it with no owner.
+    let disk = KpbDisk::with(&base);
+    let mut actor = kpb_actor(items.clone(), &disk).await;
+    actor.settle_native_cancel_ack().await;
+    assert!(disk.log().contains(&"k"), "the bootstrap pass writes the transition");
+    kpb_reload_clean(&mut actor, "switch on, bootstrap");
+}
+
+#[tokio::test]
+async fn kp_port_b_real_continuation_survives_load() {
+    let (base, items, _) = kpb_live();
+    let disk = KpbDisk::with(&base);
+    let mut answered = items.clone();
+    answered.push(ConversationItem::tool_result("c1", "real result"));
+    let mut actor = kpb_actor(answered, &disk).await;
+    assert!(actor.state.native.load_repaired.is_empty());
+    actor.apply_native_load_cancels(true);
+    actor.state.native.cancel_writes_in_inactive_override = Some(true);
+    actor.apply_native_load_cancels(false);
+    assert!(!disk.log().contains(&"k"), "NoRealAbandoned: no write for an answered id");
+    let checkpoint = actor.state.native.checkpoint.clone().unwrap();
+    assert!(kpb_states(&checkpoint).contains(&"LivePending".to_string()));
+    assert_eq!(kpb_deliveries(&checkpoint), vec!["Waiting".to_string()]);
+}
+
+// --- harness-lead review nits on #25 (review 6130854752) -------------------
+
+fn kpb_messages_config() -> SamplingConfig {
+    let mut config = test_config();
+    config.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+    config
+}
+
+fn kpb_domain(
+    config: &SamplingConfig,
+) -> xai_grok_sampling_types::conversation::native_search_history::NativeReplayDomain {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    NativeReplayDomain {
+        backend: config.api_backend.clone(),
+        dialect: NativeReplayDialect::Messages,
+        model: config.model.clone(),
+        row: config.model.clone(),
+        provider: "offline".into(),
+        deployment: "unit".into(),
+        deployment_revision: "1".into(),
+        endpoint: format!("{}/messages", config.base_url),
+        principal: "nonsecret-unit".into(),
+    }
+}
+
+/// Nit 1 + nit 4: the load pass at the Selected owner registration
+/// (`actor/mod.rs`, `register_native_history_owner`) cancels the ids
+/// `ChatState::new` repaired at load, and the ids are cleared once evaluated.
+#[tokio::test]
+async fn kp_port_b_owner_registration_runs_the_load_pass() {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let (base, items, _) = kpb_live();
+    let disk = KpbDisk::with(&base);
+    let config = kpb_messages_config();
+    let mut actor = kpb_actor_held(items.clone(), &disk, config.clone()).await;
+    assert_eq!(actor.state.native.load_repaired, vec!["c1".to_string()]);
+    assert!(!disk.log().contains(&"k"), "a held bootstrap keeps the ids");
+    assert_eq!(
+        actor.state.native.load_repaired,
+        vec!["c1".to_string()],
+        "held ids survive the bootstrap for the owner registration"
+    );
+    let key = actor.state.native.issuer.registration_key();
+    let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let guard = actor
+        .register_native_history_owner(
+            key,
+            "mock".into(),
+            "owner-run".into(),
+            kpb_domain(&config),
+            NativeProjectionOwner::OwningPrimary,
+            active,
+        )
+        .await;
+    assert!(guard.is_ok(), "registration succeeds: {:?}", guard.as_ref().err());
+    actor.settle_native_cancel_ack().await;
+    assert!(disk.log().contains(&"k"), "the owner registration writes the cancel");
+    assert!(actor.state.native.load_repaired.is_empty(), "nit 4: cleared after use");
+    let stored = disk.stored();
+    assert!(!kpb_states(&stored).contains(&"LivePending".to_string()));
+    assert_eq!(kpb_deliveries(&stored), vec!["Unavailable".to_string()]);
+    assert_eq!(actor.state.native.unavailable, None);
+}
+
+/// Nit 2: a real result whose text starts with the cancel prefix is still a
+/// real result: nothing was repaired at load, so nothing is cancelled.
+#[tokio::test]
+async fn kp_port_b_real_result_with_the_cancel_prefix_survives_load() {
+    let (base, items, _) = kpb_live();
+    let disk = KpbDisk::with(&base);
+    let mut answered = items.clone();
+    answered.push(ConversationItem::tool_result(
+        "c1",
+        "Tool execution was cancelled by the user (tool `alpha__lookup` was not executed).",
+    ));
+    let mut actor = kpb_actor(answered, &disk).await;
+    assert!(actor.state.native.load_repaired.is_empty());
+    actor.apply_native_load_cancels(true);
+    actor.state.native.cancel_writes_in_inactive_override = Some(true);
+    actor.apply_native_load_cancels(false);
+    assert!(!disk.log().contains(&"k"), "NoRealAbandoned holds for prefix-shaped text");
+    let checkpoint = actor.state.native.checkpoint.clone().unwrap();
+    assert!(kpb_states(&checkpoint).contains(&"LivePending".to_string()));
+    assert_eq!(kpb_deliveries(&checkpoint), vec!["Waiting".to_string()]);
+}
+
+/// Nit 3: `cancel_target` names only the Waiting clients of the response.
+#[test]
+fn kp_port_b_cancel_target_names_only_waiting_clients() {
+    let (mut base, _, _) = kpb_committed(vec![
+        s3l_json!({"type":"server_tool_use","id":"s1","name":"tool_search_tool_regex","input":{"query":"lookup"}}),
+        s3l_json!({"type":"tool_use","id":"c1","name":"alpha__lookup","input":{}}),
+        s3l_json!({"type":"tool_use","id":"c2","name":"alpha__lookup","input":{}}),
+    ]);
+    assert_eq!(
+        base.cancel_target_clients("r1", 1, 1),
+        Some(vec!["c1".to_string(), "c2".to_string()])
+    );
+    for waiting in &mut base.ledger.lifecycle.waiting_clients {
+        if waiting.client_id == "c2" {
+            waiting.delivery = "Unavailable".into();
+        }
+    }
+    assert_eq!(base.cancel_target_clients("r1", 1, 1), Some(vec!["c1".to_string()]));
+    assert_eq!(base.cancel_target_clients("r1", 1, 9), None, "no such attempt");
+}
+
+/// Nit 5a: two cancel acks queued before one settle; the first one's failure
+/// is not hidden by the second one's success.
+#[tokio::test]
+async fn kp_port_b_queued_cancel_acks_all_settle() {
+    use crate::persistence::native::{NativeAppendAck, NativeCancelAck};
+    let (base, items, _) = kpb_live();
+    let disk = KpbDisk::with(&base);
+    let mut actor = kpb_session(&items, &disk).await;
+    kpb_selected(&mut actor);
+    disk.fail_native.store(true, std::sync::atomic::Ordering::SeqCst);
+    actor.push_user_message(ConversationItem::user("next prompt"));
+    assert_eq!(actor.state.native.cancel_ack.len(), 1);
+    let (tx, receiver) = tokio::sync::oneshot::channel();
+    let _ = tx.send(Ok(NativeAppendAck::Applied {
+        generation: 99,
+        digest: "later".into(),
+    }));
+    actor.state.native.cancel_ack.push(NativeCancelAck {
+        receiver,
+        generation: 99,
+        digest: "later".into(),
+    });
+    actor.settle_native_cancel_ack().await;
+    assert!(actor.state.native.cancel_ack.is_empty());
+    assert_eq!(
+        actor.state.native.unavailable,
+        Some(S3lUnavailable::Persistence),
+        "the first cancel's failure fails native closed"
+    );
+}
+
+/// Nit 5b: a write that never acknowledges blocks the settle for at most one
+/// shared 5 s deadline, then fails native closed as Indeterminate.
+#[tokio::test]
+async fn kp_port_b_cancel_ack_settle_is_bounded_by_one_deadline() {
+    use crate::persistence::native::NativeCancelAck;
+    let (base, items, _) = kpb_live();
+    let disk = KpbDisk::with(&base);
+    let mut actor = kpb_session(&items, &disk).await;
+    kpb_selected(&mut actor);
+    disk.hold_native.store(true, std::sync::atomic::Ordering::SeqCst);
+    actor.push_user_message(ConversationItem::user("next prompt"));
+    let (_held, receiver) = tokio::sync::oneshot::channel();
+    actor.state.native.cancel_ack.push(NativeCancelAck {
+        receiver,
+        generation: 99,
+        digest: "held".into(),
+    });
+    let started = std::time::Instant::now();
+    actor.settle_native_cancel_ack().await;
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= std::time::Duration::from_millis(4900)
+            && elapsed < std::time::Duration::from_millis(7000),
+        "two held acks share one 5 s deadline, elapsed={elapsed:?}"
+    );
+    assert_eq!(actor.state.native.unavailable, Some(S3lUnavailable::Indeterminate));
+    assert_eq!(disk.held.lock().unwrap().len(), 1);
+}
+
+/// Nit 5c: a compound-lineage checkpoint routes the cancel through
+/// `persist_native_checkpoint_and_ack`, as the append and resolve paths do.
+#[tokio::test]
+async fn kp_port_b_compound_lineage_cancel_uses_the_checkpoint_write() {
+    let (mut base, items, _) = kpb_live();
+    base.compound_lineage = true;
+    let disk = KpbDisk::with(&base);
+    let mut actor = kpb_session(&items, &disk).await;
+    kpb_selected(&mut actor);
+    actor.push_user_message(ConversationItem::user("next prompt"));
+    let log = disk.log();
+    assert!(log.contains(&"kc") && !log.contains(&"k"), "log={log:?}");
+    let kc = log.iter().position(|e| *e == "kc").unwrap();
+    let h = log.iter().position(|e| *e == "h").unwrap();
+    assert!(kc < h, "checkpoint before history on the compound path too");
+    actor.settle_native_cancel_ack().await;
+    assert_eq!(actor.state.native.unavailable, None);
+    let stored = disk.stored();
+    assert!(stored.compound_lineage);
+    assert!(!kpb_states(&stored).contains(&"LivePending".to_string()));
+}
+
+/// The next Selected plan after a reload, through the OwningPrimary planner
+/// (`owning_primary_plan`), and the Messages body it would send.
+fn kpb_plan(actor: &ChatStateActor) -> (Result<Vec<String>, S3lUnavailable>, String) {
+    let (route, domain) = keep_route();
+    let request = xai_grok_sampling_types::ConversationRequest {
+        items: actor.state.conversation.clone(),
+        ..Default::default()
+    };
+    let Some(checkpoint) = actor.state.native.checkpoint.clone() else {
+        return (Err(S3lUnavailable::Incomplete), String::new());
+    };
+    if let Some(reason) = actor.state.native.unavailable {
+        return (Err(reason), String::new());
+    }
+    match checkpoint.owning_primary_plan(&request, &route, &domain) {
+        Ok((actions, after)) => {
+            let projected = xai_grok_sampling_types::ConversationRequest {
+                items: after,
+                model: Some("test".into()),
+                max_output_tokens: Some(4096),
+                ..Default::default()
+            };
+            let body = serde_json::to_value(xai_grok_sampling_types::build_messages_request(&projected))
+                .unwrap();
+            (
+                Ok(actions.iter().map(|action| format!("{action:?}")).collect()),
+                serde_json::to_string(&body["messages"]).unwrap(),
+            )
+        }
+        Err(reason) => (Err(reason), String::new()),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum KpbCancelRoute {
+    Prompt,
+    HarnessHalt,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum KpbFault {
+    /// D: the queued checkpoint write fails on disk.
+    DiskWrite,
+    /// U: native history is already unavailable in process.
+    Unavailable,
+}
+
+/// Cancel the live turn in a Selected session under `fault`, let the
+/// repaired history land, restart from what is on disk, register the
+/// Selected owner (the rep pass), and return the reloaded actor.
+async fn kpb_fault_and_reload(route: KpbCancelRoute, fault: KpbFault) -> (ChatStateActor, KpbDisk) {
+    use std::sync::atomic::Ordering::SeqCst;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let (base, items, _) = kpb_live();
+    let disk = KpbDisk::with(&base);
+    *disk.history.lock().unwrap() = items.clone();
+    let mut actor = kpb_session(&items, &disk).await;
+    kpb_selected(&mut actor);
+    match fault {
+        KpbFault::DiskWrite => disk.fail_native.store(true, SeqCst),
+        KpbFault::Unavailable => actor.state.native.unavailable = Some(S3lUnavailable::Persistence),
+    }
+    match route {
+        KpbCancelRoute::Prompt => actor.push_user_message(ConversationItem::user("next prompt")),
+        KpbCancelRoute::HarnessHalt => actor.repair_dangling_after_harness_halt("kpb", HashMap::new()),
+    }
+    actor.settle_native_cancel_ack().await;
+    assert!(actor.state.native.unavailable.is_some(), "{fault:?}: native fails closed in process");
+    assert!(disk.log().contains(&"h"), "{fault:?}: the repaired history lands");
+    assert!(
+        kpb_states(&disk.stored()).contains(&"LivePending".to_string()),
+        "{fault:?}: the disk checkpoint is still pre-cancel"
+    );
+    disk.fail_native.store(false, SeqCst);
+    let on_disk = disk.history.lock().unwrap().clone();
+    let config = kpb_messages_config();
+    let mut reloaded = kpb_actor_with(on_disk, &disk, config.clone()).await;
+    let key = reloaded.state.native.issuer.registration_key();
+    let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let guard = reloaded
+        .register_native_history_owner(
+            key,
+            "mock".into(),
+            "owner-run".into(),
+            kpb_domain(&config),
+            NativeProjectionOwner::OwningPrimary,
+            active,
+        )
+        .await;
+    assert!(guard.is_ok(), "registration: {:?}", guard.as_ref().err());
+    reloaded.settle_native_cancel_ack().await;
+    (reloaded, disk)
+}
+
+fn kpb_assert_healed(actor: &ChatStateActor, disk: &KpbDisk, leg: &str) {
+    let stored = disk.stored();
+    // add32 (2): the production ReadNativeHistory gate (actor/mod.rs) refuses a
+    // checkpoint that does not match the history; the planner hook skips it.
+    assert_eq!(
+        actor.state.native.checkpoint.as_ref().map(|c| c.matches_history(&actor.state.conversation)),
+        Some(Ok(())),
+        "{leg}: the post-cancel checkpoint matches the (stamped) history"
+    );
+    assert_eq!(
+        stored.matches_history(&actor.state.conversation),
+        Ok(()),
+        "{leg}: the stored checkpoint matches the (stamped) history"
+    );
+    let (plan, _) = kpb_plan(actor);
+    assert!(
+        !kpb_states(&stored).contains(&"LivePending".to_string())
+            && kpb_states(&stored).contains(&"AbandonedPending".to_string()),
+        "{leg}: ReloadNotStuck, states={:?} plan={plan:?}",
+        kpb_states(&stored)
+    );
+    assert_eq!(
+        stored.ledger.lifecycle.terminal["r1:1"].outcome,
+        S3lUnavailable::Cancelled,
+        "{leg}: Cancelled marker"
+    );
+    let (actions, body) = kpb_plan(actor);
+    let actions = actions.unwrap_or_else(|reason| panic!("{leg}: plan refused {reason:?}"));
+    assert!(
+        actions.iter().any(|action| action == "OmitSendOnly")
+            && !actions.iter().any(|action| action == "ContinueOriginal"),
+        "{leg}: NoSynthReplay, actions={actions:?}"
+    );
+    assert!(
+        !body.contains("server_tool_use"),
+        "{leg}: no continuation of the abandoned group in the body: {body}"
+    );
+}
+
+/// NoRealDropped (HL n4): the synthetic result still goes out as an ordinary
+/// `tool_result` for the cancelled call, so a body cannot pass the
+/// no-continuation check by dropping everything.
+fn kpb_assert_synthetic_result_sent(actor: &ChatStateActor, leg: &str) {
+    let (_, body) = kpb_plan(actor);
+    let messages: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+    let result = messages
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .flat_map(|message| message["content"].as_array().cloned().unwrap_or_default())
+        .find(|part| part["type"] == "tool_result" && part["tool_use_id"] == "c1")
+        .unwrap_or_else(|| panic!("{leg}: the synthetic tool_result goes out: {body}"));
+    assert!(
+        result.to_string().contains("was not executed"),
+        "{leg}: it carries the synthesized text: {result}"
+    );
+    assert!(!body.contains("repair"), "{leg}: no stamp on the wire: {body}");
+}
+
+/// c9 (add31): failed k + reload, no prompt (harness-halt cancel).
+#[tokio::test]
+async fn kp_port_b_c9_failed_cancel_write_reload_without_prompt_is_omit_send_only() {
+    let (actor, disk) = kpb_fault_and_reload(KpbCancelRoute::HarnessHalt, KpbFault::DiskWrite).await;
+    kpb_assert_healed(&actor, &disk, "c9");
+    kpb_assert_synthetic_result_sent(&actor, "c9");
+}
+
+/// c10 (add31): c9 with a prompt.
+#[tokio::test]
+async fn kp_port_b_c10_failed_cancel_write_reload_with_prompt_is_omit_send_only() {
+    let (actor, disk) = kpb_fault_and_reload(KpbCancelRoute::Prompt, KpbFault::DiskWrite).await;
+    kpb_assert_healed(&actor, &disk, "c10");
+    kpb_assert_synthetic_result_sent(&actor, "c10");
+}
+
+/// c11 U leg (add31): native unavailable in process (no k queued at all).
+#[tokio::test]
+async fn kp_port_b_c11_unavailable_cancel_reload_heals() {
+    for route in [KpbCancelRoute::Prompt, KpbCancelRoute::HarnessHalt] {
+        let (actor, disk) = kpb_fault_and_reload(route, KpbFault::Unavailable).await;
+        kpb_assert_healed(&actor, &disk, &format!("c11 U {route:?}"));
+    }
+}
+
+/// c11 B leg (add31): `cancel_clients` errors deterministically for the
+/// ledger, so after the reload the rep pass hits the same error, native
+/// fails closed and the send refuses; it never plans a continuation.
+#[tokio::test]
+async fn kp_port_b_c11_build_failure_reload_refuses_and_never_continues() {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let (mut base, items, _) = kpb_live();
+    // A ledger cancel_clients refuses: its record no longer seals to its bytes.
+    base.record.high_water += 1;
+    let disk = KpbDisk::with(&base);
+    *disk.history.lock().unwrap() = items.clone();
+    let mut actor = kpb_session(&items, &disk).await;
+    kpb_selected(&mut actor);
+    assert!(base.cancel_clients(&["c1".into()], KpbResolution::UserCancelled, &items).is_err());
+    actor.push_user_message(ConversationItem::user("next prompt"));
+    assert!(actor.state.native.unavailable.is_some(), "B: native fails closed");
+    assert!(!disk.log().contains(&"k"));
+    let on_disk = disk.history.lock().unwrap().clone();
+    let config = kpb_messages_config();
+    let mut reloaded = kpb_actor_with(on_disk, &disk, config.clone()).await;
+    let key = reloaded.state.native.issuer.registration_key();
+    let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let _ = reloaded
+        .register_native_history_owner(
+            key,
+            "mock".into(),
+            "owner-run".into(),
+            kpb_domain(&config),
+            NativeProjectionOwner::OwningPrimary,
+            active,
+        )
+        .await;
+    let (actions, _) = kpb_plan(&reloaded);
+    assert!(
+        reloaded.state.native.unavailable.is_some(),
+        "B after reload: the rep pass hits the same refusal, native stays closed, actions={actions:?}"
+    );
+    assert!(actions.is_err(), "B: the Selected send refuses, never ContinueOriginal");
+}
+
+/// R2 (formal kfail, V 330/206/6 and 325/205/6), pass-after under add31:
+/// a failed cancel write still lets the repaired history land, and after a
+/// restart the stamped repair feeds the load pass, so the group heals.
+#[tokio::test]
+async fn kp_port_b_r2_failed_cancel_write_heals_after_reload() {
+    let (actor, disk) = kpb_fault_and_reload(KpbCancelRoute::Prompt, KpbFault::DiskWrite).await;
+    assert_eq!(actor.state.native.unavailable, None);
+    kpb_assert_healed(&actor, &disk, "R2");
+}
+
+/// c14 (add32 (1)): a Selected cancel crashes before k and h; the reload
+/// repairs in memory (stamped at load since øp Q2) with the bootstrap held;
+/// the k queued by the Selected owner registration fails; a full-history
+/// write then persists the repaired history; restart. The load pass must
+/// still heal from the durable stamp.
+#[tokio::test]
+async fn kp_port_b_c14_failed_registration_write_then_full_history_write_heals() {
+    use std::sync::atomic::Ordering::SeqCst;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let (base, items, _) = kpb_live();
+    // 1. Crash before k and h: the disk holds the dangling history and the
+    //    pre-cancel checkpoint.
+    let disk = KpbDisk::with(&base);
+    *disk.history.lock().unwrap() = items.clone();
+    let config = kpb_messages_config();
+    // 2. Reload: repaired in memory and stamped (øp Q2), ids held for registration.
+    let mut actor = kpb_actor_held(items.clone(), &disk, config.clone()).await;
+    assert_eq!(actor.state.native.load_repaired, vec!["c1".to_string()]);
+    assert_eq!(
+        kpb_stamp_of(&actor.state.conversation, "c1"),
+        Some(Some(xai_grok_sampling_types::ToolResultRepair::UserCancelled)),
+        "øp Q2: the load stamps in every mode"
+    );
+    assert!(!disk.log().contains(&"k"), "the held bootstrap writes nothing");
+    // 3. The Selected registration queues k, which fails on disk.
+    disk.fail_native.store(true, SeqCst);
+    let key = actor.state.native.issuer.registration_key();
+    let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let guard = actor
+        .register_native_history_owner(
+            key,
+            "mock".into(),
+            "owner-run".into(),
+            kpb_domain(&config),
+            NativeProjectionOwner::OwningPrimary,
+            active,
+        )
+        .await;
+    assert!(guard.is_ok(), "registration: {:?}", guard.as_ref().err());
+    actor.settle_native_cancel_ack().await;
+    assert!(actor.state.native.unavailable.is_some(), "the failed k fails native closed");
+    assert!(
+        kpb_states(&disk.stored()).contains(&"LivePending".to_string()),
+        "the disk checkpoint is still pre-cancel"
+    );
+    assert_eq!(
+        disk.log(),
+        vec!["k"],
+        "the registration queues k; the load stamp already covers c1, so no h"
+    );
+    // 4. Any later full-history write persists the in-memory history.
+    actor.rewrite_history(super::mutations::HistoryRewrite::RetainedPrune, |_| 1);
+    assert_eq!(disk.log().last(), Some(&"h"));
+    disk.fail_native.store(false, SeqCst);
+    // 5. Restart and register again.
+    let on_disk = disk.history.lock().unwrap().clone();
+    assert!(
+        xai_grok_sampling_types::dangling_tool_call_ids(&on_disk).is_empty(),
+        "nothing dangles on disk"
+    );
+    let mut reloaded = kpb_actor_held(on_disk, &disk, config.clone()).await;
+    let key = reloaded.state.native.issuer.registration_key();
+    let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let guard = reloaded
+        .register_native_history_owner(
+            key,
+            "mock".into(),
+            "owner-run".into(),
+            kpb_domain(&config),
+            NativeProjectionOwner::OwningPrimary,
+            active,
+        )
+        .await;
+    let plan = kpb_plan(&reloaded).0;
+    assert!(guard.is_ok(), "re-registration: {:?}", guard.as_ref().err());
+    reloaded.settle_native_cancel_ack().await;
+    assert_eq!(reloaded.state.native.unavailable, None);
+    assert!(
+        !kpb_states(&disk.stored()).contains(&"LivePending".to_string()),
+        "c14: ReloadNotStuck, states={:?} load_repaired={:?} plan={plan:?}",
+        kpb_states(&disk.stored()),
+        reloaded.state.native.load_repaired
+    );
+    kpb_assert_healed(&reloaded, &disk, "c14");
+    kpb_assert_synthetic_result_sent(&reloaded, "c14");
+}
+
+/// HL m3: a registration refused by the target-identity checks runs no load
+/// pass, so it writes no cancel (k) and no stamped history (h), and keeps the
+/// load-repaired ids for a later, accepted registration.
+#[tokio::test]
+async fn kp_port_b_refused_registration_writes_no_cancel() {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let (base, items, _) = kpb_live();
+    let disk = KpbDisk::with(&base);
+    *disk.history.lock().unwrap() = items.clone();
+    let config = kpb_messages_config();
+    let mut actor = kpb_actor_held(items.clone(), &disk, config.clone()).await;
+    assert_eq!(actor.state.native.load_repaired, vec!["c1".to_string()]);
+    disk.log.lock().unwrap().clear();
+    let mut wrong_model = kpb_domain(&config);
+    wrong_model.model = format!("{}-other", config.model);
+    let mut wrong_endpoint = kpb_domain(&config);
+    wrong_endpoint.endpoint = "https://elsewhere.invalid/messages".into();
+    for (leg, target) in [("model", wrong_model), ("endpoint", wrong_endpoint)] {
+        let key = actor.state.native.issuer.registration_key();
+        let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let refused = actor
+            .register_native_history_owner(
+                key,
+                "mock".into(),
+                "owner-run".into(),
+                target,
+                NativeProjectionOwner::OwningPrimary,
+                active,
+            )
+            .await;
+        assert_eq!(refused.err(), Some(NativeUnavailable::UnknownIdentity), "{leg}: refused");
+        actor.settle_native_cancel_ack().await;
+        assert!(disk.log().is_empty(), "{leg}: a refused registration writes nothing: {:?}", disk.log());
+        assert_eq!(
+            kpb_stamp_of(&actor.state.conversation, "c1"),
+            Some(Some(xai_grok_sampling_types::ToolResultRepair::UserCancelled)),
+            "{leg}: only the load stamp (øp Q2)"
+        );
+        assert_eq!(actor.state.native.load_repaired, vec!["c1".to_string()], "{leg}: ids kept");
+        assert!(kpb_states(&disk.stored()).contains(&"LivePending".to_string()));
+    }
+    // The accepted registration then runs the pass.
+    let key = actor.state.native.issuer.registration_key();
+    let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let guard = actor
+        .register_native_history_owner(
+            key,
+            "mock".into(),
+            "owner-run".into(),
+            kpb_domain(&config),
+            NativeProjectionOwner::OwningPrimary,
+            active,
+        )
+        .await;
+    assert!(guard.is_ok(), "accepted: {:?}", guard.as_ref().err());
+    actor.settle_native_cancel_ack().await;
+    assert_eq!(
+        disk.log(),
+        vec!["k"],
+        "the accepted registration cancels; the load stamp already covers c1 (øp Q2), so no h"
+    );
+    assert!(!kpb_states(&disk.stored()).contains(&"LivePending".to_string()));
+}
+
+fn kpb_stamp_of(items: &[ConversationItem], id: &str) -> Option<Option<xai_grok_sampling_types::ToolResultRepair>> {
+    items.iter().find_map(|item| match item {
+        ConversationItem::ToolResult(result) if result.tool_call_id == id => Some(result.repair),
+        _ => None,
+    })
+}
+
+/// R2d (formal G @5f8a558; øp Q2, 2026-12-01 14:16 ET: "stamp load-repaired
+/// cancel results in every mode"). A crash leaves dangling calls; the reload
+/// repairs them in memory and its bootstrap cancel (k) does not land; a
+/// full-history write persists the repaired history before any Selected
+/// registration; a second crash. Nothing dangles on disk any more, so the ids
+/// can only come back from the durable stamp. The Selected register + send
+/// must heal: the group is abandoned and no ContinueOriginal re-sends the
+/// synthetic results.
+/// - leg "first prompt": the resume install (`spawn.rs` `replace_conversation`)
+///   puts the dangling history back, and the first prompt's integrity pass
+///   (`push_user_message` -> `ensure_conversation_integrity_answering` ->
+///   `rewrite_history(IntegrityRepair)` -> `replace_history`) writes it.
+/// - leg "prune": a `RetainedPrune` write persists the load-repaired history
+///   as `ChatState::new` left it (the load stamp, `state.rs`).
+/// - leg "prune, bootstrap read fails": as "prune", but the bootstrap read
+///   fails, so its load pass is held and queues nothing (formal `lunav`). Only
+///   the load stamp can make the ids durable here; in the other legs the
+///   bootstrap pass's queue-time stamp (add32 (1)) also covers them.
+#[tokio::test]
+async fn kp_port_b_r2d_full_history_write_before_registration_then_restart_heals() {
+    use std::sync::atomic::Ordering::SeqCst;
+    use xai_grok_sampling_types::ToolResultRepair;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let config = kpb_messages_config();
+    for leg in ["first prompt", "prune", "prune, bootstrap read fails"] {
+        let (base, items, _) = kpb_live();
+        // 1. Crash with dangling calls: the disk holds the dangling history
+        //    and the pre-cancel checkpoint.
+        let disk = KpbDisk::with(&base);
+        *disk.history.lock().unwrap() = items.clone();
+        // 2. Reload; whatever k the bootstrap queues fails on disk, or the
+        //    bootstrap read itself fails.
+        let read_fails = leg == "prune, bootstrap read fails";
+        disk.fail_native.store(true, SeqCst);
+        disk.fail_read.store(read_fails, SeqCst);
+        let mut actor = kpb_actor_with(items.clone(), &disk, config.clone()).await;
+        actor.settle_native_cancel_ack().await;
+        disk.fail_native.store(false, SeqCst);
+        disk.fail_read.store(false, SeqCst);
+        if read_fails {
+            assert_eq!(
+                actor.state.native.unavailable,
+                Some(S3lUnavailable::Persistence),
+                "{leg}: the bootstrap read fails closed"
+            );
+            assert!(!disk.log().contains(&"k"), "{leg}: the held bootstrap pass queues nothing");
+        }
+        assert!(
+            kpb_states(&disk.stored()).contains(&"LivePending".to_string()),
+            "{leg}: the disk checkpoint is still pre-cancel after the reload"
+        );
+        // 3. A full-history write before any Selected registration.
+        if leg == "first prompt" {
+            actor.replace_conversation(items.clone(), false);
+            disk.log.lock().unwrap().clear();
+            actor.push_user_message(ConversationItem::user("first prompt after resume"));
+        } else {
+            disk.log.lock().unwrap().clear();
+            actor.rewrite_history(super::mutations::HistoryRewrite::RetainedPrune, |_| 1);
+        }
+        actor.settle_native_cancel_ack().await;
+        assert!(
+            disk.log().contains(&"h"),
+            "{leg}: the full-history write lands: {:?}",
+            disk.log()
+        );
+        // 4. Crash again: nothing dangles on disk and nothing was cancelled.
+        let on_disk = disk.history.lock().unwrap().clone();
+        assert!(
+            xai_grok_sampling_types::dangling_tool_call_ids(&on_disk).is_empty(),
+            "{leg}: nothing dangles on disk"
+        );
+        assert!(
+            kpb_states(&disk.stored()).contains(&"LivePending".to_string()),
+            "{leg}: the disk checkpoint is still pre-cancel before the second restart"
+        );
+        let stamp = kpb_stamp_of(&on_disk, "c1");
+        let recovered = super::state::ChatState::new(on_disk.clone(), config.clone())
+            .native
+            .load_repaired;
+        // 5. Restart, register the Selected owner, send.
+        let mut reloaded = kpb_actor_with(on_disk, &disk, config.clone()).await;
+        let key = reloaded.state.native.issuer.registration_key();
+        let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let guard = reloaded
+            .register_native_history_owner(
+                key,
+                "mock".into(),
+                "owner-run".into(),
+                kpb_domain(&config),
+                NativeProjectionOwner::OwningPrimary,
+                active,
+            )
+            .await;
+        assert!(guard.is_ok(), "{leg}: registration: {:?}", guard.as_ref().err());
+        reloaded.settle_native_cancel_ack().await;
+        assert_eq!(reloaded.state.native.unavailable, None, "{leg}: native stays available");
+        kpb_assert_healed(&reloaded, &disk, leg);
+        kpb_assert_synthetic_result_sent(&reloaded, leg);
+        assert_eq!(
+            stamp,
+            Some(Some(ToolResultRepair::UserCancelled)),
+            "{leg}: the synthetic result was stamped on disk"
+        );
+        assert_eq!(recovered, vec!["c1".to_string()], "{leg}: the ids came back from the stamp");
+    }
+}
+
+/// HL n1 (review 6138917444): since øp Q1 an Inactive cancel queues k. A
+/// failed k never fails the user's cancel or the next prompt: the repaired
+/// history and both prompts land, and the only effect is `native.unavailable`.
+/// A later Selected registration in the same process then sees native closed
+/// (the ReadNativeHistory gate and the Selected plan refuse with the reason).
+#[tokio::test]
+async fn kp_port_b_n1_failed_inactive_cancel_write_only_closes_native() {
+    use std::sync::atomic::Ordering::SeqCst;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let (base, items, _) = kpb_live();
+    let disk = KpbDisk::with(&base);
+    let config = kpb_messages_config();
+    let mut actor = kpb_session(&items, &disk).await;
+    actor.state.native.last_bound_requirement = Some(NativeHistoryRequirement::Inactive);
+    disk.fail_native.store(true, SeqCst);
+    // The cancel's repair point: the next Inactive prompt.
+    actor.push_user_message(ConversationItem::user("next prompt"));
+    actor.settle_native_cancel_ack().await;
+    assert_eq!(disk.log(), vec!["k", "h", "m"], "k is attempted, the repaired history and the prompt land");
+    assert_eq!(
+        actor.state.native.unavailable,
+        Some(S3lUnavailable::Persistence),
+        "the failed k only closes native"
+    );
+    assert!(
+        kpb_states(&disk.stored()).contains(&"LivePending".to_string()),
+        "the disk checkpoint is still pre-cancel"
+    );
+    let on_disk = disk.history.lock().unwrap().clone();
+    assert!(xai_grok_sampling_types::dangling_tool_call_ids(&on_disk).is_empty());
+    assert_eq!(
+        kpb_stamp_of(&on_disk, "c1"),
+        Some(Some(xai_grok_sampling_types::ToolResultRepair::UserCancelled)),
+        "the durable stamp is there for the restart heal (R2d)"
+    );
+    assert!(matches!(on_disk.last(), Some(ConversationItem::User(_))), "the prompt is persisted");
+    // A second Inactive prompt still works.
+    disk.log.lock().unwrap().clear();
+    actor.push_user_message(ConversationItem::user("second prompt"));
+    actor.settle_native_cancel_ack().await;
+    assert_eq!(disk.log(), vec!["m"], "the next prompt lands, nothing else is retried");
+    assert_eq!(
+        serde_json::to_string(&actor.state.conversation).unwrap(),
+        serde_json::to_string(&*disk.history.lock().unwrap()).unwrap(),
+        "memory and disk agree after the second prompt"
+    );
+    // A Selected registration later in this process sees native closed.
+    disk.fail_native.store(false, SeqCst);
+    let key = actor.state.native.issuer.registration_key();
+    let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let _ = actor
+        .register_native_history_owner(
+            key,
+            "mock".into(),
+            "owner-run".into(),
+            kpb_domain(&config),
+            NativeProjectionOwner::OwningPrimary,
+            active,
+        )
+        .await;
+    actor.settle_native_cancel_ack().await;
+    assert_eq!(actor.state.native.unavailable, Some(S3lUnavailable::Persistence), "fail-closed for the process");
+    let (reply, read) = tokio::sync::oneshot::channel();
+    actor
+        .handle_command(crate::commands::ChatStateCommand::ReadNativeHistory { reply })
+        .await;
+    assert_eq!(
+        read.await.unwrap().err(),
+        Some(S3lUnavailable::Persistence),
+        "ReadNativeHistory refuses with the stored reason"
+    );
+    assert_eq!(kpb_plan(&actor).0, Err(S3lUnavailable::Persistence), "the Selected send refuses");
+}
+
+/// add31 stamp scope (i): stamped under the `write_native_cancel` gate. Since
+/// øp Q1/Q2 the switch is on, so every mode stamps; the `Some(false)` row is the
+/// test-only override standing in for the old held default.
+#[tokio::test]
+async fn kp_port_b_stamp_scope_follows_the_cancel_gate() {
+    use xai_grok_sampling_types::ToolResultRepair;
+    use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
+    let (base, items, _) = kpb_live();
+    for (requirement, switch, halt, expect) in [
+        (None, None, false, Some(ToolResultRepair::UserCancelled)),
+        (Some(NativeHistoryRequirement::Inactive), None, false, Some(ToolResultRepair::UserCancelled)),
+        (Some(NativeHistoryRequirement::Inactive), None, true, Some(ToolResultRepair::HarnessHalted)),
+        (Some(NativeHistoryRequirement::Inactive), Some(false), false, None),
+        (Some(NativeHistoryRequirement::Selected), None, false, Some(ToolResultRepair::UserCancelled)),
+        (Some(NativeHistoryRequirement::Selected), None, true, Some(ToolResultRepair::HarnessHalted)),
+        (Some(NativeHistoryRequirement::Inactive), Some(true), false, Some(ToolResultRepair::UserCancelled)),
+    ] {
+        let disk = KpbDisk::with(&base);
+        let mut actor = kpb_session(&items, &disk).await;
+        actor.state.native.last_bound_requirement = requirement;
+        actor.state.native.cancel_writes_in_inactive_override = switch;
+        if halt {
+            actor.repair_dangling_after_harness_halt("kpb", HashMap::new());
+        } else {
+            actor.push_user_message(ConversationItem::user("next prompt"));
+        }
+        assert_eq!(
+            kpb_stamp_of(&disk.history.lock().unwrap(), "c1"),
+            Some(expect),
+            "persisted stamp, requirement={requirement:?} switch={switch:?} halt={halt}"
+        );
+        assert_eq!(kpb_stamp_of(&actor.state.conversation, "c1"), Some(expect));
+    }
+}
+
+/// c12 (add31, covers n2): a real result whose text starts with the cancel
+/// prefix, supplied through `answers` or pushed as a real tool result, is
+/// never stamped, and survives the load.
+#[tokio::test]
+async fn kp_port_b_c12_echo_of_the_cancel_text_is_never_stamped() {
+    let prefix = "Tool execution was cancelled by the user (tool `alpha__lookup` was not executed).";
+    let (base, items, _) = kpb_live();
+    // (a) a supplied answer on the harness-halt repair.
+    let disk = KpbDisk::with(&base);
+    let mut actor = kpb_session(&items, &disk).await;
+    kpb_selected(&mut actor);
+    actor.repair_dangling_after_harness_halt("kpb", HashMap::from([("c1".to_string(), prefix.to_string())]));
+    assert_eq!(kpb_stamp_of(&disk.history.lock().unwrap(), "c1"), Some(None), "(a) supplied answer");
+    let reloaded = kpb_actor(disk.history.lock().unwrap().clone(), &KpbDisk::with(&base)).await;
+    assert!(reloaded.state.native.load_repaired.is_empty(), "(a) no rep id from an answer");
+    // (b) a real tool result pushed by the tool runner.
+    let disk = KpbDisk::with(&base);
+    let mut actor = kpb_session(&items, &disk).await;
+    kpb_selected(&mut actor);
+    actor.push_message(ConversationItem::tool_result("c1", prefix));
+    actor.push_user_message(ConversationItem::user("next prompt"));
+    assert!(!disk.log().contains(&"k"), "(b) nothing dangled, nothing cancelled");
+    assert_eq!(kpb_stamp_of(&disk.history.lock().unwrap(), "c1"), Some(None), "(b) real result");
+    let mut reloaded = kpb_actor(disk.history.lock().unwrap().clone(), &disk).await;
+    assert!(reloaded.state.native.load_repaired.is_empty(), "(b) no rep id from a real result");
+    reloaded.apply_native_load_cancels(true);
+    let checkpoint = reloaded.state.native.checkpoint.clone().unwrap();
+    assert!(kpb_states(&checkpoint).contains(&"LivePending".to_string()), "(b) survives load");
+    assert_eq!(kpb_deliveries(&checkpoint), vec!["Waiting".to_string()]);
+}
+
+/// add31 ask: a Selected owner registration with no checkpoint on disk does
+/// not refuse for that reason; the load pass has nothing to evaluate and
+/// keeps the ids.
+#[tokio::test]
+async fn kp_port_b_owner_registration_without_a_checkpoint_does_not_refuse() {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let (_, items, _) = kpb_live();
+    let disk = KpbDisk::default();
+    let config = kpb_messages_config();
+    let mut actor = kpb_actor_with(items.clone(), &disk, config.clone()).await;
+    assert!(actor.state.native.checkpoint.is_none());
+    assert_eq!(actor.state.native.load_repaired, vec!["c1".to_string()]);
+    let key = actor.state.native.issuer.registration_key();
+    let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let guard = actor
+        .register_native_history_owner(
+            key,
+            "mock".into(),
+            "owner-run".into(),
+            kpb_domain(&config),
+            NativeProjectionOwner::OwningPrimary,
+            active,
+        )
+        .await;
+    assert!(guard.is_ok(), "no checkpoint is not a refusal: {:?}", guard.as_ref().err());
+    assert!(!disk.log().contains(&"k"));
+    assert_eq!(actor.state.native.unavailable, None);
+    assert_eq!(actor.state.native.load_repaired, vec!["c1".to_string()], "nothing evaluated");
+}
+
 // ============================================================================
 // R3 late tool-result dedup, keep-first (apex add33 a+b′; øp Q4/Q5)
 // ============================================================================
