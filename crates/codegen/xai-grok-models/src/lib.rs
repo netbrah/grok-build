@@ -94,6 +94,7 @@ pub struct DefaultModelEntry {
     /// Native hosted tool discovery (S3a): row advertises the model-side
     /// `tool_search` contract. Additive; absent = off.
     pub supports_search_tool: Option<bool>,
+    pub tool_search_variants: Option<xai_grok_sampling_types::ToolSearchVariants>,
     /// Responses-lite declaration placement (tools ride a leading
     /// `additional_tools` input item, not top-level `tools`). Additive; absent = off.
     pub use_responses_lite: Option<bool>,
@@ -153,6 +154,33 @@ pub fn default_session_summary_model() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_tool_search_variants_pin_only_fleet_claude_rows_to_regex() {
+        let defaults: DefaultModels = serde_json::from_str(DEFAULT_MODELS_JSON).unwrap();
+        let claude_ids = ["claude-opus-5.5", "claude-sonnet-5.5"];
+        let mut selected = Vec::new();
+        for row in &defaults.models {
+            let id = row.id.as_deref().unwrap_or(&row.model);
+            if claude_ids.contains(&id) {
+                selected.push(id);
+                assert_eq!(row.supports_search_tool, Some(true), "{id}");
+                assert_eq!(row.api_backend, Some(ApiBackend::Messages), "{id}");
+                assert_eq!(
+                    row.tool_search_variants.as_ref().map(|v| v.as_slice()),
+                    Some([xai_grok_sampling_types::ToolSearchVariant::Regex].as_slice()),
+                    "{id}: the actual baked row must select regex only"
+                );
+            } else {
+                assert!(
+                    row.tool_search_variants.is_none(),
+                    "{id}: preserve the existing search variant default"
+                );
+            }
+        }
+        selected.sort_unstable();
+        assert_eq!(selected, claude_ids);
+    }
 
     /// S3a (apex-ayl.142, T2): the two capability flags parse from the
     /// baked catalog; absent-on-row = off by default.

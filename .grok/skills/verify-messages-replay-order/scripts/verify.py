@@ -15,6 +15,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[4]
 TARGET = Path("/Users/palanisd/hts-ship-native-target")
+EVIDENCE = Path("/Users/palanisd/Projects/upstream/grok/plans/items/ship-gemini-merge/.scratch/regex-search/replay-order-contract")
 SOURCE = ROOT / "crates/codegen/xai-grok-sampler/src/stream/messages.rs"
 PREFIX = "stream::messages::tests::replay_order_contract::"
 MIN_FREE = 8 * 1024**3
@@ -219,11 +220,12 @@ def prove(receipts, records, restores):
 
 
 def main():
+    os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prove", action="store_true", help="temporarily test and hash-restore two real-code mutants")
     parser.add_argument("--update-lock", action="store_true", help="allow the initial dev-dependency lockfile update")
     args = parser.parse_args()
-    receipts = TARGET / ".replay-order-contract" / (time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + f"-{os.getpid()}")
+    receipts = EVIDENCE / (time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + f"-{os.getpid()}")
     receipts.mkdir(parents=True, mode=0o700)
     records = []
     restores = []

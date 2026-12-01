@@ -609,6 +609,10 @@ impl ModelsManager {
             .unwrap_or(false)
     }
 
+    pub(crate) fn model_tool_search_variants(&self, model_id: &str) -> Option<xai_grok_sampling_types::ToolSearchVariants> {
+        self.with_catalog_entry(model_id, |e| e.info().tool_search_variants.clone()).flatten()
+    }
+
     /// The operator's `deferred_tools` list for `model_id`'s catalog row
     /// (apex-waj.86) — the tool NAMES to withhold (`defer_loading`) on the
     /// admitted route, resolved from the comma-separated `[model.<id>]` value

@@ -2408,7 +2408,7 @@ async fn typed_mcp_registration_reaches_messages_deferred_declarations() {
                 let mut placeholders = Vec::new();
                 for (wire, client_count) in [(&body, request.tools.len()), (&control_body, baseline.tools.len())] {
                     let tools = wire["tools"].as_array().unwrap();
-                    assert_eq!(tools.last(), Some(&bm25), "BM25 alone must not stand in for qualified MCP declarations");
+                    assert_eq!(tools.last(), Some(&bm25), "the search definition alone must not stand in for qualified MCP declarations");
                     let found: Vec<_> = tools.iter().enumerate().filter(|(_, tool)| tool["name"] == "DeferredToolPlaceholder").collect();
                     assert_eq!(found.len(), 1);
                     assert_eq!(found[0].0, client_count);
@@ -2455,9 +2455,9 @@ async fn typed_mcp_registration_reaches_messages_deferred_declarations() {
             assert_eq!(control_placeholders[0].0, control_clients.len());
             assert_eq!(placeholders[0].1, control_placeholders[0].1, "inherited placeholder must remain byte-equivalent to the builtin control");
             assert_eq!(placeholders[0].1["defer_loading"], true);
-            let bm25 = serde_json::json!({"type":"tool_search_tool_bm25_20251119","name":"tool_search_tool_bm25"});
-            assert_eq!(tools.last(), Some(&bm25));
-            assert_eq!(control_tools.last(), Some(&bm25));
+            let search = serde_json::json!({"type":"tool_search_tool_bm25_20251119","name":"tool_search_tool_bm25"});
+            assert_eq!(tools.last(), Some(&search));
+            assert_eq!(control_tools.last(), Some(&search));
             assert_eq!(tools.len(), clients.len() + 2, "D2 region is empty and BM25 follows the single placeholder");
             assert_eq!(control_tools.len(), control_clients.len() + 2);
         }
@@ -9309,6 +9309,7 @@ async fn u3_bridge_identity_surfaces() {
             hosted_tools: Vec::new(),
             model: binding.config.model.clone(),
             supports_search_tool: true,
+            tool_search_variants: binding.config.tool_search_variants.clone(),
             reasoning_effort: binding.config.reasoning_effort,
             ultra_wire_effort: binding.config.ultra_wire_effort,
             backend: ApiBackend::Responses,

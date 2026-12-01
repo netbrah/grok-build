@@ -654,15 +654,10 @@ impl SessionActor {
                 };
                 match item.kind() {
                     ToolSearchKind::ServerToolUse => {
-                        let Some(query) = item.query() else {
+                        let Some((title, kind, raw_input)) = messages_tool_search_display(&item) else {
                             return;
                         };
                         self.record_turn_first_token(Some(&request_id));
-                        let (title, kind, mut raw_input) =
-                            tool_search_display(query, item.limit().unwrap_or(0));
-                        if item.limit().is_none() {
-                            raw_input.as_object_mut().unwrap().remove("limit");
-                        }
                         self.send_update(
                             acp::SessionUpdate::ToolCall(
                                 acp::ToolCall::new(acp::ToolCallId::new(Arc::from(call_id)), title)

@@ -1,14 +1,14 @@
 {
  "schema_version": 1,
- "generated_at": "2026-11-29T22:10:39Z",
+ "generated_at": "2026-12-01T21:30:51Z",
  "gate": "scripts/catalog_gate.py (apex-ayl.128 ZC-SUBSET-DRIFT-1)",
  "inputs": {
   "generated": {
-   "path": "crates/codegen/xai-grok-models/catalog_generated.json",
+   "path": "/x/eng/apex/build/apexai-src-1f23dac8/crates/codegen/xai-grok-models/catalog_generated.json",
    "generated_at": "2026-10-19T21:00:21.116268+00:00"
   },
-  "overlay": "crates/codegen/xai-grok-models/catalog_overlay.json",
-  "schema": "/Users/palanisd/Projects/upstream/wt/grok-ship-native/crates/codegen/xai-grok-shell/config.schema.json",
+  "overlay": "/x/eng/apex/build/apexai-src-1f23dac8/crates/codegen/xai-grok-models/catalog_overlay.json",
+  "schema": "/x/eng/apex/build/apexai-src-1f23dac8/crates/codegen/xai-grok-shell/config.schema.json",
   "digest": null
  },
  "counts": {
@@ -346,10 +346,9 @@
   "source": null,
   "skip_reason": "catalog-digest.json not found (searched the documented candidate paths) \u2014 effort advisory skipped; the bake proceeds without it",
   "searched": [
-   "/Users/palanisd/Projects/upstream/wt/grok-ship-native/grok/plans/model/data/catalog-digest.json",
-   "/Users/palanisd/Projects/upstream/wt/grok-hts-history/grok/plans/model/data/catalog-digest.json",
-   "/Users/palanisd/Projects/upstream/wt/grok/plans/model/data/catalog-digest.json",
-   "/Users/palanisd/.grok/catalog-digest.json"
+   "/x/eng/apex/build/apexai-src-1f23dac8/grok/plans/model/data/catalog-digest.json",
+   "/x/eng/apex/build/grok/plans/model/data/catalog-digest.json",
+   "/u/palanisd/.grok/catalog-digest.json"
   ],
   "advisories": []
  },

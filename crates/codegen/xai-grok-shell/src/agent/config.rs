@@ -1854,6 +1854,14 @@ impl Config {
     }
     pub fn new_from_toml_cfg(raw_config: &toml::Value) -> Result<Self, String> {
         let raw_config = &xai_grok_login::expand_auth_alias(raw_config);
+        if let Some(models) = raw_config.get("model").and_then(toml::Value::as_table) {
+            for (row, model) in models {
+                if let Some(value) = model.get("tool_search_variants") {
+                    value.clone().try_into::<xai_grok_sampling_types::ToolSearchVariants>()
+                        .map_err(|error| format!("model.{row}.tool_search_variants: {error}"))?;
+                }
+            }
+        }
         let super::config_model_override_parse::ParsedModelOverrides {
             models: config_models,
             warnings: config_warnings,
@@ -3555,6 +3563,9 @@ pub(crate) fn resolve_model_list(
                 if entry.info.agent_type == DEFAULT_AGENT_TYPE {
                     entry.info.agent_type.clone_from(&donor.info.agent_type);
                 }
+                if entry.info.tool_search_variants.is_none() {
+                    entry.info.tool_search_variants.clone_from(&donor.info.tool_search_variants);
+                }
                 if entry.info.api_backend == ApiBackend::default()
                     && entry.info.feed_api_backend.is_none()
                     // An explicit live family remains routing authority.
@@ -4871,6 +4882,7 @@ pub(crate) fn entry_config_from_default_row(
         multi_agent_v2: row.multi_agent_v2,
         strict_responses_input: row.strict_responses_input.unwrap_or(false),
         supports_search_tool: row.supports_search_tool.unwrap_or(false),
+        tool_search_variants: row.tool_search_variants.clone(),
         use_responses_lite: row.use_responses_lite.unwrap_or(false),
         base_url: row
             .base_url
@@ -4992,6 +5004,9 @@ pub struct ModelEntryConfig {
     /// `tool_search` contract. Absent = false (gate stays closed).
     #[serde(default)]
     pub supports_search_tool: bool,
+    /// Ordered native Messages search variants; absent defaults to BM25.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_search_variants: Option<xai_grok_sampling_types::ToolSearchVariants>,
     /// Responses-lite declaration placement (S3a): tools ride a leading
     /// `additional_tools` input item, not top-level `tools`. Absent = false.
     #[serde(default)]
@@ -5240,6 +5255,7 @@ impl Default for ModelEntryConfig {
             multi_agent_v2: None,
             strict_responses_input: false,
             supports_search_tool: false,
+            tool_search_variants: None,
             use_responses_lite: false,
             feed_max_input_tokens: None,
             feed_max_output_tokens: None,
@@ -5285,6 +5301,9 @@ pub struct ConfigModelOverride {
     /// on the same binary.
     #[serde(default)]
     pub supports_search_tool: Option<bool>,
+    /// Ordered Messages native search types: bm25, regex, or both; absent inherits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_search_variants: Option<xai_grok_sampling_types::ToolSearchVariants>,
     /// Native hosted tool discovery (S3a): the operator's per-row list of tool
     /// NAMES to withhold on the admitted route, comma-separated. Absent leaves
     /// the row's list untouched (inherit); a present value replaces it.
@@ -5436,6 +5455,9 @@ impl ConfigModelOverride {
         }
         if let Some(v) = self.supports_search_tool {
             entry.info.supports_search_tool = v;
+        }
+        if let Some(variants) = &self.tool_search_variants {
+            entry.info.tool_search_variants = Some(variants.clone());
         }
         if let Some(ref v) = self.deferred_tools {
             entry.info.deferred_tools = v
@@ -5643,6 +5665,9 @@ pub struct ModelInfo {
     /// this through the existing config plumbing. Default false (off).
     #[serde(default)]
     pub supports_search_tool: bool,
+    /// Ordered native Messages search variants; absent defaults to BM25.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_search_variants: Option<xai_grok_sampling_types::ToolSearchVariants>,
     /// Native hosted tool discovery (S3a): the operator's per-row list of tool
     /// NAMES to withhold (`defer_loading: true`) on the admitted route. Empty
     /// withholds nothing, so an unmarked row stays byte-identical to the
@@ -5816,6 +5841,7 @@ impl ModelInfo {
             multi_agent_v2: None,
             strict_responses_input: false,
             supports_search_tool: false,
+            tool_search_variants: None,
             deferred_tools: Vec::new(),
             use_responses_lite: false,
             base_url: String::new(),
@@ -5879,6 +5905,7 @@ impl ModelInfo {
             multi_agent_v2: entry.multi_agent_v2.clone(),
             strict_responses_input: entry.strict_responses_input,
             supports_search_tool: entry.supports_search_tool,
+            tool_search_variants: entry.tool_search_variants.clone(),
             deferred_tools: Vec::new(),
             use_responses_lite: entry.use_responses_lite,
             base_url: entry.base_url.clone(),
@@ -6684,6 +6711,7 @@ pub(crate) fn resolve_aux_model_sampling_config(
                 multi_agent_v2: None,
                 strict_responses_input: false,
                 supports_search_tool: false,
+                tool_search_variants: None,
                 deferred_tools: Vec::new(),
                 use_responses_lite: false,
                 model: catalog_entry
@@ -7077,6 +7105,7 @@ pub(crate) fn sampling_config_for_model(
         stop_sequences,
         disable_parallel_tool_use: info.disable_parallel_tool_use,
         tool_cache_breakpoint,
+        tool_search_variants: info.tool_search_variants.clone(),
         server_tools,
         mcp_servers: info.mcp_servers.clone(),
         mcp_toolset_server,
@@ -7153,6 +7182,7 @@ fn resolve_hidden_default_web_search_sampling_config(
             multi_agent_v2: None,
             strict_responses_input: false,
             supports_search_tool: false,
+            tool_search_variants: None,
             deferred_tools: Vec::new(),
             use_responses_lite: false,
             model: model_id.to_owned(),
