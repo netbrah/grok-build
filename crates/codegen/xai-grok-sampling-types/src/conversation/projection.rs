@@ -5594,4 +5594,86 @@ mod tests {
             "native KEEP spends no F budget"
         );
     }
+
+    fn r7_admitted_messages_keep() -> (String, TargetRoute, DiscoveryOrigin, NativeQualification) {
+        let domain = NativeReplayDomain {
+            backend: crate::ApiBackend::Messages,
+            dialect: NativeReplayDialect::Messages,
+            model: "claude-opus-5.5".into(),
+            row: "claude-opus-5.5".into(),
+            provider: "offline".into(),
+            deployment: "loopback".into(),
+            deployment_revision: "1".into(),
+            endpoint: "https://offline.invalid/v1".into(),
+            principal: "nonsecret-fixture".into(),
+        };
+        let admission = crate::SearchAdmission {
+            supports_search_tool: true,
+            has_searchable_tools: true,
+        };
+        let target = TargetRoute::new(crate::ApiBackend::Messages, Boundary::Vertex, admission);
+        let shape = NativeReplayShape {
+            family: crate::conversation::native_search_history::NativeReplayFamily::MessagesServer,
+            keyless_server: false,
+            output_id_present: false,
+            completed: true,
+            result_error: false,
+            referenced_members: 0,
+        };
+        let origin = DiscoveryOrigin {
+            boundary: Boundary::Vertex,
+            owner_model_id: Some(domain.model.clone()),
+        };
+        let qualification = NativeQualification {
+            source: Some(domain.clone()),
+            target: Some(domain.clone()),
+            request: Some(domain.clone()),
+            original_admission: admission,
+            shape: shape.clone(),
+            receipt: Some(NativeShapeReceipt {
+                target: domain.clone(),
+                shape,
+                receipt_id: "offline-approved".into(),
+            }),
+            intact_membership: true,
+            current_backing: true,
+            faithful_identity: true,
+        };
+        (domain.model, target, origin, qualification)
+    }
+
+    #[test]
+    fn k1_admitted_qualified_shape_miss_is_demote() {
+        let (model, target, origin, qualification) = r7_admitted_messages_keep();
+        assert_eq!(
+            discovery_tier(&model, &target, &origin, &qualification),
+            DiscoveryTier::Keep,
+            "admitted Messages keep is the control; a shape re-stamp is not this check"
+        );
+        let (model, target, origin, mut empty_id) = r7_admitted_messages_keep();
+        empty_id.receipt.as_mut().unwrap().receipt_id.clear();
+        assert_eq!(
+            discovery_tier(&model, &target, &origin, &empty_id),
+            DiscoveryTier::Demote,
+            "an empty receipt_id fails qualified_shape at projection.rs:925-929"
+        );
+        let (model, target, origin, mut other_target) = r7_admitted_messages_keep();
+        other_target.receipt.as_mut().unwrap().target.model = "other-model".into();
+        assert_eq!(
+            discovery_tier(&model, &target, &origin, &other_target),
+            DiscoveryTier::Demote,
+            "a mismatched receipt.target fails qualified_shape; a shape mismatch is not the kill because offline-approved re-stamps shape"
+        );
+    }
+
+    #[test]
+    fn k1_admitted_owner_model_mismatch_is_demote() {
+        let (model, target, mut origin, qualification) = r7_admitted_messages_keep();
+        origin.owner_model_id = Some("other-model".into());
+        assert_eq!(
+            discovery_tier(&model, &target, &origin, &qualification),
+            DiscoveryTier::Demote,
+            "owner_model_id must match source.model at projection.rs:931"
+        );
+    }
 }
