@@ -13905,10 +13905,12 @@ async fn kp_port_b_c14_failed_registration_write_then_full_history_write_heals()
         "the disk checkpoint is still pre-cancel"
     );
     let log = disk.log();
-    if let Some(h) = log.iter().position(|w| *w == "h") {
-        let k = log.iter().position(|w| *w == "k").expect("k queued");
-        assert!(k < h, "k before h: {log:?}");
-    }
+    let k = log.iter().position(|w| *w == "k");
+    let h = log.iter().position(|w| *w == "h");
+    assert!(
+        matches!((k, h), (Some(k), Some(h)) if k < h),
+        "the registration queues k, then the stamped history h: {log:?}"
+    );
     // 4. Any later full-history write persists the in-memory history.
     actor.rewrite_history(super::mutations::HistoryRewrite::RetainedPrune, |_| 1);
     assert_eq!(disk.log().last(), Some(&"h"));
@@ -13944,6 +13946,62 @@ async fn kp_port_b_c14_failed_registration_write_then_full_history_write_heals()
     );
     kpb_assert_healed(&reloaded, &disk, "c14");
     kpb_assert_synthetic_result_sent(&reloaded, "c14");
+}
+
+/// HL m3: a registration refused by the target-identity checks runs no load
+/// pass, so it writes no cancel (k) and no stamped history (h), and keeps the
+/// load-repaired ids for a later, accepted registration.
+#[tokio::test]
+async fn kp_port_b_refused_registration_writes_no_cancel() {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let (base, items, _) = kpb_live();
+    let disk = KpbDisk::with(&base);
+    *disk.history.lock().unwrap() = items.clone();
+    let config = kpb_messages_config();
+    let mut actor = kpb_actor_with(items.clone(), &disk, config.clone()).await;
+    assert_eq!(actor.state.native.load_repaired, vec!["c1".to_string()]);
+    disk.log.lock().unwrap().clear();
+    let mut wrong_model = kpb_domain(&config);
+    wrong_model.model = format!("{}-other", config.model);
+    let mut wrong_endpoint = kpb_domain(&config);
+    wrong_endpoint.endpoint = "https://elsewhere.invalid/messages".into();
+    for (leg, target) in [("model", wrong_model), ("endpoint", wrong_endpoint)] {
+        let key = actor.state.native.issuer.registration_key();
+        let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let refused = actor
+            .register_native_history_owner(
+                key,
+                "mock".into(),
+                "owner-run".into(),
+                target,
+                NativeProjectionOwner::OwningPrimary,
+                active,
+            )
+            .await;
+        assert_eq!(refused.err(), Some(NativeUnavailable::UnknownIdentity), "{leg}: refused");
+        actor.settle_native_cancel_ack().await;
+        assert!(disk.log().is_empty(), "{leg}: a refused registration writes nothing: {:?}", disk.log());
+        assert_eq!(kpb_stamp_of(&actor.state.conversation, "c1"), Some(None), "{leg}: not stamped");
+        assert_eq!(actor.state.native.load_repaired, vec!["c1".to_string()], "{leg}: ids kept");
+        assert!(kpb_states(&disk.stored()).contains(&"LivePending".to_string()));
+    }
+    // The accepted registration then runs the pass.
+    let key = actor.state.native.issuer.registration_key();
+    let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let guard = actor
+        .register_native_history_owner(
+            key,
+            "mock".into(),
+            "owner-run".into(),
+            kpb_domain(&config),
+            NativeProjectionOwner::OwningPrimary,
+            active,
+        )
+        .await;
+    assert!(guard.is_ok(), "accepted: {:?}", guard.as_ref().err());
+    actor.settle_native_cancel_ack().await;
+    assert_eq!(disk.log(), vec!["k", "h"], "the accepted registration cancels, then stamps");
+    assert!(!kpb_states(&disk.stored()).contains(&"LivePending".to_string()));
 }
 
 fn kpb_stamp_of(items: &[ConversationItem], id: &str) -> Option<Option<xai_grok_sampling_types::ToolResultRepair>> {

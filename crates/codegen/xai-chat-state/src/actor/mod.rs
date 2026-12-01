@@ -1077,8 +1077,6 @@ impl ChatStateActor {
         }
         self.state.native.lineage = Some(read.lineage);
         self.state.native.checkpoint = read.checkpoint;
-        // kp-port-b load pass: an owner registration is a Selected send.
-        self.apply_native_load_cancels(true);
         NativeProjectionDomain::from(&target).validate()?;
         if target.model != self.state.sampling_config.model
             || target.backend != self.state.sampling_config.api_backend
@@ -1104,6 +1102,10 @@ impl ChatStateActor {
             lineage,
             self.state.native.next_run,
         )?;
+        // kp-port-b load pass: an owner registration is a Selected send. It runs
+        // only after every refusal above, so a refused registration writes no
+        // cancel (k) and no stamped history (h); nothing above reads its effects.
+        self.apply_native_load_cancels(true);
         let token = crate::NativeHistoryOwnerToken::new(seal);
         self.state.native.owner = Some(token.clone());
         self.state.native.owner_target = Some(target);

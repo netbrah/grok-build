@@ -30,9 +30,6 @@ fn item_kind_str(item: &ConversationItem) -> &'static str {
     }
 }
 
-/// Derived-state matrix for in-place history rewrites: each kind picks turn-capture
-/// handling and persistence flavor here. Item-count-changing rewrites use
-/// [`ChatStateActor::replace_conversation`], which also reseeds token totals.
 /// What [`ChatStateActor::write_native_cancel`] did with the repaired ids.
 #[derive(Debug, PartialEq)]
 pub(super) enum NativeCancelQueued {
@@ -44,6 +41,9 @@ pub(super) enum NativeCancelQueued {
     Queued(Vec<String>),
 }
 
+/// Derived-state matrix for in-place history rewrites: each kind picks turn-capture
+/// handling and persistence flavor here. Item-count-changing rewrites use
+/// [`ChatStateActor::replace_conversation`], which also reseeds token totals.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum HistoryRewrite {
     /// Dedup / dangling-tool-call repair: may add or remove items ahead of
