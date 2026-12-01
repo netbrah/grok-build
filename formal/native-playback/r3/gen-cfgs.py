@@ -25,6 +25,23 @@ for env, (fl, order, lp, cr, ec, la, nt) in envs.items():
       with open(f"cfg/AC_{env}_{opt}__{inv}.cfg", "w") as f:
         f.write(f'CONSTANTS\n  OPTION = "{opt}"\n  FLIP = {B(fl)}\n  ORDER = "{order}"\n  LOADPASS = "{lp}"\n'
                 f'  CRASH = {B(cr)}\n  ECHO = {B(ec)}\n  LATE = {B(la)}\n  NOTEXT = {B(nt)}\n  MaxSends = 2\n'
+                f'  INACT = FALSE\n  SWITCHW = TRUE\n  KFAIL = FALSE\n'
                 f'SPECIFICATION Spec\nINVARIANT TypeOK\nINVARIANT {inv}\n')
       n += 1
+# E: PR #25 @35ee7192 impl-faithful: opt3, FLIP, k before h, rep load pass, full adversary + crash
+pr25 = {  # INACT SWITCHW KFAIL
+  "sel":       (0, 0, 0),
+  "inact_nw":  (1, 0, 0),
+  "inact_w":   (1, 1, 0),
+  "kfail":     (0, 0, 1),
+  "inact_w_kfail": (1, 1, 1),
+}
+for env, (ia, sw, kf) in pr25.items():
+  for inv in safety + wits + ["W_NoUnav"]:
+    with open(f"cfg/AC_pr25_{env}__{inv}.cfg", "w") as f:
+      f.write(f'CONSTANTS\n  OPTION = "opt3"\n  FLIP = TRUE\n  ORDER = "k"\n  LOADPASS = "repaired"\n'
+              f'  CRASH = TRUE\n  ECHO = TRUE\n  LATE = TRUE\n  NOTEXT = TRUE\n  MaxSends = 2\n'
+              f'  INACT = {B(ia)}\n  SWITCHW = {B(sw)}\n  KFAIL = {B(kf)}\n'
+              f'SPECIFICATION Spec\nINVARIANT TypeOK\nINVARIANT {inv}\n')
+    n += 1
 print(n)
