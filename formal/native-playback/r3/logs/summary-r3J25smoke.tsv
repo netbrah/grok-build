@@ -1,0 +1,11 @@
+AC_pr25c_sel_ok__NoSynthReplay	V	910	601	6	trace=6	fin=1
+AC_r1r2d_none_sel_ok__NoSynthReplay	P	3783	2073	13	trace=0	fin=1
+AC_r1r2d_none_inact_nw_ok__NoSynthReplay	P	3795	2073	13	trace=0	fin=1
+AC_r1r2d_none_sel_lunav__NoSynthReplay	P	8327	3643	13	trace=0	fin=1
+AC_r1r2d_none_inact_nw_D__NoSynthReplay	P	6076	2935	13	trace=0	fin=1
+AC_pr25j_none_sel_ok__NoSynthReplay	P	14305	5798	14	trace=0	fin=1
+AC_pr25j_none_inact_nw_ok__NoSynthReplay	P	14317	5798	14	trace=0	fin=1
+AC_pr25j_none_sel_lunav__NoSynthReplay	P	29629	10261	14	trace=0	fin=1
+AC_pr25j_a_bp_sel_ok__NoSynthReplay	P	10777	4267	14	trace=0	fin=1
+AC_pr25j_a_bp_sel_ok__W_NoCompactRefuse	V	299	192	5	trace=5	fin=1
+AC_pr25j_none_sel_ok__NoRewriteAfterSend	V	1809	877	7	trace=7	fin=1

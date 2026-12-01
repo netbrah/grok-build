@@ -18,7 +18,7 @@ safety = ["NoSynthReplay", "NoContAfterOmit", "NoRealAbandoned", "NoRealDropped"
           "CancelNotStuck", "MixedNotStuck", "ReloadNotStuck", "NormalNotRefused", "MarkerConsistent"]
 wits = ["W_NoOmit", "W_NoCont", "W_NoMixed", "W_NoLate", "W_NoReloadSend", "W_NoGap"]
 B = lambda b: "TRUE" if b else "FALSE"
-NEUTRAL = '  LQUEUE = FALSE\n  LUNAV = FALSE\n  REGSTAMP = "queued"\n  LATEKEEP = FALSE\n  REGSPLIT = FALSE\n  REGREFUSE = FALSE\n  ENC = "none"\n  SHAPE = "same"\n  DEDUP = "none"\n  LEGACY = FALSE\n  DUPREAL = FALSE\n'
+NEUTRAL = '  LQUEUE = FALSE\n  LUNAV = FALSE\n  REGSTAMP = "queued"\n  LATEKEEP = FALSE\n  REGSPLIT = FALSE\n  REGREFUSE = FALSE\n  ENC = "none"\n  SHAPE = "same"\n  DEDUP = "none"\n  LEGACY = FALSE\n  DUPREAL = FALSE\n  COMPGATE = FALSE\n'
 os.makedirs("cfg", exist_ok=True); n = 0
 for env, (fl, order, lp, cr, ec, la, nt) in envs.items():
   for opt in opts:
@@ -74,14 +74,14 @@ for mut in ["keepstamp", "textstamp"]:
       fcfg(f"AC_Fmut_{mut}_sel_{br}", "marked", "always", 0, 0, 0, br, mut, inv); n += 1
 # F': PR #25 @0afcd5ce impl-faithful (add31 landed): marked, stamp gated sel||switch at cancel,
 # switch-only at load, full-history writes on, crash x2
-def bcfg(name, ia, sw, kf, br, lf, cd, inv, ls="switch", lq=0, lu=0, rs="queued", lk=0, rg=0, enc="none", shape="same", dd="none", lg=0, dr=0, late=1):
+def bcfg(name, ia, sw, kf, br, lf, cd, inv, ls="switch", lq=0, lu=0, rs="queued", lk=0, rg=0, enc="none", shape="same", dd="none", lg=0, dr=0, late=1, cg=0):
   with open(f"cfg/{name}__{inv}.cfg", "w") as f:
     f.write(f'CONSTANTS\n  OPTION = "opt3"\n  FLIP = TRUE\n  ORDER = "k"\n  LOADPASS = "marked"\n'
             f'  CRASH = TRUE\n  ECHO = TRUE\n  LATE = {B(late)}\n  NOTEXT = TRUE\n  MaxSends = 2\n'
             f'  INACT = {B(ia)}\n  SWITCHW = {B(sw)}\n  KFAIL = {B(kf)}\n'
             f'  BR = "{br}"\n  STAMP = "gated"\n  MUT = "none"\n  MAXCRASH = 2\n  LATEPOST = FALSE\n'
             f'  LOADSTAMP = "{ls}"\n  LFAIL = {B(lf)}\n  FULLW = TRUE\n  COMPACTDROP = {B(cd)}\n'
-            f'  LQUEUE = {B(lq)}\n  LUNAV = {B(lu)}\n  REGSTAMP = "{rs}"\n  LATEKEEP = {B(lk)}\n  REGSPLIT = {B(rg)}\n  REGREFUSE = {B(rg)}\n  ENC = "{enc}"\n  SHAPE = "{shape}"\n  DEDUP = "{dd}"\n  LEGACY = {B(lg)}\n  DUPREAL = {B(dr)}\n'
+            f'  LQUEUE = {B(lq)}\n  LUNAV = {B(lu)}\n  REGSTAMP = "{rs}"\n  LATEKEEP = {B(lk)}\n  REGSPLIT = {B(rg)}\n  REGREFUSE = {B(rg)}\n  ENC = "{enc}"\n  SHAPE = "{shape}"\n  DEDUP = "{dd}"\n  LEGACY = {B(lg)}\n  DUPREAL = {B(dr)}\n  COMPGATE = {B(cg)}\n'
             f'SPECIFICATION Spec\nINVARIANT TypeOK\nINVARIANT {inv}\n')
 brows = [(f"{e}_{br}", ia, sw, 0, br, 0) for e, (ia, sw, _) in fenvs.items() for br in ["ok", "U", "N", "B", "D"]]
 brows += [("kfail_ok", 0, 0, 1, "ok", 0)]
@@ -155,4 +155,32 @@ for dd in ["none", "a_bp"]:
   for sh in ["same", "asst"]:
     for inv in ["No400FromDup", "NoDupResultShipped", "NoSilentRealLossKF", "RealResultReachesProvider", "NoRealDropped", "LegacyHealed"]:
       bcfg(f"AC_Ix_{dd}_realonly_fix_{sh}_messages", 0, 0, 0, "ok", 0, 0, inv, "any", lq=1, lk=1, rg=1, enc="messages", shape=sh, dd=dd, dr=1, late=0); n += 1
+# J: pre-run, Q1 switch on + Q2 loadstamp any, PR #25 still @8cbf6bf0 (head unchanged).
+# DEDUP none vs a_bp. inact_nw names keep the R1 env; SWITCHW is forced true.
+jinv = fsafety
+jinv_h = fsafety + ["No400FromDup", "NoSilentRealLoss", "NoSilentRealLossKF",
+                    "RealResultReachesProvider", "NoDupResultShipped", "LegacyHealed"]
+for dd in ["none", "a_bp"]:
+  for name, ia, _sw, kf, br, lf in crows:
+    lu = 1 if name.endswith("lunav") else 0
+    for inv in jinv:
+      bcfg(f"AC_r1r2d_{dd}_{name}", ia, 1, kf, br, lf, 0, inv, "any", lq=1, lu=lu, lk=1, rg=1, dd=dd); n += 1
+  for shape in ["same", "asst"]:
+    for enc in ["messages", "rcg", "native"]:
+      for inv in jinv_h:
+        bcfg(f"AC_r1r2d_{dd}_h_{shape}_{enc}", 0, 1, 0, "ok", 0, 0, inv, "any", lq=1, lk=1, rg=1, enc=enc, shape=shape, dd=dd); n += 1
+# J: RRP samples on a_bp env rows (informational; not in the 14-inv set)
+for name, ia, _sw, kf, br, lf in [("sel_ok",0,1,0,"ok",0),("inact_nw_ok",1,1,0,"ok",0),("sel_D",0,1,0,"D",0),("kfail_ok",0,1,1,"ok",0)]:
+  lu = 1 if name.endswith("lunav") else 0
+  bcfg(f"AC_r1r2d_a_bp_{name}", ia, 1, kf, br, lf, 0, "RealResultReachesProvider", "any", lq=1, lu=lu, lk=1, rg=1, dd="a_bp"); n += 1
+# J @482405ff: same as AC_r1r2d_* plus COMPGATE (add30 B)
+for dd in ["none", "a_bp"]:
+  for name, ia, _sw, kf, br, lf in crows:
+    lu = 1 if name.endswith("lunav") else 0
+    for inv in jinv + (["W_NoCompactRefuse"] if dd=="a_bp" else []):
+      bcfg(f"AC_pr25j_{dd}_{name}", ia, 1, kf, br, lf, 0, inv, "any", lq=1, lu=lu, lk=1, rg=1, dd=dd, cg=1); n += 1
+  for shape in ["same", "asst"]:
+    for enc in ["messages", "rcg", "native"]:
+      for inv in jinv_h:
+        bcfg(f"AC_pr25j_{dd}_h_{shape}_{enc}", 0, 1, 0, "ok", 0, 0, inv, "any", lq=1, lk=1, rg=1, enc=enc, shape=shape, dd=dd, cg=1); n += 1
 print(n)
