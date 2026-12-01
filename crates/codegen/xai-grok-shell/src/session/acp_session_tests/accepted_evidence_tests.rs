@@ -819,7 +819,9 @@ async fn o1_accepted_5_5_cancel_before_result_is_abandoned_pending() {
 async fn o2_abandoned_pending_plan_is_omit_send_only() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let drive = drive_ra("end_turn", false).await;
+            // post=true reaches validate_decisions on the next Selected send.
+            // The OmitSendOnly clause lives there; the commit alone does not.
+            let drive = drive_ra("end_turn", true).await;
             assert!(
                 drive.actions.iter().any(|action| action == "OmitSendOnly"),
                 "bound_build on R-a is OmitSendOnly/Fresh, commit={} actions={:?}",
