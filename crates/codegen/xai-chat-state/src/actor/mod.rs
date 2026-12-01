@@ -552,7 +552,7 @@ impl ChatStateActor {
                 self.push_message(item);
             }
             ChatStateCommand::PushToolResult { item } => {
-                self.push_message(item);
+                self.push_tool_result(item);
             }
             ChatStateCommand::PushModelOutput { item } => {
                 self.push_model_output(item);

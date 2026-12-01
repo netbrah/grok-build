@@ -3445,8 +3445,94 @@ pub fn synthetic_dangling_result_text(name: &str, reason: DanglingToolCallReason
 
 /// Remove duplicate `ToolResult` entries for the same `tool_call_id`.
 /// The LLM API rejects this with "each tool_use must have a single result".
-/// If a `tool_call_id` appears more than once, only the **last** occurrence is kept (the real result), and earlier duplicates are removed.
+///
+/// Two passes, both run at load, in the integrity pass before every request
+/// build and in `repair_history`:
+/// - Inside the contiguous result run right after the declaring assistant, the
+///   **last** occurrence of an id is kept (unchanged legacy behaviour).
+/// - A result **outside** its declaring assistant's run is dropped when its id
+///   already has an earlier result (keep-first). That is a late result landing
+///   after a cancel or halt was already answered; the first answer is the one the
+///   model saw.
 pub fn dedup_duplicate_tool_results(conversation: &mut Vec<ConversationItem>) -> usize {
+    dedup_in_run_keep_last(conversation) + dedup_out_of_run_keep_first(conversation)
+}
+
+/// Whether `tool_call_id` already has a result for its latest declaring
+/// assistant call (or anywhere, when no assistant declares it).
+/// The push site uses this to keep the first result for a call.
+///
+/// Scope is per declaration (apex add34): a later assistant that declares the
+/// same id again is a new call, and its result is accepted. Providers are not
+/// expected to reuse ids, but none of them documents conversation-wide
+/// uniqueness. The cost of this scope: if a late result for the *old* call
+/// arrives after the id was re-declared and before the new call is answered,
+/// it is attributed to the new call (pinned by the c24 actor test).
+pub fn tool_call_has_result(conversation: &[ConversationItem], tool_call_id: &str) -> bool {
+    for item in conversation.iter().rev() {
+        match item {
+            ConversationItem::ToolResult(tr) if tr.tool_call_id == tool_call_id => return true,
+            ConversationItem::Assistant(a)
+                if a.tool_calls.iter().any(|tc| tc.id.as_ref() == tool_call_id) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Keep-first for results outside their declaring assistant's run.
+/// An assistant that declares an id again starts a new call, so only results
+/// after the latest declaration count as "already answered". Same per-declaration
+/// scope and the same residual as [`tool_call_has_result`]: a late result for
+/// the old call that lands after the re-declaration is kept as the new call's
+/// answer. Providers are not expected to reuse ids.
+fn dedup_out_of_run_keep_first(conversation: &mut Vec<ConversationItem>) -> usize {
+    use std::collections::HashSet;
+    let mut answered: HashSet<String> = HashSet::new();
+    // Ids declared by the assistant whose contiguous result run we are in.
+    let mut run_ids: Option<HashSet<&str>> = None;
+    let mut doomed = vec![false; conversation.len()];
+    for (idx, item) in conversation.iter().enumerate() {
+        match item {
+            ConversationItem::Assistant(a) => {
+                for tc in &a.tool_calls {
+                    answered.remove(tc.id.as_ref());
+                }
+                run_ids = (!a.tool_calls.is_empty())
+                    .then(|| a.tool_calls.iter().map(|tc| tc.id.as_ref()).collect());
+            }
+            ConversationItem::ToolResult(tr) => {
+                let in_own_run = run_ids
+                    .as_ref()
+                    .is_some_and(|ids| ids.contains(tr.tool_call_id.as_str()));
+                if !in_own_run && answered.contains(&tr.tool_call_id) {
+                    if let Some(slot) = doomed.get_mut(idx) {
+                        *slot = true;
+                    }
+                } else {
+                    answered.insert(tr.tool_call_id.clone());
+                }
+            }
+            ConversationItem::System(_)
+            | ConversationItem::User(_)
+            | ConversationItem::BackendToolCall(_)
+            | ConversationItem::Reasoning(_)
+            | ConversationItem::Discovery { .. } => run_ids = None,
+        }
+    }
+    let removed = doomed.iter().filter(|d| **d).count();
+    if removed > 0 {
+        let mut flags = doomed.into_iter();
+        conversation.retain(|_| !flags.next().unwrap_or(false));
+    }
+    removed
+}
+
+/// Keep-last inside the contiguous `ToolResult` run after each assistant.
+fn dedup_in_run_keep_last(conversation: &mut Vec<ConversationItem>) -> usize {
     let mut total_removed = 0;
     let mut i = 0;
 
@@ -5705,6 +5791,85 @@ mod tests {
         // Second run should be a no-op.
         assert_eq!(dedup_duplicate_tool_results(&mut conv), 0);
         assert_eq!(conv.len(), 2);
+    }
+
+    // ====================================================================
+    // R3 late-result dedup (apex add33 b′): keep-first for out-of-run results
+    // ====================================================================
+
+    fn r3_results_for<'a>(conv: &'a [ConversationItem], id: &str) -> Vec<&'a str> {
+        conv.iter()
+            .filter_map(|item| match item {
+                ConversationItem::ToolResult(tr) if tr.tool_call_id == id => {
+                    Some(tr.content.as_ref())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn r3_bprime_same_shape_out_of_run_dup_keeps_first() {
+        // [asst c1, syn, user, real c1]: the late real result sits after the prompt.
+        let mut conv = vec![
+            assistant_with_calls(&[("c1", "run_terminal_cmd")]),
+            ConversationItem::tool_result_error("c1", "cancelled synthetic"),
+            ConversationItem::user("next prompt"),
+            ConversationItem::tool_result("c1", "late real output"),
+        ];
+        assert_eq!(dedup_duplicate_tool_results(&mut conv), 1);
+        assert_eq!(r3_results_for(&conv, "c1"), vec!["cancelled synthetic"]);
+        assert_eq!(conv.len(), 3);
+        assert_eq!(dedup_duplicate_tool_results(&mut conv), 0, "idempotent");
+    }
+
+    #[test]
+    fn r3_bprime_asst_shape_out_of_run_dup_keeps_first() {
+        // [asst c1, syn, user, asst, real c1]: the late real result lands in another
+        // assistant's run, which does not declare c1.
+        let mut conv = vec![
+            assistant_with_calls(&[("c1", "run_terminal_cmd")]),
+            ConversationItem::tool_result_error("c1", "cancelled synthetic"),
+            ConversationItem::user("next prompt"),
+            assistant_with_calls(&[("c2", "grep")]),
+            ConversationItem::tool_result("c1", "late real output"),
+            ConversationItem::tool_result("c2", "found"),
+        ];
+        assert_eq!(dedup_duplicate_tool_results(&mut conv), 1);
+        assert_eq!(r3_results_for(&conv, "c1"), vec!["cancelled synthetic"]);
+        assert_eq!(r3_results_for(&conv, "c2"), vec!["found"]);
+    }
+
+    #[test]
+    fn r3_c22_lone_non_adjacent_result_without_sibling_is_kept() {
+        // A non-adjacent result with no earlier result for its id is not a duplicate:
+        // b′ must leave it alone (that is strip_displaced_tool_results' job, not dedup's).
+        let mut conv = vec![
+            assistant_with_calls(&[("c1", "run_terminal_cmd")]),
+            ConversationItem::user("next prompt"),
+            ConversationItem::tool_result("c1", "only result"),
+        ];
+        assert_eq!(dedup_duplicate_tool_results(&mut conv), 0);
+        assert_eq!(conv.len(), 3);
+        assert_eq!(r3_results_for(&conv, "c1"), vec!["only result"]);
+    }
+
+    #[test]
+    fn r3_bprime_redeclared_id_starts_a_new_answer() {
+        // A later assistant that declares the same id again is a new call: its own
+        // in-run result is not a duplicate of the older call's result.
+        let mut conv = vec![
+            assistant_with_calls(&[("c1", "read_file")]),
+            ConversationItem::tool_result("c1", "first call"),
+            ConversationItem::user("again"),
+            assistant_with_calls(&[("c1", "read_file")]),
+            ConversationItem::tool_result("c1", "second call"),
+        ];
+        assert_eq!(dedup_duplicate_tool_results(&mut conv), 0);
+        assert_eq!(
+            r3_results_for(&conv, "c1"),
+            vec!["first call", "second call"]
+        );
     }
 
     // ========== strip_images tests ==========
