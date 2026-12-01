@@ -14788,3 +14788,117 @@ async fn r3_n1_model_output_drops_late_result() {
         );
     }
 }
+
+/// `(content, stamp)` of every result for `id`, in order.
+fn r3_stamped_results(
+    items: &[ConversationItem],
+    id: &str,
+) -> Vec<(String, Option<xai_grok_sampling_types::ToolResultRepair>)> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::ToolResult(tr) if tr.tool_call_id == id => {
+                Some((tr.content.to_string(), tr.repair))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// n3 (add33 c15/c17, Selected/stamp legs): cancel the live Selected turn by
+/// `route`, push the late real `c1`, then check that memory and the on-disk
+/// history keep the first, stamped synthetic. Restart from disk, register the
+/// Selected owner, and require the kp-port-b heal (`kpb_assert_healed`).
+async fn r3_selected_late_result_leg(route: KpbCancelRoute, leg: &str) {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let (base, items, _) = kpb_live();
+    let disk = KpbDisk::with(&base);
+    *disk.history.lock().unwrap() = items.clone();
+    let mut actor = kpb_session(&items, &disk).await;
+    kpb_selected(&mut actor);
+    match route {
+        KpbCancelRoute::Prompt => actor.push_user_message(ConversationItem::user("next prompt")),
+        KpbCancelRoute::HarnessHalt => {
+            actor.repair_dangling_after_harness_halt("kpb", HashMap::new())
+        }
+    }
+    actor.settle_native_cancel_ack().await;
+    let first = r3_stamped_results(&actor.state.conversation, "c1");
+    assert_eq!(first.len(), 1, "{leg}: the cancel answers c1 once");
+    assert!(
+        first[0].1.is_some(),
+        "{leg}: the synthetic is stamped: {first:?}"
+    );
+    assert_eq!(
+        r3_stamped_results(&disk.history.lock().unwrap(), "c1"),
+        first,
+        "{leg}: the stamped synthetic is on disk"
+    );
+
+    disk.log.lock().unwrap().clear();
+    actor
+        .handle_command(crate::commands::ChatStateCommand::PushToolResult {
+            item: ConversationItem::tool_result("c1", R3_REAL),
+        })
+        .await;
+    assert_eq!(
+        r3_stamped_results(&actor.state.conversation, "c1"),
+        first,
+        "{leg}: memory keeps the first result and its stamp"
+    );
+    assert!(
+        !disk.log().contains(&"m"),
+        "{leg}: the late result is not persisted"
+    );
+    let on_disk = disk.history.lock().unwrap().clone();
+    assert_eq!(
+        r3_stamped_results(&on_disk, "c1"),
+        first,
+        "{leg}: the disk keeps the first result and its stamp"
+    );
+
+    let config = kpb_messages_config();
+    let mut reloaded = kpb_actor_with(on_disk, &disk, config.clone()).await;
+    let key = reloaded.state.native.issuer.registration_key();
+    let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let guard = reloaded
+        .register_native_history_owner(
+            key,
+            "mock".into(),
+            "owner-run".into(),
+            kpb_domain(&config),
+            NativeProjectionOwner::OwningPrimary,
+            active,
+        )
+        .await;
+    assert!(
+        guard.is_ok(),
+        "{leg}: registration: {:?}",
+        guard.as_ref().err()
+    );
+    reloaded.settle_native_cancel_ack().await;
+    assert_eq!(
+        r3_stamped_results(&reloaded.state.conversation, "c1"),
+        first,
+        "{leg}: the reload keeps the stamped synthetic"
+    );
+    kpb_assert_healed(&reloaded, &disk, leg);
+    kpb_assert_synthetic_result_sent(&reloaded, leg);
+    let (_, body) = kpb_plan(&reloaded);
+    assert!(
+        !body.contains(R3_REAL),
+        "{leg}: the late result never ships: {body}"
+    );
+}
+
+/// c15, Selected/stamp leg: cancel with a prompt, then the late real result.
+#[tokio::test]
+async fn r3_c15_selected_late_result_keeps_stamped_synthetic() {
+    r3_selected_late_result_leg(KpbCancelRoute::Prompt, "c15 selected").await;
+}
+
+/// c17, Selected/stamp leg: harness halt (no prompt), then the late real result.
+#[tokio::test]
+async fn r3_c17_selected_late_result_after_halt_keeps_stamped_synthetic() {
+    r3_selected_late_result_leg(KpbCancelRoute::HarnessHalt, "c17 selected").await;
+}
