@@ -40,7 +40,17 @@ EXTENDS Naturals, Sequences, FiniteSets
 CONSTANTS OPTION, FLIP, ORDER, LOADPASS, CRASH, ECHO, LATE, NOTEXT, MaxSends,
           INACT, SWITCHW, KFAIL, BR, STAMP, MUT, MAXCRASH, LATEPOST,
           LOADSTAMP, LFAIL, FULLW, COMPACTDROP, LQUEUE, LUNAV, REGSTAMP, LATEKEEP,
-          REGSPLIT, REGREFUSE
+          REGSPLIT, REGREFUSE, ENC, SHAPE
+\* (H, PR #25 @8cbf6bf0) R3 prompt-between: with LATEKEEP the history keeps two results for
+\*  one id (stamped synthetic before the prompt, late real after it); dedup never merges them
+\*  (run-scoped, ST/conversation.rs:3449-3507). ENC: the encoder of every later request,
+\*  "none" (pre-H, no dup tracking), "messages" (ST/conversation/messages.rs: R1 same-role
+\*  merge :1160-1167, adjacency cleanup :163-274 run at :1576-1578), "rcg" (Responses :651,
+\*  Chat Completions :141, Gemini :128/:176: one output per result, no id dedup),
+\*  "native" (native_pending_context ST/conversation/native_search_history.rs:486-517: the
+\*  tail after the last assistant becomes one user message, one part per item). SHAPE: "same"
+\*  (late real lands before the reply: synthetic, prompt, real merge into one user message) or
+\*  "asst" (an assistant reply sits between the prompt and the late real).
 \* (G', PR #25 @8cbf6bf0) REGSPLIT: reload and the Selected owner registration are separate
 \*  steps. Reload (ChatState::new + bootstrap) keeps load_repaired in memory (lr) and runs
 \*  the bootstrap pass only under the switch (mutations.rs:194, Inactive gate :752); a
@@ -96,11 +106,11 @@ Kinds   == {"wait", "real", "synth"}
 
 VARIABLES cl, echo, dconv, grp, term, waitingC, dur, txt, dtxt, phase, pw,
           didCancel, act, sent, omitted, sends, resumed, gap, unav,
-          stp, dstp, nock, nc, lpReal, lpm, lpAll, lr, lrr, reg
+          stp, dstp, nock, nc, lpReal, lpm, lpAll, lr, lrr, reg, dup, wire
 
 vars == <<cl, echo, dconv, grp, term, waitingC, dur, txt, dtxt, phase, pw,
           didCancel, act, sent, omitted, sends, resumed, gap, unav,
-          stp, dstp, nock, nc, lpReal, lpm, lpAll, lr, lrr, reg>>
+          stp, dstp, nock, nc, lpReal, lpm, lpAll, lr, lrr, reg, dup, wire>>
 
 Ckpt == [g : {"live", "abandoned"}, t : {"none", "cancelled"}, w : SUBSET Clients]
 
@@ -122,7 +132,7 @@ Init ==
   /\ didCancel = FALSE /\ act = "none" /\ sent = [c \in Clients |-> "none"]
   /\ omitted = FALSE /\ sends = 0 /\ resumed = FALSE /\ gap = FALSE /\ unav = FALSE
   /\ stp = {} /\ dstp = {} /\ nock = FALSE /\ nc = 0 /\ lpReal = FALSE /\ lpm = FALSE /\ lpAll = FALSE
-  /\ lr = {} /\ lrr = {} /\ reg = TRUE
+  /\ lr = {} /\ lrr = {} /\ reg = TRUE /\ dup = "no" /\ wire = "none"
 
 EchoSet == IF ECHO THEN BOOLEAN ELSE {FALSE}
 
@@ -132,7 +142,7 @@ Complete(c) ==
   /\ \E e \in EchoSet : echo' = [echo EXCEPT ![c] = e]
   /\ cl' = [cl EXCEPT ![c] = "real"] /\ dconv' = [dconv EXCEPT ![c] = "real"]
   /\ UNCHANGED <<grp, term, waitingC, dur, txt, dtxt, phase, pw, didCancel, act,
-                 sent, omitted, sends, resumed, gap, unav, stp, dstp, nock, nc, lpReal, lpm, lpAll, lr, lrr, reg>>
+                 sent, omitted, sends, resumed, gap, unav, stp, dstp, nock, nc, lpReal, lpm, lpAll, lr, lrr, reg, dup, wire>>
 
 \* user cancel then the next prompt: repair synthesizes every dangling result;
 \* FLIP applies the Rejected-arm effects in memory; writes are queued.
@@ -153,7 +163,7 @@ Cancel ==
      /\ nock' = (nock \/ (wr /\ BR = "N"))
      /\ stp' = IF stamping THEN stp \cup {c \in Clients : cl[c] = "wait"} ELSE stp
   /\ UNCHANGED <<echo, dconv, dur, dtxt, act, sent, omitted, sends, resumed, gap,
-                 dstp, nc, lpReal, lpm, lpAll, lr, lrr, reg>>
+                 dstp, nc, lpReal, lpm, lpAll, lr, lrr, reg, dup, wire>>
 
 Write ==
   /\ pw # << >>
@@ -171,7 +181,7 @@ Write ==
        [] Head(pw) = "u" -> dtxt' = txt /\ UNCHANGED <<dconv, dur, unav, dstp>>
   /\ pw' = Tail(pw)
   /\ UNCHANGED <<cl, echo, grp, term, waitingC, txt, phase, didCancel, act, sent,
-                 omitted, sends, resumed, gap, stp, nock, nc, lpReal, lpm, lpAll, lr, lrr, reg>>
+                 omitted, sends, resumed, gap, stp, nock, nc, lpReal, lpm, lpAll, lr, lrr, reg, dup, wire>>
 
 \* a cancel racing a real completion: the real result lands after the
 \* synthetic one; dedup keeps the last (real), in memory and store.
@@ -184,8 +194,12 @@ Late(c) ==
   /\ LET keep == MUT = "keepstamp" \/ (LATEKEEP /\ txt) IN
      /\ stp' = IF keep THEN stp ELSE stp \ {c}
      /\ dstp' = IF keep THEN dstp ELSE dstp \ {c}
+  \* H: the prompt-between duplicate, by shape (a reply exists iff a request went out)
+  /\ LET replied == phase = "sent" /\ act \in {"cont", "omit", "plain"} IN
+     /\ (ENC # "none" /\ LATEKEEP /\ txt) => (IF SHAPE = "asst" THEN replied ELSE ~replied)
+     /\ dup' = IF ENC # "none" /\ LATEKEEP /\ txt THEN SHAPE ELSE dup
   /\ UNCHANGED <<grp, term, waitingC, dur, txt, dtxt, phase, pw, didCancel, act,
-                 sent, omitted, sends, resumed, gap, unav, nock, nc, lpReal, lpm, lpAll, lr, lrr, reg>>
+                 sent, omitted, sends, resumed, gap, unav, nock, nc, lpReal, lpm, lpAll, lr, lrr, reg, wire>>
 
 \* process death at any point, then reload from the store
 CrashA ==
@@ -229,7 +243,7 @@ CrashA ==
   /\ txt' \in (IF NOTEXT THEN {dtxt, TRUE} ELSE {TRUE})
   /\ phase' = "reloaded" /\ resumed' = TRUE /\ act' = "none"
   /\ nock' = FALSE /\ nc' = nc + 1
-  /\ UNCHANGED <<echo, dconv, dtxt, sent, omitted, sends, dstp, lr, lrr, reg>>
+  /\ UNCHANGED <<echo, dconv, dtxt, sent, omitted, sends, dstp, lr, lrr, reg, dup, wire>>
 
 \* the queued load pass (apply_native_load_cancels, mutations.rs:814-851) over ids with
 \* repaired-now subset rp; base/cur = in-memory stamps/results; u0 = native.unavailable
@@ -280,7 +294,7 @@ CrashS ==
   /\ txt' \in (IF NOTEXT THEN {dtxt, TRUE} ELSE {TRUE})
   /\ phase' = "reloaded" /\ resumed' = TRUE /\ act' = "none"
   /\ nock' = FALSE /\ nc' = nc + 1
-  /\ UNCHANGED <<echo, dconv, dtxt, sent, omitted, sends, dstp>>
+  /\ UNCHANGED <<echo, dconv, dtxt, sent, omitted, sends, dstp, dup, wire>>
 
 \* G': the Selected owner registration (mod.rs:1039-1114): refused before the pass, or
 \* accepted and the pass runs over the kept ids
@@ -293,7 +307,7 @@ Register ==
      \/ /\ LoadPass(lr, lrr, stp, cl, unav)
         /\ reg' = TRUE
         /\ UNCHANGED <<act, sent, sends, phase>>
-  /\ UNCHANGED <<cl, echo, dconv, txt, dtxt, didCancel, omitted, resumed, gap, dstp, nock, nc>>
+  /\ UNCHANGED <<cl, echo, dconv, txt, dtxt, didCancel, omitted, resumed, gap, dstp, nock, nc, dup, wire>>
 
 Answered == {c \in Clients : cl[c] # "wait"}
 LooksSynth(c) == cl[c] = "synth" \/ (cl[c] = "real" /\ echo[c])   \* text match only
@@ -320,14 +334,23 @@ Send ==
   /\ sends < MaxSends /\ pw = << >> /\ reg
   /\ \/ phase \in {"cancelled", "reloaded"}
      \/ phase = "turn" /\ Answered = Clients     \* normal continuation, no cancel
+     \/ phase = "sent" /\ dup # "no"              \* H: the next turn after the duplicate
   /\ act' = IF unav THEN "unav" ELSE IF nock THEN "plain" ELSE Decide
+  \* H: what the encoder ships for the duplicate id on this request
+  /\ wire' = IF dup = "no" \/ act' \in {"err", "unav"} THEN "none"
+             ELSE CASE ENC = "messages" /\ dup = "same" -> "dup_400"     \* both blocks in one user msg (set-based adjacency keeps both)
+                    [] ENC = "messages" /\ dup = "asst" -> "loss"        \* real stripped as non-adjacent (:222-271), synthetic kept
+                    [] ENC = "rcg"                      -> "dup_ok"      \* both outputs shipped; provider reaction not probed
+                    [] ENC = "native" /\ dup = "same"   -> "dup_400"     \* two tool_result parts, one id, Messages wire
+                    [] ENC = "native" /\ dup = "asst"   -> "orphan_400"  \* tail = [real] after a reply with no tool_use
+                    [] OTHER -> "none"
   /\ sent' = IF ~unav /\ ~nock /\ Decide \in {"cont", "omit"}
                THEN [c \in Clients |-> IF cl[c] = "wait" THEN "none" ELSE cl[c]]
                ELSE [c \in Clients |-> "none"]
   /\ omitted' = (omitted \/ (~unav /\ ~nock /\ Decide = "omit"))
   /\ phase' = "sent" /\ sends' = sends + 1
   /\ UNCHANGED <<cl, echo, dconv, grp, term, waitingC, dur, txt, dtxt, pw, didCancel,
-                 resumed, gap, unav, stp, dstp, nock, nc, lpReal, lpm, lpAll, lr, lrr, reg>>
+                 resumed, gap, unav, stp, dstp, nock, nc, lpReal, lpm, lpAll, lr, lrr, reg, dup>>
 
 \* a later full-history write of the in-memory conversation (stamps ride along)
 FullWrite ==
@@ -336,7 +359,7 @@ FullWrite ==
      /\ (dconv # cl \/ dstp # nd)
      /\ dconv' = cl /\ dstp' = nd
   /\ UNCHANGED <<cl, echo, grp, term, waitingC, dur, txt, dtxt, phase, pw, didCancel, act,
-                 sent, omitted, sends, resumed, gap, unav, stp, nock, nc, lpReal, lpm, lpAll, lr, lrr, reg>>
+                 sent, omitted, sends, resumed, gap, unav, stp, nock, nc, lpReal, lpm, lpAll, lr, lrr, reg, dup, wire>>
 
 Next == \/ \E c \in Clients : Complete(c) \/ Late(c)
         \/ Cancel \/ Write \/ Send \/ CrashA \/ CrashS \/ Register \/ FullWrite
@@ -390,5 +413,10 @@ W_NoSecondCrash == nc < 2
 \* a refused registration (act "unav" with native available) leaves load_repaired kept
 W_NoRefuseKeep    == ~(act = "unav" /\ ~unav /\ ~reg /\ lr # {})
 \* ... and a later accepted registration in the same process still cancels on disk
+\* ---- H (R3 prompt-between duplicate) ------------------------------------------
+No400FromDup       == wire \notin {"dup_400", "orphan_400"}
+NoSilentRealLoss   == wire # "loss"
+NoDupResultShipped == wire \notin {"dup_ok", "dup_400"}
+W_NoDupHist        == dup = "no"
 W_NoRefuseResolve == ~(act = "unav" /\ ~unav /\ reg /\ dur.g = "abandoned" /\ dur.t = "cancelled")
 =============================================================================

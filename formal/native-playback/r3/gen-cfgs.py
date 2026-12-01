@@ -18,7 +18,7 @@ safety = ["NoSynthReplay", "NoContAfterOmit", "NoRealAbandoned", "NoRealDropped"
           "CancelNotStuck", "MixedNotStuck", "ReloadNotStuck", "NormalNotRefused", "MarkerConsistent"]
 wits = ["W_NoOmit", "W_NoCont", "W_NoMixed", "W_NoLate", "W_NoReloadSend", "W_NoGap"]
 B = lambda b: "TRUE" if b else "FALSE"
-NEUTRAL = '  LQUEUE = FALSE\n  LUNAV = FALSE\n  REGSTAMP = "queued"\n  LATEKEEP = FALSE\n  REGSPLIT = FALSE\n  REGREFUSE = FALSE\n'
+NEUTRAL = '  LQUEUE = FALSE\n  LUNAV = FALSE\n  REGSTAMP = "queued"\n  LATEKEEP = FALSE\n  REGSPLIT = FALSE\n  REGREFUSE = FALSE\n  ENC = "none"\n  SHAPE = "same"\n'
 os.makedirs("cfg", exist_ok=True); n = 0
 for env, (fl, order, lp, cr, ec, la, nt) in envs.items():
   for opt in opts:
@@ -74,14 +74,14 @@ for mut in ["keepstamp", "textstamp"]:
       fcfg(f"AC_Fmut_{mut}_sel_{br}", "marked", "always", 0, 0, 0, br, mut, inv); n += 1
 # F': PR #25 @0afcd5ce impl-faithful (add31 landed): marked, stamp gated sel||switch at cancel,
 # switch-only at load, full-history writes on, crash x2
-def bcfg(name, ia, sw, kf, br, lf, cd, inv, ls="switch", lq=0, lu=0, rs="queued", lk=0, rg=0):
+def bcfg(name, ia, sw, kf, br, lf, cd, inv, ls="switch", lq=0, lu=0, rs="queued", lk=0, rg=0, enc="none", shape="same"):
   with open(f"cfg/{name}__{inv}.cfg", "w") as f:
     f.write(f'CONSTANTS\n  OPTION = "opt3"\n  FLIP = TRUE\n  ORDER = "k"\n  LOADPASS = "marked"\n'
             f'  CRASH = TRUE\n  ECHO = TRUE\n  LATE = TRUE\n  NOTEXT = TRUE\n  MaxSends = 2\n'
             f'  INACT = {B(ia)}\n  SWITCHW = {B(sw)}\n  KFAIL = {B(kf)}\n'
             f'  BR = "{br}"\n  STAMP = "gated"\n  MUT = "none"\n  MAXCRASH = 2\n  LATEPOST = FALSE\n'
             f'  LOADSTAMP = "{ls}"\n  LFAIL = {B(lf)}\n  FULLW = TRUE\n  COMPACTDROP = {B(cd)}\n'
-            f'  LQUEUE = {B(lq)}\n  LUNAV = {B(lu)}\n  REGSTAMP = "{rs}"\n  LATEKEEP = {B(lk)}\n  REGSPLIT = {B(rg)}\n  REGREFUSE = {B(rg)}\n'
+            f'  LQUEUE = {B(lq)}\n  LUNAV = {B(lu)}\n  REGSTAMP = "{rs}"\n  LATEKEEP = {B(lk)}\n  REGSPLIT = {B(rg)}\n  REGREFUSE = {B(rg)}\n  ENC = "{enc}"\n  SHAPE = "{shape}"\n'
             f'SPECIFICATION Spec\nINVARIANT TypeOK\nINVARIANT {inv}\n')
 brows = [(f"{e}_{br}", ia, sw, 0, br, 0) for e, (ia, sw, _) in fenvs.items() for br in ["ok", "U", "N", "B", "D"]]
 brows += [("kfail_ok", 0, 0, 1, "ok", 0)]
@@ -125,4 +125,11 @@ for base_name, ls in [("AC_pr25c_sel_ok", "switch"), ("AC_pr25cfix_loadstamp_sel
   lf = 1 if base_name.endswith("lfail") else 0
   for inv in ["W_NoRefuseKeep", "W_NoRefuseResolve"]:
     bcfg(base_name, 0, 0, 0, "ok", lf, 0, inv, ls, lq=1, lk=1, rg=1); n += 1
+# H: R3 prompt-between duplicate x encoder, on the 8cbf6bf0 sel_ok env (+ load-stamp fix env)
+hinv = fsafety + ["No400FromDup", "NoSilentRealLoss", "NoDupResultShipped", "W_NoDupHist"]
+for envn, ls in [("", "switch"), ("fix_", "any")]:
+  for shape in ["same", "asst"]:
+    for enc in ["messages", "rcg", "native"]:
+      for inv in hinv:
+        bcfg(f"AC_pr25h_{envn}{shape}_{enc}", 0, 0, 0, "ok", 0, 0, inv, ls, lq=1, lk=1, rg=1, enc=enc, shape=shape); n += 1
 print(n)
