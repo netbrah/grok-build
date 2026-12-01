@@ -15,3 +15,22 @@
 - durable order: the h write cannot land before k. both go on one unbounded mpsc (xai-grok-shell session/chat_persistence.rs:82,:115). one consumer loop handles them one at a time (session/persistence.rs:2124). the generation write runs flush_and_sync, then writes with a file+dir fsync and an atomic replace (storage/jsonl/mod.rs:2464+, :2575-2590), before ReplaceChatHistory (:2231) is dequeued. ORDER k is exact, and nothing in the window needs modelling. the one gap left is k failing while h still lands (KFAIL).
 - cfgs `AC_pr25_{sel,inact_nw,inact_w,kfail,inact_w_kfail}__<inv>` (85), receipt `logs/summary-r3E.tsv`, traces `traces-r3E.txt` (via `./trace-compact.py`).
 - run: `./gen-cfgs.py && ./run.sh AbandonedCancel r3E 'AC_pr25_*'`.
+
+## item F: apex add31 (provenance stamp + marked load pass)
+
+- design level (vs add31 @97a1c20). new constants:
+  - BR: the write_native_cancel branch at cancel, ok|U|N|B|D.
+  - STAMP: off|gated|always.
+  - LOADPASS marked.
+  - MUT: keepstamp|textstamp mutants.
+  - MAXCRASH.
+  - LATEPOST: no late real result after a reload in F rows.
+- cfgs `AC_F_{rep,mg,ma}_{sel,inact_w,inact_nw}_{ok,U,N,B,D}`, `AC_F_*_kfail_ok`, `AC_Fmut_*`. receipt `logs/summary-r3F.tsv`, traces `traces-r3F.txt`.
+- impl-faithful vs PR #25 @0afcd5ce. new constants:
+  - LOADSTAMP: load-time stamp only under the switch, actor/state.rs:233-234.
+  - LFAIL: the load pass's own write fails, and load_repaired is cleared anyway (mutations.rs:796-801).
+  - FULLW: a later full-history write carries the in-memory stamps (compaction stubs keep `repair`, compaction_utils.rs:589,:684).
+  - COMPACTDROP: mutant.
+- cfgs `AC_pr25b_*`, `AC_pr25bmut_cdrop_*`, `AC_pr25bfix_loadstamp_*` (stamp at load regardless of the switch). receipt `logs/summary-r3B.tsv`, traces `traces-r3B.txt`. `./summarize-f.py <summary>` prints one line per row.
+- every new constant is neutral in older cfgs. AC_pr25_* re-ran identical to r3E, and sampled F rows re-ran identical.
+- run: `./gen-cfgs.py && ./run.sh AbandonedCancel r3B 'AC_pr25b*'` (design: `./run.sh AbandonedCancel r3F 'AC_F*'`).
