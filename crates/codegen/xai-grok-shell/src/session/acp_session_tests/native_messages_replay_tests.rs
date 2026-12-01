@@ -1676,11 +1676,12 @@ impl k0_coordinator::ChildRunner for K0SteerRunner {
         let control = self.control.clone();
         let started = self.started.clone();
         Box::pin(async move {
+            let id = request.request.id.clone();
             assert!(
                 request
                     .reporter
                     .started(k0_coordinator::StartedChild {
-                        child_session_id: "test-actor".into(),
+                        child_session_id: id,
                         persona: None,
                         resumed_from: None,
                         child_cwd: "/test/k0-workspace".into(),
