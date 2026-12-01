@@ -3217,6 +3217,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a0_opus_sonnet_55_passive_capture_seals_accepted() {
+        #[derive(serde::Deserialize)]
+        struct Fixture {
+            frames: Vec<Value>,
+            content: Vec<Value>,
+        }
+        for payload in [
+            include_str!("../tests/fixtures/messages-order/claude-opus-5.5.json"),
+            include_str!("../tests/fixtures/messages-order/claude-sonnet-5.5.json"),
+        ] {
+            let fixture: Fixture = serde_json::from_str(payload).unwrap();
+            let (evidence, _) = mss_u3_capture_evidence(fixture.frames.clone()).await;
+            assert_eq!(evidence["status"], json!("Accepted"));
+            assert_eq!(evidence["stream_complete"], json!(true));
+            let roles: Vec<_> = evidence["view_roles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|role| {
+                    role.as_array()
+                        .and_then(|pair| pair.get(1))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .collect();
+            let expected: Vec<_> = fixture
+                .content
+                .iter()
+                .map(|block| match block["type"].as_str() {
+                    Some("thinking") => Some("Reasoning".to_owned()),
+                    Some("server_tool_use" | "tool_search_tool_result") => {
+                        Some("Discovery".to_owned())
+                    }
+                    Some("tool_use") => Some("Client".to_owned()),
+                    Some("text") => Some("Text".to_owned()),
+                    other => panic!("unexpected 5.5 block {other:?}"),
+                })
+                .collect();
+            assert_eq!(roles, expected, "view_roles follow arrival order");
+            assert_eq!(
+                evidence["messages_metadata"]["Observed"]["coverage"],
+                json!("Complete"),
+                "Accepted 5.5 coverage is Complete only for a faithful completed capture"
+            );
+            let mut absent = fixture.frames.clone();
+            let delta = absent
+                .iter_mut()
+                .find(|frame| frame["delta"]["type"] == "thinking_delta")
+                .expect("5.5 fixture has a thinking_delta");
+            delta["delta"]
+                .as_object_mut()
+                .expect("thinking_delta object")
+                .remove("estimated_tokens");
+            let (evidence, _) = mss_u3_capture_evidence(absent).await;
+            assert_eq!(
+                evidence["status"],
+                json!("Accepted"),
+                "an absent estimated_tokens stays Accepted: skip_serializing_if omits WirePresence::Absent instead of writing null"
+            );
+
+            let mut fidelity = fixture.frames;
+            let delta = fidelity
+                .iter_mut()
+                .find(|frame| frame["delta"]["type"] == "thinking_delta")
+                .expect("5.5 fixture has a thinking_delta");
+            delta["delta"]["not_a_typed_field"] = json!("fidelity-twin");
+            let (evidence, _) = mss_u3_capture_evidence(fidelity).await;
+            assert_eq!(
+                evidence["status"],
+                json!({"PartialTerminal": "Fidelity"}),
+                "an unknown thinking_delta field is the pre-pick Fidelity seal"
+            );
+            assert_eq!(
+                evidence["view_roles"],
+                json!([]),
+                "a passive capture with a failure never sets completed, so view_roles stay empty"
+            );
+            assert_eq!(
+                evidence["messages_metadata"]["Observed"]["coverage"],
+                json!({"Partial": {"reason": "Fidelity"}})
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn native_reasoning_views_follow_block_close_order() {
         for close_order in [[0, 1], [1, 0]] {
             let mut wire = vec![

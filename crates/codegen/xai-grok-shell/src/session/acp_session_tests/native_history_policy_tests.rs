@@ -11432,10 +11432,49 @@ async fn abandoned_native_call_never_rearms_after_reload() {
             NativeHistoryRequirement::Selected,xai_chat_state::NativeHistoryEntryIntent::OwningPrimary(owner.token()))).unwrap();
         let (request,_) = session.actor.chat_state_handle.build_request_with_binding(candidates,None,false,None,session.actor.session_id_string(),"S3-abandoned-bound".into()).await.unwrap();
         let result = session.actor.chat_state_handle.commit_native_history_projection(request.native_bound_preparation.clone().unwrap(),request,route).await;
-        assert!(matches!(result, Err(NativeUnavailable::Incomplete)), "real owner-bound cancelled-source preparation must refuse without a new Applied result");
+        let completion = result.expect("owner-bound commit_native_history_projection returns Ok: abandoned + terminal + Fresh is OmitSendOnly");
+        assert!(
+            completion.core.decision.groups.iter().any(|group| {
+                group.action
+                    == xai_grok_sampling_types::conversation::projection::NativeHistoryAction::OmitSendOnly
+            }),
+            "prepared plan group action is OmitSendOnly, actions={:?}",
+            completion
+                .core
+                .decision
+                .groups
+                .iter()
+                .map(|group| group.action)
+                .collect::<Vec<_>>()
+        );
         drop(owner);session.actor.session_turn_active.store(false,std::sync::atomic::Ordering::SeqCst);
         assert_eq!(server.messages_request_count(),1,"reopening abandoned source never dispatches it again");
-        assert_eq!(adapter.read_native_history(&session.actor.session_info).await.unwrap().checkpoint.unwrap().record.generation,checkpoint.record.generation);
+        let reloaded = adapter.read_native_history(&session.actor.session_info).await.unwrap().checkpoint.unwrap();
+        assert!(
+            reloaded.ledger.groups.iter().any(|group| group.state == "AbandonedPending"),
+            "reloaded checkpoint keeps the group AbandonedPending, never rearms it"
+        );
+        assert!(
+            reloaded.ledger.groups.iter().all(|group| group.state != "LivePending"),
+            "reload does not create a LivePending group: {:?}",
+            reloaded.ledger.groups.iter().map(|group| group.state.as_str()).collect::<Vec<_>>()
+        );
+        assert!(
+            reloaded
+                .ledger
+                .lifecycle
+                .waiting_clients
+                .iter()
+                .all(|client| client.delivery != "Waiting"),
+            "no ledger.lifecycle.waiting_clients entry is delivery Waiting"
+        );
+        assert_eq!(
+            reloaded.ledger.lifecycle.terminal,
+            checkpoint.ledger.lifecycle.terminal,
+            "the terminal marker for the abandoned request and attempt is unchanged"
+        );
+        // Generation 1 became 2: the commit writes a new generation, so the
+        // never-rearm checks above replace the old generation assert.
     }).await;
 }
 #[tokio::test(flavor = "current_thread")]
@@ -15089,6 +15128,7 @@ async fn auxiliary_neutral_f_body() {
             backend: crate::sampling::ApiBackend::Messages,
             conv_id: "aux".into(),
             req_id: "aux-1".into(),
+            pending_switch: None,
         };
         let selected = xai_chat_state::NativeHistoryEntry::send_only(
             xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected,
@@ -15124,3 +15164,5 @@ async fn native_history_auxiliary_send_body_uses_neutral_f() {
 async fn native_history_auxiliary_requests_never_commit_disposition() {
     auxiliary_neutral_f_body().await;
 }
+
+include!("accepted_evidence_tests.rs");
