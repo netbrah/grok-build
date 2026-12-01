@@ -504,7 +504,8 @@ pub(crate) fn select_native_history() -> NativeHistoryRequirement {
 /// Not wired into any send path. `select_native_history()` above is still the only
 /// selector callers use, and it stays `PRODUCTION_NATIVE_HISTORY_MODE` (`Inactive`)
 /// outside tests. Wiring this predicate in is the cutover, which is a separate change.
-#[cfg_attr(not(test), allow(dead_code))]
+/// `#[cfg(test)]` until then, so a production caller is a compile error before the cutover.
+#[cfg(test)]
 pub(crate) fn select_native_history_for_row(
     backend: xai_grok_sampling_types::ApiBackend,
     supports_search_tool: bool,

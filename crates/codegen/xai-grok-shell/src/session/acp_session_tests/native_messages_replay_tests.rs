@@ -9302,7 +9302,12 @@ const H6_ROW_SELECTOR: &str = "session::acp_session::native_messages_replay_test
 /// D-a1 (H6): the u6 session row is Selected under the row predicate
 /// (Messages ∧ sst ∧ hst), with sst read off the installed transport binding and hst
 /// computed from the fixture's real declared tools. No task-local override is in scope.
-/// With the declarations removed, the same row is Inactive.
+/// With the declarations removed, or with sst cleared, the same row is Inactive.
+/// sst is the flag the fixture forces on the binding (`u6_session`,
+/// `binding.config.supports_search_tool = true`), so this pins the fixture's row, not
+/// production row resolution. hst here is the session's declared-tool snapshot; the
+/// request-tools derivation is the cutover's to pin (review n3).
+/// The arm must actually run: a group filter that skips it fails loudly (`H6_ROW_ARM_SKIPPED`).
 #[tokio::test(flavor = "current_thread")]
 async fn h6_u6_row_selector_selects_from_declared_tools() {
     if std::env::var_os(KOXD_U6_CHILD).is_none() {
@@ -9316,8 +9321,14 @@ async fn h6_u6_row_selector_selects_from_declared_tools() {
             for record in &records {
                 println!("KOXD_U6_ARM {record}");
             }
+            assert_eq!(records.len(), 1, "H6_ROW_ARM_COUNT");
             assert!(
-                records.len() == 1 && records[0]["passed"] == true,
+                records[0]["status"] != "SKIPPED_OTHER_GROUP",
+                "H6_ROW_ARM_SKIPPED group={:?}",
+                std::env::var("KOXD_U6_GROUP").ok()
+            );
+            assert!(
+                records[0]["passed"] == true,
                 "H6_ROW_ARM_FAILED {}",
                 records[0]["assertion"]
             );
@@ -9377,12 +9388,23 @@ async fn h6_u6_row_selector_arm() -> Value {
     assert!(!stripped.has_searchable_tools, "H6_ROW_STRIPPED_HST");
     assert_eq!(
         select_native_history_for_row(
-            backend,
+            backend.clone(),
             stripped.supports_search_tool,
             stripped.has_searchable_tools
         ),
         Inactive,
         "H6_ROW_STRIPPED_INACTIVE"
+    );
+    let no_sst = xai_grok_sampling_types::SearchAdmission::for_row(false, &declared);
+    assert!(no_sst.has_searchable_tools, "H6_ROW_NO_SST_KEEPS_HST");
+    assert_eq!(
+        select_native_history_for_row(
+            backend,
+            no_sst.supports_search_tool,
+            no_sst.has_searchable_tools
+        ),
+        Inactive,
+        "H6_ROW_NO_SST_INACTIVE"
     );
     assert_eq!(
         select_native_history(),
