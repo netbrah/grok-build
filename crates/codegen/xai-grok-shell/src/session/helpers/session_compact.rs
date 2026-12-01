@@ -836,6 +836,7 @@ pub(crate) async fn generate_session_compact(
                 tools,
                 hosted_tools,
                 search_admission,
+                tool_search_variants: sampling_config.tool_search_variants.clone(),
                 model: Some(sampling_config.model.to_owned()),
                 temperature: Some(1.0),
                 reasoning_effort: sampling_config.reasoning_effort,

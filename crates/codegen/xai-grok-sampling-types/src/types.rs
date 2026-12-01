@@ -4,6 +4,9 @@ use serde_json::Value;
 use std::num::NonZeroU64;
 
 mod model_notice;
+mod tool_search_variants;
+
+pub use self::tool_search_variants::{ToolSearchVariant, ToolSearchVariants};
 
 pub use self::model_notice::{
     MODEL_NOTICE_META_KEY, ModelNotice, ModelNoticeSeverity, parse_model_notice_meta,
@@ -1287,6 +1290,8 @@ pub struct SamplingConfig {
     /// and an un-admitted route emits byte-identically to the pre-field body.
     #[serde(default)]
     pub supports_search_tool: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_search_variants: Option<ToolSearchVariants>,
     /// Config-selected server-tool union members (canonical dated type
     /// strings; the shell row key is the comma-separated STRING
     /// `server_tools`, resolved at config resolution) (MSGW F1, apex-ayl.115).
@@ -1369,6 +1374,7 @@ impl Default for SamplingConfig {
             disable_parallel_tool_use: None,
             tool_cache_breakpoint: None,
             supports_search_tool: false,
+            tool_search_variants: None,
             server_tools: None,
             mcp_servers: None,
             mcp_toolset_server: None,

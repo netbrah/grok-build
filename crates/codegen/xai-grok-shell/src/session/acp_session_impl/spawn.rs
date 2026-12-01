@@ -145,6 +145,7 @@ pub(crate) fn chat_state_sampling_config(
         disable_parallel_tool_use: sampling_config.disable_parallel_tool_use,
         tool_cache_breakpoint: sampling_config.tool_cache_breakpoint,
         supports_search_tool: models_manager.model_supports_search_tool(&sampling_config.model),
+        tool_search_variants: sampling_config.tool_search_variants.clone(),
         // MGW F1 (apex-ayl.115): the config-selected server-tool surface
         // rides the sampler carrier (F2 carrier precedent).
         server_tools: sampling_config.server_tools.clone(),

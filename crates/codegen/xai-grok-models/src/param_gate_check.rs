@@ -100,6 +100,7 @@ pub const CATALOG_REQUIRED_EXCLUDES: &[&str] = &[
     "context_windows",
     "base_url",
     "server_tools",
+    "tool_search_variants",
 ];
 
 /// Outcome of a gate run: every drift error (empty = pass) + the derived

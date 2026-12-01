@@ -1578,7 +1578,8 @@ def _catalogue_flip_expected_rows():
             id=model, model=model, name=label, system_prompt_label=label,
             context_window=1000000, context_windows=[262144, 500000, 1000000],
             max_completion_tokens=128000, cache_ttl="1h", multi_agent_v2=multi_agent,
-            supports_search_tool=True, extra_headers={"anthropic-beta": ",".join(_ROW_SWAP_BETA)})
+            supports_search_tool=True, tool_search_variants=["regex"],
+            extra_headers={"anthropic-beta": ",".join(_ROW_SWAP_BETA)})
     for model, label, default in (
         ("gpt-6.1-sol", "GPT-6.1 Sol", "low"),
         ("gpt-6-luna", "GPT-6 Luna", "low"),

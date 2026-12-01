@@ -182,6 +182,8 @@ pub struct SamplerConfig {
     /// (`off`/absent ⇒ `None`). SINGULAR field — do not unify.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_cache_breakpoint: Option<xai_grok_sampling_types::conversation::ToolCacheBreakpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_search_variants: Option<xai_grok_sampling_types::ToolSearchVariants>,
     /// Config-selected server-tool union members (canonical dated type
     /// strings; the shell row key is the comma-separated STRING
     /// `server_tools`, resolved at config resolution) (MSGW F1, apex-ayl.115).
@@ -248,6 +250,7 @@ impl Default for SamplerConfig {
             stop_sequences: None,
             disable_parallel_tool_use: None,
             tool_cache_breakpoint: None,
+            tool_search_variants: None,
             server_tools: None,
             mcp_servers: None,
             mcp_toolset_server: None,

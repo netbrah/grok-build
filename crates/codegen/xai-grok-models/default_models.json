@@ -62,7 +62,10 @@
    "supports_backend_search": false,
    "supports_reasoning_effort": true,
    "supports_search_tool": true,
-   "system_prompt_label": "Claude Opus 5.5"
+   "system_prompt_label": "Claude Opus 5.5",
+   "tool_search_variants": [
+    "regex"
+   ]
   },
   {
    "id": "claude-sonnet-5.5",
@@ -122,7 +125,10 @@
    "supports_backend_search": false,
    "supports_reasoning_effort": true,
    "supports_search_tool": true,
-   "system_prompt_label": "Claude Sonnet 5.5"
+   "system_prompt_label": "Claude Sonnet 5.5",
+   "tool_search_variants": [
+    "regex"
+   ]
   },
   {
    "id": "gemini-3.1-pro-preview",

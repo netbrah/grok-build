@@ -357,6 +357,9 @@
    "supports_reasoning_effort": true,
    "reasoning_effort": "medium",
    "supports_search_tool": true,
+   "tool_search_variants": [
+    "regex"
+   ],
    "context_windows": [
     262144,
     500000,
@@ -414,6 +417,9 @@
    "supports_reasoning_effort": true,
    "reasoning_effort": "medium",
    "supports_search_tool": true,
+   "tool_search_variants": [
+    "regex"
+   ],
    "context_windows": [
     262144,
     500000,
