@@ -802,7 +802,7 @@ async fn drive_frames(frames: Vec<Value>, abandoned_id: String, post: bool) -> R
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn o1_accepted_5_5_cancel_before_result_is_abandoned_pending() {
+async fn o1_ra_end_turn_accepted_5_5_is_abandoned_pending() {
     tokio::task::LocalSet::new()
         .run_until(async {
             let drive = drive_ra("end_turn", false).await;
@@ -936,7 +936,7 @@ fn o_body<'a>(drive: &'a RaDrive) -> &'a str {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn o3_omit_send_only_body_drops_client_tool_use() {
+async fn o3_unadmitted_omit_send_only_matches_f_and_drops_abandoned_server_tool_use() {
     tokio::task::LocalSet::new()
         .run_until(async {
             let drive = drive_ra("end_turn", true).await;
@@ -1101,7 +1101,7 @@ impl xai_tool_runtime::Tool for K2InvoiceTool {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn k2_test_admitted_keep_and_continue_original_matches_ant_bytes() {
+async fn k2_test_admitted_keep_only_matches_ant_bytes() {
     tokio::task::LocalSet::new()
         .run_until(async {
             use xai_grok_sampling_types::conversation::native_search_history::*;
