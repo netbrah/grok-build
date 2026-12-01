@@ -13103,6 +13103,8 @@ struct KpbDisk {
     fail_native: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Hold native acks unanswered (a write that never acknowledges).
     hold_native: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Inject a failed native read (the bootstrap leaves native unavailable).
+    fail_read: std::sync::Arc<std::sync::atomic::AtomicBool>,
     held: std::sync::Arc<
         std::sync::Mutex<
             Vec<
@@ -13162,6 +13164,10 @@ impl crate::ChatPersistence for KpbPersistence {
         Result<crate::persistence::native::NativeRead, S3lUnavailable>,
     > {
         let (tx, rx) = tokio::sync::oneshot::channel();
+        if self.0.fail_read.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = tx.send(Err(S3lUnavailable::Persistence));
+            return rx;
+        }
         let _ = tx.send(Ok(crate::persistence::native::NativeRead {
             lineage: "mock".into(),
             checkpoint: self.0.checkpoint.lock().unwrap().clone(),
@@ -14067,23 +14073,39 @@ fn kpb_stamp_of(items: &[ConversationItem], id: &str) -> Option<Option<xai_grok_
 ///   `rewrite_history(IntegrityRepair)` -> `replace_history`) writes it.
 /// - leg "prune": a `RetainedPrune` write persists the load-repaired history
 ///   as `ChatState::new` left it (the load stamp, `state.rs`).
+/// - leg "prune, bootstrap read fails": as "prune", but the bootstrap read
+///   fails, so its load pass is held and queues nothing (formal `lunav`). Only
+///   the load stamp can make the ids durable here; in the other legs the
+///   bootstrap pass's queue-time stamp (add32 (1)) also covers them.
 #[tokio::test]
 async fn kp_port_b_r2d_full_history_write_before_registration_then_restart_heals() {
     use std::sync::atomic::Ordering::SeqCst;
     use xai_grok_sampling_types::ToolResultRepair;
     use xai_grok_sampling_types::conversation::native_search_history::*;
     let config = kpb_messages_config();
-    for leg in ["first prompt", "prune"] {
+    for leg in ["first prompt", "prune", "prune, bootstrap read fails"] {
         let (base, items, _) = kpb_live();
         // 1. Crash with dangling calls: the disk holds the dangling history
         //    and the pre-cancel checkpoint.
         let disk = KpbDisk::with(&base);
         *disk.history.lock().unwrap() = items.clone();
-        // 2. Reload; whatever k the bootstrap queues fails on disk.
+        // 2. Reload; whatever k the bootstrap queues fails on disk, or the
+        //    bootstrap read itself fails.
+        let read_fails = leg == "prune, bootstrap read fails";
         disk.fail_native.store(true, SeqCst);
+        disk.fail_read.store(read_fails, SeqCst);
         let mut actor = kpb_actor_with(items.clone(), &disk, config.clone()).await;
         actor.settle_native_cancel_ack().await;
         disk.fail_native.store(false, SeqCst);
+        disk.fail_read.store(false, SeqCst);
+        if read_fails {
+            assert_eq!(
+                actor.state.native.unavailable,
+                Some(S3lUnavailable::Persistence),
+                "{leg}: the bootstrap read fails closed"
+            );
+            assert!(!disk.log().contains(&"k"), "{leg}: the held bootstrap pass queues nothing");
+        }
         assert!(
             kpb_states(&disk.stored()).contains(&"LivePending".to_string()),
             "{leg}: the disk checkpoint is still pre-cancel after the reload"
