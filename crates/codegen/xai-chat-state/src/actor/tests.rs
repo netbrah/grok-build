@@ -13731,6 +13731,18 @@ async fn kpb_fault_and_reload(route: KpbCancelRoute, fault: KpbFault) -> (ChatSt
 
 fn kpb_assert_healed(actor: &ChatStateActor, disk: &KpbDisk, leg: &str) {
     let stored = disk.stored();
+    // add32 (2): the production ReadNativeHistory gate (actor/mod.rs) refuses a
+    // checkpoint that does not match the history; the planner hook skips it.
+    assert_eq!(
+        actor.state.native.checkpoint.as_ref().map(|c| c.matches_history(&actor.state.conversation)),
+        Some(Ok(())),
+        "{leg}: the post-cancel checkpoint matches the (stamped) history"
+    );
+    assert_eq!(
+        stored.matches_history(&actor.state.conversation),
+        Ok(()),
+        "{leg}: the stored checkpoint matches the (stamped) history"
+    );
     let (plan, _) = kpb_plan(actor);
     assert!(
         !kpb_states(&stored).contains(&"LivePending".to_string())

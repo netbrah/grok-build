@@ -586,6 +586,10 @@ fn verbatim_window_from(conversation: &[ConversationItem], raw_start: usize) -> 
                 content: std::sync::Arc::<str>::from("Tool call omitted..."),
                 images: Vec::new(),
                 is_error: false,
+                // add32 (3): the stub keeps the add31 provenance stamp. It records
+                // how the id was answered, not its content, and is the only
+                // provenance left once the text is replaced; dropping it would
+                // reopen R2 after a compaction that runs before k lands.
                 repair: t.repair,
             })),
             // Verbatim pair, never the `Tool call omitted...` stub — see
@@ -681,6 +685,10 @@ fn extract_messages_since_last_compaction_anchor(
                     content: std::sync::Arc::<str>::from("Tool call omitted..."),
                     images: Vec::new(),
                     is_error: false,
+                    // add32 (3): the stub keeps the add31 provenance stamp. It records
+                    // how the id was answered, not its content, and is the only
+                    // provenance left once the text is replaced; dropping it would
+                    // reopen R2 after a compaction that runs before k lands.
                     repair: result.repair,
                 }))
             }
