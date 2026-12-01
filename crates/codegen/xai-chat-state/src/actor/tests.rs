@@ -13228,3 +13228,117 @@ async fn r3_legacy_heal_predix_dup_on_disk_sends_single_result() {
         assert!(!body.to_string().contains(R3_REAL), "{shape}: {body}");
     }
 }
+
+/// c23 (add34): a later assistant that declares the same id again is a new
+/// call, so the push site accepts and persists its result.
+#[tokio::test]
+async fn r3_c23_push_accepts_result_for_redeclared_id() {
+    let initial = vec![ConversationItem::user("run it")];
+    let mut h = TestHarness::with_conversation(initial.clone());
+    h.handle.push_assistant_response(r3_call());
+    h.handle
+        .push_tool_result(ConversationItem::tool_result(R3_ID, "first call"));
+    h.handle.push_user_message(ConversationItem::user("again"));
+    h.handle.push_assistant_response(r3_call());
+    h.handle
+        .push_tool_result(ConversationItem::tool_result(R3_ID, "second call"));
+
+    let expected = vec![
+        ("first call".to_string(), false),
+        ("second call".to_string(), false),
+    ];
+    assert_eq!(r3_results(&h.handle.get_conversation().await), expected);
+    let records = h.drain_persistence();
+    assert!(
+        records.iter().any(|record| matches!(
+            record,
+            PersistenceRecord::Message(ConversationItem::ToolResult(tr))
+                if tr.tool_call_id == R3_ID && tr.content.as_ref() == "second call"
+        )),
+        "the re-declared call's result must be persisted: {records:?}"
+    );
+    assert_eq!(r3_results(&r3_disk_log(initial, &records)), expected);
+}
+
+/// c24 (add34), known residual pinned on purpose: after a cancel on c1, a later
+/// assistant re-declares c1 (unanswered), then the old tool's late result
+/// arrives. Per-declaration scope cannot tell the two apart, so it is kept as
+/// the new call's result. A change that closes this hole must update this test.
+#[tokio::test]
+async fn r3_c24_late_result_crossing_redeclaration_is_kept_known_residual() {
+    let initial = vec![ConversationItem::user("run it")];
+    let h = TestHarness::with_conversation(initial);
+    h.handle.push_assistant_response(r3_call());
+    h.handle
+        .push_user_message(ConversationItem::user("never mind, do this instead"));
+    h.handle.push_assistant_response(r3_call());
+    h.handle
+        .push_tool_result(ConversationItem::tool_result(R3_ID, R3_REAL));
+
+    assert_eq!(
+        r3_results(&h.handle.get_conversation().await),
+        vec![(r3_synthetic_text(), true), (R3_REAL.to_string(), false)],
+        "known residual: the old call's late output answers the new declaration"
+    );
+}
+
+/// n1: the Selected native peer flush submits buffered results through
+/// `try_push_user_messages_batch` (the user-message batch), not
+/// `push_tool_result`. A late result arriving that way is dropped too.
+#[tokio::test]
+async fn r3_n1_user_message_batch_drops_late_result() {
+    let initial = vec![ConversationItem::user("run it")];
+    let mut h = TestHarness::with_conversation(initial.clone());
+    h.handle.push_assistant_response(r3_call());
+    h.handle
+        .push_user_message(ConversationItem::user("never mind, do this instead"));
+    let first = r3_results(&h.handle.get_conversation().await);
+    assert_eq!(first.len(), 1);
+
+    h.handle
+        .try_push_user_messages_batch(vec![
+            ConversationItem::tool_result(R3_ID, R3_REAL),
+            ConversationItem::user("peer note"),
+        ])
+        .expect("mailbox open");
+    let conv = h.handle.get_conversation().await;
+    assert_eq!(r3_results(&conv), first, "the batch keeps the first result");
+    assert!(
+        conv.iter()
+            .any(|item| matches!(item, ConversationItem::User(_))
+                && item.text_content() == "peer note"),
+        "the rest of the batch still lands"
+    );
+    let records = h.drain_persistence();
+    assert!(!r3_appended_real(&records), "{records:?}");
+    assert_eq!(r3_results(&r3_disk_log(initial, &records)), first);
+}
+
+/// n1: provider-reported output (`push_model_output`) and unreported output
+/// both go through the same keep-first guard.
+#[tokio::test]
+async fn r3_n1_model_output_drops_late_result() {
+    for reported in [true, false] {
+        let initial = vec![ConversationItem::user("run it")];
+        let mut h = TestHarness::with_conversation(initial.clone());
+        h.handle.push_assistant_response(r3_call());
+        h.handle
+            .push_user_message(ConversationItem::user("never mind, do this instead"));
+        let first = r3_results(&h.handle.get_conversation().await);
+        assert_eq!(first.len(), 1);
+
+        let late = ConversationItem::tool_result(R3_ID, R3_REAL);
+        if reported {
+            h.handle.push_model_output(late);
+        } else {
+            h.handle.push_unreported_model_output(late);
+        }
+        let conv = h.handle.get_conversation().await;
+        assert_eq!(r3_results(&conv), first, "reported={reported}");
+        let records = h.drain_persistence();
+        assert!(
+            !r3_appended_real(&records),
+            "reported={reported}: {records:?}"
+        );
+    }
+}
