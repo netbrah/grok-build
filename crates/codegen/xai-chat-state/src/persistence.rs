@@ -402,6 +402,31 @@ pub mod native {
             Ok(core.decision.groups.into_iter().map(|group| group.action).collect())
         }
 
+        /// Test hook (not a production entry): the OwningPrimary plan for
+        /// `request.items`, through the same `native_pending_context` and
+        /// `core_for_request` that `prepare_projection` uses, plus the send view.
+        #[cfg(test)]
+        pub(crate) fn owning_primary_plan(
+            &self,
+            request: &xai_grok_sampling_types::ConversationRequest,
+            route: &xai_grok_sampling_types::conversation::projection::TargetRoute,
+            domain: &NativeReplayDomain,
+        ) -> Result<
+            (
+                Vec<xai_grok_sampling_types::conversation::projection::NativeHistoryAction>,
+                Vec<ConversationItem>,
+            ),
+            NativeUnavailable,
+        > {
+            let pending = native_pending_context(&self.source, &self.ledger, &request.items);
+            let core = self.core_for_request(request, route, domain, &pending)?;
+            let after = self.native_postimage(&request.items, &core)?.0;
+            Ok((
+                core.decision.groups.iter().map(|group| group.action.clone()).collect(),
+                after,
+            ))
+        }
+
         fn core_for_request(
             &self,
             request: &xai_grok_sampling_types::ConversationRequest,
