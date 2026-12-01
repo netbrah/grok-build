@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # usage: trace-compact.py <summary.tsv> <cfg-glob-substring>... ; prints compact shortest traces for V rows
 import sys, re
-KEEP = ["act","grp","waitingC","dur","pw","cl","dconv","stp","dstp","txt","unav","lr","reg","nc","sent","dup","wire"]
+KEEP = ["act","grp","waitingC","dur","pw","cl","dconv","stp","dstp","txt","unav","lr","reg","nc","sent","dup","wire","kfDrop","encDrop"]
 rows = [l.split("\t") for l in open(sys.argv[1]) if l.strip()]
 pats = sys.argv[2:]
 for r in sorted(rows):

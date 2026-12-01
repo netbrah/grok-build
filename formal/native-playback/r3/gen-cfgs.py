@@ -18,7 +18,7 @@ safety = ["NoSynthReplay", "NoContAfterOmit", "NoRealAbandoned", "NoRealDropped"
           "CancelNotStuck", "MixedNotStuck", "ReloadNotStuck", "NormalNotRefused", "MarkerConsistent"]
 wits = ["W_NoOmit", "W_NoCont", "W_NoMixed", "W_NoLate", "W_NoReloadSend", "W_NoGap"]
 B = lambda b: "TRUE" if b else "FALSE"
-NEUTRAL = '  LQUEUE = FALSE\n  LUNAV = FALSE\n  REGSTAMP = "queued"\n  LATEKEEP = FALSE\n  REGSPLIT = FALSE\n  REGREFUSE = FALSE\n  ENC = "none"\n  SHAPE = "same"\n'
+NEUTRAL = '  LQUEUE = FALSE\n  LUNAV = FALSE\n  REGSTAMP = "queued"\n  LATEKEEP = FALSE\n  REGSPLIT = FALSE\n  REGREFUSE = FALSE\n  ENC = "none"\n  SHAPE = "same"\n  DEDUP = "none"\n  LEGACY = FALSE\n  DUPREAL = FALSE\n'
 os.makedirs("cfg", exist_ok=True); n = 0
 for env, (fl, order, lp, cr, ec, la, nt) in envs.items():
   for opt in opts:
@@ -74,14 +74,14 @@ for mut in ["keepstamp", "textstamp"]:
       fcfg(f"AC_Fmut_{mut}_sel_{br}", "marked", "always", 0, 0, 0, br, mut, inv); n += 1
 # F': PR #25 @0afcd5ce impl-faithful (add31 landed): marked, stamp gated sel||switch at cancel,
 # switch-only at load, full-history writes on, crash x2
-def bcfg(name, ia, sw, kf, br, lf, cd, inv, ls="switch", lq=0, lu=0, rs="queued", lk=0, rg=0, enc="none", shape="same"):
+def bcfg(name, ia, sw, kf, br, lf, cd, inv, ls="switch", lq=0, lu=0, rs="queued", lk=0, rg=0, enc="none", shape="same", dd="none", lg=0, dr=0, late=1):
   with open(f"cfg/{name}__{inv}.cfg", "w") as f:
     f.write(f'CONSTANTS\n  OPTION = "opt3"\n  FLIP = TRUE\n  ORDER = "k"\n  LOADPASS = "marked"\n'
-            f'  CRASH = TRUE\n  ECHO = TRUE\n  LATE = TRUE\n  NOTEXT = TRUE\n  MaxSends = 2\n'
+            f'  CRASH = TRUE\n  ECHO = TRUE\n  LATE = {B(late)}\n  NOTEXT = TRUE\n  MaxSends = 2\n'
             f'  INACT = {B(ia)}\n  SWITCHW = {B(sw)}\n  KFAIL = {B(kf)}\n'
             f'  BR = "{br}"\n  STAMP = "gated"\n  MUT = "none"\n  MAXCRASH = 2\n  LATEPOST = FALSE\n'
             f'  LOADSTAMP = "{ls}"\n  LFAIL = {B(lf)}\n  FULLW = TRUE\n  COMPACTDROP = {B(cd)}\n'
-            f'  LQUEUE = {B(lq)}\n  LUNAV = {B(lu)}\n  REGSTAMP = "{rs}"\n  LATEKEEP = {B(lk)}\n  REGSPLIT = {B(rg)}\n  REGREFUSE = {B(rg)}\n  ENC = "{enc}"\n  SHAPE = "{shape}"\n'
+            f'  LQUEUE = {B(lq)}\n  LUNAV = {B(lu)}\n  REGSTAMP = "{rs}"\n  LATEKEEP = {B(lk)}\n  REGSPLIT = {B(rg)}\n  REGREFUSE = {B(rg)}\n  ENC = "{enc}"\n  SHAPE = "{shape}"\n  DEDUP = "{dd}"\n  LEGACY = {B(lg)}\n  DUPREAL = {B(dr)}\n'
             f'SPECIFICATION Spec\nINVARIANT TypeOK\nINVARIANT {inv}\n')
 brows = [(f"{e}_{br}", ia, sw, 0, br, 0) for e, (ia, sw, _) in fenvs.items() for br in ["ok", "U", "N", "B", "D"]]
 brows += [("kfail_ok", 0, 0, 1, "ok", 0)]
@@ -132,4 +132,27 @@ for envn, ls in [("", "switch"), ("fix_", "any")]:
     for enc in ["messages", "rcg", "native"]:
       for inv in hinv:
         bcfg(f"AC_pr25h_{envn}{shape}_{enc}", 0, 0, 0, "ok", 0, 0, inv, ls, lq=1, lk=1, rg=1, enc=enc, shape=shape); n += 1
+# I: apex add33 keep-first knob (design), per knob x row
+iinv = fsafety + ["No400FromDup", "NoSilentRealLoss", "NoSilentRealLossKF", "RealResultReachesProvider", "NoDupResultShipped", "LegacyHealed"]
+irows = []  # name, ia, sw, kf, br, lf, ls, lu, enc, shape, lg, dr
+for envn, ls in [("", "switch"), ("fix_", "any")]:
+  for shape in ["same", "asst"]:
+    for enc in ["messages", "native", "rcg"]:
+      irows.append((f"h_{envn}{shape}_{enc}", 0, 0, 0, "ok", 0, ls, 0, enc, shape, 0, 0))
+irows += [("np_fix_sel_D", 0, 0, 0, "D", 0, "any", 0, "none", "same", 0, 0),
+          ("np_fix_sel_B", 0, 0, 0, "B", 0, "any", 0, "none", "same", 0, 0),
+          ("np_fix_kfail_lfail", 0, 0, 1, "ok", 1, "any", 0, "none", "same", 0, 0),
+          ("np_fix_kfail_lunav", 0, 0, 1, "ok", 0, "any", 1, "none", "same", 0, 0)]
+irows += [(f"np_inact_w_{br}", 1, 1, 0, br, 0, "switch", 0, "none", "same", 0, 0) for br in ["U", "N", "B", "D"]]
+irows += [(f"legacy_fix_{sh}_messages", 0, 0, 0, "ok", 0, "any", 0, "messages", sh, 1, 0) for sh in ["same", "asst"]]
+irows += [(f"realdup_fix_{sh}_messages", 0, 0, 0, "ok", 0, "any", 0, "messages", sh, 0, 1) for sh in ["same", "asst"]]
+for dd in ["none", "bp", "a", "a_bp"]:
+  for name, ia, sw, kf, br, lf, ls, lu, enc, shape, lg, dr in irows:
+    for inv in iinv:
+      bcfg(f"AC_I_{dd}_{name}", ia, sw, kf, br, lf, 0, inv, ls, lq=1, lu=lu, lk=1, rg=1, enc=enc, shape=shape, dd=dd, lg=lg, dr=dr); n += 1
+# I: a true provider duplicate alone (no late synthetic replacement), to isolate RealDup
+for dd in ["none", "a_bp"]:
+  for sh in ["same", "asst"]:
+    for inv in ["No400FromDup", "NoDupResultShipped", "NoSilentRealLossKF", "RealResultReachesProvider", "NoRealDropped", "LegacyHealed"]:
+      bcfg(f"AC_Ix_{dd}_realonly_fix_{sh}_messages", 0, 0, 0, "ok", 0, 0, inv, "any", lq=1, lk=1, rg=1, enc="messages", shape=sh, dd=dd, dr=1, late=0); n += 1
 print(n)
