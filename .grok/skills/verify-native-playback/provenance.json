@@ -1,0 +1,81 @@
+{
+  "schema_version": 1,
+  "reused": {
+    "helpers/common.py": {
+      "source_path": "/Users/palanisd/Projects/upstream/wt/grok-verify-skill/.grok/skills/verify-grok/helpers/common.py",
+      "source_commit": "f8ba7f6e",
+      "source_sha256": "4369f11f710c767296e1f7e5998e5c054de5b371fa08cc8216ee45e31b2c0df4",
+      "adaptations": [
+        "Retain tool_search_variants in the private row copy.",
+        "Emit bare TOML keys when valid so the unchanged redteam text parser routes every row.",
+        "Do not reformat native_history or pending_switch_projection bytes during redaction."
+      ],
+      "local_sha256": "b000f09b56c53287d509ff212cca8426898692f12e47420a26e3723ff42b7eeb"
+    },
+    "helpers/capture.py": {
+      "source_path": "/Users/palanisd/Projects/upstream/wt/grok-verify-skill/.grok/skills/verify-grok/helpers/capture.py",
+      "source_commit": "f8ba7f6e",
+      "source_sha256": "72e3fcc51b22456ea29b03d6648dc1cab569d95ec1807d71658a6c195ce92607",
+      "local_sha256": "72e3fcc51b22456ea29b03d6648dc1cab569d95ec1807d71658a6c195ce92607"
+    },
+    "helpers/evidence.py": {
+      "source_path": "/Users/palanisd/Projects/upstream/wt/grok-verify-skill/.grok/skills/verify-grok/helpers/evidence.py",
+      "source_commit": "f8ba7f6e",
+      "source_sha256": "578dcbb257affec9ffee7fc7e1dfd82f32e0b90b9ebca9d6eaa4a883422fb2fa",
+      "adaptations": [
+        "Assemble fragmented input_json_delta into complete Messages tool input."
+      ],
+      "local_sha256": "298bdf458cf2cc7138e8615d385f01517767c6288ce8f4f6fb739a77bb4f4835"
+    },
+    "helpers/profiles.py": {
+      "source_path": "/Users/palanisd/Projects/upstream/wt/grok-verify-skill/.grok/skills/verify-grok/helpers/profiles.py",
+      "source_commit": "f8ba7f6e",
+      "source_sha256": "83cb470b101b9f5d1c70502f68d9e8db4a7099becda22a218b7f7339906f403d",
+      "local_sha256": "bcfda5ef8cae603d3eb33904b07df7832703229aee0110b480a2252a9d4437f7",
+      "adaptations": [
+        "Deep-copy explicit per-row profile transport overrides; never mutate the operator config."
+      ]
+    },
+    "helpers/verify_grok.py": {
+      "source_path": "/Users/palanisd/Projects/upstream/wt/grok-verify-skill/.grok/skills/verify-grok/helpers/verify_grok.py",
+      "source_commit": "f8ba7f6e",
+      "source_sha256": "238553975e1016c904c2daf0e9087e9e43c9616fb952ff0b58fade16240e0458",
+      "local_sha256": "238553975e1016c904c2daf0e9087e9e43c9616fb952ff0b58fade16240e0458"
+    },
+    "fixtures/refprobe_mcp.py": {
+      "source_path": "/Users/palanisd/Projects/upstream/wt/grok-verify-skill/.grok/skills/verify-grok/fixtures/refprobe_mcp.py",
+      "source_commit": "f8ba7f6e",
+      "source_sha256": "033b09f5e38f0ccc09451034434483125e12bb78c54de90e7d1cca7e9203e686",
+      "local_sha256": "033b09f5e38f0ccc09451034434483125e12bb78c54de90e7d1cca7e9203e686"
+    },
+    "fixtures/fleet_mcp.py": {
+      "source_path": "/Users/palanisd/Projects/upstream/wt/grok-verify-skill/.grok/skills/verify-grok/fixtures/fleet_mcp.py",
+      "source_commit": "f8ba7f6e",
+      "source_sha256": "2e4145bc0c6cafce685b5a37b1b15dab8257ca15d222e0a077efcf68f67071d0",
+      "local_sha256": "2e4145bc0c6cafce685b5a37b1b15dab8257ca15d222e0a077efcf68f67071d0"
+    },
+    "profiles/proxy-palanisd-mac-1/profile.json": {
+      "source_path": "/Users/palanisd/Projects/upstream/wt/grok-verify-skill/.grok/skills/verify-grok/profiles/proxy-palanisd-mac-1/profile.json",
+      "source_commit": "f8ba7f6e",
+      "source_sha256": "f604479844ec8ff2b16bff9420f5124a872bd7bcc92759967818c7c4df4553d9",
+      "adaptation": "Installed 6cbd7e04 binary pin, this worktree, durable receipts, and 60-POST U1 cap. Qwen uses NetApp with no on-prem auth mapping. Sol, Luna, and Terra privately defer read_file; this correction awaits live qualification. C1 observes selection.",
+      "local_sha256": "460c1e98f7ac5648b11e21a47c74bd34cc701ec46fb7c619d865935f356cf032"
+    }
+  },
+  "redteam": {
+    "source_path": "/Users/palanisd/Projects/upstream/wt/grok-build-responses/smoke/redteam/run.py",
+    "read_only": true,
+    "source_sha256": "4bcc42b8bc4eaf3d1e116e5c51449075f6c6ef29a8e51c0629aafa4a0f5152b2",
+    "adapter_owner": "scripts/verify.py",
+    "adaptations": [
+      "Owned case cwd and executable bundled refprobe command; no list-valued case patch arguments.",
+      "Isolated HOME and NetApp CA.",
+      "Real ACP /always-approve on before inert tool turns, reused from verify-grok acp launch.",
+      "Durable shared 60-POST limiter around reused Capture; inherited reservations remain consumed.",
+      "Require exact all-PASS report order by case ID, matching the runner's canonical sort.",
+      "Native/pending-marker snapshots before cleanup.",
+      "Fail-fast SKIP rows preserve the exact nine-case roster.",
+      "Optional recovery of only five completed matching PASS smoke controls with artifact hashes."
+    ]
+  }
+}
