@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "id": "k5s6-native-opus-2turn-v2",
+  "kind": "captured",
+  "fixture_evidence": "/Users/palanisd/k5s6-verification-evidence/20261202T005639.841461Z-cold-seven-gib",
+  "fixture_projection": "Saved U1 cold Opus trace. Retains all model steps, the final request results, and one actual required blob.",
+  "steps": [
+    {"op":"turn","b":"msgs","sst":"T","out":"ok","searched":"T","searchable":"T","mode":"UNKNOWN","raw":"F","d2":"F","request":"redteam/k5s6-native-opus-2turn-v2/wire/req-003.json","request_sha256":"a25563bd5135db5ec28c8bbad1942d107ee7a7c4fdc7d4ddd1ef30a043bdf4d5","request_model":"claude-opus-5.5","response":"redteam/k5s6-native-opus-2turn-v2/wire/resp-003.jsonl","response_sha256":"3d12422434362b6ebdd44e00badc0c6cbb89070ad19c205535aadd319757a0d4"},
+    {"op":"turn","b":"msgs","sst":"T","out":"ok","searched":"F","searchable":"T","mode":"Inactive","raw":"F","d2":"T","request":"redteam/k5s6-native-opus-2turn-v2/wire/req-004.json","request_sha256":"3a291fbf16c1b20b800541695dbfdcbbc0d7bcc554db3d385e4eed81c079a94c","request_model":"claude-opus-5.5","response":"redteam/k5s6-native-opus-2turn-v2/wire/resp-004.jsonl","response_sha256":"7026e9ce2c4867d753333baa5b43bdc5d135f1bec8fe86ec1f31838b7a2fc92a"},
+    {"op":"turn","b":"msgs","sst":"T","out":"ok","searched":"F","searchable":"T","mode":"Inactive","raw":"F","d2":"T","request":"redteam/k5s6-native-opus-2turn-v2/wire/req-005.json","request_sha256":"d9648f28752317a254b514003acf5134f2ccdaf0f7ebc9bd51efa375d09d6787","request_model":"claude-opus-5.5","response":"redteam/k5s6-native-opus-2turn-v2/wire/resp-005.jsonl","response_sha256":"f7c576bb61a346da98f36f84ddbe40beaf71ccbffb230f4786fb1c983fa53c5c"},
+    {"op":"turn","b":"msgs","sst":"T","out":"ok","searched":"F","searchable":"T","mode":"Inactive","raw":"F","d2":"T","request":"redteam/k5s6-native-opus-2turn-v2/wire/req-006.json","request_sha256":"ced491e3da3a51ffb6af168c57191317bdca5b75d5d07cce8655a8507aba26ad","request_model":"claude-opus-5.5","response":"redteam/k5s6-native-opus-2turn-v2/wire/resp-006.jsonl","response_sha256":"7092b386d59886158fb4026d12202fc137dc23a3f516c57d009bd7614600e6fc"}
+  ],
+  "observations": {
+    "history": {"file":"redteam/k5s6-native-opus-2turn-v2/session/chat_history.jsonl","sha256":"abd48ec36b78198e6d2c3a4c50f36f69c0654c7acfdd6b1672050d1c23dfc331","items":14,"types":["system","user","user","user","user","discovery","discovery","assistant","tool_result","assistant","user","assistant","tool_result","assistant"]},
+    "native": {"present":true,"authority":true,"pending":false,"target":"UNKNOWN","write_ack_order":"UNKNOWN","registration":"UNKNOWN","checkpoint_expected":"4d48967c4700ac50eaa8787caafe99b9f9ff6d7e5acbb2525594109331c72081","checkpoint_actual":"4d48967c4700ac50eaa8787caafe99b9f9ff6d7e5acbb2525594109331c72081","high_water":2,"copy_fidelity":true,"checkpoints":[{"file":"backup.json","generation":1,"commit_resolutions":["Pending"]},{"file":"current.json","generation":2,"commit_resolutions":["Committed"]}]},
+    "blobs": [
+      {"kind":"eligible_snapshot","file":"redteam/k5s6-native-opus-2turn-v2/session/native_history/blobs/095dc3bdcde55aa4f0843db96de2e606728e25549c2afa8aad6febadbdedc1d1.json","expected":"095dc3bdcde55aa4f0843db96de2e606728e25549c2afa8aad6febadbdedc1d1","byte_len":367,"present":true,"actual":"095dc3bdcde55aa4f0843db96de2e606728e25549c2afa8aad6febadbdedc1d1","actual_bytes":367}
+    ],
+    "states": [{"action":"UNKNOWN","checkpoint":"current.json","group":"54ccdc519087063a13f4ed2fd5d39e73b7975da63dce89380a5bc886a9309bd5","observed_group":"Completed","grp":"UNKNOWN","term":"none","waiting":["0501c30ba4aaaef4c3e2bf9412916ac48ac57e7267477aec5e2d6795662b753e"],"generation":2}],
+    "actions": [],
+    "wire": [{"attribution":"matched","request":"wire/req-0015.json","request_sha256":"b3e10a228332a10e067425c85e7f46338aba0080821489a71ba24dce62e40741","response_sha256":"47c84fc28118a16f24a0a560da4f9c6b8110eef5fa3d7021a59c70ed2dce2d41","netapp":true,"status":200,"complete":true,"redacted":false,"expected":"af11f08ba92daddd12d32620a8fd70a0791f82c7eeb72db62e435859529e09cf","actual":"af11f08ba92daddd12d32620a8fd70a0791f82c7eeb72db62e435859529e09cf"}],
+    "protected": [],
+    "results": [{"request":"redteam/k5s6-native-opus-2turn-v2/wire/req-006.json","ids":["ce8d672e34882d8b62885f2d8d4deb5be0f39d42923fa591f5b3ddc49b8fe240","0501c30ba4aaaef4c3e2bf9412916ac48ac57e7267477aec5e2d6795662b753e","fbee17206c7935246bfb2144c3c0d4040027f88d75c4c4036eb76dd2c049f736"]}],
+    "side_sends": [{"request":"redteam/k5s6-native-opus-2turn-v2/wire/req-002.json","role":"title","action":"SideSend","parent_state":"UNKNOWN"}]
+  },
+  "unknown": [
+    {"field":"Cancel","reason":"no ordered action or acknowledgment in the saved snapshots"},
+    {"field":"Write","reason":"no ordered action or acknowledgment in the saved snapshots"},
+    {"field":"CrashS","reason":"no ordered action or acknowledgment in the saved snapshots"},
+    {"field":"Register","reason":"no ordered action or acknowledgment in the saved snapshots"},
+    {"field":"MidSwitch","reason":"no ordered action or acknowledgment in the saved snapshots"},
+    {"field":"marker-clear","reason":"no ordered action or acknowledgment in the saved snapshots"},
+    {"field":"compaction","reason":"no ordered action or acknowledgment in the saved snapshots"},
+    {"field":"steps[0].mode","reason":"request/response does not reveal this state"}
+  ],
+  "incomplete": []
+}

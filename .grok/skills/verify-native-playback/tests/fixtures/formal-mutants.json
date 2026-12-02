@@ -1,0 +1,9 @@
+[
+  {"id":"m1-grok-cc-wire-staged","mode":"perRow","cut":"demote","kind":"mutant","steps":[{"op":"turn","b":"cc","sst":"any","out":"refused_wire_staged","mode":"any","raw":"any","d2":"any"}]},
+  {"id":"m2-opus-v2-raw-on-inactive","mode":"perRow","cut":"demote","kind":"mutant","steps":[{"op":"turn","b":"msgs","sst":"T","out":"ok","mode":"any","raw":"any","d2":"any"},{"op":"turn","b":"msgs","sst":"T","out":"ok","mode":"Inactive","raw":"T","d2":"any"}]},
+  {"id":"m3-sol-selected","mode":"perRow","cut":"demote","kind":"mutant","steps":[{"op":"turn","b":"resp","sst":"T","out":"ok","mode":"Selected","raw":"any","d2":"any"},{"op":"turn","b":"resp","sst":"T","out":"ok","mode":"any","raw":"any","d2":"any"}]},
+  {"id":"m4-sol-to-opus-mixed","mode":"perRow","cut":"demote","kind":"mutant","steps":[{"op":"turn","b":"resp","sst":"T","out":"ok","mode":"any","raw":"any","d2":"any"},{"op":"switch","b":"msgs","sst":"T"},{"op":"turn","b":"msgs","sst":"T","out":"ok","mode":"Selected","raw":"any","d2":"T"}]},
+  {"id":"m5-opus-cutover-refused","mode":"perRow","cut":"demote","kind":"mutant","steps":[{"op":"turn","b":"msgs","sst":"T","out":"ok","mode":"any","raw":"any","d2":"any"},{"op":"turn","b":"msgs","sst":"T","out":"refused_cutover","mode":"any","raw":"any","d2":"any"}]},
+  {"id":"m6-opus-v2-mixed","mode":"perRow","cut":"demote","kind":"mutant","steps":[{"op":"turn","b":"msgs","sst":"T","out":"ok","mode":"any","raw":"any","d2":"any"},{"op":"turn","b":"msgs","sst":"T","out":"ok","mode":"Selected","raw":"T","d2":"T"}]},
+  {"id":"m7-sol-ok-on-ecdf54ad","mode":"constSelected","cut":"leave","kind":"mutant","steps":[{"op":"turn","b":"resp","sst":"any","out":"ok","mode":"any","raw":"any","d2":"any"}]}
+]

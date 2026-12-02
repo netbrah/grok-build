@@ -1,6 +1,6 @@
 ---
 name: verify-native-playback
-description: Verify an installed Grok CLI and ACP binary on the live NetApp proxy. Use after native replay, cancellation, resume, model-switch, or compaction changes. U1 implements C1 selector observation and C10 nine-case regression only.
+description: Verify an installed Grok CLI and ACP binary on the live NetApp proxy. Use after native replay, cancellation, resume, model-switch, or compaction changes. C1, C10, and saved-evidence C4-trace are implemented; full lifecycle and TLC checks remain unbuilt.
 ---
 
 # Verify native playback
@@ -60,15 +60,25 @@ The capture reserves each attempt durably before forwarding. Interrupted reserva
 
 The runner checks `/System/Volumes/Data` before live calls and refuses them below 7 GiB free. All inference goes through the real CLI or ACP and the NetApp origin. It never sends hand-built inference requests.
 
+## C4-trace saved evidence
+
+Read [the trace check](features/trace-conformance.md) for the model scope and synthetic breaks. Run C4-trace separately from live checks.
+
+```sh
+python3 -B "$SKILL/scripts/verify.py" --checks C4-trace --evidence-run "$RUN"
+```
+
+This branch reads saved artifacts and prints JSON. It creates no run or budget reservation and makes no provider calls. Unknown observations remain UNKNOWN. VERIFIED means that the model accepts the observed projection and its observed invariants hold. It does not close the full formal C4 check or Selected-mode lifecycle coverage.
+
 ## Evidence
 
-Every invocation writes to the real login HOME's `k5s6-verification-evidence/<UTC-run-id>/`. The runner resolves that HOME before isolation. Directories are 0700 and files are 0600. Evidence is never written inside a Cargo target, temporary HOME, or Git checkout.
+Every live invocation writes to the real login HOME's `k5s6-verification-evidence/<UTC-run-id>/`. The runner resolves that HOME before isolation. Directories are 0700 and files are 0600. Evidence is never written inside a Cargo target, temporary HOME, or Git checkout.
 
 Read `summary.json`, `checks/C1.json`, and `checks/C10.json`. C10's `native_cases` records parsed tool positions, request hashes, and source-attributed client pair witnesses for each Responses row. `commands.json` records commands, process IDs, and exit codes without environment values. `roster.json` pins the read-only runner and cases. `effective-configs.json` records each case's rows and config hash. `redteam/` has the runner's request/response, action, and case verdict files. `wire/` has the outer capture's paired bytes and receipts.
 
 `native-snapshots.json` and `cleanup-native-snapshots.json` identify copied `native_history` files and `pending_switch_projection` files when present. Native files retain their exact bytes unless credential redaction is required. Redacted or missing native evidence cannot establish Selected. `artifact-survival.json` compares file hashes before and after cleanup.
 
-Each selected check returns VERIFIED, NOT VERIFIED, or INCONCLUSIVE. Overall VERIFIED requires every selected check to be VERIFIED. Only that outcome exits 0. C2 through C9 are unbuilt and return INCONCLUSIVE if selected. C10 alone makes only a regression claim.
+Each selected check returns VERIFIED, NOT VERIFIED, or INCONCLUSIVE. Overall VERIFIED requires every selected check to be VERIFIED. Only that outcome exits 0. C2 through C9 remain unbuilt and return INCONCLUSIVE if selected. C4-trace is the separate saved-evidence check above, not full TLC verification. C10 alone makes only a regression claim.
 
 Run both required sweeps before sharing evidence.
 
@@ -91,10 +101,11 @@ Run the deterministic checks without live calls.
 
 ```sh
 python3 -B "$SKILL/tests/test_verify.py"
+python3 -B "$SKILL/tests/test_trace.py"
 ```
 
 ## README
 
-U1 does not check cancellation, resume repair, pending switches, side-call projection, compaction, full protected-byte fidelity, native accounting, formal conformance, Cargo units, or the final GATE. Read the feature files before claiming those checks. Use `/maintain-verification-skill` when the CLI, runner, row policy, or feature map changes.
+U1 and C4-trace do not close cancellation, resume repair, pending switches, side-call projection, compaction, full protected-byte fidelity, native accounting, the complete TLC roster, Cargo units, or the final GATE. C4-trace checks only observed trace conformance and its observable invariants. Read the feature files before claiming broader checks. Use `/maintain-verification-skill` when the CLI, runner, row policy, or feature map changes.
 
-Authoring status and evidence are recorded in `U1-REPORT.md` in the K5/S6 completion plan directory. An unqualified profile or a baseline NOT VERIFIED does not close K5/S6 activation.
+Authoring status and evidence are recorded in `U1-REPORT.md` and `U2-REPORT.md` in the K5/S6 completion plan directory. An unqualified profile or a baseline NOT VERIFIED does not close K5/S6 activation.

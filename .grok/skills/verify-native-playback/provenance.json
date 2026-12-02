@@ -79,5 +79,93 @@
       "Fail-fast SKIP rows preserve the exact nine-case roster.",
       "Optional recovery of only five completed matching PASS smoke controls with artifact hashes."
     ]
+  },
+  "formal": {
+    "source_repository": "/Users/palanisd/Projects/upstream/wt/grok-ship-native",
+    "checker": {
+      "source_ref": "fork/formal/k5s6-verify",
+      "source_commit": "e35c0ef25ec9545ae3ad4cffc882530f9e72a606",
+      "source_path": "formal/native-playback/checker/check_trace.py",
+      "source_sha256": "ee6053b5ce2a3c3c065455a9253d5b7f85ccc8f50c1fc65b8897a97a3dc9e175",
+      "local_path": "vendor/checker/check_trace.py",
+      "local_sha256": "cb0a5a675b4a1e1e7c8a1abcebb72bc63330dd9dd0e2d8b4bc113fef7905162b",
+      "adaptations": [
+        "Add an explicit --python backend and an import-safe main guard because the original checker invokes Java/TLC, unavailable for this task.",
+        "Translate UNKNOWN to the original any literal for the retained TLC formatter.",
+        "Pin SIDEARM=off in the retained TLC configuration because the model requires that constant. The TLC path was not run.",
+        "Keep the original PASS/FAIL exit-zero policy; C4-trace validates the completed receipt and rejects FAIL independently of exit status."
+      ]
+    },
+    "native_model": {
+      "source_ref": "fork/formal/k5s6-verify",
+      "source_commit": "e35c0ef25ec9545ae3ad4cffc882530f9e72a606",
+      "source_path": "formal/native-playback/spec/NativePlayback.tla",
+      "source_sha256": "7caf3c8a53e352d5eb398e876bc05e3edd0dfa9050a09ecb6fef70150f72b55b",
+      "local_path": "vendor/spec/NativePlayback.tla",
+      "local_sha256": "7caf3c8a53e352d5eb398e876bc05e3edd0dfa9050a09ecb6fef70150f72b55b",
+      "adaptations": []
+    },
+    "python_backend": {
+      "local_path": "vendor/checker/native_model.py",
+      "local_sha256": "125905da0236b87c53f061a1167e7adea94a49e837c888a71f18a21f58ada63e",
+      "scope": "Observable quotient of Init, Selector, ModeOf, EncodeSel, EncodeInact, TurnWith and Switch. Split history, INACTIVE_PROJECT=true, SIDEARM=off. No Compact or SideCall transitions.",
+      "controls": "All 84 stored conformance PASS/FAIL outcomes match. This is not a fresh TLC run or a proof of every model invariant."
+    },
+    "adapter": {
+      "local_path": "helpers/trace_adapter.py",
+      "local_sha256": "873ccfa18f40415ee442e385343e609ad865eae6678f2d598c334d4bd40d8af4",
+      "legacy_adapter_source": "formal/native-playback/checker/cases_to_traces.py",
+      "legacy_adapter_reused": false,
+      "reason": "The legacy adapter infers Selected/raw from a response search assertion. The new adapter reads paired captures and derives replay from subsequent request bodies."
+    },
+    "invariants": {
+      "local_path": "helpers/trace_invariants.py",
+      "local_sha256": "5d56de8bb66f1b8e1eccf7d916cc84ec47aa74c3ea20a5e33cd20ddc0054f8ad",
+      "scope": "Observable safety predicates only, plus separate byte-fidelity and native-reference checks. Unknown lifecycle interleavings are not synthesized.",
+      "sources": [
+        {"source_ref":"fork/formal/k5s6-verify-r3","source_commit":"cd2861ae9253044065dab83489effcb3bc4b70cc","source_path":"formal/native-playback/r3/AbandonedCancel.tla","source_sha256":"24ae0a5decab788d7289758bf6957c8ab4be1995a94bac636c11bc5748dfc492","predicates":["MarkerConsistent","NoDupResultShipped"]},
+        {"source_ref":"fork/formal/k5s6-verify","source_commit":"e35c0ef25ec9545ae3ad4cffc882530f9e72a606","source_path":"formal/native-playback/spec/CipherSwitch.tla","source_sha256":"649fbd9be0b76434e6762de4b7a7b9abd5194e730212516d53b90afe2d3c587d","predicates":["MidSwitch cur/pend transition","Send target cur","Send marker-clear condition with CLEARALL=false"]}
+      ],
+      "adaptations": [
+        "Check only known state fields and action outcomes. The complete CipherSwitch and AbandonedCancel transition systems are not evaluated here.",
+        "Record native Completed separately; AbandonedCancel.grp has only live and abandoned.",
+        "Compare observed same-model protected byte hashes separately from abstract reachability. Signature cryptography is not checked.",
+        "Check content-addressed native references and checkpoint/copy evidence, without deriving write acknowledgments from HTTP 200."
+      ]
+    },
+    "conformance_log": {
+      "source_ref": "fork/formal/k5s6-verify",
+      "source_commit": "e35c0ef25ec9545ae3ad4cffc882530f9e72a606",
+      "source_path": "formal/native-playback/logs/conformance.tsv",
+      "source_sha256": "3a309eff6bdd1bb7dcf60408e6cac84d1609d5587ac5d8b5de7da7ff600b7eb8",
+      "rows_compared": 84,
+      "TLC_rerun": false,
+      "comparison_script": "tests/check_formal_controls.py",
+      "comparison_script_sha256": "d393e64e1ee185b63701652ed86d202b2b65a0610c2a83f33223d32bb563a96b"
+    },
+    "mutants": {
+      "source_ref": "fork/formal/k5s6-verify",
+      "source_commit": "e35c0ef25ec9545ae3ad4cffc882530f9e72a606",
+      "source_directory": "formal/native-playback/checker/mutants",
+      "source_sha256": {
+        "m1-grok-cc-wire-staged.json":"693c6f9df351fb5a001a880dec8bf9ce27e66a6f28bf7441f3595a78355dd349",
+        "m2-opus-v2-raw-on-inactive.json":"b4d4e2d28f23265e0588790747b03fc646e9995c0c7547213cf83f776c670b64",
+        "m3-sol-selected.json":"c02ff14248cb85165bace3717fb1a6193ceb01024b3d4ba6d792e6570875a3ba",
+        "m4-sol-to-opus-mixed.json":"2f8c457704ee17aa1e5ab9589eed052753e924cd9d9979f4fbe0fabf6ed0710c",
+        "m5-opus-cutover-refused.json":"83f36d30edd396581f10eb247c950bdf6627d564d6dcb654f683bf5cf309d015",
+        "m6-opus-v2-mixed.json":"b1a79f2b80a90204e374f96e923bfe1ca73fdbe347e00efeddf13b91281202cd",
+        "m7-sol-ok-on-ecdf54ad.json":"833298f87f9bac47dff2a255e1854b822bb4ce0e21ba87a76971b983d72f5b3d"
+      },
+      "local_path": "tests/fixtures/formal-mutants.json",
+      "local_sha256": "2b04da84fde162a88e16417345aa7d8951c501692b9fded1581a12c5898fcfdf",
+      "adaptations": ["Combine the seven abstract step records and omit explanatory why fields."]
+    },
+    "captured_fixture": {
+      "evidence": "/Users/palanisd/k5s6-verification-evidence/20261202T005639.841461Z-cold-seven-gib",
+      "case": "k5s6-native-opus-2turn-v2",
+      "local_path": "tests/fixtures/u1-inactive.json",
+      "local_sha256": "ef3f6bed765a4423de107f1a1a399e0c91be1d1f2c945ec340851f468ac9b564",
+      "adaptations": ["Retain all model steps, final-request result identities, one real required blob, and a final native state. Store hashes and abstract facts, not raw captures or protected bytes."]
+    }
   }
 }

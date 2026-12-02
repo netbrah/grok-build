@@ -1,6 +1,6 @@
 # Native playback verification map
 
-Use the real installed CLI or ACP binary through the NetApp proxy. U1 implements only C1 selector observation and C10 regression. A successful native search response is not proof that the next request used Selected playback.
+Use the real installed CLI or ACP binary through the NetApp proxy. C1 selector observation, C10 regression, and saved-evidence C4-trace are implemented. A successful native search response is not proof that the next request used Selected playback.
 
 ## Features
 
@@ -9,6 +9,7 @@ Use the real installed CLI or ACP binary through the NetApp proxy. U1 implements
 - [Pending model switch](pending-model-switch.md) records the unbuilt C7 journey.
 - [Side calls with compaction](side-calls-compaction.md) records the unbuilt C7/C8 journeys.
 - [Nine-case regression](redteam-regression.md) lists the exact C10 roster.
+- [Saved-evidence trace conformance](trace-conformance.md) covers C4-trace, UNKNOWN observations, and the six break/restore proofs.
 
 ## Shared preconditions
 

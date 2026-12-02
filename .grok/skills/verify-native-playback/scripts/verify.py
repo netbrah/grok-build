@@ -22,6 +22,8 @@ from capture import Capture
 from common import Redactor, digest, private_write, read_json, scrub_tree, sweep, toml_text, write_json
 from evidence import output_items, role, terminal, walk
 from profiles import load_profile
+from trace_adapter import adapt_run
+from trace_invariants import check_invariants
 import verify_grok as reused
 
 REAL_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
@@ -50,6 +52,73 @@ def overall(checks):
     if NOT_VERIFIED in verdicts:
         return NOT_VERIFIED
     return VERIFIED if verdicts and all(value == VERIFIED for value in verdicts) else INCONCLUSIVE
+
+
+def trace_verdict(trace, mode="constInactive", cut="demote", checker=None, timeout=15):
+    checker = Path(checker) if checker else SKILL / "vendor/checker/check_trace.py"
+    command = [sys.executable, "-B", str(checker), "-", mode, cut, "--python"]
+    if not isinstance(trace, dict) or not isinstance(trace.get("steps"), list):
+        return result(INCONCLUSIVE, "trace must be an object with a steps array")
+    try:
+        invariants = check_invariants(trace)
+    except (KeyError, TypeError, AttributeError) as error:
+        return result(INCONCLUSIVE, "trace observations have an unsupported shape", error_category=type(error).__name__)
+    try:
+        checker_hash = digest(checker)
+        process = subprocess.run(command, input=json.dumps(trace), capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return result(INCONCLUSIVE, "trace checker did not complete", error_category=type(error).__name__, argv=command)
+    record = {"argv": command, "exit_code": process.returncode, "checker_sha256": checker_hash,
+              "stdout_sha256": hashlib.sha256(process.stdout.encode()).hexdigest(),
+              "stderr_sha256": hashlib.sha256(process.stderr.encode()).hexdigest()}
+    try:
+        receipt = json.loads(process.stdout)
+    except ValueError:
+        receipt = {}
+    if not isinstance(receipt, dict):
+        receipt = {}
+    record["receipt"] = {key: receipt[key] for key in ("verdict", "complete", "id", "kind", "mode", "cut", "steps",
+                                                      "matched_steps", "quotient_states", "engine", "history_model", "side_arm") if key in receipt}
+    printed_fail = bool(re.search(r"(?m)^FAIL(?:\s|$)", process.stdout + "\n" + process.stderr))
+    complete = (process.returncode == 0 and not process.stderr.strip() and receipt.get("complete") is True
+                and receipt.get("id") == trace.get("id") and receipt.get("kind") == trace.get("kind", "")
+                and receipt.get("mode") == mode and receipt.get("cut") == cut
+                and type(receipt.get("steps")) is int and type(receipt.get("matched_steps")) is int
+                and receipt["steps"] == len(trace["steps"]) and receipt["steps"] > 0
+                and 0 <= receipt["matched_steps"] <= receipt["steps"]
+                and receipt.get("engine") == "python-NativePlayback" and receipt.get("history_model") == "split"
+                and receipt.get("side_arm") == "off" and receipt.get("verdict") in {"PASS", "FAIL"})
+    details = {"checker": record, "invariants": invariants, "unknown": trace.get("unknown", []),
+               "scope": "observed trace projection, not full lifecycle or TLC verification"}
+    if printed_fail:
+        return result(NOT_VERIFIED, "checker printed FAIL", **details)
+    if not complete:
+        return result(INCONCLUSIVE, "checker receipt is missing, incomplete, or does not match the requested trace/configuration", **details)
+    if invariants["violations"]:
+        return result(NOT_VERIFIED, "observed safety/byte invariant violation", **details)
+    if trace.get("incomplete") or invariants["inconclusive"]:
+        return result(INCONCLUSIVE, "captured evidence required by this trace is incomplete", incomplete=trace.get("incomplete", []), **details)
+    if receipt["verdict"] == "FAIL":
+        return result(NOT_VERIFIED, "no model execution accepts the observed trace", **details)
+    if receipt.get("matched_steps") != receipt["steps"]:
+        return result(INCONCLUSIVE, "checker PASS did not consume every trace step", **details)
+    return result(VERIFIED, "model accepts the observed trace and its observed invariants hold", **details)
+
+
+def trace_check(run, mode="constInactive", cut="demote"):
+    try:
+        bundle = adapt_run(run)
+        checks = {trace["id"]: trace_verdict(trace, mode, cut) for trace in bundle["traces"]}
+        verdict = overall(checks)
+        if any(value == "UNKNOWN" for value in bundle["identity"].values()):
+            verdict = INCONCLUSIVE if verdict != NOT_VERIFIED else verdict
+        return result(verdict, "C4-trace checks saved evidence without builds or provider calls", evidence=bundle["evidence"],
+                      summary_sha256=bundle["summary_sha256"], identity=bundle["identity"], model_mode=mode, model_cut=cut,
+                      sessions=checks, roster=bundle["roster"], forwarded_POSTs=0,
+                      observed_modes=sorted({step["mode"] for trace in bundle["traces"] for step in trace["steps"]}),
+                      formal_provenance=read_json(SKILL / "provenance.json").get("formal", {}))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        return result(INCONCLUSIVE, "saved evidence could not be adapted or checked", error_category=type(error).__name__, forwarded_POSTs=0)
 
 
 class PostBudgetExhausted(RuntimeError):
@@ -487,8 +556,12 @@ def cleanup_run(run, state):
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description="Observe native playback and run the exact live nine-case control. Never build.")
-    parser.add_argument("--checks", default="C1,C10", help="comma-separated C1..C10; C2..C9 are explicitly unbuilt")
-    parser.add_argument("--source-commit", required=True, help="commit printed in the installed binary's version stamp")
+    parser.add_argument("--checks", default="C1,C10", help="C1..C10 or standalone saved-evidence C4-trace; C2..C9 remain unbuilt")
+    parser.add_argument("--source-commit", help="required for live checks; commit printed in the binary's version stamp")
+    parser.add_argument("--evidence-run", type=Path, help="read-only saved U1 run for C4-trace")
+    parser.add_argument("--trace-file", type=Path, help="one captured or labeled synthetic abstract trace for C4-trace")
+    parser.add_argument("--trace-mode", choices=("constInactive", "constSelected", "perRow"), default="constInactive")
+    parser.add_argument("--trace-cut", choices=("leave", "rewrite", "refuse", "demote"), default="demote")
     parser.add_argument("--binary")
     parser.add_argument("--config")
     parser.add_argument("--profile", default=str(SKILL / "profiles/proxy-palanisd-mac-1/profile.json"))
@@ -504,8 +577,22 @@ def main():
     parser.add_argument("--label", default="run")
     args = parser.parse_args()
     selected = args.checks.split(",")
-    if not selected or len(set(selected)) != len(selected) or any(check not in {f"C{index}" for index in range(1, 11)} for check in selected):
-        parser.error("select distinct C1..C10 checks")
+    allowed = {f"C{index}" for index in range(1, 11)} | {"C4-trace"}
+    if not selected or len(set(selected)) != len(selected) or any(check not in allowed for check in selected):
+        parser.error("select distinct C1..C10 checks or standalone C4-trace")
+    if "C4-trace" in selected:
+        if selected != ["C4-trace"] or bool(args.evidence_run) == bool(args.trace_file):
+            parser.error("C4-trace requires exactly one of --evidence-run and --trace-file, and no live checks")
+        try:
+            check = trace_check(args.evidence_run, args.trace_mode, args.trace_cut) if args.evidence_run else trace_verdict(
+                read_json(args.trace_file), args.trace_mode, args.trace_cut)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            check = result(INCONCLUSIVE, "trace input could not be read", error_category=type(error).__name__)
+        code = 0 if check["verdict"] == VERIFIED else 1
+        print(json.dumps({"verdict": check["verdict"], "checks": {"C4-trace": check}, "forwarded_POSTs": 0, "exit_code": code}))
+        return code
+    if args.evidence_run or args.trace_file or not args.source_commit:
+        parser.error("live checks require --source-commit; saved-evidence inputs require C4-trace")
     if args.unit_post_cap <= 0 or not 0 < args.max_posts <= min(POST_LIMIT, args.unit_post_cap) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,24}", args.budget_id) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,24}", args.label):
         parser.error("invalid unit label or POST cap")
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ") + "-" + args.label
