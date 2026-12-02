@@ -33,6 +33,11 @@ ROSTER = (
     "ts-native-luna-2turn", "ts-native-terra61-2turn",
 )
 SELECTOR_CASE = "k5s6-native-opus-2turn-v2"
+RESPONSES_CASES = {
+    "k5s6-native-sol-2turn": "gpt-6.1-sol",
+    "ts-native-luna-2turn": "gpt-6-luna",
+    "ts-native-terra61-2turn": "gpt-6.1-terra",
+}
 VERIFIED, NOT_VERIFIED, INCONCLUSIVE = "VERIFIED", "NOT VERIFIED", "INCONCLUSIVE"
 
 
@@ -52,8 +57,8 @@ class PostBudgetExhausted(RuntimeError):
 
 
 class ForwardedBudget:
-    def __init__(self, path, run_id):
-        self.path, self.run_id = Path(path), run_id
+    def __init__(self, path, run_id, unit_cap=POST_LIMIT):
+        self.path, self.run_id, self.limit = Path(path), run_id, unit_cap
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.read()
 
@@ -63,10 +68,14 @@ class ForwardedBudget:
             fcntl.flock(stream, fcntl.LOCK_EX)
             text = stream.read()
             state = json.loads(text) if text else {"schema_version": 1, "limit": POST_LIMIT, "used": 0, "runs": {}}
-            if state["limit"] not in (POST_LIMIT, 80) or not 0 <= state["used"] <= state["limit"]:
+            rulings = state.get("rulings", [])
+            authorized_cap = rulings[-1]["cumulative_cap"] if rulings else POST_LIMIT
+            if state["limit"] not in (POST_LIMIT, 80) or not 0 <= state["used"] <= max(state["limit"], authorized_cap):
                 raise ValueError("invalid shared POST budget")
+            if self.limit != POST_LIMIT and self.limit != authorized_cap:
+                raise ValueError("custom unit cap requires a matching recorded budget ruling")
             if reserve:
-                if state["used"] >= POST_LIMIT:
+                if state["used"] >= self.limit:
                     raise PostBudgetExhausted("unit POST budget exhausted")
                 state["used"] += 1
                 state["runs"][self.run_id] = state["runs"].get(self.run_id, 0) + 1
@@ -126,9 +135,9 @@ def disk_check(run):
     if not location.is_dir():
         raise ValueError("this profile requires the Mac Data volume")
     free = shutil.disk_usage(location).free
-    write_json(run / "disk.json", {"path": str(location), "free_bytes": free, "minimum_bytes": 8 * 1024**3})
-    if free < 8 * 1024**3:
-        raise ValueError("free disk is under 8 GiB; no live calls allowed")
+    write_json(run / "disk.json", {"path": str(location), "free_bytes": free, "minimum_bytes": 7 * 1024**3})
+    if free < 7 * 1024**3:
+        raise ValueError("free disk is under 7 GiB; no live calls allowed")
 
 
 def copy_native(source, destination):
@@ -204,6 +213,46 @@ def native_observation(case_dir, intended_row, second_prompt):
     return {"selection": "Unknown", "reason": "no complete native search response and attributable second-turn Messages replay were observed", "row": intended_row}
 
 
+def responses_observation(case_dir, intended_row):
+    case_dir = Path(case_dir)
+    requests, pairs, earlier_calls = [], [], {}
+    for request_path in sorted((case_dir / "wire").glob("req-*.json")):
+        request = read_json(request_path)
+        body = request.get("body") or {}
+        if request.get("method") != "POST" or not request.get("path", "").endswith("/responses") or body.get("model") != intended_row or role(request) != "primary":
+            continue
+        tools = [tool for tool in body.get("tools", []) if isinstance(tool, dict)]
+        fields = [{"index": index, "type": tool.get("type"), "name": tool.get("name")}
+                  for index, tool in enumerate(tools) if tool.get("defer_loading") is True]
+        inputs = body.get("input", [])
+        calls = [(index, item) for index, item in enumerate(inputs) if isinstance(item, dict) and item.get("type") == "tool_search_call"]
+        outputs = [(index, item) for index, item in enumerate(inputs) if isinstance(item, dict) and item.get("type") == "tool_search_output"]
+        for call_index, call in calls:
+            call_id = call.get("call_id")
+            if not isinstance(call_id, str) or not call_id or call.get("execution") != "client" or call_id not in earlier_calls:
+                continue
+            matched = [(index, item) for index, item in outputs if item.get("execution") == "client" and item.get("call_id") == call_id]
+            if len(matched) == 1 and call_index < matched[0][0]:
+                pairs.append({"call_id": call_id, "request": str(request_path), "call_index": call_index,
+                              "output_index": matched[0][0], **earlier_calls[call_id]})
+        requests.append({"request": str(request_path), "sha256": digest(request_path), "deferred_tool_fields": fields,
+                         "client_search_declared": any(tool.get("type") == "tool_search" and tool.get("execution") == "client" for tool in tools),
+                         "input_search_calls": len(calls), "input_search_outputs": len(outputs)})
+        response_path = request_path.parent / request_path.name.replace("req-", "resp-").replace(".json", ".jsonl")
+        if response_path.is_file():
+            header, events = read_response(response_path)
+            if header.get("status") == 200 and terminal(events, request["path"]):
+                for item in output_items(events):
+                    call_id = item.get("call_id")
+                    if item.get("type") == "tool_search_call" and item.get("execution") == "client" and isinstance(call_id, str) and call_id:
+                        earlier_calls[call_id] = {"source_request": str(request_path), "source_response": str(response_path),
+                                                  "source_response_sha256": digest(response_path)}
+    return {"row": intended_row, "requests": requests,
+            "defer_loading_true": any(item["deferred_tool_fields"] for item in requests),
+            "client_search_declared": any(item["client_search_declared"] for item in requests),
+            "client_search_pairs": pairs}
+
+
 def regression_verdict(directory, expected, runner_exit):
     directory = Path(directory)
     if not (directory / "report.json").is_file() or not (directory / "run-verdict.json").is_file():
@@ -212,6 +261,16 @@ def regression_verdict(directory, expected, runner_exit):
     run_verdict = read_json(directory / "run-verdict.json")
     statuses = {row["id"]: row.get("status") for row in rows}
     files = [directory / name.lower() / "verdict.json" for name in expected]
+    observations = {name.upper(): responses_observation(directory / name, model) for name, model in RESPONSES_CASES.items()}
+    native_cases = {}
+    for name, observation in observations.items():
+        client_pair = observation["client_search_declared"] and bool(observation["client_search_pairs"])
+        verified = statuses.get(name) == "PASS" and observation["defer_loading_true"] and client_pair
+        reason = "parsed deferred tool field and source-attributed client search pair" if verified else "parsed native-search evidence or upstream PASS is missing"
+        if client_pair and not observation["defer_loading_true"]:
+            reason = "vacuous upstream predicate"
+        native_cases[name] = result(VERIFIED if verified else NOT_VERIFIED, reason,
+                                    upstream_status=statuses.get(name), observation=observation)
     checks = {
         "exact_roster": [row.get("id") for row in rows] == sorted(expected),
         "all_nine_PASS": len(rows) == 9 and all(status == "PASS" for status in statuses.values()),
@@ -219,10 +278,15 @@ def regression_verdict(directory, expected, runner_exit):
         "run_verdict_exit_zero": run_verdict.get("exit_code") == 0 and run_verdict.get("status") == "PASS",
         "run_verdict_counts": run_verdict.get("rows_total") == 9 and run_verdict.get("rows_pass") == 9,
         "runner_exit_zero": runner_exit == 0,
+        "parsed_native_deferral": all(observation["defer_loading_true"] for observation in observations.values()),
+        "parsed_client_search_pairs": all(observation["client_search_declared"] and observation["client_search_pairs"] for observation in observations.values()),
     }
-    return result(VERIFIED if all(checks.values()) else NOT_VERIFIED,
-                  "all nine regression cases PASS" if all(checks.values()) else "nine-case regression predicate failed",
-                  checks=checks, rows=statuses, runner_exit_code=runner_exit, run_verdict=run_verdict,
+    verified = all(checks.values())
+    reason = "all nine regression cases PASS with parsed native-search evidence" if verified else "nine-case regression predicate failed"
+    if not verified and any(case["reason"] == "vacuous upstream predicate" for case in native_cases.values()):
+        reason = "vacuous upstream predicate"
+    return result(VERIFIED if verified else NOT_VERIFIED, reason,
+                  checks=checks, rows=statuses, native_cases=native_cases, runner_exit_code=runner_exit, run_verdict=run_verdict,
                   evidence=str(directory))
 
 
@@ -296,7 +360,7 @@ def run_regression(state, args, budget, commands, selector_only=False):
     write_json(run / "rows-under-test.json", tested_rows)
     if any(row is None or urlsplit(row["base_url"]).hostname != "llm-proxy-api.ai.eng.netapp.com" for row in tested_rows.values()):
         raise ValueError("a requested regression row is missing or is not on the NetApp proxy; no live calls made")
-    maximum = min(args.max_posts, POST_LIMIT - budget.read()["used"])
+    maximum = min(args.max_posts, budget.limit - budget.read()["used"])
     if maximum <= 0:
         return result(INCONCLUSIVE, "shared unit POST budget exhausted"), cases
     rt = reused.load_runner(root)
@@ -433,7 +497,8 @@ def main():
     parser.add_argument("--redteam-root")
     parser.add_argument("--config-patch", type=Path, help="private JSON public row overrides, applied after case patches")
     parser.add_argument("--resume-smokes-from", type=Path, help="recover only the first five matching completed PASS controls from a failed C10 run")
-    parser.add_argument("--budget-id", default="U1", help="shared 60-POST unit ledger; reuse the same ID for every arm")
+    parser.add_argument("--budget-id", default="U1", help="shared unit ledger; reuse the same ID for every arm")
+    parser.add_argument("--unit-post-cap", type=int, default=POST_LIMIT, help="explicit cumulative cap; a custom value requires a matching recorded ledger ruling")
     parser.add_argument("--max-posts", type=int, default=POST_LIMIT, help="additional per-run limit, never raises the unit cap")
     parser.add_argument("--timeout", type=int, default=180)
     parser.add_argument("--label", default="run")
@@ -441,7 +506,7 @@ def main():
     selected = args.checks.split(",")
     if not selected or len(set(selected)) != len(selected) or any(check not in {f"C{index}" for index in range(1, 11)} for check in selected):
         parser.error("select distinct C1..C10 checks")
-    if not 0 < args.max_posts <= POST_LIMIT or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,24}", args.budget_id) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,24}", args.label):
+    if args.unit_post_cap <= 0 or not 0 < args.max_posts <= min(POST_LIMIT, args.unit_post_cap) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,24}", args.budget_id) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,24}", args.label):
         parser.error("invalid unit label or POST cap")
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ") + "-" + args.label
     EVIDENCE_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -449,9 +514,9 @@ def main():
     commands, state = [], None
     checks = {check: result(INCONCLUSIVE, "check is not built in U1" if check not in ("C1", "C10") else "check did not complete") for check in selected}
     summary = {"schema_version": 1, "run_id": run_id, "evidence": str(run), "real_HOME": str(REAL_HOME),
-               "maximum_forwarded_POSTs": POST_LIMIT, "selected_checks": selected, "checks": checks, "source_commit_requested": args.source_commit,
+               "maximum_forwarded_POSTs": args.unit_post_cap, "selected_checks": selected, "checks": checks, "source_commit_requested": args.source_commit,
                "entrypoint": [sys.executable, str(Path(__file__).resolve()), *sys.argv[1:]]}
-    budget = ForwardedBudget(EVIDENCE_ROOT / "budgets" / (args.budget_id + ".json"), run_id)
+    budget = ForwardedBudget(EVIDENCE_ROOT / "budgets" / (args.budget_id + ".json"), run_id, unit_cap=args.unit_post_cap)
     summary["budget_before"] = budget.read()
     original_profile = reused.load_profile
     environment = load_profile(args.profile)

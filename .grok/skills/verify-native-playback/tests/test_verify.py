@@ -68,6 +68,18 @@ class Verification(unittest.TestCase):
         self.assertEqual(v.overall({"C7": v.result(v.INCONCLUSIVE, "unbuilt")}), v.INCONCLUSIVE)
         self.assertEqual(v.overall({"C10": v.result(v.VERIFIED, "control")}), v.VERIFIED)
 
+    def responses_wire(self, name="k5s6-native-sol-2turn", model="gpt-6.1-sol", tools=None, replay=None):
+        call = {"type": "tool_search_call", "execution": "client", "call_id": "search-id", "arguments": {"query": "probe"}}
+        output = {"type": "tool_search_output", "execution": "client", "call_id": "search-id", "tools": [{"type": "function", "name": "probe"}]}
+        tools = tools if tools is not None else [{"type": "tool_search", "execution": "client"},
+                                                {"type": "function", "name": "read_file", "defer_loading": True}]
+        prefix = name + "/wire/"
+        self.write(prefix + "req-001.json", {"method": "POST", "path": "/v1/responses", "body": {"model": model, "tools": tools, "input": []}})
+        events = [{"type": "response.output_item.done", "item": call}, {"type": "response.completed", "response": {"status": "completed"}}]
+        path = self.root / prefix / "resp-001.jsonl"
+        path.write_text(json.dumps({"status": 200}) + "\n" + "\n".join(json.dumps({"frame": "data: " + json.dumps(event) + "\n\n"}) for event in events))
+        self.write(prefix + "req-002.json", {"method": "POST", "path": "/v1/responses", "body": {"model": model, "tools": tools, "input": replay if replay is not None else [call, output]}})
+
     def regression(self, statuses, code=0, roster=None, runner_exit=0):
         expected = [name.upper() for name in v.ROSTER]
         names = roster or sorted(expected)
@@ -75,6 +87,8 @@ class Verification(unittest.TestCase):
         self.write("run-verdict.json", {"exit_code": code, "status": "PASS" if code == 0 else "FAIL", "rows_total": 9, "rows_pass": statuses.count("PASS")})
         for name, status in zip(expected, statuses):
             self.write(name.lower() + "/verdict.json", {"case_id": name, "status": status})
+        for name, model in (("k5s6-native-sol-2turn", "gpt-6.1-sol"), ("ts-native-luna-2turn", "gpt-6-luna"), ("ts-native-terra61-2turn", "gpt-6.1-terra")):
+            self.responses_wire(name, model)
         return v.regression_verdict(self.root, expected, runner_exit)
 
     def test_exact_nine_passes_and_both_exits_are_required(self):
@@ -94,6 +108,57 @@ class Verification(unittest.TestCase):
         names[-1] = "DIFFERENT-CASE"
         self.assertEqual(self.regression(["PASS"] * 9, roster=names)["verdict"], v.NOT_VERIFIED)
 
+    def test_instruction_and_parameter_text_do_not_supply_deferral(self):
+        self.regression(["PASS"] * 9)
+        tools = [{"type": "tool_search", "execution": "client"},
+                 {"type": "function", "name": "read_file", "parameters": {"defer_loading": True}, "description": "defer_loading"}]
+        self.responses_wire(tools=tools)
+        request = json.loads((self.root / "k5s6-native-sol-2turn/wire/req-001.json").read_text())
+        request["body"]["input"] = [{"type": "message", "role": "developer", "content": "defer_loading"}]
+        self.write("k5s6-native-sol-2turn/wire/req-001.json", request)
+        outcome = v.regression_verdict(self.root, [name.upper() for name in v.ROSTER], 0)
+        self.assertEqual(outcome["verdict"], v.NOT_VERIFIED)
+        self.assertEqual(outcome["native_cases"]["K5S6-NATIVE-SOL-2TURN"]["reason"], "vacuous upstream predicate")
+        self.assertFalse(outcome["native_cases"]["K5S6-NATIVE-SOL-2TURN"]["observation"]["defer_loading_true"])
+
+    def test_numeric_one_is_not_a_true_deferred_field(self):
+        self.responses_wire(tools=[{"type": "tool_search", "execution": "client"},
+                                   {"type": "function", "name": "read_file", "defer_loading": 1}])
+        observation = v.responses_observation(self.root / "k5s6-native-sol-2turn", "gpt-6.1-sol")
+        self.assertFalse(observation["defer_loading_true"])
+        self.assertTrue(observation["client_search_pairs"])
+
+    def test_search_instruction_text_is_not_a_parsed_pair(self):
+        self.regression(["PASS"] * 9)
+        self.responses_wire(replay=[{"type": "message", "role": "developer", "content": "tool_search_call tool_search_output search-id"}])
+        outcome = v.regression_verdict(self.root, [name.upper() for name in v.ROSTER], 0)
+        self.assertEqual(outcome["verdict"], v.NOT_VERIFIED)
+        self.assertFalse(outcome["checks"]["parsed_client_search_pairs"])
+
+    def test_client_pair_requires_matching_id_order_and_execution(self):
+        call = {"type": "tool_search_call", "execution": "client", "call_id": "search-id"}
+        output = {"type": "tool_search_output", "execution": "client", "call_id": "search-id", "tools": []}
+        for replay in ([call, {**output, "call_id": "other-id"}], [output, call],
+                       [{**call, "execution": "server"}, output], [call, {**output, "execution": "server"}]):
+            with self.subTest(replay=replay):
+                self.responses_wire(replay=replay)
+                observation = v.responses_observation(self.root / "k5s6-native-sol-2turn", "gpt-6.1-sol")
+                self.assertFalse(observation["client_search_pairs"])
+
+    def test_client_replay_requires_an_earlier_complete_response(self):
+        self.responses_wire()
+        (self.root / "k5s6-native-sol-2turn/wire/resp-001.jsonl").unlink()
+        observation = v.responses_observation(self.root / "k5s6-native-sol-2turn", "gpt-6.1-sol")
+        self.assertFalse(observation["client_search_pairs"])
+
+    def test_parsed_deferral_and_source_attributed_client_pair_verify(self):
+        outcome = self.regression(["PASS"] * 9)
+        observation = outcome["native_cases"]["K5S6-NATIVE-SOL-2TURN"]["observation"]
+        self.assertEqual(outcome["verdict"], v.VERIFIED)
+        self.assertTrue(observation["defer_loading_true"])
+        self.assertEqual(len(observation["client_search_pairs"]), 1)
+        self.assertEqual(observation["client_search_pairs"][0]["call_id"], "search-id")
+
     def test_shared_cap_survives_another_run(self):
         budget = v.ForwardedBudget(self.root / "budget.json", "one")
         for _ in range(59):
@@ -112,6 +177,39 @@ class Verification(unittest.TestCase):
         with self.assertRaises(v.PostBudgetExhausted):
             budget.update(reserve=True)
         self.assertEqual(budget.read(), state)
+
+    def test_authorized_cumulative_cap_preserves_prior_reservations(self):
+        state = {"schema_version": 1, "limit": 80, "used": 78, "runs": {"prior": 78},
+                 "rulings": [{"cumulative_cap": 178, "consumed_at_ruling": 78}]}
+        path = self.write("budget.json", state)
+        budget = v.ForwardedBudget(path, "new", unit_cap=178)
+        for _ in range(100):
+            budget.update(reserve=True)
+        with self.assertRaises(v.PostBudgetExhausted):
+            budget.update(reserve=True)
+        self.assertEqual(budget.read(), {**state, "used": 178, "runs": {"prior": 78, "new": 100}})
+        reopened = v.ForwardedBudget(path, "another", unit_cap=178)
+        with self.assertRaises(v.PostBudgetExhausted):
+            reopened.update(reserve=True)
+
+    def test_recorded_allowance_requires_explicit_cap_argument(self):
+        state = {"schema_version": 1, "limit": 80, "used": 78, "runs": {"prior": 78},
+                 "rulings": [{"cumulative_cap": 178, "consumed_at_ruling": 78}]}
+        path = self.write("budget.json", state)
+        budget = v.ForwardedBudget(path, "new")
+        with self.assertRaises(v.PostBudgetExhausted):
+            budget.update(reserve=True)
+        self.assertEqual(budget.read(), state)
+
+    def test_custom_cap_requires_matching_recorded_ruling(self):
+        with self.assertRaises(ValueError):
+            v.ForwardedBudget(self.root / "budget.json", "new", unit_cap=178)
+        state = {"schema_version": 1, "limit": 80, "used": 78, "runs": {"prior": 78},
+                 "rulings": [{"cumulative_cap": 178, "consumed_at_ruling": 78}]}
+        path = self.write("budget.json", state)
+        with self.assertRaises(ValueError):
+            v.ForwardedBudget(path, "new", unit_cap=179)
+        self.assertEqual(json.loads(path.read_text()), state)
 
     def test_budget_wrap_counts_post_attempts_and_refuses_other_origin(self):
         class Opener:

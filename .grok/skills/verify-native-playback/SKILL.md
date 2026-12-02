@@ -13,7 +13,7 @@ Use Python 3.11+, the installed binary, the read-only operator config, the NetAp
 
 The proxy profile routes Qwen through NetApp and removes its private direct-on-prem auth mapping. It also sets `deferred_tools = "read_file"` on Sol, Luna, and Terra to request a real deferred tool declaration. These are private test-profile overrides, not runtime fallbacks. The other row settings remain unchanged. `environment.json` and each effective config record the overrides. The capture refuses every non-NetApp origin.
 
-The GPT deferral correction still needs live qualification. The earlier GPT deferral assertion matched `defer_loading` in injected instructions, not a tool field. Do not import ambient instructions to reproduce that false PASS.
+The installed `6cbd7e04` binary sends a parsed `read_file` tool definition with `defer_loading: true` on all three Responses rows under this profile. Their later requests contain paired client search items. The earlier morning assertion matched `defer_loading` only in injected instructions and is not deferral proof. Do not import ambient instructions to reproduce that false PASS.
 
 For a stable multi-run comparison, pass `--config "$BASELINE_CONFIG"` using a private immutable config. A completed run's sanitized `seed.toml` is a safe baseline copy. Its hash must match the effective config you intend to restore. An external edit to the chosen source config makes cleanup INCONCLUSIVE; it does not justify editing the operator config.
 
@@ -23,7 +23,7 @@ From the `feat/verify-native-playback` worktree, run the cold baseline.
 
 ```sh
 SKILL="$(git rev-parse --show-toplevel)/.grok/skills/verify-native-playback"
-python3 -B "$SKILL/scripts/verify.py" --source-commit 6cbd7e04 --budget-id U1 --label baseline
+python3 -B "$SKILL/scripts/verify.py" --source-commit 6cbd7e04 --budget-id U1 --unit-post-cap 178 --label baseline
 ```
 
 A fresh invocation starts new sessions, captures requests, writes verdicts, and cleans up. The installed `6cbd7e04` binary should give C1 NOT VERIFIED because its selector is Inactive. C10 reports its real result independently. The overall exit is therefore 1 even when C10 passes.
@@ -43,24 +43,28 @@ For a new installed candidate, pass `--binary`, `--source-commit`, `--expected-v
 C10 uses the unchanged read-only runner at `/Users/palanisd/Projects/upstream/wt/grok-build-responses/smoke/redteam/run.py`. The exact [regression roster](features/redteam-regression.md) is fixed in the entry point and checked against the profile.
 
 ```sh
-python3 -B "$SKILL/scripts/verify.py" --checks C10 --source-commit 6cbd7e04 --budget-id U1 --label regression
+python3 -B "$SKILL/scripts/verify.py" --checks C10 --source-commit 6cbd7e04 --budget-id U1 --unit-post-cap 178 --label regression
 ```
 
-C10 requires nine PASS rows in the runner's canonical case-ID report order, nine matching per-case PASS verdicts, `run-verdict.json` exit 0 with nine total and nine passes, and runner exit 0. Execution still uses the profile's smoke-first order. A skipped, vacuous, blocked, missing, or inconclusive row cannot pass. The wrapper stops after the first non-PASS to conserve calls and persists SKIP verdicts for the rest.
+C10 requires nine PASS rows in the runner's canonical case-ID report order, nine matching per-case PASS verdicts, `run-verdict.json` exit 0 with nine total and nine passes, and runner exit 0. Sol, Luna, and Terra also need parsed `tools[]` definitions with JSON boolean `defer_loading: true` and paired client `tool_search_call`/`tool_search_output` items in later `input[]` arrays. Each pair must use the same nonempty `call_id`, order the call before its output, and follow its originating completed HTTP-200 response. Text in instructions, descriptions, or parameter schemas is not evidence.
+
+Execution still uses the profile's smoke-first order. A skipped, vacuous, blocked, missing, or inconclusive row cannot pass. A client pair without the required deferred tool field reports NOT VERIFIED with reason `vacuous upstream predicate`, even if the upstream grep reports PASS. The wrapper stops after the first upstream non-PASS to conserve calls and persists SKIP verdicts for the rest.
 
 To recover an interrupted baseline without spending the same smoke POSTs twice, add `--resume-smokes-from "$PREVIOUS_RUN"`. Only the first five completed PASS smoke controls can be carried forward. Binary, version, source and private config hashes, runner hash, case hashes, patches, and artifact hashes must match. Private mutations and C1-only runs cannot use recovery. The four native cases always run fresh. `smoke-carry.json` and `carry-source-commands.json` name the source proofs. This recovery does not verify native session resume.
 
-For the scratch-break proof, create a private JSON file with `{"model/gpt-6.1-sol/max_completion_tokens": 1}`. Pass it as `--config-patch "$PATCH" --label scratch-break`. C10 must reject the first marker case. The override applies after the case's private config patch. It does not change any source case or the operator config. Run C10 again without `--config-patch` and with `--label restored` to confirm restoration.
+For the scratch-break proof, create a private JSON file with `{"model/gpt-6.1-sol/max_completion_tokens": 1}`. Pass it as `--config-patch "$PATCH" --label scratch-break`. C10 must report NOT VERIFIED with an attributable Sol case failure and parsed `max_output_tokens: 1` on its wire. The plain Sol marker can still PASS; it is not the whole C10 predicate. The override applies after the case's private config patch and changes no source case or operator config. Run C10 again without the patch and with the immutable baseline config to require the same nine PASS rows and parsed evidence.
 
-The shared ledger is `$HOME/k5s6-verification-evidence/budgets/U1.json`. Reuse `--budget-id U1` for every U1 arm. The runner enforces 60 forwarded POST attempts, including titles, retries, and side calls. It preserves reservations in an inherited 80-POST ledger but never uses that older limit to permit another call. The capture reserves each attempt durably before forwarding. Interrupted reservations remain consumed. Never reset the ledger or switch budget IDs to continue U1. An exhausted unit needs new operator authorization.
+The shared ledger is `$HOME/k5s6-verification-evidence/budgets/U1.json`. Reuse `--budget-id U1` for every U1 arm. The default cumulative cap remains 60 forwarded POST attempts, including titles, retries, and side calls. The coordinator's recorded U1 ruling authorizes 178 cumulatively while preserving the inherited 78 reservations and original `limit` field. Pass `--unit-post-cap 178` explicitly to use that allowance. A custom cap without a matching `rulings[]` entry fails before forwarding. `--max-posts` remains a separate per-run limit of at most 60 and cannot raise the unit cap.
 
-The runner checks `/System/Volumes/Data` before live calls and refuses them below 8 GiB free. All inference goes through the real CLI or ACP and the NetApp origin. It never sends hand-built inference requests.
+The capture reserves each attempt durably before forwarding. Interrupted reservations remain consumed. Never reset the ledger or switch budget IDs to continue U1. An exhausted unit needs new operator authorization.
+
+The runner checks `/System/Volumes/Data` before live calls and refuses them below 7 GiB free. All inference goes through the real CLI or ACP and the NetApp origin. It never sends hand-built inference requests.
 
 ## Evidence
 
 Every invocation writes to the real login HOME's `k5s6-verification-evidence/<UTC-run-id>/`. The runner resolves that HOME before isolation. Directories are 0700 and files are 0600. Evidence is never written inside a Cargo target, temporary HOME, or Git checkout.
 
-Read `summary.json`, `checks/C1.json`, and `checks/C10.json`. `commands.json` records commands, process IDs, and exit codes without environment values. `roster.json` pins the read-only runner and cases. `effective-configs.json` records each case's rows and config hash. `redteam/` has the runner's request/response, action, and case verdict files. `wire/` has the outer capture's paired bytes and receipts.
+Read `summary.json`, `checks/C1.json`, and `checks/C10.json`. C10's `native_cases` records parsed tool positions, request hashes, and source-attributed client pair witnesses for each Responses row. `commands.json` records commands, process IDs, and exit codes without environment values. `roster.json` pins the read-only runner and cases. `effective-configs.json` records each case's rows and config hash. `redteam/` has the runner's request/response, action, and case verdict files. `wire/` has the outer capture's paired bytes and receipts.
 
 `native-snapshots.json` and `cleanup-native-snapshots.json` identify copied `native_history` files and `pending_switch_projection` files when present. Native files retain their exact bytes unless credential redaction is required. Redacted or missing native evidence cannot establish Selected. `artifact-survival.json` compares file hashes before and after cleanup.
 
