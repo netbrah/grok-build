@@ -16465,6 +16465,26 @@ fn native_history_production_selected_requires_valid_plan() {
             );
             let session = NativeHistorySession::new(&server).await;
             let actor = session.actor.clone();
+            // The selector is per row (5b1fcd2d): Selected needs Messages, the row's
+            // search flag and a searchable surface. The shared fixture row has neither,
+            // so this test makes its own row eligible instead of relying on a
+            // process-wide Selected mode that no longer exists.
+            actor.agent.replace(
+                super::support::test_agent_with_tools(vec![
+                    xai_grok_tools::registry::types::ToolConfig::for_tool::<
+                        xai_grok_tools::implementations::grok_build::read_file::ReadFileTool,
+                    >(),
+                ])
+                .await,
+            );
+            let mut row = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            row.supports_search_tool = true;
+            actor.chat_state_handle.update_sampling_config(row);
+            assert_eq!(
+                actor.current_row_native_history().await,
+                NativeHistoryRequirement::Selected,
+                "the fixture row is Selected-eligible"
+            );
             actor
                 .chat_state_handle
                 .push_user_message_and_ack(ConversationItem::user("production plan prompt"))
