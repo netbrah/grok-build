@@ -40,7 +40,7 @@ pub fn local_tool_search_guard(
     let mut outputs: Vec<String> = Vec::new();
     for item in &request.items {
         if let ConversationItem::User(user) = item {
-            if user.synthetic_reason == Some(SyntheticReason::CompactionMeta) {
+            if user.synthetic_reason == SyntheticReason::CompactionMeta {
                 continue;
             }
         }

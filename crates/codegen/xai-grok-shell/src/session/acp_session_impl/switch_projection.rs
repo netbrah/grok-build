@@ -467,7 +467,7 @@ impl SessionActor {
                 &target.model,
                 target.pin.as_deref(),
                 &target.route,
-                select_native_history(),
+                self.current_row_native_history().await,
             )
             .await;
         if outcome.clears_pending_marker() {
@@ -502,7 +502,7 @@ pub(crate) fn production_native_replay_domain(
             ),
             "/responses",
         ),
-        ApiBackend::ChatCompletions => return None,
+        ApiBackend::ChatCompletions | ApiBackend::GenerateContent => return None,
     };
     let domain = NativeReplayDomain {
         backend: config.api_backend.clone(),
