@@ -2001,6 +2001,7 @@ pub(super) mod tests {
                     model: fixture.binding.config.model.clone(),
                     // production reads the captured setup binding (recap.rs:132), not the live row
                     supports_search_tool: fixture.binding.config.supports_search_tool,
+                    tool_search_variants: fixture.binding.config.tool_search_variants.clone(),
                     reasoning_effort: live.config.reasoning_effort,
                     ultra_wire_effort: live.config.ultra_wire_effort,
                     backend: fixture.binding.config.api_backend.clone(),
