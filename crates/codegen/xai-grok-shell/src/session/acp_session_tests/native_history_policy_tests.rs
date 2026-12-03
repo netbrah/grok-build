@@ -16542,4 +16542,164 @@ fn native_history_production_selected_requires_valid_plan() {
     });
 }
 
+/// kp-port-b n3: one primary Messages+sst turn. `bridge` names the session's tool-bridge
+/// tools; `candidates` (when set) replaces the turn's effective tool candidates. Returns
+/// what the primary turn selected and what the aux-caller derivation
+/// (`current_row_native_history`, the bridge surface) says for the same row.
+fn kp_port_b_n3_primary(
+    bridge: Vec<&'static str>,
+    candidates_from: Option<Vec<&'static str>>,
+) -> (
+    super::switch_projection::PrimaryNativeSelection,
+    xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement,
+) {
+    let out = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let slot = out.clone();
+    super::length_salvage_tests::block_on_session(move || {
+        super::length_salvage_tests::current_thread_local(async move {
+            let server = MockInferenceServer::start().await.expect("mock server");
+            for _ in 0..2 {
+                server.enqueue_response(
+                    "/v1/messages",
+                    super::length_salvage_tests::messages_stop_sse("n3 answer"),
+                );
+            }
+            let session = NativeHistorySession::new(&server).await;
+            let actor = session.actor.clone();
+            let agent_with = |names: Vec<&'static str>| async move {
+                super::support::test_agent_with_tools(
+                    names
+                        .into_iter()
+                        .map(|name| {
+                            use xai_grok_tools::registry::types::ToolConfig;
+                            // The real registry bridge pair, so the strip edge sees the
+                            // production tools; any other name is a read_file stand-in.
+                            match name {
+                                "search_tool" => ToolConfig::for_tool::<
+                                    xai_grok_tools::implementations::search_tool::SearchTool,
+                                >(),
+                                "use_tool" => ToolConfig::for_tool::<
+                                    xai_grok_tools::implementations::use_tool::UseTool,
+                                >(),
+                                _ => ToolConfig::for_tool::<
+                                    xai_grok_tools::implementations::grok_build::read_file::ReadFileTool,
+                                >()
+                                .with_name(name),
+                            }
+                        })
+                        .collect(),
+                )
+                .await
+            };
+            // The override list is built from real bridge definitions, then the bridge is
+            // replaced, so the two surfaces differ only by the test's choice.
+            let override_specs = match candidates_from {
+                Some(names) => {
+                    actor.agent.replace(agent_with(names).await);
+                    let bridge_now = actor.agent.borrow().tool_bridge().clone();
+                    let definitions = bridge_now.tool_definitions().await;
+                    Some(actor.turn_base_tool_specs(&definitions))
+                }
+                None => None,
+            };
+            actor.agent.replace(agent_with(bridge).await);
+            let mut sampling = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            sampling.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+            sampling.supports_search_tool = true;
+            actor.chat_state_handle.update_sampling_config(sampling);
+            let aux = actor.current_row_native_history().await;
+            actor
+                .chat_state_handle
+                .push_user_message_and_ack(ConversationItem::user("n3 prompt"))
+                .await;
+            actor
+                .session_turn_active
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            super::switch_projection::PRIMARY_NATIVE_SELECTIONS.with(|log| log.borrow_mut().clear());
+            super::switch_projection::PRIMARY_CANDIDATES_OVERRIDE
+                .with(|slot| *slot.borrow_mut() = override_specs);
+            let mut prepare = |_: &mut ConversationRequest, _: &xai_chat_state::RequestTransportBinding| Ok(());
+            let mut salvage = super::length_salvage::LengthSalvage::new(None);
+            let mut sampling_totals = Default::default();
+            let outcome = actor
+                .process_conversation_turn_for_native_history_test(
+                    "kp-port-b-n3",
+                    None,
+                    None,
+                    None,
+                    &mut salvage,
+                    &mut sampling_totals,
+                    &mut prepare,
+                )
+                .await;
+            super::switch_projection::PRIMARY_CANDIDATES_OVERRIDE.with(|slot| *slot.borrow_mut() = None);
+            actor
+                .session_turn_active
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            let selections =
+                super::switch_projection::PRIMARY_NATIVE_SELECTIONS.with(|log| log.borrow().clone());
+            println!(
+                "N3 {}",
+                json!({
+                    "aux": format!("{aux:?}"),
+                    "outcome_ok": outcome.is_ok(),
+                    "selections": selections.iter().map(|s| json!({
+                        "requirement": format!("{:?}", s.requirement),
+                        "candidates": s.candidates,
+                        "request_tools": s.request_tools,
+                    })).collect::<Vec<_>>(),
+                })
+            );
+            let first = selections.first().cloned().expect("N3_PRIMARY_BUILT_A_REQUEST");
+            *slot.lock().unwrap() = Some((first, aux));
+        });
+    });
+    let result = out.lock().unwrap().take().expect("N3_RESULT");
+    result
+}
+
+/// n3 case 1: the turn's candidates are empty while the session bridge holds a tool.
+/// The primary turn selects from its own candidates, so it stays Inactive, while the
+/// bridge-surface derivation used by callers without a tool list says Selected.
+#[test]
+fn kp_port_b_n3_empty_candidates_with_nonempty_bridge_stays_inactive() {
+    use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::{Inactive, Selected};
+    let (primary, aux) = kp_port_b_n3_primary(vec!["warehouse_lookup"], Some(vec![]));
+    assert_eq!(aux, Selected, "N3A_BRIDGE_DERIVATION_SELECTED");
+    assert!(primary.candidates.is_empty(), "N3A_CANDIDATES_EMPTY {primary:?}");
+    assert_eq!(primary.requirement, Inactive, "N3A_PRIMARY_READS_CANDIDATES {primary:?}");
+}
+
+/// n3 case 2 (the reverse): the bridge is empty while the turn's candidates hold a tool.
+/// The primary turn selects Selected from its candidates; the bridge derivation is Inactive.
+#[test]
+fn kp_port_b_n3_nonempty_candidates_with_empty_bridge_selects() {
+    use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::{Inactive, Selected};
+    let (primary, aux) = kp_port_b_n3_primary(vec![], Some(vec!["warehouse_lookup"]));
+    assert_eq!(aux, Inactive, "N3B_BRIDGE_DERIVATION_INACTIVE");
+    assert_eq!(primary.candidates, vec!["warehouse_lookup".to_owned()], "N3B_CANDIDATES {primary:?}");
+    assert_eq!(primary.requirement, Selected, "N3B_PRIMARY_READS_CANDIDATES {primary:?}");
+}
+
+/// n3 case 3, the strip edge: the only candidates are `search_tool` and `use_tool`.
+/// hst is read before the Messages+sst strip, so the turn is Selected, and the request's
+/// client tools after the strip are empty.
+#[test]
+fn kp_port_b_n3_bridge_only_strip_edge_selects_before_the_strip() {
+    use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected;
+    let (primary, _aux) = kp_port_b_n3_primary(vec!["search_tool", "use_tool"], None);
+    let mut candidates = primary.candidates.clone();
+    candidates.sort();
+    assert_eq!(
+        candidates,
+        vec!["search_tool".to_owned(), "use_tool".to_owned()],
+        "N3C_CANDIDATES_ARE_THE_BRIDGE_PAIR {primary:?}"
+    );
+    assert_eq!(primary.requirement, Selected, "N3C_HST_IS_PRE_STRIP {primary:?}");
+    assert!(
+        primary.request_tools.is_empty(),
+        "N3C_REQUEST_TOOLS_EMPTY_AFTER_STRIP {primary:?}"
+    );
+}
+
 include!("accepted_evidence_tests.rs");

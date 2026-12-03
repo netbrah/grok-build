@@ -3182,6 +3182,19 @@ impl SessionActor {
                 },
                 BridgeDeclarationProjection::candidates,
             );
+            #[cfg(test)]
+            let effective_tools = match super::switch_projection::PRIMARY_CANDIDATES_OVERRIDE
+                .with(|slot| slot.borrow().clone())
+            {
+                Some(specs) => effective_tools.map_specs(|_| specs.clone()),
+                None => effective_tools,
+            };
+            #[cfg(test)]
+            let n3_candidates: Vec<String> = effective_tools
+                .specs()
+                .iter()
+                .map(|spec| spec.name.clone())
+                .collect();
             // waj2-U8: one capture per fresh bound request, from the single
             // production selector, attached AFTER the transforms so a fork
             // replacement or appended structured output can never drop it.
@@ -3367,6 +3380,15 @@ impl SessionActor {
                     .tools
                     .retain(|tool| tool.name != "search_tool" && tool.name != "use_tool");
             }
+            #[cfg(test)]
+            super::switch_projection::PRIMARY_NATIVE_SELECTIONS.with(|log| {
+                log.borrow_mut()
+                    .push(super::switch_projection::PrimaryNativeSelection {
+                        requirement: native_requirement,
+                        candidates: n3_candidates.clone(),
+                        request_tools: request.tools.iter().map(|tool| tool.name.clone()).collect(),
+                    })
+            });
             self.persist_tool_definitions_artifact(&request.tools).await;
             #[cfg(test)]
             super::native_messages_replay_tests::k2_u5_observe_bound(&request, &binding);
