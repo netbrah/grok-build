@@ -12803,7 +12803,11 @@ mod strict_infer {
     fn s1_prefetched_gpt_responses_row_without_flag_resolves_strict() {
         let _guards = hermetic_env();
         let cfg = stock_cfg();
-        for id in ["gpt-6.5-strictinfer", "gpt-5.9-strictinfer", "o4-strictinfer"] {
+        for id in [
+            "gpt-6.5-strictinfer",
+            "gpt-5.9-strictinfer",
+            "o4-strictinfer",
+        ] {
             let info = resolve_row(&cfg, bare_gpt_row(id));
             assert_eq!(info.api_backend, ApiBackend::Responses, "{id}: backend");
             assert!(
@@ -12882,6 +12886,33 @@ mod strict_infer {
                     "{cfg_name}/{id}: a non-OpenAI Responses row must stay lenient"
                 );
             }
+        }
+    }
+
+    /// s6 (pin, add4 risk carve-out): an `-oss` open-weight gpt slug on the
+    /// Responses wire with no flag stays lenient; an explicit `true` wins.
+    #[test]
+    #[serial]
+    fn s6_gpt_oss_responses_row_stays_lenient_unless_flagged() {
+        let _guards = hermetic_env();
+        for (cfg_name, cfg) in [("stock", stock_cfg()), ("custom", custom_endpoint_cfg())] {
+            let live = serde_json::json!({
+                "id": "gpt-oss-120b",
+                "object": "model",
+                "apiBackend": "responses",
+            });
+            let info = resolve_row(&cfg, live.clone());
+            assert_eq!(info.api_backend, ApiBackend::Responses, "{cfg_name}");
+            assert!(
+                !info.strict_responses_input,
+                "{cfg_name}: -oss stays lenient"
+            );
+            let mut flagged = live;
+            flagged["strictResponsesInput"] = true.into();
+            assert!(
+                resolve_row(&cfg, flagged).strict_responses_input,
+                "{cfg_name}: explicit true wins"
+            );
         }
     }
 
