@@ -214,8 +214,12 @@ impl SessionActor {
         };
         #[cfg(test)]
         tests::record_auxiliary_build(&request);
-        if let Err(error) =
-            self.project_bridge_declarations(&mut request, &call.backend, &projection)
+        // Auxiliary calls project only on rows that withhold the bridge (Responses, Codex
+        // dialect, `server` search, namespaced members). Every other auxiliary wire keeps the
+        // selected tools, bridge included, as the shipped auxiliary wire always has.
+        if bridge_withhold_eligible(&request, &call.backend)
+            && let Err(error) =
+                self.project_bridge_declarations(&mut request, &call.backend, &projection)
         {
             #[cfg(test)]
             AUX_BRIDGE_PROJECTION_FAILED.with(|failed| failed.set(true));
