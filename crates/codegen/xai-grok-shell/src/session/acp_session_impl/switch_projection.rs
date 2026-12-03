@@ -535,6 +535,27 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+/// kp-port-b n3: what one primary turn selected, the candidate list the
+/// selector read, and the request tools after the Messages+sst strip.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) struct PrimaryNativeSelection {
+    pub(crate) requirement: NativeHistoryRequirement,
+    pub(crate) candidates: Vec<String>,
+    pub(crate) request_tools: Vec<String>,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PRIMARY_NATIVE_SELECTIONS: std::cell::RefCell<Vec<PrimaryNativeSelection>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// Replaces the primary turn's effective tool candidates, so a test can make
+    /// them differ from the session's tool bridge.
+    pub(crate) static PRIMARY_CANDIDATES_OVERRIDE: std::cell::RefCell<
+        Option<Vec<xai_grok_sampling_types::ToolSpec>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
 #[cfg(test)]
 tokio::task_local! {
     pub(crate) static HISTORY_S3_TEST_REQUIREMENT: NativeHistoryRequirement;
