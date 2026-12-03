@@ -50,6 +50,7 @@ pub(super) fn uncaptured_transport_sampling_config(
         // than a literal if a row is ever keyed on an empty model.
         supports_search_tool: models_manager.model_supports_search_tool(""),
         tool_search: models_manager.model_tool_search(""),
+        tool_search_variants: None,
         server_tools: None,
         mcp_servers: None,
         mcp_toolset_server: None,
@@ -1498,6 +1499,7 @@ impl SessionActor {
             stop_sequences: cfg.stop_sequences.clone(),
             disable_parallel_tool_use: cfg.disable_parallel_tool_use,
             tool_cache_breakpoint: cfg.tool_cache_breakpoint,
+            tool_search_variants: cfg.tool_search_variants.clone(),
             server_tools: None,
             mcp_servers: None,
             mcp_toolset_server: None,

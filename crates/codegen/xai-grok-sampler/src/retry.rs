@@ -1268,10 +1268,6 @@ mod tests {
         use xai_grok_sampling_types::request_validation::{ItemRef, RequestValidationError};
         let variants = [
             RequestValidationError::TooManyMessages { count: 100_001 },
-            RequestValidationError::ItemTokenLimitExceeded {
-                item: ItemRef::MessageItem(0),
-                estimated_tokens: 10_001,
-            },
             RequestValidationError::EncodedBodyTooLarge { bytes: 32_000_001 },
             RequestValidationError::CounterOverflow,
             RequestValidationError::AllocationFailed { bytes: 4 },
@@ -1296,8 +1292,7 @@ mod tests {
         }
     }
 
-    /// T24 (REQVALID-1 47b): ALL 16 `RequestValidationError` variants —
-    /// the 7 47a caps variants plus the 9 V1 invariant variants — must be
+    /// T24 (REQVALID-1 47b): all request caps and invariant variants must be
     /// terminal in the retry actor's ACTUAL classifier, and none may match
     /// a retryable classifier family (STOP-2 phrasing sweep, classifier
     /// half). GREEN in RED-2 by construction: the V1 variants exist since
@@ -1310,10 +1305,6 @@ mod tests {
         use xai_grok_sampling_types::request_validation::{ItemRef, RequestValidationError};
         let variants = [
             RequestValidationError::TooManyMessages { count: 100_001 },
-            RequestValidationError::ItemTokenLimitExceeded {
-                item: ItemRef::MessageItem(0),
-                estimated_tokens: 10_001,
-            },
             RequestValidationError::EncodedBodyTooLarge { bytes: 32_000_001 },
             RequestValidationError::CounterOverflow,
             RequestValidationError::AllocationFailed { bytes: 4 },

@@ -1212,6 +1212,8 @@ pub struct ConversationRequest {
     /// [`crate::SamplingConfig::responses_dialect`] at the request writers;
     /// body sites read this field and never `ClientDefaults.model_family`.
     pub responses_dialect: Option<ResponsesReplayDialect>,
+    /// Messages native search selection; absent preserves the BM25 admission default.
+    pub tool_search_variants: Option<crate::ToolSearchVariants>,
     /// Host provenance only; absence grants no native identity or replay authority.
     pub native_eligible_inputs: Option<std::sync::Arc<native_search_history::NativeEligibleInputs>>,
     /// Config-selected server-tool union members (canonical dated type
