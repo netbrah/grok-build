@@ -896,6 +896,13 @@ pub(super) fn discovery_tier(
     {
         return DiscoveryTier::Refuse;
     }
+    if target.backend == ApiBackend::Messages
+        && target.admission.admitted()
+        && qualification.shape.family == NativeReplayFamily::MessagesServer
+        && qualification.shape.completed
+    {
+        return DiscoveryTier::Keep;
+    }
     if matches!(
         target.backend,
         ApiBackend::ChatCompletions | ApiBackend::GenerateContent

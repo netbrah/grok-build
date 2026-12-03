@@ -273,7 +273,7 @@ impl SessionActor {
         if model_changed && turn_in_flight {
             self.arm_pending_switch_projection();
         } else if model_changed {
-            let native_requirement = super::switch_projection::select_native_history();
+            let native_requirement = self.current_row_native_history().await;
             // XW-ENC-AFFINITY-1 (apex-mf6): the target row's affinity pin
             // (empty header = unpin → None) feeds the switch-time gate.
             let target_pin = sampling_config
