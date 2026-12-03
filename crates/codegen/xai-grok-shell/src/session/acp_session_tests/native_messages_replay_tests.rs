@@ -8459,6 +8459,7 @@ async fn u6_session(
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
     actor.max_retries = 0;
+    actor.transient_retry_enabled = false;
     actor.compaction.compaction_mode = xai_chat_state::CompactionMode::Summary;
     {
         let mut slot = actor.agent.borrow_mut();
