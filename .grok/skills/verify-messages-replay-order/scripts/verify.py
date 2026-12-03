@@ -14,16 +14,16 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[4]
-TARGET = Path("/Users/palanisd/hts-ship-native-target")
-EVIDENCE = Path("/Users/palanisd/Projects/upstream/grok/plans/items/ship-gemini-merge/.scratch/regex-search/replay-order-contract")
+TARGET = Path.home() / "hts-ship-native-target"
+EVIDENCE = Path.home() / "Projects/upstream/grok/plans/items/ship-gemini-merge/.scratch/regex-search/replay-order-contract"
 SOURCE = ROOT / "crates/codegen/xai-grok-sampler/src/stream/messages.rs"
 PREFIX = "stream::messages::tests::replay_order_contract::"
 MIN_FREE = 8 * 1024**3
 PROFILE = {
     "SDKROOT": "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.1.sdk",
-    "GROK_SHELL_BUNDLE_RG_PATH": "/Users/palanisd/.homebrew/bin/rg",
-    "CARGO_HOME": "/Users/palanisd/.cargo",
-    "RUSTUP_HOME": "/Users/palanisd/.rustup",
+    "GROK_SHELL_BUNDLE_RG_PATH": str(Path.home() / ".homebrew/bin/rg"),
+    "CARGO_HOME": str(Path.home() / ".cargo"),
+    "RUSTUP_HOME": str(Path.home() / ".rustup"),
     "CARGO_TARGET_DIR": str(TARGET),
     "CARGO_BUILD_JOBS": "4",
     "CARGO_INCREMENTAL": "0",
@@ -187,7 +187,7 @@ def mutation(label, transform, expected, receipts, records, restores):
     snapshot = receipts / (label + "-messages.rs.before")
     snapshot.write_bytes(original)
     snapshot.chmod(0o600)
-    subprocess.run(["python3", "/Users/palanisd/Projects/apex-disk-reorg/staging/tools/estate_gate.py",
+    subprocess.run(["python3", str(Path.home() / "Projects/apex-disk-reorg/staging/tools/estate_gate.py"),
                     str(SOURCE), "--operation", "edit"], check=True)
     SOURCE.write_bytes(changed)
     try:

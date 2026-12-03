@@ -17,13 +17,13 @@ The oracle translates `server_tool_use` to an ordinary assistant `tool_use` with
 
 ## Rerun
 
-From `/Users/palanisd/Projects/upstream/wt/grok-ship-native`, run:
+From `~/Projects/upstream/wt/grok-ship-native`, run:
 
 ```sh
 python3 .grok/skills/verify-messages-replay-order/scripts/verify.py
 ```
 
-The runner uses the repository's Rust 1.94.0 and proptest 1.10.0, the pinned SDK/build environment, release profile, and `/Users/palanisd/hts-ship-native-target` only. Private receipts live outside the target under `/Users/palanisd/Projects/upstream/grok/plans/items/ship-gemini-merge/.scratch/regex-search/replay-order-contract/` so target cleanup cannot delete them. It checks for sibling Cargo/rustc first and waits rather than signalling them. A disk guard terminates only its own Cargo process group below 8 GiB free. If it reports `FAILED disk-guard`, message `/root` immediately with the receipt path; do not clean or move another lane's files.
+The runner uses the repository's Rust 1.94.0 and proptest 1.10.0, the pinned SDK/build environment, release profile, and `~/hts-ship-native-target` only. Private receipts live outside the target under `~/Projects/upstream/grok/plans/items/ship-gemini-merge/.scratch/regex-search/replay-order-contract/` so target cleanup cannot delete them. It checks for sibling Cargo/rustc first and waits rather than signalling them. A disk guard terminates only its own Cargo process group below 8 GiB free. If it reports `FAILED disk-guard`, message `/root` immediately with the receipt path; do not clean or move another lane's files.
 
 Ordinary non-ignored tests guard the currently working signed-thinking/serial-search domain. The runner then explicitly executes the ignored, expected-failing full properties and bounded census. A successful runner exits zero with **GUARDS_PASS_WITH_FINDINGS**, not “the full contract passed.” Each expected failing Cargo invocation must contain a real property counterexample and a failed test; a compilation, parser, or setup error is not a finding receipt.
 
@@ -84,7 +84,7 @@ F-A/F-B are the named inherited fidelity gaps. F-C/F-D/F-E are additional code-l
 
 The mutation exercise passed at `20261130T034420Z-96226`: hoist P2/P3 fail, hoist P1 passes, and signature corruption P1/P3 fail. Both source restorations match SHA-256 `9b30765fe9e7158fab780ffea41615bec707281837bd13bf741d3579ee75b78a`, independently equal to HEAD. Restored guards pass and the explicit findings return to their recorded failures. The exercise took 320.17 seconds including sibling-build waits and recompilation; normal rerun timings are recorded in the progress log.
 
-Evidence and progress: `/Users/palanisd/Projects/upstream/grok/plans/items/ship-gemini-merge/REPLAY-ORDER-CONTRACT-r1.md`. New per-command logs, hashes, timings, restoration snapshots, and `summary.json` live under `/Users/palanisd/Projects/upstream/grok/plans/items/ship-gemini-merge/.scratch/regex-search/replay-order-contract/`. The original target-local receipts may have been removed by target cleanup. Treat a fresh result as authoritative only after reading its summary and confirming the product file has no scratch diff. No full campaign GATE or new live call is part of this test-only check.
+Evidence and progress: `~/Projects/upstream/grok/plans/items/ship-gemini-merge/REPLAY-ORDER-CONTRACT-r1.md`. New per-command logs, hashes, timings, restoration snapshots, and `summary.json` live under `~/Projects/upstream/grok/plans/items/ship-gemini-merge/.scratch/regex-search/replay-order-contract/`. The original target-local receipts may have been removed by target cleanup. Treat a fresh result as authoritative only after reading its summary and confirming the product file has no scratch diff. No full campaign GATE or new live call is part of this test-only check.
 
 ## Current regex extension
 
@@ -92,4 +92,4 @@ On `feat/anthropic-regex-search`, based on `747d631e2f20deb69b2e8bd16de7c85ac8ab
 
 All four single-search encoded control hashes and lengths match the saved pre-extension controls exactly. The added declaration regression also kills a drop-regex mutant; restoring `conversation/messages.rs` is byte-identical at SHA-256 `b70ee0d41a0de5d688627b4bfd1f2698a89affc9dcd839a603a26f2bed164967`, followed by 1010 passing sampling-types tests. This is not a claim that full P1/P2/P3 or live provider behavior is green.
 
-Current receipts: `/Users/palanisd/Projects/upstream/grok/plans/items/ship-gemini-merge/.scratch/regex-search/replay-order-contract/20261130T131223Z-487/summary.json` and `/Users/palanisd/Projects/upstream/grok/plans/items/ship-gemini-merge/.scratch/regex-search/contract-comparison.json`. Progress and the separate live acceptance results belong to `/Users/palanisd/Projects/upstream/grok/plans/items/ship-gemini-merge/REGEX-SEARCH-r1.md`.
+Current receipts: `~/Projects/upstream/grok/plans/items/ship-gemini-merge/.scratch/regex-search/replay-order-contract/20261130T131223Z-487/summary.json` and `~/Projects/upstream/grok/plans/items/ship-gemini-merge/.scratch/regex-search/contract-comparison.json`. Progress and the separate live acceptance results belong to `~/Projects/upstream/grok/plans/items/ship-gemini-merge/REGEX-SEARCH-r1.md`.
