@@ -1993,15 +1993,15 @@ pub(super) mod tests {
                     items: Vec::new(),
                     tools: bundle.clone(),
                     hosted_tools: actor.hosted_tools_for_turn(),
-                    model: live.config.model.clone(),
+                    model: fixture.binding.config.model.clone(),
                     // production reads the captured setup binding (recap.rs:132), not the live row
                     supports_search_tool: fixture.binding.config.supports_search_tool,
                     reasoning_effort: live.config.reasoning_effort,
                     ultra_wire_effort: live.config.ultra_wire_effort,
-                    backend: live.config.api_backend.clone(),
+                    backend: fixture.binding.config.api_backend.clone(),
                     conv_id: "parent-golden-expected".into(),
                     req_id: "parent-golden-expected".into(),
-                    responses_dialect: live.config.responses_dialect,
+                    responses_dialect: fixture.binding.config.responses_dialect,
                 });
                 (bundle.specs, expected.tools)
             };
