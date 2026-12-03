@@ -2648,4 +2648,225 @@ pub(super) mod tests {
             .with_history_entry(u8_inactive_entry())
             .expect("freshly built candidates carry no entry")
     }
+
+    /// Parsed history block types of the Messages body built from `request`.
+    fn kp_port_b_history_block_types(
+        request: &xai_grok_sampling_types::ConversationRequest,
+    ) -> Vec<String> {
+        let body =
+            serde_json::to_value(xai_grok_sampling_types::build_messages_request(request)).unwrap();
+        let messages = body["messages"].as_array().expect("Messages body has messages");
+        messages
+            .iter()
+            .flat_map(|message| match &message["content"] {
+                serde_json::Value::String(_) => vec!["text".to_owned()],
+                serde_json::Value::Array(blocks) => blocks
+                    .iter()
+                    .map(|block| block["type"].as_str().unwrap_or("<untyped>").to_owned())
+                    .collect(),
+                other => vec![format!("<content:{other}>")],
+            })
+            .collect()
+    }
+
+    fn kp_port_b_assert_no_native_history_blocks(
+        request: &xai_grok_sampling_types::ConversationRequest,
+        label: &str,
+    ) {
+        const ORDINARY: [&str; 6] = [
+            "text",
+            "image",
+            "tool_use",
+            "tool_result",
+            "thinking",
+            "redacted_thinking",
+        ];
+        let types = kp_port_b_history_block_types(request);
+        println!("{label} history_block_types={types:?}");
+        for kind in &types {
+            assert!(
+                kind != "server_tool_use" && kind != "tool_search_tool_result",
+                "{label}_NATIVE_DISCOVERY_BLOCK {kind} in {types:?}"
+            );
+            assert!(ORDINARY.contains(&kind.as_str()), "{label}_UNKNOWN_BLOCK {kind} in {types:?}");
+        }
+    }
+
+    fn kp_port_b_discovery(raw: serde_json::Value) -> xai_grok_sampling_types::ConversationItem {
+        xai_grok_sampling_types::ConversationItem::Discovery {
+            item: xai_grok_sampling_types::tool_search::ToolSearchItem::from_wire(raw)
+                .expect("fixture is a tool_search item"),
+        }
+    }
+
+    /// One item of every `ToolSearchKind`: client Call/Output, server ServerToolUse/Result.
+    fn kp_port_b_every_discovery_kind() -> Vec<serde_json::Value> {
+        vec![
+            serde_json::json!({
+                "type": "tool_search_call", "id": "tsc_kp_b", "call_id": "call_kp_b",
+                "status": "completed", "execution": "client",
+                "arguments": {"query": "kp-port-b client query", "limit": 4}
+            }),
+            serde_json::json!({
+                "type": "tool_search_output", "id": "tso_kp_b", "call_id": "call_kp_b",
+                "status": "completed", "execution": "client",
+                "tools": [{"type": "function", "name": "kp_b_client_tool"}]
+            }),
+            serde_json::json!({
+                "type": "server_tool_use", "id": "srvtoolu_kp_b",
+                "name": "tool_search_tool_bm25", "input": {"query": "kp-port-b server query"}
+            }),
+            serde_json::json!({
+                "type": "tool_search_tool_result", "tool_use_id": "srvtoolu_kp_b",
+                "content": {
+                    "type": "tool_search_tool_search_result",
+                    "tool_references": [{"type": "tool_reference", "tool_name": "kp_b_server_tool"}]
+                }
+            }),
+        ]
+    }
+
+    /// kp-port-b s1 (apex ruling 6): an admitted Messages row (sst on, searchable bridge)
+    /// whose main history holds server-kind and client-kind discovery. `prepare_side_call`
+    /// does not refuse and captures Inactive; `side_call_request` and btw send no native
+    /// discovery block in the history; the main conversation is byte-equal afterwards.
+    #[tokio::test(flavor = "current_thread")]
+    async fn kp_port_b_s1_side_calls_stay_inactive_over_discovery_history() {
+        use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
+        use xai_grok_sampling_types::ConversationItem;
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let fixture =
+                    auxiliary_fixture(xai_grok_sampling_types::ApiBackend::Messages, true).await;
+                let actor = &fixture.actor;
+                let mut history = actor.chat_state_handle.get_conversation().await;
+                let kinds = kp_port_b_every_discovery_kind();
+                history.push(kp_port_b_discovery(kinds[2].clone()));
+                history.push(kp_port_b_discovery(kinds[3].clone()));
+                history.push(ConversationItem::assistant("after the server search"));
+                history.push(kp_port_b_discovery(kinds[0].clone()));
+                history.push(kp_port_b_discovery(kinds[1].clone()));
+                history.push(ConversationItem::user("fourth question"));
+                actor.chat_state_handle.replace_conversation(history);
+                let before =
+                    serde_json::to_vec(&actor.chat_state_handle.get_conversation().await).unwrap();
+                // The row would select: a refusal fed this row's real surface would fire.
+                assert_eq!(
+                    actor.current_row_native_history().await,
+                    NativeHistoryRequirement::Selected,
+                    "S1_ROW_IS_SELECTED_ELIGIBLE"
+                );
+                let setup = actor.prepare_side_call().await.expect("S1_PREPARE_NO_REFUSAL");
+                assert_eq!(
+                    setup.history_entry().requirement(),
+                    NativeHistoryRequirement::Inactive,
+                    "S1_ENTRY_INACTIVE"
+                );
+                let items = actor.chat_state_handle.get_conversation().await;
+                let request = actor
+                    .side_call_request(&setup, items, "kp-b-s1-conv".into(), "kp-b-s1-req".into())
+                    .await;
+                kp_port_b_assert_no_native_history_blocks(&request, "S1_SIDE_CALL_REQUEST");
+                let guard = AuxiliaryGuard::new(fixture.a.clone());
+                let answer = actor
+                    .handle_side_question("kp-port-b s1 side question", Vec::new())
+                    .await;
+                assert!(answer.is_ok(), "S1_BTW_OK {:?}", answer.err().map(|e| e.to_string()));
+                let sends = guard.sends();
+                let btw = sends
+                    .iter()
+                    .find(|(surface, _)| *surface == "btw")
+                    .expect("S1_BTW_SENT");
+                kp_port_b_assert_no_native_history_blocks(&btw.1, "S1_BTW");
+                drop(guard);
+                let after =
+                    serde_json::to_vec(&actor.chat_state_handle.get_conversation().await).unwrap();
+                assert_eq!(before, after, "S1_CONVERSATION_BYTE_EQUAL");
+            })
+            .await;
+    }
+
+    /// kp-port-b s2: `parent_cached_request_with_history_entry` with a Selected send-only
+    /// entry, once per `ToolSearchKind`. No Discovery item reaches `request.items`, and
+    /// `tools` and `search_admission` equal the Inactive arm's.
+    #[tokio::test(flavor = "current_thread")]
+    async fn kp_port_b_s2_selected_entry_neutralizes_every_discovery_kind() {
+        use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
+        use xai_grok_sampling_types::conversation::tool_search::ToolSearchKind;
+        use xai_grok_sampling_types::ConversationItem;
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let fixture =
+                    auxiliary_fixture(xai_grok_sampling_types::ApiBackend::Messages, true).await;
+                let actor = &fixture.actor;
+                let mut seen = Vec::new();
+                for raw in kp_port_b_every_discovery_kind() {
+                    let kind = xai_grok_sampling_types::tool_search::ToolSearchItem::from_wire(raw.clone())
+                        .unwrap()
+                        .kind();
+                    seen.push(kind);
+                    let call = || super::AuxCall {
+                        items: vec![
+                            ConversationItem::user("auxiliary question"),
+                            kp_port_b_discovery(raw.clone()),
+                            ConversationItem::user("after discovery"),
+                        ],
+                        tools: actor.prepare_parent_tool_bundle(),
+                        hosted_tools: Vec::new(),
+                        model: fixture.a.config.model.clone(),
+                        supports_search_tool: fixture.a.config.supports_search_tool,
+                        reasoning_effort: fixture.a.config.reasoning_effort,
+                        ultra_wire_effort: fixture.a.config.ultra_wire_effort,
+                        backend: crate::sampling::ApiBackend::Messages,
+                        conv_id: "aux-conv".into(),
+                        req_id: "aux-req".into(),
+                        pending_switch: None,
+                    };
+                    let inactive = actor
+                        .parent_cached_request_with_history_entry(
+                            call(),
+                            &xai_chat_state::NativeHistoryEntry::send_only(
+                                NativeHistoryRequirement::Inactive,
+                            ),
+                        )
+                        .expect("S2_INACTIVE_BUILDS");
+                    let selected = actor
+                        .parent_cached_request_with_history_entry(
+                            call(),
+                            &xai_chat_state::NativeHistoryEntry::send_only(
+                                NativeHistoryRequirement::Selected,
+                            ),
+                        )
+                        .expect("S2_SELECTED_BUILDS");
+                    let discovery = |items: &[ConversationItem]| {
+                        items
+                            .iter()
+                            .filter(|item| matches!(item, ConversationItem::Discovery { .. }))
+                            .count()
+                    };
+                    assert_eq!(discovery(&inactive.items), 1, "S2_CONTROL_INACTIVE_KEEPS {kind:?}");
+                    assert_eq!(discovery(&selected.items), 0, "S2_NO_DISCOVERY_ITEMS {kind:?}");
+                    assert_eq!(
+                        serde_json::to_value(&selected.tools).unwrap(),
+                        serde_json::to_value(&inactive.tools).unwrap(),
+                        "S2_TOOLS_EQUAL_INACTIVE {kind:?}"
+                    );
+                    assert_eq!(
+                        selected.search_admission, inactive.search_admission,
+                        "S2_ADMISSION_EQUAL_INACTIVE {kind:?}"
+                    );
+                }
+                for kind in [
+                    ToolSearchKind::Call,
+                    ToolSearchKind::Output,
+                    ToolSearchKind::ServerToolUse,
+                    ToolSearchKind::ToolSearchToolResult,
+                ] {
+                    assert!(seen.contains(&kind), "S2_EVERY_KIND {kind:?}");
+                }
+                assert!(fixture.server_a.requests().is_empty());
+                assert!(fixture.server_b.requests().is_empty());
+            })
+            .await;
+    }
 }
