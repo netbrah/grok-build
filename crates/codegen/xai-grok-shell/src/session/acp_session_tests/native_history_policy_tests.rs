@@ -16376,6 +16376,7 @@ fn selected_row_uses_tools_for_checkpoint_switch_and_undeclared_handoff() {
                         function: ToolCallFunction::new("not_declared", "{}"),
                     }],
                     None,
+                    None,
                 )
                 .await;
             let error = refused.expect_err("an undeclared native client must not run");
@@ -16388,14 +16389,17 @@ fn selected_row_uses_tools_for_checkpoint_switch_and_undeclared_handoff() {
             install_messages_row(&actor, "test-next", &server, true);
             super::switch_projection::SWITCH_PROJECTION_ARM.with(|arm| arm.set(None));
             actor
-                .handle_set_session_model(
-                    sampler_row("test-next", &server),
-                    false,
-                    false,
-                    false,
-                    false,
-                    85,
-                )
+                .handle_set_session_model(crate::session::SessionModelSwitch {
+                    sampling_config: sampler_row("test-next", &server),
+                    use_concise: false,
+                    is_family_switch: false,
+                    apply_prompt_override: false,
+                    skip_prompt_rewrite: false,
+                    auto_compact_threshold_percent: 85,
+                    system_prompt_label: xai_grok_agent::DEFAULT_SYSTEM_PROMPT_LABEL.to_owned(),
+                    context_window_selection: crate::session::SwitchContextWindow::Preserve,
+                    supported_context_windows: Vec::new(),
+                })
                 .await
                 .expect("switch onto a flagged Messages row");
             assert_eq!(
@@ -16408,14 +16412,17 @@ fn selected_row_uses_tools_for_checkpoint_switch_and_undeclared_handoff() {
             install_messages_row(&actor, "test-empty", &server, true);
             super::switch_projection::SWITCH_PROJECTION_ARM.with(|arm| arm.set(None));
             actor
-                .handle_set_session_model(
-                    sampler_row("test-empty", &server),
-                    false,
-                    false,
-                    false,
-                    false,
-                    85,
-                )
+                .handle_set_session_model(crate::session::SessionModelSwitch {
+                    sampling_config: sampler_row("test-empty", &server),
+                    use_concise: false,
+                    is_family_switch: false,
+                    apply_prompt_override: false,
+                    skip_prompt_rewrite: false,
+                    auto_compact_threshold_percent: 85,
+                    system_prompt_label: xai_grok_agent::DEFAULT_SYSTEM_PROMPT_LABEL.to_owned(),
+                    context_window_selection: crate::session::SwitchContextWindow::Preserve,
+                    supported_context_windows: Vec::new(),
+                })
                 .await
                 .expect("switch with an empty tool surface");
             assert_eq!(

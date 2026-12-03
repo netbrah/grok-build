@@ -802,7 +802,7 @@ impl SessionActor {
         // add30 B (øp Q3): the `run_compact_only` pre-loss refusal, scoped to
         // Selected. Inactive manual compaction (slash `/compact`, ext
         // `compact`) is unchanged.
-        if super::switch_projection::select_native_history()
+        if self.current_row_native_history().await
             == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected
             && self.chat_state_handle.native_source_unretained().await
         {
