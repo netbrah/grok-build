@@ -1312,8 +1312,8 @@ fn tool_search_variants_config_rejects_invalid_lists_with_row_name() {
     }
 }
 
-/// Variants select the declarations of a `tool_search = "server"` row. Any row
-/// that does not resolve to server fails config load, naming the row.
+/// Variants select the declarations of a Messages `tool_search = "server"` row.
+/// Any other row, including `server` on Responses, fails config load, naming the row.
 #[test]
 fn tool_search_variants_require_a_server_search_row() {
     let load = |body: &str| {
@@ -1331,6 +1331,8 @@ fn tool_search_variants_require_a_server_search_row() {
         // the legacy flag maps to client on Responses
         format!("api_backend = \"responses\"\nsupports_search_tool = true\n{variants}"),
         format!("api_backend = \"responses\"\ntool_search = \"client\"\n{variants}"),
+        // server on another wire: only the Messages encoder reads variants
+        format!("api_backend = \"responses\"\ntool_search = \"server\"\n{variants}"),
         // the legacy flag maps to off on Chat Completions
         format!("api_backend = \"chat_completions\"\nsupports_search_tool = true\n{variants}"),
     ] {
@@ -1352,6 +1354,59 @@ fn tool_search_variants_require_a_server_search_row() {
         let model = serde_json::to_value(&config.config_models["variant-row"]).unwrap();
         assert_eq!(model["tool_search_variants"], serde_json::json!(["regex", "bm25"]));
     }
+}
+
+/// The baked-row check fires: a catalogue row with variants must be a Messages
+/// `server` row, and the shipped catalogue passes.
+#[test]
+fn tool_search_variants_baked_rows_require_messages_server() {
+    let row = |value: serde_json::Value| -> crate::models::DefaultModelEntry {
+        serde_json::from_value(value).unwrap()
+    };
+    for (rejected, wire, mode) in [
+        (
+            serde_json::json!({"model": "baked-responses-server", "api_backend": "responses",
+                "tool_search": "server", "tool_search_variants": ["regex"]}),
+            "responses",
+            "server",
+        ),
+        (
+            serde_json::json!({"model": "baked-responses-legacy", "api_backend": "responses",
+                "supports_search_tool": true, "tool_search_variants": ["bm25"]}),
+            "responses",
+            "client",
+        ),
+        (
+            serde_json::json!({"model": "baked-messages-off", "api_backend": "messages",
+                "tool_search": "off", "tool_search_variants": ["regex", "bm25"]}),
+            "messages",
+            "off",
+        ),
+        (
+            serde_json::json!({"model": "baked-no-backend", "tool_search_variants": ["regex"]}),
+            "chat_completions",
+            "off",
+        ),
+    ] {
+        let id = rejected["model"].as_str().unwrap().to_owned();
+        let error = validate_baked_rows_tool_search(&[row(rejected)])
+            .expect_err("baked variants on a non Messages-server row must fail");
+        assert!(
+            error.contains(&format!("model.{id}.tool_search_variants"))
+                && error.contains(&format!("api_backend = \"{wire}\""))
+                && error.contains(&format!("tool_search = \"{mode}\"")),
+            "{error}"
+        );
+    }
+    for accepted in [
+        serde_json::json!({"model": "baked-messages-server", "api_backend": "messages",
+            "tool_search": "server", "tool_search_variants": ["regex", "bm25"]}),
+        serde_json::json!({"model": "baked-messages-legacy", "api_backend": "messages",
+            "supports_search_tool": true, "tool_search_variants": ["bm25"]}),
+    ] {
+        validate_baked_rows_tool_search(&[row(accepted)]).unwrap();
+    }
+    validate_baked_rows_tool_search(crate::models::default_model_rows()).unwrap();
 }
 
 #[test]

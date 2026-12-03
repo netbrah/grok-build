@@ -6991,13 +6991,40 @@ fn validate_tool_search_mode(model_id: &str, model: &ConfigModelOverride) -> Res
 }
 
 /// `tool_search_variants` selects the native search declarations of a
-/// `tool_search = "server"` row. A row that does not resolve to `server` (off,
-/// client, or no search at all) cannot carry the list: config load fails and
-/// names the row rather than ignoring the setting.
-///
-/// The effective mode mirrors `ConfigModelOverride::apply_to_entry`: an explicit
-/// `tool_search` wins; else `supports_search_tool` or `api_backend` re-derive it
-/// from the legacy flag; else the baked row's resolved mode (absent row: off).
+/// Messages `tool_search = "server"` row, and only that row reads it
+/// (`build_messages_request`). Any other row (off, client, no search, or a
+/// `server` row on another wire such as Responses) cannot carry the list:
+/// config load fails and names the row rather than silently ignoring it.
+fn tool_search_variants_error(
+    model_id: &str,
+    backend: &ApiBackend,
+    mode: ToolSearchMode,
+) -> Option<String> {
+    if *backend == ApiBackend::Messages && mode == ToolSearchMode::Server {
+        return None;
+    }
+    let mode = match mode {
+        ToolSearchMode::Off => "off",
+        ToolSearchMode::Server => "server",
+        ToolSearchMode::Client => "client",
+    };
+    let wire = match backend {
+        ApiBackend::Messages => "messages",
+        ApiBackend::Responses => "responses",
+        ApiBackend::ChatCompletions => "chat_completions",
+        ApiBackend::GenerateContent => "generate_content",
+    };
+    Some(format!(
+        "model.{model_id}.tool_search_variants requires api_backend = \"messages\" with \
+         tool_search = \"server\" (the row resolves to api_backend = \"{wire}\", \
+         tool_search = \"{mode}\"); variants apply only to Messages server search rows"
+    ))
+}
+
+/// Override-row check. The effective wire and mode mirror
+/// `ConfigModelOverride::apply_to_entry`: an explicit `api_backend` and
+/// `tool_search` win; else `supports_search_tool` or `api_backend` re-derive the
+/// mode from the legacy flag; else the baked row's (absent row: chat_completions, off).
 fn validate_tool_search_variants_row(
     model_id: &str,
     model: &ConfigModelOverride,
@@ -7019,22 +7046,14 @@ fn validate_tool_search_variants_row(
             let flag = model
                 .supports_search_tool
                 .unwrap_or_else(|| baked_mode.legacy_admission_bit(baked_backend));
-            ToolSearchMode::from_legacy_flag(flag, backend)
+            ToolSearchMode::from_legacy_flag(flag, backend.clone())
         }
         None => baked_mode,
     };
-    if mode == ToolSearchMode::Server {
-        return Ok(());
+    match tool_search_variants_error(model_id, &backend, mode) {
+        Some(error) => Err(error),
+        None => Ok(()),
     }
-    Err(format!(
-        "model.{model_id}.tool_search_variants requires tool_search = \"server\" \
-         (the row resolves to \"{}\"); variants apply only to server search rows",
-        match mode {
-            ToolSearchMode::Off => "off",
-            ToolSearchMode::Server => "server",
-            ToolSearchMode::Client => "client",
-        }
-    ))
 }
 
 fn baked_api_backend(model_id: &str) -> Option<ApiBackend> {
@@ -7048,16 +7067,23 @@ fn baked_api_backend(model_id: &str) -> Option<ApiBackend> {
 /// fails with the same message as a TOML override. Unset rows resolve to
 /// `off` or Messages `server` and do not error.
 fn validate_baked_tool_search() -> Result<(), String> {
-    for row in crate::models::default_model_rows() {
+    validate_baked_rows_tool_search(crate::models::default_model_rows())
+}
+
+/// The baked-row check over an explicit row set, so tests can prove it fires.
+/// A baked row carrying `tool_search_variants` must be a Messages `server` row.
+pub(crate) fn validate_baked_rows_tool_search(
+    rows: &[crate::models::DefaultModelEntry],
+) -> Result<(), String> {
+    for row in rows {
         let id = row.id.clone().unwrap_or_else(|| row.model.clone());
         let backend = row.api_backend.clone().unwrap_or_default();
-        row.resolved_tool_search()
-            .reject_unsupported(&id, backend)?;
-        if row.tool_search_variants.is_some() && row.resolved_tool_search() != ToolSearchMode::Server
+        let mode = row.resolved_tool_search();
+        mode.reject_unsupported(&id, backend.clone())?;
+        if row.tool_search_variants.is_some()
+            && let Some(error) = tool_search_variants_error(&id, &backend, mode)
         {
-            return Err(format!(
-                "model.{id}.tool_search_variants requires tool_search = \"server\" on baked rows"
-            ));
+            return Err(error);
         }
     }
     Ok(())
