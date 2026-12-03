@@ -404,6 +404,17 @@ pub(super) struct BridgeDeclarationProjection {
     catalog_generation: u64,
 }
 
+/// A Responses request on a Codex-dialect `server` row that carries namespaced (C3)
+/// members: the bridge (`search_tool`/`use_tool`) is withheld from the wire.
+pub(super) fn bridge_withhold_eligible(
+    request: &ConversationRequest,
+    backend: &xai_grok_sampling_types::ApiBackend,
+) -> bool {
+    *backend == xai_grok_sampling_types::ApiBackend::Responses
+        && request.mcp_namespace_defer_eligible()
+        && request.tools.iter().any(|tool| tool.namespace.is_some())
+}
+
 impl BridgeDeclarationProjection {
     pub(super) fn prepared(
         bundle: ToolSpecBundle,
@@ -557,10 +568,7 @@ impl SessionActor {
                 "Chat Completions native admission is unsupported; bridge declarations retained"
             );
         }
-        let eligible = *backend == xai_grok_sampling_types::ApiBackend::Responses
-            && request.mcp_namespace_defer_eligible();
-        let c3_nonempty = request.tools.iter().any(|tool| tool.namespace.is_some());
-        let eligible_withhold = eligible && c3_nonempty;
+        let eligible_withhold = bridge_withhold_eligible(request, backend);
         if !eligible_withhold
             && (!admitted
                 || !matches!(
