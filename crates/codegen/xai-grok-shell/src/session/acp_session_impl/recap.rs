@@ -156,6 +156,7 @@ impl SessionActor {
                 hosted_tools,
                 model: model.clone(),
                 supports_search_tool,
+                tool_search_variants: setup.binding.config.tool_search_variants.clone(),
                 reasoning_effort,
                 // apex-ayl.86 (SDD §3.6 fill directive, review-fix m-1): same config read as the effort above.
                 ultra_wire_effort,

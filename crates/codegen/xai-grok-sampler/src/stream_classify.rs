@@ -141,7 +141,7 @@ fn message_event_has_content(event: &messages::MessageStreamEvent) -> bool {
     match event {
         MessageStreamEvent::ContentBlockDelta { delta, .. } => match delta {
             StreamDelta::TextDelta { text } => !text.is_empty(),
-            StreamDelta::ThinkingDelta { thinking } => !thinking.is_empty(),
+            StreamDelta::ThinkingDelta { thinking, .. } => !thinking.is_empty(),
             StreamDelta::InputJsonDelta { partial_json } => !partial_json.is_empty(),
             StreamDelta::SignatureDelta { .. } => false,
             StreamDelta::CitationsDelta { .. } => true,

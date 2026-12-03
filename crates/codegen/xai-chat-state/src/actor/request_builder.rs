@@ -138,6 +138,7 @@ impl ChatStateActor {
             hosted_tools: vec![],
             search_admission,
             tool_search: self.state.sampling_config.tool_search,
+            tool_search_variants: self.state.sampling_config.tool_search_variants.clone(),
             native_eligible_inputs: None,
             tool_choice: None,
             // MGW F5 (apex-ayl.114): row-resolved tool control threads onto

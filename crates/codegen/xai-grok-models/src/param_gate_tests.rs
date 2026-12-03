@@ -25,6 +25,18 @@ fn real_inputs() -> (String, String, String) {
 }
 
 #[test]
+fn selftest_baked_context_windows_and_native_transport_are_modeled() {
+    let (schema, lib, baked) = real_inputs();
+    let mut value: serde_json::Value = serde_json::from_str(&baked).unwrap();
+    value["models"][0]["context_windows"] = serde_json::json!([262144, 500000, 1000000]);
+    value["models"][0]["base_url"] =
+        serde_json::json!("https://llm-proxy-api.ai.eng.netapp.com/v1beta");
+    value["models"][0]["server_tools"] = serde_json::json!("code_execution");
+    let report = gate::run_gate(&schema, &lib, &serde_json::to_string(&value).unwrap());
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+}
+
+#[test]
 fn selftest_happy_path_passes() {
     let (schema, lib, baked) = real_inputs();
     let report = gate::run_gate(&schema, &lib, &baked);
@@ -51,7 +63,7 @@ fn selftest_happy_path_passes() {
             .required_fields
             .contains(&"context_window".to_string())
     );
-    assert_eq!(report.schema_properties.len(), 57); // + tool_search enum
+    assert_eq!(report.schema_properties.len(), 58); // + tool_search enum, + native Messages search selection
     assert!(
         report
             .schema_properties
@@ -62,7 +74,11 @@ fn selftest_happy_path_passes() {
             .schema_properties
             .contains(&"temperature".to_string())
     );
-    assert_eq!(report.struct_fields.len(), 26); // + tool_search
+    assert_eq!(report.struct_fields.len(), 30); // + tool_search, + native Messages search selection
+    assert!(report.struct_fields.contains(&"tool_search_variants".to_string()));
+    assert!(report.schema_properties.contains(&"tool_search_variants".to_string()));
+    assert!(!gate::SCHEMA_ONLY_ALLOWED.contains(&"tool_search_variants"));
+    assert!(!report.required_fields.contains(&"tool_search_variants".to_string()));
     assert!(report.struct_fields.contains(&"auth_scheme".to_string()));
     assert!(
         report
@@ -219,12 +235,7 @@ fn selftest_baked_row_key_drift_fails() {
 #[test]
 fn selftest_config_only_policy_fields_stay_out_of_bake() {
     let (schema, lib, baked) = real_inputs();
-    let fields = [
-        "context_windows",
-        "max_request_bytes",
-        "reasoning_summary",
-        "notice",
-    ];
+    let fields = ["max_request_bytes", "reasoning_summary", "notice"];
     let mut schema: serde_json::Value = serde_json::from_str(&schema).expect("parse schema");
     for field in fields {
         schema["definitions"]["ConfigModelOverride"]["properties"][field] =
@@ -254,7 +265,7 @@ fn selftest_config_only_policy_fields_stay_out_of_bake() {
 fn selftest_struct_field_parser_sanity() {
     let (_schema, lib, _baked) = real_inputs();
     let fields = gate::parse_struct_fields(&lib).expect("parse DefaultModelEntry fields");
-    assert_eq!(fields.len(), 26); // + tool_search
+    assert_eq!(fields.len(), 30); // + tool_search, + native Messages search selection
     assert_eq!(fields[0], "id");
     assert_eq!(fields[1], "model");
     assert_eq!(fields.last().map(String::as_str), Some("extra_headers"));

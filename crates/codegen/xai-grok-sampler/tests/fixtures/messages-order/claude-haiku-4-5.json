@@ -1,0 +1,874 @@
+{
+  "model": "claude-haiku-4-5",
+  "frames": [
+    {
+      "type": "message_start",
+      "message": {
+        "model": "claude-haiku-4-5",
+        "id": "msg_fixture_claude-haiku-4-5",
+        "type": "message",
+        "role": "assistant",
+        "content": [],
+        "container": null,
+        "stop_reason": null,
+        "stop_sequence": null,
+        "stop_details": null,
+        "usage": {
+          "input_tokens": 4,
+          "cache_creation_input_tokens": 23474,
+          "cache_read_input_tokens": 0,
+          "cache_creation": {
+            "ephemeral_5m_input_tokens": 4387,
+            "ephemeral_1h_input_tokens": 19087
+          },
+          "output_tokens": 24,
+          "speed": "standard"
+        }
+      }
+    },
+    {
+      "type": "ping"
+    },
+    {
+      "type": "content_block_start",
+      "index": 0,
+      "content_block": {
+        "type": "server_tool_use",
+        "id": "srvtoolu_vrtx_015eu2niCEsDfGAe5cYgUMMS",
+        "name": "tool_search_tool_bm25",
+        "input": {}
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": ""
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": "{\"query"
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": "\": \"ref"
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": "probe c"
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": "luster_"
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": "probe\""
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": ", \"limi"
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": "t\": 5}"
+      }
+    },
+    {
+      "type": "content_block_stop",
+      "index": 0
+    },
+    {
+      "type": "content_block_start",
+      "index": 1,
+      "content_block": {
+        "type": "tool_search_tool_result",
+        "tool_use_id": "srvtoolu_vrtx_015eu2niCEsDfGAe5cYgUMMS",
+        "content": {
+          "type": "tool_search_tool_search_result",
+          "tool_references": []
+        }
+      }
+    },
+    {
+      "type": "content_block_stop",
+      "index": 1
+    },
+    {
+      "type": "content_block_start",
+      "index": 2,
+      "content_block": {
+        "type": "thinking",
+        "thinking": "",
+        "signature": ""
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 2,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-2-part-0 "
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 2,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-2-part-1 "
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 2,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-2-part-2 "
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 2,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-2-part-3 "
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 2,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-2-part-4 "
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 2,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-2-part-5 "
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 2,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-2-part-6 "
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 2,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-2-part-7 "
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 2,
+      "delta": {
+        "type": "signature_delta",
+        "signature": "fixture-signature-claude-haiku-4-5-2"
+      }
+    },
+    {
+      "type": "content_block_stop",
+      "index": 2
+    },
+    {
+      "type": "content_block_start",
+      "index": 3,
+      "content_block": {
+        "type": "server_tool_use",
+        "id": "srvtoolu_vrtx_01VfSAEz7G6aDoPFPZiVqQZU",
+        "name": "tool_search_tool_bm25",
+        "input": {}
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": ""
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": "{\"query"
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": "\": \"ref"
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": "probe\""
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": ", \"limi"
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": "t\": 10}"
+      }
+    },
+    {
+      "type": "content_block_stop",
+      "index": 3
+    },
+    {
+      "type": "content_block_start",
+      "index": 4,
+      "content_block": {
+        "type": "tool_search_tool_result",
+        "tool_use_id": "srvtoolu_vrtx_01VfSAEz7G6aDoPFPZiVqQZU",
+        "content": {
+          "type": "tool_search_tool_search_result",
+          "tool_references": []
+        }
+      }
+    },
+    {
+      "type": "content_block_stop",
+      "index": 4
+    },
+    {
+      "type": "content_block_start",
+      "index": 5,
+      "content_block": {
+        "type": "thinking",
+        "thinking": "",
+        "signature": ""
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 5,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-5-part-0 "
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 5,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-5-part-1 "
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 5,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-5-part-2 "
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 5,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-5-part-3 "
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 5,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-5-part-4 "
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 5,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-5-part-5 "
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 5,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-5-part-6 "
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 5,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-5-part-7 "
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 5,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-5-part-8 "
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 5,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-5-part-9 "
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 5,
+      "delta": {
+        "type": "signature_delta",
+        "signature": "fixture-signature-claude-haiku-4-5-5"
+      }
+    },
+    {
+      "type": "content_block_stop",
+      "index": 5
+    },
+    {
+      "type": "content_block_start",
+      "index": 6,
+      "content_block": {
+        "type": "server_tool_use",
+        "id": "srvtoolu_vrtx_01XJhYcgVG8W9xNG2g71K8PF",
+        "name": "tool_search_tool_bm25",
+        "input": {}
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": ""
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": "{\"query"
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": "\": \"clu"
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": "ster pr"
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": "obe com"
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": "mand\""
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": ", \"limi"
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": "t\": 10}"
+      }
+    },
+    {
+      "type": "content_block_stop",
+      "index": 6
+    },
+    {
+      "type": "content_block_start",
+      "index": 7,
+      "content_block": {
+        "type": "tool_search_tool_result",
+        "tool_use_id": "srvtoolu_vrtx_01XJhYcgVG8W9xNG2g71K8PF",
+        "content": {
+          "type": "tool_search_tool_search_result",
+          "tool_references": [
+            {
+              "type": "tool_reference",
+              "tool_name": "refprobe__cluster_probe"
+            },
+            {
+              "type": "tool_reference",
+              "tool_name": "run_terminal_command"
+            },
+            {
+              "type": "tool_reference",
+              "tool_name": "monitor"
+            },
+            {
+              "type": "tool_reference",
+              "tool_name": "scheduler_create"
+            },
+            {
+              "type": "tool_reference",
+              "tool_name": "get_command_or_subagent_output"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "type": "content_block_stop",
+      "index": 7
+    },
+    {
+      "type": "content_block_start",
+      "index": 8,
+      "content_block": {
+        "type": "tool_use",
+        "id": "toolu_vrtx_018n6XMao4tzjTt9FAujB5SS",
+        "name": "refprobe__cluster_probe",
+        "input": {}
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 8,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": ""
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 8,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": "{\"clust"
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 8,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": "er\": \"v"
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 8,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": "sim\""
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 8,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": ", \"comm"
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 8,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": "and\": \""
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 8,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": "version"
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 8,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": "\"}"
+      }
+    },
+    {
+      "type": "content_block_stop",
+      "index": 8
+    },
+    {
+      "type": "message_delta",
+      "delta": {
+        "stop_reason": "tool_use",
+        "stop_sequence": null,
+        "stop_details": null,
+        "container": null
+      },
+      "usage": {
+        "input_tokens": 10,
+        "cache_creation_input_tokens": 26604,
+        "cache_read_input_tokens": 70742,
+        "output_tokens": 383,
+        "output_tokens_details": {
+          "thinking_tokens": 53
+        },
+        "server_tool_use": {
+          "web_search_requests": 0
+        }
+      }
+    },
+    {
+      "type": "message_stop"
+    }
+  ],
+  "content": [
+    {
+      "type": "server_tool_use",
+      "id": "srvtoolu_vrtx_015eu2niCEsDfGAe5cYgUMMS",
+      "name": "tool_search_tool_bm25",
+      "input": {
+        "query": "refprobe cluster_probe",
+        "limit": 5
+      }
+    },
+    {
+      "type": "tool_search_tool_result",
+      "tool_use_id": "srvtoolu_vrtx_015eu2niCEsDfGAe5cYgUMMS",
+      "content": {
+        "type": "tool_search_tool_search_result",
+        "tool_references": []
+      }
+    },
+    {
+      "type": "thinking",
+      "thinking": "thinking-2-part-0 thinking-2-part-1 thinking-2-part-2 thinking-2-part-3 thinking-2-part-4 thinking-2-part-5 thinking-2-part-6 thinking-2-part-7 ",
+      "signature": "fixture-signature-claude-haiku-4-5-2"
+    },
+    {
+      "type": "server_tool_use",
+      "id": "srvtoolu_vrtx_01VfSAEz7G6aDoPFPZiVqQZU",
+      "name": "tool_search_tool_bm25",
+      "input": {
+        "query": "refprobe",
+        "limit": 10
+      }
+    },
+    {
+      "type": "tool_search_tool_result",
+      "tool_use_id": "srvtoolu_vrtx_01VfSAEz7G6aDoPFPZiVqQZU",
+      "content": {
+        "type": "tool_search_tool_search_result",
+        "tool_references": []
+      }
+    },
+    {
+      "type": "thinking",
+      "thinking": "thinking-5-part-0 thinking-5-part-1 thinking-5-part-2 thinking-5-part-3 thinking-5-part-4 thinking-5-part-5 thinking-5-part-6 thinking-5-part-7 thinking-5-part-8 thinking-5-part-9 ",
+      "signature": "fixture-signature-claude-haiku-4-5-5"
+    },
+    {
+      "type": "server_tool_use",
+      "id": "srvtoolu_vrtx_01XJhYcgVG8W9xNG2g71K8PF",
+      "name": "tool_search_tool_bm25",
+      "input": {
+        "query": "cluster probe command",
+        "limit": 10
+      }
+    },
+    {
+      "type": "tool_search_tool_result",
+      "tool_use_id": "srvtoolu_vrtx_01XJhYcgVG8W9xNG2g71K8PF",
+      "content": {
+        "type": "tool_search_tool_search_result",
+        "tool_references": [
+          {
+            "type": "tool_reference",
+            "tool_name": "refprobe__cluster_probe"
+          },
+          {
+            "type": "tool_reference",
+            "tool_name": "run_terminal_command"
+          },
+          {
+            "type": "tool_reference",
+            "tool_name": "monitor"
+          },
+          {
+            "type": "tool_reference",
+            "tool_name": "scheduler_create"
+          },
+          {
+            "type": "tool_reference",
+            "tool_name": "get_command_or_subagent_output"
+          }
+        ]
+      }
+    },
+    {
+      "type": "tool_use",
+      "id": "toolu_vrtx_018n6XMao4tzjTt9FAujB5SS",
+      "name": "refprobe__cluster_probe",
+      "input": {
+        "cluster": "vsim",
+        "command": "version"
+      }
+    }
+  ],
+  "tools": [
+    {
+      "name": "run_terminal_command",
+      "description": "Run a bash command and return its output.\n\nUsage notes:\n  - You can specify an optional block_until_ms in milliseconds (up to 36000000ms). A foreground command still running at block_until_ms is moved to the background instead of killed; once backgrounded it runs until it exits (background cap 10h). You will receive a task id; wait for it with get_command_or_subagent_output. `block_until_ms: 0` runs the command in the background immediately.\n  - Background commands run until they exit, until you stop them with kill_command_or_subagent, or until the 10h background cap. kill_command_or_subagent sends SIGTERM to the process group, then SIGKILL after ~1s; processes that did not detach via `setsid` / `nohup` are killed with it.\n  - If the output exceeds 40000 characters, the middle is truncated (you keep the beginning and end) and the result includes the path to a log file with the full output, which you can read or search.\n  - Set `block_until_ms` to 0 to run the command in the background (e.g., dev servers, long builds): it returns a task id immediately and keeps running in the background. You are notified when it completes, so you can keep working; only poll it with get_command_or_subagent_output when it needs close monitoring (long-running jobs that can hang or degrade before finishing), and poll later if you end up blocked on the result. You do not need to use '&' at the end of the command when using this parameter.",
+      "input_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "required": [
+          "command",
+          "description"
+        ],
+        "properties": {
+          "command": {
+            "description": "The bash command to run.",
+            "type": "string"
+          },
+          "block_until_ms": {
+            "description": "How long to block and wait for the command to complete before moving it to background (in milliseconds). Defaults to 30000ms. Set to 0 to immediately run the command in the background. The timer includes the shell startup time.",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          },
+          "description": {
+            "description": "One sentence explanation as to why this command needs to be run and how it contributes to the goal.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    },
+    {
+      "name": "get_command_or_subagent_output",
+      "description": "Get output and status from a background task, monitor, or subagent.\n\nUsage notes:\n- Pass task_ids with one or more ids from block_until_ms=0 commands or background=true subagents (a monitor's task_id is returned by monitor); for a single task use a one-element array. Multiple ids with a positive timeout_ms wait until all complete\n- Omit timeout_ms or pass 0 for a non-blocking status snapshot; set a positive timeout_ms to wait up to that many milliseconds, capped at 3600000 (~1 h)\n- Returns current output, status, and exit code if completed\n- If output is large, use read_file on the output_file path",
+      "input_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "task_ids": {
+            "description": "Task IDs to get output from. Pass one or more; for a single task use a one-element array. With a positive timeout_ms, multiple ids wait until all complete. Omit timeout_ms or pass 0 for a non-blocking snapshot.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "default": []
+          },
+          "timeout_ms": {
+            "description": "Max wait time in milliseconds, up to 3600000 (~1 h). A positive value waits for completion; omit or pass 0 for a non-blocking status poll.",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0,
+            "default": null,
+            "maximum": 3600000
+          }
+        },
+        "type": "object",
+        "required": []
+      }
+    },
+    {
+      "name": "scheduler_create",
+      "description": "Create a scheduled task that runs a prompt on a recurring interval, or update an existing one in place.\n\nUse this tool when a user asks you to loop, repeat, or schedule a prompt or a task.\n\nSet fire_immediately: true to also fire once on creation; by default the first run waits for the interval.\n\nTo change an existing task, pass its task_id: provided fields replace old values, omitted ones are unchanged, and the schedule keeps its phase. An unknown id errors.\n\nUsage notes:\n- Interval format: \"5m\" (minutes), \"2h\" (hours), \"1d\" (days), \"60s\" (seconds, min 60)\n- Maximum 50 scheduled tasks at once\n- Tasks auto-expire after 7 days\n- For one-time delayed work, run a background terminal command (e.g. `sleep 1800 && <command>`) instead; its completion notifies you",
+      "input_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "properties": {
+          "task_id": {
+            "description": "Id of an existing task to update in place: provided fields replace old values, omitted ones are unchanged, the schedule keeps its phase, and an unknown id errors. Omit to create a task.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "interval": {
+            "description": "Interval between executions, e.g. \"5m\", \"2h\", \"1d\". Required to create; optional with task_id",
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "prompt": {
+            "description": "The prompt text to execute on each scheduled fire. Required to create; optional with task_id",
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "durable": {
+            "description": "Whether the task persists across sessions. Default: false. Create-only: ignored with task_id",
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "default": null
+          },
+          "fire_immediately": {
+            "description": "Whether to fire immediately on creation (true) or wait for the first interval (false). Default: false. Create-only: ignored with task_id",
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": []
+      }
+    },
+    {
+      "name": "monitor",
+      "description": "Start a background monitor that streams events from a long-running script. Each stdout line is an event - you can keep working and notifications arrive in the chat. Exit ends the watch.\n\n**Output volume**: Every stdout line is a main-agent wake. Print only `DONE`/`FAILED`/`CANCELLED`. No progress or CHANGE lines. Use `grep --line-buffered` in pipes (plain `grep` buffers and delays events by minutes).\n\n**Responsiveness**: Emit `FAILED` to notify immediately when any required item fails; never wait for unrelated work to finish. Include every tracked failure signal in this immediate failure condition.\n\nSet `persistent: true` for session-length watches (PR monitoring, log tails) -- the monitor runs until you call kill_command_or_subagent or until the session ends. Otherwise it stops at `timeout_ms` (default 10h).",
+      "input_schema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "required": [
+          "command",
+          "description"
+        ],
+        "type": "object",
+        "properties": {
+          "command": {
+            "description": "Shell command or script. Each stdout line is an event; exit ends the watch.",
+            "type": "string"
+          },
+          "description": {
+            "description": "Short human-readable description of what you are monitoring (shown in every notification).",
+            "type": "string"
+          },
+          "timeout_ms": {
+            "description": "Kill the monitor after this deadline (ms). Default: 36000000 (10 hr). Max: 36000000 (10 hr).",
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0,
+            "default": 36000000
+          },
+          "persistent": {
+            "description": "Run for the lifetime of the session (no timeout). Stop with kill_command_or_subagent.",
+            "type": "boolean",
+            "default": false
+          }
+        }
+      }
+    },
+    {
+      "name": "refprobe__cluster_probe",
+      "description": "Probe a cluster by alias. Test fixture for schema $ref handling; returns a fixed string.",
+      "input_schema": {
+        "$defs": {
+          "cluster_ref": {
+            "description": "Inline creds {host,username,password,...} or alias string (e.g. \"vsim\")."
+          }
+        },
+        "properties": {
+          "cluster": {
+            "$ref": "#/$defs/cluster_ref"
+          },
+          "command": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "cluster",
+          "command"
+        ],
+        "type": "object"
+      },
+      "defer_loading": true
+    }
+  ]
+}
