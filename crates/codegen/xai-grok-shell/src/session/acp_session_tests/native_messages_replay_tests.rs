@@ -3228,6 +3228,7 @@ impl K2ReplaySession {
         actor.session_info = info;
         actor.attach_non_interactive.set(true);
         actor.max_retries = 0;
+        actor.transient_retry_enabled = false;
         actor.compaction.compaction_mode = xai_chat_state::CompactionMode::Summary;
         {
             let mut slot = actor.agent.borrow_mut();
@@ -6241,6 +6242,7 @@ async fn k2lg_n_session(
     actor.session_info = info;
     actor.attach_non_interactive.set(true);
     actor.max_retries = 0;
+    actor.transient_retry_enabled = false;
     actor.compaction.compaction_mode = xai_chat_state::CompactionMode::Summary;
     {
         let mut slot = actor.agent.borrow_mut();
@@ -16560,6 +16562,7 @@ async fn u6b_l15_session(
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
     actor.max_retries = 0;
+    actor.transient_retry_enabled = false;
     actor.compaction.compaction_mode = xai_chat_state::CompactionMode::Summary;
     {
         let mut slot = actor.agent.borrow_mut();
