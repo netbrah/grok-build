@@ -148,6 +148,15 @@ async fn test_agent_from_config(
     use xai_grok_tools::registry::types::SessionContext;
     let builder = crate::tools::bridge::ToolBridge::get_builder().with_mcp_file_input_preparation();
     let fs: std::sync::Arc<dyn AsyncFileSystem> = std::sync::Arc::new(LocalFs);
+    // A fixed path such as /tmp/tool_state.json is shared by every test process on the
+    // machine, so one test's saved tool state (e.g. a todo) loaded into the next test's
+    // agent. Give each agent its own directory. It is kept, not deleted on drop: the
+    // persistence writer flushes asynchronously and outlives this function.
+    let state_dir = tempfile::Builder::new()
+        .prefix("grok-test-state-")
+        .tempdir()
+        .expect("per-test state dir")
+        .keep();
     let ctx = SessionContext {
         backend,
         fs,
@@ -159,7 +168,7 @@ async fn test_agent_from_config(
         subagent: None,
         parent_scheduler_handle: None,
         skills: vec![],
-        state_path: std::path::PathBuf::from("/tmp/tool_state.json"),
+        state_path: state_dir.join("tool_state.json"),
         memory_backend: None,
         web_search_config: Default::default(),
         web_fetch_config: Default::default(),
