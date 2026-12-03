@@ -273,7 +273,6 @@ impl SessionActor {
         if model_changed && turn_in_flight {
             self.arm_pending_switch_projection();
         } else if model_changed {
-            let native_requirement = self.current_row_native_history().await;
             // XW-ENC-AFFINITY-1 (apex-mf6): the target row's affinity pin
             // (empty header = unpin → None) feeds the switch-time gate.
             let target_pin = sampling_config
@@ -302,6 +301,16 @@ impl SessionActor {
             };
             let route =
                 target_route_from_row(&sampling_config, row_supports_search_tool, &declared_tools);
+            let has_searchable_tools = xai_grok_sampling_types::SearchAdmission::for_row(
+                row_supports_search_tool,
+                &declared_tools,
+            )
+            .has_searchable_tools;
+            let native_requirement = super::switch_projection::select_native_history(
+                sampling_config.api_backend.clone(),
+                row_supports_search_tool,
+                has_searchable_tools,
+            );
             let outcome = self
                 .apply_switch_projection(
                     &sampling_config.model,
