@@ -197,9 +197,13 @@ fn pre_bake_seed_rows_keep_the_head_donor_contract() {
     }
 }
 
+/// Donation contract since 69112184 (matching upstream 2bdd1d6a config.rs:2843-2858,
+/// 2863-2864): every same-key bundled row donates its window and backend to a
+/// prefetched placeholder. `PRE_BAKE_SEED_KEYS` no longer gates donation.
+/// (The test id is kept so earlier gate logs stay comparable.)
 #[test]
 fn donor_map_is_pre_bake_seed_keys_only() {
-    let historical = grok_bake_is_historical();
+    let bundled = default_model_entries(&EndpointsConfig::default());
     let mut prefetched = IndexMap::new();
     prefetched.insert("grok-4.6".to_string(), live_row("grok-4.6"));
     prefetched.insert("grok-4.7".to_string(), live_row("grok-4.7"));
@@ -208,50 +212,43 @@ fn donor_map_is_pre_bake_seed_keys_only() {
         live_row("claude-sonnet-5.5"),
     );
     let resolved = resolve_model_list(&Config::default(), Some(prefetched));
-    let grok = &resolved["grok-4.6"];
-    if historical {
+    // A key with a bundled row inherits that row's window; a key without one
+    // keeps the raw 256k hydration placeholder.
+    for key in ["grok-4.6", "grok-4.7", "claude-sonnet-5.5"] {
+        let expected = bundled
+            .get(key)
+            .map_or(256_000, |row| row.info.context_window.get());
         assert_eq!(
-            grok.info.context_window,
-            NonZeroU64::new(524_288).unwrap(),
-            "pre-bake donor inherits the generated context_window"
-        );
-        assert_eq!(
-            grok.info.api_backend,
-            ApiBackend::Responses,
-            "pre-bake donor inherits the api_backend"
-        );
-    } else {
-        assert_eq!(
-            grok.info.context_window,
-            NonZeroU64::new(256_000).unwrap(),
-            "retired donor leaves the raw hydration placeholder"
+            resolved[key].info.context_window,
+            NonZeroU64::new(expected).unwrap(),
+            "{key}: the same-key bundled row donates its window; no bundled row keeps the placeholder"
         );
     }
+    assert_eq!(
+        resolved["grok-4.7"].info.context_window,
+        bundled["grok-4.7"].info.context_window,
+        "Grok 4.7 donates now that every same-key bundled row can"
+    );
     for key in ["grok-4.6", "grok-4.7"] {
         assert_eq!(resolved[key].info.api_backend, ApiBackend::Responses);
         assert_eq!(resolved[key].info.model_family.as_deref(), Some("xai"));
     }
-    assert_eq!(
-        resolved["grok-4.7"].info.context_window,
-        NonZeroU64::new(256_000).unwrap(),
-        "Grok 4.7 is never a pre-bake donor"
-    );
     let claude = &resolved["claude-sonnet-5.5"];
-    assert_eq!(
-        claude.info.context_window,
-        NonZeroU64::new(256_000).unwrap(),
-        "bundled non-pre-bake rows never donate"
-    );
     assert_eq!(
         claude.info.api_backend,
         ApiBackend::Messages,
-        "non-pre-bake Claude backend comes from family inference, not donation"
+        "the bundled Claude row donates its Messages backend"
     );
     assert_eq!(claude.info.feed_api_backend, None);
 }
 
+/// An explicit `xai` family on a Claude key does not stop the same-key bundled
+/// row donating (69112184, upstream 2bdd1d6a config.rs:2843-2858): the window
+/// and the Messages backend both come from the bundled row; the family stays
+/// the operator's. (The test id is kept so earlier gate logs stay comparable.)
 #[test]
 fn non_seed_claude_with_xai_family_does_not_inherit_bundled_messages() {
+    let bundled = default_model_entries(&EndpointsConfig::default());
     let mut row = live_row("claude-sonnet-5.5");
     row.info.model_family = Some("xai".to_string());
     let prefetched = IndexMap::from([("claude-sonnet-5.5".to_string(), row)]);
@@ -259,14 +256,15 @@ fn non_seed_claude_with_xai_family_does_not_inherit_bundled_messages() {
     let claude = &resolved["claude-sonnet-5.5"];
     assert_eq!(
         claude.info.context_window,
-        NonZeroU64::new(256_000).unwrap()
+        bundled["claude-sonnet-5.5"].info.context_window,
+        "the same-key bundled row donates the window"
     );
     assert_eq!(claude.info.model_family.as_deref(), Some("xai"));
     assert_eq!(claude.info.feed_api_backend, None);
     assert_eq!(
         claude.info.api_backend,
-        ApiBackend::ChatCompletions,
-        "explicit Xai family keeps the Claude slug fallback; non-seed Messages must not donate"
+        ApiBackend::Messages,
+        "the same-key bundled row donates its Messages backend"
     );
 }
 
