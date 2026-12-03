@@ -1975,21 +1975,38 @@ pub(super) mod tests {
         use crate::session::acp_session::side_call::tests::AuxiliaryGuard;
         for (scenario, installed_backend, flag) in parent_golden_variants() {
             let mut fixture = parent_golden_fixture(backend.clone()).await;
+            let live = parent_golden_live_binding(&fixture, scenario, installed_backend, flag);
             let actor = std::sync::Arc::get_mut(&mut fixture.actor).unwrap();
             actor.turn_summary_enabled = true;
             actor.title_refresh_enabled = true;
             let registry = parent_golden_registry(actor);
-            let selected = if matches!(surface, "title" | "turn-summary") {
-                Vec::new()
+            // `prepare_side_call_tool_specs` stopped selecting in 737042bb: it returns the
+            // pre-selection surface, and `parent_cached_request` selects and then projects
+            // the bridge declarations. Admission is taken from the pre-selection surface;
+            // the expected wire tools come from `parent_cached_request` itself on the
+            // same inputs, built before the observation guard so it records nothing.
+            let (unselected, selected) = if matches!(surface, "title" | "turn-summary") {
+                (Vec::new(), Vec::new())
             } else {
-                actor
-                    .prepare_side_call_tool_specs(&fixture.binding)
-                    .await
-                    .specs
+                let bundle = actor.prepare_side_call_tool_specs(&fixture.binding).await;
+                let expected = actor.parent_cached_request(AuxCall {
+                    items: Vec::new(),
+                    tools: bundle.clone(),
+                    hosted_tools: actor.hosted_tools_for_turn(),
+                    model: live.config.model.clone(),
+                    // production reads the captured setup binding (recap.rs:132), not the live row
+                    supports_search_tool: fixture.binding.config.supports_search_tool,
+                    reasoning_effort: live.config.reasoning_effort,
+                    ultra_wire_effort: live.config.ultra_wire_effort,
+                    backend: live.config.api_backend.clone(),
+                    conv_id: "parent-golden-expected".into(),
+                    req_id: "parent-golden-expected".into(),
+                    responses_dialect: live.config.responses_dialect,
+                });
+                (bundle.specs, expected.tools)
             };
             let original_admission =
-                xai_grok_sampling_types::SearchAdmission::for_row(true, &selected);
-            let live = parent_golden_live_binding(&fixture, scenario, installed_backend, flag);
+                xai_grok_sampling_types::SearchAdmission::for_row(true, &unselected);
             let guard = AuxiliaryGuard::new(live.clone());
             match surface {
                 "btw" => assert_eq!(
@@ -2045,7 +2062,8 @@ pub(super) mod tests {
             }
             assert_eq!(
                 serde_json::to_value(&request.tools).unwrap(),
-                serde_json::to_value(&selected).unwrap()
+                serde_json::to_value(&selected).unwrap(),
+                "{surface}/{scenario}: wire tools"
             );
             assert_eq!(
                 request.search_admission,
