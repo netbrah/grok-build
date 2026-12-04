@@ -3516,9 +3516,10 @@ pub fn lone_server_tool_use_indices(
 /// A-26 (never drop a discovery item) protects the loaded tool set, which lives
 /// in the RESULT half. A `server_tool_use` nothing answered loaded nothing, and
 /// sending it ahead of user text is the proven q4 400 that wedges the session,
-/// so this discard is the deliberate exception: the cancel / length-salvage
-/// repair for guard finding F3 (W01). Answered pairs and the q1 pending shape
-/// are never touched. Returns the number of items removed.
+/// so this discard is the deliberate exception: the Selected Messages encoder
+/// (messages.rs) for guard finding F3 (W01). It is not run on stored history.
+/// Answered pairs and the q1 pending shape are never touched. Returns the
+/// number of items removed.
 pub fn drop_lone_server_tool_uses(
     conversation: &mut Vec<ConversationItem>,
     user_text_follows: bool,
