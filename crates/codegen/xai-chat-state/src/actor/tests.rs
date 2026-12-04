@@ -12495,3 +12495,491 @@ async fn hosted_mcp_drop_is_notified_once_per_catalog_generation() {
     assert!(request.tools.iter().any(|tool| tool.name == "use_tool"));
     assert!(f2_notices(&harness.drain_events()).is_empty());
 }
+// ============================================================================
+// F3 / W01: a lone `server_tool_use` must not reach the Selected Messages wire
+// ahead of user text
+// ============================================================================
+//
+// Wire basis (ant-harness probes, first-party):
+// - q4 (HANDOFF-ant-harness-r2.md @49fa775a): an assistant turn ending in a
+//   `server_tool_use` with no `tool_search_tool_result`, followed by plain
+//   user text, is a 400, both hand-built and after a real `max_tokens` cut.
+// - q1 (same r2 handoff): the same pending block next to a client `tool_use`,
+//   followed by a user turn holding ONLY the client `tool_result`, is a 200.
+// - q5 / q5b (HANDOFF-ant-harness-r3.md @d2ec1eb2): a mixed user turn after a
+//   pending `server_tool_use` is also a 400 — q5 is `[tool_result, text]`,
+//   q5b is `[text, tool_result]` ("tool_use ids were found without
+//   tool_result blocks immediately after"). The strict rule stands: a mixed
+//   turn counts as lone and is dropped, encoder-only.
+// The drop is encoder-only, on the Selected Messages path (messages.rs,
+// the raw `ServerToolUse` emit). Stored history is not mutated. Tests
+// attach a Selected capture to the built request and inspect the encoded wire.
+
+fn f3_server_tool_use(id: &str) -> ConversationItem {
+    ConversationItem::Discovery {
+        item: xai_grok_sampling_types::tool_search::ToolSearchItem::from_wire(serde_json::json!({
+            "type": "server_tool_use",
+            "id": id,
+            "name": "tool_search_tool_regex",
+            "input": {},
+        }))
+        .expect("fixture is a server_tool_use"),
+    }
+}
+
+fn f3_tool_search_result(id: &str) -> ConversationItem {
+    ConversationItem::Discovery {
+        item: xai_grok_sampling_types::tool_search::ToolSearchItem::from_wire(serde_json::json!({
+            "type": "tool_search_tool_result",
+            "tool_use_id": id,
+            "content": {
+                "type": "tool_search_tool_search_result",
+                "tool_references": [{"type": "tool_reference", "tool_name": "lookup"}],
+            },
+        }))
+        .expect("fixture is a tool_search_tool_result"),
+    }
+}
+
+fn f3_client_call(id: &str) -> ConversationItem {
+    ConversationItem::assistant_tool_calls(vec![xai_grok_sampling_types::ToolCall {
+        namespace: None,
+        id: id.into(),
+        name: "get_time".to_string(),
+        arguments: "{}".into(),
+    }])
+}
+
+fn f3_attach_selected(
+    request: &xai_grok_sampling_types::ConversationRequest,
+) -> xai_grok_sampling_types::ConversationRequest {
+    use xai_grok_sampling_types::ApiBackend;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    use xai_grok_sampling_types::conversation::projection::{
+        NativeReplayDialect, NativeReplayDomain,
+    };
+    use xai_grok_sampling_types::request_validation::NativeHistoryRequest;
+
+    let mut request = request.clone();
+    let model = request
+        .model
+        .clone()
+        .expect("build_request always sets model");
+    let admission = request
+        .search_admission
+        .expect("build_request always sets search_admission");
+    request.native_history = Some(NativeHistoryRequest::new(
+        NativeHistoryRequestContext::captured(
+            NativeHistoryRequirement::Selected,
+            NativeHistoryCapture {
+                history: NativeHistoryBoundary {
+                    items: request.items.len() as u64,
+                    digest: "f3-test".into(),
+                },
+                history_revision: 0,
+                lineage: NativeLineage {
+                    id: "f3-test".into(),
+                    source_revision: 0,
+                    source_digest: "f3-test".into(),
+                },
+                native_generation: 0,
+                high_water: 0,
+                projection_revision: 0,
+                strict_append_sequence: 0,
+                binding_generation: 0,
+                install_generation: 0,
+                issued_request: "f3".into(),
+                target: NativeReplayDomain {
+                    backend: ApiBackend::Messages,
+                    dialect: NativeReplayDialect::Messages,
+                    model: model.clone(),
+                    row: model,
+                    provider: "offline".into(),
+                    deployment: "unit".into(),
+                    deployment_revision: "1".into(),
+                    endpoint: "https://api.example.com/messages".into(),
+                    principal: "nonsecret-unit".into(),
+                },
+                execution: NativeHistoryExecution::Server,
+                original_admission: admission,
+                versions: NativeHistoryVersions {
+                    schema: 2,
+                    policy: 1,
+                    projection: 1,
+                    reader: 2,
+                    limits: 1,
+                },
+            },
+            NativeHistoryWriteAuthority::SendOnly,
+        ),
+        None,
+    ));
+    request
+}
+
+fn f3_selected_wire(
+    request: &xai_grok_sampling_types::ConversationRequest,
+) -> xai_grok_sampling_types::messages::MessagesRequest {
+    xai_grok_sampling_types::conversation::build_messages_request(&f3_attach_selected(request))
+}
+
+fn f3_wire_server_tool_use_ids(
+    msgs: &xai_grok_sampling_types::messages::MessagesRequest,
+) -> Vec<String> {
+    use xai_grok_sampling_types::messages::{ContentBlock, MessageContent};
+    let mut ids = Vec::new();
+    for message in msgs.messages() {
+        if let MessageContent::Blocks(blocks) = &message.content {
+            for block in blocks {
+                if let ContentBlock::ServerToolUse { id, .. } = block {
+                    ids.push(id.clone());
+                }
+            }
+        }
+    }
+    ids
+}
+
+fn f3_history_server_tool_use_ids(items: &[ConversationItem]) -> Vec<String> {
+    items
+        .iter()
+        .filter_map(ConversationItem::discovery)
+        .filter(|item| {
+            item.kind() == xai_grok_sampling_types::tool_search::ToolSearchKind::ServerToolUse
+        })
+        .filter_map(|item| item.call_id().map(str::to_owned))
+        .collect()
+}
+
+fn f3_wire_has_text(
+    msgs: &xai_grok_sampling_types::messages::MessagesRequest,
+    needle: &str,
+) -> bool {
+    use xai_grok_sampling_types::messages::{ContentBlock, MessageContent};
+    for message in msgs.messages() {
+        match &message.content {
+            MessageContent::Text(text) if text.contains(needle) => return true,
+            MessageContent::Blocks(blocks) => {
+                for block in blocks {
+                    if let ContentBlock::Text { text, .. } = block {
+                        if text.contains(needle) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            MessageContent::Text(_) => {}
+        }
+    }
+    false
+}
+
+fn f3_user_tool_results_precede_text(
+    msgs: &xai_grok_sampling_types::messages::MessagesRequest,
+) -> bool {
+    use xai_grok_sampling_types::messages::{ContentBlock, MessageContent, MessageRole};
+    for message in msgs.messages() {
+        if message.role != MessageRole::User {
+            continue;
+        }
+        let MessageContent::Blocks(blocks) = &message.content else {
+            continue;
+        };
+        let mut seen_non_result = false;
+        for block in blocks {
+            match block {
+                ContentBlock::ToolResult { .. } if seen_non_result => return false,
+                ContentBlock::ToolResult { .. } => {}
+                _ => seen_non_result = true,
+            }
+        }
+    }
+    true
+}
+
+fn f3_assert_history_keeps(conv: &[ConversationItem], id: &str) {
+    assert_eq!(
+        f3_history_server_tool_use_ids(conv),
+        vec![id.to_owned()],
+        "stored history is untouched; the drop is encoder-only: {conv:?}"
+    );
+}
+
+/// Cancel: the stream died right after a lone `server_tool_use`; the next prompt
+/// is plain user text (q4). The Selected Messages wire must not carry the lone half.
+#[tokio::test]
+async fn f3_cancel_drops_lone_server_tool_use_before_user_text() {
+    let h = TestHarness::new();
+    h.handle
+        .push_user_message(ConversationItem::user("find the invoice tools"));
+    h.handle
+        .push_model_output(ConversationItem::assistant("Searching."));
+    h.handle
+        .push_model_output(f3_server_tool_use("srvtoolu_f3_cancel"));
+    // *** USER CANCELS HERE *** — no tool_search_tool_result ever arrives.
+    h.handle
+        .push_user_message(ConversationItem::user("never mind, just list files"));
+
+    f3_assert_history_keeps(&h.handle.get_conversation().await, "srvtoolu_f3_cancel");
+    let request = h
+        .handle
+        .build_request(vec![], None, false, None, "c".into(), "r".into())
+        .await
+        .unwrap();
+    let wire = f3_selected_wire(&request);
+    assert!(
+        f3_wire_server_tool_use_ids(&wire).is_empty(),
+        "Selected Messages must not emit a lone server_tool_use ahead of user text (q4): {wire:?}"
+    );
+}
+
+/// Length-salvage with the reminder: the cut response is exactly the lone
+/// `[server_tool_use input {}]` (q4 max_tokens), then the continue reminder is
+/// pushed as user text.
+#[tokio::test]
+async fn f3_length_salvage_reminder_drops_lone_server_tool_use() {
+    let h = TestHarness::new();
+    h.handle
+        .push_user_message(ConversationItem::user("find the invoice tools"));
+    h.handle
+        .push_model_output(f3_server_tool_use("srvtoolu_f3_salvage"));
+    h.handle
+        .push_user_message(ConversationItem::length_continue_reminder("continue"));
+
+    f3_assert_history_keeps(&h.handle.get_conversation().await, "srvtoolu_f3_salvage");
+    let request = h
+        .handle
+        .build_request(vec![], None, false, None, "c".into(), "r".into())
+        .await
+        .unwrap();
+    let wire = f3_selected_wire(&request);
+    assert!(
+        f3_wire_server_tool_use_ids(&wire).is_empty(),
+        "the salvage reminder is user text after a lone server_tool_use (q4): {wire:?}"
+    );
+}
+
+/// Length-salvage without the reminder: nothing is pushed, but the Messages
+/// encoder closes a trailing assistant with a `[Continue]` user sentinel
+/// (messages.rs `repair_trailing_assistant`), which is user text all the same.
+#[tokio::test]
+async fn f3_length_salvage_without_reminder_drops_lone_server_tool_use_at_build() {
+    let h = TestHarness::new();
+    h.handle
+        .push_user_message(ConversationItem::user("find the invoice tools"));
+    h.handle
+        .push_model_output(ConversationItem::assistant("Let me search"));
+    h.handle
+        .push_model_output(f3_server_tool_use("srvtoolu_f3_noreminder"));
+
+    f3_assert_history_keeps(&h.handle.get_conversation().await, "srvtoolu_f3_noreminder");
+    let request = h
+        .handle
+        .build_request(vec![], None, false, None, "c".into(), "r".into())
+        .await
+        .unwrap();
+    let wire = f3_selected_wire(&request);
+    assert!(
+        f3_wire_server_tool_use_ids(&wire).is_empty(),
+        "a trailing lone server_tool_use is sent before the encoder's user sentinel: {wire:?}"
+    );
+}
+
+/// Cancel mid-tool: the pending `server_tool_use` sits next to a client call that
+/// never ran. The synthetic cancel result and the new prompt merge into ONE user
+/// message (R1 same-role merge), which is not tool_result-only, so the q1
+/// exemption does not apply and the lone half is dropped on the Selected wire.
+#[tokio::test]
+async fn f3_cancel_mid_tool_drops_pending_server_tool_use_before_merged_user_text() {
+    let h = TestHarness::new();
+    h.handle
+        .push_user_message(ConversationItem::user("what time is it"));
+    h.handle
+        .push_model_output(f3_server_tool_use("srvtoolu_f3_mid"));
+    h.handle.push_model_output(f3_client_call("toolu_f3_mid"));
+    // *** USER CANCELS HERE *** — the client call never ran.
+    h.handle.push_user_message(ConversationItem::user("stop"));
+
+    f3_assert_history_keeps(&h.handle.get_conversation().await, "srvtoolu_f3_mid");
+    let request = h
+        .handle
+        .build_request(vec![], None, false, None, "c".into(), "r".into())
+        .await
+        .unwrap();
+    let wire = f3_selected_wire(&request);
+    assert!(
+        f3_wire_server_tool_use_ids(&wire).is_empty(),
+        "tool_result + text is not a tool_result-only user turn: {wire:?}"
+    );
+}
+
+/// q1 (200): a pending `server_tool_use` whose following user turn holds ONLY the
+/// client tool_result is valid on the wire and must be preserved on the Selected
+/// Messages request — including after later user text in a separate turn.
+#[tokio::test]
+async fn f3_pending_server_tool_use_before_tool_result_only_turn_is_preserved() {
+    let h = TestHarness::new();
+    h.handle
+        .push_user_message(ConversationItem::user("what time is it"));
+    h.handle
+        .push_model_output(ConversationItem::assistant("Checking."));
+    h.handle
+        .push_model_output(f3_server_tool_use("srvtoolu_f3_q1"));
+    h.handle.push_model_output(f3_client_call("toolu_f3_q1"));
+    h.handle
+        .push_tool_result(ConversationItem::tool_result("toolu_f3_q1", "12:00"));
+
+    let request = h
+        .handle
+        .build_request(vec![], None, false, None, "c".into(), "r".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        f3_wire_server_tool_use_ids(&f3_selected_wire(&request)),
+        vec!["srvtoolu_f3_q1".to_owned()],
+        "q1 shape is accepted by the wire and must reach it untouched"
+    );
+
+    h.handle
+        .push_model_output(ConversationItem::assistant("It is noon."));
+    h.handle.push_user_message(ConversationItem::user("thanks"));
+    let request = h
+        .handle
+        .build_request(vec![], None, false, None, "c".into(), "r".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        f3_wire_server_tool_use_ids(&f3_selected_wire(&request)),
+        vec!["srvtoolu_f3_q1".to_owned()],
+        "user text after a later assistant turn does not drop the q1 pending block on the wire"
+    );
+}
+
+/// Control: an answered `server_tool_use` is never lone, so the Selected wire
+/// still carries it after later user text.
+#[tokio::test]
+async fn f3_answered_server_tool_use_is_preserved_before_user_text() {
+    let h = TestHarness::new();
+    h.handle
+        .push_user_message(ConversationItem::user("find the invoice tools"));
+    h.handle
+        .push_model_output(f3_server_tool_use("srvtoolu_f3_done"));
+    h.handle
+        .push_model_output(f3_tool_search_result("srvtoolu_f3_done"));
+    h.handle
+        .push_model_output(ConversationItem::assistant("Found lookup."));
+    h.handle.push_user_message(ConversationItem::user("use it"));
+
+    let request = h
+        .handle
+        .build_request(vec![], None, false, None, "c".into(), "r".into())
+        .await
+        .unwrap();
+    let wire = f3_selected_wire(&request);
+    assert_eq!(
+        f3_wire_server_tool_use_ids(&wire),
+        vec!["srvtoolu_f3_done".to_owned()],
+        "the answered pair is the loaded tool set (A-26) and stays on the wire: {wire:?}"
+    );
+}
+
+/// Inactive pin: the same lone `server_tool_use` plus user text must still
+/// reach the Inactive Messages send, including its `[tool_search]` text
+/// summary. Production is pinned to Inactive until cutover, so this path
+/// must match HS and must not use the Selected drop.
+#[tokio::test]
+async fn f3_inactive_sends_keep_lone_server_tool_use_text_summary() {
+    let item = ConversationItem::Discovery {
+        item: xai_grok_sampling_types::tool_search::ToolSearchItem::from_wire(serde_json::json!({
+            "type": "server_tool_use",
+            "id": "srvtoolu_f3_inactive",
+            "name": "tool_search_tool_regex",
+            "input": {"query": "invoice tools"},
+        }))
+        .expect("fixture is a server_tool_use"),
+    };
+    let h = TestHarness::new();
+    h.handle
+        .push_user_message(ConversationItem::user("find the invoice tools"));
+    h.handle.push_model_output(item);
+    h.handle
+        .push_user_message(ConversationItem::user("never mind, just list files"));
+
+    f3_assert_history_keeps(&h.handle.get_conversation().await, "srvtoolu_f3_inactive");
+    let request = h
+        .handle
+        .build_request(vec![], None, false, None, "c".into(), "r".into())
+        .await
+        .unwrap();
+    assert!(
+        request.native_history.is_none(),
+        "the default actor build is the Inactive path"
+    );
+    let wire = xai_grok_sampling_types::conversation::build_messages_request(&request);
+    assert!(
+        f3_wire_server_tool_use_ids(&wire).is_empty(),
+        "Inactive does not emit a raw ServerToolUse block: {wire:?}"
+    );
+    assert!(
+        f3_wire_has_text(&wire, "[tool_search] \"invoice tools\""),
+        "Inactive must still send the [tool_search] text summary: {wire:?}"
+    );
+    assert!(
+        f3_wire_has_text(&wire, "never mind, just list files"),
+        "the following user text still rides: {wire:?}"
+    );
+}
+
+/// q5b (r3, 400): a pending `server_tool_use` followed by a user turn whose
+/// item order is text then the client `tool_result`. The mixed turn is lone
+/// and dropped on the Selected wire. After the drop, the encoded user message
+/// must still carry `tool_result` blocks before any text (server-tools.md:483-492;
+/// the encoder's `hoist_tool_results_to_front` already does this).
+#[tokio::test]
+async fn f3_q5b_mixed_text_then_tool_result_is_dropped_and_results_precede_text() {
+    let h = TestHarness::new();
+    h.handle.replace_conversation(vec![
+        ConversationItem::user("what time is it"),
+        f3_server_tool_use("srvtoolu_f3_q5b"),
+        f3_client_call("toolu_f3_q5b"),
+        ConversationItem::user("also list files"),
+        ConversationItem::tool_result("toolu_f3_q5b", "12:00"),
+    ]);
+
+    f3_assert_history_keeps(&h.handle.get_conversation().await, "srvtoolu_f3_q5b");
+    let request = h
+        .handle
+        .build_request(vec![], None, false, None, "c".into(), "r".into())
+        .await
+        .unwrap();
+    // build_request must not have rewritten the text-then-result item order.
+    let tail_kinds: Vec<&'static str> = request
+        .items
+        .iter()
+        .map(|item| match item {
+            ConversationItem::User(_) => "user",
+            ConversationItem::ToolResult(_) => "tool_result",
+            ConversationItem::Discovery { .. } => "discovery",
+            ConversationItem::Assistant(_) => "assistant",
+            _ => "other",
+        })
+        .collect();
+    assert!(
+        tail_kinds.windows(2).any(|w| w == ["user", "tool_result"]),
+        "q5b fixture is text then tool_result in the request items: {tail_kinds:?}"
+    );
+
+    let wire = f3_selected_wire(&request);
+    assert!(
+        f3_wire_server_tool_use_ids(&wire).is_empty(),
+        "q5b mixed [text, tool_result] is a 400; the pending server_tool_use is dropped: {wire:?}"
+    );
+    assert!(
+        f3_user_tool_results_precede_text(&wire),
+        "after the drop, tool_result blocks must precede text in the user message (server-tools.md:483-492): {wire:?}"
+    );
+    assert!(
+        f3_wire_has_text(&wire, "also list files"),
+        "the user text still rides: {wire:?}"
+    );
+}
