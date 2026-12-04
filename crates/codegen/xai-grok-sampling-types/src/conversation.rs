@@ -3472,11 +3472,37 @@ pub fn dedup_duplicate_tool_results(conversation: &mut Vec<ConversationItem>) ->
     dedup_in_run_keep_last(conversation) + dedup_out_of_run_keep_first(conversation)
 }
 
+/// Whether `tool_call_id` already has a result for its latest declaring
+/// assistant call (or anywhere, when no assistant declares it).
+/// The push site uses this to keep the first result for a call.
+///
+/// Scope is per declaration (apex add34): a later assistant that declares the
+/// same id again is a new call, and its result is accepted. Providers are not
+/// expected to reuse ids, but none of them documents conversation-wide
+/// uniqueness. The cost of this scope: if a late result for the *old* call
+/// arrives after the id was re-declared and before the new call is answered,
+/// it is attributed to the new call (pinned by the c24 actor test).
+pub fn tool_call_has_result(conversation: &[ConversationItem], tool_call_id: &str) -> bool {
+    for item in conversation.iter().rev() {
+        match item {
+            ConversationItem::ToolResult(tr) if tr.tool_call_id == tool_call_id => return true,
+            ConversationItem::Assistant(a)
+                if a.tool_calls.iter().any(|tc| tc.id.as_ref() == tool_call_id) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Keep-first for results outside their declaring assistant's run.
 /// An assistant that declares an id again starts a new call, so only results
-/// after the latest declaration count as "already answered". Residual: a late
-/// result for the old call that lands after the re-declaration and before the
-/// new call is answered is kept as the new call's answer.
+/// after the latest declaration count as "already answered". Same per-declaration
+/// scope and the same residual as [`tool_call_has_result`]: a late result for
+/// the old call that lands after the re-declaration is kept as the new call's
+/// answer. Providers are not expected to reuse ids.
 fn dedup_out_of_run_keep_first(conversation: &mut Vec<ConversationItem>) -> usize {
     use std::collections::HashSet;
     let mut answered: HashSet<String> = HashSet::new();
