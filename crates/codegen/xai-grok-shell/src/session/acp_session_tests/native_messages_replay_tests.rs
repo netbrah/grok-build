@@ -19168,6 +19168,8 @@ async fn u6b_l15m_configure_inactive_v1(shell: &mut K0Shell, server: &MockInfere
 }
 
 async fn u6b_l15m_inactive_guard() -> Value {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.scope((), async {
     let server = MockInferenceServer::start().await.expect("H6_L15M_INACTIVE_GUARD_SERVER");
     let mut shell = K0Shell::new(&server, false).await;
     let _memory_directory = u6b_l15m_configure_inactive_v1(&mut shell, &server).await;
@@ -19203,6 +19205,7 @@ async fn u6b_l15m_inactive_guard() -> Value {
     json!({"constructed":false,"kind":"L15M_INACTIVE_V1_EXISTING_REMINDER_GUARD",
         "production_selector":"Selected","explicit_turn":"Inactive","existing_memory_item":true,"fresh_system_head_upserted":true,
         "http_count":server.messages_request_count(),"embedding_configured":false})
+    }).await
 }
 
 #[tokio::test(flavor = "current_thread")]

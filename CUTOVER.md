@@ -22,6 +22,7 @@ At the cutover, remove the `ROW_SELECTOR_OPT_IN` wrapper and the directive comme
 | `session::acp_session::native_messages_replay_tests::h6_u6_row_selector_selects_from_declared_tools` | |
 | `session::acp_session::sampler_turn::tests::native_history_bridge_r11_uses_neutral_group_projection` | |
 | `session::acp_session::side_call::tests::kp_port_b_s1_side_calls_stay_inactive_over_discovery_history` | |
+| `session::acp_session::native_messages_replay_tests::messages_pending_holds_harness_user_content`, u6 arm `L15m-inactive-guard-system-head` (`u6b_l15m_inactive_guard`, assertion `H6_L15M_PRODUCTION_SELECTOR_ON`) | |
 
 These go together at the cutover:
 
