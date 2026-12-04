@@ -14994,6 +14994,8 @@ pub(crate) async fn k3q_pre_loss_compaction_and_backing() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn native_history_ordered_checkpoint_emits_each_block_once() {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.scope((), async {
     tokio::task::LocalSet::new().run_until(async {
     let server = MockInferenceServer::start().await.unwrap();
     server.enqueue_response("/v1/messages", native_history_script(native_history_frames()));
@@ -15019,10 +15021,13 @@ async fn native_history_ordered_checkpoint_emits_each_block_once() {
         "ordered fidelity keeps the production selector that K5 switched on"
     );
     }).await;
+    }).await
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn native_history_actual_outgoing_bytes_require_plan() {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.scope((), async {
     use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
     assert_eq!(
         super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
@@ -15040,10 +15045,13 @@ async fn native_history_actual_outgoing_bytes_require_plan() {
         super::switch_projection::native_history_inactive_adapter(&selected, None).is_err(),
         "Selected outgoing bytes without a plan are refused"
     );
+    }).await
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn native_history_pending_input_and_compaction_respect_lifecycle() {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.scope((), async {
     use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
     assert_eq!(
         super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
@@ -15052,10 +15060,13 @@ async fn native_history_pending_input_and_compaction_respect_lifecycle() {
     tokio::task::LocalSet::new()
         .run_until(k3q_pre_loss_compaction_and_backing())
         .await;
+    }).await
 }
 
 #[test]
 fn native_history_paused_a_binding_and_fresh_b_policy() {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {
     use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
     super::length_salvage_tests::block_on_session(|| {
         super::length_salvage_tests::current_thread_local(async {
@@ -15151,6 +15162,7 @@ fn native_history_paused_a_binding_and_fresh_b_policy() {
             );
         });
     });
+    })
 }
 
 async fn auxiliary_neutral_f_body() {
@@ -15440,6 +15452,8 @@ fn primary_rows_send_without_native_history_refusal() {
 
 #[test]
 fn messages_admitted_first_turn_sends_search_declaration() {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {
     use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
     assert_eq!(
         super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
@@ -15562,10 +15576,13 @@ fn messages_admitted_first_turn_sends_search_declaration() {
             }
         });
     });
+    })
 }
 
 #[test]
 fn responses_admitted_first_turn_declares_deferred_mcp() {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {
     use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
     assert_eq!(
         super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
@@ -15697,6 +15714,7 @@ fn responses_admitted_first_turn_declares_deferred_mcp() {
                 .store(false, std::sync::atomic::Ordering::SeqCst);
         });
     });
+    })
 }
 
 fn messages_discovery_pair_sse(text: &str) -> ScriptedResponse {
@@ -15731,6 +15749,8 @@ fn messages_discovery_pair_sse(text: &str) -> ScriptedResponse {
 
 #[test]
 fn messages_discovery_history_sends_without_stale_history() {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {
     use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
     assert_eq!(
         super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
@@ -15903,6 +15923,7 @@ fn messages_discovery_history_sends_without_stale_history() {
             );
         });
     });
+    })
 }
 
 fn body_has_raw_server_tool_use(body: &str) -> bool {
@@ -16095,6 +16116,8 @@ async fn run_native_history_prompt(
 
 #[test]
 fn stale_history_race_rebuilds_from_actor_memory() {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {
     use super::switch_projection::{NativeHistoryBeforeFinalize, NATIVE_HISTORY_BEFORE_FINALIZE};
     super::length_salvage_tests::block_on_session(|| {
         super::length_salvage_tests::current_thread_local(async {
@@ -16141,6 +16164,7 @@ fn stale_history_race_rebuilds_from_actor_memory() {
             );
         });
     });
+    })
 }
 
 #[test]
@@ -16207,6 +16231,8 @@ fn stale_history_durable_reloads_disk_before_rebuild() {
 
 #[test]
 fn local_tool_search_guard_refuses_orphan_before_send() {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {
     use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
     assert_ne!(NativeUnavailable::StaleHistoryRace, NativeUnavailable::StaleHistory);
     assert_ne!(
@@ -16300,6 +16326,7 @@ fn local_tool_search_guard_refuses_orphan_before_send() {
             );
         });
     });
+    })
 }
 
 fn sampler_row(model: &str, server: &MockInferenceServer) -> xai_grok_sampler::SamplerConfig {
@@ -16323,6 +16350,8 @@ fn install_messages_row(actor: &SessionActor, model: &str, server: &MockInferenc
 
 #[test]
 fn selected_row_uses_tools_for_checkpoint_switch_and_undeclared_handoff() {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {
     use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
     use xai_grok_sampling_types::{ToolCallFunction, ToolCallResponse};
     super::length_salvage_tests::block_on_session(|| {
@@ -16442,6 +16471,7 @@ fn selected_row_uses_tools_for_checkpoint_switch_and_undeclared_handoff() {
             );
         });
     });
+    })
 }
 
 #[test]

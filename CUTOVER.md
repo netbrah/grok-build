@@ -22,6 +22,16 @@ At the cutover, remove the `ROW_SELECTOR_OPT_IN` wrapper and the directive comme
 | `session::acp_session::native_messages_replay_tests::h6_u6_row_selector_selects_from_declared_tools` | |
 | `session::acp_session::sampler_turn::tests::native_history_bridge_r11_uses_neutral_group_projection` | |
 | `session::acp_session::side_call::tests::kp_port_b_s1_side_calls_stay_inactive_over_discovery_history` | |
+| `session::acp_session::native_history_policy_tests::native_history_ordered_checkpoint_emits_each_block_once` | |
+| `session::acp_session::native_history_policy_tests::native_history_actual_outgoing_bytes_require_plan` | |
+| `session::acp_session::native_history_policy_tests::native_history_pending_input_and_compaction_respect_lifecycle` | |
+| `session::acp_session::native_history_policy_tests::native_history_paused_a_binding_and_fresh_b_policy` | |
+| `session::acp_session::native_history_policy_tests::messages_admitted_first_turn_sends_search_declaration` | |
+| `session::acp_session::native_history_policy_tests::messages_discovery_history_sends_without_stale_history` | |
+| `session::acp_session::native_history_policy_tests::local_tool_search_guard_refuses_orphan_before_send` | |
+| `session::acp_session::native_history_policy_tests::selected_row_uses_tools_for_checkpoint_switch_and_undeclared_handoff` | |
+| `session::acp_session::native_history_policy_tests::stale_history_race_rebuilds_from_actor_memory` | |
+| `session::acp_session::native_history_policy_tests::responses_admitted_first_turn_declares_deferred_mcp` | |
 | `session::acp_session::native_messages_replay_tests::messages_pending_holds_harness_user_content`, u6 arm `L15m-inactive-guard-system-head` (`u6b_l15m_inactive_guard`, assertion `H6_L15M_PRODUCTION_SELECTOR_ON`) | |
 
 These go together at the cutover:
