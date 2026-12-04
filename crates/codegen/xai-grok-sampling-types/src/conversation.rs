@@ -3436,6 +3436,101 @@ pub fn has_dangling_tool_calls(conversation: &[ConversationItem]) -> bool {
     false
 }
 
+/// Indices of every `server_tool_use` discovery item that would reach the
+/// Messages wire as a LONE half: no `tool_search_tool_result` answers its id, and
+/// the user turn that follows its assistant turn is not made of tool_results only.
+///
+/// Wire basis (ant-harness probes, harness-lab
+/// `swarm/kp-port-b/HANDOFF-ant-harness-r2.md` @49fa775a):
+/// - q4 (400): `[.., server_tool_use]` (no result) then plain user text, both
+///   hand-built and after a real `max_tokens` cut whose content was exactly
+///   `[server_tool_use input {}]`.
+/// - q1 (200): the same pending block next to a client `tool_use`, then a user
+///   turn holding ONLY the client `tool_result` — kept here.
+///
+/// "The following user turn" is the run of user-side items (`ToolResult`,
+/// `User`, `System`) after the block's assistant turn (`Assistant`, `Reasoning`,
+/// `Discovery`, `BackendToolCall`), because the Messages encoder merges that run
+/// into ONE user message (R1 same-role merge). The run is not tool_result-only
+/// when it holds a `User`/`System` item, when it is empty (the history ends on
+/// the assistant turn, so the encoder closes it with a `[Continue]` user
+/// sentinel, `messages::repair_trailing_assistant`), or when it reaches the end
+/// and `user_text_follows` says the caller is about to append user text.
+pub fn lone_server_tool_use_indices(
+    conversation: &[ConversationItem],
+    user_text_follows: bool,
+) -> Vec<usize> {
+    use tool_search::ToolSearchKind;
+
+    let is_assistant_side = |item: &ConversationItem| {
+        matches!(
+            item,
+            ConversationItem::Assistant(_)
+                | ConversationItem::Reasoning(_)
+                | ConversationItem::Discovery { .. }
+                | ConversationItem::BackendToolCall(_)
+        )
+    };
+    let answered: std::collections::HashSet<&str> = conversation
+        .iter()
+        .filter_map(ConversationItem::discovery)
+        .filter(|item| item.kind() == ToolSearchKind::ToolSearchToolResult)
+        .filter_map(tool_search::ToolSearchItem::call_id)
+        .collect();
+
+    let mut lone = Vec::new();
+    for (index, item) in conversation.iter().enumerate() {
+        let Some(discovery) = item.discovery() else {
+            continue;
+        };
+        if discovery.kind() != ToolSearchKind::ServerToolUse
+            || discovery.call_id().is_some_and(|id| answered.contains(id))
+        {
+            continue;
+        }
+        let run_start = index
+            + 1
+            + conversation[index + 1..]
+                .iter()
+                .take_while(|next| is_assistant_side(next))
+                .count();
+        let run = conversation[run_start..]
+            .iter()
+            .take_while(|next| !is_assistant_side(next));
+        let mut run_len = 0;
+        let mut run_has_text = false;
+        for next in run {
+            run_len += 1;
+            run_has_text |= !matches!(next, ConversationItem::ToolResult(_));
+        }
+        let reaches_end = run_start + run_len == conversation.len();
+        if run_has_text || run_len == 0 || (reaches_end && user_text_follows) {
+            lone.push(index);
+        }
+    }
+    lone
+}
+
+/// Drop every lone `server_tool_use` ([`lone_server_tool_use_indices`]).
+///
+/// A-26 (never drop a discovery item) protects the loaded tool set, which lives
+/// in the RESULT half. A `server_tool_use` nothing answered loaded nothing, and
+/// sending it ahead of user text is the proven q4 400 that wedges the session,
+/// so this discard is the deliberate exception: the Selected Messages encoder
+/// (messages.rs) for guard finding F3 (W01). It is not run on stored history.
+/// Answered pairs and the q1 pending shape are never touched. Returns the
+/// number of items removed.
+pub fn drop_lone_server_tool_uses(
+    conversation: &mut Vec<ConversationItem>,
+    user_text_follows: bool,
+) -> usize {
+    let lone = lone_server_tool_use_indices(conversation, user_text_follows);
+    for &index in lone.iter().rev() {
+        conversation.remove(index);
+    }
+    lone.len()
+}
+
 pub fn synthetic_dangling_result_text(name: &str, reason: DanglingToolCallReason) -> String {
     // Exhaustive match (no `_ =>` guard) so adding a new variant is a compile-time error at every call site that renders these messages
     match reason {
