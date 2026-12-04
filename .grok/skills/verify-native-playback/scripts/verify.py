@@ -59,6 +59,8 @@ def trace_verdict(trace, mode="constInactive", cut="demote", checker=None, timeo
     command = [sys.executable, "-B", str(checker), "-", mode, cut, "--python"]
     if not isinstance(trace, dict) or not isinstance(trace.get("steps"), list):
         return result(INCONCLUSIVE, "trace must be an object with a steps array")
+    if trace.get("verdict") == "UNKNOWN":
+        return result("UNKNOWN", trace["reason"])
     try:
         invariants = check_invariants(trace)
     except (KeyError, TypeError, AttributeError) as error:

@@ -204,6 +204,16 @@ def session_observation(case, run):
 
 
 def adapt_case(case, run, outer):
+    verdict_path = case / "verdict.json"
+    status = read_json(verdict_path).get("status") if verdict_path.is_file() else None
+    history_path = case / "session/chat_history.jsonl"
+    if status == "SKIP" or not history_path.is_file():
+        has_files = any(path.is_file() for path in (case / "session").rglob("*"))
+        reason = "chat_history.jsonl is missing" if has_files else "no session evidence"
+        if status == "SKIP":
+            reason = "case SKIP, " + ("session evidence not checked" if history_path.is_file() else reason)
+        return {"schema_version": 1, "id": case.name, "kind": "captured", "steps": [],
+                "verdict": UNKNOWN, "reason": reason}
     history, actions = session_observation(case, run)
     native, blobs, states = native_snapshot(case, run)
     config_path = case / "effective-config.toml"

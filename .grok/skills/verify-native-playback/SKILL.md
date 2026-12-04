@@ -68,7 +68,9 @@ Read [the trace check](features/trace-conformance.md) for the model scope and sy
 python3 -B "$SKILL/scripts/verify.py" --checks C4-trace --evidence-run "$RUN"
 ```
 
-This branch reads saved artifacts and prints JSON. It creates no run or budget reservation and makes no provider calls. Unknown observations remain UNKNOWN. VERIFIED means that the model accepts the observed projection and its observed invariants hold. It does not close the full formal C4 check or Selected-mode lifecycle coverage.
+This branch reads saved artifacts and prints JSON. It creates no run or budget reservation and makes no provider calls. Unknown observations remain UNKNOWN. Skipped sessions and sessions without history return per-session UNKNOWN with a reason; other sessions are still checked. A checked failure makes C4-trace NOT VERIFIED. Otherwise, any UNKNOWN or incomplete check makes it INCONCLUSIVE. VERIFIED requires every session to pass. The break proof reports unavailable captured mutation evidence as UNKNOWN instead of aborting.
+
+VERIFIED means that the model accepts the observed projection and its observed invariants hold. It does not close the full formal C4 check or Selected-mode lifecycle coverage.
 
 ## Evidence
 

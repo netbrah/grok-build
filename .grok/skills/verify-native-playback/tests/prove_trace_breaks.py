@@ -11,6 +11,11 @@ from test_trace import synthetic, v
 from trace_adapter import adapt_run, value_hash
 
 
+def duplicate_result(trace):
+    ids = next(row["ids"] for row in reversed(trace["observations"]["results"]) if row["ids"])
+    ids.append(ids[0])
+
+
 def scenarios(captured):
     cancel = synthetic("synthetic-Cancel")
     cancel["observations"]["states"] = [{"action": "Cancel", "grp": "abandoned", "term": "cancelled", "waiting": []}]
@@ -32,7 +37,7 @@ def scenarios(captured):
         ("early marker clear", clear, lambda t: t["observations"]["actions"][1].update(pending=False)),
         ("wrong switch target", target, lambda t: t["observations"]["actions"][2].update(target="target-1")),
         ("dropped signature", signed, lambda t: t["observations"]["protected"][0].update(actual=None)),
-        ("duplicate tool result", captured, lambda t: t["observations"]["results"][-1]["ids"].append(t["observations"]["results"][-1]["ids"][0])),
+        ("duplicate tool result", captured, duplicate_result),
         ("missing native blob", captured, lambda t: t["observations"]["blobs"][0].update(present=False)),
     ]
 
@@ -45,9 +50,21 @@ def main():
     for run in args.run:
         bundle = adapt_run(run)
         full_baseline = v.trace_check(run)
-        captured = next(t for t in bundle["traces"] if t["id"] == "k5s6-native-opus-2turn-v2")
+        session = next((t for t in bundle["traces"] if t["id"] == "k5s6-native-opus-2turn-v2"), None)
+        captured = session if session and session.get("verdict") != "UNKNOWN" else None
         results = []
         for name, trace, change in scenarios(captured):
+            reason = None
+            if trace is None:
+                reason = session["reason"] if session else "captured session is not in the roster"
+            elif name == "duplicate tool result" and not any(row["ids"] for row in trace["observations"]["results"]):
+                reason = "no captured tool result IDs"
+            elif name == "missing native blob" and not trace["observations"]["blobs"]:
+                reason = "no captured native blob references"
+            if reason:
+                results.append({"break": name, "kind": "captured", "baseline": "UNKNOWN",
+                                "broken": "UNKNOWN", "restored": "UNKNOWN", "reason": reason})
+                continue
             original = copy.deepcopy(trace)
             broken = copy.deepcopy(trace)
             mode = "constInactive" if trace["kind"] == "captured" else "perRow"
