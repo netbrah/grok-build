@@ -1,0 +1,2 @@
+{"n": 1, "status": 200, "ts": "2026-12-04T01:57:46Z", "headers": {"Content-Type": "application/json"}}
+{"frame_index": 0, "frame": "{\"wiretap_prewarm\": true, \"note\": \"answered locally by the wiretap: the harness transport prewarm probes the origin root and is not a model call\"}"}

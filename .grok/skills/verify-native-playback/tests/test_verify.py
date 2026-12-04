@@ -2,6 +2,7 @@
 import importlib.util
 import json
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import unittest
@@ -95,6 +96,73 @@ class Verification(unittest.TestCase):
         self.assertEqual(self.regression(["PASS"] * 9)["verdict"], v.VERIFIED)
         self.assertEqual(self.regression(["PASS"] * 9, runner_exit=1)["verdict"], v.NOT_VERIFIED)
         self.assertEqual(self.regression(["PASS"] * 9, code=1)["verdict"], v.NOT_VERIFIED)
+
+    def retry_regression(self):
+        self.regression(["PASS"] * 9)
+        fixture = SKILL / "tests/fixtures/pr36-qwen-retry"
+        shutil.copytree(fixture / "k5s6-smoke-qwen", self.root / "k5s6-smoke-qwen", dirs_exist_ok=True)
+        report = json.loads((self.root / "report.json").read_text())
+        row = json.loads((fixture / "report.json").read_text())["rows"][0]
+        report["rows"] = [row if item["id"] == row["id"] else item for item in report["rows"]]
+        self.write("report.json", report)
+        return v.regression_verdict(self.root, [name.upper() for name in v.ROSTER], 0)
+
+    def test_retry_pass_uses_final_attempt_and_reports_http_status_counts(self):
+        outcome = self.retry_regression()
+        self.assertEqual(outcome["verdict"], v.VERIFIED)
+        self.assertEqual(outcome["rows"]["K5S6-SMOKE-QWEN"], "PASS")
+        self.assertEqual(outcome["retried_cases"], ["K5S6-SMOKE-QWEN"])
+        case = outcome["cases"]["K5S6-SMOKE-QWEN"]
+        self.assertEqual(case["attempt_count"], 2)
+        self.assertEqual(case["final_attempt"], 2)
+        self.assertEqual([{key: attempt[key] for key in ("attempt", "status", "outcome", "http_status_counts")}
+                          for attempt in case["attempts"]], [
+            {"attempt": 1, "status": "FAIL", "outcome": "FAIL", "http_status_counts": {"200": 1, "503": 14}},
+            {"attempt": 2, "status": "PASS", "outcome": "PASS", "http_status_counts": {"200": 2, "503": 12}},
+        ])
+
+    def test_final_attempt_disagreement_with_report_still_fails(self):
+        self.retry_regression()
+        for final_status, report_status in (("FAIL", "PASS"), ("PASS", "FAIL")):
+            with self.subTest(final_status=final_status, report_status=report_status):
+                self.write("k5s6-smoke-qwen/attempt-2/verdict.json", {"case_id": "K5S6-SMOKE-QWEN", "status": final_status})
+                report = json.loads((self.root / "report.json").read_text())
+                next(row for row in report["rows"] if row["id"] == "K5S6-SMOKE-QWEN")["status"] = report_status
+                self.write("report.json", report)
+                outcome = v.regression_verdict(self.root, [name.upper() for name in v.ROSTER], 0)
+                self.assertEqual(outcome["verdict"], v.NOT_VERIFIED)
+                self.assertFalse(outcome["checks"]["final_attempts_match_report"])
+
+    def test_highest_attempt_is_numeric_not_lexicographic(self):
+        self.retry_regression()
+        for number in range(2, 11):
+            self.write(f"k5s6-smoke-qwen/attempt-{number}/verdict.json",
+                       {"case_id": "K5S6-SMOKE-QWEN", "status": "PASS" if number == 10 else "FAIL"})
+        outcome = v.regression_verdict(self.root, [name.upper() for name in v.ROSTER], 0)
+        self.assertEqual(outcome["verdict"], v.VERIFIED)
+        self.assertEqual(outcome["cases"]["K5S6-SMOKE-QWEN"]["final_attempt"], 10)
+        self.assertEqual(outcome["cases"]["K5S6-SMOKE-QWEN"]["attempt_count"], 10)
+
+    def test_missing_final_attempt_verdict_does_not_fall_back(self):
+        self.regression(["PASS"] * 9)
+        (self.root / "k5s6-smoke-qwen/attempt-2").mkdir()
+        outcome = v.regression_verdict(self.root, [name.upper() for name in v.ROSTER], 0)
+        self.assertEqual(outcome["verdict"], v.NOT_VERIFIED)
+
+    def test_retry_native_predicates_use_only_final_attempt_evidence(self):
+        self.regression(["PASS"] * 9)
+        self.write("k5s6-native-sol-2turn/attempt-2/verdict.json", {"case_id": "K5S6-NATIVE-SOL-2TURN", "status": "PASS"})
+        self.responses_wire(name="k5s6-native-sol-2turn/attempt-2", tools=[{"type": "tool_search", "execution": "client"}])
+        outcome = v.regression_verdict(self.root, [name.upper() for name in v.ROSTER], 0)
+        self.assertEqual(outcome["verdict"], v.NOT_VERIFIED)
+        self.assertFalse(outcome["checks"]["parsed_native_deferral"])
+        self.assertEqual(outcome["native_cases"]["K5S6-NATIVE-SOL-2TURN"]["reason"], "vacuous upstream predicate")
+
+    def test_single_attempt_cases_have_no_retries(self):
+        outcome = self.regression(["PASS"] * 9)
+        self.assertEqual(outcome["verdict"], v.VERIFIED)
+        self.assertEqual(outcome["retried_cases"], [])
+        self.assertEqual({case["attempt_count"] for case in outcome["cases"].values()}, {1})
 
     def test_skip_with_runner_exit_zero_fails(self):
         self.assertEqual(self.regression(["PASS"] * 8 + ["SKIP"])["verdict"], v.NOT_VERIFIED)

@@ -324,6 +324,30 @@ def responses_observation(case_dir, intended_row):
             "client_search_pairs": pairs}
 
 
+def regression_attempts(case_dir):
+    directories = [(1, case_dir)] if case_dir.is_dir() else []
+    for path in case_dir.glob("attempt-*"):
+        match = re.fullmatch(r"attempt-([0-9]+)", path.name)
+        if match and int(match[1]) >= 2 and path.is_dir():
+            directories.append((int(match[1]), path))
+    attempts = []
+    for number, path in sorted(directories):
+        verdict_file = path / "verdict.json"
+        verdict = read_json(verdict_file) if verdict_file.is_file() else {}
+        counts = {}
+        for response in sorted((path / "wire").glob("resp-*.jsonl")):
+            with response.open() as stream:
+                header = json.loads(stream.readline())
+            status = header.get("status")
+            if type(status) is int:
+                key = str(status)
+                counts[key] = counts.get(key, 0) + 1
+        attempts.append({"attempt": number, "status": verdict.get("status"), "outcome": verdict.get("outcome"),
+                         "http_status_counts": counts, "verdict_file": str(verdict_file)})
+    return {"attempt_count": len(attempts), "final_attempt": attempts[-1]["attempt"] if attempts else None,
+            "attempts": attempts}
+
+
 def regression_verdict(directory, expected, runner_exit):
     directory = Path(directory)
     if not (directory / "report.json").is_file() or not (directory / "run-verdict.json").is_file():
@@ -331,8 +355,10 @@ def regression_verdict(directory, expected, runner_exit):
     rows = read_json(directory / "report.json").get("rows", [])
     run_verdict = read_json(directory / "run-verdict.json")
     statuses = {row["id"]: row.get("status") for row in rows}
-    files = [directory / name.lower() / "verdict.json" for name in expected]
-    observations = {name.upper(): responses_observation(directory / name, model) for name, model in RESPONSES_CASES.items()}
+    cases = {name: regression_attempts(directory / name.lower()) for name in expected}
+    files = {name: Path(case["attempts"][-1]["verdict_file"]) if case["attempts"] else directory / name.lower() / "verdict.json"
+             for name, case in cases.items()}
+    observations = {name.upper(): responses_observation(files[name.upper()].parent, model) for name, model in RESPONSES_CASES.items()}
     native_cases = {}
     for name, observation in observations.items():
         client_pair = observation["client_search_declared"] and bool(observation["client_search_pairs"])
@@ -345,7 +371,8 @@ def regression_verdict(directory, expected, runner_exit):
     checks = {
         "exact_roster": [row.get("id") for row in rows] == sorted(expected),
         "all_nine_PASS": len(rows) == 9 and all(status == "PASS" for status in statuses.values()),
-        "per_case_verdicts_PASS": all(path.is_file() and read_json(path).get("case_id") == name and read_json(path).get("status") == "PASS" for name, path in zip(expected, files)),
+        "per_case_verdicts_PASS": all(path.is_file() and read_json(path).get("case_id") == name and read_json(path).get("status") == "PASS" for name, path in files.items()),
+        "final_attempts_match_report": all(case["attempts"] and case["attempts"][-1]["status"] == statuses.get(name) for name, case in cases.items()),
         "run_verdict_exit_zero": run_verdict.get("exit_code") == 0 and run_verdict.get("status") == "PASS",
         "run_verdict_counts": run_verdict.get("rows_total") == 9 and run_verdict.get("rows_pass") == 9,
         "runner_exit_zero": runner_exit == 0,
@@ -357,8 +384,8 @@ def regression_verdict(directory, expected, runner_exit):
     if not verified and any(case["reason"] == "vacuous upstream predicate" for case in native_cases.values()):
         reason = "vacuous upstream predicate"
     return result(VERIFIED if verified else NOT_VERIFIED, reason,
-                  checks=checks, rows=statuses, native_cases=native_cases, runner_exit_code=runner_exit, run_verdict=run_verdict,
-                  evidence=str(directory))
+                  checks=checks, rows=statuses, cases=cases, retried_cases=[name for name, case in cases.items() if case["attempt_count"] > 1],
+                  native_cases=native_cases, runner_exit_code=runner_exit, run_verdict=run_verdict, evidence=str(directory))
 
 
 def bind_case(case, cwd):
