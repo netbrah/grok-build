@@ -559,28 +559,25 @@ thread_local! {
 #[cfg(test)]
 tokio::task_local! {
     pub(crate) static HISTORY_S3_TEST_REQUIREMENT: NativeHistoryRequirement;
+    /// Opt a test into the per-row selector. Production is pinned Inactive
+    /// until the cutover, so Selected is something a test asks for.
+    pub(crate) static ROW_SELECTOR_OPT_IN: ();
     pub(crate) static HISTORY_S3_TEST_DOMAIN: xai_grok_sampling_types::conversation::native_search_history::NativeReplayDomain;
     pub(crate) static NATIVE_HISTORY_BEFORE_FINALIZE: std::rc::Rc<
         std::cell::RefCell<Option<NativeHistoryBeforeFinalize>>,
     >;
 }
 
-/// Row decision for native history. `Selected` only for Messages with the
-/// catalog search flag and a non-empty declared tool surface. Every other
-/// row is `Inactive`. The xAI capability field is not on the row, so this
-/// cutover does not consult a base URL. `HISTORY_S3_TEST_REQUIREMENT`, when
-/// set, still wins.
-pub(crate) fn select_native_history(
+/// Per-row eligibility (r2, `switch_projection.rs:227-246@5b1fcd2d`):
+/// `Selected` only for Messages with the catalog search flag and a non-empty
+/// declared tool surface; every other row is `Inactive`. The xAI capability
+/// field is not on the row, so this does not consult a base URL. Do not key
+/// this decision off the model name.
+pub(crate) fn row_native_history_eligible(
     backend: xai_grok_sampling_types::ApiBackend,
     supports_search_tool: bool,
     has_searchable_tools: bool,
 ) -> NativeHistoryRequirement {
-    #[cfg(test)]
-    if let Ok(requirement) = HISTORY_S3_TEST_REQUIREMENT.try_with(|requirement| *requirement) {
-        return requirement;
-    }
-    // The xAI capability field is not on the row. Review finding design-1 says
-    // a base-URL check is not that field. Do not key this decision off the model name.
     if backend == xai_grok_sampling_types::ApiBackend::Messages
         && supports_search_tool
         && has_searchable_tools
@@ -591,10 +588,55 @@ pub(crate) fn select_native_history(
     }
 }
 
+/// True only inside a test that opted into the per-row selector.
+fn row_selector_opted_in() -> bool {
+    #[cfg(test)]
+    {
+        ROW_SELECTOR_OPT_IN.try_with(|_| ()).is_ok()
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+/// Production native-history decision. Pinned to `Inactive` on every row
+/// until the cutover (harness-lead ruling 2 on #36: production must resolve
+/// Inactive and match base behaviour). The per-row predicate is wired but
+/// only answers when a test opts in with `ROW_SELECTOR_OPT_IN`;
+/// `HISTORY_S3_TEST_REQUIREMENT`, when set, still wins.
+pub(crate) fn select_native_history(
+    backend: xai_grok_sampling_types::ApiBackend,
+    supports_search_tool: bool,
+    has_searchable_tools: bool,
+) -> NativeHistoryRequirement {
+    #[cfg(test)]
+    if let Ok(requirement) = HISTORY_S3_TEST_REQUIREMENT.try_with(|requirement| *requirement) {
+        return requirement;
+    }
+    if row_selector_opted_in() {
+        return row_native_history_eligible(backend, supports_search_tool, has_searchable_tools);
+    }
+    let _ = (backend, supports_search_tool, has_searchable_tools);
+    NativeHistoryRequirement::Inactive
+}
+
 impl SessionActor {
     pub(super) async fn current_row_native_history(
         &self,
     ) -> NativeHistoryRequirement {
+        // Production is pinned Inactive (harness-lead ruling 2 on #36), so it
+        // does not read the row or the bridge here: no await is added on the
+        // parent-message, interjection, tool-call, compaction or setup paths
+        // that base ran without one. A test override still answers, and a test
+        // that opts into the row selector reads the row below.
+        if !row_selector_opted_in() {
+            return select_native_history(
+                xai_grok_sampling_types::ApiBackend::ChatCompletions,
+                false,
+                false,
+            );
+        }
         let Some(config) = self.chat_state_handle.get_sampling_config().await else {
             return NativeHistoryRequirement::Inactive;
         };
