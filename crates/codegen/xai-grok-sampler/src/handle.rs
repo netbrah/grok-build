@@ -320,6 +320,7 @@ mod tests {
             stop_sequences: Some(vec!["u2-stop".into()]),
             disable_parallel_tool_use: Some(true),
             tool_cache_breakpoint: Some(ToolCacheBreakpoint::Last),
+            tool_search_variants: None,
             server_tools: Some(vec!["web_search_20250305".into()]),
             mcp_servers: Some(vec![xai_grok_sampling_types::messages::McpServerDecl {
                 name: "u2-server".into(),

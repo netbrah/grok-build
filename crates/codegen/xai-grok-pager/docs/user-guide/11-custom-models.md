@@ -261,6 +261,18 @@ extra_headers = { "x-api-key" = "sk-ant-...", "anthropic-version" = "2023-06-01"
 
 The `messages` backend uses the Anthropic Messages protocol. Anthropic authenticates with an `x-api-key` header rather than `Authorization: Bearer`, so pass your key through `extra_headers`, which Grok sends verbatim.
 
+For an endpoint that supports native tool search, enable `supports_search_tool` on its model row. `tool_search_variants` selects the provider search declarations when native search is admitted:
+
+```toml
+[model.claude-opus]
+supports_search_tool = true
+tool_search_variants = ["regex"]
+```
+
+Omitting `tool_search_variants` defaults to `["bm25"]`. The supported selections are `["bm25"]`, `["regex"]`, `["bm25", "regex"]`, and `["regex", "bm25"]`; declarations follow the listed order. Empty lists, unknown values, and duplicates fail config loading with the model row named in the error. Regex supports direct tool-name patterns such as `^fleet__monitor_alert_lookup$` or a distinctive name fragment.
+
+The field is also supported in baked catalogue rows. It has no effect on Responses, Gemini, or Messages requests without admitted native search. Changing it does not remove replay support for either variant in existing history. An explicit list replaces native search members selected by `server_tools`, while leaving other server tools intact. Without this field, explicitly configured server-tool order retains its existing behavior.
+
 ### Google (Gemini)
 
 Use Gemini models directly via the native `generateContent` API:

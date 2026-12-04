@@ -1887,7 +1887,15 @@ fn is_native_tool_search(tc: &acp::ToolCall) -> bool {
 
 fn integration_search_block(tc: &acp::ToolCall) -> RenderBlock {
     let success = !matches!(tc.status, acp::ToolCallStatus::Failed);
-    let query = extract_raw_field(tc, "query").unwrap_or_default();
+    let query = extract_raw_field(tc, "query")
+        .or_else(|| {
+            if is_native_tool_search(tc) {
+                extract_raw_field(tc, "pattern")
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default();
     let mut block = IntegrationSearchToolCallBlock::new(query);
     block.limit = tc
         .raw_input
