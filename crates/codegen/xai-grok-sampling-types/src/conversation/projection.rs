@@ -896,19 +896,20 @@ pub(super) fn discovery_tier(
     {
         return DiscoveryTier::Refuse;
     }
-    if target.backend == ApiBackend::Messages
+    // r2's Messages Keep route (4771c9f1) exempts an admitted, completed
+    // MessagesServer group from the boundary demote only. It still has to pass
+    // the source, owner-model and receipt-shape checks below (k1).
+    let messages_keep_route = target.backend == ApiBackend::Messages
         && target.admission.admitted()
         && qualification.shape.family == NativeReplayFamily::MessagesServer
-        && qualification.shape.completed
-    {
-        return DiscoveryTier::Keep;
-    }
-    if matches!(
-        target.backend,
-        ApiBackend::ChatCompletions | ApiBackend::GenerateContent
-    ) || !target.admission.admitted()
-        || (target.backend == ApiBackend::Responses && target.boundary == Boundary::Vertex)
-        || (target.backend == ApiBackend::Messages && target.boundary != Boundary::Vertex)
+        && qualification.shape.completed;
+    if !messages_keep_route
+        && (matches!(
+            target.backend,
+            ApiBackend::ChatCompletions | ApiBackend::GenerateContent
+        ) || !target.admission.admitted()
+            || (target.backend == ApiBackend::Responses && target.boundary == Boundary::Vertex)
+            || (target.backend == ApiBackend::Messages && target.boundary != Boundary::Vertex))
     {
         return DiscoveryTier::Demote;
     }
