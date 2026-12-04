@@ -7152,6 +7152,21 @@ mod tests {
         Ok((context, plan))
     }
 
+    /// Base-shaped Inactive twin of the "identity" leg in
+    /// `passive_declarations_and_binding` (ruling B2 on #36): an Inactive
+    /// context never accepts a plan, so the cleared-identity plan is refused.
+    #[test]
+    fn native_history_passive_identity_inactive_twin_is_refused() {
+        let mut bad = passive_declaration_fixture();
+        bad.identities.clear();
+        let mut inactive = bad.context.clone();
+        inactive.requirement = NativeHistoryRequirement::Inactive;
+        assert_eq!(
+            validate_native_history_plan(&inactive, Some(&bad), &bad.carrier),
+            Err(NativePlanRefusal::InactivePlan)
+        );
+    }
+
     #[test]
     fn native_history_passive_plan_context_contract() {
         let (context, plan) = passive_plan_fixture();
@@ -7418,6 +7433,20 @@ mod tests {
                             .unwrap();
                 }
                 _ => unreachable!(),
+            }
+            if field == "identity" {
+                // Ruling B2 on #36: declaration pairing only runs for a Selected plan
+                // (`validate_binding` refuses a non-Selected plan as InactivePlan before
+                // `validate_declarations`). r2's 55933c0d skips pairing while no definition
+                // is loaded ("A first turn has no loaded definitions ... Requiring a pair
+                // refuses the turn before HTTP"), and this fixture loads none. The Inactive
+                // twin is native_history_passive_identity_inactive_twin_is_refused.
+                assert_eq!(
+                    validate_native_history_plan(&context, Some(&bad), &bad.carrier),
+                    Ok(NativeHistoryReady::SendOnly),
+                    "changed passive field {field} on a first turn is not a replay mismatch"
+                );
+                continue;
             }
             assert!(
                 validate_native_history_plan(&context, Some(&bad), &bad.carrier).is_err(),
