@@ -3474,10 +3474,13 @@ impl SessionActor {
             }
             // harness-lead ruling 3 on #36: the r2 guard runs on Selected sends only.
             // An Inactive send must not be refused for a shape base accepts.
+            // Ruling B3: a server search whose result is still pending from
+            // the in-flight stream counts as answered.
             if native_requirement == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected
-            && let Err(block) = xai_grok_sampling_types::conversation::local_tool_search_guard::local_tool_search_guard(
+            && let Err(block) = xai_grok_sampling_types::conversation::local_tool_search_guard::local_tool_search_guard_with_live_pending(
                 &request,
                 crate::util::is_xai_api_url(&binding.config.base_url),
+                &self.live_pending_server_search_ids().await,
             ) {
                 return Err(crate::sampling::error::local_error(
                     "local_tool_search_refused",
@@ -5263,6 +5266,43 @@ impl SessionActor {
 }
 
 impl SessionActor {
+    /// Ids of server searches whose result is still pending from the
+    /// in-flight stream. A group qualifies when it is a Messages server group
+    /// in the LivePending state (in the record and in the lifecycle map) and
+    /// its producing exchange is still LiveBound. `validated_join` is the
+    /// group's server_tool_use id (persistence.rs, group build). A read
+    /// failure yields no ids, so the guard stays strict.
+    async fn live_pending_server_search_ids(&self) -> Vec<String> {
+        let Ok(read) = self.chat_state_handle.read_native_history().await else {
+            return Vec::new();
+        };
+        let Some(checkpoint) = read.checkpoint else {
+            return Vec::new();
+        };
+        checkpoint
+            .ledger
+            .groups
+            .iter()
+            .filter(|group| {
+                group.family == "Messages"
+                    && group.execution == "server"
+                    && group.state == "LivePending"
+                    && checkpoint.ledger.lifecycle.groups.get(&group.key) == Some(&group.state)
+                    && checkpoint.source.producing_bindings.iter().any(|origin| {
+                        origin.origin_ref == group.origin_ref
+                            && checkpoint
+                                .ledger
+                                .lifecycle
+                                .exchanges
+                                .get(&origin.request)
+                                .map(String::as_str)
+                                == Some("LiveBound")
+                    })
+            })
+            .filter_map(|group| group.validated_join.clone())
+            .collect()
+    }
+
     pub(super) async fn finalize_native_history_primary(
         &self,
         mut request: ConversationRequest,
