@@ -11368,6 +11368,57 @@ async fn native_history_actor_missing_entry_refuses_before_integrity_effects() {
     assert_eq!(actor.native_build_sequence, 0);
 }
 
+/// Base-shaped Inactive twin of
+/// `native_history_primary_authority_and_revision_are_checked` (ruling B2 on
+/// #36). An Inactive primary is issued no native preparation, so an
+/// intervening history change has no commit to go stale: the next Inactive
+/// build succeeds with no preparation and no refusal, as at base.
+#[tokio::test]
+async fn native_history_primary_inactive_twin_has_no_commit_to_go_stale() {
+    let mut config = test_config();
+    config.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+    let mut h = TestHarness::with_config(bound_build_items(), config);
+    h.handle.get_conversation().await;
+    h.drain_events();
+    h.drain_persistence();
+    let candidates = u8_with_entry(crate::NativeToolCandidates::builtins_only(bound_build_specs()));
+    let (request, _) = h
+        .handle
+        .build_request_with_binding(
+            candidates.clone(),
+            Some("owning reminder".into()),
+            true,
+            None,
+            "mock".into(),
+            "inactive-A".into(),
+        )
+        .await
+        .expect("an Inactive primary builds");
+    assert!(request.native_bound_preparation.is_none(), "INACTIVE_ISSUES_NO_PREPARATION");
+    h.handle
+        .push_user_message_and_ack(ConversationItem::user(
+            "intervening complete history change",
+        ))
+        .await;
+    let (rebuilt, _) = h
+        .handle
+        .build_request_with_binding(
+            candidates,
+            None,
+            false,
+            None,
+            "mock".into(),
+            "inactive-B".into(),
+        )
+        .await
+        .expect("INACTIVE_REBUILD_AFTER_HISTORY_CHANGE_IS_NOT_REFUSED");
+    assert!(rebuilt.native_bound_preparation.is_none(), "INACTIVE_REBUILD_ISSUES_NO_PREPARATION");
+    assert!(
+        serde_json::to_string(&rebuilt.items).unwrap().contains("intervening complete history change"),
+        "INACTIVE_REBUILD_SENDS_THE_CURRENT_HISTORY"
+    );
+}
+
 #[tokio::test]
 async fn native_history_primary_authority_and_revision_are_checked() {
     use xai_grok_sampling_types::conversation::native_search_history::*;
@@ -11545,12 +11596,18 @@ async fn native_history_primary_authority_and_revision_are_checked() {
             "intervening complete history change",
         ))
         .await;
+    // Ruling B2 on #36: this commit runs only for a Selected primary
+    // (shell turn.rs `native_requirement == Selected` gate before
+    // `finalize_native_history_primary`), so r2's split applies. 4771c9f1
+    // ("class stale retries": "A race rebuilds from actor memory") returns
+    // StaleHistoryRace for a moved history revision. The Inactive twin is
+    // native_history_primary_inactive_twin_has_no_commit_to_go_stale.
     assert_eq!(
         h.handle
             .commit_native_history_projection(preparation.clone(), request.clone(), route)
             .await
             .unwrap_err(),
-        NativeUnavailable::StaleHistory
+        NativeUnavailable::StaleHistoryRace
     );
     drop(guard);
     assert!(!preparation.seal().unwrap().is_live());
