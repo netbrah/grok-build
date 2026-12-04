@@ -12495,3 +12495,323 @@ async fn hosted_mcp_drop_is_notified_once_per_catalog_generation() {
     assert!(request.tools.iter().any(|tool| tool.name == "use_tool"));
     assert!(f2_notices(&harness.drain_events()).is_empty());
 }
+// ============================================================================
+// R3 late tool-result dedup, keep-first at the append site
+// (port of #26 tests from 302e4a7a c15-c17 and 29a8ab69 c23/c24/n1)
+// ============================================================================
+
+const R3_ID: &str = "r3c1";
+const R3_REAL: &str = "R3-REAL-LATE-OUTPUT";
+
+fn r3_call() -> ConversationItem {
+    ConversationItem::assistant_tool_calls(vec![xai_grok_sampling_types::ToolCall {
+        namespace: None,
+        id: R3_ID.into(),
+        name: "run_terminal_cmd".to_string(),
+        arguments: "{}".into(),
+    }])
+}
+
+fn r3_synthetic_text() -> String {
+    xai_grok_sampling_types::synthetic_dangling_result_text(
+        "run_terminal_cmd",
+        xai_grok_sampling_types::DanglingToolCallReason::UserCancelled,
+    )
+}
+
+/// `(content, is_error)` of every result for [`R3_ID`], in order.
+fn r3_results(conv: &[ConversationItem]) -> Vec<(String, bool)> {
+    conv.iter()
+        .filter_map(|item| match item {
+            ConversationItem::ToolResult(tr) if tr.tool_call_id == R3_ID => {
+                Some((tr.content.to_string(), tr.is_error))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Replay persistence records into the file they would leave on disk.
+fn r3_disk_log(
+    mut disk: Vec<ConversationItem>,
+    records: &[PersistenceRecord],
+) -> Vec<ConversationItem> {
+    for record in records {
+        match record {
+            PersistenceRecord::Message(item) | PersistenceRecord::AcknowledgedMessage(item) => {
+                disk.push(item.clone())
+            }
+            PersistenceRecord::ReplaceHistory(items)
+            | PersistenceRecord::ReplaceHistoryForStrip(items) => disk = items.clone(),
+            _ => {}
+        }
+    }
+    disk
+}
+
+fn r3_appended_real(records: &[PersistenceRecord]) -> bool {
+    records.iter().any(|record| {
+        matches!(
+            record,
+            PersistenceRecord::Message(ConversationItem::ToolResult(tr))
+                | PersistenceRecord::AcknowledgedMessage(ConversationItem::ToolResult(tr))
+                if tr.content.contains(R3_REAL)
+        )
+    })
+}
+
+/// Every encoder body carries the late real output zero times and the first
+/// (synthetic) result exactly once.
+fn r3_assert_bodies_keep_first(
+    request: &xai_grok_sampling_types::ConversationRequest,
+    first: &str,
+) {
+    use xai_grok_sampling_types::ApiBackend;
+    for backend in [
+        ApiBackend::Messages,
+        ApiBackend::Responses,
+        ApiBackend::ChatCompletions,
+        ApiBackend::GenerateContent,
+    ] {
+        let body = bound_candidate_body(request, &backend).to_string();
+        assert_eq!(
+            body.matches(R3_REAL).count(),
+            0,
+            "{backend:?} must not ship the late real result: {body}"
+        );
+        let needle = serde_json::to_string(first).unwrap();
+        let needle = needle.trim_matches('"');
+        assert_eq!(
+            body.matches(needle).count(),
+            1,
+            "{backend:?} must ship the first result once: {body}"
+        );
+    }
+    let messages = serde_json::to_value(
+        xai_grok_sampling_types::conversation::build_messages_request(request),
+    )
+    .unwrap();
+    assert_eq!(
+        r3_count_tool_use_id(&messages),
+        1,
+        "Messages must carry a single tool_result for {R3_ID}: {messages}"
+    );
+}
+
+fn r3_count_tool_use_id(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Object(map) => {
+            usize::from(
+                map.get("type").and_then(|t| t.as_str()) == Some("tool_result")
+                    && map.get("tool_use_id").and_then(|t| t.as_str()) == Some(R3_ID),
+            ) + map.values().map(r3_count_tool_use_id).sum::<usize>()
+        }
+        serde_json::Value::Array(items) => items.iter().map(r3_count_tool_use_id).sum(),
+        _ => 0,
+    }
+}
+
+async fn r3_build(h: &TestHarness) -> xai_grok_sampling_types::ConversationRequest {
+    h.handle
+        .build_request(vec![], None, false, None, "r3-conv".into(), "r3-req".into())
+        .await
+        .expect("actor alive")
+}
+
+/// c15, same shape: cancel with a prompt writes the synthetic, then the real
+/// result arrives. The push site keeps the first result and writes nothing.
+#[tokio::test]
+async fn r3_c15_late_result_after_prompt_dropped_at_push() {
+    let initial = vec![ConversationItem::user("run it")];
+    let mut h = TestHarness::with_conversation(initial.clone());
+    h.handle.push_assistant_response(r3_call());
+    h.handle
+        .push_user_message(ConversationItem::user("never mind, do this instead"));
+    let first = r3_results(&h.handle.get_conversation().await);
+    assert_eq!(first.len(), 1, "the prompt repairs the dangling call");
+    assert!(first[0].1, "the repair is an is_error synthetic");
+
+    h.handle
+        .push_tool_result(ConversationItem::tool_result(R3_ID, R3_REAL));
+    let conv = h.handle.get_conversation().await;
+    assert_eq!(
+        r3_results(&conv),
+        first,
+        "memory keeps exactly the first result"
+    );
+    let records = h.drain_persistence();
+    assert!(
+        !r3_appended_real(&records),
+        "the late result must not be persisted: {records:?}"
+    );
+    assert_eq!(
+        r3_results(&r3_disk_log(initial, &records)),
+        first,
+        "the disk log keeps exactly the first result"
+    );
+}
+
+/// c16, asst shape: c15 plus an assistant reply before the late result.
+#[tokio::test]
+async fn r3_c16_late_result_after_reply_dropped_at_push() {
+    let initial = vec![ConversationItem::user("run it")];
+    let mut h = TestHarness::with_conversation(initial.clone());
+    h.handle.push_assistant_response(r3_call());
+    h.handle
+        .push_user_message(ConversationItem::user("never mind, do this instead"));
+    h.handle
+        .push_assistant_response(ConversationItem::assistant("ok, switching"));
+    let first = r3_results(&h.handle.get_conversation().await);
+    assert_eq!(first.len(), 1);
+
+    h.handle
+        .push_tool_result(ConversationItem::tool_result(R3_ID, R3_REAL));
+    let conv = h.handle.get_conversation().await;
+    assert_eq!(r3_results(&conv), first);
+    let records = h.drain_persistence();
+    assert!(!r3_appended_real(&records), "{records:?}");
+    assert_eq!(r3_results(&r3_disk_log(initial, &records)), first);
+    r3_assert_bodies_keep_first(&r3_build(&h).await, &first[0].0);
+}
+
+/// c17, no prompt (harness halt): the halt synthetic stays, the late real
+/// result is dropped (Q5), and a reload keeps it that way.
+#[tokio::test]
+async fn r3_c17_late_result_after_harness_halt_dropped() {
+    let initial = vec![ConversationItem::user("run it")];
+    let mut h = TestHarness::with_conversation(initial.clone());
+    h.handle.push_assistant_response(r3_call());
+    h.handle
+        .repair_dangling_after_harness_halt("r3_test_halt", HashMap::new());
+    let first = r3_results(&h.handle.get_conversation().await);
+    assert_eq!(first.len(), 1);
+    assert!(first[0].0.contains("halted by the harness"), "{first:?}");
+
+    h.handle
+        .push_tool_result(ConversationItem::tool_result(R3_ID, R3_REAL));
+    let conv = h.handle.get_conversation().await;
+    assert_eq!(r3_results(&conv), first, "the halt synthetic is kept");
+    let records = h.drain_persistence();
+    assert!(!r3_appended_real(&records), "{records:?}");
+    let disk = r3_disk_log(initial, &records);
+    assert_eq!(r3_results(&disk), first);
+
+    // Reload from the disk log and send.
+    let reloaded = TestHarness::with_conversation(disk);
+    assert_eq!(r3_results(&reloaded.handle.get_conversation().await), first);
+    r3_assert_bodies_keep_first(&r3_build(&reloaded).await, &first[0].0);
+}
+
+/// c23 (add34): a later assistant that declares the same id again is a new
+/// call, so the push site accepts and persists its result.
+#[tokio::test]
+async fn r3_c23_push_accepts_result_for_redeclared_id() {
+    let initial = vec![ConversationItem::user("run it")];
+    let mut h = TestHarness::with_conversation(initial.clone());
+    h.handle.push_assistant_response(r3_call());
+    h.handle
+        .push_tool_result(ConversationItem::tool_result(R3_ID, "first call"));
+    h.handle.push_user_message(ConversationItem::user("again"));
+    h.handle.push_assistant_response(r3_call());
+    h.handle
+        .push_tool_result(ConversationItem::tool_result(R3_ID, "second call"));
+
+    let expected = vec![
+        ("first call".to_string(), false),
+        ("second call".to_string(), false),
+    ];
+    assert_eq!(r3_results(&h.handle.get_conversation().await), expected);
+    let records = h.drain_persistence();
+    assert!(
+        records.iter().any(|record| matches!(
+            record,
+            PersistenceRecord::Message(ConversationItem::ToolResult(tr))
+                if tr.tool_call_id == R3_ID && tr.content.as_ref() == "second call"
+        )),
+        "the re-declared call's result must be persisted: {records:?}"
+    );
+    assert_eq!(r3_results(&r3_disk_log(initial, &records)), expected);
+}
+
+/// c24 (add34), known residual pinned on purpose: after a cancel on c1, a later
+/// assistant re-declares c1 (unanswered), then the old tool's late result
+/// arrives. Per-declaration scope cannot tell the two apart, so it is kept as
+/// the new call's result. A change that closes this hole must update this test.
+#[tokio::test]
+async fn r3_c24_late_result_crossing_redeclaration_is_kept_known_residual() {
+    let initial = vec![ConversationItem::user("run it")];
+    let h = TestHarness::with_conversation(initial);
+    h.handle.push_assistant_response(r3_call());
+    h.handle
+        .push_user_message(ConversationItem::user("never mind, do this instead"));
+    h.handle.push_assistant_response(r3_call());
+    h.handle
+        .push_tool_result(ConversationItem::tool_result(R3_ID, R3_REAL));
+
+    assert_eq!(
+        r3_results(&h.handle.get_conversation().await),
+        vec![(r3_synthetic_text(), true), (R3_REAL.to_string(), false)],
+        "known residual: the old call's late output answers the new declaration"
+    );
+}
+
+/// n1: the Selected native peer flush submits buffered results through
+/// `try_push_user_messages_batch` (the user-message batch), not
+/// `push_tool_result`. A late result arriving that way is dropped too.
+#[tokio::test]
+async fn r3_n1_user_message_batch_drops_late_result() {
+    let initial = vec![ConversationItem::user("run it")];
+    let mut h = TestHarness::with_conversation(initial.clone());
+    h.handle.push_assistant_response(r3_call());
+    h.handle
+        .push_user_message(ConversationItem::user("never mind, do this instead"));
+    let first = r3_results(&h.handle.get_conversation().await);
+    assert_eq!(first.len(), 1);
+
+    h.handle
+        .try_push_user_messages_batch(vec![
+            ConversationItem::tool_result(R3_ID, R3_REAL),
+            ConversationItem::user("peer note"),
+        ])
+        .expect("mailbox open");
+    let conv = h.handle.get_conversation().await;
+    assert_eq!(r3_results(&conv), first, "the batch keeps the first result");
+    assert!(
+        conv.iter()
+            .any(|item| matches!(item, ConversationItem::User(_))
+                && item.text_content() == "peer note"),
+        "the rest of the batch still lands"
+    );
+    let records = h.drain_persistence();
+    assert!(!r3_appended_real(&records), "{records:?}");
+    assert_eq!(r3_results(&r3_disk_log(initial, &records)), first);
+}
+
+/// n1: provider-reported output (`push_model_output`) and unreported output
+/// both go through the same keep-first guard.
+#[tokio::test]
+async fn r3_n1_model_output_drops_late_result() {
+    for reported in [true, false] {
+        let initial = vec![ConversationItem::user("run it")];
+        let mut h = TestHarness::with_conversation(initial.clone());
+        h.handle.push_assistant_response(r3_call());
+        h.handle
+            .push_user_message(ConversationItem::user("never mind, do this instead"));
+        let first = r3_results(&h.handle.get_conversation().await);
+        assert_eq!(first.len(), 1);
+
+        let late = ConversationItem::tool_result(R3_ID, R3_REAL);
+        if reported {
+            h.handle.push_model_output(late);
+        } else {
+            h.handle.push_unreported_model_output(late);
+        }
+        let conv = h.handle.get_conversation().await;
+        assert_eq!(r3_results(&conv), first, "reported={reported}");
+        let records = h.drain_persistence();
+        assert!(
+            !r3_appended_real(&records),
+            "reported={reported}: {records:?}"
+        );
+    }
+}
