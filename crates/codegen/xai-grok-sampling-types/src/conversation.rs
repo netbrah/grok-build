@@ -3449,9 +3449,78 @@ pub fn synthetic_dangling_result_text(name: &str, reason: DanglingToolCallReason
 }
 
 /// Remove duplicate `ToolResult` entries for the same `tool_call_id`.
-/// The LLM API rejects this with "each tool_use must have a single result".
-/// If a `tool_call_id` appears more than once, only the **last** occurrence is kept (the real result), and earlier duplicates are removed.
+/// The Messages API rejects a second result for one call with a 400: in the
+/// same user message ("each tool_use must have a single result") and in a
+/// later user message ("unexpected `tool_use_id` found in `tool_result`
+/// blocks"). Probed first-party as q2a/q2b in harness-lab
+/// `swarm/kp-port-b/HANDOFF-ant-harness-r2.md`.
+///
+/// Two passes, both run at load, in the integrity pass before every request
+/// build and in `repair_history`:
+/// - Inside the contiguous result run right after the declaring assistant, the
+///   **last** occurrence of an id is kept (unchanged legacy behaviour).
+/// - A result **outside** that run is dropped when its id already has an
+///   earlier result (keep-first). The R1 same-role merge folds user text and
+///   later results into the same user message, so such a copy is a q2a
+///   duplicate; after another assistant it is a q2b orphan. The first answer is
+///   the one the model saw.
+///
+/// Scope is per declaration: an assistant that declares the same id again is a
+/// new call, and its own result is kept. Dropping it would leave that
+/// `tool_use` without a result, which is a 400 of its own.
 pub fn dedup_duplicate_tool_results(conversation: &mut Vec<ConversationItem>) -> usize {
+    dedup_in_run_keep_last(conversation) + dedup_out_of_run_keep_first(conversation)
+}
+
+/// Keep-first for results outside their declaring assistant's run.
+/// An assistant that declares an id again starts a new call, so only results
+/// after the latest declaration count as "already answered". Residual: a late
+/// result for the old call that lands after the re-declaration and before the
+/// new call is answered is kept as the new call's answer.
+fn dedup_out_of_run_keep_first(conversation: &mut Vec<ConversationItem>) -> usize {
+    use std::collections::HashSet;
+    let mut answered: HashSet<String> = HashSet::new();
+    // Ids declared by the assistant whose contiguous result run we are in.
+    let mut run_ids: Option<HashSet<&str>> = None;
+    let mut doomed = vec![false; conversation.len()];
+    for (idx, item) in conversation.iter().enumerate() {
+        match item {
+            ConversationItem::Assistant(a) => {
+                for tc in &a.tool_calls {
+                    answered.remove(tc.id.as_ref());
+                }
+                run_ids = (!a.tool_calls.is_empty())
+                    .then(|| a.tool_calls.iter().map(|tc| tc.id.as_ref()).collect());
+            }
+            ConversationItem::ToolResult(tr) => {
+                let in_own_run = run_ids
+                    .as_ref()
+                    .is_some_and(|ids| ids.contains(tr.tool_call_id.as_str()));
+                if !in_own_run && answered.contains(&tr.tool_call_id) {
+                    if let Some(slot) = doomed.get_mut(idx) {
+                        *slot = true;
+                    }
+                } else {
+                    answered.insert(tr.tool_call_id.clone());
+                }
+            }
+            ConversationItem::System(_)
+            | ConversationItem::User(_)
+            | ConversationItem::BackendToolCall(_)
+            | ConversationItem::Reasoning(_)
+            | ConversationItem::Discovery { .. } => run_ids = None,
+        }
+    }
+    let removed = doomed.iter().filter(|d| **d).count();
+    if removed > 0 {
+        let mut flags = doomed.into_iter();
+        conversation.retain(|_| !flags.next().unwrap_or(false));
+    }
+    removed
+}
+
+/// Keep-last inside the contiguous `ToolResult` run after each assistant.
+fn dedup_in_run_keep_last(conversation: &mut Vec<ConversationItem>) -> usize {
     let mut total_removed = 0;
     let mut i = 0;
 
