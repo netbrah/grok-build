@@ -10662,6 +10662,8 @@ async fn native_history_identity_invalidates_loaded_authority() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn native_history_bridge_r11_uses_neutral_group_projection() {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.scope((), async {
     tokio::task::LocalSet::new().run_until(async {
         let wire = ParentGoldenWire::start().await;
         let fixture = a2_projection_fixture(
@@ -10796,4 +10798,5 @@ async fn native_history_bridge_r11_uses_neutral_group_projection() {
             "K5 switches the production selector on"
         );
     }).await;
+    }).await
 }

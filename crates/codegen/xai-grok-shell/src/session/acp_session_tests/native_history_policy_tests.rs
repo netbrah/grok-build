@@ -15224,6 +15224,8 @@ async fn native_history_auxiliary_requests_never_commit_disposition() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn native_history_u9_u10_all_send_stays_inactive() {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.scope((), async {
     use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
     assert_eq!(
         super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
@@ -15254,10 +15256,13 @@ async fn native_history_u9_u10_all_send_stays_inactive() {
         NativeHistoryRequirement::Selected,
         "leaving the test scope restores the selected production mode"
     );
+    }).await
 }
 
 #[test]
 fn primary_rows_send_without_native_history_refusal() {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {
     use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
     assert_eq!(
         super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
@@ -15430,6 +15435,7 @@ fn primary_rows_send_without_native_history_refusal() {
             }
         });
     });
+    })
 }
 
 #[test]
@@ -16439,7 +16445,9 @@ fn selected_row_uses_tools_for_checkpoint_switch_and_undeclared_handoff() {
 }
 
 #[test]
-fn native_history_production_selected_requires_valid_plan() {
+fn native_history_opted_in_selected_requires_valid_plan() {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {
     use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
     assert_eq!(
         super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
@@ -16560,6 +16568,7 @@ fn native_history_production_selected_requires_valid_plan() {
                 .store(false, std::sync::atomic::Ordering::SeqCst);
         });
     });
+    })
 }
 
 /// kp-port-b n3: one primary Messages+sst turn. `bridge` names the session's tool-bridge
@@ -16683,22 +16692,28 @@ fn kp_port_b_n3_primary(
 /// bridge-surface derivation used by callers without a tool list says Selected.
 #[test]
 fn kp_port_b_n3_empty_candidates_with_nonempty_bridge_stays_inactive() {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {
     use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::{Inactive, Selected};
     let (primary, aux) = kp_port_b_n3_primary(vec!["warehouse_lookup"], Some(vec![]));
     assert_eq!(aux, Selected, "N3A_BRIDGE_DERIVATION_SELECTED");
     assert!(primary.candidates.is_empty(), "N3A_CANDIDATES_EMPTY {primary:?}");
     assert_eq!(primary.requirement, Inactive, "N3A_PRIMARY_READS_CANDIDATES {primary:?}");
+    })
 }
 
 /// n3 case 2 (the reverse): the bridge is empty while the turn's candidates hold a tool.
 /// The primary turn selects Selected from its candidates; the bridge derivation is Inactive.
 #[test]
 fn kp_port_b_n3_nonempty_candidates_with_empty_bridge_selects() {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {
     use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::{Inactive, Selected};
     let (primary, aux) = kp_port_b_n3_primary(vec![], Some(vec!["warehouse_lookup"]));
     assert_eq!(aux, Inactive, "N3B_BRIDGE_DERIVATION_INACTIVE");
     assert_eq!(primary.candidates, vec!["warehouse_lookup".to_owned()], "N3B_CANDIDATES {primary:?}");
     assert_eq!(primary.requirement, Selected, "N3B_PRIMARY_READS_CANDIDATES {primary:?}");
+    })
 }
 
 /// n3 case 3, the strip edge: the only candidates are `search_tool` and `use_tool`.
@@ -16706,6 +16721,8 @@ fn kp_port_b_n3_nonempty_candidates_with_empty_bridge_selects() {
 /// client tools after the strip are empty.
 #[test]
 fn kp_port_b_n3_bridge_only_strip_edge_selects_before_the_strip() {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {
     use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected;
     let (primary, _aux) = kp_port_b_n3_primary(vec!["search_tool", "use_tool"], None);
     let mut candidates = primary.candidates.clone();
@@ -16720,6 +16737,7 @@ fn kp_port_b_n3_bridge_only_strip_edge_selects_before_the_strip() {
         primary.request_tools.is_empty(),
         "N3C_REQUEST_TOOLS_EMPTY_AFTER_STRIP {primary:?}"
     );
+    })
 }
 
 include!("accepted_evidence_tests.rs");

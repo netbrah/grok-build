@@ -2732,6 +2732,8 @@ pub(super) mod tests {
     /// discovery block in the history; the main conversation is byte-equal afterwards.
     #[tokio::test(flavor = "current_thread")]
     async fn kp_port_b_s1_side_calls_stay_inactive_over_discovery_history() {
+        // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+        crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.scope((), async {
         use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
         use xai_grok_sampling_types::ConversationItem;
         tokio::task::LocalSet::new()
@@ -2784,6 +2786,7 @@ pub(super) mod tests {
                 assert_eq!(before, after, "S1_CONVERSATION_BYTE_EQUAL");
             })
             .await;
+        }).await
     }
 
     /// kp-port-b s2: `parent_cached_request_with_history_entry` with a Selected send-only

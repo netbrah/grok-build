@@ -3091,7 +3091,9 @@ async fn production_plan_case(case: &str) {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn messages_production_native_selection_requires_valid_replay_plan() {
+async fn messages_opted_in_native_selection_requires_valid_replay_plan() {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.scope((), async {
     assert_eq!(
         super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
         NativeHistoryRequirement::Selected,
@@ -3108,6 +3110,7 @@ async fn messages_production_native_selection_requires_valid_replay_plan() {
             production_plan_case("stale-context").await;
         })
         .await;
+    }).await
 }
 
 async fn k1_shell_direct_cases(base_url: &str, bodies: &Arc<std::sync::Mutex<Vec<Vec<u8>>>>) {
@@ -9622,6 +9625,8 @@ const H6_ROW_SELECTOR: &str = "session::acp_session::native_messages_replay_test
 /// The arm must actually run: a group filter that skips it fails loudly (`H6_ROW_ARM_SKIPPED`).
 #[tokio::test(flavor = "current_thread")]
 async fn h6_u6_row_selector_selects_from_declared_tools() {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.scope((), async {
     if std::env::var_os(KOXD_U6_CHILD).is_none() {
         u6_isolated_exact(H6_ROW_SELECTOR).await;
         return;
@@ -9646,6 +9651,7 @@ async fn h6_u6_row_selector_selects_from_declared_tools() {
             );
         })
         .await;
+    }).await
 }
 
 /// The D-a1 arm body. Runs inside `u6_arm` so the u6 fixture's task-locals are set.
@@ -9756,6 +9762,8 @@ async fn h6_override_path_task_local_forces_selected() {
 /// searchable surface. Every other backend is Inactive under the same flags.
 #[test]
 fn native_history_selector_is_per_row() {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {
     use k2_history::NativeHistoryRequirement::{Inactive, Selected};
     use xai_grok_sampling_types::ApiBackend::{ChatCompletions, GenerateContent, Messages, Responses};
     assert!(
@@ -9777,12 +9785,15 @@ fn native_history_selector_is_per_row() {
     }
     let selected: Vec<_> = table.iter().filter(|row| row.3 == Selected).collect();
     assert_eq!(selected.len(), 1, "SELECTED_ONLY_MESSAGES_SST_HST {selected:?}");
+    })
 }
 
 /// Negative controls for the row predicate: not Selected without hst (no declared tools),
 /// without sst, or on any non-Messages backend.
 #[test]
 fn native_history_row_selector_negative_controls() {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {
     use super::switch_projection::select_native_history as row;
     use k2_history::NativeHistoryRequirement::{Inactive, Selected};
     use xai_grok_sampling_types::ApiBackend::{ChatCompletions, GenerateContent, Messages, Responses};
@@ -9801,6 +9812,7 @@ fn native_history_row_selector_negative_controls() {
         assert_eq!(row(backend.clone(), true, true), Inactive, "NEG_NON_MESSAGES {backend:?}");
     }
     assert_eq!(row(Messages, true, true), Selected, "POS_CONTROL");
+    })
 }
 
 async fn u6_interject(fx: &K2lgN, text: &str, images: Vec<acp::ImageContent>) {

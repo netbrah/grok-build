@@ -1,0 +1,30 @@
+# Native-history selector cutover
+
+The directive: "Port the session-aware selector now, but keep production pinned to Inactive until the cutover." The decision was made 2026-12-01 and is applied in netbrah/grok-build#36.
+
+Until the cutover, `select_native_history` resolves Inactive on every production row. The per-row predicate (`row_native_history_eligible`) answers only inside a test that opts in with `ROW_SELECTOR_OPT_IN`.
+
+## Flip back to production at cutover
+
+At the cutover, remove the `ROW_SELECTOR_OPT_IN` wrapper and the directive comment from each test below, and restore the original name where one is given. The bodies and assertions were left unchanged, so after the flip each test asserts production Selected again.
+
+| Test | Original name |
+|---|---|
+| `session::acp_session::native_history_policy_tests::native_history_u9_u10_all_send_stays_inactive` | |
+| `session::acp_session::native_history_policy_tests::primary_rows_send_without_native_history_refusal` | |
+| `session::acp_session::native_history_policy_tests::native_history_opted_in_selected_requires_valid_plan` | `native_history_production_selected_requires_valid_plan` |
+| `session::acp_session::native_history_policy_tests::kp_port_b_n3_empty_candidates_with_nonempty_bridge_stays_inactive` | |
+| `session::acp_session::native_history_policy_tests::kp_port_b_n3_nonempty_candidates_with_empty_bridge_selects` | |
+| `session::acp_session::native_history_policy_tests::kp_port_b_n3_bridge_only_strip_edge_selects_before_the_strip` | |
+| `session::acp_session::native_messages_replay_tests::messages_opted_in_native_selection_requires_valid_replay_plan` | `messages_production_native_selection_requires_valid_replay_plan` |
+| `session::acp_session::native_messages_replay_tests::native_history_selector_is_per_row` | |
+| `session::acp_session::native_messages_replay_tests::native_history_row_selector_negative_controls` | |
+| `session::acp_session::native_messages_replay_tests::h6_u6_row_selector_selects_from_declared_tools` | |
+| `session::acp_session::sampler_turn::tests::native_history_bridge_r11_uses_neutral_group_projection` | |
+| `session::acp_session::side_call::tests::kp_port_b_s1_side_calls_stay_inactive_over_discovery_history` | |
+
+These go together at the cutover:
+
+- `select_native_history`: drop the pin.
+- `current_row_native_history`: drop the early return.
+- `turn.rs`: decide whether the local tool-search guard stays Selected-only.
