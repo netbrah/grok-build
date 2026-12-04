@@ -3472,7 +3472,10 @@ impl SessionActor {
                 stale_history_retries = 0;
                 self.publish_bound_projection(&request, &binding, selected_functions).await;
             }
-            if let Err(block) = xai_grok_sampling_types::conversation::local_tool_search_guard::local_tool_search_guard(
+            // harness-lead ruling 3 on #36: the r2 guard runs on Selected sends only.
+            // An Inactive send must not be refused for a shape base accepts.
+            if native_requirement == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected
+            && let Err(block) = xai_grok_sampling_types::conversation::local_tool_search_guard::local_tool_search_guard(
                 &request,
                 crate::util::is_xai_api_url(&binding.config.base_url),
             ) {
