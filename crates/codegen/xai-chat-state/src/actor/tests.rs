@@ -12495,3 +12495,244 @@ async fn hosted_mcp_drop_is_notified_once_per_catalog_generation() {
     assert!(request.tools.iter().any(|tool| tool.name == "use_tool"));
     assert!(f2_notices(&harness.drain_events()).is_empty());
 }
+// ============================================================================
+// F3 / W01: a lone `server_tool_use` must not reach user text
+// ============================================================================
+//
+// Wire basis (ant-harness probes, harness-lab
+// swarm/kp-port-b/HANDOFF-ant-harness-r2.md @49fa775a, first-party, n=1):
+// - q4: an assistant turn ending in a `server_tool_use` with no
+//   `tool_search_tool_result`, followed by plain user text, is a 400
+//   ("tool use with id srvtoolu_… was found without a corresponding
+//   tool_search_tool_result block"), both hand-built and after a real
+//   `max_tokens` cut whose content was exactly `[server_tool_use input {}]`.
+// - q1: the same pending `server_tool_use` next to a client `tool_use`, followed
+//   by a user turn holding ONLY the client `tool_result`, is a 200.
+// So cancel and length-salvage must drop the lone half before user text lands,
+// and the q1 shape must survive untouched.
+
+fn f3_server_tool_use(id: &str) -> ConversationItem {
+    ConversationItem::Discovery {
+        item: xai_grok_sampling_types::tool_search::ToolSearchItem::from_wire(serde_json::json!({
+            "type": "server_tool_use",
+            "id": id,
+            "name": "tool_search_tool_regex",
+            "input": {},
+        }))
+        .expect("fixture is a server_tool_use"),
+    }
+}
+
+fn f3_tool_search_result(id: &str) -> ConversationItem {
+    ConversationItem::Discovery {
+        item: xai_grok_sampling_types::tool_search::ToolSearchItem::from_wire(serde_json::json!({
+            "type": "tool_search_tool_result",
+            "tool_use_id": id,
+            "content": {
+                "type": "tool_search_tool_search_result",
+                "tool_references": [{"type": "tool_reference", "tool_name": "lookup"}],
+            },
+        }))
+        .expect("fixture is a tool_search_tool_result"),
+    }
+}
+
+fn f3_server_tool_use_ids(items: &[ConversationItem]) -> Vec<String> {
+    items
+        .iter()
+        .filter_map(ConversationItem::discovery)
+        .filter(|item| {
+            item.kind() == xai_grok_sampling_types::tool_search::ToolSearchKind::ServerToolUse
+        })
+        .filter_map(|item| item.call_id().map(str::to_owned))
+        .collect()
+}
+
+fn f3_client_call(id: &str) -> ConversationItem {
+    ConversationItem::assistant_tool_calls(vec![xai_grok_sampling_types::ToolCall {
+        namespace: None,
+        id: id.into(),
+        name: "get_time".to_string(),
+        arguments: "{}".into(),
+    }])
+}
+
+/// Cancel: the stream died right after a lone `server_tool_use`; the next prompt
+/// is plain user text (q4), so the lone half must be gone before it lands.
+#[tokio::test]
+async fn f3_cancel_drops_lone_server_tool_use_before_user_text() {
+    let h = TestHarness::new();
+    h.handle
+        .push_user_message(ConversationItem::user("find the invoice tools"));
+    h.handle
+        .push_model_output(ConversationItem::assistant("Searching."));
+    h.handle
+        .push_model_output(f3_server_tool_use("srvtoolu_f3_cancel"));
+    // *** USER CANCELS HERE *** — no tool_search_tool_result ever arrives.
+    h.handle
+        .push_user_message(ConversationItem::user("never mind, just list files"));
+
+    let conv = h.handle.get_conversation().await;
+    assert!(
+        f3_server_tool_use_ids(&conv).is_empty(),
+        "a lone server_tool_use followed by user text is the q4 400 shape: {conv:?}"
+    );
+    assert!(matches!(conv.last(), Some(ConversationItem::User(_))));
+    assert!(
+        conv.iter().any(|item| matches!(
+            item,
+            ConversationItem::Assistant(a) if a.content.contains("Searching.")
+        )),
+        "the committed assistant text stays: {conv:?}"
+    );
+    let request = h
+        .handle
+        .build_request(vec![], None, false, None, "c".into(), "r".into())
+        .await
+        .unwrap();
+    assert!(f3_server_tool_use_ids(&request.items).is_empty());
+}
+
+/// Length-salvage with the reminder: the cut response is exactly the lone
+/// `[server_tool_use input {}]` (q4 max_tokens), then the continue reminder is
+/// pushed as user text.
+#[tokio::test]
+async fn f3_length_salvage_reminder_drops_lone_server_tool_use() {
+    let h = TestHarness::new();
+    h.handle
+        .push_user_message(ConversationItem::user("find the invoice tools"));
+    h.handle
+        .push_model_output(f3_server_tool_use("srvtoolu_f3_salvage"));
+    h.handle
+        .push_user_message(ConversationItem::length_continue_reminder("continue"));
+
+    let conv = h.handle.get_conversation().await;
+    assert!(
+        f3_server_tool_use_ids(&conv).is_empty(),
+        "the salvage reminder is user text after a lone server_tool_use (q4): {conv:?}"
+    );
+    assert!(matches!(
+        conv.last(),
+        Some(ConversationItem::User(u)) if u.synthetic_reason == SyntheticReason::LengthContinue
+    ));
+}
+
+/// Length-salvage without the reminder: nothing is pushed, but the Messages
+/// encoder closes a trailing assistant with a `[Continue]` user sentinel
+/// (messages.rs `repair_trailing_assistant`), which is user text all the same.
+#[tokio::test]
+async fn f3_length_salvage_without_reminder_drops_lone_server_tool_use_at_build() {
+    let h = TestHarness::new();
+    h.handle
+        .push_user_message(ConversationItem::user("find the invoice tools"));
+    h.handle
+        .push_model_output(ConversationItem::assistant("Let me search"));
+    h.handle
+        .push_model_output(f3_server_tool_use("srvtoolu_f3_noreminder"));
+
+    let request = h
+        .handle
+        .build_request(vec![], None, false, None, "c".into(), "r".into())
+        .await
+        .unwrap();
+    assert!(
+        f3_server_tool_use_ids(&request.items).is_empty(),
+        "a trailing lone server_tool_use is sent before the encoder's user sentinel: {:?}",
+        request.items
+    );
+    assert!(f3_server_tool_use_ids(&h.handle.get_conversation().await).is_empty());
+}
+
+/// Cancel mid-tool: the pending `server_tool_use` sits next to a client call that
+/// never ran. The synthetic cancel result and the new prompt merge into ONE user
+/// message (R1 same-role merge), which is not tool_result-only, so the q1
+/// exemption does not apply and the lone half goes.
+#[tokio::test]
+async fn f3_cancel_mid_tool_drops_pending_server_tool_use_before_merged_user_text() {
+    let h = TestHarness::new();
+    h.handle
+        .push_user_message(ConversationItem::user("what time is it"));
+    h.handle
+        .push_model_output(f3_server_tool_use("srvtoolu_f3_mid"));
+    h.handle.push_model_output(f3_client_call("toolu_f3_mid"));
+    // *** USER CANCELS HERE *** — the client call never ran.
+    h.handle.push_user_message(ConversationItem::user("stop"));
+
+    let conv = h.handle.get_conversation().await;
+    assert!(
+        f3_server_tool_use_ids(&conv).is_empty(),
+        "tool_result + text is not a tool_result-only user turn: {conv:?}"
+    );
+    assert!(
+        conv.iter().any(|item| matches!(
+            item,
+            ConversationItem::ToolResult(tr) if tr.tool_call_id == "toolu_f3_mid"
+        )),
+        "the client call is still repaired"
+    );
+}
+
+/// q1 (200): a pending `server_tool_use` whose following user turn holds ONLY the
+/// client tool_result is valid on the wire and must be preserved — at build time
+/// and after later user text, which lands in a separate user message.
+#[tokio::test]
+async fn f3_pending_server_tool_use_before_tool_result_only_turn_is_preserved() {
+    let h = TestHarness::new();
+    h.handle
+        .push_user_message(ConversationItem::user("what time is it"));
+    h.handle
+        .push_model_output(ConversationItem::assistant("Checking."));
+    h.handle
+        .push_model_output(f3_server_tool_use("srvtoolu_f3_q1"));
+    h.handle.push_model_output(f3_client_call("toolu_f3_q1"));
+    h.handle
+        .push_tool_result(ConversationItem::tool_result("toolu_f3_q1", "12:00"));
+
+    let request = h
+        .handle
+        .build_request(vec![], None, false, None, "c".into(), "r".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        f3_server_tool_use_ids(&request.items),
+        vec!["srvtoolu_f3_q1".to_owned()],
+        "q1 shape is accepted by the wire and must reach it untouched"
+    );
+
+    h.handle
+        .push_model_output(ConversationItem::assistant("It is noon."));
+    h.handle.push_user_message(ConversationItem::user("thanks"));
+    assert_eq!(
+        f3_server_tool_use_ids(&h.handle.get_conversation().await),
+        vec!["srvtoolu_f3_q1".to_owned()],
+        "user text after a later assistant turn does not touch the q1 pair"
+    );
+}
+
+/// Control: an answered `server_tool_use` is never lone.
+#[tokio::test]
+async fn f3_answered_server_tool_use_is_preserved_before_user_text() {
+    let h = TestHarness::new();
+    h.handle
+        .push_user_message(ConversationItem::user("find the invoice tools"));
+    h.handle
+        .push_model_output(f3_server_tool_use("srvtoolu_f3_done"));
+    h.handle
+        .push_model_output(f3_tool_search_result("srvtoolu_f3_done"));
+    h.handle
+        .push_model_output(ConversationItem::assistant("Found lookup."));
+    h.handle.push_user_message(ConversationItem::user("use it"));
+
+    let conv = h.handle.get_conversation().await;
+    assert_eq!(
+        f3_server_tool_use_ids(&conv),
+        vec!["srvtoolu_f3_done".to_owned()]
+    );
+    assert_eq!(
+        conv.iter()
+            .filter(|item| matches!(item, ConversationItem::Discovery { .. }))
+            .count(),
+        2,
+        "the answered pair is the loaded tool set (A-26) and stays whole"
+    );
+}
