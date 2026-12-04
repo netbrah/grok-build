@@ -904,11 +904,23 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
             && req.model.as_deref() == Some(context.capture().target.model.as_str())
             && req.search_admission == Some(context.capture().original_admission)
     });
+    // F3/W01: a lone `server_tool_use` followed by user text is a 400 on this
+    // Selected Messages path (ant-harness q4, harness-lab
+    // swarm/kp-port-b/HANDOFF-ant-harness-r2.md @49fa775a) — the only path that
+    // emits a raw `ServerToolUse` block. Drop it from the encoder's local copy
+    // only; stored history is untouched. `user_text_follows` is false because
+    // any user text is already in `items`; an empty trailing assistant turn
+    // still counts (this encoder would close it with a `[Continue]` sentinel).
+    // A pending block whose following user turn is tool_result-only is kept (q1).
+    let mut items = req.items.clone();
+    if native_messages_selected {
+        super::drop_lone_server_tool_uses(&mut items, false);
+    }
     let mut native_calls = std::collections::BTreeSet::new();
     let mut native_answers = std::collections::BTreeSet::new();
     let mut native_invalid_join = false;
     if native_messages_selected {
-        for retained in &req.items {
+        for retained in &items {
             let ConversationItem::Discovery { item } = retained else {
                 continue;
             };
@@ -933,10 +945,12 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
     let native_live_pending =
         native_messages_selected && native_calls.iter().any(|id| !native_answers.contains(id));
     // A live handoff must retain every original client obligation for the encoder.
+    // Use the local `items` (already F3-dropped when Selected) so a now-unpending
+    // history still gets adjacency cleanup.
     let items = if native_live_pending {
-        req.items.clone()
+        items
     } else {
-        clean_orphaned_items(&req.items)
+        clean_orphaned_items(&items)
     };
 
     // D2 Materialise (apex-waj.36 cut 1; SPEC-W2 R-0/R-1/R-5): the /messages
