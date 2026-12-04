@@ -536,7 +536,12 @@ impl SessionActor {
                     xai_grok_sampling_types::ApiBackend::Responses
                         | xai_grok_sampling_types::ApiBackend::Messages
                 );
-            if !keep_discovery {
+            // A request that carries a bound native preparation already has
+            // its group policy inside the sealed send mapping (the plan demotes
+            // non-admitted groups itself). Rewriting its items here moves the
+            // history off that mapping, and the commit refuses
+            // StaleHistoryRace on every retry (B4 on #36: first bad 0b3f8fb9).
+            if !keep_discovery && request.native_bound_preparation.is_none() {
                 project_absent_bridge_group(request)?;
             }
         }
