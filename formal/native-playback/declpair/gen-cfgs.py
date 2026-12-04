@@ -1,5 +1,5 @@
 import os
-os.makedirs("cfg", exist_ok=True); n = 0
+os.makedirs("cfg", exist_ok=True); os.makedirs("logs", exist_ok=True); n = 0
 invs = ["TypeOK","NoUnservableToolOnWire","NoUnrecordedCall","NoPostCallRefusal","NoSpuriousRefusal",
         "LoadedStrict","TestA","TestB","Protected","W_SendOnlyPlainCall"]
 for shape in ["current","narrowed","disc"]:
