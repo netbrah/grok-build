@@ -5732,6 +5732,203 @@ mod tests {
         assert_eq!(conv.len(), 2);
     }
 
+    // ====================================================================
+    // F1: duplicate tool_result outside the declaring run (wire 400s q2a/q2b)
+    // ====================================================================
+
+    fn f1_results_for<'a>(conv: &'a [ConversationItem], id: &str) -> Vec<&'a str> {
+        conv.iter()
+            .filter_map(|item| match item {
+                ConversationItem::ToolResult(tr) if tr.tool_call_id == id => {
+                    Some(tr.content.as_ref())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Encodes `items` for the Anthropic Messages wire and lists the two
+    /// tool_result violations the API rejects with a 400:
+    /// - `dup <id> in messages.N`: one user message carries two tool_result
+    ///   blocks for one id (q2a, "each tool_use must have a single result");
+    /// - `orphan <id> in messages.N`: a tool_result whose id the previous
+    ///   assistant message does not declare (q2b, "unexpected `tool_use_id`").
+    fn f1_messages_wire_violations(items: &[ConversationItem]) -> Vec<String> {
+        let mut req = ConversationRequest::default();
+        req.model = Some("claude-opus-5-test".to_owned());
+        req.items = items.to_vec();
+        let body = serde_json::to_value(build_messages_request(&req)).expect("encodes");
+        let empty = Vec::new();
+        let messages = body["messages"].as_array().unwrap_or(&empty);
+        let blocks = |m: &serde_json::Value| m["content"].as_array().cloned().unwrap_or_default();
+        let mut violations = Vec::new();
+        for (n, msg) in messages.iter().enumerate() {
+            if msg["role"] != "user" {
+                continue;
+            }
+            let declared: std::collections::HashSet<String> = n
+                .checked_sub(1)
+                .and_then(|p| messages.get(p))
+                .filter(|prev| prev["role"] == "assistant")
+                .map(|prev| {
+                    blocks(prev)
+                        .iter()
+                        .filter(|b| b["type"] == "tool_use")
+                        .filter_map(|b| b["id"].as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut seen = std::collections::HashSet::new();
+            for b in blocks(msg).iter().filter(|b| b["type"] == "tool_result") {
+                let id = b["tool_use_id"].as_str().unwrap_or_default().to_owned();
+                if !declared.contains(&id) {
+                    violations.push(format!("orphan {id} in messages.{n}"));
+                }
+                if !seen.insert(id.clone()) {
+                    violations.push(format!("dup {id} in messages.{n}"));
+                }
+            }
+        }
+        violations
+    }
+
+    #[test]
+    fn f1_dedup_same_message_split_by_user_text_keeps_first() {
+        // q2a: R1 same-role merge folds [result, user text, result] into ONE
+        // user message, so the second copy is a same-message duplicate on the
+        // wire even though the in-run pass never sees it.
+        let mut conv = vec![
+            assistant_with_calls(&[("c1", "run_terminal_cmd")]),
+            ConversationItem::tool_result_error("c1", "cancelled synthetic"),
+            ConversationItem::system_reminder("reminder between the copies"),
+            ConversationItem::tool_result("c1", "late real output"),
+        ];
+        let before = f1_messages_wire_violations(&conv);
+        assert!(
+            before.len() == 1 && before.iter().all(|v| v.starts_with("dup c1 ")),
+            "precondition: without dedup the q2a shape reaches the Messages wire: {before:?}"
+        );
+        assert_eq!(dedup_duplicate_tool_results(&mut conv), 1);
+        assert_eq!(f1_results_for(&conv, "c1"), vec!["cancelled synthetic"]);
+        assert!(f1_messages_wire_violations(&conv).is_empty());
+        assert_eq!(dedup_duplicate_tool_results(&mut conv), 0, "idempotent");
+    }
+
+    #[test]
+    fn f1_dedup_across_user_messages_keeps_the_adjacent_copy() {
+        // q2b: [tool_use A], [tool_result A], assistant [text], [tool_result A].
+        // The second copy is in another user message whose previous assistant
+        // does not declare A. Keeping it (keep-last) would keep the orphan.
+        let mut conv = vec![
+            ConversationItem::user("go"),
+            assistant_with_calls(&[("c1", "read_file")]),
+            ConversationItem::tool_result("c1", "first"),
+            ConversationItem::assistant("text only"),
+            ConversationItem::tool_result("c1", "second"),
+        ];
+        assert_eq!(dedup_duplicate_tool_results(&mut conv), 1);
+        assert_eq!(f1_results_for(&conv, "c1"), vec!["first"]);
+        assert_matches!(conv.get(2), Some(ConversationItem::ToolResult(tr)) => {
+            assert_eq!(tr.content.as_ref(), "first");
+        });
+        assert!(f1_messages_wire_violations(&conv).is_empty());
+        assert_eq!(dedup_duplicate_tool_results(&mut conv), 0, "idempotent");
+    }
+
+    #[test]
+    fn f1_dedup_across_user_messages_in_another_assistants_run() {
+        // The late copy lands in the run of a later assistant that declares a
+        // different id: same message as c2's result, previous assistant has no c1.
+        let mut conv = vec![
+            assistant_with_calls(&[("c1", "run_terminal_cmd")]),
+            ConversationItem::tool_result_error("c1", "cancelled synthetic"),
+            ConversationItem::user("next prompt"),
+            assistant_with_calls(&[("c2", "grep")]),
+            ConversationItem::tool_result("c1", "late real output"),
+            ConversationItem::tool_result("c2", "found"),
+        ];
+        assert_eq!(dedup_duplicate_tool_results(&mut conv), 1);
+        assert_eq!(f1_results_for(&conv, "c1"), vec!["cancelled synthetic"]);
+        assert_eq!(f1_results_for(&conv, "c2"), vec!["found"]);
+        assert!(f1_messages_wire_violations(&conv).is_empty());
+    }
+
+    #[test]
+    fn f1_dedup_redeclared_id_keeps_one_result_per_declaration() {
+        // A provider (or the length-salvage mock, toolu_u5a_0) re-declares c1.
+        // Each declaration must keep exactly one result: dropping either
+        // in-run result would leave that tool_use unanswered, itself a 400.
+        // The out-of-run copies after each declaration are duplicates.
+        let mut conv = vec![
+            assistant_with_calls(&[("c1", "read_file")]),
+            ConversationItem::tool_result("c1", "a1"),
+            ConversationItem::system_reminder("continue"),
+            ConversationItem::tool_result("c1", "a1 late"),
+            assistant_with_calls(&[("c1", "read_file")]),
+            ConversationItem::tool_result("c1", "a2"),
+            ConversationItem::assistant("text only"),
+            ConversationItem::tool_result("c1", "a2 late"),
+        ];
+        let before = f1_messages_wire_violations(&conv);
+        assert!(
+            before.iter().any(|v| v.starts_with("dup c1 ")),
+            "precondition: the first declaration's user message carries two c1 results: {before:?}"
+        );
+        assert_eq!(dedup_duplicate_tool_results(&mut conv), 2);
+        assert_eq!(f1_results_for(&conv, "c1"), vec!["a1", "a2"]);
+        assert!(f1_messages_wire_violations(&conv).is_empty());
+        assert_eq!(dedup_duplicate_tool_results(&mut conv), 0, "idempotent");
+    }
+
+    #[test]
+    fn f1_dedup_in_run_keep_last_then_out_of_run_dropped() {
+        // The in-run pass is unchanged (keep-last picks "real"); the out-of-run
+        // pass then drops the copy after the prompt.
+        let mut conv = vec![
+            assistant_with_calls(&[("c1", "run_terminal_cmd")]),
+            ConversationItem::tool_result_error("c1", "cancelled synthetic"),
+            ConversationItem::tool_result("c1", "real"),
+            ConversationItem::user("next prompt"),
+            ConversationItem::tool_result("c1", "late copy"),
+        ];
+        assert_eq!(dedup_duplicate_tool_results(&mut conv), 2);
+        assert_eq!(f1_results_for(&conv, "c1"), vec!["real"]);
+        assert!(f1_messages_wire_violations(&conv).is_empty());
+    }
+
+    #[test]
+    fn f1_dedup_lone_displaced_result_is_not_a_duplicate() {
+        // No earlier result for the id: not dedup's case
+        // (strip_displaced_tool_results / repair own it).
+        let mut conv = vec![
+            assistant_with_calls(&[("c1", "run_terminal_cmd")]),
+            ConversationItem::user("next prompt"),
+            ConversationItem::tool_result("c1", "only result"),
+        ];
+        assert_eq!(dedup_duplicate_tool_results(&mut conv), 0);
+        assert_eq!(f1_results_for(&conv, "c1"), vec!["only result"]);
+    }
+
+    #[test]
+    fn f1_length_salvage_redeclared_shape_is_left_paired() {
+        // Pin, passes before and after: the kp-port-b length-salvage resubmit
+        // shape (A[toolu_u5a_0], R, reminder, A[toolu_u5a_0], R). Each result is
+        // adjacent to its own declaration, so result dedup has nothing to drop.
+        // Whether the wire accepts a re-declared tool_use id is a separate,
+        // unprobed question, not a tool_result duplicate.
+        let mut conv = vec![
+            ConversationItem::user("go"),
+            assistant_with_calls(&[("toolu_u5a_0", "alpha__lookup")]),
+            ConversationItem::tool_result("toolu_u5a_0", "r1"),
+            ConversationItem::system_reminder("continue"),
+            assistant_with_calls(&[("toolu_u5a_0", "alpha__lookup")]),
+            ConversationItem::tool_result("toolu_u5a_0", "r2"),
+        ];
+        assert_eq!(dedup_duplicate_tool_results(&mut conv), 0);
+        assert_eq!(f1_results_for(&conv, "toolu_u5a_0"), vec!["r1", "r2"]);
+        assert!(f1_messages_wire_violations(&conv).is_empty());
+    }
+
     // ========== strip_images tests ==========
 
     #[test]
