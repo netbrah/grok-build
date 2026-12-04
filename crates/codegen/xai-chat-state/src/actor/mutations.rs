@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use xai_grok_sampling_types::{
     ContentPart, ConversationItem, DanglingToolCallReason, dedup_duplicate_tool_results,
-    repair_dangling_tool_calls_with, synthetic_dangling_result_text,
+    drop_lone_server_tool_uses, repair_dangling_tool_calls_with, synthetic_dangling_result_text,
 };
 
 use super::ChatStateActor;
@@ -598,13 +598,17 @@ impl ChatStateActor {
         &mut self,
         reason: DanglingToolCallReason,
     ) {
-        self.ensure_conversation_integrity_answering(reason, HashMap::new());
+        self.ensure_conversation_integrity_answering(reason, HashMap::new(), false);
     }
 
+    /// `user_text_follows`: the caller is about to append a user-text item, which
+    /// the Messages encoder merges into the user turn ending the history (F3/W01:
+    /// a pending `server_tool_use` survives only ahead of a tool_result-only turn).
     fn ensure_conversation_integrity_answering(
         &mut self,
         reason: DanglingToolCallReason,
         mut answers: HashMap<String, String>,
+        user_text_follows: bool,
     ) {
         self.rewrite_history(HistoryRewrite::IntegrityRepair, |conversation| {
             let deduped = dedup_duplicate_tool_results(conversation);
@@ -625,7 +629,17 @@ impl ChatStateActor {
                     "Repaired dangling tool calls in conversation"
                 );
             }
-            repaired + deduped
+            // After the dangling repair: a client call it just answered puts a
+            // tool_result in the user turn, which is what decides whether a pending
+            // `server_tool_use` beside that call is still sendable (q1) or lone (q4).
+            let lone_dropped = drop_lone_server_tool_uses(conversation, user_text_follows);
+            if lone_dropped > 0 {
+                tracing::info!(
+                    lone_dropped,
+                    "Dropped lone server_tool_use items that would precede user text"
+                );
+            }
+            repaired + deduped + lone_dropped
         });
         if !answers.is_empty() {
             tracing::debug!(
@@ -646,6 +660,7 @@ impl ChatStateActor {
         self.ensure_conversation_integrity_answering(
             DanglingToolCallReason::HarnessHalted { class },
             answers,
+            false,
         );
     }
 
@@ -907,7 +922,11 @@ impl ChatStateActor {
                 self.pop_stranded_continue_reminder();
             }
         }
-        self.ensure_conversation_integrity_with_reason(reason);
+        self.ensure_conversation_integrity_answering(
+            reason,
+            HashMap::new(),
+            !matches!(item, ConversationItem::ToolResult(_)),
+        );
         let estimated_tokens = super::state::estimate_item_tokens(&item);
         self.state.estimated_tokens_since_model += estimated_tokens;
         tracing::debug!(
