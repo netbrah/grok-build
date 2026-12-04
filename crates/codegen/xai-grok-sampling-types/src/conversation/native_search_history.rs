@@ -4788,20 +4788,35 @@ impl NativeHistoryPlan {
         // the placeholder when its schema is the live one) is not a replay
         // mismatch. Requiring a pair refuses the turn before HTTP. Once a
         // definition has been loaded, every schema declaration must pair.
-        if !self.core.loaded.definitions.is_empty() {
-            for (position, declaration) in declarations.iter().enumerate() {
-                if let Some(children) = declaration.get("tools").and_then(Value::as_array) {
-                    for (child, _) in children.iter().enumerate() {
-                        if !positions.contains(&(position, Some(child as u64))) {
-                            return Err(NativePlanRefusal::InvalidDeclarations);
-                        }
+        // Ruling on #36 (blocker 1; formal handoff
+        // swarm/kp-port-b/HANDOFF-formal-kpportb-decl-exemption.md@c12378b):
+        // the first-turn exemption covers only what 29affd6f cites, a deferred
+        // declaration or the placeholder. Any other declaration, including one
+        // appended after the typed snapshot, must still pair. 55933c0d is not
+        // an ancestor of this branch.
+        let first_turn = self.core.loaded.definitions.is_empty();
+        let first_turn_offer = |declaration: &Value| {
+            first_turn
+                && (declaration.get("defer_loading") == Some(&Value::Bool(true))
+                    || declaration.get("name").and_then(Value::as_str)
+                        == Some("DeferredToolPlaceholder"))
+        };
+        for (position, declaration) in declarations.iter().enumerate() {
+            if let Some(children) = declaration.get("tools").and_then(Value::as_array) {
+                for (child, entry) in children.iter().enumerate() {
+                    if !positions.contains(&(position, Some(child as u64)))
+                        && !first_turn_offer(entry)
+                        && !first_turn_offer(declaration)
+                    {
+                        return Err(NativePlanRefusal::InvalidDeclarations);
                     }
-                } else if (declaration.get("input_schema").is_some()
-                    || declaration.get("parameters").is_some())
-                    && !positions.contains(&(position, None))
-                {
-                    return Err(NativePlanRefusal::InvalidDeclarations);
                 }
+            } else if (declaration.get("input_schema").is_some()
+                || declaration.get("parameters").is_some())
+                && !positions.contains(&(position, None))
+                && !first_turn_offer(declaration)
+            {
+                return Err(NativePlanRefusal::InvalidDeclarations);
             }
         }
         for loaded in &self.core.loaded.definitions {
@@ -7434,20 +7449,10 @@ mod tests {
                 }
                 _ => unreachable!(),
             }
-            if field == "identity" {
-                // Ruling B2 on #36: declaration pairing only runs for a Selected plan
-                // (`validate_binding` refuses a non-Selected plan as InactivePlan before
-                // `validate_declarations`). r2's 55933c0d skips pairing while no definition
-                // is loaded ("A first turn has no loaded definitions ... Requiring a pair
-                // refuses the turn before HTTP"), and this fixture loads none. The Inactive
-                // twin is native_history_passive_identity_inactive_twin_is_refused.
-                assert_eq!(
-                    validate_native_history_plan(&context, Some(&bad), &bad.carrier),
-                    Ok(NativeHistoryReady::SendOnly),
-                    "changed passive field {field} on a first turn is not a replay mismatch"
-                );
-                continue;
-            }
+            // Formal ruling on #36 blocker 1
+            // (HANDOFF-formal-kpportb-decl-exemption.md@c12378b): the SendOnly
+            // identity leg goes back to is_err(). The Inactive twin
+            // native_history_passive_identity_inactive_twin_is_refused stays.
             assert!(
                 validate_native_history_plan(&context, Some(&bad), &bad.carrier).is_err(),
                 "changed passive field {field} cannot become Ready"
