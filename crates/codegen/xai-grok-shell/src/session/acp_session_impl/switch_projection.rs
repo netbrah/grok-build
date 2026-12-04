@@ -559,9 +559,6 @@ thread_local! {
 #[cfg(test)]
 tokio::task_local! {
     pub(crate) static HISTORY_S3_TEST_REQUIREMENT: NativeHistoryRequirement;
-    /// Opt a test into the per-row selector. Production is pinned Inactive
-    /// until the cutover, so Selected is something a test asks for.
-    pub(crate) static ROW_SELECTOR_OPT_IN: ();
     pub(crate) static HISTORY_S3_TEST_DOMAIN: xai_grok_sampling_types::conversation::native_search_history::NativeReplayDomain;
     pub(crate) static NATIVE_HISTORY_BEFORE_FINALIZE: std::rc::Rc<
         std::cell::RefCell<Option<NativeHistoryBeforeFinalize>>,
@@ -588,11 +585,67 @@ pub(crate) fn row_native_history_eligible(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static ROW_SELECTOR_OPT_IN_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Opts a test into the per-row selector. Production is pinned Inactive until
+/// the cutover, so Selected is something a test asks for.
+///
+/// The opt-in is held per thread for the whole scope, not per task: a
+/// session's actor work runs on spawned local tasks on the test's thread,
+/// and a task-local would not reach them. `block_on_session` carries it into
+/// its large-stack thread (`row_selector_opt_in_carry`).
+#[cfg(test)]
+pub(crate) struct RowSelectorOptIn;
+
+#[cfg(test)]
+pub(crate) static ROW_SELECTOR_OPT_IN: RowSelectorOptIn = RowSelectorOptIn;
+
+#[cfg(test)]
+pub(crate) struct RowSelectorOptInGuard(());
+
+#[cfg(test)]
+impl Drop for RowSelectorOptInGuard {
+    fn drop(&mut self) {
+        ROW_SELECTOR_OPT_IN_DEPTH.with(|depth| depth.set(depth.get() - 1));
+    }
+}
+
+#[cfg(test)]
+impl RowSelectorOptIn {
+    pub(crate) fn enter(&'static self) -> RowSelectorOptInGuard {
+        ROW_SELECTOR_OPT_IN_DEPTH.with(|depth| depth.set(depth.get() + 1));
+        RowSelectorOptInGuard(())
+    }
+
+    pub(crate) fn sync_scope<R>(&'static self, _: (), f: impl FnOnce() -> R) -> R {
+        let _guard = self.enter();
+        f()
+    }
+
+    pub(crate) async fn scope<F: std::future::Future>(&'static self, _: (), f: F) -> F::Output {
+        let _guard = self.enter();
+        f.await
+    }
+}
+
+/// Wraps a thread body so it inherits the spawning thread's opt-in.
+#[cfg(test)]
+pub(crate) fn row_selector_opt_in_carry(f: impl FnOnce() + Send + 'static) -> impl FnOnce() + Send + 'static {
+    let opted_in = row_selector_opted_in();
+    move || {
+        let _guard = opted_in.then(|| ROW_SELECTOR_OPT_IN.enter());
+        f()
+    }
+}
+
 /// True only inside a test that opted into the per-row selector.
 fn row_selector_opted_in() -> bool {
     #[cfg(test)]
     {
-        ROW_SELECTOR_OPT_IN.try_with(|_| ()).is_ok()
+        ROW_SELECTOR_OPT_IN_DEPTH.with(|depth| depth.get() > 0)
     }
     #[cfg(not(test))]
     {
