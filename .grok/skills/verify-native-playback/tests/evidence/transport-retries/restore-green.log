@@ -1,0 +1,13 @@
+test_empty_sse_error_is_not_excluded (test_transport_retries.TransportRetries.test_empty_sse_error_is_not_excluded) ... ok
+test_error_sse_is_not_excluded (test_transport_retries.TransportRetries.test_error_sse_is_not_excluded) ... ok
+test_exhausted_transport_attempts_stay_inconclusive (test_transport_retries.TransportRetries.test_exhausted_transport_attempts_stay_inconclusive) ... ok
+test_failed_different_request_is_not_recovered (test_transport_retries.TransportRetries.test_failed_different_request_is_not_recovered) ... ok
+test_failed_side_send_is_reported_but_is_not_a_turn (test_transport_retries.TransportRetries.test_failed_side_send_is_reported_but_is_not_a_turn) ... ok
+test_non_200_success_is_complete (test_transport_retries.TransportRetries.test_non_200_success_is_complete) ... ok
+test_sol_retries_are_visible_without_model_turns (test_transport_retries.TransportRetries.test_sol_retries_are_visible_without_model_turns) ... ok
+test_unterminated_success_after_retries_stays_inconclusive (test_transport_retries.TransportRetries.test_unterminated_success_after_retries_stays_inconclusive) ... ok
+
+----------------------------------------------------------------------
+Ran 8 tests in 1.109s
+
+OK

@@ -1,0 +1,67 @@
+FEEEE
+======================================================================
+ERROR: test_checked_failure_wins_over_unknown (test_partial_trace.PartialTraceVerification.test_checked_failure_wins_over_unknown)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/tests/test_partial_trace.py", line 79, in test_checked_failure_wins_over_unknown
+    self.assertEqual(check["sessions"]["synthetic"]["verdict"], v.NOT_VERIFIED)
+                     ~~~~~^^^^^^^^^^^^
+KeyError: 'sessions'
+
+======================================================================
+ERROR: test_existing_session_is_checked_beside_unknown (test_partial_trace.PartialTraceVerification.test_existing_session_is_checked_beside_unknown)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/tests/test_partial_trace.py", line 71, in test_existing_session_is_checked_beside_unknown
+    self.assertIn("checker", check["sessions"]["synthetic"])
+                             ~~~~~^^^^^^^^^^^^
+KeyError: 'sessions'
+
+======================================================================
+ERROR: test_missing_case_directory_is_unknown (test_partial_trace.PartialTraceVerification.test_missing_case_directory_is_unknown)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/tests/test_partial_trace.py", line 64, in test_missing_case_directory_is_unknown
+    for check in checks["sessions"].values():
+                 ~~~~~~^^^^^^^^^^^^
+KeyError: 'sessions'
+
+======================================================================
+ERROR: test_pr36_skipped_sessions_are_unknown (test_partial_trace.PartialTraceVerification.test_pr36_skipped_sessions_are_unknown)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/tests/test_partial_trace.py", line 49, in test_pr36_skipped_sessions_are_unknown
+    bundle = adapt_run(self.root)
+  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/helpers/trace_adapter.py", line 282, in adapt_run
+    traces = [adapt_case(run / "redteam" / name, run, outer) for name in names]
+              ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/helpers/trace_adapter.py", line 207, in adapt_case
+    history, actions = session_observation(case, run)
+                       ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^
+  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/helpers/trace_adapter.py", line 190, in session_observation
+    history = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+                                            ~~~~~~~~~~~~~~^^
+  File "/Users/palanisd/.homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/pathlib/__init__.py", line 787, in read_text
+    with self.open(mode='r', encoding=encoding, errors=errors, newline=newline) as f:
+         ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/palanisd/.homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/pathlib/__init__.py", line 771, in open
+    return io.open(self, mode, buffering, encoding, errors, newline)
+           ~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: '/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/tests/tmpctz2wje9/redteam/k5s6-native-sol-2turn/session/chat_history.jsonl'
+
+======================================================================
+FAIL: test_break_proof_without_captured_session_does_not_abort (test_partial_trace.PartialTraceVerification.test_break_proof_without_captured_session_does_not_abort)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/tests/test_partial_trace.py", line 85, in test_break_proof_without_captured_session_does_not_abort
+    process, receipt = self.cli("tests/prove_trace_breaks.py", str(self.root))
+                       ~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/tests/test_partial_trace.py", line 45, in cli
+    self.assertFalse(process.stderr)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^
+AssertionError: 'Traceback (most recent call last):\n  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/tests/prove_trace_breaks.py", line 73, in <module>\n    raise SystemExit(main())\n                     ~~~~^^\n  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/tests/prove_trace_breaks.py", line 46, in main\n    bundle = adapt_run(run)\n  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/helpers/trace_adapter.py", line 282, in adapt_run\n    traces = [adapt_case(run / "redteam" / name, run, outer) for name in names]\n              ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/helpers/trace_adapter.py", line 207, in adapt_case\n    history, actions = session_observation(case, run)\n                       ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^\n  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/helpers/trace_adapter.py", line 190, in session_observation\n    history = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]\n                                            ~~~~~~~~~~~~~~^^\n  File "/Users/palanisd/.homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/pathlib/__init__.py", line 787, in read_text\n    with self.open(mode=\'r\', encoding=encoding, errors=errors, newline=newline) as f:\n         ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File "/Users/palanisd/.homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/pathlib/__init__.py", line 771, in open\n    return io.open(self, mode, buffering, encoding, errors, newline)\n           ~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nFileNotFoundError: [Errno 2] No such file or directory: \'/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/tests/tmpeo49ztza/redteam/k5s6-native-sol-2turn/session/chat_history.jsonl\'\n' is not false
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.368s
+
+FAILED (failures=1, errors=4)

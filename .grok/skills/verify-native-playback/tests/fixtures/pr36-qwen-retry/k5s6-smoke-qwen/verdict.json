@@ -1,0 +1,63 @@
+{
+  "schema_version": 1,
+  "campaign_id": "redteam",
+  "cell_id": "K5S6-SMOKE-QWEN",
+  "case_id": "K5S6-SMOKE-QWEN",
+  "attempt": 1,
+  "status": "FAIL",
+  "outcome": "FAIL",
+  "stability": null,
+  "model": "qwen3.8-flash-next",
+  "wire": "responses",
+  "session_id": null,
+  "duration_s": 300.3,
+  "model_calls": 14,
+  "est_calls": 2,
+  "retry_count": 0,
+  "killed": true,
+  "verdict": {
+    "premises": [],
+    "findings": [],
+    "evidence_violations": [],
+    "blocked_reason": null,
+    "vacuous_reason": null,
+    "no_evidence": false
+  },
+  "evidence_index": [
+    {
+      "file": "resp-015.jsonl",
+      "request_n": 15,
+      "model": "qwen3.8-flash-next",
+      "status": 503
+    },
+    {
+      "file": "req-015.json",
+      "request_n": 15,
+      "model": "qwen3.8-flash-next",
+      "byte_range": [
+        0,
+        76513
+      ]
+    }
+  ],
+  "triage": {
+    "session_id": null,
+    "session_dir": "/Users/palanisd/k5s6-verification-evidence/20261204T015204.633175Z-PR36-7b949a91/redteam/k5s6-smoke-qwen/session",
+    "cwd": "/private/tmp/verify-grok-3w4db96i/work",
+    "model": "qwen3.8-flash-next",
+    "wire": "responses",
+    "acp_log": "/Users/palanisd/k5s6-verification-evidence/20261204T015204.633175Z-PR36-7b949a91/redteam/k5s6-smoke-qwen/acp.log",
+    "wire_dir": "/Users/palanisd/k5s6-verification-evidence/20261204T015204.633175Z-PR36-7b949a91/redteam/k5s6-smoke-qwen/wire",
+    "unified_log": "/Users/palanisd/k5s6-verification-evidence/20261204T015204.633175Z-PR36-7b949a91/redteam/k5s6-smoke-qwen/session/unified.jsonl",
+    "classification_hint": "env",
+    "auth_class": null,
+    "ready_commands": [
+      "ls -la /Users/palanisd/k5s6-verification-evidence/20261204T015204.633175Z-PR36-7b949a91/redteam/k5s6-smoke-qwen/wire",
+      "grep -l 'qwen3.8-flash-next' /Users/palanisd/k5s6-verification-evidence/20261204T015204.633175Z-PR36-7b949a91/redteam/k5s6-smoke-qwen/wire/req-*.json 2>/dev/null || true",
+      "tail -n 50 /Users/palanisd/k5s6-verification-evidence/20261204T015204.633175Z-PR36-7b949a91/redteam/k5s6-smoke-qwen/session/unified.jsonl",
+      "grep -inE 'error|timeout|refused' /Users/palanisd/k5s6-verification-evidence/20261204T015204.633175Z-PR36-7b949a91/redteam/k5s6-smoke-qwen/acp.log | tail -n 20",
+      "tail -n 5 /Users/palanisd/k5s6-verification-evidence/20261204T015204.633175Z-PR36-7b949a91/redteam/k5s6-smoke-qwen/wire/resp-503.jsonl"
+    ]
+  },
+  "ts": "20261204T015715Z"
+}

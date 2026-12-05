@@ -1,0 +1,29 @@
+Traceback (most recent call last):
+  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/tests/evidence/sse/reevaluate.py", line 45, in <module>
+    main()
+    ~~~~^^
+  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/tests/evidence/sse/reevaluate.py", line 40, in main
+    receipt = v.trace_check(args.run) if args.trace_only else evaluate(args.run)
+                                                              ~~~~~~~~^^^^^^^^^^
+  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/tests/evidence/sse/reevaluate.py", line 29, in evaluate
+    c10 = v.regression_verdict(run / "redteam", [name.upper() for name in v.ROSTER],
+                               read_json(run / "redteam/run-verdict.json")["exit_code"])
+  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/scripts/verify.py", line 361, in regression_verdict
+    observations = {name.upper(): responses_observation(files[name.upper()].parent, model) for name, model in RESPONSES_CASES.items()}
+                                  ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/scripts/verify.py", line 314, in responses_observation
+    header, events = read_response(response_path)
+                     ~~~~~~~~~~~~~^^^^^^^^^^^^^^^
+  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/scripts/verify.py", line 241, in read_response
+    events.append(json.loads(data))
+                  ~~~~~~~~~~^^^^^^
+  File "/Users/palanisd/.homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 352, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/Users/palanisd/.homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/palanisd/.homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 361, in raw_decode
+    obj, end = self.scan_once(s, idx)
+               ~~~~~~~~~~~~~~^^^^^^^^
+json.decoder.JSONDecodeError: Expecting ',' delimiter: line 1 column 491 (char 490)

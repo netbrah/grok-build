@@ -1,0 +1,9 @@
+{
+  "source_commit": "bef53719b7f1f3af484d73dddbe46faac33eaa29",
+  "source_tree": "0d097475fff884e53a60e2833326b8aefbfbaf7c",
+  "effective_config_sha256": "79ff3028414683b75ed7b40f736483935374953260bd56c2aa298f5c1b4cebe2",
+  "identity": {
+    "binary_sha256": "c24870c3df7e17a088266240cd77308d0a31a6197624ead856d3ec1831af54a9",
+    "version": "grok 1.0.45 (bef53719b7f1)"
+  }
+}

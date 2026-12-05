@@ -1,0 +1,17 @@
+.F....
+======================================================================
+FAIL: test_break_proof_without_mutation_evidence_does_not_abort (test_partial_trace.PartialTraceVerification.test_break_proof_without_mutation_evidence_does_not_abort)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/tests/test_partial_trace.py", line 92, in test_break_proof_without_mutation_evidence_does_not_abort
+    process, receipt = self.cli("tests/prove_trace_breaks.py", str(self.root))
+                       ~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/tests/test_partial_trace.py", line 45, in cli
+    self.assertFalse(process.stderr)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^
+AssertionError: 'Traceback (most recent call last):\n  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/tests/prove_trace_breaks.py", line 79, in <module>\n    raise SystemExit(main())\n                     ~~~~^^\n  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/tests/prove_trace_breaks.py", line 61, in main\n    change(broken)\n    ~~~~~~^^^^^^^^\n  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/tests/prove_trace_breaks.py", line 35, in <lambda>\n    ("duplicate tool result", captured, lambda t: t["observations"]["results"][-1]["ids"].append(t["observations"]["results"][-1]["ids"][0])),\n                                                  ~~~~~~~~~~~~~~~~~~~~~~~~~~~~^^^^\nIndexError: list index out of range\n' is not false
+
+----------------------------------------------------------------------
+Ran 6 tests in 2.956s
+
+FAILED (failures=1)
