@@ -8062,6 +8062,10 @@ fn keep_route() -> (
 }
 
 async fn capture_completed_group(h: &TestHarness, request: &str, admit: bool) -> std::sync::Arc<crate::persistence::native::NativeCheckpoint> {
+    capture_completed_group_on(&h.handle, request, admit).await
+}
+
+async fn capture_completed_group_on(handle: &crate::handle::ChatStateHandle, request: &str, admit: bool) -> std::sync::Arc<crate::persistence::native::NativeCheckpoint> {
     let call = serde_json::json!({
         "type":"server_tool_use","id":"srvtoolu_keep","name":"tool_search_tool_regex",
         "input":{"query":"account"}
@@ -8075,13 +8079,13 @@ async fn capture_completed_group(h: &TestHarness, request: &str, admit: bool) ->
     let call_output = ConversationItem::Discovery { item: call_item };
     let result_output = ConversationItem::Discovery { item: result_item };
     use xai_grok_sampling_types::conversation::native_search_history::*;
-    let lease = h.handle.begin_native_capture("mock".into(), request.into(), 1).await.unwrap();
+    let lease = handle.begin_native_capture("mock".into(), request.into(), 1).await.unwrap();
     if admit {
-        h.handle
+        handle
             .admit_producing_origin(request.into(), lease.clone(), known_origin("messages"))
             .await
             .unwrap();
-        h.handle
+        handle
             .admit_qualification_receipt(request.into(), lease.clone(), "offline-approved".into())
             .await
             .unwrap();
@@ -8103,11 +8107,11 @@ async fn capture_completed_group(h: &TestHarness, request: &str, admit: bool) ->
             crate::persistence::native::history_boundary(std::slice::from_ref(&result_output)).unwrap().digest,
         ],
     };
-    h.handle.append_native_evidence(request.into(), lease, NativeEvidenceEvent::Attempt(std::sync::Arc::new(captured))).await.unwrap();
-    h.handle.push_model_output(call_output);
-    h.handle.push_model_output(result_output);
-    h.handle.get_conversation().await;
-    h.handle.read_native_history().await.unwrap().checkpoint.unwrap()
+    handle.append_native_evidence(request.into(), lease, NativeEvidenceEvent::Attempt(std::sync::Arc::new(captured))).await.unwrap();
+    handle.push_model_output(call_output);
+    handle.push_model_output(result_output);
+    handle.get_conversation().await;
+    handle.read_native_history().await.unwrap().checkpoint.unwrap()
 }
 
 // add35/add36/add37 (rulings on #36 blocker 2) supersede fc38548c for live
@@ -8158,6 +8162,128 @@ async fn admitted_completed_group_keeps_on_replay() {
     assert_eq!(
         plain.source.producing_bindings[0].receipt, None,
         "the live receipt is request-local"
+    );
+}
+
+/// Stores native generations so `ReloadNativeHistoryFromDisk` can install them.
+struct C29StoredHistory {
+    checkpoint: std::sync::Arc<
+        std::sync::Mutex<Option<std::sync::Arc<crate::persistence::native::NativeCheckpoint>>>,
+    >,
+}
+
+impl crate::ChatPersistence for C29StoredHistory {
+    fn persist_message(&mut self, _: &ConversationItem) {}
+    fn persist_working_directory_switch_and_ack(
+        &mut self,
+        _: &ConversationItem,
+    ) -> tokio::sync::oneshot::Receiver<Result<crate::StrictAppendAck, crate::StrictAppendError>>
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = tx.send(Ok(crate::StrictAppendAck::Appended));
+        rx
+    }
+    fn replace_history(&mut self, _: &[ConversationItem]) {}
+    fn replace_history_for_strip_and_ack(
+        &mut self,
+        _: &[ConversationItem],
+    ) -> tokio::sync::oneshot::Receiver<std::io::Result<()>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = tx.send(Ok(()));
+        rx
+    }
+    fn flush(&mut self) {}
+    fn read_native_history(
+        &mut self,
+    ) -> tokio::sync::oneshot::Receiver<
+        Result<
+            crate::persistence::native::NativeRead,
+            xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+        >,
+    > {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let checkpoint = self.checkpoint.lock().expect("c29 store").clone();
+        let _ = tx.send(Ok(crate::persistence::native::NativeRead {
+            lineage: "mock".into(),
+            checkpoint,
+        }));
+        rx
+    }
+    fn persist_native_generation_and_ack(
+        &mut self,
+        write: crate::persistence::native::NativeWrite,
+    ) -> tokio::sync::oneshot::Receiver<
+        Result<
+            crate::persistence::native::NativeAppendAck,
+            xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+        >,
+    > {
+        *self.checkpoint.lock().expect("c29 store") = Some(write.checkpoint.clone());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = tx.send(Ok(crate::persistence::native::NativeAppendAck::Applied {
+            generation: write.checkpoint.record.generation,
+            digest: crate::persistence::native::digest(&write.checkpoint.bytes),
+        }));
+        rx
+    }
+}
+
+// c29: Selected (admitted Messages) row, completed Messages group,
+// ReloadNativeHistoryFromDisk, then plan. Asserts current behavior (Keep)
+// via the add35 mint (`persistence.rs:363-366`). Scope pending øp; flips to
+// flatten if resume is excluded. No live-capture marker.
+#[tokio::test]
+async fn c29_reloaded_completed_messages_group_keeps_via_live_mint() {
+    use xai_grok_sampling_types::conversation::projection::{
+        NativeHistoryAction, NATIVE_LIVE_MESSAGES_RECEIPT_ID,
+    };
+    let store = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let (events, _) = mpsc::unbounded_channel();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let handle = ChatStateActor::spawn(
+        Vec::new(),
+        test_config(),
+        Box::new(C29StoredHistory {
+            checkpoint: store.clone(),
+        }),
+        events,
+        stop,
+    );
+    let _captured = capture_completed_group_on(&handle, "c29-reload", false).await;
+    assert!(
+        store.lock().expect("c29 store").is_some(),
+        "the live capture was written so a reload can install it"
+    );
+    assert!(
+        handle.reload_native_history_from_disk().await.unwrap(),
+        "ReloadNativeHistoryFromDisk installs the stored checkpoint"
+    );
+    let reloaded = handle
+        .read_native_history()
+        .await
+        .unwrap()
+        .checkpoint
+        .expect("reloaded checkpoint");
+    assert_eq!(reloaded.source.producing_bindings[0].origin["status"], "Unknown");
+    assert_eq!(reloaded.source.producing_bindings[0].receipt, None);
+    let (route, domain) = keep_route();
+    let request = xai_grok_sampling_types::ConversationRequest::default();
+    let actions = reloaded
+        .qualified_group_actions(&request, &route, &domain)
+        .unwrap();
+    assert!(
+        actions.contains(&NativeHistoryAction::Keep),
+        "current behavior after reload is Keep via the live mint, actions={actions:?}"
+    );
+    assert_eq!(
+        a1_live_receipt_id(&reloaded, &route, &domain).as_deref(),
+        Some(NATIVE_LIVE_MESSAGES_RECEIPT_ID),
+        "the live arm, not the catalog arm"
+    );
+    assert_eq!(reloaded.source.producing_bindings[0].origin["status"], "Unknown");
+    assert_eq!(
+        reloaded.source.producing_bindings[0].receipt, None,
+        "the live receipt is request-local; nothing is written onto producing_bindings"
     );
 }
 
