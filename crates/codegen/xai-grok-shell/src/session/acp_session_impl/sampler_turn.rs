@@ -579,6 +579,16 @@ impl SessionActor {
             return Err(invalid_identity());
         }
         let companion = bundle.companion.as_ref().ok_or_else(invalid_identity)?;
+        // PR36-1: the turn build drops search_tool and use_tool from every
+        // Messages row with supports_search_tool (turn.rs `without_names`).
+        // An attached MCP server registers both, so the identity check expects
+        // the same omission. A name the request still declares is checked.
+        let dropped_by_build = |name: &str| {
+            *backend == xai_grok_sampling_types::ApiBackend::Messages
+                && supports_search_tool
+                && ["search_tool", "use_tool"].contains(&name)
+                && !request.tools.iter().any(|tool| tool.name == name)
+        };
         let selected: Vec<_> = bundle
             .specs
             .iter()
@@ -587,18 +597,21 @@ impl SessionActor {
                 *backend == xai_grok_sampling_types::ApiBackend::Messages
                     || !projection.mcp_membership.contains(&spec.name)
             })
+            .filter(|(spec, _)| !dropped_by_build(&spec.name))
             .map(|(_, coordinate)| Some(companion.inventory[*coordinate].2))
             .chain(projection.appended.iter().map(|_| None))
             .collect();
         // Selection reads only these captured row fields; preparation owns all schemas and identities.
-        let expected =
-            projection
-                .candidates()
-                .select_for_row(&xai_grok_sampling_types::SamplingConfig {
-                    api_backend: backend.clone(),
-                    supports_search_tool: admitted,
-                    ..Default::default()
-                });
+        let expected: Vec<_> = projection
+            .candidates()
+            .select_for_row(&xai_grok_sampling_types::SamplingConfig {
+                api_backend: backend.clone(),
+                supports_search_tool: admitted,
+                ..Default::default()
+            })
+            .into_iter()
+            .filter(|spec| !dropped_by_build(&spec.name))
+            .collect();
         if request.tools.len() != selected.len()
             || request.tools.len() != expected.len()
             || request
