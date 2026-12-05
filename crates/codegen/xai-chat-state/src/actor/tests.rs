@@ -8303,8 +8303,9 @@ fn a1_live_receipt_id(
 // even with an Unknown origin or no catalog receipt. The catalog arm still
 // needs a Known origin and "offline-approved"; the receipt id tells the arms
 // apart. Nothing is written onto producing_bindings.
+// Formerly a1_unadmitted_accepted_5_5_group_is_f (renamed to match Keep).
 #[tokio::test]
-async fn a1_unadmitted_accepted_5_5_group_is_f() {
+async fn a1_unadmitted_accepted_5_5_group_keeps() {
     use xai_grok_sampling_types::conversation::projection::{
         NativeHistoryAction, NATIVE_LIVE_MESSAGES_RECEIPT_ID,
     };
@@ -8447,8 +8448,9 @@ async fn a2_test_admitted_accepted_5_5_group_keeps() {
 // even with an Unknown origin or no catalog receipt. The catalog arm still
 // needs a Known origin and "offline-approved"; the receipt id tells the arms
 // apart. Nothing is written onto producing_bindings.
+// Formerly a3_known_without_receipt_is_f (renamed to match Keep).
 #[tokio::test]
-async fn a3_known_without_receipt_is_f() {
+async fn a3_known_without_receipt_keeps() {
     use xai_grok_sampling_types::conversation::projection::{
         NativeHistoryAction, NATIVE_LIVE_MESSAGES_RECEIPT_ID,
     };
