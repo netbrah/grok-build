@@ -61,6 +61,9 @@ def trace_verdict(trace, mode="constInactive", cut="demote", checker=None, timeo
         return result(INCONCLUSIVE, "trace must be an object with a steps array")
     if trace.get("verdict") == "UNKNOWN":
         return result("UNKNOWN", trace["reason"])
+    retries = trace.get("transport_retries", {"count": 0, "status_counts": {}, "request_indices": []})
+    if not trace["steps"] and retries["count"] and trace.get("incomplete"):
+        return result(INCONCLUSIVE, "; ".join(trace["incomplete"]), incomplete=trace["incomplete"], transport_retries=retries)
     try:
         invariants = check_invariants(trace)
     except (KeyError, TypeError, AttributeError) as error:
@@ -90,7 +93,7 @@ def trace_verdict(trace, mode="constInactive", cut="demote", checker=None, timeo
                 and 0 <= receipt["matched_steps"] <= receipt["steps"]
                 and receipt.get("engine") == "python-NativePlayback" and receipt.get("history_model") == "split"
                 and receipt.get("side_arm") == "off" and receipt.get("verdict") in {"PASS", "FAIL"})
-    details = {"checker": record, "invariants": invariants, "unknown": trace.get("unknown", []),
+    details = {"checker": record, "invariants": invariants, "unknown": trace.get("unknown", []), "transport_retries": retries,
                "scope": "observed trace projection, not full lifecycle or TLC verification"}
     if printed_fail:
         return result(NOT_VERIFIED, "checker printed FAIL", **details)
@@ -117,6 +120,8 @@ def trace_check(run, mode="constInactive", cut="demote"):
         return result(verdict, "C4-trace checks saved evidence without builds or provider calls", evidence=bundle["evidence"],
                       summary_sha256=bundle["summary_sha256"], identity=bundle["identity"], model_mode=mode, model_cut=cut,
                       sessions=checks, roster=bundle["roster"], forwarded_POSTs=0,
+                      transport_retries={trace["id"]: trace["transport_retries"] for trace in bundle["traces"]
+                                         if "transport_retries" in trace},
                       observed_modes=sorted({step["mode"] for trace in bundle["traces"] for step in trace["steps"]}),
                       formal_provenance=read_json(SKILL / "provenance.json").get("formal", {}))
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:

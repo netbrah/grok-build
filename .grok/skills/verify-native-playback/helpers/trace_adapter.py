@@ -47,6 +47,28 @@ def streamed_response(path):
     return header, events
 
 
+def sse_stream(text):
+    return any(line.startswith(":") or line.partition(":")[0] in {"data", "event", "id", "retry"}
+               for line in text.splitlines())
+
+
+def transport_failure(path):
+    lines = [line for line in path.read_text().splitlines() if line.strip()]
+    header = json.loads(lines[0]) if lines else {}
+    status = header.get("status")
+    if not isinstance(status, int) or 200 <= status < 300:
+        return None
+    headers = header.get("headers", {})
+    if any(key.lower() == "content-type" and "text/event-stream" in value.lower()
+           for key, value in headers.items()):
+        return None
+    for line in lines[1:]:
+        frame = json.loads(line).get("frame", "")
+        if isinstance(frame, str) and sse_stream(frame):
+            return None
+    return status
+
+
 def replay(body, backend, server_ids, client_ids):
     blocks = parts(body)
     raw = any(server_search(item) or item.get("type") == "tool_search_tool_result" for item in blocks)
@@ -72,6 +94,11 @@ def outer_index(run):
             continue
         request = read_json(path)
         if request.get("method") == "POST" and isinstance(request.get("body"), dict):
+            receipt_path = path.with_suffix(".receipt.json")
+            response = path.with_suffix(".response")
+            status = read_json(receipt_path).get("status") if receipt_path.is_file() else None
+            if isinstance(status, int) and not 200 <= status < 300 and response.is_file() and not sse_stream(response.read_text()):
+                continue
             records.append((path, request, value_hash(request["body"])))
     return records
 
@@ -217,6 +244,8 @@ def adapt_case(case, run, outer):
     unknown = [{"field": field, "reason": "no ordered action or acknowledgment in the saved snapshots"}
                for field in ("Cancel", "Write", "CrashS", "Register", "MidSwitch", "marker-clear", "compaction")]
     steps, prior, server_ids, client_ids, issues = [], [], set(), set(), []
+    retries = {"count": 0, "status_counts": {}, "request_indices": []}
+    failed_requests = {}
     for path in sorted((case / "wire").glob("req-*.json")):
         request = read_json(path)
         if request.get("method") != "POST" or not isinstance(request.get("body"), dict):
@@ -224,13 +253,24 @@ def adapt_case(case, run, outer):
         body = request["body"]
         classification = role(request)
         relative = str(path.relative_to(run))
+        response = path.parent / path.name.replace("req-", "resp-").replace(".json", ".jsonl")
+        status = transport_failure(response) if response.is_file() else None
+        request_key = (request["path"], value_hash(body))
+        if status is not None:
+            retries["count"] += 1
+            status_key = str(status)
+            retries["status_counts"][status_key] = retries["status_counts"].get(status_key, 0) + 1
+            retries["request_indices"].append(int(path.stem.removeprefix("req-")))
+            if classification == "primary":
+                failed_requests.setdefault(request_key, []).append(relative)
+                continue
         if classification != "primary":
             observations["side_sends"].append({"request": relative, "role": classification,
                                                "action": "SideSend" if classification in {"title", "recap", "dashboard"} else UNKNOWN,
                                                "parent_state": UNKNOWN})
             continue
-        response = path.parent / path.name.replace("req-", "resp-").replace(".json", ".jsonl")
         header, events = streamed_response(response)
+        failed_requests.pop(request_key, None)
         items = output_items(events)
         backend = next((value for suffix, value in BACKENDS.items() if request["path"].endswith(suffix)), UNKNOWN)
         model = body.get("model", UNKNOWN)
@@ -238,9 +278,9 @@ def adapt_case(case, run, outer):
             issues.append("Switch action/acknowledgment is UNKNOWN between differing request models")
         searched = any(server_search(item) or item.get("type") in {"tool_search_tool_result", "tool_search_call", "tool_search_output"} for item in items)
         declared = any(tool.get("type", "").startswith("tool_search") for tool in body.get("tools", []))
-        completed = header.get("status") == 200 and terminal(events, request["path"])
+        completed = 200 <= header["status"] < 300 and terminal(events, request["path"])
         if not completed:
-            issues.append("primary response is not a completed HTTP-200 stream: " + relative)
+            issues.append("primary response is not a completed HTTP-2xx stream: " + relative)
         step = {"op": "turn", "b": backend, "sst": bit(config.get(model, {}).get("supports_search_tool")),
                 "out": "ok" if completed else UNKNOWN, "searched": bit(searched) if completed else UNKNOWN,
                 "searchable": "T" if declared else UNKNOWN, **replay(body, backend, server_ids, client_ids),
@@ -266,13 +306,15 @@ def adapt_case(case, run, outer):
                                                     "native_present": any(value["fingerprint"] == fingerprint for value in native.get("raw_blocks", [])) if native["present"] else UNKNOWN})
             if item.get("type") in PROTECTED:
                 prior.append((str(response.relative_to(run)), model, item))
-    if not steps:
+    issues.extend("all transport attempts failed for primary request: " + ", ".join(requests)
+                  for requests in failed_requests.values())
+    if not steps and not failed_requests:
         issues.append("no primary requests were captured")
     for index, step in enumerate(steps):
         unknown.extend({"field": "steps[" + str(index) + "]." + key, "reason": "request/response does not reveal this state"}
                        for key in ("mode", "sst", "raw", "d2", "searchable", "searched", "out") if step[key] == UNKNOWN)
     return {"schema_version": 1, "id": case.name, "kind": "captured", "steps": steps,
-            "observations": observations, "unknown": unknown, "incomplete": issues}
+            "observations": observations, "unknown": unknown, "incomplete": issues, "transport_retries": retries}
 
 
 def adapt_run(run):

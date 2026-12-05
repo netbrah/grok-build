@@ -1,0 +1,100 @@
+test_empty_sse_error_is_not_excluded (test_transport_retries.TransportRetries.test_empty_sse_error_is_not_excluded) ... FAIL
+test_error_sse_is_not_excluded (test_transport_retries.TransportRetries.test_error_sse_is_not_excluded) ... FAIL
+test_exhausted_transport_attempts_stay_inconclusive (test_transport_retries.TransportRetries.test_exhausted_transport_attempts_stay_inconclusive) ... FAIL
+test_failed_different_request_is_not_recovered (test_transport_retries.TransportRetries.test_failed_different_request_is_not_recovered) ... FAIL
+test_failed_side_send_is_reported_but_is_not_a_turn (test_transport_retries.TransportRetries.test_failed_side_send_is_reported_but_is_not_a_turn) ... FAIL
+test_non_200_success_is_complete (test_transport_retries.TransportRetries.test_non_200_success_is_complete) ... FAIL
+test_sol_retries_are_visible_without_model_turns (test_transport_retries.TransportRetries.test_sol_retries_are_visible_without_model_turns) ... FAIL
+test_unterminated_success_after_retries_stays_inconclusive (test_transport_retries.TransportRetries.test_unterminated_success_after_retries_stays_inconclusive) ... FAIL
+
+======================================================================
+FAIL: test_empty_sse_error_is_not_excluded (test_transport_retries.TransportRetries.test_empty_sse_error_is_not_excluded)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/tests/test_transport_retries.py", line 108, in test_empty_sse_error_is_not_excluded
+    self.assertEqual(v.trace_verdict(trace)['verdict'], v.NOT_VERIFIED)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'INCONCLUSIVE' != 'NOT VERIFIED'
+- INCONCLUSIVE
++ NOT VERIFIED
+
+
+======================================================================
+FAIL: test_error_sse_is_not_excluded (test_transport_retries.TransportRetries.test_error_sse_is_not_excluded)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/tests/test_transport_retries.py", line 100, in test_error_sse_is_not_excluded
+    self.assertEqual(v.trace_verdict(trace)['verdict'], v.NOT_VERIFIED)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'INCONCLUSIVE' != 'NOT VERIFIED'
+- INCONCLUSIVE
++ NOT VERIFIED
+
+
+======================================================================
+FAIL: test_exhausted_transport_attempts_stay_inconclusive (test_transport_retries.TransportRetries.test_exhausted_transport_attempts_stay_inconclusive)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/tests/test_transport_retries.py", line 71, in test_exhausted_transport_attempts_stay_inconclusive
+    self.assertIn('all transport attempts failed', check['reason'])
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'all transport attempts failed' not found in 'captured evidence required by this trace is incomplete'
+
+======================================================================
+FAIL: test_failed_different_request_is_not_recovered (test_transport_retries.TransportRetries.test_failed_different_request_is_not_recovered)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/tests/test_transport_retries.py", line 79, in test_failed_different_request_is_not_recovered
+    self.assertTrue(any('all transport attempts failed' in reason for reason in check['incomplete']))
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: False is not true
+
+======================================================================
+FAIL: test_failed_side_send_is_reported_but_is_not_a_turn (test_transport_retries.TransportRetries.test_failed_side_send_is_reported_but_is_not_a_turn)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/tests/test_transport_retries.py", line 115, in test_failed_side_send_is_reported_but_is_not_a_turn
+    self.assertEqual(v.trace_verdict(trace)['verdict'], v.VERIFIED)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'INCONCLUSIVE' != 'VERIFIED'
+- INCONCLUSIVE
++ VERIFIED
+
+
+======================================================================
+FAIL: test_non_200_success_is_complete (test_transport_retries.TransportRetries.test_non_200_success_is_complete)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/tests/test_transport_retries.py", line 92, in test_non_200_success_is_complete
+    self.assertEqual(trace['steps'][0]['out'], 'ok')
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'UNKNOWN' != 'ok'
+- UNKNOWN
++ ok
+
+
+======================================================================
+FAIL: test_sol_retries_are_visible_without_model_turns (test_transport_retries.TransportRetries.test_sol_retries_are_visible_without_model_turns)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/tests/test_transport_retries.py", line 52, in test_sol_retries_are_visible_without_model_turns
+    self.assertEqual(v.trace_verdict(trace)['verdict'], v.VERIFIED)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'INCONCLUSIVE' != 'VERIFIED'
+- INCONCLUSIVE
++ VERIFIED
+
+
+======================================================================
+FAIL: test_unterminated_success_after_retries_stays_inconclusive (test_transport_retries.TransportRetries.test_unterminated_success_after_retries_stays_inconclusive)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/tests/test_transport_retries.py", line 85, in test_unterminated_success_after_retries_stays_inconclusive
+    self.assertEqual(len(trace['steps']), 1)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 13 != 1
+
+----------------------------------------------------------------------
+Ran 8 tests in 0.955s
+
+FAILED (failures=8)

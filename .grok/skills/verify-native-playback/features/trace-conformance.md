@@ -7,6 +7,8 @@
 - Unknown observations remain `UNKNOWN` and do not constrain model reachability. They remain missing lifecycle coverage.
 - Separate predicates check known replay safety, cancellation markers, pending-switch outcomes, protected byte hashes, duplicate results, and referenced native blobs.
 - The wrapper requires a completed, matching checker receipt. Printed FAIL, including FAIL with exit zero, is NOT VERIFIED.
+- Non-2xx POST attempts without SSE are recorded as `transport_retries`, not model turns or outer attribution candidates. Each session reports the count, HTTP status counts, and request indices. The C4 summary also lists retries by session.
+- A later completed 2xx stream resolves failed attempts with the same path and request-body hash. Exhausted primary requests and unterminated 2xx streams remain incomplete evidence. The existing HTTP-200 wire invariant is unchanged.
 
 ## How to get to it (user POV)
 
