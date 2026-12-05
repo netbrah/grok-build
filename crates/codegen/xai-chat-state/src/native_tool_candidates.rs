@@ -21,6 +21,12 @@ pub struct NativeToolCandidates {
 }
 
 impl NativeToolCandidates {
+    /// The specs this build will declare. The native-history predicate reads this
+    /// list once, through `has_searchable_tools`, and does not invent a second surface.
+    pub fn specs(&self) -> &[ToolSpec] {
+        &self.specs
+    }
+
     /// Preserve prepared builtin specs without adding MCP membership.
     pub fn builtins_only(specs: Vec<ToolSpec>) -> Self {
         Self {
@@ -52,6 +58,18 @@ impl NativeToolCandidates {
     /// Select MCP exposure using the captured request row.
     pub fn select_for_row(self, config: &SamplingConfig) -> Vec<ToolSpec> {
         self.select_with_identity(config).0
+    }
+
+    /// Drop named tools and keep the eligible-input positions aligned.
+    pub fn without_names(self, names: &[&str]) -> Self {
+        let positions: Vec<usize> = self
+            .specs
+            .iter()
+            .enumerate()
+            .filter(|(_, spec)| !names.contains(&spec.name.as_str()))
+            .map(|(position, _)| position)
+            .collect();
+        self.filter_positions(&positions)
     }
 
     /// Transform prepared specs, preserving membership only for surviving tools.

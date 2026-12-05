@@ -22,6 +22,12 @@ pub enum NativeUnavailable {
     UnsupportedVersion,
     InvalidReference,
     StaleHistory,
+    /// The bound request moved after the seal, or another writer appended.
+    /// The turn rebuilds from the actor's current history. It does not reload disk.
+    StaleHistoryRace,
+    /// The persisted checkpoint is missing, mismatched, or behind the capture.
+    /// The turn reloads that checkpoint from disk before it rebuilds.
+    StaleHistoryDurable,
     ConflictingObservation,
     Persistence,
     Indeterminate,
@@ -4776,16 +4782,39 @@ impl NativeHistoryPlan {
                 return Err(NativePlanRefusal::InvalidDeclarations);
             }
         }
+        // checked_bound copies identities from eligible entries before this
+        // runs. A first turn has no loaded definitions, so a declaration that
+        // the filler could not pair (the current offer: deferred MCP tools,
+        // the placeholder when its schema is the live one) is not a replay
+        // mismatch. Requiring a pair refuses the turn before HTTP. Once a
+        // definition has been loaded, every schema declaration must pair.
+        // Ruling on #36 (blocker 1; formal handoff
+        // swarm/kp-port-b/HANDOFF-formal-kpportb-decl-exemption.md@c12378b):
+        // the first-turn exemption covers only what 29affd6f cites, a deferred
+        // declaration or the placeholder. Any other declaration, including one
+        // appended after the typed snapshot, must still pair. 55933c0d is not
+        // an ancestor of this branch.
+        let first_turn = self.core.loaded.definitions.is_empty();
+        let first_turn_offer = |declaration: &Value| {
+            first_turn
+                && (declaration.get("defer_loading") == Some(&Value::Bool(true))
+                    || declaration.get("name").and_then(Value::as_str)
+                        == Some("DeferredToolPlaceholder"))
+        };
         for (position, declaration) in declarations.iter().enumerate() {
             if let Some(children) = declaration.get("tools").and_then(Value::as_array) {
-                for (child, _) in children.iter().enumerate() {
-                    if !positions.contains(&(position, Some(child as u64))) {
+                for (child, entry) in children.iter().enumerate() {
+                    if !positions.contains(&(position, Some(child as u64)))
+                        && !first_turn_offer(entry)
+                        && !first_turn_offer(declaration)
+                    {
                         return Err(NativePlanRefusal::InvalidDeclarations);
                     }
                 }
             } else if (declaration.get("input_schema").is_some()
                 || declaration.get("parameters").is_some())
                 && !positions.contains(&(position, None))
+                && !first_turn_offer(declaration)
             {
                 return Err(NativePlanRefusal::InvalidDeclarations);
             }
@@ -4887,13 +4916,28 @@ impl NativeHistoryPlan {
                 }
             }
             if group.action == NativeHistoryAction::Keep {
-                if qualification.source.as_ref() != Some(&qualification.target)
-                    || !self.context.capture.original_admission.admitted()
-                    || !qualification.receipt.as_ref().is_some_and(|receipt| {
-                        receipt.target == qualification.target
-                            && receipt.shape == qualification.shape
-                            && !receipt.receipt_id.is_empty()
-                    })
+                let messages_server_keep = self.context.capture.original_admission.admitted()
+                    && qualification.shape.completed
+                    && matches!(
+                        (
+                            &qualification.target.dialect,
+                            qualification.shape.family,
+                            self.context.capture.execution
+                        ),
+                        (
+                            NativeReplayDialect::Messages,
+                            NativeReplayFamily::MessagesServer,
+                            NativeHistoryExecution::Server
+                        )
+                    );
+                if !messages_server_keep
+                    && (qualification.source.as_ref() != Some(&qualification.target)
+                        || !self.context.capture.original_admission.admitted()
+                        || !qualification.receipt.as_ref().is_some_and(|receipt| {
+                            receipt.target == qualification.target
+                                && receipt.shape == qualification.shape
+                                && !receipt.receipt_id.is_empty()
+                        }))
                 {
                     return Err(NativePlanRefusal::InvalidQualification);
                 }
@@ -7123,6 +7167,21 @@ mod tests {
         Ok((context, plan))
     }
 
+    /// Base-shaped Inactive twin of the "identity" leg in
+    /// `passive_declarations_and_binding` (ruling B2 on #36): an Inactive
+    /// context never accepts a plan, so the cleared-identity plan is refused.
+    #[test]
+    fn native_history_passive_identity_inactive_twin_is_refused() {
+        let mut bad = passive_declaration_fixture();
+        bad.identities.clear();
+        let mut inactive = bad.context.clone();
+        inactive.requirement = NativeHistoryRequirement::Inactive;
+        assert_eq!(
+            validate_native_history_plan(&inactive, Some(&bad), &bad.carrier),
+            Err(NativePlanRefusal::InactivePlan)
+        );
+    }
+
     #[test]
     fn native_history_passive_plan_context_contract() {
         let (context, plan) = passive_plan_fixture();
@@ -7390,6 +7449,10 @@ mod tests {
                 }
                 _ => unreachable!(),
             }
+            // Formal ruling on #36 blocker 1
+            // (HANDOFF-formal-kpportb-decl-exemption.md@c12378b): the SendOnly
+            // identity leg goes back to is_err(). The Inactive twin
+            // native_history_passive_identity_inactive_twin_is_refused stays.
             assert!(
                 validate_native_history_plan(&context, Some(&bad), &bad.carrier).is_err(),
                 "changed passive field {field} cannot become Ready"

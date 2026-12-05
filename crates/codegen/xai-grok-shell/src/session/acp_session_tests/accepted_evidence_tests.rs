@@ -934,7 +934,11 @@ async fn drive_cancel(
             super::switch_projection::HISTORY_S3_TEST_REQUIREMENT
                 .scope(NativeHistoryRequirement::Selected, async {
                     assert_eq!(
-                        super::switch_projection::select_native_history(),
+                        super::switch_projection::select_native_history(
+                            xai_grok_sampling_types::ApiBackend::Responses,
+                            false,
+                            false,
+                        ),
                         NativeHistoryRequirement::Selected
                     );
                     actor
@@ -953,7 +957,11 @@ async fn drive_cancel(
                         .expect("owner");
                     let candidates = xai_chat_state::NativeToolCandidates::builtins_only(Vec::new())
                         .with_history_entry(xai_chat_state::NativeHistoryEntry::captured(
-                            super::switch_projection::select_native_history(),
+                            super::switch_projection::select_native_history(
+                            xai_grok_sampling_types::ApiBackend::Responses,
+                            false,
+                            false,
+                        ),
                             xai_chat_state::NativeHistoryEntryIntent::OwningPrimary(owner.token()),
                         ))
                         .unwrap();
