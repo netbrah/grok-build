@@ -8110,9 +8110,19 @@ async fn capture_completed_group(h: &TestHarness, request: &str, admit: bool) ->
     h.handle.read_native_history().await.unwrap().checkpoint.unwrap()
 }
 
+// add35/add36/add37 (rulings on #36 blocker 2) supersede fc38548c for live
+// Selected Messages: an admitted, Completed Messages group Keeps through the
+// request-local live qualification (receipt id NATIVE_LIVE_MESSAGES_RECEIPT_ID)
+// even with an Unknown origin or no catalog receipt. The catalog arm still
+// needs a Known origin and "offline-approved"; the receipt id tells the arms
+// apart. Nothing is written onto producing_bindings.
+// The admit=false leg is a live same-session capture replayed from the
+// in-memory checkpoint (add37), the same class as a1/c26.
 #[tokio::test]
 async fn admitted_completed_group_keeps_on_replay() {
-    use xai_grok_sampling_types::conversation::projection::NativeHistoryAction;
+    use xai_grok_sampling_types::conversation::projection::{
+        NativeHistoryAction, NATIVE_LIVE_MESSAGES_RECEIPT_ID,
+    };
     let (route, domain) = keep_route();
     let request = xai_grok_sampling_types::ConversationRequest::default();
     let admitted = capture_completed_group(&TestHarness::new(), "keep-admitted", true).await;
@@ -8121,11 +8131,33 @@ async fn admitted_completed_group_keeps_on_replay() {
         actions.contains(&NativeHistoryAction::Keep),
         "an admitted completed group keeps, actions={actions:?}"
     );
+    assert_eq!(admitted.source.producing_bindings[0].origin["status"], "Known");
+    assert_eq!(
+        admitted.source.producing_bindings[0].receipt.as_deref(),
+        Some("offline-approved")
+    );
+    assert_eq!(
+        a1_live_receipt_id(&admitted, &route, &domain).as_deref(),
+        Some("offline-approved"),
+        "the catalog arm"
+    );
     let plain = capture_completed_group(&TestHarness::new(), "keep-plain", false).await;
     let plain_actions = plain.qualified_group_actions(&request, &route, &domain).unwrap();
+    assert_eq!(plain.source.producing_bindings[0].origin["status"], "Unknown");
+    assert_eq!(plain.source.producing_bindings[0].receipt, None);
     assert!(
-        !plain_actions.contains(&NativeHistoryAction::Keep),
-        "a group without origin and receipt does not keep, actions={plain_actions:?}"
+        plain_actions.contains(&NativeHistoryAction::Keep),
+        "a same-session group without a catalog origin and receipt Keeps through the live mint, actions={plain_actions:?}"
+    );
+    assert_eq!(
+        a1_live_receipt_id(&plain, &route, &domain).as_deref(),
+        Some(NATIVE_LIVE_MESSAGES_RECEIPT_ID),
+        "the live arm, not the catalog arm"
+    );
+    assert_eq!(plain.source.producing_bindings[0].origin["status"], "Unknown");
+    assert_eq!(
+        plain.source.producing_bindings[0].receipt, None,
+        "the live receipt is request-local"
     );
 }
 
