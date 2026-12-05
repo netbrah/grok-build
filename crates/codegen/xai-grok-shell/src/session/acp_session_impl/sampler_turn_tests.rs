@@ -10660,6 +10660,137 @@ async fn native_history_identity_invalidates_loaded_authority() {
     }).await;
 }
 
+// PR36-1 F2(i) (review of #36): the identity guard omits search_tool and
+// use_tool only when the request no longer declares them (the turn build drops
+// them, `turn.rs` `without_names`). The guard also runs on Inactive rows. If
+// the request on an admitted Messages row still declares either name while the
+// prepared bundle does not select it, the length and element comparison at
+// sampler_turn.rs:615-629 refuses the request. The control is the same request
+// as built, with no extra declaration, and passes.
+#[tokio::test(flavor = "current_thread")]
+async fn pr36_1_declared_bridge_names_still_refuse_on_admitted_messages_row() {
+    tokio::task::LocalSet::new().run_until(async {
+        let wire = ParentGoldenWire::start().await;
+        let fixture = a2_projection_fixture(
+            &ApiBackend::Messages,
+            true,
+            "xai",
+            A2Inventory::BridgeOnly,
+            &wire,
+        )
+        .await;
+        let actor = &fixture.actor;
+        assert_eq!(
+            crate::session::acp_session::switch_projection::select_native_history(
+                ApiBackend::Messages,
+                true,
+                true
+            ),
+            xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive,
+            "production is Inactive here; the guard is not gated on Selected"
+        );
+        let (prepared, _) = actor.prepare_native_tool_candidates_timed().await;
+        let bundle = actor.prepared_tool_bundle(&prepared);
+        let projection = super::BridgeDeclarationProjection::prepared(
+            bundle,
+            prepared.mcp_specs.iter().map(|spec| spec.name.clone()).collect(),
+        );
+        let (built, binding) = a2_build_projection_request(actor, &projection).await;
+        let mut built = built;
+        built.search_admission = Some(xai_grok_sampling_types::SearchAdmission {
+            supports_search_tool: true,
+            has_searchable_tools: true,
+        });
+        let names: Vec<_> = built.tools.iter().map(|tool| tool.name.clone()).collect();
+        assert!(
+            names.iter().all(|name| name != "search_tool" && name != "use_tool"),
+            "the prepared bundle does not select either name: {names:?}"
+        );
+        assert!(
+            built
+                .tools
+                .iter()
+                .any(|tool| tool.exposure == xai_grok_sampling_types::ToolExposure::Deferred),
+            "the admitted gate sees a deferred tool: {names:?}"
+        );
+        assert_eq!(binding.config.api_backend, ApiBackend::Messages);
+        assert!(binding.config.supports_search_tool);
+        let mut control = built.clone();
+        actor
+            .project_bound_bridge_declarations(&mut control, &binding, &projection)
+            .expect("the request as built passes");
+        for declared_names in [
+            &["search_tool"][..],
+            &["use_tool"][..],
+            &["search_tool", "use_tool"][..],
+        ] {
+            let mut request = built.clone();
+            for name in declared_names {
+                request
+                    .tools
+                    .push(crate::session::acp_session::support::declared_tool_spec(name));
+            }
+            let message = actor
+                .project_bound_bridge_declarations(&mut request, &binding, &projection)
+                .expect_err(&format!("a request that still declares {declared_names:?} is refused"))
+                .to_string();
+            assert!(
+                message.contains("prepared bridge identity is unavailable or mismatched"),
+                "refused by the identity comparison for {declared_names:?}: {message}"
+            );
+        }
+    })
+    .await;
+}
+
+// PR36-1 F2(i) companion: when the request declares a name the prepared bundle
+// also selects (an exact-name builtin called search_tool or use_tool), the
+// guard compares it like any other tool and passes. This is why the omission
+// in the guard is conditional on the request no longer declaring the name.
+#[tokio::test(flavor = "current_thread")]
+async fn pr36_1_declared_and_bundled_bridge_names_pass_on_admitted_messages_row() {
+    tokio::task::LocalSet::new().run_until(async {
+        let wire = ParentGoldenWire::start().await;
+        let fixture = a2_projection_fixture(
+            &ApiBackend::Messages,
+            true,
+            "xai",
+            A2Inventory::Mixed,
+            &wire,
+        )
+        .await;
+        let actor = &fixture.actor;
+        let (prepared, _) = actor.prepare_native_tool_candidates_timed().await;
+        let bundle = actor.prepared_tool_bundle(&prepared);
+        let projection = super::BridgeDeclarationProjection::prepared(
+            bundle,
+            prepared.mcp_specs.iter().map(|spec| spec.name.clone()).collect(),
+        );
+        let (mut request, binding) = a2_build_projection_request(actor, &projection).await;
+        request.search_admission = Some(xai_grok_sampling_types::SearchAdmission {
+            supports_search_tool: true,
+            has_searchable_tools: true,
+        });
+        let names: Vec<_> = request.tools.iter().map(|tool| tool.name.clone()).collect();
+        assert!(
+            names.iter().any(|name| name == "search_tool")
+                && names.iter().any(|name| name == "use_tool"),
+            "the request declares both names and the bundle selects them: {names:?}"
+        );
+        assert!(
+            request
+                .tools
+                .iter()
+                .any(|tool| tool.exposure == xai_grok_sampling_types::ToolExposure::Deferred),
+            "the admitted gate sees a deferred tool: {names:?}"
+        );
+        actor
+            .project_bound_bridge_declarations(&mut request, &binding, &projection)
+            .expect("a declared and bundled name is compared and matches");
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn native_history_bridge_r11_uses_neutral_group_projection() {
     // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
