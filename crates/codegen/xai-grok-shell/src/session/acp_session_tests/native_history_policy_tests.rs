@@ -15926,6 +15926,131 @@ fn messages_discovery_history_sends_without_stale_history() {
     })
 }
 
+// PR36-1 (blocker on #36): an admitted Messages row with an MCP server
+// attached must send on its first turn in production (Inactive). The MCP
+// bridge registers search_tool and use_tool; the admitted-Messages build drops
+// them, and the bridge identity guard must agree with that request.
+#[test]
+fn pr36_1_admitted_messages_row_with_mcp_bridge_sends_on_inactive() {
+    use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
+    assert_eq!(
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
+        NativeHistoryRequirement::Inactive,
+        "production is pinned Inactive without the opt-in"
+    );
+    super::length_salvage_tests::block_on_session(|| {
+        super::length_salvage_tests::current_thread_local(async {
+            let server = xai_grok_test_support::MockInferenceServer::start()
+                .await
+                .expect("mock server");
+            server.enqueue_response(
+                "/v1/messages",
+                super::length_salvage_tests::messages_stop_sse("first turn answered"),
+            );
+            let session = NativeHistorySession::new(&server).await;
+            let actor = session.actor.clone();
+            actor.agent.replace(
+                super::support::test_agent_with_tools(vec![
+                    xai_grok_tools::registry::types::ToolConfig::for_tool::<
+                        xai_grok_tools::implementations::grok_build::read_file::ReadFileTool,
+                    >()
+                    .with_name("warehouse_lookup"),
+                    xai_grok_tools::registry::types::ToolConfig::for_tool::<
+                        xai_grok_tools::implementations::search_tool::SearchTool,
+                    >()
+                    .with_name("search_tool"),
+                    xai_grok_tools::registry::types::ToolConfig::for_tool::<
+                        xai_grok_tools::implementations::use_tool::UseTool,
+                    >()
+                    .with_name("use_tool"),
+                ])
+                .await,
+            );
+            actor
+                .agent
+                .borrow()
+                .tool_bridge()
+                .register_mcp_tools(
+                    "refprobe__probe".into(),
+                    U5aClientTool {
+                        name: "refprobe__probe",
+                        kind: xai_grok_tools::types::tool::ToolKind::Other,
+                        executions: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    },
+                    Some(serde_json::json!({
+                        "type": "object",
+                        "properties": {"target": {"type": "string"}},
+                        "required": ["target"],
+                        "additionalProperties": false
+                    })),
+                )
+                .expect("register refprobe tool");
+            let mut sampling = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            sampling.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+            sampling.supports_search_tool = true;
+            actor.chat_state_handle.update_sampling_config(sampling);
+            let mut entry = super::support::entry_with_search_flag("test", true);
+            entry.info.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+            entry.api_base_url = Some(server.url());
+            entry.api_key = Some("test-key".into());
+            actor.models_manager.insert_test_entry("test", entry);
+            actor
+                .session_turn_active
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            actor
+                .chat_state_handle
+                .push_user_message_and_ack(ConversationItem::user("probe the reference server"))
+                .await;
+            let mut prepare = |_request: &mut ConversationRequest,
+                               _: &xai_chat_state::RequestTransportBinding| { Ok(()) };
+            let mut salvage = super::length_salvage::LengthSalvage::new(None);
+            let mut sampling_totals = Default::default();
+            let outcome = actor
+                .process_conversation_turn_for_native_history_test(
+                    "pr36-1-first",
+                    None,
+                    None,
+                    None,
+                    &mut salvage,
+                    &mut sampling_totals,
+                    &mut prepare,
+                )
+                .await;
+            actor
+                .session_turn_active
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            let err = outcome
+                .as_ref()
+                .err()
+                .map(|error| format!("{error}"))
+                .unwrap_or_default();
+            assert!(
+                outcome.is_ok(),
+                "an admitted Messages row with an MCP server must send on Inactive: {err}"
+            );
+            let body = server
+                .requests()
+                .into_iter()
+                .filter(|request| request.path == "/v1/messages")
+                .filter_map(|request| serde_json::to_string(&request.body).ok())
+                .find(|body| body.contains("probe the reference server"))
+                .unwrap_or_default();
+            assert!(
+                body.contains("probe the reference server"),
+                "the first turn reached the wire: {err}"
+            );
+            assert!(
+                body.contains("refprobe__probe"),
+                "the deferred MCP tool is declared: {body}"
+            );
+            assert!(
+                !body.contains("\"name\":\"search_tool\"") && !body.contains("\"name\":\"use_tool\""),
+                "the admitted Messages build drops the bridge tools: {body}"
+            );
+        });
+    });
+}
+
 fn body_has_raw_server_tool_use(body: &str) -> bool {
     fn walk(value: &serde_json::Value) -> bool {
         match value {
