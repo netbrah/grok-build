@@ -16051,6 +16051,154 @@ fn pr36_1_admitted_messages_row_with_mcp_bridge_sends_on_inactive() {
     });
 }
 
+#[test]
+fn messages_discovery_history_inactive_twin_stays_neutral() {
+    // add35 Inactive twin (ruling on #36 blocker 2): the same history with no
+    // row-selector opt-in. Production is pinned Inactive, so no live
+    // qualification is minted and the group goes neutral.
+    use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
+    assert_eq!(
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
+        NativeHistoryRequirement::Inactive,
+        "production is pinned Inactive without the opt-in"
+    );
+    super::length_salvage_tests::block_on_session(|| {
+        super::length_salvage_tests::current_thread_local(async {
+            let server = xai_grok_test_support::MockInferenceServer::start()
+                .await
+                .expect("mock server");
+            server.enqueue_response(
+                "/v1/messages",
+                messages_discovery_pair_sse("searched the warehouse"),
+            );
+            server.enqueue_response(
+                "/v1/messages",
+                super::length_salvage_tests::messages_stop_sse("repeated the warehouse result"),
+            );
+            let session = NativeHistorySession::new(&server).await;
+            let actor = session.actor.clone();
+            actor.agent.replace(
+                super::support::test_agent_with_tools(vec![
+                    xai_grok_tools::registry::types::ToolConfig::for_tool::<
+                        xai_grok_tools::implementations::grok_build::read_file::ReadFileTool,
+                    >()
+                    .with_name("warehouse_lookup"),
+                ])
+                .await,
+            );
+            actor
+                .agent
+                .borrow()
+                .tool_bridge()
+                .register_mcp_tools(
+                    "speedread__read".into(),
+                    U5aClientTool {
+                        name: "speedread__read",
+                        kind: xai_grok_tools::types::tool::ToolKind::Other,
+                        executions: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    },
+                    Some(serde_json::json!({
+                        "type": "object",
+                        "properties": {"targets": {"type": "array"}},
+                        "required": ["targets"],
+                        "additionalProperties": false
+                    })),
+                )
+                .expect("register speedread tool");
+            let mut sampling = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            sampling.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+            sampling.supports_search_tool = true;
+            actor.chat_state_handle.update_sampling_config(sampling);
+            let mut entry = super::support::entry_with_search_flag("test", true);
+            entry.info.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+            entry.api_base_url = Some(server.url());
+            entry.api_key = Some("test-key".into());
+            actor.models_manager.insert_test_entry("test", entry);
+            let mut run_turn = |prompt: &'static str, id: &'static str| {
+                let actor = actor.clone();
+                async move {
+                    actor
+                        .session_turn_active
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    actor
+                        .chat_state_handle
+                        .push_user_message_and_ack(ConversationItem::user(prompt))
+                        .await;
+                    let mut prepare = |_request: &mut ConversationRequest,
+                                       _: &xai_chat_state::RequestTransportBinding| {
+                        Ok(())
+                    };
+                    let mut salvage = super::length_salvage::LengthSalvage::new(None);
+                    let mut sampling_totals = Default::default();
+                    let outcome = actor
+                        .process_conversation_turn_for_native_history_test(
+                            id,
+                            None,
+                            None,
+                            None,
+                            &mut salvage,
+                            &mut sampling_totals,
+                            &mut prepare,
+                        )
+                        .await;
+                    actor
+                        .session_turn_active
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                    outcome
+                }
+            };
+            let first = run_turn("admitted search turn", "discovery-first").await;
+            let first_err = first
+                .as_ref()
+                .err()
+                .map(|error| format!("{error}"))
+                .unwrap_or_default();
+            assert!(
+                first.is_ok(),
+                "the turn that receives server_tool_use must complete: {first_err}"
+            );
+            let second = run_turn("discovery history turn", "discovery-history").await;
+            let err = second
+                .as_ref()
+                .err()
+                .map(|error| format!("{error}"))
+                .unwrap_or_default();
+            assert!(
+                second.is_ok(),
+                "discovery history refused the next Messages send: {err}"
+            );
+            assert!(
+                !err.contains("StaleHistory")
+                    && !err.contains("InvalidHistory")
+                    && !err.contains("InvalidDeclarations"),
+                "discovery history refused the next Messages send: {err}"
+            );
+            let sent: Vec<_> = server
+                .requests()
+                .into_iter()
+                .filter(|request| request.path == "/v1/messages")
+                .collect();
+            let body = sent
+                .iter()
+                .filter_map(|request| serde_json::to_string(&request.body).ok())
+                .find(|body| body.contains("discovery history turn"))
+                .unwrap_or_default();
+            assert!(
+                body.contains("discovery history turn"),
+                "discovery history sent nothing: {err}"
+            );
+            // Inactive builds no native plan, so discovery_tier never runs on
+            // this send (the early demote is pinned at the qualification
+            // level by chat-state c27). The send keeps base's lowering: no raw
+            // server_tool_use block is replayed.
+            assert!(
+                !body_has_raw_server_tool_use(&body),
+                "Inactive does not replay a raw server_tool_use: {body}"
+            );
+        });
+    });
+}
+
 fn body_has_raw_server_tool_use(body: &str) -> bool {
     fn walk(value: &serde_json::Value) -> bool {
         match value {
