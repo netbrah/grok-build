@@ -698,11 +698,14 @@ pub(crate) fn parse_remote_model_value(
         .get("multiAgentV2")
         .or_else(|| obj.get("multi_agent_v2"))
         .and_then(|v| v.as_bool());
-    let strict_responses_input = obj
+    // np-fix-strict-infer: keep "absent" distinct from an explicit `false`.
+    // `resolve_model_list` donates the bundled row's flag or infers it from
+    // the model family when the row omits it; an explicit value always wins.
+    let feed_strict_responses_input = obj
         .get("strictResponsesInput")
         .or_else(|| obj.get("strict_responses_input"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+        .and_then(|v| v.as_bool());
+    let strict_responses_input = feed_strict_responses_input.unwrap_or(false);
     let observed_search_tool = obj
         .get("supportsSearchTool")
         .or_else(|| obj.get("supports_search_tool"))
@@ -830,6 +833,7 @@ pub(crate) fn parse_remote_model_value(
         feed_max_input_tokens,
         feed_max_output_tokens,
         feed_api_backend,
+        feed_strict_responses_input,
         max_completion_tokens,
         temperature: get_f64(obj, "temperature").map(|v| v as f32),
         top_p: get_f64(obj, "topP")

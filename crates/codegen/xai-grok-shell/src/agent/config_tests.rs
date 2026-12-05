@@ -12718,3 +12718,224 @@ fn user_override_adds_api_key_to_default_model() {
         "base_url should inherit from default, not be stale"
     );
 }
+
+/// np-fix-strict-infer (ruling 15 addendum 4): how a resolved row gets
+/// `strict_responses_input` when the live catalog row omits the flag.
+/// Rows go through the production seam: `parse_remote_model_value` ->
+/// `build_prefetched_map` -> `resolve_model_list`.
+mod strict_infer {
+    use super::*;
+
+    /// Hermetic env: no endpoint override or credential env leaks in.
+    /// Callers MUST be `#[serial]`.
+    fn hermetic_env() -> Vec<EnvGuard> {
+        [
+            "GROK_CLI_CHAT_PROXY_BASE_URL",
+            "GROK_XAI_API_BASE_URL",
+            "GROK_MODELS_BASE_URL",
+            "GROK_MODELS_LIST_URL",
+        ]
+        .iter()
+        .map(|key| EnvGuard::unset(key))
+        .collect()
+    }
+
+    fn stock_cfg() -> Config {
+        let cfg = Config::new_from_toml_cfg(&toml::Value::Table(Default::default()))
+            .expect("empty config parses");
+        assert!(!cfg.endpoints.has_custom_endpoint());
+        cfg
+    }
+
+    fn custom_endpoint_cfg() -> Config {
+        let raw: toml::Value = toml::from_str(
+            r#"
+                [endpoints]
+                models_base_url = "https://models.example.test/v1"
+            "#,
+        )
+        .unwrap();
+        let cfg = Config::new_from_toml_cfg(&raw).expect("config parses");
+        assert!(cfg.endpoints.has_custom_endpoint());
+        cfg
+    }
+
+    /// Resolve one live catalog row (exact JSON as the feed sends it).
+    fn resolve_row(cfg: &Config, live: serde_json::Value) -> ModelInfo {
+        let key = live
+            .get("id")
+            .and_then(|v| v.as_str())
+            .expect("row id")
+            .to_owned();
+        let parsed = crate::remote::client::parse_remote_model_value(
+            &live,
+            "https://catalog.example.test/v1",
+            &IndexMap::new(),
+        )
+        .expect("row parses");
+        let prefetched =
+            crate::agent::remote_config::fetch::build_prefetched_map(vec![parsed], None);
+        let resolved = resolve_model_list(cfg, Some(prefetched));
+        resolved
+            .get(&key)
+            .unwrap_or_else(|| panic!("{key} resolves"))
+            .info
+            .clone()
+    }
+
+    /// A live gpt row shaped like a LiteLLM-style `/v1/models` row: no
+    /// `apiBackend`, no strict flag, no capability fields.
+    fn bare_gpt_row(id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "object": "model",
+            "owned_by": "openai",
+            "mode": "responses",
+            "max_input_tokens": 272000,
+            "max_output_tokens": 128000,
+        })
+    }
+
+    /// s1 (RED before the fix): a prefetched gpt Responses row with no
+    /// flag (and no bundled donor) resolves strict.
+    #[test]
+    #[serial]
+    fn s1_prefetched_gpt_responses_row_without_flag_resolves_strict() {
+        let _guards = hermetic_env();
+        let cfg = stock_cfg();
+        for id in [
+            "gpt-6.5-strictinfer",
+            "gpt-5.9-strictinfer",
+            "o4-strictinfer",
+        ] {
+            let info = resolve_row(&cfg, bare_gpt_row(id));
+            assert_eq!(info.api_backend, ApiBackend::Responses, "{id}: backend");
+            assert!(
+                info.strict_responses_input,
+                "{id}: a gpt Responses row with no flag must resolve strict"
+            );
+        }
+    }
+
+    /// s2 (RED before the fix): on a custom models endpoint (bundled rows
+    /// skipped, no donor) a gpt row with no flag resolves strict.
+    #[test]
+    #[serial]
+    fn s2_custom_endpoint_gpt_row_without_flag_resolves_strict() {
+        let _guards = hermetic_env();
+        let cfg = custom_endpoint_cfg();
+        for id in ["gpt-6.1-sol", "gpt-6.5-strictinfer"] {
+            let info = resolve_row(&cfg, bare_gpt_row(id));
+            assert_eq!(info.api_backend, ApiBackend::Responses, "{id}: backend");
+            assert!(
+                info.strict_responses_input,
+                "{id}: a custom-endpoint gpt Responses row with no flag must resolve strict"
+            );
+        }
+    }
+
+    /// s3 (pin): an explicit `false` on the row stays lenient, in both
+    /// spellings, on a donor-less row, on a row whose bundled donor is
+    /// strict, and on a custom endpoint.
+    #[test]
+    #[serial]
+    fn s3_explicit_false_stays_lenient() {
+        let _guards = hermetic_env();
+        for (cfg_name, cfg) in [("stock", stock_cfg()), ("custom", custom_endpoint_cfg())] {
+            for id in ["gpt-6.5-strictinfer", "gpt-6.1-sol"] {
+                for alias in ["strictResponsesInput", "strict_responses_input"] {
+                    let mut live = bare_gpt_row(id);
+                    live[alias] = false.into();
+                    let info = resolve_row(&cfg, live);
+                    assert_eq!(info.api_backend, ApiBackend::Responses, "{cfg_name}/{id}");
+                    assert!(
+                        !info.strict_responses_input,
+                        "{cfg_name}/{id}/{alias}: explicit false must stay lenient"
+                    );
+                }
+            }
+        }
+    }
+
+    /// s4 (pin): grok and gemini Responses rows with no flag stay lenient,
+    /// including bundled slugs on a custom endpoint where no donor exists
+    /// (04:09: `grok-4.7` stays lenient). An `api_backend`-only inference
+    /// fails here.
+    #[test]
+    #[serial]
+    fn s4_grok_and_gemini_responses_rows_stay_lenient() {
+        let _guards = hermetic_env();
+        let rows = [
+            "grok-4.7",
+            "grok-4.9-strictinfer",
+            "gemini-3.1-pro-preview",
+            "gemini-3.9-strictinfer",
+        ];
+        for (cfg_name, cfg) in [("stock", stock_cfg()), ("custom", custom_endpoint_cfg())] {
+            for id in rows {
+                let live = serde_json::json!({
+                    "id": id,
+                    "object": "model",
+                    "apiBackend": "responses",
+                    "max_input_tokens": 1000000,
+                });
+                let info = resolve_row(&cfg, live);
+                assert_eq!(info.api_backend, ApiBackend::Responses, "{cfg_name}/{id}");
+                assert!(
+                    !info.strict_responses_input,
+                    "{cfg_name}/{id}: a non-OpenAI Responses row must stay lenient"
+                );
+            }
+        }
+    }
+
+    /// s6 (pin, add4 risk carve-out): an `-oss` open-weight gpt slug on the
+    /// Responses wire with no flag stays lenient; an explicit `true` wins.
+    #[test]
+    #[serial]
+    fn s6_gpt_oss_responses_row_stays_lenient_unless_flagged() {
+        let _guards = hermetic_env();
+        for (cfg_name, cfg) in [("stock", stock_cfg()), ("custom", custom_endpoint_cfg())] {
+            let live = serde_json::json!({
+                "id": "gpt-oss-120b",
+                "object": "model",
+                "apiBackend": "responses",
+            });
+            let info = resolve_row(&cfg, live.clone());
+            assert_eq!(info.api_backend, ApiBackend::Responses, "{cfg_name}");
+            assert!(
+                !info.strict_responses_input,
+                "{cfg_name}: -oss stays lenient"
+            );
+            let mut flagged = live;
+            flagged["strictResponsesInput"] = true.into();
+            assert!(
+                resolve_row(&cfg, flagged).strict_responses_input,
+                "{cfg_name}: explicit true wins"
+            );
+        }
+    }
+
+    /// s5 (pin): every bundled strict row survives a prefetch of the same
+    /// key that omits the flag.
+    #[test]
+    #[serial]
+    fn s5_bundled_strict_row_survives_prefetch_without_flag() {
+        let _guards = hermetic_env();
+        let cfg = stock_cfg();
+        let strict_rows: Vec<_> = crate::models::default_model_rows()
+            .iter()
+            .filter(|r| r.strict_responses_input == Some(true))
+            .collect();
+        assert!(!strict_rows.is_empty(), "bundled catalog has strict rows");
+        for row in strict_rows {
+            let key = row.id.as_deref().unwrap_or(&row.model);
+            let live = serde_json::json!({ "id": key, "model": row.model });
+            let info = resolve_row(&cfg, live);
+            assert!(
+                info.strict_responses_input,
+                "{key}: bundled strict row must survive a flagless prefetch"
+            );
+        }
+    }
+}
