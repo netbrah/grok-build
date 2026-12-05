@@ -3500,6 +3500,19 @@ fn fill_from_endpoint_defaults(entry: &mut ModelEntry, endpoints: &EndpointsConf
         );
     }
 }
+/// np-fix-strict-infer (ruling 15 addendum 4): strictness for a live row that
+/// omits `strict_responses_input` and has no bundled donor. Keyed on the
+/// model family (the projector's boundary key), never on `base_url`, so a
+/// hermetic test that swaps only `base_url` sees production strictness.
+/// OpenAI-family slugs on the Responses wire are strict (REPLAY-1); grok,
+/// gemini and other Responses backends stay lenient. `-oss` open-weight
+/// slugs classify as OpenAI but are usually served by non-OpenAI Responses
+/// backends, so they stay lenient. An explicit row value always wins.
+fn infer_strict_responses_input(info: &ModelInfo) -> bool {
+    info.api_backend == ApiBackend::Responses
+        && xai_grok_sampling_types::catalog_family(&info.model) == CatalogFamily::OpenAi
+        && !info.model.to_ascii_lowercase().contains("-oss")
+}
 /// Historical model keys from the pre-bake seed (fc7d64a), retained for
 /// compatibility controls. Every same-key bundled row can now donate.
 pub(crate) const PRE_BAKE_SEED_KEYS: [&str; 3] = ["grok-4.6", "grok-4.5", "gpt-5.6-sol"];
@@ -3533,11 +3546,27 @@ pub(crate) fn resolve_model_list(
             fill_from_endpoint_defaults(entry, &cfg.endpoints);
         }
     }
+    // np-fix-strict-infer: live rows that omit `strict_responses_input` and
+    // have no bundled donor; inferred after the backend fills below.
+    let mut strict_infer_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
     if let Some(mut prefetched) = prefetched {
         tracing::debug!(count = prefetched.len(), "loaded prefetched models");
         let default_cw = DEFAULT_CONTEXT_WINDOW;
         for (key, entry) in prefetched.iter_mut() {
             let donor = resolved.get(key);
+            if entry.info.feed_strict_responses_input.is_none()
+                && !entry.info.strict_responses_input
+            {
+                // The bundled row's flag rides along with its other donations.
+                match donor {
+                    Some(donor) => {
+                        entry.info.strict_responses_input = donor.info.strict_responses_input;
+                    }
+                    None => {
+                        strict_infer_keys.insert(key.clone());
+                    }
+                }
+            }
             if let Some(donor) = donor {
                 if !has_explicit_context_window(&entry.info, default_cw)
                     && has_explicit_context_window(&donor.info, default_cw)
@@ -3586,6 +3615,19 @@ pub(crate) fn resolve_model_list(
     for entry in resolved.values_mut() {
         fill_from_catalog_inference(entry);
         fill_from_endpoint_defaults(entry, &cfg.endpoints);
+    }
+    for key in &strict_infer_keys {
+        if let Some(entry) = resolved.get_mut(key)
+            && infer_strict_responses_input(&entry.info)
+        {
+            tracing::debug!(
+                model_key = %key,
+                model = %entry.info.model,
+                source = "catalog-inference",
+                "live row omitted strict_responses_input, inferring strict from model family"
+            );
+            entry.info.strict_responses_input = true;
+        }
     }
     let mut explicit_api_backend_keys = std::collections::HashSet::new();
     let mut explicit_supports_effort_false_keys = std::collections::HashSet::new();
@@ -4849,6 +4891,7 @@ pub(crate) fn entry_config_from_default_row(
         feed_max_input_tokens: None,
         feed_max_output_tokens: None,
         feed_api_backend: None,
+        feed_strict_responses_input: None,
         auto_compact_threshold_percent: row.auto_compact_threshold_percent,
         system_prompt_label: row.system_prompt_label.clone(),
         temperature: None,
@@ -5034,6 +5077,10 @@ pub struct ModelEntryConfig {
     /// Valid explicit backend from the live feed, before default folding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feed_api_backend: Option<ApiBackend>,
+    /// Explicit `strict_responses_input` from the live feed; `None` = the row
+    /// omitted it, so the merge donates or infers it (np-fix-strict-infer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feed_strict_responses_input: Option<bool>,
     /// Provider request-body cap in bytes; unset resolves to the `api_backend` default (30 MB for `messages`, else 50 MiB).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_request_bytes: Option<NonZeroU64>,
@@ -5208,6 +5255,7 @@ impl Default for ModelEntryConfig {
             feed_max_input_tokens: None,
             feed_max_output_tokens: None,
             feed_api_backend: None,
+            feed_strict_responses_input: None,
             normalize_content_types: false,
             cache_ttl: None,
             thinking_replay: None,
@@ -5656,6 +5704,10 @@ pub struct ModelInfo {
     /// Valid explicit backend from the live feed, before default folding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feed_api_backend: Option<ApiBackend>,
+    /// Explicit `strict_responses_input` from the live feed; `None` = the row
+    /// omitted it, so the merge donates or infers it (np-fix-strict-infer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feed_strict_responses_input: Option<bool>,
     /// Explicit request-body cap only; `sampling_config_for_model` applies the `api_backend` default so the catalog never persists it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_request_bytes: Option<NonZeroU64>,
@@ -5798,6 +5850,7 @@ impl ModelInfo {
             feed_max_input_tokens: None,
             feed_max_output_tokens: None,
             feed_api_backend: None,
+            feed_strict_responses_input: None,
             context_windows: Vec::new(),
             max_request_bytes: None,
             auto_compact_threshold_percent: None,
@@ -5861,6 +5914,7 @@ impl ModelInfo {
             feed_max_input_tokens: entry.feed_max_input_tokens,
             feed_max_output_tokens: entry.feed_max_output_tokens,
             feed_api_backend: entry.feed_api_backend.clone(),
+            feed_strict_responses_input: entry.feed_strict_responses_input,
             context_windows: entry.context_windows.clone(),
             max_request_bytes: entry.max_request_bytes,
             auto_compact_threshold_percent: entry.auto_compact_threshold_percent,
@@ -6669,6 +6723,7 @@ pub(crate) fn resolve_aux_model_sampling_config(
                 feed_max_input_tokens: None,
                 feed_max_output_tokens: None,
                 feed_api_backend: None,
+                feed_strict_responses_input: None,
                 context_windows: Vec::new(),
                 max_request_bytes: None,
                 auto_compact_threshold_percent: None,
@@ -7136,6 +7191,7 @@ fn resolve_hidden_default_web_search_sampling_config(
             feed_max_input_tokens: None,
             feed_max_output_tokens: None,
             feed_api_backend: None,
+            feed_strict_responses_input: None,
             context_windows: Vec::new(),
             max_request_bytes: None,
             auto_compact_threshold_percent: None,
