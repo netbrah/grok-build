@@ -8279,9 +8279,35 @@ async fn append_accepted_55(
     h.handle.read_native_history().await.unwrap().checkpoint.unwrap()
 }
 
+fn a1_live_receipt_id(
+    stored: &crate::persistence::native::NativeCheckpoint,
+    route: &xai_grok_sampling_types::conversation::projection::TargetRoute,
+    domain: &xai_grok_sampling_types::conversation::projection::NativeReplayDomain,
+) -> Option<String> {
+    let group = stored
+        .ledger
+        .groups
+        .iter()
+        .find(|group| group.family == "Messages" && group.state == "Completed")
+        .expect("a Completed Messages group");
+    stored
+        .qualification_for(group, route, domain, route.boundary())
+        .1
+        .receipt
+        .map(|receipt| receipt.receipt_id)
+}
+
+// add35/add36 (rulings on #36 blocker 2) supersede fc38548c for live Selected
+// Messages: an admitted, Completed Messages group Keeps through the
+// request-local live qualification (receipt id NATIVE_LIVE_MESSAGES_RECEIPT_ID)
+// even with an Unknown origin or no catalog receipt. The catalog arm still
+// needs a Known origin and "offline-approved"; the receipt id tells the arms
+// apart. Nothing is written onto producing_bindings.
 #[tokio::test]
 async fn a1_unadmitted_accepted_5_5_group_is_f() {
-    use xai_grok_sampling_types::conversation::projection::NativeHistoryAction;
+    use xai_grok_sampling_types::conversation::projection::{
+        NativeHistoryAction, NATIVE_LIVE_MESSAGES_RECEIPT_ID,
+    };
     let (route, domain) = keep_route();
     let request = xai_grok_sampling_types::ConversationRequest::default();
     let stored = append_accepted_55(false, false, false).await;
@@ -8292,13 +8318,16 @@ async fn a1_unadmitted_accepted_5_5_group_is_f() {
         .qualified_group_actions(&request, &route, &domain)
         .unwrap();
     assert!(
-        actions.iter().any(|action| *action == NativeHistoryAction::F),
-        "unadmitted 5.5 discovery is F, actions={actions:?}"
+        actions.contains(&NativeHistoryAction::Keep),
+        "catalog-unadmitted 5.5 discovery Keeps through the live mint on an admitted route, actions={actions:?}"
     );
-    assert!(
-        !actions.contains(&NativeHistoryAction::Keep),
-        "unadmitted 5.5 discovery does not Keep, actions={actions:?}"
+    assert_eq!(
+        a1_live_receipt_id(&stored, &route, &domain).as_deref(),
+        Some(NATIVE_LIVE_MESSAGES_RECEIPT_ID),
+        "the live arm, not the catalog arm"
     );
+    assert_eq!(stored.source.producing_bindings[0].origin["status"], "Unknown");
+    assert_eq!(stored.source.producing_bindings[0].receipt, None, "the live receipt is request-local");
     let mut receipt_only = (*stored).clone();
     receipt_only.source.producing_bindings[0].receipt = Some("offline-approved".into());
     let (links, accounting) = match &receipt_only.identity {
@@ -8374,13 +8403,15 @@ async fn a1_unadmitted_accepted_5_5_group_is_f() {
     );
     let receipt_only_actions = receipt_only
         .qualified_group_actions(&request, &route, &domain)
-        .unwrap_or_else(|error| panic!("receipt-only direct binding is F, plan {error:?}"));
+        .unwrap_or_else(|error| panic!("receipt-only direct binding plans, {error:?}"));
+    assert_eq!(
+        a1_live_receipt_id(&receipt_only, &route, &domain).as_deref(),
+        Some(NATIVE_LIVE_MESSAGES_RECEIPT_ID),
+        "a receipt without a Known origin does not take the catalog arm"
+    );
     assert!(
-        receipt_only_actions
-            .iter()
-            .any(|action| *action == NativeHistoryAction::F)
-            && !receipt_only_actions.contains(&NativeHistoryAction::Keep),
-        "a receipt without a Known origin stays F, actions={receipt_only_actions:?}"
+        receipt_only_actions.contains(&NativeHistoryAction::Keep),
+        "the group still Keeps through the live mint, actions={receipt_only_actions:?}"
     );
     let fidelity = append_accepted_55(false, false, true).await;
     let fidelity_actions = fidelity
@@ -8410,9 +8441,17 @@ async fn a2_test_admitted_accepted_5_5_group_keeps() {
     );
 }
 
+// add35/add36 (rulings on #36 blocker 2) supersede fc38548c for live Selected
+// Messages: an admitted, Completed Messages group Keeps through the
+// request-local live qualification (receipt id NATIVE_LIVE_MESSAGES_RECEIPT_ID)
+// even with an Unknown origin or no catalog receipt. The catalog arm still
+// needs a Known origin and "offline-approved"; the receipt id tells the arms
+// apart. Nothing is written onto producing_bindings.
 #[tokio::test]
 async fn a3_known_without_receipt_is_f() {
-    use xai_grok_sampling_types::conversation::projection::NativeHistoryAction;
+    use xai_grok_sampling_types::conversation::projection::{
+        NativeHistoryAction, NATIVE_LIVE_MESSAGES_RECEIPT_ID,
+    };
     let (route, domain) = keep_route();
     let request = xai_grok_sampling_types::ConversationRequest::default();
     let stored = append_accepted_55(true, false, false).await;
@@ -8421,11 +8460,96 @@ async fn a3_known_without_receipt_is_f() {
     let actions = stored
         .qualified_group_actions(&request, &route, &domain)
         .unwrap();
-    assert!(
-        actions.iter().any(|action| *action == NativeHistoryAction::F)
-            && !actions.contains(&NativeHistoryAction::Keep),
-        "Known without a receipt is F, actions={actions:?}"
+    assert_eq!(
+        a1_live_receipt_id(&stored, &route, &domain).as_deref(),
+        Some(NATIVE_LIVE_MESSAGES_RECEIPT_ID),
+        "Known without a catalog receipt does not take the catalog arm"
     );
+    assert!(
+        actions.contains(&NativeHistoryAction::Keep),
+        "Known without a catalog receipt Keeps through the live mint, actions={actions:?}"
+    );
+    assert_eq!(stored.source.producing_bindings[0].receipt, None, "the live receipt is request-local");
+}
+
+// add35 c26 (ruling on #36 blocker 2): an admitted, Completed Messages server
+// group whose binding is Unknown with no receipt gets a request-local live
+// qualification (source, owner, live receipt), and the reprojected tier Keeps.
+// Nothing is written onto producing_bindings.
+#[tokio::test]
+async fn c26_live_admitted_completed_messages_group_mints_source_and_keeps() {
+    use xai_grok_sampling_types::conversation::projection::{
+        NativeHistoryAction, NATIVE_LIVE_MESSAGES_RECEIPT_ID,
+    };
+    let (route, domain) = keep_route();
+    let request = xai_grok_sampling_types::ConversationRequest::default();
+    let stored = append_accepted_55(false, false, false).await;
+    let group = stored
+        .ledger
+        .groups
+        .iter()
+        .find(|group| group.family == "Messages" && group.state == "Completed")
+        .expect("a Completed Messages group");
+    let (origin, qualification) =
+        stored.qualification_for(group, &route, &domain, route.boundary());
+    assert_eq!(qualification.source.as_ref(), Some(&domain), "live source is the request domain");
+    assert_eq!(origin.owner_model_id.as_deref(), Some(domain.model.as_str()));
+    assert_eq!(origin.boundary, route.boundary());
+    let receipt = qualification.receipt.as_ref().expect("a live receipt");
+    assert_eq!(receipt.receipt_id, NATIVE_LIVE_MESSAGES_RECEIPT_ID);
+    assert_ne!(receipt.receipt_id, "offline-approved");
+    assert_eq!(receipt.target, domain);
+    let actions = stored
+        .qualified_group_actions(&request, &route, &domain)
+        .unwrap();
+    assert!(
+        actions.contains(&NativeHistoryAction::Keep),
+        "an admitted Completed Messages group Keeps on the live qualification, actions={actions:?}"
+    );
+    assert_eq!(stored.source.producing_bindings[0].origin["status"], "Unknown");
+    assert_eq!(
+        stored.source.producing_bindings[0].receipt, None,
+        "the live receipt is request-local and never lands on producing_bindings"
+    );
+}
+
+// add35 c27: the same group with either admission flag off (the Inactive
+// shape) gets no live qualification and stays F.
+#[tokio::test]
+async fn c27_unadmitted_route_mints_no_live_source_and_is_f() {
+    use xai_grok_sampling_types::conversation::projection::{NativeHistoryAction, TargetRoute};
+    let (admitted_route, domain) = keep_route();
+    let request = xai_grok_sampling_types::ConversationRequest::default();
+    let stored = append_accepted_55(false, false, false).await;
+    let group = stored
+        .ledger
+        .groups
+        .iter()
+        .find(|group| group.family == "Messages" && group.state == "Completed")
+        .expect("a Completed Messages group");
+    for (supports_search_tool, has_searchable_tools) in [(false, true), (true, false), (false, false)] {
+        let admission = xai_grok_sampling_types::SearchAdmission {
+            supports_search_tool,
+            has_searchable_tools,
+        };
+        let route = TargetRoute::new(
+            xai_grok_sampling_types::ApiBackend::Messages,
+            admitted_route.boundary(),
+            admission,
+        );
+        let (origin, qualification) =
+            stored.qualification_for(group, &route, &domain, route.boundary());
+        assert_eq!(qualification.source, None, "no live source when not admitted: {admission:?}");
+        assert_eq!(qualification.receipt, None, "no live receipt when not admitted: {admission:?}");
+        assert_eq!(origin.owner_model_id, None);
+        let actions = stored
+            .qualified_group_actions(&request, &route, &domain)
+            .unwrap();
+        assert!(
+            !actions.contains(&NativeHistoryAction::Keep),
+            "an unadmitted route does not Keep, admission={admission:?} actions={actions:?}"
+        );
+    }
 }
 
 fn u2_native_attempt(

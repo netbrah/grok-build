@@ -1002,6 +1002,12 @@ pub struct NativeReplayShape {
     pub referenced_members: u64,
 }
 
+
+/// Receipt id for the request-local qualification minted for an admitted,
+/// Completed Messages server group on the live path (add35 on #36). It is not
+/// a catalog approval and is never written onto producing bindings.
+pub const NATIVE_LIVE_MESSAGES_RECEIPT_ID: &str = "live-messages-completed";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeShapeReceipt {
     pub target: NativeReplayDomain,
@@ -1712,7 +1718,9 @@ pub(super) fn prepare_native_history_reproject(
                 .iter()
                 .all(|member| member.2.faithful_identity);
             if let Some(receipt) = qualified.receipt.as_mut() {
-                if receipt.receipt_id == "offline-approved" {
+                if receipt.receipt_id == "offline-approved"
+                    || receipt.receipt_id == NATIVE_LIVE_MESSAGES_RECEIPT_ID
+                {
                     receipt.shape = qualified.shape.clone();
                 }
             }
