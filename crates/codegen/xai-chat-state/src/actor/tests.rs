@@ -8673,8 +8673,10 @@ async fn c26_live_admitted_completed_messages_group_mints_source_and_keeps() {
     );
 }
 
-// add35 c27: the same group with either admission flag off (the Inactive
-// shape) gets no live qualification and stays F.
+// add35 c27: the same group with either admission flag off gets no live
+// qualification and stays F. This pins the mint's admission gate only. It is
+// not why Inactive is safe: Inactive is safe because no native plan is built,
+// so nothing reads a qualification at all, whatever the admission flags say.
 #[tokio::test]
 async fn c27_unadmitted_route_mints_no_live_source_and_is_f() {
     use xai_grok_sampling_types::conversation::projection::{NativeHistoryAction, TargetRoute};
