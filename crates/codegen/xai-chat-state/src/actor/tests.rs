@@ -8714,6 +8714,128 @@ async fn c27_unadmitted_route_mints_no_live_source_and_is_f() {
     }
 }
 
+// F4a (review of #36): the live mint reads the group's family and state and the
+// route's admission, not the route's backend (persistence.rs:363-366). An
+// admitted Responses route that holds a Messages group therefore mints a
+// request-local source and live receipt, and the tier still Demotes: the
+// Messages Keep route needs backend Messages (projection.rs:902-905), and a
+// Responses dialect does not support a MessagesServer shape
+// (projection.rs:929-932). The group is flattened (F), never Kept, and not refused.
+#[tokio::test]
+async fn f4_admitted_responses_route_with_messages_group_mints_but_demotes() {
+    use xai_grok_sampling_types::conversation::projection::{
+        Boundary, NativeHistoryAction, NativeReplayDialect, NativeReplayDomain, TargetRoute,
+        NATIVE_LIVE_MESSAGES_RECEIPT_ID,
+    };
+    use xai_grok_sampling_types::{ApiBackend, ResponsesReplayDialect, SearchAdmission};
+    let stored = append_accepted_55(false, false, false).await;
+    let group = stored
+        .ledger
+        .groups
+        .iter()
+        .find(|group| group.family == "Messages" && group.state == "Completed")
+        .expect("a Completed Messages group");
+    let route = TargetRoute::new(
+        ApiBackend::Responses,
+        Boundary::AzStrict,
+        SearchAdmission {
+            supports_search_tool: true,
+            has_searchable_tools: true,
+        },
+    );
+    assert!(route.admission().admitted());
+    let domain = NativeReplayDomain {
+        backend: ApiBackend::Responses,
+        dialect: NativeReplayDialect::Responses(ResponsesReplayDialect::Codex),
+        model: "responses-row".into(),
+        row: "responses-row".into(),
+        provider: "offline".into(),
+        deployment: "local".into(),
+        deployment_revision: "1".into(),
+        endpoint: "http://127.0.0.1/v1/responses".into(),
+        principal: "offline".into(),
+    };
+    let (origin, qualification) = stored.qualification_for(group, &route, &domain, route.boundary());
+    assert_eq!(
+        qualification.source.as_ref(),
+        Some(&domain),
+        "the mint does not look at the route backend"
+    );
+    assert_eq!(origin.owner_model_id.as_deref(), Some(domain.model.as_str()));
+    assert_eq!(
+        qualification.receipt.as_ref().map(|receipt| receipt.receipt_id.as_str()),
+        Some(NATIVE_LIVE_MESSAGES_RECEIPT_ID)
+    );
+    let request = xai_grok_sampling_types::ConversationRequest::default();
+    let actions = stored
+        .qualified_group_actions(&request, &route, &domain)
+        .expect("a minted group Demotes; it is not refused");
+    assert!(
+        !actions.is_empty() && actions.iter().all(|action| *action == NativeHistoryAction::F),
+        "a Messages group on a Responses route is flattened, actions={actions:?}"
+    );
+    assert_eq!(stored.source.producing_bindings[0].origin["status"], "Unknown");
+    assert_eq!(stored.source.producing_bindings[0].receipt, None);
+}
+
+async fn f4_call_only_group(
+    request: &str,
+    stop_reason: &str,
+) -> std::sync::Arc<crate::persistence::native::NativeCheckpoint> {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let h = TestHarness::new();
+    let mut attempt = u2_native_attempt(1, "call only".into());
+    attempt.source_stop_reason = Some(stop_reason.into());
+    let output = u2_native_output(&attempt);
+    let lease = h
+        .handle
+        .begin_native_capture("mock".into(), request.into(), 1)
+        .await
+        .unwrap();
+    h.handle
+        .append_native_evidence(
+            request.into(),
+            lease,
+            NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt)),
+        )
+        .await
+        .unwrap();
+    h.handle.push_model_output(output);
+    h.handle.get_conversation().await;
+    h.handle.read_native_history().await.unwrap().checkpoint.unwrap()
+}
+
+// F4b (review of #36): the live mint needs a Completed group
+// (persistence.rs:363-366). A server_tool_use with no result is LivePending
+// when the response stopped for tool_use and AbandonedPending otherwise; on an
+// admitted Messages route neither mints a source or receipt and neither Keeps.
+#[tokio::test]
+async fn f4_non_completed_messages_group_mints_no_live_source() {
+    use xai_grok_sampling_types::conversation::projection::NativeHistoryAction;
+    let (route, domain) = keep_route();
+    assert!(route.admission().admitted());
+    let request = xai_grok_sampling_types::ConversationRequest::default();
+    for (stop_reason, expected_state) in [("tool_use", "LivePending"), ("end_turn", "AbandonedPending")] {
+        let stored = f4_call_only_group(&format!("f4-{stop_reason}"), stop_reason).await;
+        let group = stored
+            .ledger
+            .groups
+            .iter()
+            .find(|group| group.family == "Messages")
+            .expect("a Messages group");
+        assert_eq!(group.state, expected_state, "fixture for stop_reason={stop_reason}");
+        let (origin, qualification) =
+            stored.qualification_for(group, &route, &domain, route.boundary());
+        assert_eq!(qualification.source, None, "no live source for {expected_state}");
+        assert_eq!(qualification.receipt, None, "no live receipt for {expected_state}");
+        assert_eq!(origin.owner_model_id, None);
+        let kept = stored
+            .qualified_group_actions(&request, &route, &domain)
+            .is_ok_and(|actions| actions.contains(&NativeHistoryAction::Keep));
+        assert!(!kept, "a {expected_state} group does not Keep");
+    }
+}
+
 fn u2_native_attempt(
     attempt: u64,
     payload: String,
