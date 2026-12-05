@@ -39,4 +39,5 @@ For the break proof, pass a private `--config-patch` that sets `model/gpt-6.1-so
 - A client pair without a parsed deferred field reports NOT VERIFIED with reason `vacuous upstream predicate`. A substring in injected instructions cannot make a case VERIFIED.
 - The wrapper stops at the first non-PASS and writes SKIP verdicts for the remaining roster. It never treats that shortened run as VERIFIED.
 - Do not replace missing cases, change their assertions, or count only a convenient subset.
+- Malformed reassembled SSE evidence makes the affected native case INCONCLUSIVE without changing its runner PASS. C10 is INCONCLUSIVE unless another checked predicate fails. Missing parsed predicates are null, not true. The skill does not repair corrupted redaction or silently substitute outer captures.
 - C10 does not cover cancellation, pending switches, or compaction.

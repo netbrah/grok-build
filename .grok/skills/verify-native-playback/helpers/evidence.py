@@ -54,6 +54,49 @@ def role(request):
     return "unknown"
 
 
+class CaptureParseError(ValueError):
+    pass
+
+
+def sse_events(text, path):
+    events, data = [], []
+    lines = re.split(r"\r\n|\r|\n", text)
+    if text.endswith(("\r", "\n")):
+        lines.pop()
+    for number, line in enumerate(lines, 1):
+        if not line:
+            payload = "\n".join(data)
+            data.clear()
+            if payload and payload != "[DONE]":
+                try:
+                    events.append(json.loads(payload))
+                except json.JSONDecodeError as error:
+                    raise CaptureParseError(
+                        f"{path}: malformed captured SSE event ending at line {number}, JSON offset {error.pos}"
+                    ) from None
+        elif not line.startswith(":"):
+            field, _, value = line.partition(":")
+            if field == "data":
+                data.append(value[1:] if value.startswith(" ") else value)
+    if data:
+        raise CaptureParseError(f"{path}: incomplete captured SSE event")
+    return events
+
+
+def read_captured_response(path):
+    try:
+        rows = [json.loads(line) for line in Path(path).read_text().splitlines() if line.strip()]
+    except json.JSONDecodeError as error:
+        raise CaptureParseError(f"{path}: malformed capture record, JSON offset {error.pos}") from None
+    frames = []
+    for row in rows:
+        frame = row.get("frame")
+        if isinstance(frame, str):
+            # Wiretap frame_index records omit the SSE event delimiter.
+            frames.append(frame + "\n\n" if "frame_index" in row else frame)
+    return rows[0] if rows else {}, sse_events("".join(frames), path)
+
+
 def response_events(path):
     text = Path(path).read_text(errors="replace")
     if not text.strip():
@@ -62,15 +105,7 @@ def response_events(path):
         value = json.loads(text)
         return value if isinstance(value, list) else [value]
     except ValueError:
-        events = []
-        for frame in re.split(r"\r?\n\r?\n", text):
-            payload = "\n".join(line[5:].strip() for line in frame.splitlines() if line.startswith("data:"))
-            if payload and payload != "[DONE]":
-                try:
-                    events.append(json.loads(payload))
-                except ValueError:
-                    raise ValueError("malformed captured SSE frame") from None
-        return events
+        return sse_events(text, path)
 
 
 def output_items(events):

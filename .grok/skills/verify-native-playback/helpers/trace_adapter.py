@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 
 sys.dont_write_bytecode = True
 from common import digest, read_json
-from evidence import output_items, response_events, role, terminal, walk
+from evidence import CaptureParseError, output_items, read_captured_response, response_events, role, terminal, walk
 
 UNKNOWN = "UNKNOWN"
 BACKENDS = {"/messages": "msgs", "/responses": "resp", "/chat/completions": "cc"}
@@ -41,16 +41,10 @@ def parts(body):
 
 
 def streamed_response(path):
-    lines = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
-    if not lines or "status" not in lines[0]:
+    header, events = read_captured_response(path)
+    if "status" not in header:
         raise ValueError("paired response has no status header")
-    events = []
-    for line in lines[1:]:
-        frame = line.get("frame", "")
-        payload = "\n".join(part[5:].strip() for part in frame.splitlines() if part.startswith("data:"))
-        if payload and payload != "[DONE]":
-            events.append(json.loads(payload))
-    return lines[0], events
+    return header, events
 
 
 def replay(body, backend, server_ids, client_ids):
@@ -289,7 +283,13 @@ def adapt_run(run):
     if not names or len(names) != len(set(names)):
         raise ValueError("a nonempty distinct session roster is required")
     outer = outer_index(run)
-    traces = [adapt_case(run / "redteam" / name, run, outer) for name in names]
+    traces = []
+    for name in names:
+        try:
+            traces.append(adapt_case(run / "redteam" / name, run, outer))
+        except CaptureParseError as error:
+            traces.append({"schema_version": 1, "id": name, "kind": "captured", "steps": [],
+                           "verdict": UNKNOWN, "reason": str(error)})
     identity = {key: summary.get(key, UNKNOWN) for key in ("source_commit", "source_tree", "effective_config_sha256")}
     identity.update({key: summary.get("identity", {}).get(key, UNKNOWN) for key in ("binary_sha256", "version")})
     return {"schema_version": 1, "id": run.name, "kind": "captured-run", "evidence": str(run),

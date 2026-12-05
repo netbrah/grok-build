@@ -20,7 +20,7 @@ SKILL = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SKILL / "helpers"))
 from capture import Capture
 from common import Redactor, digest, private_write, read_json, scrub_tree, sweep, toml_text, write_json
-from evidence import output_items, role, terminal, walk
+from evidence import CaptureParseError, output_items, read_captured_response, role, terminal, walk
 from profiles import load_profile
 from trace_adapter import adapt_run
 from trace_invariants import check_invariants
@@ -231,15 +231,7 @@ def copy_native(source, destination):
 
 
 def read_response(path):
-    lines = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
-    events = []
-    for line in lines:
-        frame = line.get("frame")
-        if frame:
-            data = "\n".join(part[5:].strip() for part in frame.splitlines() if part.startswith("data:"))
-            if data and data != "[DONE]":
-                events.append(json.loads(data))
-    return lines[0] if lines else {}, events
+    return read_captured_response(path)
 
 
 def native_observation(case_dir, intended_row, second_prompt):
@@ -251,7 +243,10 @@ def native_observation(case_dir, intended_row, second_prompt):
         if request.get("method") != "POST" or not request.get("path", "").endswith("/messages") or body.get("model") != intended_row or role(request) != "primary":
             continue
         response_path = request_path.parent / request_path.name.replace("req-", "resp-").replace(".json", ".jsonl")
-        header, events = read_response(response_path) if response_path.exists() else ({}, [])
+        try:
+            header, events = read_response(response_path) if response_path.exists() else ({}, [])
+        except CaptureParseError as error:
+            return {"selection": "Unknown", "reason": str(error), "row": intended_row}
         items = output_items(events)
         if pair is None:
             for item in items:
@@ -358,8 +353,13 @@ def regression_verdict(directory, expected, runner_exit):
     cases = {name: regression_attempts(directory / name.lower()) for name in expected}
     files = {name: Path(case["attempts"][-1]["verdict_file"]) if case["attempts"] else directory / name.lower() / "verdict.json"
              for name, case in cases.items()}
-    observations = {name.upper(): responses_observation(files[name.upper()].parent, model) for name, model in RESPONSES_CASES.items()}
-    native_cases = {}
+    observations, native_cases = {}, {}
+    for name, model in RESPONSES_CASES.items():
+        name = name.upper()
+        try:
+            observations[name] = responses_observation(files[name].parent, model)
+        except CaptureParseError as error:
+            native_cases[name] = result(INCONCLUSIVE, str(error), upstream_status=statuses.get(name))
     for name, observation in observations.items():
         client_pair = observation["client_search_declared"] and bool(observation["client_search_pairs"])
         verified = statuses.get(name) == "PASS" and observation["defer_loading_true"] and client_pair
@@ -379,11 +379,18 @@ def regression_verdict(directory, expected, runner_exit):
         "parsed_native_deferral": all(observation["defer_loading_true"] for observation in observations.values()),
         "parsed_client_search_pairs": all(observation["client_search_declared"] and observation["client_search_pairs"] for observation in observations.values()),
     }
+    if len(observations) != len(RESPONSES_CASES):
+        for key in ("parsed_native_deferral", "parsed_client_search_pairs"):
+            if checks[key]:
+                checks[key] = None
     verified = all(checks.values())
+    verdict = VERIFIED if verified else NOT_VERIFIED
     reason = "all nine regression cases PASS with parsed native-search evidence" if verified else "nine-case regression predicate failed"
+    if all(value is not False for value in checks.values()) and any(case["verdict"] == INCONCLUSIVE for case in native_cases.values()):
+        verdict, reason = INCONCLUSIVE, "captured native-search evidence could not be parsed"
     if not verified and any(case["reason"] == "vacuous upstream predicate" for case in native_cases.values()):
         reason = "vacuous upstream predicate"
-    return result(VERIFIED if verified else NOT_VERIFIED, reason,
+    return result(verdict, reason,
                   checks=checks, rows=statuses, cases=cases, retried_cases=[name for name, case in cases.items() if case["attempt_count"] > 1],
                   native_cases=native_cases, runner_exit_code=runner_exit, run_verdict=run_verdict, evidence=str(directory))
 

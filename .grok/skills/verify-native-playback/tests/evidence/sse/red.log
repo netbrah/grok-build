@@ -1,0 +1,92 @@
+E.EEE.
+======================================================================
+ERROR: test_chunks_reassemble_multiline_events (test_sse.CapturedSSE.test_chunks_reassemble_multiline_events)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/tests/test_sse.py", line 37, in test_chunks_reassemble_multiline_events
+    self.assertEqual(v.read_response(path), expected)
+                     ~~~~~~~~~~~~~~~^^^^^^
+  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/scripts/verify.py", line 241, in read_response
+    events.append(json.loads(data))
+                  ~~~~~~~~~~^^^^^^
+  File "/Users/palanisd/.homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 352, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/Users/palanisd/.homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 348, in decode
+    raise JSONDecodeError("Extra data", s, end)
+json.decoder.JSONDecodeError: Extra data: line 3 column 1 (char 25)
+
+======================================================================
+ERROR: test_masked_capture_does_not_abort_c10 (test_sse.CapturedSSE.test_masked_capture_does_not_abort_c10)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/tests/test_sse.py", line 75, in test_masked_capture_does_not_abort_c10
+    check = v.regression_verdict(self.root, [name.upper() for name in v.ROSTER], 0)
+  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/scripts/verify.py", line 361, in regression_verdict
+    observations = {name.upper(): responses_observation(files[name.upper()].parent, model) for name, model in RESPONSES_CASES.items()}
+                                  ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/scripts/verify.py", line 314, in responses_observation
+    header, events = read_response(response_path)
+                     ~~~~~~~~~~~~~^^^^^^^^^^^^^^^
+  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/scripts/verify.py", line 241, in read_response
+    events.append(json.loads(data))
+                  ~~~~~~~~~~^^^^^^
+  File "/Users/palanisd/.homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 352, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/Users/palanisd/.homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/palanisd/.homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 361, in raw_decode
+    obj, end = self.scan_once(s, idx)
+               ~~~~~~~~~~~~~~^^^^^^^^
+json.decoder.JSONDecodeError: Expecting ',' delimiter: line 1 column 491 (char 490)
+
+======================================================================
+ERROR: test_masked_capture_is_unknown_only_for_its_session (test_sse.CapturedSSE.test_masked_capture_is_unknown_only_for_its_session)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/tests/test_sse.py", line 63, in test_masked_capture_is_unknown_only_for_its_session
+    traces = adapt_run(self.root)["traces"]
+             ~~~~~~~~~^^^^^^^^^^^
+  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/helpers/trace_adapter.py", line 292, in adapt_run
+    traces = [adapt_case(run / "redteam" / name, run, outer) for name in names]
+              ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/helpers/trace_adapter.py", line 239, in adapt_case
+    header, events = streamed_response(response)
+                     ~~~~~~~~~~~~~~~~~^^^^^^^^^^
+  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/helpers/trace_adapter.py", line 52, in streamed_response
+    events.append(json.loads(payload))
+                  ~~~~~~~~~~^^^^^^^^^
+  File "/Users/palanisd/.homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 352, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/Users/palanisd/.homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 345, in decode
+    obj, end = self.raw_decode(s, idx=_w(s, 0).end())
+               ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/palanisd/.homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 361, in raw_decode
+    obj, end = self.scan_once(s, idx)
+               ~~~~~~~~~~~~~~^^^^^^^^
+json.decoder.JSONDecodeError: Expecting ',' delimiter: line 1 column 491 (char 490)
+
+======================================================================
+ERROR: test_multiple_events_in_one_chunk (test_sse.CapturedSSE.test_multiple_events_in_one_chunk)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/tests/test_sse.py", line 42, in test_multiple_events_in_one_chunk
+    self.assertEqual(v.read_response(path)[1], [{"type": "first"}, {"type": "message_stop"}])
+                     ~~~~~~~~~~~~~~~^^^^^^
+  File "/Users/palanisd/Projects/upstream/wt/grok-verify-native-playback/.grok/skills/verify-native-playback/scripts/verify.py", line 241, in read_response
+    events.append(json.loads(data))
+                  ~~~~~~~~~~^^^^^^
+  File "/Users/palanisd/.homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/__init__.py", line 352, in loads
+    return _default_decoder.decode(s)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^
+  File "/Users/palanisd/.homebrew/Cellar/python@3.14/3.14.7/Frameworks/Python.framework/Versions/3.14/lib/python3.14/json/decoder.py", line 348, in decode
+    raise JSONDecodeError("Extra data", s, end)
+json.decoder.JSONDecodeError: Extra data: line 2 column 1 (char 17)
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.043s
+
+FAILED (errors=4)
