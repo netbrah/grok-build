@@ -7,7 +7,7 @@
   "seed_mode": "profile",
   "binary_flavor": "feat/hosted-tool-search release grok-responses; headless only",
   "expected_version": "grok 1.0.45 (b4bbbf98a659) [stable]",
-  "expected_binary_sha256": "6963490c1816af3b5a4be80beca8c886deb551a94216beea6b70b527d83aa919",
+  "expected_binary_sha256": "8edceb7b5658967ff6f2c4524287bc95107f88cffa44ac1d10f66e48fea7b3f9",
   "catalogue_origin": "https://api.openai.com",
   "catalogue_base_url": "https://api.openai.com/v1",
   "default_env_key": "OPENAI_API_KEY",
