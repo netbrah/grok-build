@@ -5127,8 +5127,8 @@ pub struct ModelEntryConfig {
     pub supports_backend_search: bool,
     /// apex-ayl.77 E2 ruling R-B (binding flag spec): rewrite
     /// `input_text`/`output_text` content parts to `"text"` for a Responses
-    /// shim that rejects the native part types. Row-level named opt-in; the
-    /// flagless path is byte-identical to the pre-cut status quo.
+    /// shim that rejects the native part types. Row-level named opt-in; no
+    /// model family implies it, and a row without it keeps the spec parts.
     #[serde(default, skip_serializing_if = "is_false")]
     pub normalize_content_types: bool,
     /// Per-model config for the `x-compactions-remaining` header; `None` disables it.
@@ -5754,8 +5754,8 @@ pub struct ModelInfo {
     /// apex-ayl.77 E2 ruling R-B — the BINDING row key (`[model.<id>]` /
     /// catalog row). Named opt-in to rewrite `input_text`/`output_text`
     /// content parts to `"text"` for a Responses shim that rejects the
-    /// native part types (family-less rows are the intended population).
-    /// Absent/false = pre-cut status quo (byte-identical wire).
+    /// native part types. Absent/false = spec parts on the wire, whatever
+    /// the row's `model_family`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub normalize_content_types: bool,
     /// Per-model config for the `x-compactions-remaining` header; `None` disables it.

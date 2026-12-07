@@ -3669,7 +3669,7 @@
           ]
         },
         "normalize_content_types": {
-          "description": "True when a family-less (or flagged) row must rewrite\n`input_text`/`output_text` content parts to `\"text\"` for a Responses\nshim that rejects the native part types (apex-ayl.77 E2 ruling R-B,\nbinding flag spec). The flagless path is byte-identical to the\npre-cut status quo.",
+          "description": "True when the row must rewrite `input_text`/`output_text` content\nparts to `\"text\"` for a Responses shim that rejects the native part\ntypes (apex-ayl.77 E2 ruling R-B, binding flag spec). Opt-in only: no\nmodel family implies it, and a row without it keeps the spec parts.",
           "type": "boolean"
         },
         "origin_client": {
