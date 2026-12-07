@@ -1,6 +1,6 @@
 {
  "schema_version": 1,
- "generated_at": "2026-11-29T22:10:39Z",
+ "generated_at": "2026-12-07T15:31:09Z",
  "gate": "scripts/catalog_gate.py (apex-ayl.128 ZC-SUBSET-DRIFT-1)",
  "inputs": {
   "generated": {
@@ -13,13 +13,13 @@
  },
  "counts": {
   "on_proxy": 85,
-  "overlay_rows": 11,
+  "overlay_rows": 10,
   "curated": 7,
   "skipped": 73,
   "new_unlisted": 5,
   "removed_but_curated": 0,
   "skip_stale": 0,
-  "bake_listed_off_proxy": 4
+  "bake_listed_off_proxy": 3
  },
  "classification": {
   "curated": [
