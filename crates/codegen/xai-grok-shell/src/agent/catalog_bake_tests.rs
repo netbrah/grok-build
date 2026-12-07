@@ -42,7 +42,7 @@ use crate::models::DefaultModelEntry;
 use crate::sampling::ApiBackend;
 
 /// Two Claude, five Gemini, three OpenAI and one Grok row.
-const BUNDLED_ROW_COUNT: usize = 11;
+const BUNDLED_ROW_COUNT: usize = 10;
 
 /// A synthetic prefetched (live) row: the proxy omitted `context_window`
 /// (the fetch hydration placeholder — seam-eligible for donor inheritance)
@@ -66,7 +66,7 @@ fn baked_context_windows_and_native_transport_survive_the_seed_mapping() {
         "model":"gemini-4-argon",
         "api_backend":"generate_content",
         "auth_scheme":"x_goog_api_key",
-        "base_url":"https://llm-proxy-api.ai.eng.netapp.com/v1beta",
+        "base_url":"https://proxy.example.invalid/v1beta",
         "server_tools":"code_execution",
         "context_window":1048576,
         "context_windows":[262144,500000,1048576]
@@ -92,7 +92,7 @@ fn baked_context_windows_and_native_transport_survive_the_seed_mapping() {
             vec![262144, 500000, 1048576],
             ApiBackend::GenerateContent,
             Some(xai_grok_sampling_types::AuthScheme::XGoogApiKey),
-            "https://llm-proxy-api.ai.eng.netapp.com/v1beta".to_owned(),
+            "https://proxy.example.invalid/v1beta".to_owned(),
             None,
             Some("code_execution".to_owned())
         )
@@ -104,7 +104,7 @@ fn baked_context_windows_and_native_transport_match_toml_rows() {
     let raw = r#"[model.gemini-4-argon]
 api_backend = "generate_content"
 auth_scheme = "x_goog_api_key"
-base_url = "https://llm-proxy-api.ai.eng.netapp.com/v1beta"
+base_url = "https://generativelanguage.googleapis.com/v1beta"
 server_tools = "code_execution"
 context_window = 1048576
 context_windows = [262144, 500000, 1048576]
@@ -234,7 +234,7 @@ fn bundled_catalog_parses_rich_rows() {
     );
     assert_eq!(
         gem.base_url,
-        "https://llm-proxy-api.ai.eng.netapp.com/v1beta"
+        "https://generativelanguage.googleapis.com/v1beta"
     );
     assert_eq!(gem.server_tools.as_deref(), Some("code_execution"));
     assert_eq!(gem.model_family.as_deref(), Some("google"));
@@ -508,7 +508,7 @@ fn role_pins_come_from_the_baked_file() {
         (
             &ApiBackend::GenerateContent,
             xai_grok_sampling_types::AuthScheme::XGoogApiKey,
-            "https://llm-proxy-api.ai.eng.netapp.com/v1beta",
+            "https://generativelanguage.googleapis.com/v1beta",
             Some("code_execution")
         )
     );
@@ -535,7 +535,6 @@ fn grok_bake_is_historical() -> bool {
         "claude-sonnet-5.5",
         "gemini-3.1-pro-preview",
         "gemini-3.8-flash",
-        "gemini-3.8-flash-cyber",
         "gemini-4-argon",
         "gemini-4-carbon",
         "gpt-6-luna",
@@ -547,7 +546,7 @@ fn grok_bake_is_historical() -> bool {
     assert_eq!(
         entries.keys().map(String::as_str).collect::<Vec<_>>(),
         expected,
-        "the folded eleven-row catalogue retains the Grok donor contract"
+        "the folded ten-row catalogue retains the Grok donor contract"
     );
     historical
 }

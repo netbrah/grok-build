@@ -132,7 +132,7 @@
    "api_backend": "generate_content",
    "auth_scheme": "x_goog_api_key",
    "auto_compact_threshold_percent": 80,
-   "base_url": "https://llm-proxy-api.ai.eng.netapp.com/v1beta",
+   "base_url": "https://generativelanguage.googleapis.com/v1beta",
    "cache_ttl": null,
    "compaction_at_tokens": true,
    "compactions_remaining": 1,
@@ -187,7 +187,7 @@
    "api_backend": "generate_content",
    "auth_scheme": "x_goog_api_key",
    "auto_compact_threshold_percent": 80,
-   "base_url": "https://llm-proxy-api.ai.eng.netapp.com/v1beta",
+   "base_url": "https://generativelanguage.googleapis.com/v1beta",
    "cache_ttl": null,
    "compaction_at_tokens": true,
    "compactions_remaining": 1,
@@ -235,68 +235,12 @@
    "system_prompt_label": "Gemini 3.8 Flash"
   },
   {
-   "id": "gemini-3.8-flash-cyber",
-   "model": "gemini-3.8-flash-cyber",
-   "api_backend": "generate_content",
-   "auth_scheme": "x_goog_api_key",
-   "auto_compact_threshold_percent": 80,
-   "base_url": "https://llm-proxy-api.ai.eng.netapp.com/v1beta",
-   "cache_ttl": null,
-   "compaction_at_tokens": true,
-   "compactions_remaining": 1,
-   "context_window": 1048576,
-   "context_windows": [
-    262144,
-    500000,
-    1048576
-   ],
-   "description": "Google Gemini 3.8 Flash cyber variant; native generateContent; 1M context, 65K output.",
-   "extra_headers": {},
-   "max_completion_tokens": 65536,
-   "model_family": "google",
-   "multi_agent_v2": false,
-   "name": "Gemini 3.8 Flash Cyber",
-   "reasoning_effort": "medium",
-   "reasoning_efforts": [
-    {
-     "id": "low",
-     "value": "low",
-     "label": "Low Effort",
-     "default": false
-    },
-    {
-     "id": "medium",
-     "value": "medium",
-     "label": "Medium Effort",
-     "default": true
-    },
-    {
-     "id": "high",
-     "value": "high",
-     "label": "High Effort",
-     "default": false
-    },
-    {
-     "id": "ultra",
-     "value": "ultra",
-     "label": "Ultra Effort",
-     "default": false
-    }
-   ],
-   "server_tools": "code_execution",
-   "strict_responses_input": false,
-   "supports_backend_search": false,
-   "supports_reasoning_effort": true,
-   "supports_search_tool": false,
-   "system_prompt_label": "Gemini 3.8 Flash"
-  },
-  {
    "id": "gemini-4-argon",
    "model": "gemini-4-argon",
    "api_backend": "generate_content",
    "auth_scheme": "x_goog_api_key",
    "auto_compact_threshold_percent": 80,
-   "base_url": "https://llm-proxy-api.ai.eng.netapp.com/v1beta",
+   "base_url": "https://generativelanguage.googleapis.com/v1beta",
    "cache_ttl": null,
    "compaction_at_tokens": true,
    "compactions_remaining": 1,
@@ -352,7 +296,7 @@
    "api_backend": "generate_content",
    "auth_scheme": "x_goog_api_key",
    "auto_compact_threshold_percent": 80,
-   "base_url": "https://llm-proxy-api.ai.eng.netapp.com/v1beta",
+   "base_url": "https://generativelanguage.googleapis.com/v1beta",
    "cache_ttl": null,
    "compaction_at_tokens": true,
    "compactions_remaining": 1,

@@ -335,7 +335,6 @@
   "removed_but_curated": [],
   "skip_stale": [],
   "bake_listed_off_proxy": [
-   "gemini-3.8-flash-cyber",
    "gemini-4-argon",
    "gemini-4-carbon",
    "gpt-6.1-terra"

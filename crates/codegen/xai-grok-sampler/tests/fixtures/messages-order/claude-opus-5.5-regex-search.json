@@ -1,6 +1,6 @@
 {
   "model": "claude-opus-5.5",
-  "source": "NetApp proxy raw fixture capture, 2026-11-30; not CLI acceptance evidence",
+  "source": "proxy raw fixture capture, 2026-11-30",
   "tools": [
     {"name":"fleet__storage_volume_size","description":"Look up storage volume size in GiB on a cluster.","input_schema":{"type":"object","properties":{"volume":{"type":"string"},"cluster":{"type":"string"}},"required":["volume","cluster"]},"defer_loading":true}
   ],

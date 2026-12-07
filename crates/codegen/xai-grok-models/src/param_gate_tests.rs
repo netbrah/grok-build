@@ -30,7 +30,7 @@ fn selftest_baked_context_windows_and_native_transport_are_modeled() {
     let mut value: serde_json::Value = serde_json::from_str(&baked).unwrap();
     value["models"][0]["context_windows"] = serde_json::json!([262144, 500000, 1000000]);
     value["models"][0]["base_url"] =
-        serde_json::json!("https://llm-proxy-api.ai.eng.netapp.com/v1beta");
+        serde_json::json!("https://proxy.example.invalid/v1beta");
     value["models"][0]["server_tools"] = serde_json::json!("code_execution");
     let report = gate::run_gate(&schema, &lib, &serde_json::to_string(&value).unwrap());
     assert!(report.errors.is_empty(), "{:?}", report.errors);
