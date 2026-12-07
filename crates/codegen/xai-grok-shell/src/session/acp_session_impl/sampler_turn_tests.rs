@@ -10791,6 +10791,100 @@ async fn pr36_1_declared_and_bundled_bridge_names_pass_on_admitted_messages_row(
     .await;
 }
 
+// N1 (follow-up on #36): the identity comparison at sampler_turn.rs:617-629
+// is element-wise, not only a length check. On an admitted Messages+sst row,
+// a request whose tool list is the same length as selected and expected but
+// differs in name, description, parameters, or exposure is refused. The
+// control is the same request unmutated and passes. A length-only mutant of
+// the comparison leaves this test red.
+#[tokio::test(flavor = "current_thread")]
+async fn pr36_1_same_length_element_mismatch_refuses_on_admitted_messages_row() {
+    tokio::task::LocalSet::new().run_until(async {
+        let wire = ParentGoldenWire::start().await;
+        let fixture = a2_projection_fixture(
+            &ApiBackend::Messages,
+            true,
+            "xai",
+            A2Inventory::Mixed,
+            &wire,
+        )
+        .await;
+        let actor = &fixture.actor;
+        let (prepared, _) = actor.prepare_native_tool_candidates_timed().await;
+        let bundle = actor.prepared_tool_bundle(&prepared);
+        let projection = super::BridgeDeclarationProjection::prepared(
+            bundle,
+            prepared.mcp_specs.iter().map(|spec| spec.name.clone()).collect(),
+        );
+        let (mut built, binding) = a2_build_projection_request(actor, &projection).await;
+        built.search_admission = Some(xai_grok_sampling_types::SearchAdmission {
+            supports_search_tool: true,
+            has_searchable_tools: true,
+        });
+        assert_eq!(binding.config.api_backend, ApiBackend::Messages);
+        assert!(binding.config.supports_search_tool);
+        assert!(
+            built
+                .tools
+                .iter()
+                .any(|tool| tool.exposure == xai_grok_sampling_types::ToolExposure::Deferred),
+            "the admitted gate sees a deferred tool"
+        );
+        assert!(
+            built.tools.len() >= 2,
+            "need at least two tools so an Immediate exposure flip still leaves a Deferred tool"
+        );
+        let mut control = built.clone();
+        actor
+            .project_bound_bridge_declarations(&mut control, &binding, &projection)
+            .expect("the request as built passes");
+        let len = built.tools.len();
+        let mutate = |request: &mut xai_grok_sampling_types::ConversationRequest, label: &str| {
+            assert_eq!(request.tools.len(), len, "length must stay {len} for {label}");
+            let message = actor
+                .project_bound_bridge_declarations(request, &binding, &projection)
+                .expect_err(&format!("same-length {label} mismatch is refused"))
+                .to_string();
+            assert!(
+                message.contains("prepared bridge identity is unavailable or mismatched"),
+                "refused by the element-wise comparison for {label}: {message}"
+            );
+        };
+        {
+            let mut request = built.clone();
+            request.tools[0].name.push_str("-renamed");
+            mutate(&mut request, "name");
+        }
+        {
+            let mut request = built.clone();
+            request.tools[0].description = Some("element-wise mismatch".into());
+            mutate(&mut request, "description");
+        }
+        {
+            let mut request = built.clone();
+            request.tools[0].parameters = serde_json::json!({"type":"object","properties":{}});
+            mutate(&mut request, "parameters");
+        }
+        {
+            let mut request = built.clone();
+            let position = request
+                .tools
+                .iter()
+                .position(|tool| tool.exposure != xai_grok_sampling_types::ToolExposure::Deferred)
+                .expect("an Immediate tool to flip so a Deferred tool remains");
+            request.tools[position].exposure = xai_grok_sampling_types::ToolExposure::Deferred;
+            assert!(
+                request
+                    .tools
+                    .iter()
+                    .any(|tool| tool.exposure == xai_grok_sampling_types::ToolExposure::Deferred)
+            );
+            mutate(&mut request, "exposure");
+        }
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn native_history_bridge_r11_uses_neutral_group_projection() {
     // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
