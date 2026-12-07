@@ -212,12 +212,20 @@ impl SessionActor {
         };
         #[cfg(test)]
         tests::record_auxiliary_build(&request);
+        let stored = super::switch_projection::select_native_history(
+            call.backend.clone(),
+            call.supports_search_tool,
+            request
+                .search_admission
+                .is_some_and(|admission| admission.has_searchable_tools),
+        );
         if let Err(error) =
             self.project_bridge_declarations(
                 &mut request,
                 &call.backend,
                 call.supports_search_tool,
                 &projection,
+                stored,
             )
         {
             tracing::error!(%error, "auxiliary bridge projection failed; retaining selected tools");
@@ -2752,11 +2760,13 @@ pub(super) mod tests {
                 actor.chat_state_handle.replace_conversation(history);
                 let before =
                     serde_json::to_vec(&actor.chat_state_handle.get_conversation().await).unwrap();
-                // The row would select: a refusal fed this row's real surface would fire.
+                // Client-kind discovery demotes the stored mode (apex-harness ruling 4
+                // @b8c2d84). current_row reads that same input, so the row is Inactive
+                // and the side call stays Inactive with it.
                 assert_eq!(
                     actor.current_row_native_history().await,
-                    NativeHistoryRequirement::Selected,
-                    "S1_ROW_IS_SELECTED_ELIGIBLE"
+                    NativeHistoryRequirement::Inactive,
+                    "S1_ROW_DEMOTES_CLIENT_DISCOVERY"
                 );
                 let setup = actor.prepare_side_call().await.expect("S1_PREPARE_NO_REFUSAL");
                 assert_eq!(

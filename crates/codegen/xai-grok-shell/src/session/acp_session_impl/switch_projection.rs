@@ -518,6 +518,52 @@ pub(crate) fn production_native_replay_domain(
     Some(domain)
 }
 
+/// The Messages bridge pair the turn strip drops before the selector reads the
+/// surface. One list for the primary turn and `current_row_native_history`.
+pub(crate) const MESSAGES_BRIDGE_TOOL_NAMES: &[&str] = &["search_tool", "use_tool"];
+
+/// Names to drop before `has_searchable_tools`. Empty unless the row is
+/// Messages with the catalog search flag, which is the only row that strips
+/// the bridge pair.
+pub(crate) fn messages_bridge_strip_names(
+    backend: &xai_grok_sampling_types::ApiBackend,
+    supports_search_tool: bool,
+) -> &'static [&'static str] {
+    if *backend == xai_grok_sampling_types::ApiBackend::Messages && supports_search_tool {
+        MESSAGES_BRIDGE_TOOL_NAMES
+    } else {
+        &[]
+    }
+}
+
+/// Client-kind discovery cannot be emitted raw on a Selected Messages encode.
+/// A Selected decision demotes to Inactive when history still holds one
+/// (apex-harness ruling 4). Server-kind discovery stays eligible.
+pub(crate) fn demote_selected_for_client_discovery(
+    requirement: NativeHistoryRequirement,
+    items: &[ConversationItem],
+) -> NativeHistoryRequirement {
+    if requirement != NativeHistoryRequirement::Selected {
+        return requirement;
+    }
+    let client_discovery = items.iter().any(|item| {
+        matches!(
+            item,
+            ConversationItem::Discovery { item }
+                if matches!(
+                    item.kind(),
+                    xai_grok_sampling_types::conversation::tool_search::ToolSearchKind::Call
+                        | xai_grok_sampling_types::conversation::tool_search::ToolSearchKind::Output
+                )
+        )
+    });
+    if client_discovery {
+        NativeHistoryRequirement::Inactive
+    } else {
+        requirement
+    }
+}
+
 /// Read the sole production mode. Crate-internal on purpose: tests drive the
 /// Selected arm through the same private path rather than a post-build callback.
 #[cfg(test)]
@@ -530,6 +576,9 @@ pub(crate) enum NativeHistoryBeforeFinalize {
     /// Land the next generation on disk and leave the in-memory digest set.
     /// The commit then sees memory generation against disk generation with `digest Some`.
     LandTimedOutWrite,
+    /// Rewrite `request.items` after the seal. A pure function of the request,
+    /// so classing it as a race rebuilds the same body (R2-2, u3a).
+    RewriteRequestItems,
 }
 
 #[cfg(test)]
@@ -567,6 +616,34 @@ tokio::task_local! {
     pub(crate) static NATIVE_HISTORY_BEFORE_FINALIZE: std::rc::Rc<
         std::cell::RefCell<std::collections::VecDeque<NativeHistoryBeforeFinalize>>,
     >;
+    /// When set, the turn pushes `UpdateSamplingConfig` with the same model and
+    /// backend and `supports_search_tool` false after the stored mode is captured
+    /// and before the bound build (kp-u3 t4).
+    pub(crate) static CLEAR_SST_BEFORE_BOUND_BUILD: ();
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BOUND_BUILD_COUNT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    pub(crate) static DEFECT_LOG_COUNT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// `(stored mode passed into site 3, mode site 3 branched on)`.
+    pub(crate) static SITE3_MODE_PAIRS: std::cell::RefCell<
+        Vec<(NativeHistoryRequirement, NativeHistoryRequirement)>,
+    > = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Site 3 and the stored per-turn mode are one value (apex-harness ruling 4).
+#[cfg(test)]
+pub(crate) fn observe_site3(stored: NativeHistoryRequirement, site3: NativeHistoryRequirement) {
+    SITE3_MODE_PAIRS.with(|pairs| pairs.borrow_mut().push((stored, site3)));
+    assert_eq!(stored, site3, "site 3 must read the stored per-turn mode");
+}
+
+/// Defect log for a native-history invariant break. Not a race, and not retried.
+pub(crate) fn log_native_history_defect(message: &str) {
+    tracing::error!("{message}");
+    #[cfg(test)]
+    DEFECT_LOG_COUNT.with(|count| count.set(count.get() + 1));
 }
 
 /// Per-row eligibility (r2, `switch_projection.rs:227-246@5b1fcd2d`):
@@ -637,7 +714,9 @@ impl RowSelectorOptIn {
 
 /// Wraps a thread body so it inherits the spawning thread's opt-in.
 #[cfg(test)]
-pub(crate) fn row_selector_opt_in_carry(f: impl FnOnce() + Send + 'static) -> impl FnOnce() + Send + 'static {
+pub(crate) fn row_selector_opt_in_carry(
+    f: impl FnOnce() + Send + 'static,
+) -> impl FnOnce() + Send + 'static {
     let opted_in = row_selector_opted_in();
     move || {
         let _guard = opted_in.then(|| ROW_SELECTOR_OPT_IN.enter());
@@ -678,10 +757,23 @@ pub(crate) fn select_native_history(
     NativeHistoryRequirement::Inactive
 }
 
+/// The projection harness forced a mode. Demote and the Selected-implies-admitted
+/// refusal do not rewrite that force: those tests select Selected over an
+/// unadmitted request on purpose. Production turns and the kp-u3 backstop do not
+/// set it (apex-harness ruling 1 step 4 skips the same task-local).
+pub(crate) fn history_s3_forced() -> bool {
+    #[cfg(test)]
+    {
+        HISTORY_S3_TEST_REQUIREMENT.try_with(|_| ()).is_ok()
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
 impl SessionActor {
-    pub(super) async fn current_row_native_history(
-        &self,
-    ) -> NativeHistoryRequirement {
+    pub(super) async fn current_row_native_history(&self) -> NativeHistoryRequirement {
         // Production is pinned Inactive (harness-lead ruling 2 on #36), so it
         // does not read the row or the bridge here: no await is added on the
         // parent-message, interjection, tool-call, compaction or setup paths
@@ -701,22 +793,33 @@ impl SessionActor {
         // stays Inactive. The primary turn does not use this path: it stores
         // the bit from the tools it is about to send and reuses that stored
         // value across a StaleHistory retry.
-        let declared_tools = if config.supports_search_tool {
+        let mut declared_tools = if config.supports_search_tool {
             let tool_bridge = self.agent.borrow().tool_bridge().clone();
             tool_bridge.tool_definitions().await
         } else {
             Vec::new()
         };
+        // Same post-strip surface as the primary turn, then the demote input,
+        // so this derivation agrees with the stored mode (apex-harness ruling 4).
+        let strip = messages_bridge_strip_names(&config.api_backend, config.supports_search_tool);
+        if !strip.is_empty() {
+            declared_tools.retain(|tool| !strip.contains(&tool.function.name.as_str()));
+        }
         let has_searchable_tools = xai_grok_sampling_types::SearchAdmission::for_row(
             config.supports_search_tool,
             &declared_tools,
         )
         .has_searchable_tools;
-        select_native_history(
+        let requirement = select_native_history(
             config.api_backend,
             config.supports_search_tool,
             has_searchable_tools,
-        )
+        );
+        if requirement != NativeHistoryRequirement::Selected || history_s3_forced() {
+            return requirement;
+        }
+        let items = self.chat_state_handle.get_conversation().await;
+        demote_selected_for_client_discovery(requirement, &items)
     }
 }
 
