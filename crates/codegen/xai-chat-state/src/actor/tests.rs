@@ -13440,3 +13440,6 @@ async fn r3_n1_model_output_drops_late_result() {
         );
     }
 }
+
+#[path = "sonnet_dropped_pair_tests.rs"]
+mod sonnet_dropped_pair;
