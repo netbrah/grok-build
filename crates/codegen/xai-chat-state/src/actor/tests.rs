@@ -8230,9 +8230,11 @@ impl crate::ChatPersistence for C29StoredHistory {
 
 // c29: Selected (admitted Messages) row, completed Messages group,
 // ReloadNativeHistoryFromDisk, then plan. Asserts Keep via the add35 mint
-// (`persistence.rs:363-366`). Ruled: resume-after-restart counts, so the Keep
-// assertion stands (øp, 2026-12-07, merge-as-is at 4adb4a24; §15 of
-// swarm/native-playback/HANDOFF-apex-harness-mac.md). No live-capture marker.
+// (`persistence.rs:363-366`). Ruled by øp on 2026-12-07: merge-as-is at
+// 4adb4a24, so resume-after-restart counts and the Keep assertion stands.
+// §15 of swarm/native-playback/HANDOFF-apex-harness-mac.md is context for
+// that merge (Mac live check, no product finding); it is not itself the
+// resume-after-restart ruling. No live-capture marker.
 #[tokio::test]
 async fn c29_reloaded_completed_messages_group_keeps_via_live_mint() {
     use xai_grok_sampling_types::conversation::projection::{
