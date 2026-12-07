@@ -2471,7 +2471,7 @@ impl SessionActor {
         if covered && awaiting_continuation {
             return None;
         }
-        if (covered || super::switch_projection::select_native_history()
+        if (covered || self.current_row_native_history().await
             == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected)
             && crate::session::helpers::memory_context::conversation_has_memory_reminder_item(
                 &self.chat_state_handle.get_conversation().await,
@@ -2489,8 +2489,8 @@ impl SessionActor {
         Some(None)
     }
 
-    async fn native_checkpoint_covers_history(&self) -> bool {
-        if super::switch_projection::select_native_history()
+    pub(super) async fn native_checkpoint_covers_history(&self) -> bool {
+        if self.current_row_native_history().await
             != xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected
         {
             return false;
@@ -2928,6 +2928,10 @@ impl SessionActor {
         let mut turn_tools_called: Vec<String> = Vec::new();
         let mut tool_turn_count: usize = 1;
         let mut loop_index: u32 = 0;
+        let mut stale_history_retries: u32 = 0;
+        let mut stored_native_requirement: Option<
+            xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement,
+        > = None;
         let mut identical_tool_calls = IdenticalToolCallRun::default();
         let mut todo_gate_fires: u32 = 0;
         let mut discovery_searches_this_turn: u32 = 0;
@@ -3178,10 +3182,46 @@ impl SessionActor {
                 },
                 BridgeDeclarationProjection::candidates,
             );
+            #[cfg(test)]
+            let effective_tools = match super::switch_projection::PRIMARY_CANDIDATES_OVERRIDE
+                .with(|slot| slot.borrow().clone())
+            {
+                Some(specs) => effective_tools.map_specs(|_| specs.clone()),
+                None => effective_tools,
+            };
+            #[cfg(test)]
+            let n3_candidates: Vec<String> = effective_tools
+                .specs()
+                .iter()
+                .map(|spec| spec.name.clone())
+                .collect();
             // waj2-U8: one capture per fresh bound request, from the single
             // production selector, attached AFTER the transforms so a fork
             // replacement or appended structured output can never drop it.
-            let native_requirement = super::switch_projection::select_native_history();
+            // A StaleHistory retry reuses this value. It does not call the selector again.
+            let native_requirement = if let Some(stored) = stored_native_requirement {
+                stored
+            } else {
+                let backend = sampling_config.as_ref().map_or(
+                    xai_grok_sampling_types::ApiBackend::ChatCompletions,
+                    |cfg| cfg.api_backend.clone(),
+                );
+                let supports_search_tool = sampling_config
+                    .as_ref()
+                    .is_some_and(|cfg| cfg.supports_search_tool);
+                let has_searchable_tools = xai_grok_sampling_types::SearchAdmission::for_row(
+                    supports_search_tool,
+                    effective_tools.specs(),
+                )
+                .has_searchable_tools;
+                let requirement = super::switch_projection::select_native_history(
+                    backend,
+                    supports_search_tool,
+                    has_searchable_tools,
+                );
+                stored_native_requirement = Some(requirement);
+                requirement
+            };
             let native_entry = match native_requirement {
                 xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive => {
                     // Explicit Inactive needs no owner wait; the caller keeps this
@@ -3191,10 +3231,16 @@ impl SessionActor {
                 xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected => {
                     if native_owner_guard.is_none() {
                         #[cfg(test)]
-                        let target = super::switch_projection::HISTORY_S3_TEST_DOMAIN.try_with(Clone::clone).ok();
+                        let supplied = super::switch_projection::HISTORY_S3_TEST_DOMAIN.try_with(Clone::clone).ok();
                         #[cfg(not(test))]
-                        let target: Option<xai_grok_sampling_types::conversation::native_search_history::NativeReplayDomain> = None;
-                        let target = target.ok_or_else(|| crate::sampling::error::local_error("native_history_binding_unknown", "Selected history requires independently supplied nonsecret target facts"))?;
+                        let supplied: Option<xai_grok_sampling_types::conversation::native_search_history::NativeReplayDomain> = None;
+                        let target = match supplied {
+                            Some(target) => target,
+                            None => {
+                                let config = self.chat_state_handle.get_sampling_config().await.ok_or_else(|| crate::sampling::error::local_error("native_history_binding_unknown", "Selected history requires independently supplied nonsecret target facts"))?;
+                                super::switch_projection::production_native_replay_domain(&config).ok_or_else(|| crate::sampling::error::local_error("native_history_binding_unknown", "Selected history requires independently supplied nonsecret target facts"))?
+                            }
+                        };
                         native_owner_guard = Some(self.chat_state_handle.register_native_history_owner(
                             self.session_id_string(), req_id.to_owned(), target,
                             xai_grok_sampling_types::conversation::native_search_history::NativeProjectionOwner::OwningPrimary,
@@ -3204,6 +3250,14 @@ impl SessionActor {
                     xai_chat_state::NativeHistoryEntry::captured(native_requirement,
                         xai_chat_state::NativeHistoryEntryIntent::OwningPrimary(native_owner_guard.as_ref().ok_or_else(|| crate::sampling::error::local_error("native_history_owner_missing", "native owner guard is missing"))?.token()))
                 }
+            };
+            let effective_tools = if sampling_config.as_ref().is_some_and(|cfg| {
+                cfg.api_backend == xai_grok_sampling_types::ApiBackend::Messages
+                    && cfg.supports_search_tool
+            }) {
+                effective_tools.without_names(&["search_tool", "use_tool"])
+            } else {
+                effective_tools
             };
             let effective_tools = effective_tools
                 .with_history_entry(native_entry.clone())
@@ -3299,7 +3353,42 @@ impl SessionActor {
             if let Some(projection) = &bridge_projection {
                 self.project_bound_bridge_declarations(&mut request, &binding, projection)
                     .map_err(crate::sampling::error::map_sampling_err_to_acp)?;
+                // After the identity check: an admitted Responses row declares
+                // its MCP tools deferred so tool_search can name a callable tool.
+                if binding.config.api_backend == xai_grok_sampling_types::ApiBackend::Responses
+                    && request
+                        .search_admission
+                        .is_some_and(xai_grok_sampling_types::SearchAdmission::admitted)
+                {
+                    for spec in projection.responses_deferred_mcp_specs() {
+                        if request.tools.iter().any(|tool| tool.name == spec.name) {
+                            continue;
+                        }
+                        request.tools.push(spec);
+                    }
+                }
             }
+            // Admitted Messages search is the vendor tool. The old registry
+            // bridge (search_tool / use_tool) stays off that offer so the
+            // model cannot answer a search by calling it.
+            if binding.config.api_backend == xai_grok_sampling_types::ApiBackend::Messages
+                && request
+                    .search_admission
+                    .is_some_and(xai_grok_sampling_types::SearchAdmission::admitted)
+            {
+                request
+                    .tools
+                    .retain(|tool| tool.name != "search_tool" && tool.name != "use_tool");
+            }
+            #[cfg(test)]
+            super::switch_projection::PRIMARY_NATIVE_SELECTIONS.with(|log| {
+                log.borrow_mut()
+                    .push(super::switch_projection::PrimaryNativeSelection {
+                        requirement: native_requirement,
+                        candidates: n3_candidates.clone(),
+                        request_tools: request.tools.iter().map(|tool| tool.name.clone()).collect(),
+                    })
+            });
             self.persist_tool_definitions_artifact(&request.tools).await;
             #[cfg(test)]
             super::native_messages_replay_tests::k2_u5_observe_bound(&request, &binding);
@@ -3331,8 +3420,72 @@ impl SessionActor {
                 request.length_policy = xai_grok_sampling_types::LengthPolicy::CompletePartial;
             }
             if native_requirement == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected {
-                request = self.finalize_native_history_primary(request, &mut binding).await?;
+                #[cfg(test)]
+                if let Ok(Some(action)) = super::switch_projection::NATIVE_HISTORY_BEFORE_FINALIZE
+                    .try_with(|slot| slot.borrow_mut().take())
+                {
+                    use super::switch_projection::NativeHistoryBeforeFinalize;
+                    match action {
+                        NativeHistoryBeforeFinalize::AppendUser(text) => {
+                            self.chat_state_handle
+                                .push_user_message_and_ack(ConversationItem::user(text))
+                                .await;
+                        }
+                        NativeHistoryBeforeFinalize::DivergeCheckpoint => {
+                            let _ = self
+                                .chat_state_handle
+                                .diverge_native_checkpoint_from_disk()
+                                .await;
+                        }
+                    }
+                }
+                match self.finalize_native_history_primary(request, &mut binding).await {
+                    Ok(finalized) => request = finalized,
+                    Err(error)
+                        if crate::sampling::error::error_code_from_data(&error)
+                            == Some("native_history_stale_race")
+                            && stale_history_retries < 2 =>
+                    {
+                        // The request moved after the seal, or another writer appended.
+                        // Rebuild from the actor's current history. The mode stays stored.
+                        stale_history_retries += 1;
+                        continue;
+                    }
+                    Err(error)
+                        if crate::sampling::error::error_code_from_data(&error)
+                            == Some("native_history_stale_durable")
+                            && stale_history_retries < 2 =>
+                    {
+                        let reloaded = self
+                            .chat_state_handle
+                            .reload_native_history_from_disk()
+                            .await
+                            .unwrap_or(false);
+                        if !reloaded {
+                            return Err(error);
+                        }
+                        stale_history_retries += 1;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
+                stale_history_retries = 0;
                 self.publish_bound_projection(&request, &binding, selected_functions).await;
+            }
+            // harness-lead ruling 3 on #36: the r2 guard runs on Selected sends only.
+            // An Inactive send must not be refused for a shape base accepts.
+            // Ruling B3: a server search whose result is still pending from
+            // the in-flight stream counts as answered.
+            if native_requirement == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected
+            && let Err(block) = xai_grok_sampling_types::conversation::local_tool_search_guard::local_tool_search_guard_with_live_pending(
+                &request,
+                crate::util::is_xai_api_url(&binding.config.base_url),
+                &self.live_pending_server_search_ids().await,
+            ) {
+                return Err(crate::sampling::error::local_error(
+                    "local_tool_search_refused",
+                    format!("local tool search guard refused: {block:?}"),
+                ));
             }
             self.emit_event(crate::session::events::Event::PhaseChanged {
                 phase: crate::session::events::Phase::WaitingForModel,
@@ -5113,21 +5266,50 @@ impl SessionActor {
 }
 
 impl SessionActor {
+    /// Ids of server searches whose result is still pending from the
+    /// in-flight stream. A group qualifies when it is a Messages server group
+    /// in the LivePending state (in the record and in the lifecycle map) and
+    /// its producing exchange is still LiveBound. `validated_join` is the
+    /// group's server_tool_use id (persistence.rs, group build). A read
+    /// failure yields no ids, so the guard stays strict.
+    async fn live_pending_server_search_ids(&self) -> Vec<String> {
+        let Ok(read) = self.chat_state_handle.read_native_history().await else {
+            return Vec::new();
+        };
+        let Some(checkpoint) = read.checkpoint else {
+            return Vec::new();
+        };
+        checkpoint
+            .ledger
+            .groups
+            .iter()
+            .filter(|group| {
+                group.family == "Messages"
+                    && group.execution == "server"
+                    && group.state == "LivePending"
+                    && checkpoint.ledger.lifecycle.groups.get(&group.key) == Some(&group.state)
+                    && checkpoint.source.producing_bindings.iter().any(|origin| {
+                        origin.origin_ref == group.origin_ref
+                            && checkpoint
+                                .ledger
+                                .lifecycle
+                                .exchanges
+                                .get(&origin.request)
+                                .map(String::as_str)
+                                == Some("LiveBound")
+                    })
+            })
+            .filter_map(|group| group.validated_join.clone())
+            .collect()
+    }
+
     pub(super) async fn finalize_native_history_primary(
         &self,
         mut request: ConversationRequest,
         binding: &mut xai_chat_state::RequestTransportBinding,
     ) -> Result<ConversationRequest, acp::Error> {
         use xai_grok_sampling_types::conversation::native_search_history::*;
-        use xai_grok_sampling_types::conversation::projection::{
-            TargetRoute, model_boundary_class,
-        };
-        if binding.config.api_backend != xai_grok_sampling_types::ApiBackend::Messages {
-            return Err(crate::sampling::error::local_error(
-                "native_history_wire_staged",
-                "Selected primary replay on this wire remains staged",
-            ));
-        }
+        use xai_grok_sampling_types::conversation::projection::{TargetRoute, model_boundary_class};
         let preparation = request.native_bound_preparation.clone().ok_or_else(|| {
             crate::sampling::error::local_error(
                 "native_history_preparation_missing",
@@ -5150,8 +5332,13 @@ impl SessionActor {
             .commit_native_history_projection(preparation, request.clone(), route)
             .await
             .map_err(|reason| {
+                let code = match reason {
+                    NativeUnavailable::StaleHistoryRace => "native_history_stale_race",
+                    NativeUnavailable::StaleHistoryDurable => "native_history_stale_durable",
+                    _ => "native_history_compound_refused",
+                };
                 crate::sampling::error::local_error(
-                    "native_history_compound_refused",
+                    code,
                     format!("native compound projection refused: {reason:?}"),
                 )
             })?;

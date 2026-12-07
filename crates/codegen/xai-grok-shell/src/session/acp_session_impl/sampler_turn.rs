@@ -381,6 +381,25 @@ impl BridgeDeclarationProjection {
         }
     }
 
+    /// Qualified MCP tools for an admitted Responses send.
+    ///
+    /// The candidate selector keeps MCP off non-Messages rows. Client-executed
+    /// `tool_search` can only call a tool that this request already declares,
+    /// so the send path puts those tools back with deferred exposure after the
+    /// bridge identity check.
+    pub(super) fn responses_deferred_mcp_specs(&self) -> Vec<ToolSpec> {
+        self.bundle
+            .specs
+            .iter()
+            .filter(|spec| self.mcp_membership.contains(&spec.name))
+            .cloned()
+            .map(|mut spec| {
+                spec.exposure = xai_grok_sampling_types::ToolExposure::Deferred;
+                spec
+            })
+            .collect()
+    }
+
     pub(super) fn append_structured_output(&mut self, schema: serde_json::Value) {
         let declaration = ToolSpec {
             name: "StructuredOutput".to_string(),
@@ -478,18 +497,54 @@ impl SessionActor {
         binding: &xai_chat_state::RequestTransportBinding,
         projection: &BridgeDeclarationProjection,
     ) -> Result<(), crate::sampling::error::SamplingError> {
-        self.project_bridge_declarations(request, &binding.config.api_backend, projection)
+        self.project_bridge_declarations(
+            request,
+            &binding.config.api_backend,
+            binding.config.supports_search_tool,
+            projection,
+        )
     }
 
     pub(super) fn project_bridge_declarations(
         &self,
         request: &mut ConversationRequest,
         backend: &xai_grok_sampling_types::ApiBackend,
+        supports_search_tool: bool,
         projection: &BridgeDeclarationProjection,
     ) -> Result<(), crate::sampling::error::SamplingError> {
         let admitted = request
             .search_admission
             .is_some_and(xai_grok_sampling_types::SearchAdmission::admitted);
+        // Selected is the only mode that projects history groups. Inactive
+        // production turns keep the declaration filter below and do not rewrite
+        // stored discovery.
+        if super::switch_projection::select_native_history(
+            backend.clone(),
+            supports_search_tool,
+            xai_grok_sampling_types::SearchAdmission::for_row(supports_search_tool, &request.tools)
+                .has_searchable_tools,
+        )
+            == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected
+        {
+            // Responses keeps client tool_search discovery. Admitted Messages
+            // keeps server_tool_use discovery. Rewriting either after the
+            // bound build seals the send mapping makes the commit see a
+            // different history and refuse StaleHistory.
+            let keep_discovery = admitted
+                && matches!(
+                    *backend,
+                    xai_grok_sampling_types::ApiBackend::Responses
+                        | xai_grok_sampling_types::ApiBackend::Messages
+                );
+            // A request that carries a bound native preparation already has
+            // its group policy inside the sealed send mapping (the plan demotes
+            // non-admitted groups itself). Rewriting its items here moves the
+            // history off that mapping, and the commit refuses
+            // StaleHistoryRace on every retry (B4 on #36: first bad 0b3f8fb9).
+            if !keep_discovery && request.native_bound_preparation.is_none() {
+                project_absent_bridge_group(request)?;
+            }
+        }
         if *backend == xai_grok_sampling_types::ApiBackend::ChatCompletions && admitted {
             tracing::debug!(
                 "Chat Completions native admission is unsupported; bridge declarations retained"
@@ -524,6 +579,16 @@ impl SessionActor {
             return Err(invalid_identity());
         }
         let companion = bundle.companion.as_ref().ok_or_else(invalid_identity)?;
+        // PR36-1: the turn build drops search_tool and use_tool from every
+        // Messages row with supports_search_tool (turn.rs `without_names`).
+        // An attached MCP server registers both, so the identity check expects
+        // the same omission. A name the request still declares is checked.
+        let dropped_by_build = |name: &str| {
+            *backend == xai_grok_sampling_types::ApiBackend::Messages
+                && supports_search_tool
+                && ["search_tool", "use_tool"].contains(&name)
+                && !request.tools.iter().any(|tool| tool.name == name)
+        };
         let selected: Vec<_> = bundle
             .specs
             .iter()
@@ -532,18 +597,21 @@ impl SessionActor {
                 *backend == xai_grok_sampling_types::ApiBackend::Messages
                     || !projection.mcp_membership.contains(&spec.name)
             })
+            .filter(|(spec, _)| !dropped_by_build(&spec.name))
             .map(|(_, coordinate)| Some(companion.inventory[*coordinate].2))
             .chain(projection.appended.iter().map(|_| None))
             .collect();
         // Selection reads only these captured row fields; preparation owns all schemas and identities.
-        let expected =
-            projection
-                .candidates()
-                .select_for_row(&xai_grok_sampling_types::SamplingConfig {
-                    api_backend: backend.clone(),
-                    supports_search_tool: admitted,
-                    ..Default::default()
-                });
+        let expected: Vec<_> = projection
+            .candidates()
+            .select_for_row(&xai_grok_sampling_types::SamplingConfig {
+                api_backend: backend.clone(),
+                supports_search_tool: admitted,
+                ..Default::default()
+            })
+            .into_iter()
+            .filter(|spec| !dropped_by_build(&spec.name))
+            .collect();
         if request.tools.len() != selected.len()
             || request.tools.len() != expected.len()
             || request
@@ -593,6 +661,57 @@ impl SessionActor {
             .map(std::sync::Arc::new);
         Ok(())
     }
+}
+
+/// Bridge-absent Selected history. A query-bearing summary is not neutral F.
+/// A real discovery group becomes one neutral sentence and drops the query.
+fn project_absent_bridge_group(
+    request: &mut ConversationRequest,
+) -> Result<(), crate::sampling::error::SamplingError> {
+    let query_summary = request.items.iter().any(|item| {
+        matches!(
+            item,
+            ConversationItem::Assistant(assistant)
+                if assistant.content.contains("[tool_search]")
+        )
+    });
+    let discovery = request.items.iter().find_map(|item| match item {
+        ConversationItem::Discovery { item } => Some(item.raw().clone()),
+        _ => None,
+    });
+    if query_summary && discovery.is_none() {
+        return Err(crate::sampling::error::SamplingError::InvalidConfiguration(
+            "bridge-absent query-bearing summary is rejected as F",
+        ));
+    }
+    let Some(raw) = discovery else {
+        return Ok(());
+    };
+    let neutral =
+        xai_grok_sampling_types::conversation::projection::send_only_neutral_text(&raw);
+    let mut projected = Vec::with_capacity(request.items.len());
+    let mut emitted = false;
+    for item in std::mem::take(&mut request.items) {
+        match item {
+            ConversationItem::Discovery { .. } => {
+                if !emitted {
+                    projected.push(ConversationItem::assistant(neutral.clone()));
+                    emitted = true;
+                }
+            }
+            ConversationItem::Assistant(assistant)
+                if assistant.content.contains("[tool_search]") =>
+            {
+                if !emitted {
+                    projected.push(ConversationItem::assistant(neutral.clone()));
+                    emitted = true;
+                }
+            }
+            other => projected.push(other),
+        }
+    }
+    request.items = projected;
+    Ok(())
 }
 
 impl SessionActor {

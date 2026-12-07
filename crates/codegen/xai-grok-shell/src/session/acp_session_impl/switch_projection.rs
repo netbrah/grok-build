@@ -168,10 +168,20 @@ impl SessionActor {
     {
         use xai_grok_sampling_types::conversation::native_search_history::*;
         #[cfg(test)]
-        let target = HISTORY_S3_TEST_DOMAIN.try_with(Clone::clone).ok();
+        let supplied = HISTORY_S3_TEST_DOMAIN.try_with(Clone::clone).ok();
         #[cfg(not(test))]
-        let target: Option<NativeReplayDomain> = None;
-        let target = target.ok_or(NativeUnavailable::UnknownIdentity)?;
+        let supplied: Option<NativeReplayDomain> = None;
+        let target = match supplied {
+            Some(target) => target,
+            None => {
+                let config = self
+                    .chat_state_handle
+                    .get_sampling_config()
+                    .await
+                    .ok_or(NativeUnavailable::Incomplete)?;
+                production_native_replay_domain(&config).ok_or(NativeUnavailable::UnknownIdentity)?
+            }
+        };
         if target.model != target_model || target.backend != route.backend() {
             return Err(NativeUnavailable::UnknownIdentity);
         }
@@ -250,6 +260,8 @@ impl SessionActor {
         #[cfg(test)]
         SWITCH_PROJECTION_CALLS.with(|calls| calls.set(calls.get().saturating_add(1)));
         if requirement == NativeHistoryRequirement::Selected {
+            #[cfg(test)]
+            SWITCH_PROJECTION_ARM.with(|arm| arm.set(Some("native")));
             let result = self
                 .apply_native_switch_projection(target_model, target_pin, route)
                 .await;
@@ -265,6 +277,8 @@ impl SessionActor {
             );
             return SwitchProjectionOutcome::Native(result);
         }
+        #[cfg(test)]
+        SWITCH_PROJECTION_ARM.with(|arm| arm.set(Some("inactive")));
         let stubbed = {
             #[cfg(test)]
             {
@@ -453,7 +467,7 @@ impl SessionActor {
                 &target.model,
                 target.pin.as_deref(),
                 &target.route,
-                select_native_history(),
+                self.current_row_native_history().await,
             )
             .await;
         if outcome.clears_pending_marker() {
@@ -467,46 +481,96 @@ impl SessionActor {
     }
 }
 
-/// The single production selector for the native-history requirement (waj2-U8).
+/// Non-secret replay target for the configured sampling row.
 ///
-/// Exactly one place decides the mode for a fresh bound request, so the
-/// activation cannot be scattered across the turn, switch and auxiliary
-/// callers. It stays `Inactive` for the whole of history-S3: the Selected route
-/// only becomes real once the joint U9 owner/compound-readiness path exists,
-/// and nothing here may send Selected before that cutover.
-pub(crate) const PRODUCTION_NATIVE_HISTORY_MODE: NativeHistoryRequirement =
-    NativeHistoryRequirement::Inactive;
+/// The row supplies the model, backend, and endpoint. The remaining nonempty
+/// domain fields are labels of that same row. They are not credentials.
+pub(crate) fn production_native_replay_domain(
+    config: &xai_grok_sampling_types::SamplingConfig,
+) -> Option<xai_grok_sampling_types::conversation::projection::NativeReplayDomain> {
+    use xai_grok_sampling_types::conversation::projection::{NativeReplayDialect, NativeReplayDomain};
+    use xai_grok_sampling_types::ApiBackend;
+    let root = config.base_url.trim_end_matches('/');
+    if config.model.is_empty() || !(root.starts_with("http://") || root.starts_with("https://")) {
+        return None;
+    }
+    let (dialect, suffix) = match config.api_backend {
+        ApiBackend::Messages => (NativeReplayDialect::Messages, "/messages"),
+        ApiBackend::Responses => (
+            NativeReplayDialect::Responses(
+                xai_grok_sampling_types::conversation::ResponsesReplayDialect::Codex,
+            ),
+            "/responses",
+        ),
+        ApiBackend::ChatCompletions | ApiBackend::GenerateContent => return None,
+    };
+    let domain = NativeReplayDomain {
+        backend: config.api_backend.clone(),
+        dialect,
+        model: config.model.clone(),
+        row: config.model.clone(),
+        provider: "configured".into(),
+        deployment: "configured".into(),
+        deployment_revision: "1".into(),
+        endpoint: format!("{root}{suffix}"),
+        principal: "configured".into(),
+    };
+    Some(domain)
+}
 
 /// Read the sole production mode. Crate-internal on purpose: tests drive the
 /// Selected arm through the same private path rather than a post-build callback.
 #[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum NativeHistoryBeforeFinalize {
+    /// Append a user item after the preparation is sealed, so the commit sees a race.
+    AppendUser(&'static str),
+    /// Make the in-memory checkpoint disagree with disk, so the commit is durable-stale.
+    DivergeCheckpoint,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SWITCH_PROJECTION_ARM: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// kp-port-b n3: what one primary turn selected, the candidate list the
+/// selector read, and the request tools after the Messages+sst strip.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(crate) struct PrimaryNativeSelection {
+    pub(crate) requirement: NativeHistoryRequirement,
+    pub(crate) candidates: Vec<String>,
+    pub(crate) request_tools: Vec<String>,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PRIMARY_NATIVE_SELECTIONS: std::cell::RefCell<Vec<PrimaryNativeSelection>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// Replaces the primary turn's effective tool candidates, so a test can make
+    /// them differ from the session's tool bridge.
+    pub(crate) static PRIMARY_CANDIDATES_OVERRIDE: std::cell::RefCell<
+        Option<Vec<xai_grok_sampling_types::ToolSpec>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
 tokio::task_local! {
     pub(crate) static HISTORY_S3_TEST_REQUIREMENT: NativeHistoryRequirement;
     pub(crate) static HISTORY_S3_TEST_DOMAIN: xai_grok_sampling_types::conversation::native_search_history::NativeReplayDomain;
+    pub(crate) static NATIVE_HISTORY_BEFORE_FINALIZE: std::rc::Rc<
+        std::cell::RefCell<Option<NativeHistoryBeforeFinalize>>,
+    >;
 }
 
-pub(crate) fn select_native_history() -> NativeHistoryRequirement {
-    #[cfg(test)]
-    if let Ok(requirement) = HISTORY_S3_TEST_REQUIREMENT.try_with(|requirement| *requirement) {
-        return requirement;
-    }
-    PRODUCTION_NATIVE_HISTORY_MODE
-}
-
-/// Row predicate for native history (D-a1), ported by hand from the per-row
-/// `select_native_history` at `switch_projection.rs:227-246@5b1fcd2d` (commit 4771c9f1).
-///
-/// `Selected` only for a Messages row with the catalog search flag (`sst`) and a
-/// non-empty declared tool surface (`hst`, see `has_searchable_tools`). Every other
-/// row is `Inactive`. Pure: it reads no task-local and no process-wide state, so the
-/// `HISTORY_S3_TEST_REQUIREMENT` override cannot reach it.
-///
-/// Not wired into any send path. `select_native_history()` above is still the only
-/// selector callers use, and it stays `PRODUCTION_NATIVE_HISTORY_MODE` (`Inactive`)
-/// outside tests. Wiring this predicate in is the cutover, which is a separate change.
-/// `#[cfg(test)]` until then, so a production caller is a compile error before the cutover.
-#[cfg(test)]
-pub(crate) fn select_native_history_for_row(
+/// Per-row eligibility (r2, `switch_projection.rs:227-246@5b1fcd2d`):
+/// `Selected` only for Messages with the catalog search flag and a non-empty
+/// declared tool surface; every other row is `Inactive`. The xAI capability
+/// field is not on the row, so this does not consult a base URL. Do not key
+/// this decision off the model name.
+pub(crate) fn row_native_history_eligible(
     backend: xai_grok_sampling_types::ApiBackend,
     supports_search_tool: bool,
     has_searchable_tools: bool,
@@ -518,6 +582,137 @@ pub(crate) fn select_native_history_for_row(
         NativeHistoryRequirement::Selected
     } else {
         NativeHistoryRequirement::Inactive
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static ROW_SELECTOR_OPT_IN_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Opts a test into the per-row selector. Production is pinned Inactive until
+/// the cutover, so Selected is something a test asks for.
+///
+/// The opt-in is held per thread for the whole scope, not per task: a
+/// session's actor work runs on spawned local tasks on the test's thread,
+/// and a task-local would not reach them. `block_on_session` carries it into
+/// its large-stack thread (`row_selector_opt_in_carry`).
+#[cfg(test)]
+pub(crate) struct RowSelectorOptIn;
+
+#[cfg(test)]
+pub(crate) static ROW_SELECTOR_OPT_IN: RowSelectorOptIn = RowSelectorOptIn;
+
+#[cfg(test)]
+pub(crate) struct RowSelectorOptInGuard(());
+
+#[cfg(test)]
+impl Drop for RowSelectorOptInGuard {
+    fn drop(&mut self) {
+        ROW_SELECTOR_OPT_IN_DEPTH.with(|depth| depth.set(depth.get() - 1));
+    }
+}
+
+#[cfg(test)]
+impl RowSelectorOptIn {
+    pub(crate) fn enter(&'static self) -> RowSelectorOptInGuard {
+        ROW_SELECTOR_OPT_IN_DEPTH.with(|depth| depth.set(depth.get() + 1));
+        RowSelectorOptInGuard(())
+    }
+
+    pub(crate) fn sync_scope<R>(&'static self, _: (), f: impl FnOnce() -> R) -> R {
+        let _guard = self.enter();
+        f()
+    }
+
+    pub(crate) async fn scope<F: std::future::Future>(&'static self, _: (), f: F) -> F::Output {
+        let _guard = self.enter();
+        f.await
+    }
+}
+
+/// Wraps a thread body so it inherits the spawning thread's opt-in.
+#[cfg(test)]
+pub(crate) fn row_selector_opt_in_carry(f: impl FnOnce() + Send + 'static) -> impl FnOnce() + Send + 'static {
+    let opted_in = row_selector_opted_in();
+    move || {
+        let _guard = opted_in.then(|| ROW_SELECTOR_OPT_IN.enter());
+        f()
+    }
+}
+
+/// True only inside a test that opted into the per-row selector.
+fn row_selector_opted_in() -> bool {
+    #[cfg(test)]
+    {
+        ROW_SELECTOR_OPT_IN_DEPTH.with(|depth| depth.get() > 0)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+/// Production native-history decision. Pinned to `Inactive` on every row
+/// until the cutover (harness-lead ruling 2 on #36: production must resolve
+/// Inactive and match base behaviour). The per-row predicate is wired but
+/// only answers when a test opts in with `ROW_SELECTOR_OPT_IN`;
+/// `HISTORY_S3_TEST_REQUIREMENT`, when set, still wins.
+pub(crate) fn select_native_history(
+    backend: xai_grok_sampling_types::ApiBackend,
+    supports_search_tool: bool,
+    has_searchable_tools: bool,
+) -> NativeHistoryRequirement {
+    #[cfg(test)]
+    if let Ok(requirement) = HISTORY_S3_TEST_REQUIREMENT.try_with(|requirement| *requirement) {
+        return requirement;
+    }
+    if row_selector_opted_in() {
+        return row_native_history_eligible(backend, supports_search_tool, has_searchable_tools);
+    }
+    let _ = (backend, supports_search_tool, has_searchable_tools);
+    NativeHistoryRequirement::Inactive
+}
+
+impl SessionActor {
+    pub(super) async fn current_row_native_history(
+        &self,
+    ) -> NativeHistoryRequirement {
+        // Production is pinned Inactive (harness-lead ruling 2 on #36), so it
+        // does not read the row or the bridge here: no await is added on the
+        // parent-message, interjection, tool-call, compaction or setup paths
+        // that base ran without one. A test override still answers, and a test
+        // that opts into the row selector reads the row below.
+        if !row_selector_opted_in() {
+            return select_native_history(
+                xai_grok_sampling_types::ApiBackend::ChatCompletions,
+                false,
+                false,
+            );
+        }
+        let Some(config) = self.chat_state_handle.get_sampling_config().await else {
+            return NativeHistoryRequirement::Inactive;
+        };
+        // The bridge surface is the list these callers can see. An empty list
+        // stays Inactive. The primary turn does not use this path: it stores
+        // the bit from the tools it is about to send and reuses that stored
+        // value across a StaleHistory retry.
+        let declared_tools = if config.supports_search_tool {
+            let tool_bridge = self.agent.borrow().tool_bridge().clone();
+            tool_bridge.tool_definitions().await
+        } else {
+            Vec::new()
+        };
+        let has_searchable_tools = xai_grok_sampling_types::SearchAdmission::for_row(
+            config.supports_search_tool,
+            &declared_tools,
+        )
+        .has_searchable_tools;
+        select_native_history(
+            config.api_backend,
+            config.supports_search_tool,
+            has_searchable_tools,
+        )
     }
 }
 

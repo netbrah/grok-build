@@ -2906,22 +2906,33 @@ async fn k1_shell_actor_case(
     };
     let mut salvage = super::length_salvage::LengthSalvage::new(None);
     let mut sampling = Default::default();
+    shell
+        .actor
+        .session_turn_active
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let result = tokio::time::timeout(
         K0_TIMEOUT,
-        shell
-            .actor
-            .process_conversation_turn_for_native_history_test(
-                "k1-shell-turn",
-                None,
-                None,
-                None,
-                &mut salvage,
-                &mut sampling,
-                &mut prepare,
-            ),
+        super::switch_projection::HISTORY_S3_TEST_REQUIREMENT.scope(
+            NativeHistoryRequirement::Inactive,
+            shell
+                .actor
+                .process_conversation_turn_for_native_history_test(
+                    "k1-shell-turn",
+                    None,
+                    None,
+                    None,
+                    &mut salvage,
+                    &mut sampling,
+                    &mut prepare,
+                ),
+        ),
     )
     .await
     .expect("K1 shell turn terminates");
+    shell
+        .actor
+        .session_turn_active
+        .store(false, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(builds.get(), 1, "one real bound build; no fixture rebuild");
     let success = matches!(case, "valid" | "install-B-retain-A");
     {
@@ -2970,6 +2981,136 @@ async fn k1_shell_actor_case(
     );
     drop(evidence);
     shell.finish().await;
+}
+
+async fn production_plan_case(case: &str) {
+    let server = MockInferenceServer::start().await.unwrap();
+    server.enqueue_response(
+        "/v1/messages",
+        k0_script(
+            vec![json!({"type":"text","text":"production plan answer"})],
+            "end_turn",
+        ),
+    );
+    let session = K2ReplaySession::new(&server).await;
+    session
+        .actor
+        .chat_state_handle
+        .push_user_message_and_ack(ConversationItem::user("production selected plan"))
+        .await;
+    let before = server.messages_request_count();
+    let planned = std::cell::RefCell::new(Vec::new());
+    let mut prepare = |request: &mut ConversationRequest, _: &xai_chat_state::RequestTransportBinding| {
+        let native = request
+            .native_history
+            .as_ref()
+            .expect("production Selected attaches native history");
+        assert!(
+            native.plan().is_some(),
+            "a valid replay plan is present before the case mutation"
+        );
+        *planned.borrow_mut() = request
+            .encoded
+            .as_ref()
+            .expect("finalized carrier")
+            .as_bytes()
+            .to_vec();
+        let borrowed = planned.borrow();
+        let rendered = String::from_utf8_lossy(&borrowed);
+        assert!(
+            rendered.contains("production selected plan"),
+            "the plan body is the outgoing history"
+        );
+        match case {
+            "valid" => {}
+            "missing-plan" => {
+                request.native_history.as_mut().unwrap().invalidate_plan();
+            }
+            "stale-context" => {
+                let native = request.native_history.as_ref().unwrap();
+                let mut context = native.context().capture().clone();
+                context.history_revision += 1;
+                request.native_history = Some(NativeHistoryRequest::new(
+                    NativeHistoryRequestContext::captured(
+                        NativeHistoryRequirement::Selected,
+                        context,
+                        native.context().authority().clone(),
+                    ),
+                    native.plan().cloned(),
+                ));
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    };
+    session
+        .actor
+        .session_turn_active
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut salvage = super::length_salvage::LengthSalvage::new(None);
+    let mut sampling = Default::default();
+    let result = tokio::time::timeout(
+        K0_TIMEOUT,
+        session
+            .actor
+            .process_conversation_turn_for_native_history_test(
+                "k5-production-turn",
+                None,
+                None,
+                None,
+                &mut salvage,
+                &mut sampling,
+                &mut prepare,
+            ),
+    )
+    .await
+    .expect("production turn terminates");
+    session
+        .actor
+        .session_turn_active
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    if case == "valid" {
+        if let Err(err) = &result {
+            panic!("valid plan reaches transport: {err}");
+        }
+        assert_eq!(server.messages_request_count(), before + 1);
+        let sent = server.request_bodies();
+        let planned_value: Value = serde_json::from_slice(&planned.borrow()).unwrap();
+        assert_eq!(
+            sent[before], planned_value,
+            "the sent bytes are the plan carrier, not a pin fallback"
+        );
+    } else {
+        assert!(result.is_err(), "missing or stale plan refuses");
+        assert_eq!(
+            server.messages_request_count(),
+            before,
+            "a refused plan sends no HTTP and no pin fallback"
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn messages_opted_in_native_selection_requires_valid_replay_plan() {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.scope((), async {
+    assert_eq!(
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
+        NativeHistoryRequirement::Selected,
+        "K5 switches native search on"
+    );
+    assert_eq!(
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
+        NativeHistoryRequirement::Selected
+    );
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            production_plan_case("valid").await;
+            production_plan_case("missing-plan").await;
+            production_plan_case("stale-context").await;
+        })
+        .await;
+    }).await
 }
 
 async fn k1_shell_direct_cases(base_url: &str, bodies: &Arc<std::sync::Mutex<Vec<Vec<u8>>>>) {
@@ -3035,6 +3176,164 @@ async fn k1_shell_direct_cases(base_url: &str, bodies: &Arc<std::sync::Mutex<Vec
             );
         }
     }
+}
+
+fn s5h_selected_entry() -> xai_chat_state::NativeHistoryEntry {
+    xai_chat_state::NativeHistoryEntry::send_only(NativeHistoryRequirement::Selected)
+}
+
+fn s5h_mutate(kind: &str, client: &SamplingClient, request: &mut ConversationRequest) {
+    match kind {
+        "valid" => {}
+        "drop-plan" | "skip-direct" => {
+            request.native_history.as_mut().unwrap().invalidate_plan();
+        }
+        "stale-context" => {
+            let native = request.native_history.as_ref().unwrap();
+            let mut context = native.context().capture().clone();
+            context.history_revision += 1;
+            request.native_history = Some(NativeHistoryRequest::new(
+                NativeHistoryRequestContext::captured(
+                    NativeHistoryRequirement::Selected,
+                    context,
+                    native.context().authority().clone(),
+                ),
+                native.plan().cloned(),
+            ));
+        }
+        "stale-carrier" | "debug-only" => {
+            let mut changed = request.clone();
+            changed.max_output_tokens = Some(4097);
+            request.encoded = Some(client.encode_conversation_messages(&changed).unwrap());
+        }
+        _ => unreachable!(),
+    }
+}
+
+async fn s5h_drive(kind: &str) {
+    assert_eq!(
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::ChatCompletions, true, true),
+        NativeHistoryRequirement::Inactive,
+        "a Chat Completions row stays Inactive"
+    );
+    let (base_url, bodies, server) = k1_shell_http().await;
+    let client = SamplingClient::new(k1_shell_config(&base_url)).unwrap();
+    let prepared = k1_prepare(
+        &client,
+        ConversationRequest::from_items(vec![ConversationItem::user("K1 direct shell")]),
+        &format!("{base_url}/messages"),
+        true,
+    );
+    let expected = prepared
+        .native_history
+        .as_ref()
+        .unwrap()
+        .plan()
+        .unwrap()
+        .carrier()
+        .bytes()
+        .to_vec();
+    let mut request = prepared;
+    request.encoded = None;
+    s5h_mutate(kind, &client, &mut request);
+    let before = bodies.lock().unwrap().len();
+    let auxiliary = super::side_call::dispatch_auxiliary_collect(
+        &client,
+        &s5h_selected_entry(),
+        request.clone(),
+    )
+    .await;
+    let compact = crate::session::helpers::session_compact::send_compact_messages_request(
+        &client,
+        request.clone(),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    let mut responses_request = ConversationRequest::from_items(vec![ConversationItem::user(
+        "Responses compact plan",
+    )]);
+    responses_request.native_history = request.native_history.clone();
+    let mut responses_config = k1_shell_config(&base_url);
+    responses_config.api_backend = ApiBackend::Responses;
+    let responses_client = SamplingClient::new(responses_config).unwrap();
+    let responses = crate::session::helpers::session_compact::send_compact_responses_request(
+        &responses_client,
+        responses_request,
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await;
+    let sent = bodies.lock().unwrap().len() - before;
+    if kind == "valid" {
+        assert!(auxiliary.is_ok(), "a valid auxiliary plan reaches transport");
+        assert!(compact.is_ok(), "a valid messages compaction plan reaches transport");
+        assert_eq!(sent, 2, "auxiliary and messages compaction each send once");
+        assert_eq!(bodies.lock().unwrap()[before], expected);
+        assert_eq!(bodies.lock().unwrap()[before + 1], expected);
+    } else {
+        assert!(auxiliary.is_err(), "{kind} auxiliary sends no request");
+        assert!(compact.is_err(), "{kind} messages compaction sends no request");
+        assert!(
+            matches!(responses, Ok(Err(_))),
+            "{kind} responses compaction sends no request"
+        );
+        assert_eq!(sent, 0, "{kind} sends no HTTP");
+    }
+    server.abort();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn s5h_auxiliary_and_compaction_accept_only_a_valid_plan() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            s5h_drive("valid").await;
+            s5h_drive("drop-plan").await;
+            s5h_drive("stale-context").await;
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn m13_drop_plan_on_wrapper() {
+    tokio::task::LocalSet::new()
+        .run_until(s5h_drive("drop-plan"))
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn m13_skip_direct_check() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (base_url, bodies, server) = k1_shell_http().await;
+            let client = SamplingClient::new(k1_shell_config(&base_url)).unwrap();
+            let mut request = k1_prepare(
+                &client,
+                ConversationRequest::from_items(vec![ConversationItem::user("K1 direct shell")]),
+                &format!("{base_url}/messages"),
+                true,
+            );
+            request.encoded = None;
+            s5h_mutate("skip-direct", &client, &mut request);
+            let before = bodies.lock().unwrap().len();
+            let result = client.conversation_stream_messages(request).await;
+            assert!(result.is_err(), "the direct route still checks the plan");
+            assert_eq!(bodies.lock().unwrap().len(), before);
+            server.abort();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn m13_trust_stale_carrier() {
+    tokio::task::LocalSet::new()
+        .run_until(s5h_drive("stale-carrier"))
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn m13_validate_debug_only() {
+    tokio::task::LocalSet::new()
+        .run_until(s5h_drive("debug-only"))
+        .await;
 }
 
 fn k1_isolated_shell_test() -> bool {
@@ -8722,9 +9021,9 @@ async fn u6_handoff_with_salvage(
             };
         let mut salvage = super::length_salvage::LengthSalvage::new(budget);
         let mut sampling = Default::default();
-        // H6 OVERRIDE PATH (test-only): the send path's `select_native_history()` is
-        // still `Inactive`, so this arm forces Selected through the task-local. The row
-        // predicate is pinned separately by `h6_u6_row_selector_selects_from_declared_tools`.
+        // H6 OVERRIDE PATH (test-only): this arm forces Selected through the task-local
+        // so it does not depend on the fixture's tool surface. The per-row selector the
+        // send path calls is pinned separately by `h6_u6_row_selector_selects_from_declared_tools`.
         let future = super::switch_projection::HISTORY_S3_TEST_DOMAIN.scope(
             domain,
             super::switch_projection::HISTORY_S3_TEST_REQUIREMENT.scope(
@@ -9326,6 +9625,8 @@ const H6_ROW_SELECTOR: &str = "session::acp_session::native_messages_replay_test
 /// The arm must actually run: a group filter that skips it fails loudly (`H6_ROW_ARM_SKIPPED`).
 #[tokio::test(flavor = "current_thread")]
 async fn h6_u6_row_selector_selects_from_declared_tools() {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.scope((), async {
     if std::env::var_os(KOXD_U6_CHILD).is_none() {
         u6_isolated_exact(H6_ROW_SELECTOR).await;
         return;
@@ -9350,11 +9651,12 @@ async fn h6_u6_row_selector_selects_from_declared_tools() {
             );
         })
         .await;
+    }).await
 }
 
 /// The D-a1 arm body. Runs inside `u6_arm` so the u6 fixture's task-locals are set.
 async fn h6_u6_row_selector_arm() -> Value {
-    use super::switch_projection::{select_native_history, select_native_history_for_row};
+    use super::switch_projection::select_native_history;
     use k2_history::NativeHistoryRequirement::{Inactive, Selected};
     let fixture = u6_fixture(None, K2lgNOptions::default()).await;
     assert!(
@@ -9392,7 +9694,7 @@ async fn h6_u6_row_selector_arm() -> Value {
     );
     assert!(admission.has_searchable_tools, "H6_ROW_HST");
     assert_eq!(
-        select_native_history_for_row(
+        select_native_history(
             backend.clone(),
             admission.supports_search_tool,
             admission.has_searchable_tools
@@ -9403,7 +9705,7 @@ async fn h6_u6_row_selector_arm() -> Value {
     let stripped = xai_grok_sampling_types::SearchAdmission::for_row(sst, &declared[..0]);
     assert!(!stripped.has_searchable_tools, "H6_ROW_STRIPPED_HST");
     assert_eq!(
-        select_native_history_for_row(
+        select_native_history(
             backend.clone(),
             stripped.supports_search_tool,
             stripped.has_searchable_tools
@@ -9414,7 +9716,7 @@ async fn h6_u6_row_selector_arm() -> Value {
     let no_sst = xai_grok_sampling_types::SearchAdmission::for_row(false, &declared);
     assert!(no_sst.has_searchable_tools, "H6_ROW_NO_SST_KEEPS_HST");
     assert_eq!(
-        select_native_history_for_row(
+        select_native_history(
             backend,
             no_sst.supports_search_tool,
             no_sst.has_searchable_tools
@@ -9423,67 +9725,76 @@ async fn h6_u6_row_selector_arm() -> Value {
         "H6_ROW_NO_SST_INACTIVE"
     );
     assert_eq!(
-        select_native_history(),
-        Inactive,
-        "H6_ROW_SEND_PATH_STAYS_INACTIVE"
+        actor.current_row_native_history().await,
+        Selected,
+        "H6_ROW_PRODUCTION_CALLER_SELECTED"
     );
     facts
 }
 
-/// H6 OVERRIDE PATH (test-only). `HISTORY_S3_TEST_REQUIREMENT` forces Selected through
-/// `select_native_history()` whatever the row. The H6 arms that drive Selected turns
-/// (`u6_handoff_with_salvage`, `u6_l2_late_bookkeeping`) rely on it because the send path
-/// stays Inactive. This is not production selection, and it does not reach the row predicate.
+/// H6 OVERRIDE PATH (test-only). `HISTORY_S3_TEST_REQUIREMENT` forces the answer of
+/// `select_native_history` whatever the row, and only inside its scope. The H6 arms that
+/// drive Selected turns (`u6_handoff_with_salvage`, `u6_l2_late_bookkeeping`) use it so they
+/// do not depend on the fixture's tool surface. Outside the scope the selector is per-row.
 #[tokio::test(flavor = "current_thread")]
 async fn h6_override_path_task_local_forces_selected() {
-    use super::switch_projection::{select_native_history, select_native_history_for_row};
+    use super::switch_projection::select_native_history;
     use k2_history::NativeHistoryRequirement::{Inactive, Selected};
-    assert_eq!(select_native_history(), Inactive, "H6_OVERRIDE_UNSCOPED_INACTIVE");
-    let (forced, row) = super::switch_projection::HISTORY_S3_TEST_REQUIREMENT
-        .scope(Selected, async {
-            (
-                select_native_history(),
-                select_native_history_for_row(
-                    xai_grok_sampling_types::ApiBackend::Messages,
-                    true,
-                    false,
-                ),
-            )
-        })
+    use xai_grok_sampling_types::ApiBackend::Messages;
+    assert_eq!(
+        select_native_history(Messages, true, false),
+        Inactive,
+        "H6_OVERRIDE_UNSCOPED_INACTIVE"
+    );
+    let forced = super::switch_projection::HISTORY_S3_TEST_REQUIREMENT
+        .scope(Selected, async { select_native_history(Messages, true, false) })
         .await;
     assert_eq!(forced, Selected, "H6_OVERRIDE_FORCES_SELECTED");
-    assert_eq!(row, Inactive, "H6_OVERRIDE_DOES_NOT_REACH_ROW_PREDICATE");
-    assert_eq!(select_native_history(), Inactive, "H6_OVERRIDE_SCOPED");
+    assert_eq!(
+        select_native_history(Messages, true, false),
+        Inactive,
+        "H6_OVERRIDE_SCOPED"
+    );
 }
 
-/// The production mode is still Inactive: the const, and the send-path selector with no
-/// override in scope. Wiring the row predicate into a send path is the cutover, not this change.
+/// No process-wide mode (formal: SelectedOnlyMessages). With no override in scope the
+/// selector reads only the row: Selected iff Messages, the row's search flag, and a
+/// searchable surface. Every other backend is Inactive under the same flags.
 #[test]
-fn native_history_production_mode_stays_inactive() {
-    use k2_history::NativeHistoryRequirement::Inactive;
-    assert_eq!(
-        super::switch_projection::PRODUCTION_NATIVE_HISTORY_MODE,
-        Inactive,
-        "PROD_CONST_INACTIVE"
-    );
+fn native_history_selector_is_per_row() {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {
+    use k2_history::NativeHistoryRequirement::{Inactive, Selected};
+    use xai_grok_sampling_types::ApiBackend::{ChatCompletions, GenerateContent, Messages, Responses};
     assert!(
         super::switch_projection::HISTORY_S3_TEST_REQUIREMENT
             .try_with(|_| ())
             .is_err(),
         "PROD_NO_OVERRIDE"
     );
-    assert_eq!(
-        super::switch_projection::select_native_history(),
-        Inactive,
-        "PROD_SELECTOR_INACTIVE"
-    );
+    let mut table = Vec::new();
+    for backend in [Messages, Responses, ChatCompletions, GenerateContent] {
+        for sst in [false, true] {
+            for hst in [false, true] {
+                let got = super::switch_projection::select_native_history(backend.clone(), sst, hst);
+                let want = if backend == Messages && sst && hst { Selected } else { Inactive };
+                assert_eq!(got, want, "PER_ROW {backend:?} sst={sst} hst={hst}");
+                table.push((backend.clone(), sst, hst, got));
+            }
+        }
+    }
+    let selected: Vec<_> = table.iter().filter(|row| row.3 == Selected).collect();
+    assert_eq!(selected.len(), 1, "SELECTED_ONLY_MESSAGES_SST_HST {selected:?}");
+    })
 }
 
 /// Negative controls for the row predicate: not Selected without hst (no declared tools),
 /// without sst, or on any non-Messages backend.
 #[test]
 fn native_history_row_selector_negative_controls() {
-    use super::switch_projection::select_native_history_for_row as row;
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {
+    use super::switch_projection::select_native_history as row;
     use k2_history::NativeHistoryRequirement::{Inactive, Selected};
     use xai_grok_sampling_types::ApiBackend::{ChatCompletions, GenerateContent, Messages, Responses};
     let none: [xai_grok_sampling_types::types::ToolDefinition; 0] = [];
@@ -9501,6 +9812,7 @@ fn native_history_row_selector_negative_controls() {
         assert_eq!(row(backend.clone(), true, true), Inactive, "NEG_NON_MESSAGES {backend:?}");
     }
     assert_eq!(row(Messages, true, true), Selected, "POS_CONTROL");
+    })
 }
 
 async fn u6_interject(fx: &K2lgN, text: &str, images: Vec<acp::ImageContent>) {
@@ -18856,11 +19168,13 @@ async fn u6b_l15m_configure_inactive_v1(shell: &mut K0Shell, server: &MockInfere
 }
 
 async fn u6b_l15m_inactive_guard() -> Value {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.scope((), async {
     let server = MockInferenceServer::start().await.expect("H6_L15M_INACTIVE_GUARD_SERVER");
     let mut shell = K0Shell::new(&server, false).await;
     let _memory_directory = u6b_l15m_configure_inactive_v1(&mut shell, &server).await;
-    assert_eq!(super::switch_projection::select_native_history(), k2_history::NativeHistoryRequirement::Inactive,
-        "H6_L15M_INACTIVE_GUARD_PRODUCTION_SELECTOR");
+    assert_eq!(super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true), k2_history::NativeHistoryRequirement::Selected,
+        "H6_L15M_PRODUCTION_SELECTOR_ON");
     assert!(shell.actor.memory.initial_injection_config.enabled && shell.actor.memory.backend_params.is_some(),
         "H6_L15M_INACTIVE_GUARD_INJECTION_PRECONDITION");
     assert_eq!(shell.actor.memory.mode(), Some(crate::config::MemoryMode::Legacy),
@@ -18874,10 +19188,13 @@ async fn u6b_l15m_inactive_guard() -> Value {
             std::slice::from_ref(*item), shell.actor.reminder_wrapper_tag())).count(), 1,
         "H6_L15M_INACTIVE_GUARD_ITEM_PRESENT");
     server.enqueue_response("/v1/messages", k0_script(vec![json!({"type":"text","text":"Inactive memory guard complete"})], "end_turn"));
-    let outcome = tokio::time::timeout(K0_TIMEOUT, shell.actor.handle_prompt(
-        "u6b-l15m-inactive-guard",
-        vec![acp::ContentBlock::Text(acp::TextContent::new("tell me about Rust backend services conventions"))],
-        PromptMode::Agent, None, None, None, None, true, false, None, None, None,
+    let outcome = tokio::time::timeout(K0_TIMEOUT, super::switch_projection::HISTORY_S3_TEST_REQUIREMENT.scope(
+        k2_history::NativeHistoryRequirement::Inactive,
+        shell.actor.handle_prompt(
+            "u6b-l15m-inactive-guard",
+            vec![acp::ContentBlock::Text(acp::TextContent::new("tell me about Rust backend services conventions"))],
+            PromptMode::Agent, None, None, None, None, true, false, None, None, None,
+        ),
     )).await.expect("H6_L15M_INACTIVE_GUARD_TURN_BOUND");
     assert!(outcome.is_ok(), "H6_L15M_INACTIVE_GUARD_TURN_OUTCOME");
     let history = shell.actor.chat_state_handle.get_conversation().await;
@@ -18886,8 +19203,9 @@ async fn u6b_l15m_inactive_guard() -> Value {
         "H6_L15M_INACTIVE_GUARD_SYSTEM_HEAD_UPSERTED");
     assert_eq!(server.messages_request_count(), 1, "H6_L15M_INACTIVE_GUARD_ONE_REQUEST");
     json!({"constructed":false,"kind":"L15M_INACTIVE_V1_EXISTING_REMINDER_GUARD",
-        "production_selector":"Inactive","existing_memory_item":true,"fresh_system_head_upserted":true,
+        "production_selector":"Selected","explicit_turn":"Inactive","existing_memory_item":true,"fresh_system_head_upserted":true,
         "http_count":server.messages_request_count(),"embedding_configured":false})
+    }).await
 }
 
 #[tokio::test(flavor = "current_thread")]

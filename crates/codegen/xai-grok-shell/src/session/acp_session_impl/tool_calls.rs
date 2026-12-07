@@ -355,7 +355,7 @@ impl SessionActor {
         if let Some(model) = requested_model.as_deref() {
             tracing::Span::current().record("model_id", model);
         }
-        let native_handoff = if super::switch_projection::select_native_history()
+        let native_handoff = if self.current_row_native_history().await
             == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected
         {
             self.chat_state_handle

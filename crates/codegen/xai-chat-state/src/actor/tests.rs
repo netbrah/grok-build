@@ -8062,6 +8062,10 @@ fn keep_route() -> (
 }
 
 async fn capture_completed_group(h: &TestHarness, request: &str, admit: bool) -> std::sync::Arc<crate::persistence::native::NativeCheckpoint> {
+    capture_completed_group_on(&h.handle, request, admit).await
+}
+
+async fn capture_completed_group_on(handle: &crate::handle::ChatStateHandle, request: &str, admit: bool) -> std::sync::Arc<crate::persistence::native::NativeCheckpoint> {
     let call = serde_json::json!({
         "type":"server_tool_use","id":"srvtoolu_keep","name":"tool_search_tool_regex",
         "input":{"query":"account"}
@@ -8075,13 +8079,13 @@ async fn capture_completed_group(h: &TestHarness, request: &str, admit: bool) ->
     let call_output = ConversationItem::Discovery { item: call_item };
     let result_output = ConversationItem::Discovery { item: result_item };
     use xai_grok_sampling_types::conversation::native_search_history::*;
-    let lease = h.handle.begin_native_capture("mock".into(), request.into(), 1).await.unwrap();
+    let lease = handle.begin_native_capture("mock".into(), request.into(), 1).await.unwrap();
     if admit {
-        h.handle
+        handle
             .admit_producing_origin(request.into(), lease.clone(), known_origin("messages"))
             .await
             .unwrap();
-        h.handle
+        handle
             .admit_qualification_receipt(request.into(), lease.clone(), "offline-approved".into())
             .await
             .unwrap();
@@ -8103,16 +8107,26 @@ async fn capture_completed_group(h: &TestHarness, request: &str, admit: bool) ->
             crate::persistence::native::history_boundary(std::slice::from_ref(&result_output)).unwrap().digest,
         ],
     };
-    h.handle.append_native_evidence(request.into(), lease, NativeEvidenceEvent::Attempt(std::sync::Arc::new(captured))).await.unwrap();
-    h.handle.push_model_output(call_output);
-    h.handle.push_model_output(result_output);
-    h.handle.get_conversation().await;
-    h.handle.read_native_history().await.unwrap().checkpoint.unwrap()
+    handle.append_native_evidence(request.into(), lease, NativeEvidenceEvent::Attempt(std::sync::Arc::new(captured))).await.unwrap();
+    handle.push_model_output(call_output);
+    handle.push_model_output(result_output);
+    handle.get_conversation().await;
+    handle.read_native_history().await.unwrap().checkpoint.unwrap()
 }
 
+// add35/add36/add37 (rulings on #36 blocker 2) supersede fc38548c for live
+// Selected Messages: an admitted, Completed Messages group Keeps through the
+// request-local live qualification (receipt id NATIVE_LIVE_MESSAGES_RECEIPT_ID)
+// even with an Unknown origin or no catalog receipt. The catalog arm still
+// needs a Known origin and "offline-approved"; the receipt id tells the arms
+// apart. Nothing is written onto producing_bindings.
+// The admit=false leg is a live same-session capture replayed from the
+// in-memory checkpoint (add37), the same class as a1/c26.
 #[tokio::test]
 async fn admitted_completed_group_keeps_on_replay() {
-    use xai_grok_sampling_types::conversation::projection::NativeHistoryAction;
+    use xai_grok_sampling_types::conversation::projection::{
+        NativeHistoryAction, NATIVE_LIVE_MESSAGES_RECEIPT_ID,
+    };
     let (route, domain) = keep_route();
     let request = xai_grok_sampling_types::ConversationRequest::default();
     let admitted = capture_completed_group(&TestHarness::new(), "keep-admitted", true).await;
@@ -8121,11 +8135,155 @@ async fn admitted_completed_group_keeps_on_replay() {
         actions.contains(&NativeHistoryAction::Keep),
         "an admitted completed group keeps, actions={actions:?}"
     );
+    assert_eq!(admitted.source.producing_bindings[0].origin["status"], "Known");
+    assert_eq!(
+        admitted.source.producing_bindings[0].receipt.as_deref(),
+        Some("offline-approved")
+    );
+    assert_eq!(
+        a1_live_receipt_id(&admitted, &route, &domain).as_deref(),
+        Some("offline-approved"),
+        "the catalog arm"
+    );
     let plain = capture_completed_group(&TestHarness::new(), "keep-plain", false).await;
     let plain_actions = plain.qualified_group_actions(&request, &route, &domain).unwrap();
+    assert_eq!(plain.source.producing_bindings[0].origin["status"], "Unknown");
+    assert_eq!(plain.source.producing_bindings[0].receipt, None);
     assert!(
-        !plain_actions.contains(&NativeHistoryAction::Keep),
-        "a group without origin and receipt does not keep, actions={plain_actions:?}"
+        plain_actions.contains(&NativeHistoryAction::Keep),
+        "a same-session group without a catalog origin and receipt Keeps through the live mint, actions={plain_actions:?}"
+    );
+    assert_eq!(
+        a1_live_receipt_id(&plain, &route, &domain).as_deref(),
+        Some(NATIVE_LIVE_MESSAGES_RECEIPT_ID),
+        "the live arm, not the catalog arm"
+    );
+    assert_eq!(plain.source.producing_bindings[0].origin["status"], "Unknown");
+    assert_eq!(
+        plain.source.producing_bindings[0].receipt, None,
+        "the live receipt is request-local"
+    );
+}
+
+/// Stores native generations so `ReloadNativeHistoryFromDisk` can install them.
+struct C29StoredHistory {
+    checkpoint: std::sync::Arc<
+        std::sync::Mutex<Option<std::sync::Arc<crate::persistence::native::NativeCheckpoint>>>,
+    >,
+}
+
+impl crate::ChatPersistence for C29StoredHistory {
+    fn persist_message(&mut self, _: &ConversationItem) {}
+    fn persist_working_directory_switch_and_ack(
+        &mut self,
+        _: &ConversationItem,
+    ) -> tokio::sync::oneshot::Receiver<Result<crate::StrictAppendAck, crate::StrictAppendError>>
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = tx.send(Ok(crate::StrictAppendAck::Appended));
+        rx
+    }
+    fn replace_history(&mut self, _: &[ConversationItem]) {}
+    fn replace_history_for_strip_and_ack(
+        &mut self,
+        _: &[ConversationItem],
+    ) -> tokio::sync::oneshot::Receiver<std::io::Result<()>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = tx.send(Ok(()));
+        rx
+    }
+    fn flush(&mut self) {}
+    fn read_native_history(
+        &mut self,
+    ) -> tokio::sync::oneshot::Receiver<
+        Result<
+            crate::persistence::native::NativeRead,
+            xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+        >,
+    > {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let checkpoint = self.checkpoint.lock().expect("c29 store").clone();
+        let _ = tx.send(Ok(crate::persistence::native::NativeRead {
+            lineage: "mock".into(),
+            checkpoint,
+        }));
+        rx
+    }
+    fn persist_native_generation_and_ack(
+        &mut self,
+        write: crate::persistence::native::NativeWrite,
+    ) -> tokio::sync::oneshot::Receiver<
+        Result<
+            crate::persistence::native::NativeAppendAck,
+            xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+        >,
+    > {
+        *self.checkpoint.lock().expect("c29 store") = Some(write.checkpoint.clone());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = tx.send(Ok(crate::persistence::native::NativeAppendAck::Applied {
+            generation: write.checkpoint.record.generation,
+            digest: crate::persistence::native::digest(&write.checkpoint.bytes),
+        }));
+        rx
+    }
+}
+
+// c29: Selected (admitted Messages) row, completed Messages group,
+// ReloadNativeHistoryFromDisk, then plan. Asserts current behavior (Keep)
+// via the add35 mint (`persistence.rs:363-366`). Scope pending øp; flips to
+// flatten if resume is excluded. No live-capture marker.
+#[tokio::test]
+async fn c29_reloaded_completed_messages_group_keeps_via_live_mint() {
+    use xai_grok_sampling_types::conversation::projection::{
+        NativeHistoryAction, NATIVE_LIVE_MESSAGES_RECEIPT_ID,
+    };
+    let store = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let (events, _) = mpsc::unbounded_channel();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let handle = ChatStateActor::spawn(
+        Vec::new(),
+        test_config(),
+        Box::new(C29StoredHistory {
+            checkpoint: store.clone(),
+        }),
+        events,
+        stop,
+    );
+    let _captured = capture_completed_group_on(&handle, "c29-reload", false).await;
+    assert!(
+        store.lock().expect("c29 store").is_some(),
+        "the live capture was written so a reload can install it"
+    );
+    assert!(
+        handle.reload_native_history_from_disk().await.unwrap(),
+        "ReloadNativeHistoryFromDisk installs the stored checkpoint"
+    );
+    let reloaded = handle
+        .read_native_history()
+        .await
+        .unwrap()
+        .checkpoint
+        .expect("reloaded checkpoint");
+    assert_eq!(reloaded.source.producing_bindings[0].origin["status"], "Unknown");
+    assert_eq!(reloaded.source.producing_bindings[0].receipt, None);
+    let (route, domain) = keep_route();
+    let request = xai_grok_sampling_types::ConversationRequest::default();
+    let actions = reloaded
+        .qualified_group_actions(&request, &route, &domain)
+        .unwrap();
+    assert!(
+        actions.contains(&NativeHistoryAction::Keep),
+        "current behavior after reload is Keep via the live mint, actions={actions:?}"
+    );
+    assert_eq!(
+        a1_live_receipt_id(&reloaded, &route, &domain).as_deref(),
+        Some(NATIVE_LIVE_MESSAGES_RECEIPT_ID),
+        "the live arm, not the catalog arm"
+    );
+    assert_eq!(reloaded.source.producing_bindings[0].origin["status"], "Unknown");
+    assert_eq!(
+        reloaded.source.producing_bindings[0].receipt, None,
+        "the live receipt is request-local; nothing is written onto producing_bindings"
     );
 }
 
@@ -8279,9 +8437,36 @@ async fn append_accepted_55(
     h.handle.read_native_history().await.unwrap().checkpoint.unwrap()
 }
 
+fn a1_live_receipt_id(
+    stored: &crate::persistence::native::NativeCheckpoint,
+    route: &xai_grok_sampling_types::conversation::projection::TargetRoute,
+    domain: &xai_grok_sampling_types::conversation::projection::NativeReplayDomain,
+) -> Option<String> {
+    let group = stored
+        .ledger
+        .groups
+        .iter()
+        .find(|group| group.family == "Messages" && group.state == "Completed")
+        .expect("a Completed Messages group");
+    stored
+        .qualification_for(group, route, domain, route.boundary())
+        .1
+        .receipt
+        .map(|receipt| receipt.receipt_id)
+}
+
+// add35/add36 (rulings on #36 blocker 2) supersede fc38548c for live Selected
+// Messages: an admitted, Completed Messages group Keeps through the
+// request-local live qualification (receipt id NATIVE_LIVE_MESSAGES_RECEIPT_ID)
+// even with an Unknown origin or no catalog receipt. The catalog arm still
+// needs a Known origin and "offline-approved"; the receipt id tells the arms
+// apart. Nothing is written onto producing_bindings.
+// Formerly a1_unadmitted_accepted_5_5_group_is_f (renamed to match Keep).
 #[tokio::test]
-async fn a1_unadmitted_accepted_5_5_group_is_f() {
-    use xai_grok_sampling_types::conversation::projection::NativeHistoryAction;
+async fn a1_unadmitted_accepted_5_5_group_keeps() {
+    use xai_grok_sampling_types::conversation::projection::{
+        NativeHistoryAction, NATIVE_LIVE_MESSAGES_RECEIPT_ID,
+    };
     let (route, domain) = keep_route();
     let request = xai_grok_sampling_types::ConversationRequest::default();
     let stored = append_accepted_55(false, false, false).await;
@@ -8292,13 +8477,16 @@ async fn a1_unadmitted_accepted_5_5_group_is_f() {
         .qualified_group_actions(&request, &route, &domain)
         .unwrap();
     assert!(
-        actions.iter().any(|action| *action == NativeHistoryAction::F),
-        "unadmitted 5.5 discovery is F, actions={actions:?}"
+        actions.contains(&NativeHistoryAction::Keep),
+        "catalog-unadmitted 5.5 discovery Keeps through the live mint on an admitted route, actions={actions:?}"
     );
-    assert!(
-        !actions.contains(&NativeHistoryAction::Keep),
-        "unadmitted 5.5 discovery does not Keep, actions={actions:?}"
+    assert_eq!(
+        a1_live_receipt_id(&stored, &route, &domain).as_deref(),
+        Some(NATIVE_LIVE_MESSAGES_RECEIPT_ID),
+        "the live arm, not the catalog arm"
     );
+    assert_eq!(stored.source.producing_bindings[0].origin["status"], "Unknown");
+    assert_eq!(stored.source.producing_bindings[0].receipt, None, "the live receipt is request-local");
     let mut receipt_only = (*stored).clone();
     receipt_only.source.producing_bindings[0].receipt = Some("offline-approved".into());
     let (links, accounting) = match &receipt_only.identity {
@@ -8374,13 +8562,15 @@ async fn a1_unadmitted_accepted_5_5_group_is_f() {
     );
     let receipt_only_actions = receipt_only
         .qualified_group_actions(&request, &route, &domain)
-        .unwrap_or_else(|error| panic!("receipt-only direct binding is F, plan {error:?}"));
+        .unwrap_or_else(|error| panic!("receipt-only direct binding plans, {error:?}"));
+    assert_eq!(
+        a1_live_receipt_id(&receipt_only, &route, &domain).as_deref(),
+        Some(NATIVE_LIVE_MESSAGES_RECEIPT_ID),
+        "a receipt without a Known origin does not take the catalog arm"
+    );
     assert!(
-        receipt_only_actions
-            .iter()
-            .any(|action| *action == NativeHistoryAction::F)
-            && !receipt_only_actions.contains(&NativeHistoryAction::Keep),
-        "a receipt without a Known origin stays F, actions={receipt_only_actions:?}"
+        receipt_only_actions.contains(&NativeHistoryAction::Keep),
+        "the group still Keeps through the live mint, actions={receipt_only_actions:?}"
     );
     let fidelity = append_accepted_55(false, false, true).await;
     let fidelity_actions = fidelity
@@ -8410,9 +8600,18 @@ async fn a2_test_admitted_accepted_5_5_group_keeps() {
     );
 }
 
+// add35/add36 (rulings on #36 blocker 2) supersede fc38548c for live Selected
+// Messages: an admitted, Completed Messages group Keeps through the
+// request-local live qualification (receipt id NATIVE_LIVE_MESSAGES_RECEIPT_ID)
+// even with an Unknown origin or no catalog receipt. The catalog arm still
+// needs a Known origin and "offline-approved"; the receipt id tells the arms
+// apart. Nothing is written onto producing_bindings.
+// Formerly a3_known_without_receipt_is_f (renamed to match Keep).
 #[tokio::test]
-async fn a3_known_without_receipt_is_f() {
-    use xai_grok_sampling_types::conversation::projection::NativeHistoryAction;
+async fn a3_known_without_receipt_keeps() {
+    use xai_grok_sampling_types::conversation::projection::{
+        NativeHistoryAction, NATIVE_LIVE_MESSAGES_RECEIPT_ID,
+    };
     let (route, domain) = keep_route();
     let request = xai_grok_sampling_types::ConversationRequest::default();
     let stored = append_accepted_55(true, false, false).await;
@@ -8421,11 +8620,220 @@ async fn a3_known_without_receipt_is_f() {
     let actions = stored
         .qualified_group_actions(&request, &route, &domain)
         .unwrap();
-    assert!(
-        actions.iter().any(|action| *action == NativeHistoryAction::F)
-            && !actions.contains(&NativeHistoryAction::Keep),
-        "Known without a receipt is F, actions={actions:?}"
+    assert_eq!(
+        a1_live_receipt_id(&stored, &route, &domain).as_deref(),
+        Some(NATIVE_LIVE_MESSAGES_RECEIPT_ID),
+        "Known without a catalog receipt does not take the catalog arm"
     );
+    assert!(
+        actions.contains(&NativeHistoryAction::Keep),
+        "Known without a catalog receipt Keeps through the live mint, actions={actions:?}"
+    );
+    assert_eq!(stored.source.producing_bindings[0].receipt, None, "the live receipt is request-local");
+}
+
+// add35 c26 (ruling on #36 blocker 2): an admitted, Completed Messages server
+// group whose binding is Unknown with no receipt gets a request-local live
+// qualification (source, owner, live receipt), and the reprojected tier Keeps.
+// Nothing is written onto producing_bindings.
+#[tokio::test]
+async fn c26_live_admitted_completed_messages_group_mints_source_and_keeps() {
+    use xai_grok_sampling_types::conversation::projection::{
+        NativeHistoryAction, NATIVE_LIVE_MESSAGES_RECEIPT_ID,
+    };
+    let (route, domain) = keep_route();
+    let request = xai_grok_sampling_types::ConversationRequest::default();
+    let stored = append_accepted_55(false, false, false).await;
+    let group = stored
+        .ledger
+        .groups
+        .iter()
+        .find(|group| group.family == "Messages" && group.state == "Completed")
+        .expect("a Completed Messages group");
+    let (origin, qualification) =
+        stored.qualification_for(group, &route, &domain, route.boundary());
+    assert_eq!(qualification.source.as_ref(), Some(&domain), "live source is the request domain");
+    assert_eq!(origin.owner_model_id.as_deref(), Some(domain.model.as_str()));
+    assert_eq!(origin.boundary, route.boundary());
+    let receipt = qualification.receipt.as_ref().expect("a live receipt");
+    assert_eq!(receipt.receipt_id, NATIVE_LIVE_MESSAGES_RECEIPT_ID);
+    assert_ne!(receipt.receipt_id, "offline-approved");
+    assert_eq!(receipt.target, domain);
+    let actions = stored
+        .qualified_group_actions(&request, &route, &domain)
+        .unwrap();
+    assert!(
+        actions.contains(&NativeHistoryAction::Keep),
+        "an admitted Completed Messages group Keeps on the live qualification, actions={actions:?}"
+    );
+    assert_eq!(stored.source.producing_bindings[0].origin["status"], "Unknown");
+    assert_eq!(
+        stored.source.producing_bindings[0].receipt, None,
+        "the live receipt is request-local and never lands on producing_bindings"
+    );
+}
+
+// add35 c27: the same group with either admission flag off gets no live
+// qualification and stays F. This pins the mint's admission gate only. It is
+// not why Inactive is safe: Inactive is safe because no native plan is built,
+// so nothing reads a qualification at all, whatever the admission flags say.
+#[tokio::test]
+async fn c27_unadmitted_route_mints_no_live_source_and_is_f() {
+    use xai_grok_sampling_types::conversation::projection::{NativeHistoryAction, TargetRoute};
+    let (admitted_route, domain) = keep_route();
+    let request = xai_grok_sampling_types::ConversationRequest::default();
+    let stored = append_accepted_55(false, false, false).await;
+    let group = stored
+        .ledger
+        .groups
+        .iter()
+        .find(|group| group.family == "Messages" && group.state == "Completed")
+        .expect("a Completed Messages group");
+    for (supports_search_tool, has_searchable_tools) in [(false, true), (true, false), (false, false)] {
+        let admission = xai_grok_sampling_types::SearchAdmission {
+            supports_search_tool,
+            has_searchable_tools,
+        };
+        let route = TargetRoute::new(
+            xai_grok_sampling_types::ApiBackend::Messages,
+            admitted_route.boundary(),
+            admission,
+        );
+        let (origin, qualification) =
+            stored.qualification_for(group, &route, &domain, route.boundary());
+        assert_eq!(qualification.source, None, "no live source when not admitted: {admission:?}");
+        assert_eq!(qualification.receipt, None, "no live receipt when not admitted: {admission:?}");
+        assert_eq!(origin.owner_model_id, None);
+        let actions = stored
+            .qualified_group_actions(&request, &route, &domain)
+            .unwrap();
+        assert!(
+            !actions.contains(&NativeHistoryAction::Keep),
+            "an unadmitted route does not Keep, admission={admission:?} actions={actions:?}"
+        );
+    }
+}
+
+// F4a (review of #36): the live mint reads the group's family and state and the
+// route's admission, not the route's backend (persistence.rs:363-366). An
+// admitted Responses route that holds a Messages group therefore mints a
+// request-local source and live receipt, and the tier still Demotes: the
+// Messages Keep route needs backend Messages (projection.rs:902-905), and a
+// Responses dialect does not support a MessagesServer shape
+// (projection.rs:929-932). The group is flattened (F), never Kept, and not refused.
+#[tokio::test]
+async fn f4_admitted_responses_route_with_messages_group_mints_but_demotes() {
+    use xai_grok_sampling_types::conversation::projection::{
+        Boundary, NativeHistoryAction, NativeReplayDialect, NativeReplayDomain, TargetRoute,
+        NATIVE_LIVE_MESSAGES_RECEIPT_ID,
+    };
+    use xai_grok_sampling_types::{ApiBackend, ResponsesReplayDialect, SearchAdmission};
+    let stored = append_accepted_55(false, false, false).await;
+    let group = stored
+        .ledger
+        .groups
+        .iter()
+        .find(|group| group.family == "Messages" && group.state == "Completed")
+        .expect("a Completed Messages group");
+    let route = TargetRoute::new(
+        ApiBackend::Responses,
+        Boundary::AzStrict,
+        SearchAdmission {
+            supports_search_tool: true,
+            has_searchable_tools: true,
+        },
+    );
+    assert!(route.admission().admitted());
+    let domain = NativeReplayDomain {
+        backend: ApiBackend::Responses,
+        dialect: NativeReplayDialect::Responses(ResponsesReplayDialect::Codex),
+        model: "responses-row".into(),
+        row: "responses-row".into(),
+        provider: "offline".into(),
+        deployment: "local".into(),
+        deployment_revision: "1".into(),
+        endpoint: "http://127.0.0.1/v1/responses".into(),
+        principal: "offline".into(),
+    };
+    let (origin, qualification) = stored.qualification_for(group, &route, &domain, route.boundary());
+    assert_eq!(
+        qualification.source.as_ref(),
+        Some(&domain),
+        "the mint does not look at the route backend"
+    );
+    assert_eq!(origin.owner_model_id.as_deref(), Some(domain.model.as_str()));
+    assert_eq!(
+        qualification.receipt.as_ref().map(|receipt| receipt.receipt_id.as_str()),
+        Some(NATIVE_LIVE_MESSAGES_RECEIPT_ID)
+    );
+    let request = xai_grok_sampling_types::ConversationRequest::default();
+    let actions = stored
+        .qualified_group_actions(&request, &route, &domain)
+        .expect("a minted group Demotes; it is not refused");
+    assert!(
+        !actions.is_empty() && actions.iter().all(|action| *action == NativeHistoryAction::F),
+        "a Messages group on a Responses route is flattened, actions={actions:?}"
+    );
+    assert_eq!(stored.source.producing_bindings[0].origin["status"], "Unknown");
+    assert_eq!(stored.source.producing_bindings[0].receipt, None);
+}
+
+async fn f4_call_only_group(
+    request: &str,
+    stop_reason: &str,
+) -> std::sync::Arc<crate::persistence::native::NativeCheckpoint> {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let h = TestHarness::new();
+    let mut attempt = u2_native_attempt(1, "call only".into());
+    attempt.source_stop_reason = Some(stop_reason.into());
+    let output = u2_native_output(&attempt);
+    let lease = h
+        .handle
+        .begin_native_capture("mock".into(), request.into(), 1)
+        .await
+        .unwrap();
+    h.handle
+        .append_native_evidence(
+            request.into(),
+            lease,
+            NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt)),
+        )
+        .await
+        .unwrap();
+    h.handle.push_model_output(output);
+    h.handle.get_conversation().await;
+    h.handle.read_native_history().await.unwrap().checkpoint.unwrap()
+}
+
+// F4b (review of #36): the live mint needs a Completed group
+// (persistence.rs:363-366). A server_tool_use with no result is LivePending
+// when the response stopped for tool_use and AbandonedPending otherwise; on an
+// admitted Messages route neither mints a source or receipt and neither Keeps.
+#[tokio::test]
+async fn f4_non_completed_messages_group_mints_no_live_source() {
+    use xai_grok_sampling_types::conversation::projection::NativeHistoryAction;
+    let (route, domain) = keep_route();
+    assert!(route.admission().admitted());
+    let request = xai_grok_sampling_types::ConversationRequest::default();
+    for (stop_reason, expected_state) in [("tool_use", "LivePending"), ("end_turn", "AbandonedPending")] {
+        let stored = f4_call_only_group(&format!("f4-{stop_reason}"), stop_reason).await;
+        let group = stored
+            .ledger
+            .groups
+            .iter()
+            .find(|group| group.family == "Messages")
+            .expect("a Messages group");
+        assert_eq!(group.state, expected_state, "fixture for stop_reason={stop_reason}");
+        let (origin, qualification) =
+            stored.qualification_for(group, &route, &domain, route.boundary());
+        assert_eq!(qualification.source, None, "no live source for {expected_state}");
+        assert_eq!(qualification.receipt, None, "no live receipt for {expected_state}");
+        assert_eq!(origin.owner_model_id, None);
+        let kept = stored
+            .qualified_group_actions(&request, &route, &domain)
+            .is_ok_and(|actions| actions.contains(&NativeHistoryAction::Keep));
+        assert!(!kept, "a {expected_state} group does not Keep");
+    }
 }
 
 fn u2_native_attempt(
@@ -11368,6 +11776,57 @@ async fn native_history_actor_missing_entry_refuses_before_integrity_effects() {
     assert_eq!(actor.native_build_sequence, 0);
 }
 
+/// Base-shaped Inactive twin of
+/// `native_history_primary_authority_and_revision_are_checked` (ruling B2 on
+/// #36). An Inactive primary is issued no native preparation, so an
+/// intervening history change has no commit to go stale: the next Inactive
+/// build succeeds with no preparation and no refusal, as at base.
+#[tokio::test]
+async fn native_history_primary_inactive_twin_has_no_commit_to_go_stale() {
+    let mut config = test_config();
+    config.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+    let mut h = TestHarness::with_config(bound_build_items(), config);
+    h.handle.get_conversation().await;
+    h.drain_events();
+    h.drain_persistence();
+    let candidates = u8_with_entry(crate::NativeToolCandidates::builtins_only(bound_build_specs()));
+    let (request, _) = h
+        .handle
+        .build_request_with_binding(
+            candidates.clone(),
+            Some("owning reminder".into()),
+            true,
+            None,
+            "mock".into(),
+            "inactive-A".into(),
+        )
+        .await
+        .expect("an Inactive primary builds");
+    assert!(request.native_bound_preparation.is_none(), "INACTIVE_ISSUES_NO_PREPARATION");
+    h.handle
+        .push_user_message_and_ack(ConversationItem::user(
+            "intervening complete history change",
+        ))
+        .await;
+    let (rebuilt, _) = h
+        .handle
+        .build_request_with_binding(
+            candidates,
+            None,
+            false,
+            None,
+            "mock".into(),
+            "inactive-B".into(),
+        )
+        .await
+        .expect("INACTIVE_REBUILD_AFTER_HISTORY_CHANGE_IS_NOT_REFUSED");
+    assert!(rebuilt.native_bound_preparation.is_none(), "INACTIVE_REBUILD_ISSUES_NO_PREPARATION");
+    assert!(
+        serde_json::to_string(&rebuilt.items).unwrap().contains("intervening complete history change"),
+        "INACTIVE_REBUILD_SENDS_THE_CURRENT_HISTORY"
+    );
+}
+
 #[tokio::test]
 async fn native_history_primary_authority_and_revision_are_checked() {
     use xai_grok_sampling_types::conversation::native_search_history::*;
@@ -11545,12 +12004,18 @@ async fn native_history_primary_authority_and_revision_are_checked() {
             "intervening complete history change",
         ))
         .await;
+    // Ruling B2 on #36: this commit runs only for a Selected primary
+    // (shell turn.rs `native_requirement == Selected` gate before
+    // `finalize_native_history_primary`), so r2's split applies. 4771c9f1
+    // ("class stale retries": "A race rebuilds from actor memory") returns
+    // StaleHistoryRace for a moved history revision. The Inactive twin is
+    // native_history_primary_inactive_twin_has_no_commit_to_go_stale.
     assert_eq!(
         h.handle
             .commit_native_history_projection(preparation.clone(), request.clone(), route)
             .await
             .unwrap_err(),
-        NativeUnavailable::StaleHistory
+        NativeUnavailable::StaleHistoryRace
     );
     drop(guard);
     assert!(!preparation.seal().unwrap().is_live());

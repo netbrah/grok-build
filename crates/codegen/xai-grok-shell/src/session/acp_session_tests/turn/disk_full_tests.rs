@@ -12,7 +12,7 @@ use xai_grok_test_support::{MockInferenceServer, ScriptedResponse};
 pub(super) fn block_on_session(f: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new()
         .stack_size(16 * 1024 * 1024)
-        .spawn(f)
+        .spawn(crate::session::acp_session::switch_projection::row_selector_opt_in_carry(f))
         .expect("spawn large-stack test thread")
         .join()
         .expect("test thread");

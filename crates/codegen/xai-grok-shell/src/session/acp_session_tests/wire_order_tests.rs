@@ -50,7 +50,12 @@ fn p0_frames() -> Vec<Value> {
 }
 
 async fn selected_p0_bytes() -> Vec<u8> {
-    let requirement = select_native_history();
+    // An Inactive row: only the task-local override can make this Selected.
+    let requirement = select_native_history(
+        xai_grok_sampling_types::ApiBackend::Responses,
+        false,
+        false,
+    );
     assert_eq!(
         requirement,
         NativeHistoryRequirement::Selected,

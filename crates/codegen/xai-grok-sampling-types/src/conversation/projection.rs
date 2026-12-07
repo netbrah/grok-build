@@ -896,12 +896,20 @@ pub(super) fn discovery_tier(
     {
         return DiscoveryTier::Refuse;
     }
-    if matches!(
-        target.backend,
-        ApiBackend::ChatCompletions | ApiBackend::GenerateContent
-    ) || !target.admission.admitted()
-        || (target.backend == ApiBackend::Responses && target.boundary == Boundary::Vertex)
-        || (target.backend == ApiBackend::Messages && target.boundary != Boundary::Vertex)
+    // r2's Messages Keep route (4771c9f1) exempts an admitted, completed
+    // MessagesServer group from the boundary demote only. It still has to pass
+    // the source, owner-model and receipt-shape checks below (k1).
+    let messages_keep_route = target.backend == ApiBackend::Messages
+        && target.admission.admitted()
+        && qualification.shape.family == NativeReplayFamily::MessagesServer
+        && qualification.shape.completed;
+    if !messages_keep_route
+        && (matches!(
+            target.backend,
+            ApiBackend::ChatCompletions | ApiBackend::GenerateContent
+        ) || !target.admission.admitted()
+            || (target.backend == ApiBackend::Responses && target.boundary == Boundary::Vertex)
+            || (target.backend == ApiBackend::Messages && target.boundary != Boundary::Vertex))
     {
         return DiscoveryTier::Demote;
     }
@@ -993,6 +1001,12 @@ pub struct NativeReplayShape {
     pub result_error: bool,
     pub referenced_members: u64,
 }
+
+
+/// Receipt id for the request-local qualification minted for an admitted,
+/// Completed Messages server group on the live path (add35 on #36). It is not
+/// a catalog approval and is never written onto producing bindings.
+pub const NATIVE_LIVE_MESSAGES_RECEIPT_ID: &str = "live-messages-completed";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeShapeReceipt {
@@ -1704,7 +1718,9 @@ pub(super) fn prepare_native_history_reproject(
                 .iter()
                 .all(|member| member.2.faithful_identity);
             if let Some(receipt) = qualified.receipt.as_mut() {
-                if receipt.receipt_id == "offline-approved" {
+                if receipt.receipt_id == "offline-approved"
+                    || receipt.receipt_id == NATIVE_LIVE_MESSAGES_RECEIPT_ID
+                {
                     receipt.shape = qualified.shape.clone();
                 }
             }
