@@ -16530,9 +16530,9 @@ fn stale_history_race_rebuilds_from_actor_memory() {
             );
             let session = stale_history_session(&server).await;
             let actor = session.actor.clone();
-            let slot = std::rc::Rc::new(std::cell::RefCell::new(Some(
+            let slot = std::rc::Rc::new(std::cell::RefCell::new(std::collections::VecDeque::from([
                 NativeHistoryBeforeFinalize::AppendUser("race append after seal"),
-            )));
+            ])));
             let outcome = NATIVE_HISTORY_BEFORE_FINALIZE
                 .scope(slot, run_native_history_prompt(&actor, "race base", "stale-race"))
                 .await;
@@ -16595,9 +16595,9 @@ fn stale_history_durable_reloads_disk_before_rebuild() {
                 first.is_ok(),
                 "the turn that writes the disk checkpoint must complete: {first_err}"
             );
-            let slot = std::rc::Rc::new(std::cell::RefCell::new(Some(
+            let slot = std::rc::Rc::new(std::cell::RefCell::new(std::collections::VecDeque::from([
                 NativeHistoryBeforeFinalize::DivergeCheckpoint,
-            )));
+            ])));
             let second = NATIVE_HISTORY_BEFORE_FINALIZE
                 .scope(
                     slot,
@@ -16662,9 +16662,11 @@ fn stale_history_late_ack_disk_cas_reloads() {
                     first.is_ok(),
                     "the digest-bearing checkpoint turn must complete: {first_err}"
                 );
-                let slot = std::rc::Rc::new(std::cell::RefCell::new(Some(
-                    NativeHistoryBeforeFinalize::LandTimedOutWrite,
-                )));
+                let slot = std::rc::Rc::new(std::cell::RefCell::new(
+                    std::collections::VecDeque::from([
+                        NativeHistoryBeforeFinalize::LandTimedOutWrite,
+                    ]),
+                ));
                 let second = NATIVE_HISTORY_BEFORE_FINALIZE
                     .scope(
                         slot,
@@ -16686,6 +16688,80 @@ fn stale_history_late_ack_disk_cas_reloads() {
                         .contains("late ack reload")
                 });
                 assert!(sent, "the reload must still send the turn");
+            });
+        });
+    });
+}
+
+#[test]
+fn stale_history_durable_after_two_races_reloads() {
+    // C2: two race retries must not spend the durable reload. On one shared
+    // counter the next durable refusal sees budget 0 and the turn is fatal.
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {
+        use super::switch_projection::{NativeHistoryBeforeFinalize, NATIVE_HISTORY_BEFORE_FINALIZE};
+        super::length_salvage_tests::block_on_session(|| {
+            super::length_salvage_tests::current_thread_local(async {
+                let server = xai_grok_test_support::MockInferenceServer::start()
+                    .await
+                    .expect("mock server");
+                server.enqueue_response(
+                    "/v1/messages",
+                    super::length_salvage_tests::messages_stop_sse("race budget first"),
+                );
+                server.enqueue_response(
+                    "/v1/messages",
+                    super::length_salvage_tests::messages_stop_sse("race budget second"),
+                );
+                let session = stale_history_session(&server).await;
+                let actor = session.actor.clone();
+                let first =
+                    run_native_history_prompt(&actor, "race budget base", "stale-race-budget-1")
+                        .await;
+                let first_err = first
+                    .as_ref()
+                    .err()
+                    .map(|error| format!("{error}"))
+                    .unwrap_or_default();
+                assert!(
+                    first.is_ok(),
+                    "the checkpoint turn must complete: {first_err}"
+                );
+                let slot = std::rc::Rc::new(std::cell::RefCell::new(
+                    std::collections::VecDeque::from([
+                        NativeHistoryBeforeFinalize::AppendUser("race one after seal"),
+                        NativeHistoryBeforeFinalize::AppendUser("race two after seal"),
+                        NativeHistoryBeforeFinalize::DivergeCheckpoint,
+                    ]),
+                ));
+                let second = NATIVE_HISTORY_BEFORE_FINALIZE
+                    .scope(
+                        slot,
+                        run_native_history_prompt(
+                            &actor,
+                            "durable after races",
+                            "stale-race-budget-2",
+                        ),
+                    )
+                    .await;
+                let err = second
+                    .as_ref()
+                    .err()
+                    .map(|error| format!("{error}"))
+                    .unwrap_or_default();
+                assert!(
+                    second.is_ok(),
+                    "after two race retries a durable reload still runs: {err}"
+                );
+                let body = server
+                    .requests()
+                    .into_iter()
+                    .filter_map(|request| serde_json::to_string(&request.body).ok())
+                    .find(|body| body.contains("durable after races"))
+                    .unwrap_or_default();
+                assert!(
+                    body.contains("race one after seal") && body.contains("race two after seal"),
+                    "the send follows both race rebuilds and the durable reload: {body}"
+                );
             });
         });
     });

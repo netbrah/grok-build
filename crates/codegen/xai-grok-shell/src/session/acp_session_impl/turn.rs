@@ -2928,7 +2928,8 @@ impl SessionActor {
         let mut turn_tools_called: Vec<String> = Vec::new();
         let mut tool_turn_count: usize = 1;
         let mut loop_index: u32 = 0;
-        let mut stale_history_retries: u32 = 0;
+        let mut stale_history_race_retries: u32 = 0;
+        let mut stale_history_durable_retries: u32 = 0;
         let mut stored_native_requirement: Option<
             xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement,
         > = None;
@@ -3422,7 +3423,7 @@ impl SessionActor {
             if native_requirement == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected {
                 #[cfg(test)]
                 if let Ok(Some(action)) = super::switch_projection::NATIVE_HISTORY_BEFORE_FINALIZE
-                    .try_with(|slot| slot.borrow_mut().take())
+                    .try_with(|slot| slot.borrow_mut().pop_front())
                 {
                     use super::switch_projection::NativeHistoryBeforeFinalize;
                     match action {
@@ -3452,17 +3453,18 @@ impl SessionActor {
                     Err(error)
                         if crate::sampling::error::error_code_from_data(&error)
                             == Some("native_history_stale_race")
-                            && stale_history_retries < 2 =>
+                            && stale_history_race_retries < 2 =>
                     {
-                        // The request moved after the seal, or another writer appended.
-                        // Rebuild from the actor's current history. The mode stays stored.
-                        stale_history_retries += 1;
+                        // Another writer appended, or the history boundary moved.
+                        // Rebuild from the actor's current history. Race retries
+                        // do not spend the durable reload budget.
+                        stale_history_race_retries += 1;
                         continue;
                     }
                     Err(error)
                         if crate::sampling::error::error_code_from_data(&error)
                             == Some("native_history_stale_durable")
-                            && stale_history_retries < 2 =>
+                            && stale_history_durable_retries < 2 =>
                     {
                         let reloaded = self
                             .chat_state_handle
@@ -3472,12 +3474,13 @@ impl SessionActor {
                         if !reloaded {
                             return Err(error);
                         }
-                        stale_history_retries += 1;
+                        stale_history_durable_retries += 1;
                         continue;
                     }
                     Err(error) => return Err(error),
                 }
-                stale_history_retries = 0;
+                stale_history_race_retries = 0;
+                stale_history_durable_retries = 0;
                 self.publish_bound_projection(&request, &binding, selected_functions).await;
             }
             // harness-lead ruling 3 on #36: the r2 guard runs on Selected sends only.

@@ -563,8 +563,9 @@ thread_local! {
 tokio::task_local! {
     pub(crate) static HISTORY_S3_TEST_REQUIREMENT: NativeHistoryRequirement;
     pub(crate) static HISTORY_S3_TEST_DOMAIN: xai_grok_sampling_types::conversation::native_search_history::NativeReplayDomain;
+    /// One action per finalize attempt. A StaleHistory retry pops the next one.
     pub(crate) static NATIVE_HISTORY_BEFORE_FINALIZE: std::rc::Rc<
-        std::cell::RefCell<Option<NativeHistoryBeforeFinalize>>,
+        std::cell::RefCell<std::collections::VecDeque<NativeHistoryBeforeFinalize>>,
     >;
 }
 
