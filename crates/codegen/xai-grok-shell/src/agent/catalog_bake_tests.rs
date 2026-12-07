@@ -41,7 +41,7 @@ use crate::agent::config::{
 use crate::models::DefaultModelEntry;
 use crate::sampling::ApiBackend;
 
-/// Two Claude, five Gemini, three OpenAI and one Grok row.
+/// Two Claude, four Gemini, three OpenAI and one Grok row.
 const BUNDLED_ROW_COUNT: usize = 10;
 
 /// A synthetic prefetched (live) row: the proxy omitted `context_window`
