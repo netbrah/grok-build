@@ -3437,6 +3437,14 @@ impl SessionActor {
                                 .diverge_native_checkpoint_from_disk()
                                 .await;
                         }
+                        NativeHistoryBeforeFinalize::LandTimedOutWrite => {
+                            self.chat_state_handle
+                                .land_timed_out_native_write()
+                                .await
+                                .expect(
+                                    "timed-out native write lands while the authority digest stays set",
+                                );
+                        }
                     }
                 }
                 match self.finalize_native_history_primary(request, &mut binding).await {
