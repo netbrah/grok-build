@@ -658,6 +658,92 @@ async fn preserve_switch_applies_the_live_selection_while_supported() {
         .await;
 }
 #[tokio::test(flavor = "current_thread")]
+async fn context_window_selector_applies_every_baked_opus_window() {
+    use crate::agent::config::{
+        EndpointsConfig, default_model_entries, resolve_credentials, sampling_config_for_model,
+    };
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let entries = default_model_entries(&EndpointsConfig::default());
+            let mut entry = entries["claude-opus-5.5"].clone();
+            entry.api_key = Some("baked-selector-fixture-key".to_owned());
+            let windows = &entry.info.context_windows;
+            assert_eq!(
+                windows
+                    .iter()
+                    .map(|window| window.get())
+                    .collect::<Vec<_>>(),
+                vec![262144, 500000, 1000000]
+            );
+            assert_eq!(entry.info.context_window.get(), 1000000);
+            let ReplaySendUpdateFixture {
+                mut actor,
+                mut persistence_rx,
+                ..
+            } = make_replay_send_update_fixture().await;
+            let (events, _received) = mpsc::unbounded_channel();
+            let cancel = tokio_util::sync::CancellationToken::new();
+            actor.chat_state_handle = xai_chat_state::ChatStateActor::spawn(
+                vec![],
+                xai_grok_sampling_types::SamplingConfig::default(),
+                Box::new(
+                    crate::session::chat_persistence::ChannelChatPersistence::new(
+                        actor.notifications.persistence_tx.clone(),
+                    ),
+                ),
+                events,
+                cancel.clone(),
+            );
+            let actor = Arc::new(actor);
+            actor
+                .models_manager
+                .insert_test_entry("claude-opus-5.5", entry.clone());
+            for window in windows {
+                let sampler = sampling_config_for_model(
+                    &entry,
+                    resolve_credentials(&entry, None),
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                actor
+                    .handle_set_session_model(crate::session::SessionModelSwitch {
+                        skip_prompt_rewrite: true,
+                        context_window_selection: crate::session::SwitchContextWindow::Set(Some(
+                            *window,
+                        )),
+                        supported_context_windows: windows.clone(),
+                        ..test_model_switch(sampler)
+                    })
+                    .await
+                    .unwrap();
+                let binding = actor
+                    .chat_state_handle
+                    .capture_transport_binding()
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    (
+                        binding.config.model.as_str(),
+                        binding.config.context_window.get()
+                    ),
+                    ("claude-opus-5.5", window.get())
+                );
+                let saved = std::iter::from_fn(|| persistence_rx.try_recv().ok())
+                    .find_map(|message| match message {
+                        PersistenceMsg::CurrentModel { context_window, .. } => Some(context_window),
+                        _ => None,
+                    })
+                    .expect("the baked selection is persisted");
+                assert_eq!(saved, Some(Some(*window)));
+            }
+            cancel.cancel();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn context_windows_apply_and_persist_for_all_backends() {
     use crate::agent::config::{
         Config, resolve_credentials, resolve_model_list, sampling_config_for_model,

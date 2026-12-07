@@ -2,7 +2,9 @@
 //! Covers `dispatch_tool` and its lock and display helpers, direct bash-mode execution, and tool argument parse-error formatting.
 
 use super::*;
-use xai_grok_sampling_types::conversation::tool_search::MAX_SUMMARY_QUERY_BYTES;
+use xai_grok_sampling_types::conversation::tool_search::{
+    MAX_SUMMARY_QUERY_BYTES, ToolSearchItem, ToolSearchTerm,
+};
 
 /// Number of output lines to show in final bash mode output summary
 const BASH_MODE_FINAL_OUTPUT_LINES: usize = 10;
@@ -136,19 +138,33 @@ pub(super) fn tool_search_display(
     query: &str,
     limit: u64,
 ) -> (String, acp::ToolKind, serde_json::Value) {
-    let title = if query.len() > MAX_SUMMARY_QUERY_BYTES {
-        format!(
-            "Tool search: {:?}…",
-            truncate_bytes(query, MAX_SUMMARY_QUERY_BYTES)
-        )
-    } else {
-        format!("Tool search: {query:?}")
-    };
     (
-        title,
+        search_display_title("Tool search:", query),
         acp::ToolKind::Search,
         serde_json::json!({"query": query, "limit": limit}),
     )
+}
+
+pub(super) fn messages_tool_search_display(
+    item: &ToolSearchItem,
+) -> Option<(String, acp::ToolKind, serde_json::Value)> {
+    let (label, value) = match item.search_term()? {
+        ToolSearchTerm::Query(value) => ("Tool search:", value),
+        ToolSearchTerm::Pattern(value) => ("Tool search regex:", value),
+    };
+    Some((
+        search_display_title(label, value),
+        acp::ToolKind::Search,
+        serde_json::Value::Object(item.arguments()?.clone()),
+    ))
+}
+
+fn search_display_title(label: &str, value: &str) -> String {
+    if value.len() > MAX_SUMMARY_QUERY_BYTES {
+        format!("{label} {:?}…", truncate_bytes(value, MAX_SUMMARY_QUERY_BYTES))
+    } else {
+        format!("{label} {value:?}")
+    }
 }
 
 /// The search terminal is a total typed map onto the card's status.
@@ -580,6 +596,40 @@ mod tests {
                 "`{status:?}` must map to a decided card status"
             );
         }
+    }
+
+    #[test]
+    fn regex_native_search_card_preserves_input() {
+        let pattern = r"^fleet__storage_(volume_size|snapshot_create)$";
+        for limit in [None, Some(2)] {
+            let mut input = serde_json::json!({"pattern":pattern});
+            if let Some(limit) = limit {
+                input["limit"] = serde_json::json!(limit);
+            }
+            let item = ToolSearchItem::from_wire(serde_json::json!({
+                "type":"server_tool_use", "id":"srvtoolu_regex_card",
+                "name":"tool_search_tool_regex", "input":input
+            })).unwrap();
+            assert_eq!(
+                messages_tool_search_display(&item),
+                Some((format!("Tool search regex: {pattern:?}"), acp::ToolKind::Search, input))
+            );
+        }
+    }
+
+    #[test]
+    fn regex_native_search_card_bounds_only_the_title() {
+        let pattern = "\"\\é".repeat(MAX_SUMMARY_QUERY_BYTES);
+        let input = serde_json::json!({"pattern":pattern,"limit":4});
+        let item = ToolSearchItem::from_wire(serde_json::json!({
+            "type":"server_tool_use", "id":"srvtoolu_regex_card",
+            "name":"tool_search_tool_regex", "input":input
+        })).unwrap();
+        assert_eq!(
+            messages_tool_search_display(&item),
+            Some((format!("Tool search regex: {:?}…", truncate_bytes(&pattern, MAX_SUMMARY_QUERY_BYTES)),
+                acp::ToolKind::Search, input))
+        );
     }
 
     /// A discovery card renders as a search (the same kind web/x search use) and carries the

@@ -297,6 +297,7 @@ pub struct SamplingFieldPatch {
     pub supports_search_tool: Option<bool>,
     /// Set whenever `model` is set. `None` leaves the installed dialect unchanged.
     pub responses_dialect: Option<Option<xai_grok_sampling_types::ResponsesReplayDialect>>,
+    pub tool_search_variants: Option<Option<xai_grok_sampling_types::ToolSearchVariants>>,
 }
 
 /// Info returned when auto-compact threshold is exceeded.

@@ -1380,6 +1380,7 @@ async fn reasoning_only_doomloop_turn_captures_every_generation_as_segments() {
                     tool_cache_breakpoint: None,
                     supports_search_tool: false,
                     tool_search: Default::default(),
+                    tool_search_variants: None,
                     server_tools: None,
                     mcp_servers: None,
                     mcp_toolset_server: None,

@@ -48,6 +48,7 @@ uuid = { workspace = true, features = ["v4"] }
 zstd = { workspace = true }
 
 [dev-dependencies]
+proptest = { version = "=1.10.0", default-features = false, features = ["std"] }
 # Mock HTTP server for actor / request_task integration tests.
 axum = { workspace = true }
 # R4 tamper test: isolated copy of the fixture tree.
