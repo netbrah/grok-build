@@ -497,11 +497,33 @@ impl SessionActor {
         binding: &xai_chat_state::RequestTransportBinding,
         projection: &BridgeDeclarationProjection,
     ) -> Result<(), crate::sampling::error::SamplingError> {
+        let stored = super::switch_projection::select_native_history(
+            binding.config.api_backend.clone(),
+            binding.config.supports_search_tool,
+            xai_grok_sampling_types::SearchAdmission::for_row(
+                binding.config.supports_search_tool,
+                &request.tools,
+            )
+            .has_searchable_tools,
+        );
+        self.project_bound_bridge_declarations_stored(request, binding, projection, stored)
+    }
+
+    /// Site 3 branches on the stored per-turn mode, not a fresh vote over
+    /// `request.tools` (apex-harness ruling 4).
+    pub(super) fn project_bound_bridge_declarations_stored(
+        &self,
+        request: &mut ConversationRequest,
+        binding: &xai_chat_state::RequestTransportBinding,
+        projection: &BridgeDeclarationProjection,
+        stored: xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement,
+    ) -> Result<(), crate::sampling::error::SamplingError> {
         self.project_bridge_declarations(
             request,
             &binding.config.api_backend,
             binding.config.supports_search_tool,
             projection,
+            stored,
         )
     }
 
@@ -511,19 +533,19 @@ impl SessionActor {
         backend: &xai_grok_sampling_types::ApiBackend,
         supports_search_tool: bool,
         projection: &BridgeDeclarationProjection,
+        stored: xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement,
     ) -> Result<(), crate::sampling::error::SamplingError> {
         let admitted = request
             .search_admission
             .is_some_and(xai_grok_sampling_types::SearchAdmission::admitted);
         // Selected is the only mode that projects history groups. Inactive
         // production turns keep the declaration filter below and do not rewrite
-        // stored discovery.
-        if super::switch_projection::select_native_history(
-            backend.clone(),
-            supports_search_tool,
-            xai_grok_sampling_types::SearchAdmission::for_row(supports_search_tool, &request.tools)
-                .has_searchable_tools,
-        )
+        // stored discovery. `site3` is the stored mode; keep still comes from
+        // the request admission.
+        let site3 = stored;
+        #[cfg(test)]
+        super::switch_projection::observe_site3(stored, site3);
+        if site3
             == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected
         {
             // Responses keeps client tool_search discovery. Admitted Messages
@@ -536,13 +558,27 @@ impl SessionActor {
                     xai_grok_sampling_types::ApiBackend::Responses
                         | xai_grok_sampling_types::ApiBackend::Messages
                 );
-            // A request that carries a bound native preparation already has
-            // its group policy inside the sealed send mapping (the plan demotes
-            // non-admitted groups itself). Rewriting its items here moves the
-            // history off that mapping, and the commit refuses
-            // StaleHistoryRace on every retry (B4 on #36: first bad 0b3f8fb9).
-            if !keep_discovery && request.native_bound_preparation.is_none() {
-                project_absent_bridge_group(request)?;
+            // Under Selected, keep is true once step 3 has passed, so this arm
+            // does not rewrite. Reaching it is the step-4 defect path. A test
+            // that forces the mode with HISTORY_S3_TEST_REQUIREMENT still
+            // exercises the historical projection (B4: a sealed preparation is
+            // not rewritten).
+            if !keep_discovery {
+                if !super::switch_projection::history_s3_forced() {
+                    super::switch_projection::log_native_history_defect(
+                        "native history defect: Selected turn reached project_absent_bridge_group",
+                    );
+                    debug_assert!(
+                        false,
+                        "Selected turn reached project_absent_bridge_group"
+                    );
+                    return Err(crate::sampling::error::SamplingError::InvalidConfiguration(
+                        "native history defect: Selected turn reached project_absent_bridge_group",
+                    ));
+                }
+                if request.native_bound_preparation.is_none() {
+                    project_absent_bridge_group(request)?;
+                }
             }
         }
         if *backend == xai_grok_sampling_types::ApiBackend::ChatCompletions && admitted {

@@ -1260,8 +1260,13 @@ pub mod native {
                 return Err(NativeUnavailable::StaleHistory);
             }
             if history_boundary(&request.items)? != *preparation.mapping().send() {
-                // The request was rewritten after the sealed mapping.
-                return Err(NativeUnavailable::StaleHistoryRace);
+                // A post-seal rewrite is a pure function of the mode, the
+                // admission, and the history. Rebuilding repeats it, so this
+                // is a defect, not a race (R2-2, u3a).
+                tracing::error!(
+                    "native history defect: request items were rewritten after the sealed mapping"
+                );
+                return Err(NativeUnavailable::StaleHistory);
             }
             let mut durable_view = self.clone();
             let mut policy_input = durable.clone();

@@ -3200,26 +3200,50 @@ impl SessionActor {
             // production selector, attached AFTER the transforms so a fork
             // replacement or appended structured output can never drop it.
             // A StaleHistory retry reuses this value. It does not call the selector again.
+            // The Messages bridge strip is above the selector, so the stored mode
+            // and the request admission share the post-strip surface
+            // (apex-harness ruling 1, amended by ruling 4).
+            let backend = sampling_config.as_ref().map_or(
+                xai_grok_sampling_types::ApiBackend::ChatCompletions,
+                |cfg| cfg.api_backend.clone(),
+            );
+            let supports_search_tool = sampling_config
+                .as_ref()
+                .is_some_and(|cfg| cfg.supports_search_tool);
+            let strip_names = super::switch_projection::messages_bridge_strip_names(
+                &backend,
+                supports_search_tool,
+            );
+            let effective_tools = if strip_names.is_empty() {
+                effective_tools
+            } else {
+                effective_tools.without_names(strip_names)
+            };
             let native_requirement = if let Some(stored) = stored_native_requirement {
                 stored
             } else {
-                let backend = sampling_config.as_ref().map_or(
-                    xai_grok_sampling_types::ApiBackend::ChatCompletions,
-                    |cfg| cfg.api_backend.clone(),
-                );
-                let supports_search_tool = sampling_config
-                    .as_ref()
-                    .is_some_and(|cfg| cfg.supports_search_tool);
                 let has_searchable_tools = xai_grok_sampling_types::SearchAdmission::for_row(
                     supports_search_tool,
                     effective_tools.specs(),
                 )
                 .has_searchable_tools;
-                let requirement = super::switch_projection::select_native_history(
+                let selected = super::switch_projection::select_native_history(
                     backend,
                     supports_search_tool,
                     has_searchable_tools,
                 );
+                // Demote is a production selector input (ruling 4). A
+                // HISTORY_S3 force already returned above the predicate and
+                // stays as forced, including Selected over an unadmitted request.
+                let requirement = if selected
+                    == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected
+                    && !super::switch_projection::history_s3_forced()
+                {
+                    let items = self.chat_state_handle.get_conversation().await;
+                    super::switch_projection::demote_selected_for_client_discovery(selected, &items)
+                } else {
+                    selected
+                };
                 stored_native_requirement = Some(requirement);
                 requirement
             };
@@ -3252,14 +3276,6 @@ impl SessionActor {
                         xai_chat_state::NativeHistoryEntryIntent::OwningPrimary(native_owner_guard.as_ref().ok_or_else(|| crate::sampling::error::local_error("native_history_owner_missing", "native owner guard is missing"))?.token()))
                 }
             };
-            let effective_tools = if sampling_config.as_ref().is_some_and(|cfg| {
-                cfg.api_backend == xai_grok_sampling_types::ApiBackend::Messages
-                    && cfg.supports_search_tool
-            }) {
-                effective_tools.without_names(&["search_tool", "use_tool"])
-            } else {
-                effective_tools
-            };
             let effective_tools = effective_tools
                 .with_history_entry(native_entry.clone())
                 .map_err(|_| {
@@ -3268,6 +3284,19 @@ impl SessionActor {
                         "tool candidates already carried a history entry",
                     )
                 })?;
+            #[cfg(test)]
+            if super::switch_projection::CLEAR_SST_BEFORE_BOUND_BUILD
+                .try_with(|_| ())
+                .is_ok()
+            {
+                // Same model and backend; only the catalog search flag flips.
+                // The stored mode already read the pre-flip snapshot.
+                if let Some(mut cfg) = self.chat_state_handle.get_sampling_config().await {
+                    cfg.supports_search_tool = false;
+                    self.chat_state_handle.update_sampling_config(cfg);
+                    let _ = self.chat_state_handle.get_sampling_config().await;
+                }
+            }
             let build_req_start = std::time::Instant::now();
             let build_request_span =
                 xai_grok_telemetry::region::Region::from_span(tracing::info_span!(
@@ -3312,7 +3341,27 @@ impl SessionActor {
                 )
             })?;
             #[cfg(test)]
+            super::switch_projection::BOUND_BUILD_COUNT.with(|count| count.set(count.get() + 1));
+            #[cfg(test)]
             self.observe_outer_bound_build(&request, &binding).await;
+            // Selected implies the bound request is admitted. A miss is a defect:
+            // one typed refusal, and the race/durable arms do not match it
+            // (apex-harness ruling 1 step 3).
+            if !super::switch_projection::history_s3_forced()
+                && native_requirement
+                    == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected
+                && !request
+                    .search_admission
+                    .is_some_and(xai_grok_sampling_types::SearchAdmission::admitted)
+            {
+                super::switch_projection::log_native_history_defect(
+                    "native history defect: Selected turn is not admitted",
+                );
+                return Err(crate::sampling::error::local_error(
+                    "native_history_selected_unadmitted",
+                    "native history defect: Selected turn is not admitted",
+                ));
+            }
             let recovery_policy = NativeMcpRecoveryPolicy::for_bound_request(
                 &binding.config.api_backend,
                 request.search_admission,
@@ -3352,8 +3401,13 @@ impl SessionActor {
             request.hosted_tools = self.hosted_tools_for_turn();
             let selected_functions = request.tools.len();
             if let Some(projection) = &bridge_projection {
-                self.project_bound_bridge_declarations(&mut request, &binding, projection)
-                    .map_err(crate::sampling::error::map_sampling_err_to_acp)?;
+                self.project_bound_bridge_declarations_stored(
+                    &mut request,
+                    &binding,
+                    projection,
+                    native_requirement,
+                )
+                .map_err(crate::sampling::error::map_sampling_err_to_acp)?;
                 // After the identity check: an admitted Responses row declares
                 // its MCP tools deferred so tool_search can name a callable tool.
                 if binding.config.api_backend == xai_grok_sampling_types::ApiBackend::Responses
@@ -3445,6 +3499,11 @@ impl SessionActor {
                                 .expect(
                                     "timed-out native write lands while the authority digest stays set",
                                 );
+                        }
+                        NativeHistoryBeforeFinalize::RewriteRequestItems => {
+                            request
+                                .items
+                                .push(ConversationItem::user("skew rewrite after seal"));
                         }
                     }
                 }

@@ -15132,12 +15132,19 @@ fn native_history_paused_a_binding_and_fresh_b_policy() {
             };
             super::switch_projection::HISTORY_S3_TEST_REQUIREMENT
                 .scope(NativeHistoryRequirement::Selected, async {
+                    let stored = super::switch_projection::select_native_history(
+                        xai_grok_sampling_types::ApiBackend::Messages,
+                        true,
+                        xai_grok_sampling_types::SearchAdmission::for_row(true, &fresh_b.tools)
+                            .has_searchable_tools,
+                    );
                     actor
                         .project_bridge_declarations(
                             &mut fresh_b,
                             &xai_grok_sampling_types::ApiBackend::Messages,
                             true,
                             &projection,
+                            stored,
                         )
                         .unwrap();
                 })
@@ -17285,13 +17292,15 @@ fn kp_port_b_n3_nonempty_candidates_with_empty_bridge_selects() {
 }
 
 /// n3 case 3, the strip edge: the only candidates are `search_tool` and `use_tool`.
-/// hst is read before the Messages+sst strip, so the turn is Selected, and the request's
-/// client tools after the strip are empty.
+/// The stored mode reads the post-strip surface, so the turn is Inactive and the
+/// request's client tools are empty.
+/// apex-harness ruling 1 (HANDOFF-apex-harness.md@1e74f81), amended by ruling 4
+/// (@b8c2d84): the pre-strip Selected reading was the 964/3 defect.
 #[test]
-fn kp_port_b_n3_bridge_only_strip_edge_selects_before_the_strip() {
+fn kp_port_b_n3_bridge_only_strip_edge_is_inactive_after_the_strip() {
     // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
     crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {
-    use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected;
+    use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive;
     let (primary, _aux) = kp_port_b_n3_primary(vec!["search_tool", "use_tool"], None);
     let mut candidates = primary.candidates.clone();
     candidates.sort();
@@ -17300,12 +17309,346 @@ fn kp_port_b_n3_bridge_only_strip_edge_selects_before_the_strip() {
         vec!["search_tool".to_owned(), "use_tool".to_owned()],
         "N3C_CANDIDATES_ARE_THE_BRIDGE_PAIR {primary:?}"
     );
-    assert_eq!(primary.requirement, Selected, "N3C_HST_IS_PRE_STRIP {primary:?}");
+    assert_eq!(primary.requirement, Inactive, "N3C_HST_IS_POST_STRIP {primary:?}");
     assert!(
         primary.request_tools.is_empty(),
         "N3C_REQUEST_TOOLS_EMPTY_AFTER_STRIP {primary:?}"
     );
     })
+}
+
+fn kpu3_reset_counts() {
+    super::switch_projection::BOUND_BUILD_COUNT.with(|count| count.set(0));
+    super::switch_projection::DEFECT_LOG_COUNT.with(|count| count.set(0));
+    super::switch_projection::SITE3_MODE_PAIRS.with(|pairs| pairs.borrow_mut().clear());
+    super::switch_projection::PRIMARY_NATIVE_SELECTIONS.with(|log| log.borrow_mut().clear());
+}
+
+fn kpu3_builds() -> u32 {
+    super::switch_projection::BOUND_BUILD_COUNT.with(|count| count.get())
+}
+
+fn kpu3_defects() -> u32 {
+    super::switch_projection::DEFECT_LOG_COUNT.with(|count| count.get())
+}
+
+fn kpu3_server_discovery(query: &str) -> ConversationItem {
+    ConversationItem::Discovery {
+        item: xai_grok_sampling_types::conversation::tool_search::ToolSearchItem::from_wire(
+            serde_json::json!({
+                "type": "server_tool_use",
+                "id": "srvtoolu_kpu3",
+                "name": "tool_search_tool_regex",
+                "input": {"query": query}
+            }),
+        )
+        .expect("kpu3 server discovery"),
+    }
+}
+
+fn kpu3_client_discovery(query: &str) -> ConversationItem {
+    ConversationItem::Discovery {
+        item: xai_grok_sampling_types::conversation::tool_search::ToolSearchItem::from_wire(
+            serde_json::json!({
+                "type": "tool_search_call",
+                "id": "tsc_kpu3",
+                "call_id": "call_kpu3",
+                "execution": "client",
+                "status": "completed",
+                "arguments": {"query": query}
+            }),
+        )
+        .expect("kpu3 client discovery"),
+    }
+}
+
+async fn kpu3_bridge_only(actor: &Arc<SessionActor>) {
+    actor.agent.replace(
+        super::support::test_agent_with_tools(vec![
+            xai_grok_tools::registry::types::ToolConfig::for_tool::<
+                xai_grok_tools::implementations::search_tool::SearchTool,
+            >(),
+            xai_grok_tools::registry::types::ToolConfig::for_tool::<
+                xai_grok_tools::implementations::use_tool::UseTool,
+            >(),
+        ])
+        .await,
+    );
+}
+
+/// t1, formal 964/3 (u3a does not take this trace; t3 takes MB_R22). An admitted
+/// Messages turn runs a search. The next turn's tools are only the bridge pair.
+/// Stored mode is Inactive, nothing is projected, and the turn sends.
+#[test]
+fn kpu3_t1_bridge_only_after_search_stores_inactive() {
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {
+        super::length_salvage_tests::block_on_session(|| {
+            super::length_salvage_tests::current_thread_local(async {
+                let server = xai_grok_test_support::MockInferenceServer::start()
+                    .await
+                    .expect("mock server");
+                server.enqueue_response(
+                    "/v1/messages",
+                    super::length_salvage_tests::messages_stop_sse("search sent"),
+                );
+                server.enqueue_response(
+                    "/v1/messages",
+                    super::length_salvage_tests::messages_stop_sse("bridge sent"),
+                );
+                let session = stale_history_session(&server).await;
+                let actor = session.actor.clone();
+                kpu3_reset_counts();
+                let first = run_native_history_prompt(&actor, "kpu3 search turn", "kpu3-t1-search").await;
+                let first_err = first.as_ref().err().map(|error| format!("{error}")).unwrap_or_default();
+                assert!(first.is_ok(), "the admitted search turn sends: {first_err}");
+                let first_mode = super::switch_projection::PRIMARY_NATIVE_SELECTIONS
+                    .with(|log| log.borrow().last().map(|row| row.requirement));
+                assert_eq!(
+                    first_mode,
+                    Some(xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected),
+                    "the search turn is Selected"
+                );
+                actor
+                    .chat_state_handle
+                    .push_user_message_and_ack(kpu3_server_discovery("kpu3-search"))
+                    .await;
+                kpu3_bridge_only(&actor).await;
+                kpu3_reset_counts();
+                let second = run_native_history_prompt(&actor, "kpu3 bridge turn", "kpu3-t1-bridge").await;
+                let err = second.as_ref().err().map(|error| format!("{error}")).unwrap_or_default();
+                assert!(second.is_ok(), "bridge-only follow-up sends: {err}");
+                assert_eq!(kpu3_builds(), 1, "bridge-only follow-up builds once");
+                assert_eq!(kpu3_defects(), 0, "bridge-only follow-up is not a defect");
+                let mode = super::switch_projection::PRIMARY_NATIVE_SELECTIONS.with(|log| {
+                    log.borrow().last().map(|row| row.requirement)
+                });
+                assert_eq!(
+                    mode,
+                    Some(xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive),
+                    "stored mode reads the post-strip surface"
+                );
+                let body = server
+                    .requests()
+                    .into_iter()
+                    .filter_map(|request| serde_json::to_string(&request.body).ok())
+                    .find(|body| body.contains("kpu3 bridge turn"))
+                    .unwrap_or_default();
+                assert!(body.contains("kpu3 bridge turn"), "the follow-up was sent");
+                assert!(
+                    !body.contains("Historical search recorded"),
+                    "site 3 did not project: {body}"
+                );
+                assert!(!err.contains("StaleHistory") && !body.contains("StaleHistory"));
+            });
+        });
+    });
+}
+
+/// t2, SelectedImpliesAdmitted. Forced Selected with an unadmitted bound request
+/// builds once and returns the non-retried typed code.
+#[test]
+fn kpu3_t2_selected_unadmitted_refuses_once() {
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {
+        super::length_salvage_tests::block_on_session(|| {
+            super::length_salvage_tests::current_thread_local(async {
+                let server = xai_grok_test_support::MockInferenceServer::start()
+                    .await
+                    .expect("mock server");
+                server.enqueue_response(
+                    "/v1/messages",
+                    super::length_salvage_tests::messages_stop_sse("must not send"),
+                );
+                let session = stale_history_session(&server).await;
+                let actor = session.actor.clone();
+                kpu3_reset_counts();
+                // The projection harness forces Selected and must still send.
+                // This force is the production-shaped one: the stored mode is
+                // Selected, then the bound build sees sst false (ruling 3).
+                let outcome = super::switch_projection::CLEAR_SST_BEFORE_BOUND_BUILD
+                    .scope(
+                        (),
+                        run_native_history_prompt(&actor, "kpu3 unadmitted", "kpu3-t2"),
+                    )
+                    .await;
+                let error = outcome.err().expect("Selected without admission refuses");
+                let err = format!("{error}");
+                assert_eq!(
+                    crate::sampling::error::error_code_from_data(&error),
+                    Some("native_history_selected_unadmitted"),
+                    "{err}"
+                );
+                assert_eq!(kpu3_builds(), 1, "the unadmitted Selected turn builds once, not three");
+                assert_eq!(kpu3_defects(), 1, "the refusal is logged as a defect");
+                assert!(!err.contains("native_history_stale_race"), "{err}");
+                let sent = server.requests().into_iter().any(|request| {
+                    serde_json::to_string(&request.body)
+                        .unwrap_or_default()
+                        .contains("kpu3 unadmitted")
+                });
+                assert!(!sent, "the refusal does not send");
+            });
+        });
+    });
+}
+
+/// t3, R2-2 / u3a. This is the `unadmitted_skew` MB_R22 counterexample:
+/// skew rewrite -> race x2 -> fail, 3 identical builds. After the fix the
+/// rewrite is `StaleHistory`, one build, no retry.
+#[test]
+fn kpu3_t3_post_seal_rewrite_is_stale_history_u3a() {
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {
+        use super::switch_projection::{NativeHistoryBeforeFinalize, NATIVE_HISTORY_BEFORE_FINALIZE};
+        super::length_salvage_tests::block_on_session(|| {
+            super::length_salvage_tests::current_thread_local(async {
+                let server = xai_grok_test_support::MockInferenceServer::start()
+                    .await
+                    .expect("mock server");
+                server.enqueue_response(
+                    "/v1/messages",
+                    super::length_salvage_tests::messages_stop_sse("must not send"),
+                );
+                let session = stale_history_session(&server).await;
+                let actor = session.actor.clone();
+                kpu3_reset_counts();
+                let slot = std::rc::Rc::new(std::cell::RefCell::new(std::collections::VecDeque::from([
+                    NativeHistoryBeforeFinalize::RewriteRequestItems,
+                    NativeHistoryBeforeFinalize::RewriteRequestItems,
+                    NativeHistoryBeforeFinalize::RewriteRequestItems,
+                ])));
+                let outcome = NATIVE_HISTORY_BEFORE_FINALIZE
+                    .scope(
+                        slot,
+                        run_native_history_prompt(&actor, "kpu3 skew", "kpu3-t3"),
+                    )
+                    .await;
+                let error = outcome.err().expect("a post-seal rewrite refuses");
+                let err = format!("{error}");
+                assert_eq!(
+                    crate::sampling::error::error_code_from_data(&error),
+                    Some("native_history_compound_refused"),
+                    "{err}"
+                );
+                assert!(err.contains("StaleHistory"), "{err}");
+                assert!(!err.contains("StaleHistoryRace"), "{err}");
+                assert!(!err.contains("native_history_stale_race"), "{err}");
+                assert_eq!(kpu3_builds(), 1, "u3a refuses on the first build");
+            });
+        });
+    });
+}
+
+/// t4, ruling 3. A mid-turn sst flip on an otherwise Selected turn refuses once.
+/// The next prompt reads the new row and sends Inactive.
+#[test]
+fn kpu3_t4_mid_turn_sst_flip_refuses_once_then_inactive() {
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {
+        use super::switch_projection::CLEAR_SST_BEFORE_BOUND_BUILD;
+        super::length_salvage_tests::block_on_session(|| {
+            super::length_salvage_tests::current_thread_local(async {
+                let server = xai_grok_test_support::MockInferenceServer::start()
+                    .await
+                    .expect("mock server");
+                server.enqueue_response(
+                    "/v1/messages",
+                    super::length_salvage_tests::messages_stop_sse("flip must not send"),
+                );
+                server.enqueue_response(
+                    "/v1/messages",
+                    super::length_salvage_tests::messages_stop_sse("next prompt sent"),
+                );
+                let session = stale_history_session(&server).await;
+                let actor = session.actor.clone();
+                kpu3_reset_counts();
+                let flipped = CLEAR_SST_BEFORE_BOUND_BUILD
+                    .scope(
+                        (),
+                        run_native_history_prompt(&actor, "kpu3 flip", "kpu3-t4-flip"),
+                    )
+                    .await;
+                let error = flipped.err().expect("the flipped turn refuses once");
+                let err = format!("{error}");
+                assert_eq!(
+                    crate::sampling::error::error_code_from_data(&error),
+                    Some("native_history_selected_unadmitted"),
+                    "{err}"
+                );
+                assert_eq!(kpu3_builds(), 1, "the flip does not retry");
+                assert_eq!(kpu3_defects(), 1, "one defect log, not one per retry");
+                kpu3_reset_counts();
+                let next = run_native_history_prompt(&actor, "kpu3 next", "kpu3-t4-next").await;
+                let next_err = next.as_ref().err().map(|error| format!("{error}")).unwrap_or_default();
+                assert!(next.is_ok(), "the next prompt sends Inactive: {next_err}");
+                assert_eq!(kpu3_builds(), 1, "the next prompt builds once");
+                assert_eq!(kpu3_defects(), 0, "the next prompt does not refuse");
+                let mode = super::switch_projection::PRIMARY_NATIVE_SELECTIONS.with(|log| {
+                    log.borrow().last().map(|row| row.requirement)
+                });
+                assert_eq!(
+                    mode,
+                    Some(xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive),
+                    "the next prompt stores Inactive"
+                );
+            });
+        });
+    });
+}
+
+/// t5, ruling 4. Client-kind discovery on an admitted Messages row demotes the
+/// stored mode. Site 3 takes that same Inactive branch, does not project, and
+/// the send is D2.
+#[test]
+fn kpu3_t5_client_discovery_demotes_and_site3_matches() {
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {
+        use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive;
+        super::length_salvage_tests::block_on_session(|| {
+            super::length_salvage_tests::current_thread_local(async {
+                let server = xai_grok_test_support::MockInferenceServer::start()
+                    .await
+                    .expect("mock server");
+                server.enqueue_response(
+                    "/v1/messages",
+                    super::length_salvage_tests::messages_stop_sse("demoted sent"),
+                );
+                let session = stale_history_session(&server).await;
+                let actor = session.actor.clone();
+                actor
+                    .chat_state_handle
+                    .push_user_message_and_ack(kpu3_client_discovery("kpu3-client-query"))
+                    .await;
+                kpu3_reset_counts();
+                let outcome = run_native_history_prompt(&actor, "kpu3 demote", "kpu3-t5").await;
+                let err = outcome.as_ref().err().map(|error| format!("{error}")).unwrap_or_default();
+                assert!(outcome.is_ok(), "the demoted turn sends: {err}");
+                assert_eq!(kpu3_builds(), 1, "the demoted turn builds once");
+                let mode = super::switch_projection::PRIMARY_NATIVE_SELECTIONS.with(|log| {
+                    log.borrow().last().map(|row| row.requirement)
+                });
+                assert_eq!(mode, Some(Inactive), "stored mode is Inactive");
+                let pairs = super::switch_projection::SITE3_MODE_PAIRS.with(|pairs| pairs.borrow().clone());
+                assert!(!pairs.is_empty(), "site 3 ran");
+                let (stored, site3) = pairs.last().copied().unwrap();
+                assert_eq!(stored, Inactive, "site 3 was given the stored mode");
+                assert_eq!(site3, Inactive, "site 3 took the Inactive branch");
+                assert_eq!(stored, site3, "one value");
+                let body = server
+                    .requests()
+                    .into_iter()
+                    .filter_map(|request| serde_json::to_string(&request.body).ok())
+                    .find(|body| body.contains("kpu3 demote"))
+                    .unwrap_or_default();
+                assert!(body.contains("kpu3 demote"), "the demoted turn was sent");
+                assert!(
+                    body.contains("kpu3-client-query") || body.contains("[tool_search]"),
+                    "D2 bytes carry the discovery: {body}"
+                );
+                assert!(!body.contains("tool_search_call"), "not raw client discovery: {body}");
+                assert!(
+                    !body.contains("Historical search recorded"),
+                    "site 3 did not project: {body}"
+                );
+            });
+        });
+    });
 }
 
 include!("accepted_evidence_tests.rs");

@@ -10963,11 +10963,18 @@ async fn native_history_bridge_r11_uses_neutral_group_projection() {
             .scope(
                 xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected,
                 async {
+                    let stored = crate::session::acp_session::switch_projection::select_native_history(
+                        ApiBackend::Messages,
+                        true,
+                        xai_grok_sampling_types::SearchAdmission::for_row(true, &rejected.tools)
+                            .has_searchable_tools,
+                    );
                     actor.project_bridge_declarations(
                         &mut rejected,
                         &ApiBackend::Messages,
                         true,
                         &absent_projection,
+                        stored,
                     )
                 },
             )
@@ -10993,12 +11000,19 @@ async fn native_history_bridge_r11_uses_neutral_group_projection() {
             .scope(
                 xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected,
                 async {
+                    let stored = crate::session::acp_session::switch_projection::select_native_history(
+                        ApiBackend::Messages,
+                        true,
+                        xai_grok_sampling_types::SearchAdmission::for_row(true, &neutral.tools)
+                            .has_searchable_tools,
+                    );
                     actor
                         .project_bridge_declarations(
                             &mut neutral,
                             &ApiBackend::Messages,
                             true,
                             &absent_projection,
+                            stored,
                         )
                         .unwrap();
                 },
