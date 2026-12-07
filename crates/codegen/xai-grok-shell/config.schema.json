@@ -685,6 +685,13 @@
             "null"
           ]
         },
+        "normalize_content_types": {
+          "description": "Rewrite Responses `input_text`/`output_text` parts to `\"text\"` for a\ntext-only shim. Absent = inherit (baked rows ship false). `true` opts\nthe row in; `false` clears a donor that set it.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "notice": {
           "anyOf": [
             {
