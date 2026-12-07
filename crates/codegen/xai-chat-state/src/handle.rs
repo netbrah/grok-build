@@ -1042,6 +1042,16 @@ impl ChatStateHandle {
         .await
         .unwrap_or(false)
     }
+    /// Land the next native generation on disk without touching memory.
+    /// The authority digest stays `Some`, so a commit that skips the disk read
+    /// reaches the jsonl CAS and gets a plain `StaleHistory`.
+    pub async fn land_timed_out_native_write(&self) -> Result<(), String> {
+        self.query("LandTimedOutNativeWrite", |reply| {
+            ChatStateCommand::LandTimedOutNativeWrite { reply }
+        })
+        .await
+        .unwrap_or_else(|| Err("chat-state actor mailbox is closed".to_owned()))
+    }
     /// Install the on-disk checkpoint onto the actor when one exists.
     /// `Ok(false)` is a successful read with nothing to install. The caller
     /// does not retry a durable stale history in that case.

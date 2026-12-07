@@ -527,6 +527,9 @@ pub(crate) enum NativeHistoryBeforeFinalize {
     AppendUser(&'static str),
     /// Make the in-memory checkpoint disagree with disk, so the commit is durable-stale.
     DivergeCheckpoint,
+    /// Land the next generation on disk and leave the in-memory digest set.
+    /// The commit then sees memory generation against disk generation with `digest Some`.
+    LandTimedOutWrite,
 }
 
 #[cfg(test)]
