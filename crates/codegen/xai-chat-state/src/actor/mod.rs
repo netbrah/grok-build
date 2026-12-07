@@ -528,6 +528,18 @@ impl ChatStateActor {
                     .any(|lease| !lease.pending.is_empty());
                 let _ = reply.send(blocked);
             }
+            ChatStateCommand::DivergeNativeCheckpointFromDisk { reply } => {
+                let diverged = self.diverge_native_checkpoint_from_disk();
+                let _ = reply.send(diverged);
+            }
+            ChatStateCommand::SeedNativeWaitingClient { client_id, reply } => {
+                let seeded = self.seed_native_waiting_client(client_id);
+                let _ = reply.send(seeded);
+            }
+            ChatStateCommand::ReloadNativeHistoryFromDisk { reply } => {
+                let result = self.reload_native_history_from_disk().await;
+                let _ = reply.send(result);
+            }
             ChatStateCommand::ReadNativeHistory { reply } => {
                 let result = if let Some(reason) = self.state.native.unavailable {
                     Err(reason)
@@ -1033,6 +1045,123 @@ impl ChatStateActor {
 }
 
 impl ChatStateActor {
+    fn diverge_native_checkpoint_from_disk(&mut self) -> bool {
+        let Some(slot) = self.state.native.checkpoint.as_mut() else {
+            return false;
+        };
+        let checkpoint = std::sync::Arc::make_mut(slot);
+        if checkpoint.record.generation == 0 {
+            checkpoint.record.generation = 1;
+        }
+        checkpoint.authority_digest = None;
+        let mut bytes = checkpoint.bytes.to_vec();
+        bytes.push(0xff);
+        checkpoint.bytes = bytes.into();
+        true
+    }
+
+    /// Point the in-memory checkpoint at one waiting client so the native
+    /// handoff can see a live exchange. Disk is left alone. Production turns
+    /// do not call this.
+    fn seed_native_waiting_client(&mut self, client_id: String) -> bool {
+        use xai_grok_sampling_types::conversation::native_search_history::{
+            NativeBlobRef, NativeGroupRecord, NativeProducingBinding, NativeSourceCoordinate,
+            NativeWaitingClient,
+        };
+        let Some(slot) = self.state.native.checkpoint.as_mut() else {
+            return false;
+        };
+        let checkpoint = std::sync::Arc::make_mut(slot);
+        if checkpoint.source.producing_bindings.is_empty() {
+            let request = checkpoint
+                .source
+                .responses
+                .last()
+                .map(|response| response.request.clone())
+                .unwrap_or_else(|| "seed-request".to_owned());
+            checkpoint
+                .source
+                .producing_bindings
+                .push(NativeProducingBinding {
+                    request,
+                    generation: None,
+                    origin: serde_json::json!({
+                        "status": "Unknown",
+                        "reason": "test seed"
+                    }),
+                    receipt: None,
+                    origin_ref: NativeBlobRef {
+                        kind: "producing_binding".to_owned(),
+                        byte_len: 1,
+                        digest: "seed".to_owned(),
+                    },
+                });
+        }
+        let Some(origin) = checkpoint.source.producing_bindings.last().cloned() else {
+            return false;
+        };
+        checkpoint
+            .ledger
+            .lifecycle
+            .exchanges
+            .insert(origin.request.clone(), "LiveBound".to_owned());
+        checkpoint.ledger.groups.push(NativeGroupRecord {
+            key: "seed-waiting".to_owned(),
+            family: "client".to_owned(),
+            execution: "client".to_owned(),
+            origin_ref: origin.origin_ref.clone(),
+            validated_join: None,
+            keyless_server_fifo: false,
+            members: Vec::new(),
+            duplicate_observations: Vec::new(),
+            state: "LivePending".to_owned(),
+        });
+        checkpoint
+            .ledger
+            .lifecycle
+            .waiting_clients
+            .push(NativeWaitingClient {
+                client_id,
+                source: NativeSourceCoordinate {
+                    lineage: checkpoint.source.lineage.clone(),
+                    producing_binding: origin.request.clone(),
+                    turn: 1,
+                    item: 0,
+                    response: 0,
+                    block: 0,
+                    submember: None,
+                    occurrence: 0,
+                },
+                result: None,
+                delivery: "Waiting".to_owned(),
+            });
+        true
+    }
+
+    async fn reload_native_history_from_disk(
+        &mut self,
+    ) -> Result<
+        bool,
+        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+    > {
+        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.persistence.read_native_history(),
+        )
+        .await
+        .map_err(|_| NativeUnavailable::Indeterminate)?
+        .map_err(|_| NativeUnavailable::Indeterminate)??;
+        match read.checkpoint {
+            Some(checkpoint) => {
+                self.state.native.lineage = Some(read.lineage);
+                self.state.native.checkpoint = Some(checkpoint);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
     async fn register_native_history_owner(
         &mut self,
         key: xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRegistrationKey,
@@ -1187,16 +1316,34 @@ impl ChatStateActor {
             .owner
             .clone()
             .ok_or(NativeUnavailable::Incomplete)?;
-        if !self.native_owner_is_current(&token)
-            || self.state.native.issued.as_ref() != Some(&preparation)
-            || !preparation
-                .seal()
-                .is_some_and(|seal| self.state.native.issuer.owns(seal))
-            || preparation.history_revision() != Some(self.state.native.history_revision)
-            || crate::persistence::native::history_boundary(&self.state.conversation)?
-                != *preparation.history()
-        {
+        if !self.native_owner_is_current(&token) {
+            tracing::warn!("native commit stale: owner");
             return Err(NativeUnavailable::StaleHistory);
+        }
+        if self.state.native.issued.as_ref() != Some(&preparation) {
+            tracing::warn!("native commit stale: issued preparation");
+            return Err(NativeUnavailable::StaleHistory);
+        }
+        if !preparation
+            .seal()
+            .is_some_and(|seal| self.state.native.issuer.owns(seal))
+        {
+            tracing::warn!("native commit stale: seal");
+            return Err(NativeUnavailable::StaleHistory);
+        }
+        if preparation.history_revision() != Some(self.state.native.history_revision) {
+            tracing::warn!(
+                prepared = ?preparation.history_revision(),
+                current = self.state.native.history_revision,
+                "native commit stale: history revision"
+            );
+            return Err(NativeUnavailable::StaleHistoryRace);
+        }
+        if crate::persistence::native::history_boundary(&self.state.conversation)?
+            != *preparation.history()
+        {
+            tracing::warn!("native commit stale: history boundary");
+            return Err(NativeUnavailable::StaleHistoryRace);
         }
         let checkpoint = match self.state.native.checkpoint.clone() {
             Some(checkpoint) => checkpoint,
@@ -1216,12 +1363,19 @@ impl ChatStateActor {
                 .await
                 .map_err(|_| NativeUnavailable::Indeterminate)?
                 .map_err(|_| NativeUnavailable::Indeterminate)??;
-                let persisted = read.checkpoint.ok_or(NativeUnavailable::StaleHistory)?;
+                let persisted = match read.checkpoint {
+                    Some(checkpoint) => checkpoint,
+                    None => {
+                        tracing::warn!("native commit stale: persisted checkpoint missing");
+                        return Err(NativeUnavailable::StaleHistoryDurable);
+                    }
+                };
                 if read.lineage != token.lineage()
                     || persisted.bytes != checkpoint.bytes
                     || persisted.authority_digest.is_none()
                 {
-                    return Err(NativeUnavailable::StaleHistory);
+                    tracing::warn!("native commit stale: persisted checkpoint mismatch");
+                    return Err(NativeUnavailable::StaleHistoryDurable);
                 }
                 self.state.native.checkpoint = Some(persisted.clone());
                 persisted
@@ -1232,7 +1386,14 @@ impl ChatStateActor {
         if checkpoint.record.generation != context.capture().native_generation
             || checkpoint.record.high_water != context.capture().high_water
         {
-            return Err(NativeUnavailable::StaleHistory);
+            tracing::warn!(
+                checkpoint_generation = checkpoint.record.generation,
+                capture_generation = context.capture().native_generation,
+                checkpoint_high_water = checkpoint.record.high_water,
+                capture_high_water = context.capture().high_water,
+                "native commit stale: checkpoint generation"
+            );
+            return Err(NativeUnavailable::StaleHistoryDurable);
         }
         let stage = checkpoint.prepare_projection(&preparation, &request, &route)?;
         self.commit_native_prepared_projection(preparation, stage)
@@ -1256,10 +1417,13 @@ impl ChatStateActor {
             .ok_or(NativeUnavailable::Incomplete)?;
         if !self.native_owner_is_current(&token)
             || self.state.native.issued.as_ref() != Some(&preparation)
-            || crate::persistence::native::history_boundary(&self.state.conversation)?
-                != *preparation.history()
         {
             return Err(NativeUnavailable::StaleHistory);
+        }
+        if crate::persistence::native::history_boundary(&self.state.conversation)?
+            != *preparation.history()
+        {
+            return Err(NativeUnavailable::StaleHistoryRace);
         }
         self.state.native.pending_projection =
             Some(crate::persistence::native::NativePendingProjection {

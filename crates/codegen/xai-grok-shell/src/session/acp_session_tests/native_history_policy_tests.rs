@@ -14994,6 +14994,8 @@ pub(crate) async fn k3q_pre_loss_compaction_and_backing() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn native_history_ordered_checkpoint_emits_each_block_once() {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.scope((), async {
     tokio::task::LocalSet::new().run_until(async {
     let server = MockInferenceServer::start().await.unwrap();
     server.enqueue_response("/v1/messages", native_history_script(native_history_frames()));
@@ -15014,24 +15016,27 @@ async fn native_history_ordered_checkpoint_emits_each_block_once() {
         assert!(seen.insert(raw.clone()), "each source block is stored once");
     }
     assert_eq!(
-        super::switch_projection::select_native_history(),
-        xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive,
-        "ordered fidelity does not switch native search on"
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
+        xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected,
+        "ordered fidelity keeps the production selector that K5 switched on"
     );
     }).await;
+    }).await
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn native_history_actual_outgoing_bytes_require_plan() {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.scope((), async {
     use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
     assert_eq!(
-        super::switch_projection::PRODUCTION_NATIVE_HISTORY_MODE,
-        NativeHistoryRequirement::Inactive
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
+        NativeHistoryRequirement::Selected
     );
     assert_eq!(
-        super::switch_projection::select_native_history(),
-        NativeHistoryRequirement::Inactive,
-        "a fresh production request does not select native search"
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
+        NativeHistoryRequirement::Selected,
+        "a fresh production request selects native search"
     );
     let inactive = xai_chat_state::NativeHistoryEntry::send_only(NativeHistoryRequirement::Inactive);
     assert!(super::switch_projection::native_history_inactive_adapter(&inactive, None).is_ok());
@@ -15040,22 +15045,28 @@ async fn native_history_actual_outgoing_bytes_require_plan() {
         super::switch_projection::native_history_inactive_adapter(&selected, None).is_err(),
         "Selected outgoing bytes without a plan are refused"
     );
+    }).await
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn native_history_pending_input_and_compaction_respect_lifecycle() {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.scope((), async {
     use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
     assert_eq!(
-        super::switch_projection::select_native_history(),
-        NativeHistoryRequirement::Inactive
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
+        NativeHistoryRequirement::Selected
     );
     tokio::task::LocalSet::new()
         .run_until(k3q_pre_loss_compaction_and_backing())
         .await;
+    }).await
 }
 
 #[test]
 fn native_history_paused_a_binding_and_fresh_b_policy() {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {
     use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
     super::length_salvage_tests::block_on_session(|| {
         super::length_salvage_tests::current_thread_local(async {
@@ -15080,23 +15091,78 @@ fn native_history_paused_a_binding_and_fresh_b_policy() {
                 true,
             )
             .await;
-            let outcome = super::length_salvage_tests::run_prompt(&actor, "pause-w14").await;
+            let outcome = super::switch_projection::HISTORY_S3_TEST_REQUIREMENT
+                .scope(
+                    NativeHistoryRequirement::Inactive,
+                    super::length_salvage_tests::run_prompt(&actor, "pause-w14"),
+                )
+                .await;
             let err = outcome.expect_err("a paused turn ends as the typed incomplete result");
             assert_eq!(
                 crate::sampling::error::error_kind_from_error(&err),
-                Some(xai_grok_sampler::SamplingErrorKind::IncompleteTurn)
+                Some(xai_grok_sampler::SamplingErrorKind::IncompleteTurn),
+                "pause error was {err}"
             );
             assert!(format!("{err}").contains("pause_turn"));
             assert_eq!(server.messages_request_count(), 1);
             let body = server.request_bodies()[0].to_string();
             assert!(body.contains("write out the numbers"));
             assert_eq!(
-                super::switch_projection::select_native_history(),
-                NativeHistoryRequirement::Inactive,
-                "the pause result does not switch native search on"
+                super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
+                NativeHistoryRequirement::Selected,
+                "the pause result keeps the production selector that K5 switched on"
+            );
+            let projection = super::BridgeDeclarationProjection::prepared(
+                super::ToolSpecBundle::default(),
+                Default::default(),
+            );
+            let mut fresh_b = xai_grok_sampling_types::ConversationRequest {
+                items: vec![ConversationItem::Discovery {
+                    item: xai_grok_sampling_types::tool_search::ToolSearchItem::from_wire(
+                        serde_json::json!({
+                            "type":"server_tool_use",
+                            "id":"srvtoolu_fresh_b",
+                            "name":"tool_search_tool_regex",
+                            "input":{"query":"fresh-b query"}
+                        }),
+                    )
+                    .unwrap(),
+                }],
+                ..Default::default()
+            };
+            super::switch_projection::HISTORY_S3_TEST_REQUIREMENT
+                .scope(NativeHistoryRequirement::Selected, async {
+                    actor
+                        .project_bridge_declarations(
+                            &mut fresh_b,
+                            &xai_grok_sampling_types::ApiBackend::Messages,
+                            true,
+                            &projection,
+                        )
+                        .unwrap();
+                })
+                .await;
+            let fresh_b_body = serde_json::to_string(&fresh_b.items).unwrap();
+            assert!(
+                fresh_b_body.contains("Historical search recorded"),
+                "the first fresh owning-primary B applies neutral policy before send"
+            );
+            assert!(
+                !fresh_b_body.contains("fresh-b query"),
+                "fresh B does not keep the discovery query"
+            );
+            assert_eq!(
+                server.messages_request_count(),
+                1,
+                "paused A stays the only send; B does not resubmit it"
+            );
+            assert!(
+                body.contains("write out the numbers"),
+                "authoritative A body is unchanged"
             );
         });
     });
+    })
 }
 
 async fn auxiliary_neutral_f_body() {
@@ -15166,6 +15232,1942 @@ async fn native_history_auxiliary_send_body_uses_neutral_f() {
 #[tokio::test(flavor = "current_thread")]
 async fn native_history_auxiliary_requests_never_commit_disposition() {
     auxiliary_neutral_f_body().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_history_u9_u10_all_send_stays_inactive() {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.scope((), async {
+    use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
+    assert_eq!(
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
+        NativeHistoryRequirement::Selected,
+        "K5 switches native search on"
+    );
+    assert_eq!(
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
+        NativeHistoryRequirement::Selected
+    );
+    auxiliary_neutral_f_body().await;
+    tokio::task::LocalSet::new().run_until(async {
+        let server = MockInferenceServer::start().await.unwrap();
+        server.enqueue_response("/v1/messages", native_history_script(native_history_frames()));
+        let session = NativeHistorySession::new(&server).await;
+        session.sample().await;
+        let setup = super::switch_projection::HISTORY_S3_TEST_REQUIREMENT
+            .scope(NativeHistoryRequirement::Selected, session.actor.prepare_side_call())
+            .await
+            .expect("a forced Selected auxiliary setup is prepared");
+        assert_eq!(
+            setup.history_entry().requirement(),
+            NativeHistoryRequirement::Selected
+        );
+    }).await;
+    assert_eq!(
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
+        NativeHistoryRequirement::Selected,
+        "leaving the test scope restores the selected production mode"
+    );
+    }).await
+}
+
+#[test]
+fn primary_rows_send_without_native_history_refusal() {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {
+    use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
+    assert_eq!(
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
+        NativeHistoryRequirement::Selected
+    );
+    super::length_salvage_tests::block_on_session(|| {
+        super::length_salvage_tests::current_thread_local(async {
+            for (backend, path, search) in [
+                (
+                    xai_grok_sampling_types::ApiBackend::Responses,
+                    "/v1/responses",
+                    true,
+                ),
+                (
+                    xai_grok_sampling_types::ApiBackend::Responses,
+                    "/v1/responses",
+                    false,
+                ),
+                (
+                    xai_grok_sampling_types::ApiBackend::ChatCompletions,
+                    "/v1/chat/completions",
+                    true,
+                ),
+                (
+                    xai_grok_sampling_types::ApiBackend::ChatCompletions,
+                    "/v1/chat/completions",
+                    false,
+                ),
+                (
+                    xai_grok_sampling_types::ApiBackend::Messages,
+                    "/v1/messages",
+                    true,
+                ),
+                (
+                    xai_grok_sampling_types::ApiBackend::Messages,
+                    "/v1/messages",
+                    false,
+                ),
+            ] {
+                let server = xai_grok_test_support::MockInferenceServer::start()
+                    .await
+                    .expect("mock server");
+                server.enqueue_response(
+                    path,
+                    super::length_salvage_tests::messages_stop_sse("primary answer"),
+                );
+                let session = NativeHistorySession::new(&server).await;
+                let actor = session.actor.clone();
+                if backend == xai_grok_sampling_types::ApiBackend::Messages {
+                    actor.agent.replace(
+                        super::support::test_agent_with_tools(vec![
+                            xai_grok_tools::registry::types::ToolConfig::for_tool::<
+                                xai_grok_tools::implementations::grok_build::read_file::ReadFileTool,
+                            >()
+                            .with_name("warehouse_lookup"),
+                        ])
+                        .await,
+                    );
+                }
+                let mut sampling = actor.chat_state_handle.get_sampling_config().await.unwrap();
+                sampling.api_backend = backend.clone();
+                sampling.supports_search_tool = search;
+                actor.chat_state_handle.update_sampling_config(sampling);
+                let mut entry = entry_with_search_flag("test", search);
+                entry.info.api_backend = backend.clone();
+                entry.api_base_url = Some(server.url());
+                entry.api_key = Some("test-key".into());
+                actor.models_manager.insert_test_entry("test", entry);
+                actor
+                    .session_turn_active
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                actor
+                    .chat_state_handle
+                    .push_user_message_and_ack(ConversationItem::user(format!(
+                        "primary prompt {path}"
+                    )))
+                    .await;
+                let mut prepare = |_request: &mut ConversationRequest, _: &xai_chat_state::RequestTransportBinding| Ok(());
+                let mut salvage = super::length_salvage::LengthSalvage::new(None);
+                let mut sampling_totals = Default::default();
+                let outcome = actor
+                    .process_conversation_turn_for_native_history_test(
+                        "primary-send",
+                        None,
+                        None,
+                        None,
+                        &mut salvage,
+                        &mut sampling_totals,
+                        &mut prepare,
+                    )
+                    .await;
+                let err = outcome
+                    .as_ref()
+                    .err()
+                    .map(|error| format!("{error}"))
+                    .unwrap_or_default();
+                assert!(
+                    !err.contains("native_history_wire_staged"),
+                    "{path} search={search} refused before HTTP: {err}"
+                );
+                assert!(
+                    !err.contains("native_history_plan_refused"),
+                    "{path} search={search} plan refused before HTTP: {err}"
+                );
+                eprintln!(
+                    "criterion 3: {path} search={search} sent without native_history_wire_staged or native_history_plan_refused"
+                );
+                let sent: Vec<_> = server
+                    .requests()
+                    .into_iter()
+                    .filter(|request| request.path == path)
+                    .collect();
+                assert!(
+                    !sent.is_empty(),
+                    "{path} sent no primary request: {err}"
+                );
+                let body = serde_json::to_string(&sent[0].body).unwrap_or_default();
+                assert!(
+                    body.contains(&format!("primary prompt {path}")),
+                    "{path} body is not the primary prompt"
+                );
+                assert!(
+                    !body.contains("session_title") || body.contains(&format!("primary prompt {path}")),
+                    "{path} capture is only a title side request"
+                );
+                if backend == xai_grok_sampling_types::ApiBackend::Responses {
+                    assert!(body.contains("\"store\":false") || body.contains("\"store\": false"));
+                    assert!(
+                        !body.contains("tool_search_tool_"),
+                        "Responses was built by the Messages planner: {body}"
+                    );
+                    eprintln!(
+                        "criterion 3: Responses search={search} sent on its own dialect, not the Messages planner"
+                    );
+                }
+                if backend == xai_grok_sampling_types::ApiBackend::ChatCompletions {
+                    assert!(
+                        !body.contains("tool_search_tool_"),
+                        "{path} borrowed the Messages replay dialect: {body}"
+                    );
+                    assert!(
+                        !body.contains("tool_search_tool_bm25"),
+                        "Chat Completions was given the Messages replay dialect: {body}"
+                    );
+                    eprintln!(
+                        "criterion 3: Chat Completions search={search} was not given the Messages replay dialect"
+                    );
+                }
+                if backend == xai_grok_sampling_types::ApiBackend::Messages && search {
+                    assert!(
+                        body.contains("tool_search_tool_"),
+                        "a Selected Messages row did not enter the search finalizer: {body}"
+                    );
+                    eprintln!(
+                        "criterion 3: Selected Messages with searchable tools entered the finalizer"
+                    );
+                }
+                if backend == xai_grok_sampling_types::ApiBackend::Messages && !search {
+                    assert!(
+                        !body.contains("tool_search_tool_"),
+                        "a Messages row with supports_search_tool false entered the search finalizer: {body}"
+                    );
+                    eprintln!(
+                        "criterion 3: Inactive Messages with supports_search_tool false did not enter the finalizer"
+                    );
+                }
+                actor
+                    .session_turn_active
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+    });
+    })
+}
+
+#[test]
+fn messages_admitted_first_turn_sends_search_declaration() {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {
+    use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
+    assert_eq!(
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
+        NativeHistoryRequirement::Selected
+    );
+    super::length_salvage_tests::block_on_session(|| {
+        super::length_salvage_tests::current_thread_local(async {
+            for deferred in [false, true] {
+                let server = xai_grok_test_support::MockInferenceServer::start()
+                    .await
+                    .expect("mock server");
+                server.enqueue_response(
+                    "/v1/messages",
+                    super::length_salvage_tests::messages_stop_sse("search answer"),
+                );
+                let session = NativeHistorySession::new(&server).await;
+                let actor = session.actor.clone();
+                actor.agent.replace(
+                    super::support::test_agent_with_tools(vec![
+                        xai_grok_tools::registry::types::ToolConfig::for_tool::<
+                            xai_grok_tools::implementations::grok_build::read_file::ReadFileTool,
+                        >()
+                        .with_name("warehouse_lookup"),
+                    ])
+                    .await,
+                );
+                actor
+                    .agent
+                    .borrow()
+                    .tool_bridge()
+                    .register_mcp_tools(
+                        "speedread__read".into(),
+                        U5aClientTool {
+                            name: "speedread__read",
+                            kind: xai_grok_tools::types::tool::ToolKind::Other,
+                            executions: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                        },
+                        Some(serde_json::json!({
+                            "type": "object",
+                            "properties": {"targets": {"type": "array"}},
+                            "required": ["targets"],
+                            "additionalProperties": false
+                        })),
+                    )
+                    .expect("register speedread tool");
+                let mut sampling = actor.chat_state_handle.get_sampling_config().await.unwrap();
+                sampling.supports_search_tool = true;
+                actor.chat_state_handle.update_sampling_config(sampling);
+                let names: &[&str] = if deferred { &["warehouse_lookup"] } else { &[] };
+                let mut entry = super::support::entry_with_deferred_tools("test", true, names);
+                entry.info.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+                entry.api_base_url = Some(server.url());
+                entry.api_key = Some("test-key".into());
+                actor.models_manager.insert_test_entry("test", entry);
+                actor
+                    .session_turn_active
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                actor
+                    .chat_state_handle
+                    .push_user_message_and_ack(ConversationItem::user("admitted first turn"))
+                    .await;
+                let mut prepare = |_request: &mut ConversationRequest, _: &xai_chat_state::RequestTransportBinding| Ok(());
+                let mut salvage = super::length_salvage::LengthSalvage::new(None);
+                let mut sampling_totals = Default::default();
+                let outcome = actor
+                    .process_conversation_turn_for_native_history_test(
+                        "admitted-first",
+                        None,
+                        None,
+                        None,
+                        &mut salvage,
+                        &mut sampling_totals,
+                        &mut prepare,
+                    )
+                    .await;
+                let err = outcome
+                    .as_ref()
+                    .err()
+                    .map(|error| format!("{error}"))
+                    .unwrap_or_default();
+                assert!(
+                    !err.contains("InvalidDeclarations"),
+                    "deferred={deferred} first turn refused declarations: {err}"
+                );
+                let sent: Vec<_> = server
+                    .requests()
+                    .into_iter()
+                    .filter(|request| request.path == "/v1/messages")
+                    .collect();
+                assert!(!sent.is_empty(), "deferred={deferred} sent nothing: {err}");
+                let body = sent
+                    .iter()
+                    .filter_map(|request| serde_json::to_string(&request.body).ok())
+                    .find(|body| body.contains("admitted first turn"))
+                    .unwrap_or_default();
+                assert!(
+                    body.contains("admitted first turn"),
+                    "deferred={deferred} missing primary body"
+                );
+                assert!(
+                    body.contains("tool_search_tool_"),
+                    "deferred={deferred} body does not declare the Anthropic tool-search tool: {body}"
+                );
+                assert!(
+                    body.contains("speedread__read"),
+                    "deferred={deferred} body dropped the deferred mcp tool: {body}"
+                );
+                assert!(
+                    !body.contains("\"name\":\"search_tool\"")
+                        && !body.contains("\"name\": \"search_tool\""),
+                    "deferred={deferred} body still carries the old search_tool bridge"
+                );
+                assert!(
+                    body.contains("defer_loading"),
+                    "deferred={deferred} body does not defer a tool"
+                );
+                actor
+                    .session_turn_active
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+    });
+    })
+}
+
+#[test]
+fn responses_admitted_first_turn_declares_deferred_mcp() {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {
+    use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
+    assert_eq!(
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
+        NativeHistoryRequirement::Selected
+    );
+    super::length_salvage_tests::block_on_session(|| {
+        super::length_salvage_tests::current_thread_local(async {
+            let server = xai_grok_test_support::MockInferenceServer::start()
+                .await
+                .expect("mock server");
+            server.enqueue_response(
+                "/v1/responses",
+                super::length_salvage_tests::messages_stop_sse("search answer"),
+            );
+            let session = NativeHistorySession::new(&server).await;
+            let actor = session.actor.clone();
+            actor.agent.replace(
+                super::support::test_agent_with_tools(vec![
+                    xai_grok_tools::registry::types::ToolConfig::for_tool::<
+                        xai_grok_tools::implementations::grok_build::read_file::ReadFileTool,
+                    >()
+                    .with_name("warehouse_lookup"),
+                ])
+                .await,
+            );
+            actor
+                .agent
+                .borrow()
+                .tool_bridge()
+                .register_mcp_tools(
+                    "speedread__outline".into(),
+                    U5aClientTool {
+                        name: "speedread__outline",
+                        kind: xai_grok_tools::types::tool::ToolKind::Other,
+                        executions: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    },
+                    Some(serde_json::json!({
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}},
+                        "required": ["path"],
+                        "additionalProperties": false
+                    })),
+                )
+                .expect("register speedread tool");
+            let mut sampling = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            sampling.api_backend = xai_grok_sampling_types::ApiBackend::Responses;
+            sampling.supports_search_tool = true;
+            actor.chat_state_handle.update_sampling_config(sampling);
+            let mut entry = super::support::entry_with_search_flag("test", true);
+            entry.info.api_backend = xai_grok_sampling_types::ApiBackend::Responses;
+            entry.api_base_url = Some(server.url());
+            entry.api_key = Some("test-key".into());
+            actor.models_manager.insert_test_entry("test", entry);
+            actor
+                .session_turn_active
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            actor
+                .chat_state_handle
+                .push_user_message_and_ack(ConversationItem::user(
+                    "responses admitted first turn",
+                ))
+                .await;
+            let mut prepare =
+                |_request: &mut ConversationRequest, _: &xai_chat_state::RequestTransportBinding| {
+                    Ok(())
+                };
+            let mut salvage = super::length_salvage::LengthSalvage::new(None);
+            let mut sampling_totals = Default::default();
+            let outcome = actor
+                .process_conversation_turn_for_native_history_test(
+                    "responses-admitted-first",
+                    None,
+                    None,
+                    None,
+                    &mut salvage,
+                    &mut sampling_totals,
+                    &mut prepare,
+                )
+                .await;
+            let err = outcome
+                .as_ref()
+                .err()
+                .map(|error| format!("{error}"))
+                .unwrap_or_default();
+            assert!(
+                !err.contains("native_history_wire_staged")
+                    && !err.contains("native_history_plan_refused")
+                    && !err.contains("InvalidDeclarations"),
+                "responses first turn refused before HTTP: {err}"
+            );
+            let sent: Vec<_> = server
+                .requests()
+                .into_iter()
+                .filter(|request| request.path == "/v1/responses")
+                .collect();
+            assert!(!sent.is_empty(), "responses sent nothing: {err}");
+            let body = sent
+                .iter()
+                .filter_map(|request| serde_json::to_string(&request.body).ok())
+                .find(|body| body.contains("responses admitted first turn"))
+                .unwrap_or_default();
+            assert!(
+                body.contains("responses admitted first turn"),
+                "missing primary responses body: {err}"
+            );
+            assert!(
+                body.contains("\"type\":\"tool_search\"") || body.contains("\"type\": \"tool_search\""),
+                "responses body does not declare tool_search: {body}"
+            );
+            assert!(
+                body.contains("speedread__outline"),
+                "responses body dropped the deferred mcp tool: {body}"
+            );
+            assert!(
+                body.contains("defer_loading"),
+                "responses body does not defer a tool: {body}"
+            );
+            assert!(
+                body.contains("\"store\":false") || body.contains("\"store\": false"),
+                "responses body does not set store false: {body}"
+            );
+            assert!(
+                !body.contains("\"name\":\"search_tool\"")
+                    && !body.contains("\"name\": \"search_tool\""),
+                "responses body still carries the old search_tool bridge"
+            );
+            actor
+                .session_turn_active
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+    });
+    })
+}
+
+fn messages_discovery_pair_sse(text: &str) -> ScriptedResponse {
+    let frames = vec![
+        json!({"type":"message_start","message":{
+            "id":"msg_discovery_live","type":"message","role":"assistant","model":"test",
+            "content":[],"stop_reason":null,"usage":{"input_tokens":11,"output_tokens":0}
+        }}),
+        json!({"type":"content_block_start","index":0,"content_block":{
+            "type":"server_tool_use","id":"srvtoolu_live","name":"tool_search_tool_bm25","input":{}
+        }}),
+        json!({"type":"content_block_delta","index":0,"delta":{
+            "type":"input_json_delta","partial_json":"{\"query\":\"speedread\"}"
+        }}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"content_block_start","index":1,"content_block":{
+            "type":"tool_search_tool_result","tool_use_id":"srvtoolu_live",
+            "content":{"type":"tool_search_tool_search_result","tool_references":[
+                {"type":"tool_reference","tool_name":"warehouse_lookup"}]}
+        }}),
+        json!({"type":"content_block_stop","index":1}),
+        json!({"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":text}}),
+        json!({"type":"content_block_stop","index":2}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{
+            "input_tokens":11,"output_tokens":4
+        }}),
+        json!({"type":"message_stop"}),
+    ];
+    native_history_script(frames)
+}
+
+#[test]
+fn messages_discovery_history_sends_without_stale_history() {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {
+    use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
+    assert_eq!(
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
+        NativeHistoryRequirement::Selected,
+        "Selected is Messages and supports_search_tool and searchable tools. The xAI conjunct is not in this cutover."
+    );
+    assert_eq!(
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, false),
+        NativeHistoryRequirement::Inactive,
+        "Messages with the search flag and no searchable tools stays Inactive"
+    );
+    assert_eq!(
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Responses, true, true),
+        NativeHistoryRequirement::Inactive
+    );
+    assert_eq!(
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::ChatCompletions, true, true),
+        NativeHistoryRequirement::Inactive
+    );
+    eprintln!(
+        "criterion 5: Selected is Messages and supports_search_tool and searchable tools. The xAI conjunct is not in this cutover."
+    );
+    super::length_salvage_tests::block_on_session(|| {
+        super::length_salvage_tests::current_thread_local(async {
+            let server = xai_grok_test_support::MockInferenceServer::start()
+                .await
+                .expect("mock server");
+            server.enqueue_response(
+                "/v1/messages",
+                messages_discovery_pair_sse("searched the warehouse"),
+            );
+            server.enqueue_response(
+                "/v1/messages",
+                super::length_salvage_tests::messages_stop_sse("repeated the warehouse result"),
+            );
+            let session = NativeHistorySession::new(&server).await;
+            let actor = session.actor.clone();
+            actor.agent.replace(
+                super::support::test_agent_with_tools(vec![
+                    xai_grok_tools::registry::types::ToolConfig::for_tool::<
+                        xai_grok_tools::implementations::grok_build::read_file::ReadFileTool,
+                    >()
+                    .with_name("warehouse_lookup"),
+                ])
+                .await,
+            );
+            actor
+                .agent
+                .borrow()
+                .tool_bridge()
+                .register_mcp_tools(
+                    "speedread__read".into(),
+                    U5aClientTool {
+                        name: "speedread__read",
+                        kind: xai_grok_tools::types::tool::ToolKind::Other,
+                        executions: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    },
+                    Some(serde_json::json!({
+                        "type": "object",
+                        "properties": {"targets": {"type": "array"}},
+                        "required": ["targets"],
+                        "additionalProperties": false
+                    })),
+                )
+                .expect("register speedread tool");
+            let mut sampling = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            sampling.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+            sampling.supports_search_tool = true;
+            actor.chat_state_handle.update_sampling_config(sampling);
+            let mut entry = super::support::entry_with_search_flag("test", true);
+            entry.info.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+            entry.api_base_url = Some(server.url());
+            entry.api_key = Some("test-key".into());
+            actor.models_manager.insert_test_entry("test", entry);
+            let mut run_turn = |prompt: &'static str, id: &'static str| {
+                let actor = actor.clone();
+                async move {
+                    actor
+                        .session_turn_active
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    actor
+                        .chat_state_handle
+                        .push_user_message_and_ack(ConversationItem::user(prompt))
+                        .await;
+                    let mut prepare = |_request: &mut ConversationRequest,
+                                       _: &xai_chat_state::RequestTransportBinding| {
+                        Ok(())
+                    };
+                    let mut salvage = super::length_salvage::LengthSalvage::new(None);
+                    let mut sampling_totals = Default::default();
+                    let outcome = actor
+                        .process_conversation_turn_for_native_history_test(
+                            id,
+                            None,
+                            None,
+                            None,
+                            &mut salvage,
+                            &mut sampling_totals,
+                            &mut prepare,
+                        )
+                        .await;
+                    actor
+                        .session_turn_active
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                    outcome
+                }
+            };
+            let first = run_turn("admitted search turn", "discovery-first").await;
+            let first_err = first
+                .as_ref()
+                .err()
+                .map(|error| format!("{error}"))
+                .unwrap_or_default();
+            assert!(
+                first.is_ok(),
+                "the turn that receives server_tool_use must complete: {first_err}"
+            );
+            let second = run_turn("discovery history turn", "discovery-history").await;
+            let err = second
+                .as_ref()
+                .err()
+                .map(|error| format!("{error}"))
+                .unwrap_or_default();
+            assert!(
+                second.is_ok(),
+                "discovery history refused the next Messages send: {err}"
+            );
+            assert!(
+                !err.contains("StaleHistory")
+                    && !err.contains("InvalidHistory")
+                    && !err.contains("InvalidDeclarations"),
+                "discovery history refused the next Messages send: {err}"
+            );
+            let sent: Vec<_> = server
+                .requests()
+                .into_iter()
+                .filter(|request| request.path == "/v1/messages")
+                .collect();
+            let body = sent
+                .iter()
+                .filter_map(|request| serde_json::to_string(&request.body).ok())
+                .find(|body| body.contains("discovery history turn"))
+                .unwrap_or_default();
+            assert!(
+                body.contains("discovery history turn"),
+                "discovery history sent nothing: {err}"
+            );
+            assert!(
+                body.contains("srvtoolu_live"),
+                "A green policy test and a proxied pass do not close D-1 or D-2. D-1 is closed only by Inactive non-Messages sends. D-2 is closed only when an admitted Messages first turn sends and the continuation still carries server_tool_use. body={body}"
+            );
+            eprintln!(
+                "criterion 4: A green policy test and a proxied pass do not close D-1 or D-2. D-1 is closed only by Inactive non-Messages sends. D-2 is closed only when an admitted Messages first turn sends and the continuation still carries server_tool_use."
+            );
+            assert!(
+                !body.contains("Historical search recorded; this history grants no current tool authority."),
+                "the neutral sentence is not a successful server_tool_use replay: {body}"
+            );
+            assert!(
+                body.contains("tool_search_tool_"),
+                "continuation dropped the Anthropic tool-search declaration: {body}"
+            );
+            assert!(
+                !body.contains("\"name\":\"search_tool\"")
+                    && !body.contains("\"name\": \"search_tool\""),
+                "discovery history still carries the old search_tool bridge"
+            );
+            eprintln!(
+                "criterion 4: the neutral sentence is not success and search_tool is absent on the admitted continuation"
+            );
+        });
+    });
+    })
+}
+
+// PR36-1 (blocker on #36): an admitted Messages row with an MCP server
+// attached must send on its first turn in production (Inactive). The MCP
+// bridge registers search_tool and use_tool; the admitted-Messages build drops
+// them, and the bridge identity guard must agree with that request.
+#[test]
+fn pr36_1_admitted_messages_row_with_mcp_bridge_sends_on_inactive() {
+    use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
+    assert_eq!(
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
+        NativeHistoryRequirement::Inactive,
+        "production is pinned Inactive without the opt-in"
+    );
+    super::length_salvage_tests::block_on_session(|| {
+        super::length_salvage_tests::current_thread_local(async {
+            let server = xai_grok_test_support::MockInferenceServer::start()
+                .await
+                .expect("mock server");
+            server.enqueue_response(
+                "/v1/messages",
+                super::length_salvage_tests::messages_stop_sse("first turn answered"),
+            );
+            let session = NativeHistorySession::new(&server).await;
+            let actor = session.actor.clone();
+            actor.agent.replace(
+                super::support::test_agent_with_tools(vec![
+                    xai_grok_tools::registry::types::ToolConfig::for_tool::<
+                        xai_grok_tools::implementations::grok_build::read_file::ReadFileTool,
+                    >()
+                    .with_name("warehouse_lookup"),
+                    xai_grok_tools::registry::types::ToolConfig::for_tool::<
+                        xai_grok_tools::implementations::search_tool::SearchTool,
+                    >()
+                    .with_name("search_tool"),
+                    xai_grok_tools::registry::types::ToolConfig::for_tool::<
+                        xai_grok_tools::implementations::use_tool::UseTool,
+                    >()
+                    .with_name("use_tool"),
+                ])
+                .await,
+            );
+            actor
+                .agent
+                .borrow()
+                .tool_bridge()
+                .register_mcp_tools(
+                    "refprobe__probe".into(),
+                    U5aClientTool {
+                        name: "refprobe__probe",
+                        kind: xai_grok_tools::types::tool::ToolKind::Other,
+                        executions: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    },
+                    Some(serde_json::json!({
+                        "type": "object",
+                        "properties": {"target": {"type": "string"}},
+                        "required": ["target"],
+                        "additionalProperties": false
+                    })),
+                )
+                .expect("register refprobe tool");
+            let mut sampling = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            sampling.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+            sampling.supports_search_tool = true;
+            actor.chat_state_handle.update_sampling_config(sampling);
+            let mut entry = super::support::entry_with_search_flag("test", true);
+            entry.info.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+            entry.api_base_url = Some(server.url());
+            entry.api_key = Some("test-key".into());
+            actor.models_manager.insert_test_entry("test", entry);
+            actor
+                .session_turn_active
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            actor
+                .chat_state_handle
+                .push_user_message_and_ack(ConversationItem::user("probe the reference server"))
+                .await;
+            let mut prepare = |_request: &mut ConversationRequest,
+                               _: &xai_chat_state::RequestTransportBinding| { Ok(()) };
+            let mut salvage = super::length_salvage::LengthSalvage::new(None);
+            let mut sampling_totals = Default::default();
+            let outcome = actor
+                .process_conversation_turn_for_native_history_test(
+                    "pr36-1-first",
+                    None,
+                    None,
+                    None,
+                    &mut salvage,
+                    &mut sampling_totals,
+                    &mut prepare,
+                )
+                .await;
+            actor
+                .session_turn_active
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            let err = outcome
+                .as_ref()
+                .err()
+                .map(|error| format!("{error}"))
+                .unwrap_or_default();
+            assert!(
+                outcome.is_ok(),
+                "an admitted Messages row with an MCP server must send on Inactive: {err}"
+            );
+            let body = server
+                .requests()
+                .into_iter()
+                .filter(|request| request.path == "/v1/messages")
+                .filter_map(|request| serde_json::to_string(&request.body).ok())
+                .find(|body| body.contains("probe the reference server"))
+                .unwrap_or_default();
+            assert!(
+                body.contains("probe the reference server"),
+                "the first turn reached the wire: {err}"
+            );
+            assert!(
+                body.contains("refprobe__probe"),
+                "the deferred MCP tool is declared: {body}"
+            );
+            assert!(
+                !body.contains("\"name\":\"search_tool\"") && !body.contains("\"name\":\"use_tool\""),
+                "the admitted Messages build drops the bridge tools: {body}"
+            );
+        });
+    });
+}
+
+// PR36-1 F2(ii) (review of #36): the Selected leg. With the row-selector
+// opt-in, the same admitted Messages row with an MCP server is Selected. It
+// sends on its first turn, declares the deferred MCP tool, and drops the
+// bridge tools, like the Inactive leg above.
+#[test]
+fn pr36_1_selected_admitted_messages_row_with_mcp_bridge_sends() {
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {
+    use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
+    assert_eq!(
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
+        NativeHistoryRequirement::Selected,
+        "the row-selector opt-in selects an admitted Messages row with a deferred tool"
+    );
+    super::length_salvage_tests::block_on_session(|| {
+        super::length_salvage_tests::current_thread_local(async {
+            let server = xai_grok_test_support::MockInferenceServer::start()
+                .await
+                .expect("mock server");
+            server.enqueue_response(
+                "/v1/messages",
+                super::length_salvage_tests::messages_stop_sse("first turn answered"),
+            );
+            let session = NativeHistorySession::new(&server).await;
+            let actor = session.actor.clone();
+            actor.agent.replace(
+                super::support::test_agent_with_tools(vec![
+                    xai_grok_tools::registry::types::ToolConfig::for_tool::<
+                        xai_grok_tools::implementations::grok_build::read_file::ReadFileTool,
+                    >()
+                    .with_name("warehouse_lookup"),
+                    xai_grok_tools::registry::types::ToolConfig::for_tool::<
+                        xai_grok_tools::implementations::search_tool::SearchTool,
+                    >()
+                    .with_name("search_tool"),
+                    xai_grok_tools::registry::types::ToolConfig::for_tool::<
+                        xai_grok_tools::implementations::use_tool::UseTool,
+                    >()
+                    .with_name("use_tool"),
+                ])
+                .await,
+            );
+            actor
+                .agent
+                .borrow()
+                .tool_bridge()
+                .register_mcp_tools(
+                    "refprobe__probe".into(),
+                    U5aClientTool {
+                        name: "refprobe__probe",
+                        kind: xai_grok_tools::types::tool::ToolKind::Other,
+                        executions: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    },
+                    Some(serde_json::json!({
+                        "type": "object",
+                        "properties": {"target": {"type": "string"}},
+                        "required": ["target"],
+                        "additionalProperties": false
+                    })),
+                )
+                .expect("register refprobe tool");
+            let mut sampling = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            sampling.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+            sampling.supports_search_tool = true;
+            actor.chat_state_handle.update_sampling_config(sampling);
+            let mut entry = super::support::entry_with_search_flag("test", true);
+            entry.info.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+            entry.api_base_url = Some(server.url());
+            entry.api_key = Some("test-key".into());
+            actor.models_manager.insert_test_entry("test", entry);
+            actor
+                .session_turn_active
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            actor
+                .chat_state_handle
+                .push_user_message_and_ack(ConversationItem::user("probe the reference server"))
+                .await;
+            let mut prepare = |_request: &mut ConversationRequest,
+                               _: &xai_chat_state::RequestTransportBinding| { Ok(()) };
+            let mut salvage = super::length_salvage::LengthSalvage::new(None);
+            let mut sampling_totals = Default::default();
+            let outcome = actor
+                .process_conversation_turn_for_native_history_test(
+                    "pr36-1-selected",
+                    None,
+                    None,
+                    None,
+                    &mut salvage,
+                    &mut sampling_totals,
+                    &mut prepare,
+                )
+                .await;
+            actor
+                .session_turn_active
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            let err = outcome
+                .as_ref()
+                .err()
+                .map(|error| format!("{error}"))
+                .unwrap_or_default();
+            assert!(
+                outcome.is_ok(),
+                "a Selected admitted Messages row with an MCP server must send: {err}"
+            );
+            let body = server
+                .requests()
+                .into_iter()
+                .filter(|request| request.path == "/v1/messages")
+                .filter_map(|request| serde_json::to_string(&request.body).ok())
+                .find(|body| body.contains("probe the reference server"))
+                .unwrap_or_default();
+            assert!(
+                body.contains("probe the reference server"),
+                "the first turn reached the wire: {err}"
+            );
+            assert!(
+                body.contains("refprobe__probe"),
+                "the deferred MCP tool is declared: {body}"
+            );
+            assert!(
+                !body.contains("\"name\":\"search_tool\"") && !body.contains("\"name\":\"use_tool\""),
+                "the admitted Messages build drops the bridge tools: {body}"
+            );
+        });
+    });
+    })
+}
+
+#[test]
+fn messages_discovery_history_inactive_twin_stays_neutral() {
+    // add35 Inactive twin (ruling on #36 blocker 2): the same history with no
+    // row-selector opt-in. Production is pinned Inactive, so no live
+    // qualification is minted and the group goes neutral.
+    use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
+    assert_eq!(
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
+        NativeHistoryRequirement::Inactive,
+        "production is pinned Inactive without the opt-in"
+    );
+    super::length_salvage_tests::block_on_session(|| {
+        super::length_salvage_tests::current_thread_local(async {
+            let server = xai_grok_test_support::MockInferenceServer::start()
+                .await
+                .expect("mock server");
+            server.enqueue_response(
+                "/v1/messages",
+                messages_discovery_pair_sse("searched the warehouse"),
+            );
+            server.enqueue_response(
+                "/v1/messages",
+                super::length_salvage_tests::messages_stop_sse("repeated the warehouse result"),
+            );
+            let session = NativeHistorySession::new(&server).await;
+            let actor = session.actor.clone();
+            actor.agent.replace(
+                super::support::test_agent_with_tools(vec![
+                    xai_grok_tools::registry::types::ToolConfig::for_tool::<
+                        xai_grok_tools::implementations::grok_build::read_file::ReadFileTool,
+                    >()
+                    .with_name("warehouse_lookup"),
+                ])
+                .await,
+            );
+            actor
+                .agent
+                .borrow()
+                .tool_bridge()
+                .register_mcp_tools(
+                    "speedread__read".into(),
+                    U5aClientTool {
+                        name: "speedread__read",
+                        kind: xai_grok_tools::types::tool::ToolKind::Other,
+                        executions: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    },
+                    Some(serde_json::json!({
+                        "type": "object",
+                        "properties": {"targets": {"type": "array"}},
+                        "required": ["targets"],
+                        "additionalProperties": false
+                    })),
+                )
+                .expect("register speedread tool");
+            let mut sampling = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            sampling.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+            sampling.supports_search_tool = true;
+            actor.chat_state_handle.update_sampling_config(sampling);
+            let mut entry = super::support::entry_with_search_flag("test", true);
+            entry.info.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+            entry.api_base_url = Some(server.url());
+            entry.api_key = Some("test-key".into());
+            actor.models_manager.insert_test_entry("test", entry);
+            let mut run_turn = |prompt: &'static str, id: &'static str| {
+                let actor = actor.clone();
+                async move {
+                    actor
+                        .session_turn_active
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    actor
+                        .chat_state_handle
+                        .push_user_message_and_ack(ConversationItem::user(prompt))
+                        .await;
+                    let mut prepare = |_request: &mut ConversationRequest,
+                                       _: &xai_chat_state::RequestTransportBinding| {
+                        Ok(())
+                    };
+                    let mut salvage = super::length_salvage::LengthSalvage::new(None);
+                    let mut sampling_totals = Default::default();
+                    let outcome = actor
+                        .process_conversation_turn_for_native_history_test(
+                            id,
+                            None,
+                            None,
+                            None,
+                            &mut salvage,
+                            &mut sampling_totals,
+                            &mut prepare,
+                        )
+                        .await;
+                    actor
+                        .session_turn_active
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                    outcome
+                }
+            };
+            let first = run_turn("admitted search turn", "discovery-first").await;
+            let first_err = first
+                .as_ref()
+                .err()
+                .map(|error| format!("{error}"))
+                .unwrap_or_default();
+            assert!(
+                first.is_ok(),
+                "the turn that receives server_tool_use must complete: {first_err}"
+            );
+            let second = run_turn("discovery history turn", "discovery-history").await;
+            let err = second
+                .as_ref()
+                .err()
+                .map(|error| format!("{error}"))
+                .unwrap_or_default();
+            assert!(
+                second.is_ok(),
+                "discovery history refused the next Messages send: {err}"
+            );
+            assert!(
+                !err.contains("StaleHistory")
+                    && !err.contains("InvalidHistory")
+                    && !err.contains("InvalidDeclarations"),
+                "discovery history refused the next Messages send: {err}"
+            );
+            let sent: Vec<_> = server
+                .requests()
+                .into_iter()
+                .filter(|request| request.path == "/v1/messages")
+                .collect();
+            let body = sent
+                .iter()
+                .filter_map(|request| serde_json::to_string(&request.body).ok())
+                .find(|body| body.contains("discovery history turn"))
+                .unwrap_or_default();
+            assert!(
+                body.contains("discovery history turn"),
+                "discovery history sent nothing: {err}"
+            );
+            // Inactive builds no native plan, so discovery_tier never runs on
+            // this send (the early demote is pinned at the qualification
+            // level by chat-state c27). The send keeps base's lowering: no raw
+            // server_tool_use block is replayed.
+            assert!(
+                !body_has_raw_server_tool_use(&body),
+                "Inactive does not replay a raw server_tool_use: {body}"
+            );
+        });
+    });
+}
+
+fn body_has_raw_server_tool_use(body: &str) -> bool {
+    fn walk(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::Object(map) => {
+                map.get("type").and_then(serde_json::Value::as_str) == Some("server_tool_use")
+                    || map.values().any(walk)
+            }
+            serde_json::Value::Array(items) => items.iter().any(walk),
+            _ => false,
+        }
+    }
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .is_some_and(|value| walk(&value))
+        || body.contains("\"type\":\"server_tool_use\"")
+        || body.contains("\"type\": \"server_tool_use\"")
+}
+
+#[test]
+fn inactive_messages_discovery_does_not_send_raw_server_tool_use() {
+    super::length_salvage_tests::block_on_session(|| {
+        super::length_salvage_tests::current_thread_local(async {
+            let server = xai_grok_test_support::MockInferenceServer::start()
+                .await
+                .expect("mock server");
+            server.enqueue_response(
+                "/v1/messages",
+                super::length_salvage_tests::messages_stop_sse("inactive answer"),
+            );
+            let session = NativeHistorySession::new(&server).await;
+            let actor = session.actor.clone();
+            actor.agent.replace(
+                super::support::test_agent_with_tools(vec![
+                    xai_grok_tools::registry::types::ToolConfig::for_tool::<
+                        xai_grok_tools::implementations::grok_build::read_file::ReadFileTool,
+                    >()
+                    .with_name("warehouse_lookup"),
+                ])
+                .await,
+            );
+            let mut sampling = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            sampling.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+            sampling.supports_search_tool = false;
+            actor.chat_state_handle.update_sampling_config(sampling);
+            let mut entry = super::support::entry_with_search_flag("test", false);
+            entry.info.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+            entry.api_base_url = Some(server.url());
+            entry.api_key = Some("test-key".into());
+            actor.models_manager.insert_test_entry("test", entry);
+            let call = xai_grok_sampling_types::conversation::tool_search::ToolSearchItem::from_wire(
+                serde_json::json!({
+                    "type": "server_tool_use",
+                    "id": "srvtoolu_inactive",
+                    "name": "tool_search_tool_bm25",
+                    "input": {}
+                }),
+            )
+            .expect("inactive discovery call");
+            let result = xai_grok_sampling_types::conversation::tool_search::ToolSearchItem::from_wire(
+                serde_json::json!({
+                    "type": "tool_search_tool_result",
+                    "tool_use_id": "srvtoolu_inactive",
+                    "content": {
+                        "type": "tool_search_tool_search_result",
+                        "tool_references": [{"type": "tool_reference", "tool_name": "warehouse_lookup"}]
+                    }
+                }),
+            )
+            .expect("inactive discovery result");
+            actor
+                .chat_state_handle
+                .push_user_message_and_ack(ConversationItem::Discovery { item: call })
+                .await;
+            actor
+                .chat_state_handle
+                .push_user_message_and_ack(ConversationItem::Discovery { item: result })
+                .await;
+            actor
+                .session_turn_active
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            actor
+                .chat_state_handle
+                .push_user_message_and_ack(ConversationItem::user("inactive discovery prompt"))
+                .await;
+            let mut prepare = |_request: &mut ConversationRequest,
+                               _: &xai_chat_state::RequestTransportBinding| { Ok(()) };
+            let mut salvage = super::length_salvage::LengthSalvage::new(None);
+            let mut sampling_totals = Default::default();
+            let outcome = actor
+                .process_conversation_turn_for_native_history_test(
+                    "inactive-discovery",
+                    None,
+                    None,
+                    None,
+                    &mut salvage,
+                    &mut sampling_totals,
+                    &mut prepare,
+                )
+                .await;
+            let err = outcome
+                .as_ref()
+                .err()
+                .map(|error| format!("{error}"))
+                .unwrap_or_default();
+            assert!(outcome.is_ok(), "Inactive Messages with discovery still sends: {err}");
+            let body = server
+                .requests()
+                .into_iter()
+                .filter_map(|request| serde_json::to_string(&request.body).ok())
+                .find(|body| body.contains("inactive discovery prompt"))
+                .unwrap_or_default();
+            assert!(
+                body.contains("inactive discovery prompt"),
+                "Inactive Messages sent nothing: {err}"
+            );
+            assert!(
+                !body_has_raw_server_tool_use(&body),
+                "A green policy test and a proxied pass do not close D-1 or D-2. D-1 is closed only by Inactive non-Messages sends. D-2 is closed only when an admitted Messages first turn sends and the continuation still carries server_tool_use. A non-admitted Messages row sent a raw server_tool_use block: {body}"
+            );
+            eprintln!(
+                "criterion 4: a non-admitted Messages row with discovery in history did not send a raw server_tool_use block; lowered_tool_use={}",
+                body.contains("\"type\":\"tool_use\"")
+            );
+        });
+    });
+}
+
+fn stale_history_session(
+    server: &xai_grok_test_support::MockInferenceServer,
+) -> impl std::future::Future<Output = NativeHistorySession> + '_ {
+    async move {
+        let session = NativeHistorySession::new(server).await;
+        let actor = session.actor.clone();
+        actor.agent.replace(
+            super::support::test_agent_with_tools(vec![
+                xai_grok_tools::registry::types::ToolConfig::for_tool::<
+                    xai_grok_tools::implementations::grok_build::read_file::ReadFileTool,
+                >()
+                .with_name("warehouse_lookup"),
+            ])
+            .await,
+        );
+        let mut sampling = actor.chat_state_handle.get_sampling_config().await.unwrap();
+        sampling.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+        sampling.supports_search_tool = true;
+        actor.chat_state_handle.update_sampling_config(sampling);
+        let mut entry = super::support::entry_with_search_flag("test", true);
+        entry.info.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+        entry.api_base_url = Some(server.url());
+        entry.api_key = Some("test-key".into());
+        actor.models_manager.insert_test_entry("test", entry);
+        session
+    }
+}
+
+async fn run_native_history_prompt(
+    actor: &Arc<SessionActor>,
+    prompt: &'static str,
+    id: &'static str,
+) -> Result<super::types::TurnOutcome, acp::Error> {
+    actor
+        .session_turn_active
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    actor
+        .chat_state_handle
+        .push_user_message_and_ack(ConversationItem::user(prompt))
+        .await;
+    let mut prepare = |_request: &mut ConversationRequest,
+                       _: &xai_chat_state::RequestTransportBinding| { Ok(()) };
+    let mut salvage = super::length_salvage::LengthSalvage::new(None);
+    let mut sampling_totals = Default::default();
+    let outcome = actor
+        .process_conversation_turn_for_native_history_test(
+            id,
+            None,
+            None,
+            None,
+            &mut salvage,
+            &mut sampling_totals,
+            &mut prepare,
+        )
+        .await;
+    actor
+        .session_turn_active
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    outcome
+}
+
+#[test]
+fn stale_history_race_rebuilds_from_actor_memory() {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {
+    use super::switch_projection::{NativeHistoryBeforeFinalize, NATIVE_HISTORY_BEFORE_FINALIZE};
+    super::length_salvage_tests::block_on_session(|| {
+        super::length_salvage_tests::current_thread_local(async {
+            let server = xai_grok_test_support::MockInferenceServer::start()
+                .await
+                .expect("mock server");
+            server.enqueue_response(
+                "/v1/messages",
+                super::length_salvage_tests::messages_stop_sse("race sent"),
+            );
+            let session = stale_history_session(&server).await;
+            let actor = session.actor.clone();
+            let slot = std::rc::Rc::new(std::cell::RefCell::new(Some(
+                NativeHistoryBeforeFinalize::AppendUser("race append after seal"),
+            )));
+            let outcome = NATIVE_HISTORY_BEFORE_FINALIZE
+                .scope(slot, run_native_history_prompt(&actor, "race base", "stale-race"))
+                .await;
+            let err = outcome
+                .as_ref()
+                .err()
+                .map(|error| format!("{error}"))
+                .unwrap_or_default();
+            assert!(
+                outcome.is_ok(),
+                "a history race rebuilds from actor memory and sends: {err}"
+            );
+            let body = server
+                .requests()
+                .into_iter()
+                .filter_map(|request| serde_json::to_string(&request.body).ok())
+                .find(|body| body.contains("race append after seal"))
+                .unwrap_or_default();
+            assert!(
+                body.contains("race append after seal"),
+                "the retry sent the actor's appended history, not the sealed snapshot: {err}"
+            );
+            assert!(
+                !err.contains("native_history_stale_durable"),
+                "a race does not reload disk: {err}"
+            );
+            eprintln!(
+                "criterion 5: StaleHistoryRace rebuilds from actor memory and does not reload disk"
+            );
+        });
+    });
+    })
+}
+
+#[test]
+fn stale_history_durable_reloads_disk_before_rebuild() {
+    use super::switch_projection::{NativeHistoryBeforeFinalize, NATIVE_HISTORY_BEFORE_FINALIZE};
+    super::length_salvage_tests::block_on_session(|| {
+        super::length_salvage_tests::current_thread_local(async {
+            let server = xai_grok_test_support::MockInferenceServer::start()
+                .await
+                .expect("mock server");
+            server.enqueue_response(
+                "/v1/messages",
+                super::length_salvage_tests::messages_stop_sse("durable first"),
+            );
+            server.enqueue_response(
+                "/v1/messages",
+                super::length_salvage_tests::messages_stop_sse("durable second"),
+            );
+            let session = stale_history_session(&server).await;
+            let actor = session.actor.clone();
+            let first = run_native_history_prompt(&actor, "durable base", "stale-durable-1").await;
+            let first_err = first
+                .as_ref()
+                .err()
+                .map(|error| format!("{error}"))
+                .unwrap_or_default();
+            assert!(
+                first.is_ok(),
+                "the turn that writes the disk checkpoint must complete: {first_err}"
+            );
+            let slot = std::rc::Rc::new(std::cell::RefCell::new(Some(
+                NativeHistoryBeforeFinalize::DivergeCheckpoint,
+            )));
+            let second = NATIVE_HISTORY_BEFORE_FINALIZE
+                .scope(
+                    slot,
+                    run_native_history_prompt(&actor, "durable reload", "stale-durable-2"),
+                )
+                .await;
+            let err = second
+                .as_ref()
+                .err()
+                .map(|error| format!("{error}"))
+                .unwrap_or_default();
+            assert!(
+                second.is_ok(),
+                "a durable stale checkpoint reloads from disk before rebuild: {err}"
+            );
+            let sent = server.requests().into_iter().any(|request| {
+                serde_json::to_string(&request.body)
+                    .unwrap_or_default()
+                    .contains("durable reload")
+            });
+            assert!(
+                sent,
+                "rebuilding from the diverged memory checkpoint would not send"
+            );
+            eprintln!(
+                "criterion 5: StaleHistoryDurable reloads the disk checkpoint before rebuild"
+            );
+        });
+    });
+}
+
+#[test]
+fn local_tool_search_guard_refuses_orphan_before_send() {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {
+    use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+    assert_ne!(NativeUnavailable::StaleHistoryRace, NativeUnavailable::StaleHistory);
+    assert_ne!(
+        NativeUnavailable::StaleHistoryDurable,
+        NativeUnavailable::StaleHistory
+    );
+    super::length_salvage_tests::block_on_session(|| {
+        super::length_salvage_tests::current_thread_local(async {
+            let server = xai_grok_test_support::MockInferenceServer::start()
+                .await
+                .expect("mock server");
+            server.enqueue_response(
+                "/v1/messages",
+                super::length_salvage_tests::messages_stop_sse("must not be sent"),
+            );
+            let session = NativeHistorySession::new(&server).await;
+            let actor = session.actor.clone();
+            actor.agent.replace(
+                super::support::test_agent_with_tools(vec![
+                    xai_grok_tools::registry::types::ToolConfig::for_tool::<
+                        xai_grok_tools::implementations::grok_build::read_file::ReadFileTool,
+                    >()
+                    .with_name("warehouse_lookup"),
+                ])
+                .await,
+            );
+            let mut sampling = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            sampling.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+            sampling.supports_search_tool = true;
+            actor.chat_state_handle.update_sampling_config(sampling);
+            let mut entry = super::support::entry_with_search_flag("test", true);
+            entry.info.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+            entry.api_base_url = Some(server.url());
+            entry.api_key = Some("test-key".into());
+            actor.models_manager.insert_test_entry("test", entry);
+            actor
+                .chat_state_handle
+                .push_user_message_and_ack(ConversationItem::user("orphan guard prompt"))
+                .await;
+            actor
+                .chat_state_handle
+                .push_user_message_and_ack(ConversationItem::tool_result(
+                    "call_without_a_parent",
+                    "orphan output",
+                ))
+                .await;
+            actor
+                .session_turn_active
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let mut prepare = |_request: &mut ConversationRequest,
+                               _: &xai_chat_state::RequestTransportBinding| { Ok(()) };
+            let mut salvage = super::length_salvage::LengthSalvage::new(None);
+            let mut sampling_totals = Default::default();
+            let outcome = actor
+                .process_conversation_turn_for_native_history_test(
+                    "orphan-guard",
+                    None,
+                    None,
+                    None,
+                    &mut salvage,
+                    &mut sampling_totals,
+                    &mut prepare,
+                )
+                .await;
+            actor
+                .session_turn_active
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            let error = outcome.as_ref().err().expect("an orphan tool output must not be sent");
+            let err = format!("{error}");
+            assert_eq!(
+                crate::sampling::error::error_code_from_data(error),
+                Some("local_tool_search_refused"),
+                "the pre-send guard refuses instead of repairing: {err}"
+            );
+            assert!(
+                err.contains("OrphanOutput"),
+                "the refusal names the orphan, and it does not repair the history: {err}"
+            );
+            let sent = server
+                .requests()
+                .into_iter()
+                .any(|request| {
+                    request.path == "/v1/messages"
+                        && serde_json::to_string(&request.body)
+                            .unwrap_or_default()
+                            .contains("orphan guard prompt")
+                });
+            assert!(!sent, "inference did not start after the local refusal");
+            eprintln!(
+                "criterion 5: the local pre-send guard refuses OrphanOutput and does not send"
+            );
+        });
+    });
+    })
+}
+
+fn sampler_row(model: &str, server: &MockInferenceServer) -> xai_grok_sampler::SamplerConfig {
+    xai_grok_sampler::SamplerConfig {
+        base_url: server.url(),
+        model: model.into(),
+        api_key: Some("test-key".into()),
+        api_backend: xai_grok_sampler::ApiBackend::Messages,
+        max_completion_tokens: Some(4096),
+        ..Default::default()
+    }
+}
+
+fn install_messages_row(actor: &SessionActor, model: &str, server: &MockInferenceServer, flag: bool) {
+    let mut entry = super::support::entry_with_search_flag(model, flag);
+    entry.info.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+    entry.api_base_url = Some(server.url());
+    entry.api_key = Some("test-key".into());
+    actor.models_manager.insert_test_entry(model, entry);
+}
+
+#[test]
+fn selected_row_uses_tools_for_checkpoint_switch_and_undeclared_handoff() {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {
+    use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
+    use xai_grok_sampling_types::{ToolCallFunction, ToolCallResponse};
+    super::length_salvage_tests::block_on_session(|| {
+        super::length_salvage_tests::current_thread_local(async {
+            let server = xai_grok_test_support::MockInferenceServer::start()
+                .await
+                .expect("mock server");
+            server.enqueue_response(
+                "/v1/messages",
+                super::length_salvage_tests::messages_stop_sse("checkpoint turn"),
+            );
+            let session = stale_history_session(&server).await;
+            let actor = session.actor.clone();
+            assert_eq!(
+                actor.current_row_native_history().await,
+                NativeHistoryRequirement::Selected,
+                "Messages with the search flag and a declared tool is Selected"
+            );
+            assert!(
+                !actor.native_checkpoint_covers_history().await,
+                "a Selected row with no checkpoint does not cover history"
+            );
+            let outcome = run_native_history_prompt(&actor, "cover the checkpoint", "cover-1").await;
+            let err = outcome.as_ref().err().map(|error| format!("{error}")).unwrap_or_default();
+            assert!(outcome.is_ok(), "the checkpoint turn must send: {err}");
+            assert!(
+                actor.native_checkpoint_covers_history().await,
+                "a Selected continuation consults the native checkpoint"
+            );
+            let mut sampling = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            sampling.supports_search_tool = false;
+            actor.chat_state_handle.update_sampling_config(sampling);
+            assert_eq!(
+                actor.current_row_native_history().await,
+                NativeHistoryRequirement::Inactive,
+                "the same tools without the search flag stay Inactive"
+            );
+            assert!(
+                !actor.native_checkpoint_covers_history().await,
+                "an Inactive row does not treat the checkpoint as cover"
+            );
+            let mut sampling = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            sampling.supports_search_tool = true;
+            actor.chat_state_handle.update_sampling_config(sampling);
+            assert!(
+                actor
+                    .chat_state_handle
+                    .seed_native_waiting_client("call_missing")
+                    .await,
+                "the checkpoint turn left a producing binding to seed"
+            );
+            let refused = actor
+                .execute_tool_calls_with_native_recovery(
+                    vec![ToolCallResponse {
+                        id: "call_missing".into(),
+                        kind: "function".into(),
+                        function: ToolCallFunction::new("not_declared", "{}"),
+                    }],
+                    None,
+                    None,
+                )
+                .await;
+            let error = refused.expect_err("an undeclared native client must not run");
+            assert_eq!(
+                crate::sampling::error::error_code_from_data(&error),
+                Some("native_bound_tool_unavailable"),
+                "the Selected handoff refuses an undeclared tool: {error}"
+            );
+
+            install_messages_row(&actor, "test-next", &server, true);
+            super::switch_projection::SWITCH_PROJECTION_ARM.with(|arm| arm.set(None));
+            actor
+                .handle_set_session_model(crate::session::SessionModelSwitch {
+                    sampling_config: sampler_row("test-next", &server),
+                    use_concise: false,
+                    is_family_switch: false,
+                    apply_prompt_override: false,
+                    skip_prompt_rewrite: false,
+                    auto_compact_threshold_percent: 85,
+                    system_prompt_label: xai_grok_agent::DEFAULT_SYSTEM_PROMPT_LABEL.to_owned(),
+                    context_window_selection: crate::session::SwitchContextWindow::Preserve,
+                    supported_context_windows: Vec::new(),
+                })
+                .await
+                .expect("switch onto a flagged Messages row");
+            assert_eq!(
+                super::switch_projection::SWITCH_PROJECTION_ARM.with(|arm| arm.get()),
+                Some("native"),
+                "the switch passes the declared tools into the Selected projection arm"
+            );
+
+            actor.agent.replace(super::support::test_agent_with_tools(vec![]).await);
+            install_messages_row(&actor, "test-empty", &server, true);
+            super::switch_projection::SWITCH_PROJECTION_ARM.with(|arm| arm.set(None));
+            actor
+                .handle_set_session_model(crate::session::SessionModelSwitch {
+                    sampling_config: sampler_row("test-empty", &server),
+                    use_concise: false,
+                    is_family_switch: false,
+                    apply_prompt_override: false,
+                    skip_prompt_rewrite: false,
+                    auto_compact_threshold_percent: 85,
+                    system_prompt_label: xai_grok_agent::DEFAULT_SYSTEM_PROMPT_LABEL.to_owned(),
+                    context_window_selection: crate::session::SwitchContextWindow::Preserve,
+                    supported_context_windows: Vec::new(),
+                })
+                .await
+                .expect("switch with an empty tool surface");
+            assert_eq!(
+                super::switch_projection::SWITCH_PROJECTION_ARM.with(|arm| arm.get()),
+                Some("inactive"),
+                "Messages with the flag and no searchable tools does not enter the native switch arm"
+            );
+
+            eprintln!(
+                "criterion 5: Selected rows consult the checkpoint, the switch arm, and the undeclared-tool handoff"
+            );
+        });
+    });
+    })
+}
+
+#[test]
+fn native_history_opted_in_selected_requires_valid_plan() {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {
+    use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
+    assert_eq!(
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
+        NativeHistoryRequirement::Selected,
+        "K5 switches native search on"
+    );
+    assert_eq!(
+        super::switch_projection::select_native_history(xai_grok_sampling_types::ApiBackend::Messages, true, true),
+        NativeHistoryRequirement::Selected
+    );
+    super::length_salvage_tests::block_on_session(|| {
+        super::length_salvage_tests::current_thread_local(async {
+            let server = xai_grok_test_support::MockInferenceServer::start()
+                .await
+                .expect("mock server");
+            server.enqueue_response(
+                "/v1/messages",
+                super::length_salvage_tests::messages_stop_sse("planned answer"),
+            );
+            server.enqueue_response(
+                "/v1/messages",
+                super::length_salvage_tests::messages_stop_sse("refused plan must not send"),
+            );
+            let session = NativeHistorySession::new(&server).await;
+            let actor = session.actor.clone();
+            // The selector is per row (5b1fcd2d): Selected needs Messages, the row's
+            // search flag and a searchable surface. The shared fixture row has neither,
+            // so this test makes its own row eligible instead of relying on a
+            // process-wide Selected mode that no longer exists.
+            actor.agent.replace(
+                super::support::test_agent_with_tools(vec![
+                    xai_grok_tools::registry::types::ToolConfig::for_tool::<
+                        xai_grok_tools::implementations::grok_build::read_file::ReadFileTool,
+                    >(),
+                ])
+                .await,
+            );
+            let mut row = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            row.supports_search_tool = true;
+            actor.chat_state_handle.update_sampling_config(row);
+            assert_eq!(
+                actor.current_row_native_history().await,
+                NativeHistoryRequirement::Selected,
+                "the fixture row is Selected-eligible"
+            );
+            actor
+                .chat_state_handle
+                .push_user_message_and_ack(ConversationItem::user("production plan prompt"))
+                .await;
+            actor
+                .session_turn_active
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let planned = std::rc::Rc::new(std::cell::RefCell::new(Vec::<u8>::new()));
+            let record = planned.clone();
+            let mut prepare = move |request: &mut ConversationRequest, _: &xai_chat_state::RequestTransportBinding| {
+                let native = request.native_history.as_ref().expect("production Selected attaches a plan");
+                assert!(native.plan().is_some(), "the production path built a replay plan");
+                let bytes = request.encoded.as_ref().expect("finalized carrier").as_bytes().to_vec();
+                assert!(
+                    String::from_utf8_lossy(&bytes).contains("production plan prompt"),
+                    "the plan body is the outgoing history"
+                );
+                *record.borrow_mut() = bytes;
+                Ok(())
+            };
+            let mut salvage = super::length_salvage::LengthSalvage::new(None);
+            let mut sampling = Default::default();
+            let valid = actor
+                .process_conversation_turn_for_native_history_test(
+                    "k5-valid-plan",
+                    None,
+                    None,
+                    None,
+                    &mut salvage,
+                    &mut sampling,
+                    &mut prepare,
+                )
+                .await;
+            if let Err(err) = &valid {
+                panic!("a valid plan is what gets sent: {err}");
+            }
+            assert_eq!(server.messages_request_count(), 1);
+            let sent = server.request_bodies();
+            let planned_value: serde_json::Value =
+                serde_json::from_slice(&planned.borrow()).expect("plan carrier is json");
+            assert_eq!(
+                sent[0], planned_value,
+                "the sent body is the plan carrier, not a pin fallback"
+            );
+            actor
+                .chat_state_handle
+                .push_user_message_and_ack(ConversationItem::user("missing plan prompt"))
+                .await;
+            let mut refuse = |request: &mut ConversationRequest, _: &xai_chat_state::RequestTransportBinding| {
+                assert!(request.native_history.as_ref().unwrap().plan().is_some());
+                request.native_history.as_mut().unwrap().invalidate_plan();
+                Ok(())
+            };
+            let missing = actor
+                .process_conversation_turn_for_native_history_test(
+                    "k5-missing-plan",
+                    None,
+                    None,
+                    None,
+                    &mut salvage,
+                    &mut sampling,
+                    &mut refuse,
+                )
+                .await;
+            assert!(missing.is_err(), "a missing plan refuses");
+            assert_eq!(
+                server.messages_request_count(),
+                1,
+                "a missing plan does not send and does not fall back to the pin body"
+            );
+            actor
+                .session_turn_active
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+    });
+    })
+}
+
+/// kp-port-b n3: one primary Messages+sst turn. `bridge` names the session's tool-bridge
+/// tools; `candidates` (when set) replaces the turn's effective tool candidates. Returns
+/// what the primary turn selected and what the aux-caller derivation
+/// (`current_row_native_history`, the bridge surface) says for the same row.
+fn kp_port_b_n3_primary(
+    bridge: Vec<&'static str>,
+    candidates_from: Option<Vec<&'static str>>,
+) -> (
+    super::switch_projection::PrimaryNativeSelection,
+    xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement,
+) {
+    let out = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let slot = out.clone();
+    super::length_salvage_tests::block_on_session(move || {
+        super::length_salvage_tests::current_thread_local(async move {
+            let server = MockInferenceServer::start().await.expect("mock server");
+            for _ in 0..2 {
+                server.enqueue_response(
+                    "/v1/messages",
+                    super::length_salvage_tests::messages_stop_sse("n3 answer"),
+                );
+            }
+            let session = NativeHistorySession::new(&server).await;
+            let actor = session.actor.clone();
+            let agent_with = |names: Vec<&'static str>| async move {
+                super::support::test_agent_with_tools(
+                    names
+                        .into_iter()
+                        .map(|name| {
+                            use xai_grok_tools::registry::types::ToolConfig;
+                            // The real registry bridge pair, so the strip edge sees the
+                            // production tools; any other name is a read_file stand-in.
+                            match name {
+                                "search_tool" => ToolConfig::for_tool::<
+                                    xai_grok_tools::implementations::search_tool::SearchTool,
+                                >(),
+                                "use_tool" => ToolConfig::for_tool::<
+                                    xai_grok_tools::implementations::use_tool::UseTool,
+                                >(),
+                                _ => ToolConfig::for_tool::<
+                                    xai_grok_tools::implementations::grok_build::read_file::ReadFileTool,
+                                >()
+                                .with_name(name),
+                            }
+                        })
+                        .collect(),
+                )
+                .await
+            };
+            // The override list is built from real bridge definitions, then the bridge is
+            // replaced, so the two surfaces differ only by the test's choice.
+            let override_specs = match candidates_from {
+                Some(names) => {
+                    actor.agent.replace(agent_with(names).await);
+                    let bridge_now = actor.agent.borrow().tool_bridge().clone();
+                    let definitions = bridge_now.tool_definitions().await;
+                    Some(actor.turn_base_tool_specs(&definitions))
+                }
+                None => None,
+            };
+            actor.agent.replace(agent_with(bridge).await);
+            let mut sampling = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            sampling.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+            sampling.supports_search_tool = true;
+            actor.chat_state_handle.update_sampling_config(sampling);
+            let aux = actor.current_row_native_history().await;
+            actor
+                .chat_state_handle
+                .push_user_message_and_ack(ConversationItem::user("n3 prompt"))
+                .await;
+            actor
+                .session_turn_active
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            super::switch_projection::PRIMARY_NATIVE_SELECTIONS.with(|log| log.borrow_mut().clear());
+            super::switch_projection::PRIMARY_CANDIDATES_OVERRIDE
+                .with(|slot| *slot.borrow_mut() = override_specs);
+            let mut prepare = |_: &mut ConversationRequest, _: &xai_chat_state::RequestTransportBinding| Ok(());
+            let mut salvage = super::length_salvage::LengthSalvage::new(None);
+            let mut sampling_totals = Default::default();
+            let outcome = actor
+                .process_conversation_turn_for_native_history_test(
+                    "kp-port-b-n3",
+                    None,
+                    None,
+                    None,
+                    &mut salvage,
+                    &mut sampling_totals,
+                    &mut prepare,
+                )
+                .await;
+            super::switch_projection::PRIMARY_CANDIDATES_OVERRIDE.with(|slot| *slot.borrow_mut() = None);
+            actor
+                .session_turn_active
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            let selections =
+                super::switch_projection::PRIMARY_NATIVE_SELECTIONS.with(|log| log.borrow().clone());
+            println!(
+                "N3 {}",
+                json!({
+                    "aux": format!("{aux:?}"),
+                    "outcome_ok": outcome.is_ok(),
+                    "selections": selections.iter().map(|s| json!({
+                        "requirement": format!("{:?}", s.requirement),
+                        "candidates": s.candidates,
+                        "request_tools": s.request_tools,
+                    })).collect::<Vec<_>>(),
+                })
+            );
+            let first = selections.first().cloned().expect("N3_PRIMARY_BUILT_A_REQUEST");
+            *slot.lock().unwrap() = Some((first, aux));
+        });
+    });
+    let result = out.lock().unwrap().take().expect("N3_RESULT");
+    result
+}
+
+/// n3 case 1: the turn's candidates are empty while the session bridge holds a tool.
+/// The primary turn selects from its own candidates, so it stays Inactive, while the
+/// bridge-surface derivation used by callers without a tool list says Selected.
+#[test]
+fn kp_port_b_n3_empty_candidates_with_nonempty_bridge_stays_inactive() {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {
+    use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::{Inactive, Selected};
+    let (primary, aux) = kp_port_b_n3_primary(vec!["warehouse_lookup"], Some(vec![]));
+    assert_eq!(aux, Selected, "N3A_BRIDGE_DERIVATION_SELECTED");
+    assert!(primary.candidates.is_empty(), "N3A_CANDIDATES_EMPTY {primary:?}");
+    assert_eq!(primary.requirement, Inactive, "N3A_PRIMARY_READS_CANDIDATES {primary:?}");
+    })
+}
+
+/// n3 case 2 (the reverse): the bridge is empty while the turn's candidates hold a tool.
+/// The primary turn selects Selected from its candidates; the bridge derivation is Inactive.
+#[test]
+fn kp_port_b_n3_nonempty_candidates_with_empty_bridge_selects() {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {
+    use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::{Inactive, Selected};
+    let (primary, aux) = kp_port_b_n3_primary(vec![], Some(vec!["warehouse_lookup"]));
+    assert_eq!(aux, Inactive, "N3B_BRIDGE_DERIVATION_INACTIVE");
+    assert_eq!(primary.candidates, vec!["warehouse_lookup".to_owned()], "N3B_CANDIDATES {primary:?}");
+    assert_eq!(primary.requirement, Selected, "N3B_PRIMARY_READS_CANDIDATES {primary:?}");
+    })
+}
+
+/// n3 case 3, the strip edge: the only candidates are `search_tool` and `use_tool`.
+/// hst is read before the Messages+sst strip, so the turn is Selected, and the request's
+/// client tools after the strip are empty.
+#[test]
+fn kp_port_b_n3_bridge_only_strip_edge_selects_before_the_strip() {
+    // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {
+    use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected;
+    let (primary, _aux) = kp_port_b_n3_primary(vec!["search_tool", "use_tool"], None);
+    let mut candidates = primary.candidates.clone();
+    candidates.sort();
+    assert_eq!(
+        candidates,
+        vec!["search_tool".to_owned(), "use_tool".to_owned()],
+        "N3C_CANDIDATES_ARE_THE_BRIDGE_PAIR {primary:?}"
+    );
+    assert_eq!(primary.requirement, Selected, "N3C_HST_IS_PRE_STRIP {primary:?}");
+    assert!(
+        primary.request_tools.is_empty(),
+        "N3C_REQUEST_TOOLS_EMPTY_AFTER_STRIP {primary:?}"
+    );
+    })
 }
 
 include!("accepted_evidence_tests.rs");

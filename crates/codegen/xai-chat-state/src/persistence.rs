@@ -324,7 +324,7 @@ pub mod native {
     }
 
     impl NativeCheckpoint {
-        fn qualification_for(
+        pub(crate) fn qualification_for(
             &self,
             group: &NativeGroupRecord,
             route: &xai_grok_sampling_types::conversation::projection::TargetRoute,
@@ -356,7 +356,21 @@ pub mod native {
                 result_error: false,
                 referenced_members: 0,
             };
-            let (boundary, owner_model_id, source, receipt) = if admitted {
+            // add35 (ruling on #36 blocker 2): an admitted, Completed Messages
+            // server group qualifies on the live path with a request-local
+            // source, owner and live receipt. Nothing is written onto
+            // producing_bindings; discovery_tier still runs every k1 check.
+            let live_messages = group.family == "Messages"
+                && group.state == "Completed"
+                && route.admission().admitted();
+            let receipt_id = if admitted {
+                Some("offline-approved")
+            } else if live_messages {
+                Some(xai_grok_sampling_types::conversation::projection::NATIVE_LIVE_MESSAGES_RECEIPT_ID)
+            } else {
+                None
+            };
+            let (boundary, owner_model_id, source, receipt) = if let Some(receipt_id) = receipt_id {
                 (
                     route.boundary(),
                     Some(domain.model.clone()),
@@ -364,7 +378,7 @@ pub mod native {
                     Some(xai_grok_sampling_types::conversation::projection::NativeShapeReceipt {
                         target: domain.clone(),
                         shape: shape.clone(),
-                        receipt_id: "offline-approved".into(),
+                        receipt_id: receipt_id.into(),
                     }),
                 )
             } else {
@@ -650,17 +664,6 @@ pub mod native {
                 .source
                 .ordered_blocks
                 .iter()
-                .filter(|block| {
-                    !metadata
-                        .groups
-                        .iter()
-                        .filter(|transition| transition.to == "KEEP")
-                        .any(|transition| {
-                            previous.ledger.groups[transition.key as usize]
-                                .members
-                                .contains(&block.coordinates)
-                        })
-                })
                 .map(|block| block.coordinates.clone())
                 .collect();
             let authorship = previous
@@ -717,17 +720,24 @@ pub mod native {
                     .iter()
                     .find(|qualification| qualification.group == group.key)
                     .ok_or(NativeUnavailable::InvalidReference)?;
-                if qualification.shape.shape()? != shape.shape {
+                let stored_shape = qualification.shape.shape()?;
+                if stored_shape != shape.shape {
                     return Err(NativeUnavailable::InvalidReference);
                 }
                 if transition.to == "KEEP" {
-                    if !admission.admitted()
-                        || qualification.source.as_ref() != Some(&qualification.target)
-                        || qualification.receipt.as_ref().is_none_or(|receipt| {
-                            receipt.target != qualification.target
-                                || receipt.shape != qualification.shape
-                                || receipt.receipt_id.is_empty()
-                        })
+                    let messages_server_keep = admission.admitted()
+                        && domain.backend == xai_grok_sampling_types::ApiBackend::Messages
+                        && stored_shape.family
+                            == xai_grok_sampling_types::conversation::native_search_history::NativeReplayFamily::MessagesServer
+                        && stored_shape.completed;
+                    if !messages_server_keep
+                        && (!admission.admitted()
+                            || qualification.source.as_ref() != Some(&qualification.target)
+                            || qualification.receipt.as_ref().is_none_or(|receipt| {
+                                receipt.target != qualification.target
+                                    || receipt.shape != qualification.shape
+                                    || receipt.receipt_id.is_empty()
+                            }))
                     {
                         return Err(NativeUnavailable::InvalidReference);
                     }
@@ -737,11 +747,12 @@ pub mod native {
                         .iter()
                         .find(|binding| binding.origin_ref == group.origin_ref)
                         .ok_or(NativeUnavailable::InvalidReference)?;
-                    if origin
-                        .origin
-                        .get("status")
-                        .and_then(serde_json::Value::as_str)
-                        != Some("Known")
+                    if !messages_server_keep
+                        && origin
+                            .origin
+                            .get("status")
+                            .and_then(serde_json::Value::as_str)
+                            != Some("Known")
                     {
                         return Err(NativeUnavailable::UnknownIdentity);
                     }
@@ -1243,10 +1254,14 @@ pub mod native {
                     .ok_or(NativeUnavailable::Incomplete)?,
             )
             .map_err(|_| NativeUnavailable::Fidelity)?;
-            if history_boundary(&durable)? != *preparation.history()
-                || history_boundary(&request.items)? != *preparation.mapping().send()
-            {
+            if history_boundary(&durable)? != *preparation.history() {
+                // The preparation's own durable bytes do not match the seal.
+                // Rebuilding from actor memory does not repair that blob.
                 return Err(NativeUnavailable::StaleHistory);
+            }
+            if history_boundary(&request.items)? != *preparation.mapping().send() {
+                // The request was rewritten after the sealed mapping.
+                return Err(NativeUnavailable::StaleHistoryRace);
             }
             let mut durable_view = self.clone();
             let mut policy_input = durable.clone();
