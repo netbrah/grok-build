@@ -1596,6 +1596,7 @@ async fn parent_cached_request_pins_fail_length_policy() {
         hosted_tools: Vec::new(),
         model: "test-model".to_string(),
         supports_search_tool: false,
+        tool_search_variants: None,
         reasoning_effort: None,
         ultra_wire_effort: None,
         backend: crate::sampling::ApiBackend::Messages,

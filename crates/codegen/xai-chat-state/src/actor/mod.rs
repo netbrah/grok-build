@@ -639,7 +639,9 @@ impl ChatStateActor {
                     && (fields.ultra_wire_effort.is_none()
                         || config.ultra_wire_effort == expected.config.ultra_wire_effort)
                     && (fields.supports_search_tool.is_none()
-                        || config.supports_search_tool == expected.config.supports_search_tool);
+                        || config.supports_search_tool == expected.config.supports_search_tool)
+                    && (fields.tool_search_variants.is_none()
+                        || config.tool_search_variants == expected.config.tool_search_variants);
                 if applied {
                     if let Some(value) = fields.context_window {
                         config.context_window = value;
@@ -661,6 +663,9 @@ impl ChatStateActor {
                     }
                     if let Some(value) = fields.responses_dialect {
                         config.responses_dialect = value;
+                    }
+                    if let Some(value) = fields.tool_search_variants {
+                        config.tool_search_variants = value;
                     }
                 }
                 let _ = reply.send(applied);

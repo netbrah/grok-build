@@ -1,0 +1,1846 @@
+{
+  "model": "claude-opus-5.5",
+  "frames": [
+    {
+      "type": "message_start",
+      "message": {
+        "model": "claude-opus-5.5",
+        "id": "msg_fixture_claude-opus-5.5",
+        "type": "message",
+        "role": "assistant",
+        "content": [],
+        "container": null,
+        "stop_reason": null,
+        "stop_sequence": null,
+        "stop_details": null,
+        "usage": {
+          "input_tokens": 4,
+          "cache_creation_input_tokens": 25005,
+          "cache_read_input_tokens": 0,
+          "cache_creation": {
+            "ephemeral_5m_input_tokens": 4494,
+            "ephemeral_1h_input_tokens": 20511
+          },
+          "output_tokens": 8,
+          "speed": "standard"
+        },
+        "context_management": null
+      }
+    },
+    {
+      "type": "ping"
+    },
+    {
+      "type": "content_block_start",
+      "index": 0,
+      "content_block": {
+        "type": "thinking",
+        "thinking": "",
+        "signature": ""
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-0-part-0 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-0-part-1 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-0-part-2 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-0-part-3 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-0-part-4 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-0-part-5 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-0-part-6 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-0-part-7 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-0-part-8 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-0-part-9 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-0-part-10 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-0-part-11 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-0-part-12 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-0-part-13 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-0-part-14 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-0-part-15 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-0-part-16 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-0-part-17 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-0-part-18 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-0-part-19 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-0-part-20 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-0-part-21 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-0-part-22 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-0-part-23 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-0-part-24 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-0-part-25 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-0-part-26 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-0-part-27 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-0-part-28 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-0-part-29 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 0,
+      "delta": {
+        "type": "signature_delta",
+        "signature": "fixture-signature-claude-opus-5.5-0"
+      }
+    },
+    {
+      "type": "content_block_stop",
+      "index": 0
+    },
+    {
+      "type": "content_block_start",
+      "index": 1,
+      "content_block": {
+        "type": "server_tool_use",
+        "id": "srvtoolu_vrtx_01U63cZY7XK1PGTueFj3gUUv",
+        "name": "tool_search_tool_bm25",
+        "input": {}
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 1,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": ""
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 1,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": "{\"query"
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 1,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": "\": \"fle"
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 1,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": "et moni"
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 1,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": "toring "
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 1,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": "alert l"
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 1,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": "ookup\"}"
+      }
+    },
+    {
+      "type": "content_block_stop",
+      "index": 1
+    },
+    {
+      "type": "content_block_start",
+      "index": 2,
+      "content_block": {
+        "type": "tool_search_tool_result",
+        "tool_use_id": "srvtoolu_vrtx_01U63cZY7XK1PGTueFj3gUUv",
+        "content": {
+          "type": "tool_search_tool_search_result",
+          "tool_references": [
+            {
+              "type": "tool_reference",
+              "tool_name": "fleet__monitor_alert_lookup"
+            },
+            {
+              "type": "tool_reference",
+              "tool_name": "fleet__monitoring_alert_dependencies"
+            },
+            {
+              "type": "tool_reference",
+              "tool_name": "fleet__monitoring_alert_export"
+            },
+            {
+              "type": "tool_reference",
+              "tool_name": "fleet__monitoring_alert_history"
+            },
+            {
+              "type": "tool_reference",
+              "tool_name": "fleet__monitoring_alert_inspect"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "type": "content_block_stop",
+      "index": 2
+    },
+    {
+      "type": "content_block_start",
+      "index": 3,
+      "content_block": {
+        "type": "thinking",
+        "thinking": "",
+        "signature": ""
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-0 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-1 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-2 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-3 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-4 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-5 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-6 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-7 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-8 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-9 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-10 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-11 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-12 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-13 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-14 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-15 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-16 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-17 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-18 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-19 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-20 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-21 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-22 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-23 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-24 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-25 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-26 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-27 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-28 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-29 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-30 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-31 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-32 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-33 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-34 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-35 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-36 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-37 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-38 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-39 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-40 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-41 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-42 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-43 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-44 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-45 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-46 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-47 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-48 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-49 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-50 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-51 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-52 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-53 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-54 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-55 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-3-part-56 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 3,
+      "delta": {
+        "type": "signature_delta",
+        "signature": "fixture-signature-claude-opus-5.5-3"
+      }
+    },
+    {
+      "type": "content_block_stop",
+      "index": 3
+    },
+    {
+      "type": "content_block_start",
+      "index": 4,
+      "content_block": {
+        "type": "server_tool_use",
+        "id": "srvtoolu_vrtx_018Vgf55iZu8WbR7zwetuAZ4",
+        "name": "tool_search_tool_bm25",
+        "input": {}
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 4,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": ""
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 4,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": "{\"query"
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 4,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": "\": \"fle"
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 4,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": "et stor"
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 4,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": "age vol"
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 4,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": "ume loo"
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 4,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": "kup clu"
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 4,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": "ster\"}"
+      }
+    },
+    {
+      "type": "content_block_stop",
+      "index": 4
+    },
+    {
+      "type": "content_block_start",
+      "index": 5,
+      "content_block": {
+        "type": "tool_search_tool_result",
+        "tool_use_id": "srvtoolu_vrtx_018Vgf55iZu8WbR7zwetuAZ4",
+        "content": {
+          "type": "tool_search_tool_search_result",
+          "tool_references": [
+            {
+              "type": "tool_reference",
+              "tool_name": "fleet__storage_volume_size"
+            },
+            {
+              "type": "tool_reference",
+              "tool_name": "fleet__storage_snapshot_create"
+            },
+            {
+              "type": "tool_reference",
+              "tool_name": "fleet__storage_cluster_dependencies"
+            },
+            {
+              "type": "tool_reference",
+              "tool_name": "fleet__storage_cluster_export"
+            },
+            {
+              "type": "tool_reference",
+              "tool_name": "fleet__storage_cluster_history"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "type": "content_block_stop",
+      "index": 5
+    },
+    {
+      "type": "content_block_start",
+      "index": 6,
+      "content_block": {
+        "type": "thinking",
+        "thinking": "",
+        "signature": ""
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-6-part-0 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-6-part-1 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-6-part-2 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-6-part-3 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-6-part-4 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-6-part-5 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-6-part-6 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-6-part-7 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-6-part-8 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-6-part-9 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-6-part-10 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-6-part-11 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-6-part-12 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-6-part-13 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-6-part-14 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-6-part-15 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-6-part-16 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-6-part-17 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-6-part-18 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-6-part-19 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-6-part-20 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-6-part-21 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-6-part-22 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-6-part-23 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-6-part-24 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-6-part-25 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-6-part-26 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-6-part-27 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-6-part-28 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-6-part-29 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-6-part-30 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-6-part-31 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "thinking_delta",
+        "thinking": "thinking-6-part-32 ",
+        "estimated_tokens": null
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 6,
+      "delta": {
+        "type": "signature_delta",
+        "signature": "fixture-signature-claude-opus-5.5-6"
+      }
+    },
+    {
+      "type": "content_block_stop",
+      "index": 6
+    },
+    {
+      "type": "content_block_start",
+      "index": 7,
+      "content_block": {
+        "type": "tool_use",
+        "id": "toolu_vrtx_012xcpRGrWCQFqXMSyEmnGvX",
+        "name": "fleet__monitor_alert_lookup",
+        "input": {}
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 7,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": ""
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 7,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": "{\"alert"
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 7,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": "_id\": \""
+      }
+    },
+    {
+      "type": "content_block_delta",
+      "index": 7,
+      "delta": {
+        "type": "input_json_delta",
+        "partial_json": "A17\"}"
+      }
+    },
+    {
+      "type": "content_block_stop",
+      "index": 7
+    },
+    {
+      "type": "message_delta",
+      "delta": {
+        "stop_reason": "tool_use",
+        "stop_sequence": null,
+        "stop_details": null,
+        "container": null
+      },
+      "usage": {
+        "input_tokens": 8,
+        "cache_creation_input_tokens": 27249,
+        "cache_read_input_tokens": 51081,
+        "output_tokens": 885,
+        "output_tokens_details": {
+          "thinking_tokens": 687
+        },
+        "server_tool_use": {
+          "web_search_requests": 0
+        }
+      },
+      "context_management": {
+        "applied_edits": []
+      }
+    },
+    {
+      "type": "message_stop"
+    }
+  ],
+  "content": [
+    {
+      "type": "thinking",
+      "thinking": "thinking-0-part-0 thinking-0-part-1 thinking-0-part-2 thinking-0-part-3 thinking-0-part-4 thinking-0-part-5 thinking-0-part-6 thinking-0-part-7 thinking-0-part-8 thinking-0-part-9 thinking-0-part-10 thinking-0-part-11 thinking-0-part-12 thinking-0-part-13 thinking-0-part-14 thinking-0-part-15 thinking-0-part-16 thinking-0-part-17 thinking-0-part-18 thinking-0-part-19 thinking-0-part-20 thinking-0-part-21 thinking-0-part-22 thinking-0-part-23 thinking-0-part-24 thinking-0-part-25 thinking-0-part-26 thinking-0-part-27 thinking-0-part-28 thinking-0-part-29 ",
+      "signature": "fixture-signature-claude-opus-5.5-0"
+    },
+    {
+      "type": "server_tool_use",
+      "id": "srvtoolu_vrtx_01U63cZY7XK1PGTueFj3gUUv",
+      "name": "tool_search_tool_bm25",
+      "input": {
+        "query": "fleet monitoring alert lookup"
+      }
+    },
+    {
+      "type": "tool_search_tool_result",
+      "tool_use_id": "srvtoolu_vrtx_01U63cZY7XK1PGTueFj3gUUv",
+      "content": {
+        "type": "tool_search_tool_search_result",
+        "tool_references": [
+          {
+            "type": "tool_reference",
+            "tool_name": "fleet__monitor_alert_lookup"
+          },
+          {
+            "type": "tool_reference",
+            "tool_name": "fleet__monitoring_alert_dependencies"
+          },
+          {
+            "type": "tool_reference",
+            "tool_name": "fleet__monitoring_alert_export"
+          },
+          {
+            "type": "tool_reference",
+            "tool_name": "fleet__monitoring_alert_history"
+          },
+          {
+            "type": "tool_reference",
+            "tool_name": "fleet__monitoring_alert_inspect"
+          }
+        ]
+      }
+    },
+    {
+      "type": "thinking",
+      "thinking": "thinking-3-part-0 thinking-3-part-1 thinking-3-part-2 thinking-3-part-3 thinking-3-part-4 thinking-3-part-5 thinking-3-part-6 thinking-3-part-7 thinking-3-part-8 thinking-3-part-9 thinking-3-part-10 thinking-3-part-11 thinking-3-part-12 thinking-3-part-13 thinking-3-part-14 thinking-3-part-15 thinking-3-part-16 thinking-3-part-17 thinking-3-part-18 thinking-3-part-19 thinking-3-part-20 thinking-3-part-21 thinking-3-part-22 thinking-3-part-23 thinking-3-part-24 thinking-3-part-25 thinking-3-part-26 thinking-3-part-27 thinking-3-part-28 thinking-3-part-29 thinking-3-part-30 thinking-3-part-31 thinking-3-part-32 thinking-3-part-33 thinking-3-part-34 thinking-3-part-35 thinking-3-part-36 thinking-3-part-37 thinking-3-part-38 thinking-3-part-39 thinking-3-part-40 thinking-3-part-41 thinking-3-part-42 thinking-3-part-43 thinking-3-part-44 thinking-3-part-45 thinking-3-part-46 thinking-3-part-47 thinking-3-part-48 thinking-3-part-49 thinking-3-part-50 thinking-3-part-51 thinking-3-part-52 thinking-3-part-53 thinking-3-part-54 thinking-3-part-55 thinking-3-part-56 ",
+      "signature": "fixture-signature-claude-opus-5.5-3"
+    },
+    {
+      "type": "server_tool_use",
+      "id": "srvtoolu_vrtx_018Vgf55iZu8WbR7zwetuAZ4",
+      "name": "tool_search_tool_bm25",
+      "input": {
+        "query": "fleet storage volume lookup cluster"
+      }
+    },
+    {
+      "type": "tool_search_tool_result",
+      "tool_use_id": "srvtoolu_vrtx_018Vgf55iZu8WbR7zwetuAZ4",
+      "content": {
+        "type": "tool_search_tool_search_result",
+        "tool_references": [
+          {
+            "type": "tool_reference",
+            "tool_name": "fleet__storage_volume_size"
+          },
+          {
+            "type": "tool_reference",
+            "tool_name": "fleet__storage_snapshot_create"
+          },
+          {
+            "type": "tool_reference",
+            "tool_name": "fleet__storage_cluster_dependencies"
+          },
+          {
+            "type": "tool_reference",
+            "tool_name": "fleet__storage_cluster_export"
+          },
+          {
+            "type": "tool_reference",
+            "tool_name": "fleet__storage_cluster_history"
+          }
+        ]
+      }
+    },
+    {
+      "type": "thinking",
+      "thinking": "thinking-6-part-0 thinking-6-part-1 thinking-6-part-2 thinking-6-part-3 thinking-6-part-4 thinking-6-part-5 thinking-6-part-6 thinking-6-part-7 thinking-6-part-8 thinking-6-part-9 thinking-6-part-10 thinking-6-part-11 thinking-6-part-12 thinking-6-part-13 thinking-6-part-14 thinking-6-part-15 thinking-6-part-16 thinking-6-part-17 thinking-6-part-18 thinking-6-part-19 thinking-6-part-20 thinking-6-part-21 thinking-6-part-22 thinking-6-part-23 thinking-6-part-24 thinking-6-part-25 thinking-6-part-26 thinking-6-part-27 thinking-6-part-28 thinking-6-part-29 thinking-6-part-30 thinking-6-part-31 thinking-6-part-32 ",
+      "signature": "fixture-signature-claude-opus-5.5-6"
+    },
+    {
+      "type": "tool_use",
+      "id": "toolu_vrtx_012xcpRGrWCQFqXMSyEmnGvX",
+      "name": "fleet__monitor_alert_lookup",
+      "input": {
+        "alert_id": "A17"
+      }
+    }
+  ],
+  "tools": [
+    {
+      "name": "fleet__monitor_alert_lookup",
+      "description": "Look up a monitoring alert by alert ID and return the affected service.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "alert_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "alert_id"
+        ],
+        "additionalProperties": false
+      },
+      "defer_loading": true
+    },
+    {
+      "name": "fleet__monitoring_alert_dependencies",
+      "description": "Dependencies alert records in the monitoring fleet domain; filter by identifier and environment.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "identifier": {
+            "type": "string"
+          },
+          "environment": {
+            "type": "string",
+            "enum": [
+              "dev",
+              "test",
+              "production"
+            ]
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        },
+        "required": [
+          "identifier"
+        ],
+        "additionalProperties": false
+      },
+      "defer_loading": true
+    },
+    {
+      "name": "fleet__monitoring_alert_export",
+      "description": "Export alert records in the monitoring fleet domain; filter by identifier and environment.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "identifier": {
+            "type": "string"
+          },
+          "environment": {
+            "type": "string",
+            "enum": [
+              "dev",
+              "test",
+              "production"
+            ]
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        },
+        "required": [
+          "identifier"
+        ],
+        "additionalProperties": false
+      },
+      "defer_loading": true
+    },
+    {
+      "name": "fleet__monitoring_alert_history",
+      "description": "History alert records in the monitoring fleet domain; filter by identifier and environment.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "identifier": {
+            "type": "string"
+          },
+          "environment": {
+            "type": "string",
+            "enum": [
+              "dev",
+              "test",
+              "production"
+            ]
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        },
+        "required": [
+          "identifier"
+        ],
+        "additionalProperties": false
+      },
+      "defer_loading": true
+    },
+    {
+      "name": "fleet__monitoring_alert_inspect",
+      "description": "Inspect alert records in the monitoring fleet domain; filter by identifier and environment.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "identifier": {
+            "type": "string"
+          },
+          "environment": {
+            "type": "string",
+            "enum": [
+              "dev",
+              "test",
+              "production"
+            ]
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        },
+        "required": [
+          "identifier"
+        ],
+        "additionalProperties": false
+      },
+      "defer_loading": true
+    },
+    {
+      "name": "fleet__storage_cluster_dependencies",
+      "description": "Dependencies cluster records in the storage fleet domain; filter by identifier and environment.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "identifier": {
+            "type": "string"
+          },
+          "environment": {
+            "type": "string",
+            "enum": [
+              "dev",
+              "test",
+              "production"
+            ]
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        },
+        "required": [
+          "identifier"
+        ],
+        "additionalProperties": false
+      },
+      "defer_loading": true
+    },
+    {
+      "name": "fleet__storage_cluster_export",
+      "description": "Export cluster records in the storage fleet domain; filter by identifier and environment.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "identifier": {
+            "type": "string"
+          },
+          "environment": {
+            "type": "string",
+            "enum": [
+              "dev",
+              "test",
+              "production"
+            ]
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        },
+        "required": [
+          "identifier"
+        ],
+        "additionalProperties": false
+      },
+      "defer_loading": true
+    },
+    {
+      "name": "fleet__storage_cluster_history",
+      "description": "History cluster records in the storage fleet domain; filter by identifier and environment.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "identifier": {
+            "type": "string"
+          },
+          "environment": {
+            "type": "string",
+            "enum": [
+              "dev",
+              "test",
+              "production"
+            ]
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          }
+        },
+        "required": [
+          "identifier"
+        ],
+        "additionalProperties": false
+      },
+      "defer_loading": true
+    },
+    {
+      "name": "fleet__storage_snapshot_create",
+      "description": "Create a snapshot of a volume with the supplied snapshot name.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "cluster": {
+            "type": "string"
+          },
+          "volume": {
+            "type": "string"
+          },
+          "snapshot": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "cluster",
+          "volume",
+          "snapshot"
+        ],
+        "additionalProperties": false
+      },
+      "defer_loading": true
+    },
+    {
+      "name": "fleet__storage_volume_size",
+      "description": "Look up a storage volume size in GiB by cluster and volume name.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "cluster": {
+            "type": "string"
+          },
+          "volume": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "cluster",
+          "volume"
+        ],
+        "additionalProperties": false
+      },
+      "defer_loading": true
+    }
+  ]
+}

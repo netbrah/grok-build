@@ -1,6 +1,6 @@
 {
  "schema_version": 1,
- "generated_at": "2026-10-20T02:05:49Z",
+ "generated_at": "2026-12-07T15:31:09Z",
  "gate": "scripts/catalog_gate.py (apex-ayl.128 ZC-SUBSET-DRIFT-1)",
  "inputs": {
   "generated": {
@@ -8,18 +8,18 @@
    "generated_at": "2026-10-19T21:00:21.116268+00:00"
   },
   "overlay": "crates/codegen/xai-grok-models/catalog_overlay.json",
-  "schema": "crates/codegen/xai-grok-shell/config.schema.json",
+  "schema": "~/Projects/upstream/wt/grok-ship-native/crates/codegen/xai-grok-shell/config.schema.json",
   "digest": null
  },
  "counts": {
   "on_proxy": 85,
-  "overlay_rows": 12,
-  "curated": 8,
+  "overlay_rows": 10,
+  "curated": 7,
   "skipped": 73,
-  "new_unlisted": 4,
+  "new_unlisted": 5,
   "removed_but_curated": 0,
   "skip_stale": 0,
-  "bake_listed_off_proxy": 0
+  "bake_listed_off_proxy": 3
  },
  "classification": {
   "curated": [
@@ -27,7 +27,6 @@
    "claude-sonnet-5.5",
    "gemini-3.1-pro-preview",
    "gemini-3.8-flash",
-   "gpt-5.6-terra",
    "gpt-6-luna",
    "gpt-6.1-sol",
    "grok-4.7"
@@ -329,21 +328,27 @@
   "new_unlisted": [
    "claude-opus-5-5",
    "claude-sonnet-5-5",
+   "gpt-5.6-terra",
    "gpt-6-sol",
    "qwen3.8-flash-next"
   ],
   "removed_but_curated": [],
   "skip_stale": [],
-  "bake_listed_off_proxy": []
+  "bake_listed_off_proxy": [
+   "gemini-4-argon",
+   "gemini-4-carbon",
+   "gpt-6.1-terra"
+  ]
  },
  "effort_advisory": {
   "status": "skipped",
   "source": null,
   "skip_reason": "catalog-digest.json not found (searched the documented candidate paths) \u2014 effort advisory skipped; the bake proceeds without it",
   "searched": [
-   "/Users/palanisd/Projects/upstream/wt/grok-hts-rows/grok/plans/model/data/catalog-digest.json",
-   "/Users/palanisd/Projects/upstream/wt/grok/plans/model/data/catalog-digest.json",
-   "/Users/palanisd/.grok/catalog-digest.json"
+   "~/Projects/upstream/wt/grok-ship-native/grok/plans/model/data/catalog-digest.json",
+   "~/Projects/upstream/wt/grok-hts-history/grok/plans/model/data/catalog-digest.json",
+   "~/Projects/upstream/wt/grok/plans/model/data/catalog-digest.json",
+   "~/.grok/catalog-digest.json"
   ],
   "advisories": []
  },
@@ -524,6 +529,84 @@
    },
    "todo_fields": [
     "api_backend",
+    "name",
+    "reasoning_effort",
+    "reasoning_efforts.default",
+    "multi_agent_v2",
+    "supports_backend_search",
+    "strict_responses_input",
+    "system_prompt_label"
+   ],
+   "note": "Paste into catalog_overlay.json under models.\"<id>\", fill the nulled TODO fields, and (when the menu is non-empty) mark one reasoning_efforts entry default:true with reasoning_effort = its value. The gate stays fail-closed until the row is complete."
+  },
+  {
+   "model": "gpt-5.6-terra",
+   "evidence": {
+    "mode": "chat",
+    "providers": [
+     "azure"
+    ],
+    "max_input_tokens": 922000,
+    "max_output_tokens": 128000,
+    "input_cost_per_token": 2e-06,
+    "output_cost_per_token": 1.2e-05,
+    "supported_reasoning_efforts": [
+     "none",
+     "low",
+     "medium",
+     "high",
+     "xhigh"
+    ]
+   },
+   "overlay_row": {
+    "api_backend": "responses",
+    "model_family": "codex",
+    "name": null,
+    "reasoning_efforts": [
+     {
+      "id": "none",
+      "value": "none",
+      "label": "None",
+      "default": false
+     },
+     {
+      "id": "low",
+      "value": "low",
+      "label": "Low",
+      "default": false
+     },
+     {
+      "id": "medium",
+      "value": "medium",
+      "label": "Medium",
+      "default": false
+     },
+     {
+      "id": "high",
+      "value": "high",
+      "label": "High",
+      "default": false
+     },
+     {
+      "id": "xhigh",
+      "value": "xhigh",
+      "label": "Xhigh",
+      "default": false
+     }
+    ],
+    "supports_reasoning_effort": true,
+    "reasoning_effort": null,
+    "cache_ttl": null,
+    "multi_agent_v2": null,
+    "supports_backend_search": null,
+    "strict_responses_input": null,
+    "extra_headers": {},
+    "auto_compact_threshold_percent": 80,
+    "compaction_at_tokens": true,
+    "compactions_remaining": 1,
+    "system_prompt_label": null
+   },
+   "todo_fields": [
     "name",
     "reasoning_effort",
     "reasoning_efforts.default",

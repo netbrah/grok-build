@@ -10,6 +10,9 @@ use xai_grok_sampling_types::messages::{
 };
 use xai_grok_sampling_types::presence::WirePresence;
 
+#[path = "messages_replay_order_contract_tests.rs"]
+mod replay_order_contract;
+
 fn nth<T>(xs: &[T], i: usize) -> &T {
     let Some(x) = xs.get(i) else {
         panic!("expected item {i}, got {} items", xs.len());
@@ -204,6 +207,7 @@ fn thinking_block(
             index,
             delta: StreamDelta::ThinkingDelta {
                 thinking: text.into(),
+                estimated_tokens: WirePresence::missing(),
             },
         }),
         Ok(MessageStreamEvent::ContentBlockDelta {
@@ -377,6 +381,7 @@ async fn thinking_block_emits_reasoning_channel_and_preserved_in_response() {
         index: 0,
         delta: StreamDelta::ThinkingDelta {
             thinking: "let me think...".into(),
+            estimated_tokens: WirePresence::missing(),
         },
     };
     let sig_delta = MessageStreamEvent::ContentBlockDelta {
@@ -1543,6 +1548,7 @@ fn thinking_delta(index: u32, thinking: &str) -> MessageStreamEvent {
         index,
         delta: StreamDelta::ThinkingDelta {
             thinking: thinking.into(),
+            estimated_tokens: WirePresence::missing(),
         },
     }
 }

@@ -2166,9 +2166,11 @@ mod tests {
             NATIVE_SOURCE_BYTES,
         );
         let request = ConversationRequest {
-            items: vec![xai_grok_sampling_types::ConversationItem::user(
-                "x".repeat(400_004),
-            )],
+            items: vec![xai_grok_sampling_types::ConversationItem::user("x".repeat(
+                xai_grok_sampling_types::request_validation::MAX_ENCODED_MESSAGES_REQUEST_BYTES
+                    as usize
+                    + 1,
+            ))],
             ..Default::default()
         };
         let result = sampler
@@ -2176,7 +2178,7 @@ mod tests {
             .await;
         assert!(matches!(
             result.result,
-            Err(SamplingError::RequestValidation(_))
+            Err(SamplingError::RequestValidation(xai_grok_sampling_types::request_validation::RequestValidationError::EncodedBodyTooLarge { .. }))
         ));
         assert_eq!(server.messages_request_count(), 0);
         let mut evidence = Vec::new();

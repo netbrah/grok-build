@@ -421,19 +421,6 @@ fn request_validation_encoded_body_too_large_is_overflow() {
 }
 
 #[test]
-fn request_validation_item_token_limit_stays_deterministic() {
-    // R-2 boundary pin: shrinking other items cannot shrink the offending
-    // item, so it stays out of the ladder.
-    let failure = classify_sampling_error(SamplingError::RequestValidation(
-        xai_grok_sampling_types::request_validation::RequestValidationError::ItemTokenLimitExceeded {
-            item: xai_grok_sampling_types::request_validation::ItemRef::MessageItem(0),
-            estimated_tokens: 10_001,
-        },
-    ));
-    assert!(is_det(&failure));
-}
-
-#[test]
 fn request_validation_counter_overflow_stays_deterministic() {
     let failure = classify_sampling_error(SamplingError::RequestValidation(
         xai_grok_sampling_types::request_validation::RequestValidationError::CounterOverflow,

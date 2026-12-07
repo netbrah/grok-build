@@ -71,6 +71,7 @@ pub struct DefaultModelEntry {
     pub name: Option<String>,
     pub description: Option<String>,
     pub context_window: Option<NonZeroU64>,
+    pub context_windows: Option<Vec<NonZeroU64>>,
     pub max_completion_tokens: Option<u32>,
     /// Generated alias for `context_window` (proxy naming).
     pub max_input_tokens: Option<u64>,
@@ -79,6 +80,8 @@ pub struct DefaultModelEntry {
     pub max_output_tokens: Option<u64>,
     pub api_backend: Option<ApiBackend>,
     pub auth_scheme: Option<AuthScheme>,
+    pub base_url: Option<String>,
+    pub server_tools: Option<String>,
     pub supports_backend_search: Option<bool>,
     pub system_prompt_label: Option<String>,
     pub supports_reasoning_effort: Option<bool>,
@@ -100,6 +103,7 @@ pub struct DefaultModelEntry {
     /// derive from [`Self::supports_search_tool`] and `api_backend`. The
     /// baked grok rows leave this unset and ship [`ToolSearchMode::Off`].
     pub tool_search: Option<ToolSearchMode>,
+    pub tool_search_variants: Option<xai_grok_sampling_types::ToolSearchVariants>,
     /// Responses-lite declaration placement (tools ride a leading
     /// `additional_tools` input item, not top-level `tools`). Additive; absent = off.
     pub use_responses_lite: Option<bool>,
@@ -179,7 +183,7 @@ mod tests {
     /// S3a (apex-ayl.142, T2): the two capability flags parse from the
     /// baked catalog; absent-on-row = off by default.
     ///
-    /// apex-waj.55 Option B: the bake is the operator-approved 12-row menu,
+    /// apex-waj.55 Option B: capability flags are curated only for menu rows;
     /// so the flags are pinned to menu rows. The six non-menu rows spec §2
     /// also names (gpt-5.5, gpt-5.4, gpt-5.4-mini, gpt-5.2, glm-5.2,
     /// qwen3.8-27b) are skip-listed — they carry their flags only where a
@@ -200,25 +204,25 @@ mod tests {
             ids.sort_unstable();
             ids
         };
-        assert_eq!(ids_on(|e| e.supports_search_tool), ["gpt-5.6-terra"]);
         assert_eq!(
-            ids_on(|e| e.use_responses_lite),
+            ids_on(|e| e.supports_search_tool),
             [
-                "gpt-5.6-terra",
-                "gpt-5.6-terra-1m",
+                "claude-opus-5.5",
+                "claude-sonnet-5.5",
                 "gpt-6-luna",
                 "gpt-6.1-sol",
-                "gpt-6.1-sol-1m"
+                "gpt-6.1-terra",
             ]
         );
+        assert_eq!(
+            ids_on(|e| e.use_responses_lite),
+            ["gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra"]
+        );
         for id in [
-            "claude-opus-5.5",
-            "claude-opus-5.5-1m",
-            "claude-sonnet-5.5",
-            "claude-sonnet-5.5-1m",
-            "gpt-6.1-sol",
-            "gpt-6.1-sol-1m",
-            "gpt-6-luna",
+            "gemini-3.1-pro-preview",
+            "gemini-3.8-flash",
+            "gemini-4-argon",
+            "gemini-4-carbon",
             "grok-4.7",
         ] {
             let row = m
@@ -239,16 +243,15 @@ mod tests {
             .find(|e| e.id.as_deref() == Some("grok-4.7"))
             .expect("the grok-4.7 row");
         assert_eq!(off_row.supports_search_tool, Some(false));
-        // absent-on-row = off by default: the 1M twin curates
-        // `use_responses_lite` but not the search-tool flag, so that flag
-        // must parse as absent (the shell maps absent to off). Pinned by id
-        // — finding it through `is_none()` would make this unfailable.
-        let absent_row = m
-            .models
-            .iter()
-            .find(|e| e.id.as_deref() == Some("gpt-5.6-terra-1m"))
-            .expect("the terra 1M twin row");
-        assert_eq!(absent_row.supports_search_tool, None);
+        let absent_row: DefaultModelEntry =
+            serde_json::from_str(r#"{"model":"legacy-row"}"#).unwrap();
+        assert_eq!(
+            (
+                absent_row.supports_search_tool,
+                absent_row.use_responses_lite
+            ),
+            (None, None)
+        );
     }
 
     /// hs-u1-enum: baked `grok-4.7` ships `tool_search = off`.
@@ -272,8 +275,8 @@ mod tests {
     fn baked_responses_supports_search_tool_maps_to_client() {
         let row = default_model_rows()
             .iter()
-            .find(|entry| entry.id.as_deref() == Some("gpt-5.6-terra"))
-            .expect("baked gpt-5.6-terra row");
+            .find(|entry| entry.id.as_deref() == Some("gpt-6.1-terra"))
+            .expect("baked gpt-6.1-terra row");
         assert_eq!(row.supports_search_tool, Some(true));
         assert_eq!(row.api_backend, Some(ApiBackend::Responses));
         assert_eq!(row.tool_search, None);
