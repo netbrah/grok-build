@@ -16630,6 +16630,68 @@ fn stale_history_durable_reloads_disk_before_rebuild() {
 }
 
 #[test]
+fn stale_history_late_ack_disk_cas_reloads() {
+    // C1: LateAck leaves mg behind dg while the authority digest stays Some.
+    // The pre-CAS read used to skip that case, the jsonl CAS returned a plain
+    // StaleHistory, and the turn died. The durable arm must reload and retry.
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {
+        use super::switch_projection::{NativeHistoryBeforeFinalize, NATIVE_HISTORY_BEFORE_FINALIZE};
+        super::length_salvage_tests::block_on_session(|| {
+            super::length_salvage_tests::current_thread_local(async {
+                let server = xai_grok_test_support::MockInferenceServer::start()
+                    .await
+                    .expect("mock server");
+                server.enqueue_response(
+                    "/v1/messages",
+                    super::length_salvage_tests::messages_stop_sse("late ack first"),
+                );
+                server.enqueue_response(
+                    "/v1/messages",
+                    super::length_salvage_tests::messages_stop_sse("late ack second"),
+                );
+                let session = stale_history_session(&server).await;
+                let actor = session.actor.clone();
+                let first =
+                    run_native_history_prompt(&actor, "late ack base", "stale-late-ack-1").await;
+                let first_err = first
+                    .as_ref()
+                    .err()
+                    .map(|error| format!("{error}"))
+                    .unwrap_or_default();
+                assert!(
+                    first.is_ok(),
+                    "the digest-bearing checkpoint turn must complete: {first_err}"
+                );
+                let slot = std::rc::Rc::new(std::cell::RefCell::new(Some(
+                    NativeHistoryBeforeFinalize::LandTimedOutWrite,
+                )));
+                let second = NATIVE_HISTORY_BEFORE_FINALIZE
+                    .scope(
+                        slot,
+                        run_native_history_prompt(&actor, "late ack reload", "stale-late-ack-2"),
+                    )
+                    .await;
+                let err = second
+                    .as_ref()
+                    .err()
+                    .map(|error| format!("{error}"))
+                    .unwrap_or_default();
+                assert!(
+                    second.is_ok(),
+                    "a late ack with the authority digest still set reloads from disk and retries: {err}"
+                );
+                let sent = server.requests().into_iter().any(|request| {
+                    serde_json::to_string(&request.body)
+                        .unwrap_or_default()
+                        .contains("late ack reload")
+                });
+                assert!(sent, "the reload must still send the turn");
+            });
+        });
+    });
+}
+
+#[test]
 fn local_tool_search_guard_refuses_orphan_before_send() {
     // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
     crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {

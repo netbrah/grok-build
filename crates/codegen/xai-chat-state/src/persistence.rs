@@ -5728,6 +5728,34 @@ pub mod native {
             next.validate()?;
             Ok(next)
         }
+
+        /// The next generation of this checkpoint, with the same history.
+        /// The compound proof is dropped so the successor can be stored as an
+        /// ordinary checkpoint. A late-ack test persists it and leaves `self`
+        /// in memory, digest included.
+        pub fn successor_generation(&self) -> Result<Self, NativeUnavailable> {
+            self.validate()?;
+            let mut next = self.clone();
+            next.compound_proof = None;
+            next.compound_lineage = false;
+            next.authority_digest = None;
+            next.record.previous_checkpoint = Some(add_raw_blob(
+                &mut next.blobs,
+                &mut next.blob_kinds,
+                "checkpoint",
+                &self.bytes,
+            )?);
+            next.record.generation = self
+                .record
+                .generation
+                .checked_add(1)
+                .ok_or(NativeUnavailable::Capacity)?;
+            next.record.high_water = next.record.generation;
+            next.bytes = encode_native(&next.record, NATIVE_CONTROL_BYTES)?.into();
+            next.seal_capacity()?;
+            next.validate()?;
+            Ok(next)
+        }
     }
 }
 
