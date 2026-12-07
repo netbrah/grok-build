@@ -91,11 +91,10 @@ pub struct SamplerConfig {
     /// replay byte-identical for lenient (vLLM-dialect) backends.
     #[serde(default)]
     pub strict_responses_input: bool,
-    /// True when a family-less (or flagged) row must rewrite
-    /// `input_text`/`output_text` content parts to `"text"` for a Responses
-    /// shim that rejects the native part types (apex-ayl.77 E2 ruling R-B,
-    /// binding flag spec). The flagless path is byte-identical to the
-    /// pre-cut status quo.
+    /// True when the row must rewrite `input_text`/`output_text` content
+    /// parts to `"text"` for a Responses shim that rejects the native part
+    /// types (apex-ayl.77 E2 ruling R-B, binding flag spec). Opt-in only: no
+    /// model family implies it, and a row without it keeps the spec parts.
     #[serde(default)]
     pub normalize_content_types: bool,
     /// Menu-derived wire value for a locally-carried `ultra` (PROACTIVE-ULTRA-1 /

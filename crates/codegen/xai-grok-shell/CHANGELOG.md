@@ -1,5 +1,12 @@
 # Changelog
 
+# Unreleased
+
+## Bug Fixes
+
+- **Responses content-part types** are rewritten from `input_text`/`output_text` to `"text"` only when a row sets `normalize_content_types = true`. There is no family-derived default. A Responses row that still talks to a text-only shim (for example vLLM or SGLang) must set the flag in its `[model.<id>]` table; every other Responses row keeps the spec part types.
+
+
 # 1.0.45 — 2026-09-29
 
 ## Features

@@ -1990,6 +1990,61 @@ fn config_override_applies_show_model_fingerprint() {
     );
 }
 #[test]
+
+#[test]
+fn config_override_applies_normalize_content_types() {
+    let endpoints = EndpointsConfig::default();
+    let override_on = ConfigModelOverride {
+        normalize_content_types: Some(true),
+        ..Default::default()
+    };
+    let entry = override_on.apply("some-model", None, &endpoints);
+    assert!(
+        entry.info.normalize_content_types,
+        "Some(true) override should enable normalize_content_types"
+    );
+    let mut base = ModelEntry::fallback("some-model", &endpoints);
+    base.info.normalize_content_types = true;
+    let override_absent = ConfigModelOverride::default();
+    let entry = override_absent.apply("some-model", Some(base), &endpoints);
+    assert!(
+        entry.info.normalize_content_types,
+        "None override should preserve the base entry's normalize_content_types"
+    );
+    let mut base = ModelEntry::fallback("some-model", &endpoints);
+    base.info.normalize_content_types = true;
+    let override_off = ConfigModelOverride {
+        normalize_content_types: Some(false),
+        ..Default::default()
+    };
+    let entry = override_off.apply("some-model", Some(base), &endpoints);
+    assert!(
+        !entry.info.normalize_content_types,
+        "Some(false) override should disable normalize_content_types over a true base"
+    );
+}
+
+#[test]
+fn user_override_parses_normalize_content_types_from_toml() {
+    let dm = crate::models::default_model();
+    let raw_config: toml::Value = toml::from_str(&format!(
+        r#"
+            [model."{dm}"]
+            normalize_content_types = true
+            "#,
+    ))
+    .unwrap();
+    let cfg = Config::new_from_toml_cfg(&raw_config).expect("config should parse");
+    let model = resolve_model_list(&cfg, None)
+        .get(dm)
+        .expect("model should exist")
+        .clone();
+    assert!(
+        model.info.normalize_content_types,
+        "config.toml normalize_content_types = true must reach the resolved row"
+    );
+}
+
 fn user_override_parses_compaction_at_tokens_from_toml() {
     use xai_grok_sampling_types::CompactionAtTokens;
     let dm = crate::models::default_model();

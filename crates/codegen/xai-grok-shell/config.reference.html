@@ -45,13 +45,13 @@ footer { max-width:1200px; margin:0 auto; padding:12px 32px 32px; color:var(--mu
 <header>
 <h1>config.toml reference</h1>
 <p class="sub">xai-grok-shell · agent <code>Config</code> surface + <code>[model.&lt;id&gt;]</code> override rows · JSON Schema draft-07, rendered from the live types</p>
-<p class="ver">content hash <code>fnv1a-64 4344dbd0e8eb84e1</code> · 53 root properties · 56 model-row fields · 14 enum definitions · 30 endpoint fields · 111 definitions</p>
+<p class="ver">content hash <code>fnv1a-64 f48b2dbaf0fc40cc</code> · 53 root properties · 57 model-row fields · 14 enum definitions · 30 endpoint fields · 111 definitions</p>
 <p class="regen">regenerate: <code>cargo run -p xai-grok-shell --bin config-schema-write -- --html</code></p>
 <p class="prov">provenance: bead <code>apex-33z</code> CONFIG-REFERENCE-HTML-1 · donor pattern: codex config-schema golden via apex-hw0 (<code>config_schema.rs</code>)</p>
 </header>
 <nav class="toc">
 <a href="#root">root (53)</a>
-<a href="#model">model rows (56)</a>
+<a href="#model">model rows (57)</a>
 <a href="#enums">enums (14)</a>
 <a href="#endpoints">endpoints (30)</a>
 <a href="#defs">definitions</a>
@@ -114,7 +114,7 @@ footer { max-width:1200px; margin:0 auto; padding:12px 32px 32px; color:var(--mu
 <tr class="f" data-name="worktree"><th><code><a class="ref" href="#def-WorktreeConfigSection">worktree</a></code></th><td><span class="opt">optional</span></td><td class="type"><a class="ref" href="#def-WorktreeConfigSection">WorktreeConfigSection</a></td><td class="desc">`[worktree]` section (currently `[worktree.auto_gc]` only).</td></tr>
 <tr class="f" data-name="worktree_pool"><th><code><a class="ref" href="#def-WorktreePoolConfig">worktree_pool</a></code></th><td><span class="opt">optional</span></td><td class="type"><a class="ref" href="#def-WorktreePoolConfig">WorktreePoolConfig</a></td><td class="desc">Deprecated `[worktree_pool]` section. The pre-warmed worktree pool was deleted (never wired into production).<br>The section is still parsed so existing user configs don't trip unknown-key warnings.</td></tr>
 </tbody></table></section>
-<section id="model"><h2><code>[model.&lt;id&gt;]</code> override rows — <a class="ref" href="#def-ConfigModelOverride">ConfigModelOverride</a> (56 fields)</h2>
+<section id="model"><h2><code>[model.&lt;id&gt;]</code> override rows — <a class="ref" href="#def-ConfigModelOverride">ConfigModelOverride</a> (57 fields)</h2>
 <p class="lead">A `[model.foo]` entry from config.toml, parsed directly from raw TOML (bypassing deep merge).<br>Scalar fields are `Option` so absent means &quot;inherit from defaults/prefetched&quot;.<br>The collection fields (`extra_headers`, `reasoning_efforts`) merge only when non-empty and so cannot express &quot;override to empty.&quot;</p>
 <table><thead><tr><th>field</th><th>required</th><th>type</th><th>description (verbatim schema text)</th></tr></thead><tbody>
 <tr class="f" data-name="agent_type"><th><code>agent_type</code></th><td><span class="opt">optional</span></td><td class="type"><span class="t">string</span><span class="optmark" title="nullable (Option)">?</span></td><td class="desc"><span class="dash">—</span></td></tr>
@@ -149,6 +149,7 @@ footer { max-width:1200px; margin:0 auto; padding:12px 32px 32px; color:var(--mu
 <tr class="f" data-name="mtls_cert_dir"><th><code>mtls_cert_dir</code></th><td><span class="opt">optional</span></td><td class="type"><span class="t">string</span><span class="optmark" title="nullable (Option)">?</span></td><td class="desc">Directory containing this model's mTLS client certificate and private key.<br>Requires one HTTPS `base_url`; an alternate `api_base_url` is rejected.</td></tr>
 <tr class="f" data-name="multi_agent_v2"><th><code>multi_agent_v2</code></th><td><span class="opt">optional</span></td><td class="type"><span class="t">boolean</span><span class="optmark" title="nullable (Option)">?</span></td><td class="desc">Per-model native (v2) multi-agent gate (MA-3, spec Q1.2); `None` = dark.</td></tr>
 <tr class="f" data-name="name"><th><code>name</code></th><td><span class="opt">optional</span></td><td class="type"><span class="t">string</span><span class="optmark" title="nullable (Option)">?</span></td><td class="desc"><span class="dash">—</span></td></tr>
+<tr class="f" data-name="normalize_content_types"><th><code>normalize_content_types</code></th><td><span class="opt">optional</span></td><td class="type"><span class="t">boolean</span><span class="optmark" title="nullable (Option)">?</span></td><td class="desc">Rewrite Responses `input_text`/`output_text` parts to `&quot;text&quot;` for a<br>text-only shim. Absent = inherit (baked rows ship false). `true` opts<br>the row in; `false` clears a donor that set it.</td></tr>
 <tr class="f" data-name="notice"><th><code>notice</code></th><td><span class="opt">optional</span></td><td class="type"><a class="ref" href="#def-ModelNotice">ModelNotice</a><span class="optmark" title="nullable (Option)">?</span></td><td class="desc">A notice with blank `text` clears the inherited one.</td></tr>
 <tr class="f" data-name="query_params"><th><code>query_params</code></th><td><span class="opt">optional</span></td><td class="type"><span class="t">object</span> <span class="t">map&mdash;</span><span class="t">string</span></td><td class="desc"><span class="dash">—</span></td></tr>
 <tr class="f" data-name="rate_limit_retry_threshold"><th><code>rate_limit_retry_threshold</code></th><td><span class="opt">optional</span></td><td class="type"><span class="t">integer</span> <code>uint32</code> <span class="t">min 0</span><span class="optmark" title="nullable (Option)">?</span></td><td class="desc"><span class="dash">—</span></td></tr>
@@ -338,7 +339,7 @@ footer { max-width:1200px; margin:0 auto; padding:12px 32px 32px; color:var(--mu
 </tbody></table></section>
 
 </main>
-<footer>Rendered deterministically from the live schema: sorted traversal, no timestamps, std-only, self-contained (no external assets). Self-identifies via fnv1a-64 content hash <code>4344dbd0e8eb84e1</code> over the canonicalized, default-stripped schema JSON. Guarded by the golden <code>agent::config_schema_tests::config_reference_html_matches</code>.</footer>
+<footer>Rendered deterministically from the live schema: sorted traversal, no timestamps, std-only, self-contained (no external assets). Self-identifies via fnv1a-64 content hash <code>f48b2dbaf0fc40cc</code> over the canonicalized, default-stripped schema JSON. Guarded by the golden <code>agent::config_schema_tests::config_reference_html_matches</code>.</footer>
 <script>
 (function () {
   var box = document.getElementById('q');

@@ -84,6 +84,10 @@ pub const SCHEMA_ONLY_ALLOWED: &[&str] = &[
     // never a baked catalog parameter (the `ModelInfo` default is empty and is
     // `skip_serializing_if = is_empty`). Config-only, like the sampling knobs.
     "deferred_tools",
+    // Responses content-part rewrite (opt-in only). No shipped baked row is
+    // on a text-only shim, so the catalog default stays false and the flag
+    // is set from config.toml `[model.<id>]` when a shim still needs "text".
+    "normalize_content_types",
 ];
 
 /// `struct ∩ schema` members excluded from the curation-required set:

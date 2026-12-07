@@ -51,7 +51,18 @@ fn selftest_happy_path_passes() {
             .required_fields
             .contains(&"context_window".to_string())
     );
-    assert_eq!(report.schema_properties.len(), 56); // + config-only request/window/notice overrides
+    assert_eq!(report.schema_properties.len(), 57); // + config-only normalize_content_types
+    assert!(
+        report
+            .schema_properties
+            .contains(&"normalize_content_types".to_string())
+    );
+    assert!(gate::SCHEMA_ONLY_ALLOWED.contains(&"normalize_content_types"));
+    assert!(
+        !report
+            .required_fields
+            .contains(&"normalize_content_types".to_string())
+    );
     assert!(
         report
             .schema_properties
