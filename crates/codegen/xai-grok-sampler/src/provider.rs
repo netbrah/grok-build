@@ -1052,22 +1052,11 @@ mod tests {
     }
 
     // ─────────────────────────────────────────────────────────────────────────
-    // apex-ayl.77 INGRESS-NORMALIZE-1 — E2 add (JIG §6.3, adjudicated into
-    // scope): the L0 invariant for the family-less responses-wire row.
-    //
-    // Today `is_openai_family("")` = TRUE (the `family.is_empty()` arm at
-    // provider.rs:111), so a family-less row on a vLLM shim SILENTLY SKIPS
-    // `normalize_content_types`. The fires-vs-named-flag ruling is a
-    // PRODUCTION-BEHAVIOR change: picking "fires" (R-A) would (a) rewrite
-    // input_text->text for any genuinely OpenAI-native row that merely has an
-    // empty family (risking the SOL/OpenAI path, whose byte-identity is pinned
-    // by `openai_families_are_byte_identical` incl. its `""` member), and
-    // (b) require amending that pinned test. Per brief §6 this is therefore
-    // marked **ADJUDICATION-NEEDED**: both arms are designed in the SDD
-    // (§3.5), and the scratch state below is NON-PRESUPPOSING — it pins the
-    // current behavior as a regression guard and stages the fire-case test as
-    // `#[ignore]` (present, compiles, does not run until the ruling lands).
-    // Reasoned default (SDD §3.5): R-B (named-flag opt-in).
+    // apex-ayl.77 INGRESS-NORMALIZE-1 — E2, ruling R-B (named-flag opt-in).
+    // The family-derived default is gone: `normalize_content_types` rewrites
+    // input_text/output_text to "text" only when the row flag is true. The
+    // empty family is no longer a special case of a removed is_openai_family
+    // helper; without the flag every family keeps spec parts.
     // ─────────────────────────────────────────────────────────────────────────
 
     /// E2 named-family regression guard (PASSES at RED, must keep passing at
