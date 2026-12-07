@@ -5127,8 +5127,8 @@ pub struct ModelEntryConfig {
     pub supports_backend_search: bool,
     /// apex-ayl.77 E2 ruling R-B (binding flag spec): rewrite
     /// `input_text`/`output_text` content parts to `"text"` for a Responses
-    /// shim that rejects the native part types. Row-level named opt-in; the
-    /// flagless path is byte-identical to the pre-cut status quo.
+    /// shim that rejects the native part types. Row-level named opt-in; no
+    /// model family implies it, and a row without it keeps the spec parts.
     #[serde(default, skip_serializing_if = "is_false")]
     pub normalize_content_types: bool,
     /// Per-model config for the `x-compactions-remaining` header; `None` disables it.
@@ -5360,6 +5360,10 @@ pub struct ConfigModelOverride {
     pub supports_reasoning_effort: Option<bool>,
     pub reasoning_efforts: Vec<ReasoningEffortOption>,
     pub supports_backend_search: Option<bool>,
+    /// Rewrite Responses `input_text`/`output_text` parts to `"text"` for a
+    /// text-only shim. Absent = inherit (baked rows ship false). `true` opts
+    /// the row in; `false` clears a donor that set it.
+    pub normalize_content_types: Option<bool>,
     /// Aliases must be registered in `config_model_override_parse::ALIASES`; serde rejects a table that contains both spellings otherwise.
     #[serde(alias = "send_compactions_remaining")]
     pub compactions_remaining: Option<CompactionsRemaining>,
@@ -5566,6 +5570,9 @@ impl ConfigModelOverride {
         if let Some(v) = self.supports_backend_search {
             entry.info.supports_backend_search = v;
         }
+        if let Some(v) = self.normalize_content_types {
+            entry.info.normalize_content_types = v;
+        }
         if self.compactions_remaining.is_some() {
             entry.info.compactions_remaining = self.compactions_remaining;
         }
@@ -5754,8 +5761,8 @@ pub struct ModelInfo {
     /// apex-ayl.77 E2 ruling R-B — the BINDING row key (`[model.<id>]` /
     /// catalog row). Named opt-in to rewrite `input_text`/`output_text`
     /// content parts to `"text"` for a Responses shim that rejects the
-    /// native part types (family-less rows are the intended population).
-    /// Absent/false = pre-cut status quo (byte-identical wire).
+    /// native part types. Absent/false = spec parts on the wire, whatever
+    /// the row's `model_family`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub normalize_content_types: bool,
     /// Per-model config for the `x-compactions-remaining` header; `None` disables it.
