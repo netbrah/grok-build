@@ -3,11 +3,11 @@
   "id": "first-party-hosted",
   "kind": "first-party",
   "status": "UNVERIFIED-ON-THIS-MACHINE",
-  "machine": "hosted tool_search=server on gpt-6.1-terra; deferred builtin list_dir",
+  "machine": "hosted tool_search=server on gpt-6.1-terra; local stdio MCP echo member say",
   "seed_mode": "profile",
   "binary_flavor": "feat/hosted-tool-search release grok-responses; headless only",
-  "expected_version": "grok 1.0.45 (c9d2cb5aecbf) [stable]",
-  "expected_binary_sha256": "f889bec5de034a5782b0db843f5108e3302b9515db518e1cd1b809883efefc8a",
+  "expected_version": "grok 1.0.45 (b4bbbf98a659) [stable]",
+  "expected_binary_sha256": "6963490c1816af3b5a4be80beca8c886deb551a94216beea6b70b527d83aa919",
   "catalogue_origin": "https://api.openai.com",
   "catalogue_base_url": "https://api.openai.com/v1",
   "default_env_key": "OPENAI_API_KEY",
@@ -63,7 +63,6 @@
       "model_family": "codex",
       "reasoning_effort": "low",
       "tool_search": "server",
-      "deferred_tools": "list_dir",
       "supports_search_tool": false
     }
   },
@@ -78,10 +77,10 @@
     }
   ],
   "notes": [
-    "Hosted variant of the first-party profile. tool_search is server. The deferred name is the builtin list_dir. This run is H5 mechanics, builtin, not H5.",
-    "Model id gpt-6.1-terra is the only /v1/models id matching 6.1 and terra on 2026-11-30.",
+    "Hosted variant of the first-party profile. tool_search is server. No builtin is deferred. The live session runs a local stdio MCP server named echo whose only member is say. Eligible Codex rows defer that member inside the namespace mcp__echo.",
+    "Model id gpt-6.1-terra is the only /v1/models id matching 6.1 and terra on 2026-12-07.",
     "remote_compaction_v2 is on, model_family is codex, and max_completion_tokens is 20000 so headless /compact uses the production remote builder: POST /responses with header x-codex-beta-features: remote_compaction_v2.",
-    "Re-run POST budget is 8, including the session-title side-call, the remote compaction, probes, and retries. The first run already spent 2 of the campaign cap of 10.",
+    "This run's POST budget is 8, including the session-title side-call, the remote compaction, probes, and retries. It does not spend the exhausted original 10-POST cap.",
     "The first-prompt session title cannot be turned off from this profile. Title refresh follows features.turn_summary, which the seeder sets false.",
     "Proxy arms are not this profile. Evidence stays outside git. Paths are environment placeholders, expanded at init."
   ]
