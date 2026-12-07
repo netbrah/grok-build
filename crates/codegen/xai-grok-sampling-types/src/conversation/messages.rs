@@ -1490,8 +1490,14 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                         // ANSWER half: the tool_result with the
                         // tool_reference list.
                         let names = d2_answer_reference_names(item);
-                        let backed =
-                            !names.is_empty() && names.iter().all(|n| d2_declared.contains(n));
+                        let native_answer =
+                            item.kind() == tool_search::ToolSearchKind::ToolSearchToolResult;
+                        let backed = !names.is_empty()
+                            && if native_answer {
+                                names.iter().any(|n| d2_declared.contains(n))
+                            } else {
+                                names.iter().all(|n| d2_declared.contains(n))
+                            };
                         let paired_id = (backed)
                             .then(|| item.call_id().map(str::to_owned))
                             .flatten()
@@ -1509,6 +1515,21 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                             });
                         match paired_id {
                             Some(tool_use_id) => {
+                                let names = if native_answer {
+                                    let (names, dropped_names): (Vec<_>, Vec<_>) = names
+                                        .into_iter()
+                                        .partition(|name| d2_declared.contains(name));
+                                    if !dropped_names.is_empty() {
+                                        tracing::warn!(
+                                            n_dropped = dropped_names.len(),
+                                            ?dropped_names,
+                                            "D2 discovery answer references filtered"
+                                        );
+                                    }
+                                    names
+                                } else {
+                                    names
+                                };
                                 // Close the assistant message carrying the
                                 // tool_use BEFORE the tool_result opens, so
                                 // the pair is adjacent whatever item follows
