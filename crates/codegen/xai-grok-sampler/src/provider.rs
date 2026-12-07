@@ -40,11 +40,14 @@
 //! carries) and the catalog's per-model `info.multi_agent_v2` field (the
 //! §10 contingency source) are distinct and untouched.
 //!
-//! For non-OpenAI providers (`model_family = "glm"`, etc.) content part
-//! types `input_text`/`output_text` are normalized to `"text"` so
-//! Responses→ChatCompletions shims (vLLM/SGLang) accept the request. The
-//! item injection runs BEFORE the normalization, so a freshly injected item
-//! is swept with the rest of the input.
+//! Content part types `input_text`/`output_text` are rewritten to `"text"`
+//! only for a row that sets the named opt-in `normalize_content_types`
+//! (for a Responses→ChatCompletions shim such as vLLM/SGLang that rejects
+//! the spec part types). There is no family-derived default: every other
+//! Responses row, whatever its `model_family`, keeps spec `input_text`/
+//! `output_text`, because servers that follow the spec reject `"text"`. The
+//! item injection runs BEFORE the rewrite, so a freshly injected item is
+//! swept with the rest of the input.
 //!
 //! Patches are additive and idempotent: they only rewrite fields they own.
 //!
@@ -131,8 +134,9 @@ const EXPLICIT_REQUEST_ONLY_MULTI_AGENT_MODE_TEXT_EXPANDED: &str =
 /// `ultra_wire_effort` is MENU DATA resolved by the shell (ruling
 /// R-MENU-DERIVED) — not a flag: the wire seam carries no flag (R-NO-FLAG;
 /// the deleted `multi_agent_v2` argument was homonym #1, see the module
-/// doc). `normalize_content_types` is the apex-ayl.77 E2 named opt-in for
-/// family-less rows (ruling R-B, binding flag spec); the item injection
+/// doc). `normalize_content_types` is the apex-ayl.77 E2 named opt-in
+/// (ruling R-B, binding flag spec) and the only trigger of the content-type
+/// rewrite: no model family implies it; the item injection
 /// runs BEFORE the normalization so a fresh item is swept with the rest of
 /// the input (T10). `d_anchor` is the caller-side `<multi_agent_mode>`
 /// placement state (STABLE-REMINDER-1, apex-ayl.110): the anchor's home is
@@ -180,23 +184,14 @@ pub fn patch_responses_request(
     };
     inject_multi_agent_mode_item(request_body, mode_text, d_anchor);
 
-    // Content-type normalization for non-OpenAI providers whose Responses
-    // shim expects "text" instead of "input_text"/"output_text". The named
-    // opt-in (apex-ayl.77 E2 ruling R-B, binding flag spec) fires the same
-    // rewrite for a family-less row; the flagless path is byte-identical to
-    // the pre-cut status quo. The call is qualified because the binding
-    // param name shadows the rewrite fn in scope.
-    if !is_openai_family(family) || normalize_content_types {
+    // Content-type rewrite for a Responses shim that expects "text" instead
+    // of "input_text"/"output_text". Row-level named opt-in only (apex-ayl.77
+    // E2 ruling R-B, binding flag spec); the family does not decide. The call
+    // is qualified because the binding param name shadows the rewrite fn in
+    // scope.
+    if normalize_content_types {
         crate::provider::normalize_content_types(request_body);
     }
-}
-
-/// Whether this provider family is OpenAI-native (no content-type normalization needed).
-fn is_openai_family(family: &str) -> bool {
-    family.eq_ignore_ascii_case("xai")
-        || family.eq_ignore_ascii_case("codex")
-        || family.eq_ignore_ascii_case("openai")
-        || family.is_empty()
 }
 
 /// Codex Responses dialect patches (FROZEN arm, apex-ayl.86 — the cut
@@ -668,8 +663,8 @@ mod tests {
             "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}]
         });
         patch_responses_request(&mut body, Some("glm"), None, false, None, &mut DAnchorState::default());
-        // glm gets content-type normalization but no codex patches
-        assert_eq!(body["input"][0]["content"][0]["type"], "text");
+        // glm gets no codex patches and, without the row flag, keeps spec parts
+        assert_eq!(body["input"][0]["content"][0]["type"], "input_text");
     }
 
     /// W-1 T1 companion (AMENDED for apex-ayl.86, ruling R-UNIFIED-ITEM —
@@ -985,7 +980,9 @@ mod tests {
                     {"type": "reasoning", "id": "rs_9", "content": [{"type": "reasoning_text", "text": "t"}], "encrypted_content": "gAAA"}
                 ]
             });
-            patch_responses_request(&mut body, Some(family), Some(ReasoningEffort::Max), false, None, &mut DAnchorState::default());
+            // The row opts in (`normalize_content_types = true`): the shim
+            // rewrite is no longer a family default.
+            patch_responses_request(&mut body, Some(family), Some(ReasoningEffort::Max), true, None, &mut DAnchorState::default());
             let input = body["input"].as_array().unwrap();
             // (a) shim normalization
             let user_part = input
@@ -1132,49 +1129,33 @@ mod tests {
     // no-flag branch stays pinned here by
     // `ingress77_empty_family_no_flag_current_behavior_skips_normalization`.
 
-    /// SDD-71 decision (b) · WAVE-C E2 pin (apex-ayl.71): pins the CURRENT
-    /// truth of `is_openai_family` (def :107-112, empty arm :111 @40ffad1) —
-    /// an empty `model_family` is treated as openai-class, so
-    /// `patch_responses_request` SKIPS `normalize_content_types` (the
-    /// vLLM-shim safety net). Standing L0 invariant test (tripwire, not
-    /// policy); no behavior change in .71. INGRESS-NORMALIZE-1 (.77) re-pins
-    /// this test if it flips the behavior.
+    /// SDD-71 decision (b) · WAVE-C E2 pin, re-pinned when the family-derived
+    /// default was dropped: without the row flag NO family (empty/None
+    /// included) is rewritten to `text`; a qwen row keeps spec `input_text`
+    /// and only `normalize_content_types = true` opts it in.
     #[test]
-    fn is_openai_family_empty_is_true_is_pinned() {
-        assert!(
-            is_openai_family(""),
-            "empty model_family must stay openai-class (.77 owns any flip)"
-        );
-        // The skip consequence, end to end: an empty/None family leaves the
-        // OpenAI-native content part types untouched...
-        let mut body = serde_json::json!({
-            "input": [
-                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
-            ]
-        });
-        // apex-ayl.86: wire-seam arg deleted, `ultra_wire_effort` None.
-        // Post-cut the unified item lands at input[0]; for the empty family
-        // its part type is also `input_text` (normalization skipped), so the
-        // WAVE-C status-quo assertion holds unchanged (SDD §3.7).
-        patch_responses_request(&mut body, None, None, false, None, &mut DAnchorState::default());
-        assert_eq!(
-            body["input"][0]["content"][0]["type"], "input_text",
-            "empty family must SKIP normalize_content_types"
-        );
-        // ...while a vLLM-class family still gets the shim normalization.
-        let mut body = serde_json::json!({
-            "input": [
-                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
-            ]
-        });
-        // apex-ayl.86: wire-seam arg deleted, `ultra_wire_effort` None.
-        // Post-cut the unified item lands at input[0]; for qwen the
-        // normalization sweeps it to `text` like the rest of the input, so
-        // the WAVE-C assertion holds unchanged (SDD §3.7).
-        patch_responses_request(&mut body, Some("qwen"), None, false, None, &mut DAnchorState::default());
+    fn content_type_rewrite_needs_the_row_flag_for_every_family() {
+        let one_user_message = || {
+            serde_json::json!({
+                "input": [
+                    {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+                ]
+            })
+        };
+        // The unified item lands at input[0]; it is swept like the rest.
+        for family in [None, Some(""), Some("qwen")] {
+            let mut body = one_user_message();
+            patch_responses_request(&mut body, family, None, false, None, &mut DAnchorState::default());
+            assert_eq!(
+                body["input"][0]["content"][0]["type"], "input_text",
+                "family {family:?} without the flag must keep spec parts"
+            );
+        }
+        let mut body = one_user_message();
+        patch_responses_request(&mut body, Some("qwen"), None, true, None, &mut DAnchorState::default());
         assert_eq!(
             body["input"][0]["content"][0]["type"], "text",
-            "qwen family must keep normalizing input_text -> text"
+            "qwen row with normalize_content_types = true must still rewrite"
         );
     }
 
@@ -1593,8 +1574,9 @@ mod tests {
     }
 
     /// T10 (SDD §4): the item injection runs BEFORE
-    /// `normalize_content_types` — the fresh item joins the sweep on shim
-    /// families (qwen) and keeps `input_text` on OpenAI-native families.
+    /// `normalize_content_types` — the fresh item joins the sweep on a row that
+    /// sets the flag (qwen here) and keeps `input_text` on OpenAI-native
+    /// families.
     #[test]
     fn injection_runs_before_normalization() {
         let mut body = serde_json::json!({ "input": [user_item("hi")] });
@@ -1602,14 +1584,14 @@ mod tests {
             &mut body,
             Some("qwen"),
             Some(ReasoningEffort::Ultra),
-            false,
+            true,
             Some(ReasoningEffort::Xhigh),
             &mut DAnchorState::default(),
         );
         assert_eq!(
             mode_items(&body)[0]["content"][0]["type"],
             "text",
-            "qwen (shim class) sweeps the fresh item input_text -> text"
+            "a flagged qwen row sweeps the fresh item input_text -> text"
         );
         let mut body = serde_json::json!({ "input": [user_item("hi")] });
         patch_responses_request(&mut body, Some("codex"), Some(ReasoningEffort::Ultra), false, None, &mut DAnchorState::default());
