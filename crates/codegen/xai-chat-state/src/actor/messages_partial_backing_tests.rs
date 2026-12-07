@@ -203,6 +203,57 @@ async fn t11_output_answer_keeps_all_or_nothing_backing() {
             .iter()
             .any(|block| block["type"] == "tool_result" && block["tool_use_id"] == SECOND)
     );
+    assert!(
+        !blocks(&body)
+            .iter()
+            .any(|block| block["type"] == "tool_use" && block["id"] == SECOND)
+    );
+}
+
+#[tokio::test]
+async fn a1_native_result_keeps_materialised_backing() {
+    let mut request = appended_request(HAIKU_NAMES, "fleet__storage_volume_size").await;
+    let materialised = "materialised_lookup";
+    assert!(request.tools.iter().all(|tool| tool.name != materialised));
+    let insertion = request
+        .items
+        .iter()
+        .position(|item| {
+            item.discovery().is_some_and(|item| {
+                item.kind() == xai_grok_sampling_types::tool_search::ToolSearchKind::ServerToolUse
+                    && item.call_id() == Some(FIRST)
+            })
+        })
+        .unwrap();
+    request.items.insert(
+        insertion,
+        discovery_item(json!({
+            "type":"tool_search_output", "call_id":"materialised_search",
+            "status":"completed", "execution":"client",
+            "tools":[{"type":"function", "name":materialised,
+                "description":"Synthetic materialised tool",
+                "parameters":{"type":"object","properties":{}}}]
+        })),
+    );
+    replace_result(
+        &mut request,
+        SECOND,
+        Some(SECOND),
+        &[materialised, "undeclared_lookup"],
+    );
+    let body = wire(&request);
+    assert_pairs(&body);
+    assert_references(&body, SECOND, &[materialised]);
+    let declaration = body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == materialised)
+        .unwrap();
+    assert_eq!(
+        declaration["input_schema"],
+        json!({"type":"object","properties":{}})
+    );
 }
 
 #[derive(Clone, Default)]
