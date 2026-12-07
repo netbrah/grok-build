@@ -8229,9 +8229,12 @@ impl crate::ChatPersistence for C29StoredHistory {
 }
 
 // c29: Selected (admitted Messages) row, completed Messages group,
-// ReloadNativeHistoryFromDisk, then plan. Asserts current behavior (Keep)
-// via the add35 mint (`persistence.rs:363-366`). Scope pending øp; flips to
-// flatten if resume is excluded. No live-capture marker.
+// ReloadNativeHistoryFromDisk, then plan. Asserts Keep via the add35 mint
+// (`persistence.rs:363-366`). Ruled by øp on 2026-12-07: merge-as-is at
+// 4adb4a24, so resume-after-restart counts and the Keep assertion stands.
+// §15 of swarm/native-playback/HANDOFF-apex-harness-mac.md is context for
+// that merge (Mac live check, no product finding); it is not itself the
+// resume-after-restart ruling. No live-capture marker.
 #[tokio::test]
 async fn c29_reloaded_completed_messages_group_keeps_via_live_mint() {
     use xai_grok_sampling_types::conversation::projection::{
@@ -8834,6 +8837,90 @@ async fn f4_non_completed_messages_group_mints_no_live_source() {
             .is_ok_and(|actions| actions.contains(&NativeHistoryAction::Keep));
         assert!(!kept, "a {expected_state} group does not Keep");
     }
+}
+
+// N2 close (follow-up on #36 / #41): F4a Demotes on a Responses/AzStrict route
+// for two independent reasons, so dropping `backend == Messages` from
+// messages_keep_route (projection.rs:902-905) leaves F4a green. This fixture
+// makes that clause decide the outcome. Both arms use a Messages dialect, so
+// `supported` (projection.rs:923-932) passes and keep_route alone decides.
+// The same Completed Messages group is planned on an admitted Messages
+// backend (Keep) and on an admitted ChatCompletions backend (Demote; that
+// backend is in the early Demote set at projection.rs:906-910). The mint
+// still fires on the ChatCompletions arm. A mutant that drops
+// `backend == Messages` from the Keep route Keeps the ChatCompletions arm,
+// and this test goes red.
+#[tokio::test]
+async fn n2_admitted_chat_completions_route_demotes_because_keep_route_requires_messages_backend() {
+    use xai_grok_sampling_types::conversation::projection::{
+        Boundary, NativeHistoryAction, NativeReplayDialect, NativeReplayDomain, TargetRoute,
+        NATIVE_LIVE_MESSAGES_RECEIPT_ID,
+    };
+    use xai_grok_sampling_types::{ApiBackend, SearchAdmission};
+    let stored = append_accepted_55(false, false, false).await;
+    let group = stored
+        .ledger
+        .groups
+        .iter()
+        .find(|group| group.family == "Messages" && group.state == "Completed")
+        .expect("a Completed Messages group");
+    let route = TargetRoute::new(
+        ApiBackend::ChatCompletions,
+        Boundary::AzStrict,
+        SearchAdmission {
+            supports_search_tool: true,
+            has_searchable_tools: true,
+        },
+    );
+    assert!(route.admission().admitted());
+    assert_ne!(
+        route.backend(),
+        ApiBackend::Messages,
+        "production keep_route must be false because of the backend clause"
+    );
+    let domain = NativeReplayDomain {
+        backend: ApiBackend::ChatCompletions,
+        dialect: NativeReplayDialect::Messages,
+        model: "chat-completions-row".into(),
+        row: "chat-completions-row".into(),
+        provider: "offline".into(),
+        deployment: "local".into(),
+        deployment_revision: "1".into(),
+        endpoint: "http://127.0.0.1/v1/chat/completions".into(),
+        principal: "offline".into(),
+    };
+    let (origin, qualification) = stored.qualification_for(group, &route, &domain, route.boundary());
+    assert_eq!(
+        qualification.source.as_ref(),
+        Some(&domain),
+        "the mint does not look at the route backend"
+    );
+    assert_eq!(origin.owner_model_id.as_deref(), Some(domain.model.as_str()));
+    assert_eq!(
+        qualification.receipt.as_ref().map(|receipt| receipt.receipt_id.as_str()),
+        Some(NATIVE_LIVE_MESSAGES_RECEIPT_ID)
+    );
+    let request = xai_grok_sampling_types::ConversationRequest::default();
+    let (messages_route, messages_domain) = keep_route();
+    assert_eq!(messages_route.backend(), ApiBackend::Messages);
+    assert!(messages_route.admission().admitted());
+    assert_eq!(messages_domain.dialect, NativeReplayDialect::Messages);
+    let messages_actions = stored
+        .qualified_group_actions(&request, &messages_route, &messages_domain)
+        .expect("the Messages backend arm Keeps; it is not refused");
+    assert!(
+        messages_actions.contains(&NativeHistoryAction::Keep),
+        "the same group on a Messages backend Keeps because keep_route is true, actions={messages_actions:?}"
+    );
+    let actions = stored
+        .qualified_group_actions(&request, &route, &domain)
+        .expect("a minted group Demotes; it is not refused");
+    assert!(
+        !actions.is_empty() && actions.iter().all(|action| *action == NativeHistoryAction::F),
+        "a Messages group on a ChatCompletions route is flattened because keep_route requires backend Messages, actions={actions:?}"
+    );
+    assert_eq!(stored.source.producing_bindings[0].origin["status"], "Unknown");
+    assert_eq!(stored.source.producing_bindings[0].receipt, None);
 }
 
 fn u2_native_attempt(
