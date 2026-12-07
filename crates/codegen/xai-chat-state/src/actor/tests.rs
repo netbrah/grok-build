@@ -8840,15 +8840,14 @@ async fn f4_non_completed_messages_group_mints_no_live_source() {
 // N2 close (follow-up on #36 / #41): F4a Demotes on a Responses/AzStrict route
 // for two independent reasons, so dropping `backend == Messages` from
 // messages_keep_route (projection.rs:902-905) leaves F4a green. This fixture
-// makes that clause decide the outcome. An admitted ChatCompletions route
-// holding a Completed Messages group still mints (the mint ignores the route
-// backend). The domain uses a Messages dialect, which ChatCompletions allows
-// in `NativeReplayDomain::complete`, so `supported` (projection.rs:929-932)
-// would pass if messages_keep_route were true. On production it is not: the
-// route is not Messages, ChatCompletions is in the early Demote set
-// (projection.rs:906-910), and the group is flattened (F), never Kept, and
-// not refused. A mutant that drops `backend == Messages` from the Keep route
-// therefore Keeps, and this test goes red.
+// makes that clause decide the outcome. Both arms use a Messages dialect, so
+// `supported` (projection.rs:923-932) passes and keep_route alone decides.
+// The same Completed Messages group is planned on an admitted Messages
+// backend (Keep) and on an admitted ChatCompletions backend (Demote; that
+// backend is in the early Demote set at projection.rs:906-910). The mint
+// still fires on the ChatCompletions arm. A mutant that drops
+// `backend == Messages` from the Keep route Keeps the ChatCompletions arm,
+// and this test goes red.
 #[tokio::test]
 async fn n2_admitted_chat_completions_route_demotes_because_keep_route_requires_messages_backend() {
     use xai_grok_sampling_types::conversation::projection::{
@@ -8900,6 +8899,17 @@ async fn n2_admitted_chat_completions_route_demotes_because_keep_route_requires_
         Some(NATIVE_LIVE_MESSAGES_RECEIPT_ID)
     );
     let request = xai_grok_sampling_types::ConversationRequest::default();
+    let (messages_route, messages_domain) = keep_route();
+    assert_eq!(messages_route.backend(), ApiBackend::Messages);
+    assert!(messages_route.admission().admitted());
+    assert_eq!(messages_domain.dialect, NativeReplayDialect::Messages);
+    let messages_actions = stored
+        .qualified_group_actions(&request, &messages_route, &messages_domain)
+        .expect("the Messages backend arm Keeps; it is not refused");
+    assert!(
+        messages_actions.contains(&NativeHistoryAction::Keep),
+        "the same group on a Messages backend Keeps because keep_route is true, actions={messages_actions:?}"
+    );
     let actions = stored
         .qualified_group_actions(&request, &route, &domain)
         .expect("a minted group Demotes; it is not refused");
