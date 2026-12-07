@@ -1418,8 +1418,12 @@ impl ChatStateActor {
                 )?,
             ),
         };
+        // Disk divergence is checked whenever a generation exists. A digest
+        // left by the previous projection commit must not skip the read:
+        // a native write can land on disk after the actor times out, and the
+        // jsonl CAS would then return a plain StaleHistory (u1a).
         let checkpoint =
-            if checkpoint.record.generation != 0 && checkpoint.authority_digest.is_none() {
+            if checkpoint.record.generation != 0 {
                 let read = tokio::time::timeout(
                     std::time::Duration::from_secs(5),
                     self.persistence.read_native_history(),
