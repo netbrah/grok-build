@@ -532,6 +532,10 @@ impl ChatStateActor {
                 let diverged = self.diverge_native_checkpoint_from_disk();
                 let _ = reply.send(diverged);
             }
+            ChatStateCommand::LandTimedOutNativeWrite { reply } => {
+                let result = self.land_timed_out_native_write().await;
+                let _ = reply.send(result);
+            }
             ChatStateCommand::SeedNativeWaitingClient { client_id, reply } => {
                 let seeded = self.seed_native_waiting_client(client_id);
                 let _ = reply.send(seeded);
@@ -1060,6 +1064,66 @@ impl ChatStateActor {
         true
     }
 
+    /// Persist one successor generation and leave memory where it is.
+    /// A late ack: disk moves, the authority digest in memory stays `Some`.
+    async fn land_timed_out_native_write(&mut self) -> Result<(), String> {
+        use crate::persistence::native::{NativeAppendAck, NativeWrite, digest};
+        let current = self
+            .state
+            .native
+            .checkpoint
+            .clone()
+            .ok_or_else(|| "no native checkpoint".to_owned())?;
+        if current.record.generation == 0 {
+            return Err("checkpoint generation is 0".to_owned());
+        }
+        if current.authority_digest.is_none() {
+            return Err("authority digest is unset; this stimulus must not clear it".to_owned());
+        }
+        let digest_before = current.authority_digest.clone();
+        let bytes_before = current.bytes.clone();
+        let generation_before = current.record.generation;
+        let successor = current
+            .successor_generation()
+            .map_err(|reason| format!("successor generation refused: {reason:?}"))?;
+        let expected_generation = successor.record.generation;
+        let expected_digest = digest(&successor.bytes);
+        let write = NativeWrite {
+            previous_generation: generation_before,
+            transaction: format!("late-ack:{expected_generation}"),
+            checkpoint: std::sync::Arc::new(successor),
+        };
+        let ack = self
+            .persistence
+            .persist_native_checkpoint_and_ack(
+                write,
+                crate::persistence::native::NativePendingProtection::default(),
+            )
+            .await
+            .map_err(|_| "native generation persist reply dropped".to_owned())?
+            .map_err(|reason| format!("native generation persist refused: {reason:?}"))?;
+        match ack {
+            NativeAppendAck::Applied {
+                generation,
+                digest: got,
+            } if generation == expected_generation && got == expected_digest => {}
+            other => return Err(format!("unexpected native generation ack: {other:?}")),
+        }
+        let still = self
+            .state
+            .native
+            .checkpoint
+            .as_ref()
+            .ok_or_else(|| "timed-out write dropped the checkpoint".to_owned())?;
+        if still.authority_digest != digest_before
+            || still.bytes != bytes_before
+            || still.record.generation != generation_before
+        {
+            return Err("timed-out write mutated the in-memory checkpoint".to_owned());
+        }
+        Ok(())
+    }
+
     /// Point the in-memory checkpoint at one waiting client so the native
     /// handoff can see a live exchange. Disk is left alone. Production turns
     /// do not call this.
@@ -1354,8 +1418,12 @@ impl ChatStateActor {
                 )?,
             ),
         };
+        // Disk divergence is checked whenever a generation exists. A digest
+        // left by the previous projection commit must not skip the read:
+        // a native write can land on disk after the actor times out, and the
+        // jsonl CAS would then return a plain StaleHistory (u1a).
         let checkpoint =
-            if checkpoint.record.generation != 0 && checkpoint.authority_digest.is_none() {
+            if checkpoint.record.generation != 0 {
                 let read = tokio::time::timeout(
                     std::time::Duration::from_secs(5),
                     self.persistence.read_native_history(),

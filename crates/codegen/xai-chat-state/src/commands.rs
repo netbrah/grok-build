@@ -484,6 +484,13 @@ pub enum ChatStateCommand {
     DivergeNativeCheckpointFromDisk {
         reply: oneshot::Sender<bool>,
     },
+    /// Test stimulus: persist the next native generation on disk and leave the
+    /// in-memory checkpoint, including its authority digest, unchanged.
+    /// Production turns do not send this. The late-ack disk-CAS test does,
+    /// after a preparation is sealed and before commit.
+    LandTimedOutNativeWrite {
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     /// Test stimulus: mark the in-memory checkpoint as a live handoff that is
     /// still waiting on `client_id`. Production turns do not send this.
     SeedNativeWaitingClient {
