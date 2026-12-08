@@ -2715,6 +2715,11 @@ fn native_power_loss_copy(
     dropped
 }
 
+/// Two acknowledged commits, the second reusing dependencies the first made durable, then power
+/// loss. Assumption: the simulated loss drops only native dependency files the log does not show as
+/// fully synced. Every other file in the fixture tree (chat history, authority and control files)
+/// is assumed already durable and is kept as written, so this checks the dependency table, not
+/// those files' own barriers.
 #[tokio::test(flavor = "current_thread")]
 async fn native_projection_reused_dependencies_survive_power_loss_after_ack() {
     use crate::session::acp_session::native_history_policy_tests::native_projection_disk_fixture;
@@ -2919,6 +2924,9 @@ async fn native_projection_kill_during_reusing_commit_keeps_acknowledged_depende
                     })
                     .collect();
                 let mut survivors = native_logged_durable(&events, target.path());
+                // Assumption: dependency files already in the pristine tree before the child ran
+                // were durable, as files left by an earlier, cleanly finished process would be.
+                // Power loss therefore drops only what the child wrote and did not fully sync.
                 survivors.extend(preexisting);
                 let crashed = tempfile::tempdir().unwrap();
                 let dropped = native_power_loss_copy(target.path(), crashed.path(), &survivors);
@@ -3160,6 +3168,112 @@ async fn native_durable_flag_is_not_inferred_from_an_existing_file() {
             assert!(
                 !trace.lock().unwrap().iter().any(|(name, _)| *name == "dependency_durable_reuse"),
                 "nothing on a never-synced tree is reused"
+            );
+        })
+        .await;
+}
+
+/// Commit the fixture on a fresh tree, change the acknowledged-durable `relative` with `change`,
+/// and commit again. Returns (second commit succeeded, second commit synced that file, second
+/// commit reused some dependency).
+async fn native_stamp_recommit(
+    template: &std::path::Path,
+    fixture: &crate::session::acp_session::native_history_policy_tests::NativeProjectionDiskFixture,
+    relative: &std::path::Path,
+    change: impl FnOnce(&std::path::Path),
+) -> (bool, bool, bool) {
+    let tree = native_rule_tree(template);
+    let target = tree.path().join(relative);
+    native_rule_adapter(tree.path(), NativeRuleTrace::default(), None)
+        .persist_native_projection_and_ack(&fixture.info, fixture.write.clone())
+        .await
+        .unwrap();
+    assert!(
+        super::native_durable::remembered(&target),
+        "the first commit made {relative:?} durable"
+    );
+    change(&target);
+    let trace = NativeRuleTrace::default();
+    let second = native_rule_adapter(tree.path(), trace.clone(), None)
+        .persist_native_projection_and_ack(&fixture.info, fixture.write.clone())
+        .await;
+    let reused = trace
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(name, _)| *name == "dependency_durable_reuse");
+    (second.is_ok(), native_rule_synced(&trace, &target), reused)
+}
+
+/// The durable flag holds only while the path is still the file this process synced. A dependency
+/// the first commit made durable is replaced or rewritten behind the process's back (an outside
+/// writer, a delete that never told the table, inode reuse), and the next commit must take the full
+/// path for it: a new barrier for the same bytes in a new file, the byte compare's refusal for
+/// changed bytes.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn native_durable_flag_needs_the_same_file_not_the_same_path() {
+    use crate::session::acp_session::native_history_policy_tests::native_projection_disk_fixture;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let fixture = native_projection_disk_fixture().await;
+            let template = native_rule_tree(fixture.directory.path());
+            let preexisting = native_dependency_files(template.path());
+            let relative = fixture
+                .write
+                .checkpoint
+                .blobs
+                .keys()
+                .map(|hash| std::path::Path::new("native_history/blobs").join(format!("{hash}.json")))
+                .find(|relative| preexisting.contains(relative))
+                .expect("the commit retains a dependency already on disk");
+
+            let untouched = native_stamp_recommit(template.path(), &fixture, &relative, |_| {}).await;
+            assert_eq!(
+                untouched,
+                (true, false, true),
+                "control: an unchanged durable file is reused, not synced again"
+            );
+
+            let replaced = native_stamp_recommit(template.path(), &fixture, &relative, |target| {
+                let bytes = std::fs::read(target).unwrap();
+                let staged = target.with_extension("replacement");
+                std::fs::write(&staged, &bytes).unwrap();
+                std::fs::rename(&staged, target).unwrap();
+            })
+            .await;
+            assert_eq!(
+                (replaced.0, replaced.1),
+                (true, true),
+                "a rename-replace with the same bytes is a new file and is synced again"
+            );
+
+            let rewritten = native_stamp_recommit(template.path(), &fixture, &relative, |target| {
+                use std::io::Write;
+                let mut bytes = std::fs::read(target).unwrap();
+                bytes[0] ^= 0x20;
+                let mut file = std::fs::OpenOptions::new().write(true).open(target).unwrap();
+                file.write_all(&bytes).unwrap();
+                file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(10))
+                    .unwrap();
+            })
+            .await;
+            assert_eq!(
+                (rewritten.0, rewritten.1),
+                (false, false),
+                "same-size changed bytes reach the byte compare, which refuses before any barrier"
+            );
+
+            let recreated = native_stamp_recommit(template.path(), &fixture, &relative, |target| {
+                let bytes = std::fs::read(target).unwrap();
+                std::fs::remove_file(target).unwrap();
+                std::fs::write(target, &bytes).unwrap();
+            })
+            .await;
+            assert_eq!(
+                (recreated.0, recreated.1),
+                (true, true),
+                "a delete and recreate, which may reuse the inode, is synced again"
             );
         })
         .await;
