@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Sequential TLC over reconcile-cfgs.txt. Logs are made path-free: TLC's "Parsing file"
 # header lines are rewritten to the module file name only.
-# usage: JAVA=/path/to/java TLA2TOOLS=/path/to/tla2tools.jar ./run-reconcile.sh
+# usage: [LIST=crash-cfgs.txt OUT=logs/reconcile-crash] JAVA=/path/to/java TLA2TOOLS=/path/to/tla2tools.jar ./run-reconcile.sh
 set -u
 cd "$(dirname "$0")"
 JAVA=${JAVA:-java}; JAR=${TLA2TOOLS:?set TLA2TOOLS to tla2tools.jar}
-OUT=logs/reconcile; mkdir -p "$OUT"
+LIST=${LIST:-reconcile-cfgs.txt}; OUT=${OUT:-logs/reconcile}; mkdir -p "$OUT"
 SUM=$OUT/summary.tsv; printf 'name\tmodule\texit\tresult\tgenerated\tdistinct\tdepth\tfinished\n' > "$SUM"
-for n in $(cat reconcile-cfgs.txt); do
+for n in $(cat "$LIST"); do
   m=Reconcile
   ( cd spec && timeout 900 "$JAVA" -Xmx4g -XX:+UseParallelGC -XX:ParallelGCThreads=2 -XX:CICompilerCount=2 \
       -cp "$JAR" tlc2.TLC -deadlock -workers ${WORKERS:-4} -noGenerateSpecTE \
