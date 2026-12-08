@@ -15706,6 +15706,8 @@ async fn n15_split_plain_rewrite_installs_only_on_the_ack() {
 #[tokio::test]
 async fn kp_bud_compaction_reseed_cap_keeps_the_delta_since_the_model_response() {
     let h = TestHarness::new();
+    h.handle
+        .push_user_message(ConversationItem::user("m".repeat(8)));
     h.handle.record_token_usage(2);
     h.handle
         .push_user_message(ConversationItem::user("d".repeat(12)));

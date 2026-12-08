@@ -1658,7 +1658,14 @@ impl ChatStateActor {
     /// Reseed `total_tokens` after a conversation rewrite.
     /// Scales `base_estimate` by the provider-confirmed ratio, capped at the pre-rewrite total.
     pub(super) fn reseed_total_tokens(&self, base_estimate: u64) -> u64 {
+        // kp-bud: the cap is the full estimate, model-reported total plus the delta since it
+        // (formal HANDOFF-formal-kpbud-compaction-discovery.md section B). Capping at
+        // `total_tokens` alone dropped a delta a reconcile or a push had added.
         let pre_replace_total = self.state.total_tokens;
+        let pre_replace_estimate = self
+            .state
+            .total_tokens
+            .saturating_add(self.state.estimated_tokens_since_model);
         let mut estimated_tokens =
             if pre_replace_total > 0 && self.state.estimate_at_last_response > 0 {
                 let ratio = pre_replace_total as f64 / self.state.estimate_at_last_response as f64;
@@ -1669,7 +1676,7 @@ impl ChatStateActor {
         // Over-counting fires premature compaction; an under-count self-heals
         // on the next model response.
         if pre_replace_total > 0 {
-            estimated_tokens = estimated_tokens.min(pre_replace_total);
+            estimated_tokens = estimated_tokens.min(pre_replace_estimate);
         }
         estimated_tokens
     }
