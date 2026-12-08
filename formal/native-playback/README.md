@@ -111,3 +111,5 @@ pass counts are exact; counts on a violation vary by a few states between runs (
 - receipts `logs/summary-r2-{Q1oh,Q1,Q3,QA,reg,Q13final}.tsv`. `check-expect.sh` counts a constant invariant reported "is equal to FALSE" as violated.
 - accepted residue (øp 10:05, sitrep.md:59@eb4f0ff): the no-switch legacy hole, rows `FC_p2_leg_t4pp_h1__*` (third column in `spec/expect.tsv`). n5 dropped (not taken).
 - `LeaseRevoke.tla` (kp-ih, PR #47 ff7dfb88): capture lease view revocation vs a slow capture write; modes base/fix/safe, 6 mutants. cfgs `LR_*` from `gen-lease-cfgs.py` (`lease-cfgs.txt`, 89); receipt `logs/lease-revoke/`.
+- `SplitImpl.tla` (n15 split, PR #48 9f421bc2): EXTENDS ReconcileReg (unchanged) with the implementation deviations drop/recur, droprun, plainnp, late. cfgs `SI_*` from `gen-split-impl-cfgs.py` (`split-impl-cfgs.txt`, 55); receipt `logs/split-impl/`.
+- `BudgetSample.tla` (n15 split, PR #48): a deferred compaction vs the context window, designs prod/i/ii/ii_sample/iii. cfgs `BU_*` from `gen-budget-cfgs.py` (`budget-cfgs.txt`, 30); receipt `logs/budget-sample/`.
