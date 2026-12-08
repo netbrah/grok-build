@@ -1488,8 +1488,7 @@ impl ChatStateActor {
             "native projection landed under a divergent chat file: memory re-derived from disk"
         );
         self.snapshot_turn_slice();
-        self.state.conversation = history;
-        self.raise_token_estimate_to_history();
+        self.swap_native_conversation(history);
         self.rebase_turn_capture_offset();
         self.state.native.history_revision = self
             .state
@@ -1508,17 +1507,20 @@ impl ChatStateActor {
 
     /// kp-bud: a reconcile that swaps memory's history must not leave the budget estimate
     /// behind it (`GetEstimatedTotalTokens` is `total_tokens + estimated_tokens_since_model`, and
-    /// neither follows a plain swap). Raise the estimate to the new history's size when it grew;
+    /// neither follows a plain swap). Every reconcile swap (adopt, re-derive, commit) goes through
+    /// here, so none can skip the raise. Add what the swap grew the history by;
     /// never lower it (an over-count only compacts early, and the next model response reseeds).
-    fn raise_token_estimate_to_history(&mut self) {
-        let history = state::estimate_conversation_tokens(&self.state.conversation);
-        let current = self
-            .state
-            .total_tokens
-            .saturating_add(self.state.estimated_tokens_since_model);
-        if history > current {
-            self.state.estimated_tokens_since_model += history - current;
-        }
+    fn swap_native_conversation(
+        &mut self,
+        conversation: Vec<xai_grok_sampling_types::ConversationItem>,
+    ) {
+        // kp-bud N-me1: add what the swap added to the history's own estimate, so a provider
+        // overhead already in the estimate is kept. Flooring the estimate to the new history's
+        // size lost that overhead and let a history over the window by it through.
+        let before = state::estimate_conversation_tokens(&self.state.conversation);
+        self.state.conversation = conversation;
+        let after = state::estimate_conversation_tokens(&self.state.conversation);
+        self.state.estimated_tokens_since_model += after.saturating_sub(before);
     }
 
     fn adopt_native_projection(
@@ -1529,8 +1531,7 @@ impl ChatStateActor {
     {
         use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
         self.snapshot_turn_slice();
-        self.state.conversation = conversation;
-        self.raise_token_estimate_to_history();
+        self.swap_native_conversation(conversation);
         self.rebase_turn_capture_offset();
         self.state.native.history_revision = self
             .state
@@ -1713,7 +1714,7 @@ impl ChatStateActor {
             return Err(NativeUnavailable::InvalidReference);
         }
         self.snapshot_turn_slice();
-        self.state.conversation = stage.durable_after.clone();
+        self.swap_native_conversation(stage.durable_after.clone());
         self.rebase_turn_capture_offset();
         self.state.native.history_revision = self
             .state
