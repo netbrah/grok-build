@@ -93,135 +93,168 @@ fn catalog_first_response() -> Vec<Value> {
     ]
 }
 
+type CatalogProbe = Arc<dyn Fn(&'static str) -> std::io::Result<()> + Send + Sync>;
+
+/// A Selected Messages session with `tool_count` registered MCP tools, all qualified, one of them
+/// (`catalog__lookup`) counting its executions. `probe` sees every storage phase.
+async fn catalog_session(
+    server: &MockInferenceServer,
+    tool_count: usize,
+    probe: CatalogProbe,
+) -> (NativeHistorySession, Arc<std::sync::atomic::AtomicUsize>) {
+    assert!(tool_count >= 1);
+    crate::session::persistence::set_next_native_projection_probe(probe);
+    let session = NativeHistorySession::new(server).await;
+    let actor = session.actor.clone();
+    let mut sampling = actor.chat_state_handle.get_sampling_config().await.unwrap();
+    sampling.supports_search_tool = true;
+    actor.chat_state_handle.update_sampling_config(sampling);
+    let mut entry = super::support::entry_with_search_flag("test", true);
+    entry.info.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+    entry.api_base_url = Some(server.url());
+    entry.api_key = Some("test-key".into());
+    actor.models_manager.insert_test_entry("test", entry);
+    actor.attach_non_interactive.set(true);
+    actor.mcp_state.lock().await.finish_init();
+    actor.mcp_state.lock().await.complete_init();
+    let schema = json!({"type":"object","properties":{"target":{"type":"string"}},
+        "required":["target"],"additionalProperties":false});
+    let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    actor
+        .agent
+        .borrow()
+        .tool_bridge()
+        .register_mcp_tools(
+            "catalog__lookup".into(),
+            U5aClientTool {
+                name: "catalog__lookup",
+                kind: xai_grok_tools::types::tool::ToolKind::Other,
+                executions: executions.clone(),
+            },
+            Some(schema.clone()),
+        )
+        .unwrap();
+    for index in 1..tool_count {
+        let name: &'static str = Box::leak(format!("catalog__filler_{index:03}").into_boxed_str());
+        actor
+            .agent
+            .borrow()
+            .tool_bridge()
+            .register_mcp_tools(
+                name.into(),
+                U5aClientTool {
+                    name,
+                    kind: xai_grok_tools::types::tool::ToolKind::Other,
+                    executions: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                },
+                Some(schema.clone()),
+            )
+            .unwrap();
+    }
+    actor
+        .workspace_ops
+        .bind_local_session(
+            &actor.session_id_string(),
+            actor.tool_context.cwd.as_path().to_path_buf(),
+            actor.tool_context.hunk_tracker_handle.clone(),
+            actor.agent.borrow().tool_bridge().toolset(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        super::switch_projection::select_native_history(
+            xai_grok_sampling_types::ApiBackend::Messages,
+            true,
+            true
+        ),
+        xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected,
+        "the opted-in Messages row with search must select native history"
+    );
+    (session, executions)
+}
+
+fn catalog_error_field(
+    outcome: &Result<super::types::TurnOutcome, acp::Error>,
+    key: &str,
+) -> String {
+    outcome
+        .as_ref()
+        .err()
+        .and_then(|error| error.data.as_ref())
+        .and_then(|data| data.get(key))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned()
+}
+
+fn catalog_request_has_client_result(body: Option<&Value>) -> bool {
+    body.and_then(|body| body["messages"].as_array())
+        .is_some_and(|messages| {
+            messages
+                .iter()
+                .flat_map(|message| message["content"].as_array().into_iter().flatten())
+                .any(|block| {
+                    block["type"] == "tool_result" && block["tool_use_id"] == CATALOG_CALL_ID
+                })
+        })
+}
+
 /// One Selected Messages prompt whose first response searches, then calls one of `tool_count`
 /// registered MCP tools; the scripted second response ends the turn.
 fn selected_catalog_turn(tool_count: usize) -> CatalogTurn {
-    assert!(tool_count >= 1);
     let (sender, receiver) = std::sync::mpsc::channel();
     crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), move || {
         super::length_salvage_tests::block_on_session(move || {
             super::length_salvage_tests::current_thread_local(async move {
                 let server = MockInferenceServer::start().await.unwrap();
-                server.enqueue_response("/v1/messages", native_history_script(catalog_first_response()));
+                server.enqueue_response(
+                    "/v1/messages",
+                    native_history_script(catalog_first_response()),
+                );
                 server.enqueue_response(
                     "/v1/messages",
                     super::length_salvage_tests::messages_stop_sse("catalog turn finished"),
                 );
                 let events = Arc::new(std::sync::Mutex::new(Vec::new()));
                 let recorded = events.clone();
-                crate::session::persistence::set_next_native_projection_probe(Arc::new(move |phase| {
-                    recorded.lock().unwrap().push((phase, std::time::Instant::now()));
-                    Ok(())
-                }));
-                let session = NativeHistorySession::new(&server).await;
-                let actor = session.actor.clone();
-                let mut sampling = actor.chat_state_handle.get_sampling_config().await.unwrap();
-                sampling.supports_search_tool = true;
-                actor.chat_state_handle.update_sampling_config(sampling);
-                let mut entry = super::support::entry_with_search_flag("test", true);
-                entry.info.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
-                entry.api_base_url = Some(server.url());
-                entry.api_key = Some("test-key".into());
-                actor.models_manager.insert_test_entry("test", entry);
-                actor.attach_non_interactive.set(true);
-                actor.mcp_state.lock().await.finish_init();
-                actor.mcp_state.lock().await.complete_init();
-                let schema = json!({"type":"object","properties":{"target":{"type":"string"}},
-                    "required":["target"],"additionalProperties":false});
-                let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                actor
-                    .agent
-                    .borrow()
-                    .tool_bridge()
-                    .register_mcp_tools(
-                        "catalog__lookup".into(),
-                        U5aClientTool {
-                            name: "catalog__lookup",
-                            kind: xai_grok_tools::types::tool::ToolKind::Other,
-                            executions: executions.clone(),
-                        },
-                        Some(schema.clone()),
-                    )
-                    .unwrap();
-                for index in 1..tool_count {
-                    let name: &'static str =
-                        Box::leak(format!("catalog__filler_{index:03}").into_boxed_str());
-                    actor
-                        .agent
-                        .borrow()
-                        .tool_bridge()
-                        .register_mcp_tools(
-                            name.into(),
-                            U5aClientTool {
-                                name,
-                                kind: xai_grok_tools::types::tool::ToolKind::Other,
-                                executions: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                            },
-                            Some(schema.clone()),
-                        )
-                        .unwrap();
-                }
-                actor
-                    .workspace_ops
-                    .bind_local_session(
-                        &actor.session_id_string(),
-                        actor.tool_context.cwd.as_path().to_path_buf(),
-                        actor.tool_context.hunk_tracker_handle.clone(),
-                        actor.agent.borrow().tool_bridge().toolset(),
-                        None,
-                    )
-                    .unwrap();
-                assert_eq!(
-                    super::switch_projection::select_native_history(
-                        xai_grok_sampling_types::ApiBackend::Messages,
-                        true,
-                        true
-                    ),
-                    xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected,
-                    "the opted-in Messages row with search must select native history"
-                );
-                let outcome =
-                    run_native_history_prompt(&actor, "look the row up in the catalog", "selected-catalog")
-                        .await;
-                let field = |key: &str| {
-                    outcome
-                        .as_ref()
-                        .err()
-                        .and_then(|error| error.data.as_ref())
-                        .and_then(|data| data.get(key))
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned()
-                };
+                let (session, executions) = catalog_session(
+                    &server,
+                    tool_count,
+                    Arc::new(move |phase| {
+                        recorded
+                            .lock()
+                            .unwrap()
+                            .push((phase, std::time::Instant::now()));
+                        Ok(())
+                    }),
+                )
+                .await;
+                let outcome = run_native_history_prompt(
+                    &session.actor,
+                    "look the row up in the catalog",
+                    "selected-catalog",
+                )
+                .await;
                 let sent: Vec<_> = server
                     .requests()
                     .into_iter()
                     .filter(|request| request.path == "/v1/messages")
                     .collect();
-                let continuation_has_client_result = sent.get(1).is_some_and(|request| {
-                    request.body.as_ref().and_then(|body| body["messages"].as_array()).is_some_and(
-                        |messages| {
-                            messages
-                                .iter()
-                                .flat_map(|message| message["content"].as_array().into_iter().flatten())
-                                .any(|block| {
-                                    block["type"] == "tool_result" && block["tool_use_id"] == CATALOG_CALL_ID
-                                })
-                        },
-                    )
-                });
                 let commits = catalog_projection_commits(&events.lock().unwrap());
                 sender
                     .send(CatalogTurn {
-                        code: field("code"),
-                        message: field("message"),
+                        code: catalog_error_field(&outcome, "code"),
+                        message: catalog_error_field(&outcome, "message"),
                         completed: outcome.is_ok(),
                         primary_requests: sent.len(),
                         client_executions: executions.load(std::sync::atomic::Ordering::SeqCst),
-                        continuation_has_client_result,
+                        continuation_has_client_result: sent.get(1).is_some_and(|request| {
+                            catalog_request_has_client_result(request.body.as_ref())
+                        }),
                         commits,
                     })
                     .unwrap();
+                drop(session);
             });
         });
     });
@@ -235,14 +268,23 @@ fn selected_catalog_turn(tool_count: usize) -> CatalogTurn {
 
 fn assert_selected_catalog_turn_completes(tool_count: usize) -> CatalogTurn {
     let turn = selected_catalog_turn(tool_count);
-    assert_eq!(turn.client_executions, 1, "the client call runs exactly once: {turn:?}");
+    assert_eq!(
+        turn.client_executions, 1,
+        "the client call runs exactly once: {turn:?}"
+    );
     assert!(
         turn.completed,
         "a Selected search + client turn over {tool_count} tools must complete: code={} message={}",
         turn.code, turn.message
     );
-    assert_eq!(turn.primary_requests, 2, "the continuation must reach its primary request: {turn:?}");
-    assert!(turn.continuation_has_client_result, "the continuation carries the client result: {turn:?}");
+    assert_eq!(
+        turn.primary_requests, 2,
+        "the continuation must reach its primary request: {turn:?}"
+    );
+    assert!(
+        turn.continuation_has_client_result,
+        "the continuation carries the client result: {turn:?}"
+    );
     turn
 }
 
@@ -302,7 +344,10 @@ fn selected_catalog_io_probe() {
     let Ok(counts) = std::env::var("SELECTED_CATALOG_PROBE_TOOLS") else {
         return;
     };
-    for count in counts.split(',').map(|count| count.trim().parse::<usize>().unwrap()) {
+    for count in counts
+        .split(',')
+        .map(|count| count.trim().parse::<usize>().unwrap())
+    {
         let turn = selected_catalog_turn(count);
         eprintln!(
             "SELECTED_CATALOG_PROBE tools={count} completed={} code={} primary_requests={} commits={}",
@@ -321,4 +366,202 @@ fn selected_catalog_io_probe() {
                 .join(" ")
         );
     }
+}
+
+const PENDING_NEXT_PROMPT: &str = "second prompt after the refusal";
+
+/// What a Selected session looks like after its continuation projection was refused
+/// `Indeterminate` and the next prompt ran.
+#[derive(Debug)]
+struct PendingRedrive {
+    refused_code: String,
+    refused_message: String,
+    client_executions: usize,
+    next_code: String,
+    next_message: String,
+    /// (commit counter at the acknowledgement, its after image has the refused turn's client
+    /// result, its after image has the next prompt)
+    published: Vec<(usize, bool, bool)>,
+    published_before_next: usize,
+    memory_has_next_prompt: bool,
+    chat_file_has_next_prompt: bool,
+}
+
+/// Refuse a Selected continuation with a write that holds the lock past both acknowledgement
+/// waits and then fails, then run the next prompt.
+fn selected_pending_redrive() -> PendingRedrive {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), move || {
+        super::length_salvage_tests::block_on_session(move || {
+            super::length_salvage_tests::current_thread_local(async move {
+                let server = MockInferenceServer::start().await.unwrap();
+                server.enqueue_response(
+                    "/v1/messages",
+                    native_history_script(catalog_first_response()),
+                );
+                for reply in ["next turn finished", "spare reply"] {
+                    server.enqueue_response(
+                        "/v1/messages",
+                        super::length_salvage_tests::messages_stop_sse(reply),
+                    );
+                }
+                let commits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let session_dir: Arc<std::sync::OnceLock<std::path::PathBuf>> = Default::default();
+                let published = Arc::new(std::sync::Mutex::new(Vec::<(usize, bool, bool)>::new()));
+                let executed: Arc<std::sync::OnceLock<Arc<std::sync::atomic::AtomicUsize>>> =
+                    Default::default();
+                let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let (counter, dir, log, ran, hold) = (
+                    commits.clone(),
+                    session_dir.clone(),
+                    published.clone(),
+                    executed.clone(),
+                    held.clone(),
+                );
+                let probe: CatalogProbe = Arc::new(move |phase| {
+                    match phase {
+                        "before_history_file_sync" => {
+                            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            let after_client = ran.get().is_some_and(|ran| {
+                                ran.load(std::sync::atomic::Ordering::SeqCst) > 0
+                            });
+                            if after_client && !hold.swap(true, std::sync::atomic::Ordering::SeqCst)
+                            {
+                                std::thread::sleep(std::time::Duration::from_secs(11));
+                                return Err(std::io::Error::other(
+                                    "held projection write fails late",
+                                ));
+                            }
+                        }
+                        "acknowledgement" => {
+                            let native = dir.get().map(|root| walkdir_native_history(root));
+                            let authority: Value = native
+                                .as_ref()
+                                .and_then(|dir| std::fs::read(dir.join("authority.json")).ok())
+                                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                                .unwrap_or(Value::Null);
+                            let image = authority["after_image"]["blob"]["digest"]
+                                .as_str()
+                                .and_then(|digest| {
+                                    std::fs::read_to_string(
+                                        native
+                                            .as_ref()?
+                                            .join("history")
+                                            .join(format!("{digest}.jsonl")),
+                                    )
+                                    .ok()
+                                })
+                                .unwrap_or_default();
+                            log.lock().unwrap().push((
+                                counter.load(std::sync::atomic::Ordering::SeqCst),
+                                image.contains(CATALOG_CALL_ID),
+                                image.contains(PENDING_NEXT_PROMPT),
+                            ));
+                        }
+                        _ => {}
+                    }
+                    Ok(())
+                });
+                let (session, executions) = catalog_session(&server, 2, probe).await;
+                executed.set(executions.clone()).unwrap();
+                session_dir
+                    .set(session.directory.path().to_path_buf())
+                    .unwrap();
+                let refused = run_native_history_prompt(
+                    &session.actor,
+                    "look the row up in the catalog",
+                    "selected-pending-refused",
+                )
+                .await;
+                // Let the held write finish failing.
+                tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+                let published_before_next = published.lock().unwrap().len();
+                let next = run_native_history_prompt(
+                    &session.actor,
+                    PENDING_NEXT_PROMPT,
+                    "selected-pending-next",
+                )
+                .await;
+                let memory = serde_json::to_string(
+                    &session.actor.chat_state_handle.get_conversation().await,
+                )
+                .unwrap();
+                let (respond_to, flushed) = tokio::sync::oneshot::channel();
+                session
+                    .persistence
+                    .tx
+                    .send(PersistenceMsg::FlushAndAck { respond_to })
+                    .unwrap();
+                let _ = tokio::time::timeout(NATIVE_TIMEOUT, flushed).await;
+                use crate::session::storage::StorageAdapter as _;
+                let disk = crate::session::storage::JsonlStorageAdapter::with_explicit_session_dir(
+                    session.directory.path().to_path_buf(),
+                )
+                .load_session(&session.actor.session_info)
+                .await
+                .map(|loaded| serde_json::to_string(&loaded.chat_history).unwrap())
+                .unwrap_or_default();
+                sender
+                    .send(PendingRedrive {
+                        refused_code: catalog_error_field(&refused, "code"),
+                        refused_message: catalog_error_field(&refused, "message"),
+                        client_executions: executions.load(std::sync::atomic::Ordering::SeqCst),
+                        next_code: catalog_error_field(&next, "code"),
+                        next_message: catalog_error_field(&next, "message"),
+                        published: published.lock().unwrap().clone(),
+                        published_before_next,
+                        memory_has_next_prompt: memory.contains(PENDING_NEXT_PROMPT),
+                        chat_file_has_next_prompt: disk.contains(PENDING_NEXT_PROMPT),
+                    })
+                    .unwrap();
+                drop(session);
+            });
+        });
+    });
+    let observed = receiver.recv().unwrap();
+    eprintln!("SELECTED_PENDING {observed:?}");
+    observed
+}
+
+/// Documents current behavior; it is not a ruling on intent. A Selected continuation whose
+/// projection write outlives both acknowledgement waits is refused `Indeterminate`, yet the
+/// refused turn's projection (its client result included) still commits: the actor's second
+/// attempt stays queued in the persistence actor and lands once the held first attempt fails,
+/// before the user sends anything else.
+#[test]
+fn selected_projection_refused_indeterminate_still_commits() {
+    let observed = selected_pending_redrive();
+    assert_eq!(observed.client_executions, 1);
+    assert_eq!(observed.refused_code, "native_history_compound_refused");
+    assert_eq!(
+        observed.refused_message,
+        "native compound projection refused: Indeterminate"
+    );
+    assert!(
+        observed.published[..observed.published_before_next]
+            .iter()
+            .any(|published| published.1),
+        "the refused turn's projection was published before the next prompt: {observed:?}"
+    );
+}
+
+fn walkdir_native_history(root: &std::path::Path) -> std::path::PathBuf {
+    fn find(directory: &std::path::Path) -> Option<std::path::PathBuf> {
+        for entry in std::fs::read_dir(directory).ok()? {
+            let path = entry.ok()?.path();
+            if path.is_dir() {
+                if path
+                    .file_name()
+                    .is_some_and(|name| name == "native_history")
+                {
+                    return Some(path);
+                }
+                if let Some(found) = find(&path) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+    find(root).unwrap_or_else(|| root.join("native_history"))
 }

@@ -2948,3 +2948,262 @@ async fn native_projection_kill_during_reusing_commit_keeps_acknowledged_depende
         })
         .await;
 }
+
+/// Storage phases and durability events of one adapter, in order.
+type NativeRuleTrace = std::sync::Arc<std::sync::Mutex<Vec<(&'static str, Option<std::path::PathBuf>)>>>;
+
+/// An adapter on `root` that traces phases and barriers, and fails the `fail.1`-th (0-based)
+/// occurrence of phase `fail.0` as if that barrier returned an error.
+fn native_rule_adapter(
+    root: &std::path::Path,
+    trace: NativeRuleTrace,
+    fail: Option<(&'static str, usize)>,
+) -> JsonlStorageAdapter {
+    let phases = trace.clone();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::<&'static str, usize>::new()));
+    JsonlStorageAdapter::with_explicit_session_dir(root.to_path_buf())
+        .with_native_durability_log(move |event, path| {
+            trace.lock().unwrap().push((event, Some(path.to_path_buf())));
+        })
+        .with_native_projection_probe(move |phase| {
+            phases.lock().unwrap().push((phase, None));
+            let mut seen = seen.lock().unwrap();
+            let count = seen.entry(phase).or_default();
+            let index = *count;
+            *count += 1;
+            if fail == Some((phase, index)) {
+                return Err(io::Error::other("injected barrier failure"));
+            }
+            Ok(())
+        })
+}
+
+/// The file each occurrence of a barrier phase belongs to: a file barrier names the next
+/// `file_synced` path, a directory barrier the previous one.
+fn native_rule_barrier_paths(
+    trace: &NativeRuleTrace,
+    phase: &'static str,
+) -> Vec<Option<std::path::PathBuf>> {
+    let trace = trace.lock().unwrap();
+    let mut paths = Vec::new();
+    for (index, (name, _)) in trace.iter().enumerate() {
+        if *name != phase {
+            continue;
+        }
+        let path = if phase == "dependency_file_sync" {
+            trace[index..].iter().find(|(name, path)| *name == "file_synced" && path.is_some())
+        } else {
+            trace[..index].iter().rev().find(|(name, path)| *name == "file_synced" && path.is_some())
+        };
+        paths.push(path.and_then(|(_, path)| path.clone()));
+    }
+    paths
+}
+
+fn native_rule_synced(trace: &NativeRuleTrace, path: &std::path::Path) -> bool {
+    trace
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(name, logged)| *name == "file_synced" && logged.as_deref() == Some(path))
+}
+
+/// A fresh copy of `template` that this process has never synced, as after a restart.
+fn native_rule_tree(template: &std::path::Path) -> tempfile::TempDir {
+    let tree = tempfile::tempdir().unwrap();
+    native_crash_copy_tree(template, tree.path());
+    super::native_durable::forget_under(tree.path());
+    tree
+}
+
+/// The first `phase` occurrence of a dry-run commit on a fresh tree whose file satisfies `pick`,
+/// returned as (occurrence index, path relative to the tree).
+async fn native_rule_pick_barrier(
+    template: &std::path::Path,
+    fixture: &crate::session::acp_session::native_history_policy_tests::NativeProjectionDiskFixture,
+    phase: &'static str,
+    pick: impl Fn(&std::path::Path) -> bool,
+) -> (usize, std::path::PathBuf) {
+    let dry = native_rule_tree(template);
+    let trace = NativeRuleTrace::default();
+    native_rule_adapter(dry.path(), trace.clone(), None)
+        .persist_native_projection_and_ack(&fixture.info, fixture.write.clone())
+        .await
+        .unwrap();
+    native_rule_barrier_paths(&trace, phase)
+        .into_iter()
+        .enumerate()
+        .find_map(|(index, path)| {
+            let relative = path?.strip_prefix(dry.path()).ok()?.to_path_buf();
+            pick(&relative).then_some((index, relative))
+        })
+        .unwrap_or_else(|| panic!("no {phase} barrier matches"))
+}
+
+/// Rule 1: a dependency counts as durable only after its file barrier AND its parent directory
+/// barrier returned Ok. Here the directory barrier of a new dependency fails after its file
+/// barrier succeeded; the retry must sync that file again.
+#[tokio::test(flavor = "current_thread")]
+async fn native_durable_flag_waits_for_the_parent_directory_barrier() {
+    use crate::session::acp_session::native_history_policy_tests::native_projection_disk_fixture;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let fixture = native_projection_disk_fixture().await;
+            let template = native_rule_tree(fixture.directory.path());
+            let preexisting = native_dependency_files(template.path());
+            let (index, relative) = native_rule_pick_barrier(
+                template.path(),
+                &fixture,
+                "dependency_directory_sync",
+                |relative| relative.starts_with("native_history/blobs") && !preexisting.contains(relative),
+            )
+            .await;
+            let tree = native_rule_tree(template.path());
+            let target = tree.path().join(&relative);
+            let failed = native_rule_adapter(
+                tree.path(),
+                NativeRuleTrace::default(),
+                Some(("dependency_directory_sync", index)),
+            )
+            .persist_native_projection_and_ack(&fixture.info, fixture.write.clone())
+            .await;
+            assert!(failed.is_err(), "the injected directory barrier failure fails the commit");
+            assert!(target.exists(), "the new file was renamed into place before its directory barrier");
+            assert!(
+                !super::native_durable::remembered(&target),
+                "a file whose directory barrier failed is not durable"
+            );
+            let retry = NativeRuleTrace::default();
+            native_rule_adapter(tree.path(), retry.clone(), None)
+                .persist_native_projection_and_ack(&fixture.info, fixture.write.clone())
+                .await
+                .unwrap();
+            assert!(
+                native_rule_synced(&retry, &target),
+                "the retry syncs the file whose directory barrier failed: {relative:?}"
+            );
+        })
+        .await;
+}
+
+/// Rule 4: a failed barrier never marks a file durable. The file barrier of an existing, never
+/// synced dependency fails; the retry must sync it.
+#[tokio::test(flavor = "current_thread")]
+async fn native_durable_flag_is_never_set_by_a_failed_barrier() {
+    use crate::session::acp_session::native_history_policy_tests::native_projection_disk_fixture;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let fixture = native_projection_disk_fixture().await;
+            let template = native_rule_tree(fixture.directory.path());
+            let preexisting = native_dependency_files(template.path());
+            let (index, relative) = native_rule_pick_barrier(
+                template.path(),
+                &fixture,
+                "dependency_file_sync",
+                |relative| relative.starts_with("native_history/blobs") && preexisting.contains(relative),
+            )
+            .await;
+            let tree = native_rule_tree(template.path());
+            let target = tree.path().join(&relative);
+            let failed = native_rule_adapter(
+                tree.path(),
+                NativeRuleTrace::default(),
+                Some(("dependency_file_sync", index)),
+            )
+            .persist_native_projection_and_ack(&fixture.info, fixture.write.clone())
+            .await;
+            assert!(failed.is_err(), "the injected file barrier failure fails the commit");
+            assert!(!super::native_durable::remembered(&target), "a failed barrier set the flag");
+            let retry = NativeRuleTrace::default();
+            native_rule_adapter(tree.path(), retry.clone(), None)
+                .persist_native_projection_and_ack(&fixture.info, fixture.write.clone())
+                .await
+                .unwrap();
+            assert!(
+                native_rule_synced(&retry, &target),
+                "the retry syncs the file whose barrier failed: {relative:?}"
+            );
+        })
+        .await;
+}
+
+/// Rule 3: a file existing with the right name and bytes is not evidence it is durable; another
+/// writer (a dropped background write, an earlier process) may not have synced it. On a tree
+/// this process never synced, every existing dependency the commit retains is synced.
+#[tokio::test(flavor = "current_thread")]
+async fn native_durable_flag_is_not_inferred_from_an_existing_file() {
+    use crate::session::acp_session::native_history_policy_tests::native_projection_disk_fixture;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let fixture = native_projection_disk_fixture().await;
+            let tree = native_rule_tree(fixture.directory.path());
+            let preexisting = native_dependency_files(tree.path());
+            let retained: Vec<_> = fixture
+                .write
+                .checkpoint
+                .blobs
+                .keys()
+                .map(|hash| std::path::Path::new("native_history/blobs").join(format!("{hash}.json")))
+                .filter(|relative| preexisting.contains(relative))
+                .collect();
+            assert!(!retained.is_empty(), "the commit retains dependencies already on disk");
+            let trace = NativeRuleTrace::default();
+            native_rule_adapter(tree.path(), trace.clone(), None)
+                .persist_native_projection_and_ack(&fixture.info, fixture.write.clone())
+                .await
+                .unwrap();
+            let unsynced: Vec<_> = retained
+                .iter()
+                .filter(|relative| !native_rule_synced(&trace, &tree.path().join(relative)))
+                .collect();
+            assert!(unsynced.is_empty(), "existing files were trusted without a barrier: {unsynced:?}");
+            assert!(
+                !trace.lock().unwrap().iter().any(|(name, _)| *name == "dependency_durable_reuse"),
+                "nothing on a never-synced tree is reused"
+            );
+        })
+        .await;
+}
+
+/// Rule 2: the flag lives in process memory and is dropped when cleanup deletes the file.
+#[tokio::test(flavor = "current_thread")]
+async fn native_durable_flag_is_dropped_when_cleanup_deletes_the_file() {
+    use crate::session::acp_session::native_history_policy_tests::native_projection_disk_fixture;
+    use xai_chat_state::persistence::native::digest;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut fixture = native_projection_disk_fixture().await;
+            let adapter =
+                JsonlStorageAdapter::with_explicit_session_dir(fixture.directory.path().to_path_buf());
+            adapter
+                .persist_native_projection_and_ack(&fixture.info, fixture.write.clone())
+                .await
+                .unwrap();
+            let retired = fixture
+                .directory
+                .path()
+                .join("native_history/blobs")
+                .join(format!("{}.json", digest(&fixture.write.metadata_bytes)));
+            assert!(super::native_durable::remembered(&retired), "the first commit synced its metadata");
+            let next = fixture.next_projection().await;
+            assert_ne!(next.metadata_bytes, fixture.write.metadata_bytes);
+            adapter
+                .persist_native_projection_and_ack(&fixture.info, next.clone())
+                .await
+                .unwrap();
+            adapter
+                .retire_native_projection_recovery(&fixture.info, next.pending.clone())
+                .await
+                .unwrap();
+            adapter
+                .persist_native_projection_and_ack(&fixture.info, next.clone())
+                .await
+                .unwrap();
+            assert!(!retired.exists(), "cleanup deleted the superseded metadata");
+            assert!(
+                !super::native_durable::remembered(&retired),
+                "a deleted file keeps no durable flag"
+            );
+        })
+        .await;
+}
