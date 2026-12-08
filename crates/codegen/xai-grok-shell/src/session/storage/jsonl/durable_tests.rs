@@ -2661,3 +2661,36 @@ async fn native_projection_serializes_ordinary_append_and_rewrite() {
         })
         .await;
 }
+
+/// harness-lead review 6241131452 (1): the plain replace's existence check on the native control
+/// files fails closed. A permission or other I/O error is not "absent"; only NotFound is, as
+/// `native_generation_sync` treats it. Errors are injected for real: a path under a regular file
+/// (ENOTDIR) and a path under a directory with no search permission (EACCES).
+#[test]
+fn native_control_file_present_fails_closed_on_io_errors() {
+    let directory = tempfile::tempdir().unwrap();
+    let current = directory.path().join("current.json");
+    assert!(!native_control_file_present(&current), "NotFound is absent");
+    std::fs::write(&current, b"{}").unwrap();
+    assert!(native_control_file_present(&current), "an existing file is present");
+    let file = directory.path().join("not-a-directory");
+    std::fs::write(&file, b"x").unwrap();
+    let under_file = file.join("backup.json");
+    let error = std::fs::symlink_metadata(&under_file).unwrap_err();
+    assert_ne!(error.kind(), io::ErrorKind::NotFound, "setup: an I/O error, not NotFound");
+    assert!(native_control_file_present(&under_file), "an I/O error ({error}) counted as absent");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = directory.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let denied = locked.join("authority.required");
+        let result = std::fs::symlink_metadata(&denied);
+        let present = native_control_file_present(&denied);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "setup: a permission error");
+        assert!(present, "a permission error counted as absent");
+    }
+}
