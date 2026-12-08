@@ -511,14 +511,21 @@ struct PendingRedrive {
     published_before_next: usize,
     memory_has_next_prompt: bool,
     chat_file_has_next_prompt: bool,
+    /// Times the reconcile logged "native projection rebased onto later items" during the run.
+    rebase_logs: usize,
 }
 
 /// Refuse a Selected continuation with a write that holds the lock past both acknowledgement
 /// waits and then fails, then run the next prompt.
 fn selected_pending_redrive() -> PendingRedrive {
+    let rebase_logs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = rebase_logs.clone();
     let (sender, receiver) = std::sync::mpsc::channel();
     crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), move || {
         super::length_salvage_tests::block_on_session(move || {
+            let capture = N15TraceCapture::default();
+            let dispatch = n15_trace_capture_dispatch(&capture);
+            tracing::dispatcher::with_default(&dispatch, move || {
             super::length_salvage_tests::current_thread_local(async move {
                 let server = MockInferenceServer::start().await.unwrap();
                 server.enqueue_response(
@@ -668,13 +675,20 @@ fn selected_pending_redrive() -> PendingRedrive {
                         published_before_next,
                         memory_has_next_prompt: memory.contains(PENDING_NEXT_PROMPT),
                         chat_file_has_next_prompt: disk.contains(PENDING_NEXT_PROMPT),
+                        rebase_logs: 0,
                     })
                     .unwrap();
                 drop(session);
             });
+            counted.store(
+                n15_rebase_log_count(&capture),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            });
         });
     });
-    let observed = receiver.recv().unwrap();
+    let mut observed = receiver.recv().unwrap();
+    observed.rebase_logs = rebase_logs.load(std::sync::atomic::Ordering::SeqCst);
     eprintln!("SELECTED_PENDING {observed:?}");
     observed
 }
@@ -710,6 +724,12 @@ fn selected_projection_refused_indeterminate_still_commits() {
     );
     assert!(observed.memory_has_next_prompt, "{observed:?}");
     assert!(observed.chat_file_has_next_prompt, "{observed:?}");
+    // The end state above is also reached when the reconcile is a no-op (scratch mutant M3), so
+    // pin that the next registration took the reconcile's rebase branch.
+    assert_eq!(
+        observed.rebase_logs, 1,
+        "the next registration did not reconcile the landed projection onto the later prompt: {observed:?}"
+    );
 }
 
 fn walkdir_native_history(root: &std::path::Path) -> std::path::PathBuf {
