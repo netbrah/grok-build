@@ -2853,21 +2853,16 @@ async fn r14_response_rewrite_invalidates_views(strip: bool) {
         serde_json::to_value(&before[..count]).unwrap()
     );
     let live = session.actor.chat_state_handle.read_native_history().await;
-    // formal ruling (lab 677c222): the strip writes outside the settle (mutations.rs:144-150) and
-    // stays Stale; the rewrite over a fresh anchored checkpoint is the first compound.
-    let compound = if strip {
-        assert!(
-            matches!(live, Err(NativeUnavailable::StaleHistory)),
-            "R14 A: the strip must not validate rewritten response coordinates; error={:?}",
-            live.as_ref().err()
-        );
-        None
-    } else {
+    // formal ruling (lab 677c222) and the strip addendum (lab 76b4b59, StripRoute.tla): the strip
+    // and the rewrite are both rewrite intents through the settle; over a fresh anchored
+    // checkpoint each one is the first compound. Stale is not an accepted outcome for either leg.
+    let leg = if strip { "R14 A strip" } else { "R14 A rewrite" };
+    let compound = {
         let live = live
-            .unwrap_or_else(|error| panic!("R14 A: the rewrite must land as the first compound; error={error:?}"))
+            .unwrap_or_else(|error| panic!("{leg}: must land as the first compound; error={error:?}"))
             .checkpoint
             .unwrap();
-        kpw_assert_first_compound("R14 A rewrite", &directory, &checkpoint, &before, &actual, &live);
+        kpw_assert_first_compound(leg, &directory, &checkpoint, &before, &actual, &live);
         Some(live)
     };
     let full = adapter.load_session(&info).await.unwrap();
@@ -3559,33 +3554,25 @@ async fn native_history_affinity_pin_preserves_views_until_rewrite() {
                 let actual = session.actor.chat_state_handle.get_conversation().await;
                 assert_eq!(serde_json::to_value(&actual).unwrap(), serde_json::to_value(&expected).unwrap());
                 assert_eq!(serde_json::to_value(&actual[..boundary]).unwrap(), serde_json::to_value(&before[..boundary]).unwrap());
-                // formal ruling (lab 677c222): the strip stays Stale (it writes outside the settle,
-                // mutations.rs:144-150); the rewrite is the first compound.
+                // formal ruling (lab 677c222) and the strip addendum (lab 76b4b59): strip and rewrite
+                // both settle; each is the first compound. Stale is not accepted for either leg.
                 let reloaded = crate::session::storage::JsonlStorageAdapter::with_explicit_session_dir(session.directory.path().to_path_buf());
-                if strip {
-                    assert!(matches!(session.actor.chat_state_handle.read_native_history().await, Err(NativeUnavailable::StaleHistory)),
-                        "R15 F1: a later pinned response strip must invalidate the live view");
-                } else {
+                {
+                    let leg = if strip { "R15 F1 strip" } else { "R15 F1 rewrite" };
                     let live = session.actor.chat_state_handle.read_native_history().await
-                        .unwrap_or_else(|error| panic!("R15 F1: the rewrite must land as the first compound; error={error:?}"))
+                        .unwrap_or_else(|error| panic!("{leg}: must land as the first compound; error={error:?}"))
                         .checkpoint.unwrap();
-                    kpw_assert_first_compound("R15 F1 rewrite", &directory, &checkpoint, &before, &actual, &live);
+                    kpw_assert_first_compound(leg, &directory, &checkpoint, &before, &actual, &live);
                     assert_eq!(reloaded.read_native_history(&info).await.unwrap().checkpoint.unwrap().bytes, live.bytes,
-                        "R15 F1: the reopened reader sees the first compound");
+                        "{leg}: the reopened reader sees the first compound");
                 }
                 let full = reloaded.load_session(&info).await.unwrap();
                 let light = reloaded.load_session_without_updates(&info).await.unwrap();
                 assert_eq!(serde_json::to_value(&full.chat_history).unwrap(), serde_json::to_value(&expected).unwrap());
                 assert_eq!(serde_json::to_value(&light.chat_history).unwrap(), serde_json::to_value(&expected).unwrap());
-                if strip {
-                    assert!(matches!(reloaded.read_native_history(&info).await, Err(NativeUnavailable::StaleHistory)),
-                        "R15 F1: a later pinned response strip must invalidate the reopened view");
-                    assert_eq!(std::fs::read(directory.join("authority.json")).unwrap(), authority);
-                    assert_eq!(std::fs::read(directory.join("current.json")).unwrap(), current);
-                } else {
-                    assert_ne!(std::fs::read(directory.join("authority.json")).unwrap(), authority,
-                        "R15 F1: the first compound replaced the legacy head");
-                }
+                assert_ne!(std::fs::read(directory.join("authority.json")).unwrap(), authority,
+                    "R15 F1: the first compound replaced the legacy head");
+                let _ = &current;
                 for (path, bytes) in blobs {
                     assert_eq!(std::fs::read(path).unwrap(), bytes);
                 }

@@ -248,12 +248,9 @@ MUTANTS = [
          new="",
          pkg="xai-grok-shell", tests=["n15x_resumed_file_takes_a_rewrite_after_a_rewind_and_a_repush"]),
     # ---- class B (formal ruling lab 677c222): the deterministic first-compound asserts kill an anchor drop ----
-    dict(id="M41", rule="class B: prepare_rewrite drops the anchor (a fresh anchored checkpoint is the first compound)",
-         file=f"{CS}/persistence.rs",
-         old="                    .or_else(|| self.rewrite_anchor().map(str::to_owned))\n",
-         new="",
-         pkg="xai-grok-shell", tests=["native_history_response_rewrite_invalidates_item_digest",
-                                       "native_history_compaction_reopens_ordinary_history"]),
+    # M41 (prepare_rewrite drops the anchor) is not reachable from the class-B fixtures: their
+    # checkpoints carry authority_digest, so the anchor fallback (persistence.rs prepare_rewrite_from)
+    # is unused there; M2 covers it through n15w_. The class-B asserts kill the routing anchor drop (M42).
     dict(id="M42", rule="class B: the route drops the anchor term (anchored rewrites go plain)",
          file=f"{CS}/actor/mutations.rs",
          old=("checkpoint.compound_lineage\n"
