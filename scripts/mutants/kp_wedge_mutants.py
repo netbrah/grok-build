@@ -169,6 +169,16 @@ MUTANTS = [
          old="if write.is_none() && self.state.native.checkpoint.is_some() {",
          new="if false {",
          pkg="xai-grok-shell", tests=["native_history_policy_tests::c1_accepted_5_5_retained_allows_compaction"]),
+    dict(id="M29", rule="item 3: the settle compares the disk checkpoint with the one memory knows (RESURRECT/LOSE legs)",
+         file=f"{CS}/actor/mutations.rs",
+         old="if read.checkpoint.as_ref().map(|checkpoint| &checkpoint.bytes) != known {",
+         new="if false && read.checkpoint.as_ref().map(|checkpoint| &checkpoint.bytes) != known {",
+         pkg="xai-chat-state", tests=["n15w_spawn_install_after"]),
+    dict(id="M30", rule="item 3: the spawn install commits as a compound (no unguarded replace)",
+         file=f"{CS}/actor/mutations.rs",
+         old="let write = if self.native_rewrites_are_compound() {",
+         new="let write = if false {",
+         pkg="xai-chat-state", tests=["n15w_spawn_install_commits_r_as_a_compound_and_memory_equals_disk"]),
 ]
 
 

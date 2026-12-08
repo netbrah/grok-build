@@ -16102,3 +16102,95 @@ async fn kp_bud_compaction_reseed_cap_bounds_a_scaled_estimate_above_the_pre_rep
          post-response deltas): {after}"
     );
 }
+
+// ---- kp-wedge item 3 (formal, HANDOFF-formal-kpwedge-normalize.md): the spawn install is
+// `replace_conversation_guarded(R)`. The compound happy path, the RESURRECT and LOSE legs and a
+// crash leg (`SI_gonly_cmp_ok_live__ReconcileApplied`, `WF_B_anchor_resurrect__*`). ----
+
+/// A session whose first compound already landed (memory and disk hold the compound lineage), and
+/// the reconciled history R a spawn would install over it.
+async fn n15w_spawn_session() -> (KpbDisk, ChatStateActor, Vec<ConversationItem>, Vec<ConversationItem>, String) {
+    let (disk, mut actor, _, _) = n15w_session().await;
+    actor.replace_conversation(n15_compacted(), true);
+    actor.settle_native_rewrite().await;
+    assert!(disk.stored().compound_lineage, "setup: the first compound landed");
+    let compacted = n15_compacted();
+    let mut spawned = compacted.clone();
+    spawned.push(ConversationItem::user("n15w spawn reconciled history R"));
+    let authority = disk.authority.lock().unwrap().clone().unwrap();
+    (disk, actor, compacted, spawned, authority)
+}
+
+/// Happy path: memory knows the compound, so the spawn install commits R as a compound and memory,
+/// the chat file and the checkpoint all hold R (MemChatAgree), through no unguarded replace.
+#[tokio::test]
+async fn n15w_spawn_install_commits_r_as_a_compound_and_memory_equals_disk() {
+    let (disk, mut actor, _, spawned, previous) = n15w_spawn_session().await;
+    actor.replace_conversation_guarded(spawned.clone());
+    actor.settle_native_rewrite().await;
+    let log = disk.log();
+    assert!(!log.contains(&"h"), "the spawn install took the unguarded replace, log={log:?}");
+    assert_eq!(n15w_jsonl(&disk.history.lock().unwrap()), n15w_jsonl(&spawned), "the chat file is not R");
+    assert_eq!(n15w_jsonl(&actor.state.conversation), n15w_jsonl(&spawned), "memory is not R");
+    let stored = disk.stored();
+    assert!(stored.compound_lineage, "R did not commit as a compound");
+    assert_eq!(
+        stored.rewrite_proof.as_ref().and_then(|proof| proof.previous_authority_digest.clone()),
+        Some(previous),
+        "R's compound does not chain to the first compound"
+    );
+    assert_eq!(disk.authority.lock().unwrap().as_deref(), stored.authority_digest.as_deref());
+    assert!(n15w_register(&mut actor).await.is_ok(), "registration after the spawn install was refused");
+}
+
+/// RESURRECT: an older head and checkpoint come back over the landed compound. The settle sees a
+/// disk authority memory does not know and defers: nothing is written, memory == disk.
+#[tokio::test]
+async fn n15w_spawn_install_after_a_resurrected_older_head_writes_nothing() {
+    let (disk, mut actor, compacted, spawned, _) = n15w_spawn_session().await;
+    let (_, _, _, base) = n15w_session().await;
+    let stale_head = kpb_legacy_head_digest(&base, "kpb-resurrected");
+    *disk.checkpoint.lock().unwrap() = Some(std::sync::Arc::new(base));
+    *disk.authority.lock().unwrap() = Some(stale_head.clone());
+    actor.replace_conversation_guarded(spawned);
+    actor.settle_native_rewrite().await;
+    assert_eq!(n15w_jsonl(&disk.history.lock().unwrap()), n15w_jsonl(&compacted), "the chat file was rewritten over a resurrected head");
+    assert_eq!(n15w_jsonl(&actor.state.conversation), n15w_jsonl(&compacted), "memory took R over a resurrected head");
+    assert_eq!(disk.authority.lock().unwrap().as_deref(), Some(stale_head.as_str()), "the resurrected head was replaced");
+    assert!(!disk.log().contains(&"h"), "an unguarded replace ran");
+}
+
+/// LOSE: the authority and checkpoint are gone from disk. Memory knows a compound, so the settle
+/// cannot match it with the disk and defers: nothing is written, memory == disk.
+#[tokio::test]
+async fn n15w_spawn_install_after_the_authority_is_lost_writes_nothing() {
+    let (disk, mut actor, compacted, spawned, _) = n15w_spawn_session().await;
+    *disk.checkpoint.lock().unwrap() = None;
+    *disk.authority.lock().unwrap() = None;
+    actor.replace_conversation_guarded(spawned);
+    actor.settle_native_rewrite().await;
+    assert_eq!(n15w_jsonl(&disk.history.lock().unwrap()), n15w_jsonl(&compacted), "the chat file was rewritten with the authority lost");
+    assert_eq!(n15w_jsonl(&actor.state.conversation), n15w_jsonl(&compacted), "memory took R with the authority lost");
+    assert!(disk.authority.lock().unwrap().is_none(), "an authority was written");
+    assert!(!disk.log().contains(&"h"), "an unguarded replace ran");
+}
+
+/// Crash: R's compound reaches its commit point and the process dies before memory installs it.
+/// The reopen holds R, native is available, and registration is not refused.
+#[tokio::test]
+async fn n15w_spawn_install_crash_after_the_commit_point_registers_after_a_reopen() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (disk, mut actor, compacted, spawned, _) = n15w_spawn_session().await;
+    disk.hold_rewrite.store(true, SeqCst);
+    actor.replace_conversation_guarded(spawned.clone());
+    actor.settle_native_rewrite().await;
+    assert_eq!(n15w_jsonl(&actor.state.conversation), n15w_jsonl(&compacted), "memory never took it");
+    disk.land_held_rewrites();
+    disk.hold_rewrite.store(false, SeqCst);
+    drop(actor);
+    let on_disk = disk.history.lock().unwrap().clone();
+    assert_eq!(n15w_jsonl(&on_disk), n15w_jsonl(&spawned), "setup: R's commit landed");
+    let mut reopened = kpb_actor_with(on_disk, &disk, kpb_messages_config()).await;
+    assert_eq!(reopened.state.native.unavailable, None, "the reopen failed native closed");
+    assert!(n15w_register(&mut reopened).await.is_ok(), "registration after the crash and reopen was refused");
+}
