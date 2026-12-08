@@ -1498,8 +1498,11 @@ impl ChatStateActor {
     /// kp-bud: a reconcile that swaps memory's history must not leave the budget estimate
     /// behind it (`GetEstimatedTotalTokens` is `total_tokens + estimated_tokens_since_model`, and
     /// neither follows a plain swap). Every reconcile swap (adopt, re-derive, commit) goes through
-    /// here, so none can skip the raise. Add what the swap grew the history by;
-    /// never lower it (an over-count only compacts early, and the next model response reseeds).
+    /// here, so none can skip the raise. `since += max(delta, history - estimate)`, where `delta`
+    /// is what the swap grew the history's own estimate by and `history - estimate` is the gap
+    /// from the current estimate to the new history: the delta keeps a provider overhead already
+    /// in the estimate, and the floor lifts a base that already lags the history. Never lower it
+    /// (an over-count only compacts early, and the next model response reseeds).
     fn swap_native_conversation(
         &mut self,
         conversation: Vec<xai_grok_sampling_types::ConversationItem>,
