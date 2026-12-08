@@ -48,7 +48,32 @@ impl NativeHistorySession {
         max_attempts: u32,
         policy: NativeAckPolicy,
     ) -> Self {
-        let directory = tempfile::tempdir().unwrap();
+        Self::open(server, max_attempts, policy, None).await
+    }
+    /// Reopen the session `previous` wrote the way a resumed session does: a `Wake` open of the
+    /// same directory and a chat state rebuilt from the history loaded from disk.
+    async fn resume(server: &MockInferenceServer, mut previous: NativeHistorySession) -> Self {
+        let info = previous.actor.session_info.clone();
+        let directory = std::mem::replace(&mut previous.directory, tempfile::tempdir().unwrap());
+        for task in previous.tasks.drain(..) {
+            task.abort();
+            let _ = task.await;
+        }
+        drop(previous);
+        tokio::task::yield_now().await;
+        Self::open(server, 0, NativeAckPolicy::Pass, Some((directory, info))).await
+    }
+    async fn open(
+        server: &MockInferenceServer,
+        max_attempts: u32,
+        policy: NativeAckPolicy,
+        resume: Option<(tempfile::TempDir, crate::session::info::Info)>,
+    ) -> Self {
+        let resumed = resume.is_some();
+        let (directory, resumed_info) = match resume {
+            Some((directory, info)) => (directory, Some(info)),
+            None => (tempfile::tempdir().unwrap(), None),
+        };
         let config = xai_grok_sampler::SamplerConfig {
             base_url: server.url(),
             model: "test".into(),
@@ -58,12 +83,24 @@ impl NativeHistorySession {
             max_retries: Some(max_attempts),
             ..Default::default()
         };
-        let mut info = crate::session::info::Info {
+        let mut info = resumed_info.unwrap_or_else(|| crate::session::info::Info {
             id: acp::SessionId::new(format!(
                 "native-history-{}",
                 directory.path().file_name().unwrap().to_string_lossy()
             )),
             cwd: "/tmp".into(),
+        });
+        let history = if resumed {
+            use crate::session::storage::StorageAdapter;
+            crate::session::storage::JsonlStorageAdapter::with_explicit_session_dir(
+                directory.path().to_path_buf(),
+            )
+            .load_session(&info)
+            .await
+            .unwrap()
+            .chat_history
+        } else {
+            Vec::new()
         };
         if let Some(fixture_info) = selected_self_reference_tests::fixture_info() {
             info = fixture_info;
@@ -74,9 +111,13 @@ impl NativeHistorySession {
             acp::ModelId::new("test"),
             xai_grok_sampler::SamplingClient::new(config.clone()).unwrap(),
             "test".into(),
-            crate::session::persistence::ExplicitSessionOpen::New {
-                identity: None,
-                next_trace_turn: None,
+            if resumed {
+                crate::session::persistence::ExplicitSessionOpen::Wake
+            } else {
+                crate::session::persistence::ExplicitSessionOpen::New {
+                    identity: None,
+                    next_trace_turn: None,
+                }
             },
         )
         .await
@@ -120,6 +161,7 @@ impl NativeHistorySession {
         } else {
             persistence.tx.clone()
         };
+        let resumed_chat_tx = chat_tx.clone();
         let (gateway_tx, mut gateway_rx) = tokio::sync::mpsc::unbounded_channel();
         let gateway_task = tokio::task::spawn_local(async move {
             while let Some(message) = gateway_rx.recv().await {
@@ -137,6 +179,19 @@ impl NativeHistorySession {
             Box::new(crate::session::chat_persistence::ChannelChatPersistence::new(chat_tx)),
         )
         .await;
+        if resumed {
+            let config = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            let (events, _events) = tokio::sync::mpsc::unbounded_channel();
+            actor.chat_state_handle = xai_chat_state::ChatStateActor::spawn(
+                history,
+                config,
+                Box::new(crate::session::chat_persistence::ChannelChatPersistence::new(
+                    resumed_chat_tx,
+                )),
+                events,
+                tokio_util::sync::CancellationToken::new(),
+            );
+        }
         actor.session_info = info;
         actor.max_retries = max_attempts;
         // These fixtures declare sampler attempts, not turn-level recovery attempts.
@@ -17789,6 +17844,7 @@ fn kpn9_mode_parity_plain_is_selected_at_every_site() {
 }
 
 include!("accepted_evidence_tests.rs");
+include!("selected_large_catalog_tests.rs");
 
 #[path = "selected_self_reference_tests.rs"]
 pub(super) mod selected_self_reference_tests;
