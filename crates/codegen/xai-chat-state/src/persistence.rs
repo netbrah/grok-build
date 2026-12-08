@@ -77,6 +77,45 @@ pub trait ChatPersistence: Send + 'static {
         let _ = reply.send(Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence));
         response
     }
+    /// Commit a prefix rewrite of the ordinary history (n15, RECON=split). With a checkpoint
+    /// write this is one native compound: CAS on the authority `write` was built on, the new
+    /// checkpoint and after image, the authority rename as the commit point, then
+    /// materialization. Without one the chat file is replaced only while no native authority
+    /// exists and it still holds `before`. Queued chat writes are flushed first. A backend
+    /// without native history refuses, and the caller keeps memory as it is.
+    /// Whether history rewrites (compaction, prune, repair) go through the acked guarded
+    /// replace (`persist_native_rewrite_and_ack`) on the plain path too (n15 split).
+    fn acked_history_rewrites(&self) -> bool {
+        false
+    }
+
+    fn persist_native_rewrite_and_ack(
+        &mut self,
+        _rewrite: native::NativeHistoryRewrite,
+    ) -> oneshot::Receiver<
+        Result<(), xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>,
+    > {
+        let (tx, rx) = oneshot::channel();
+        let _ = tx.send(Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence));
+        rx
+    }
+
+    /// Flush queued chat writes, then read the raw authority record and the chat file under one
+    /// lock. Reconcile uses it when memory moved past a pending projection's `before`. A failed
+    /// flush (a prior append that never reached the chat file) answers Persistence.
+    fn read_native_reconcile(
+        &mut self,
+    ) -> oneshot::Receiver<
+        Result<
+            native::NativeReconcileRead,
+            xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+        >,
+    > {
+        let (tx, rx) = oneshot::channel();
+        let _ = tx.send(Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence));
+        rx
+    }
+
     fn persist_native_checkpoint_and_ack(
         &mut self,
         write: native::NativeWrite,
@@ -112,6 +151,9 @@ pub mod native {
         pub blobs: BTreeMap<String, Arc<[u8]>>,
         pub blob_kinds: BTreeMap<String, String>,
         pub compound_proof: Option<Arc<ValidatedCompoundProof>>,
+        /// The validated `Rewrite` commit that wrote this checkpoint (n15 split): it licenses the
+        /// view-link remap a prefix rewrite makes, and nothing else, in `extends`.
+        pub rewrite_proof: Option<Arc<NativeCompoundCommit>>,
         pub authority_digest: Option<String>,
         pub compound_lineage: bool,
     }
@@ -188,6 +230,20 @@ pub mod native {
         pub next_run: u64,
         pub loaded: NativeLoadedAuthority,
         pub pending_projection: Option<NativePendingProjection>,
+        /// A prefix rewrite computed but not yet committed (n15, RECON=split). Memory keeps its
+        /// history until the native compound is acknowledged.
+        pub pending_rewrite: Option<NativeRewriteIntent>,
+    }
+
+    /// A rewrite of memory's first `base_len` items into `image`, waiting for its compound.
+    /// Items appended after `base_len` meanwhile are kept after the image.
+    #[derive(Debug, Clone)]
+    pub(crate) struct NativeRewriteIntent {
+        pub kind: &'static str,
+        pub base_len: usize,
+        pub base_boundary: NativeHistoryBoundary,
+        pub image: Vec<ConversationItem>,
+        pub compaction: bool,
     }
 
     #[derive(Debug, Clone)]
@@ -257,6 +313,88 @@ pub mod native {
         pub send_after: Vec<ConversationItem>,
         pub send_core: NativeHistoryCore,
         pub durable_after: Vec<ConversationItem>,
+    }
+
+    /// Reconcile defects: guard 3 (memory's `before` prefix rewritten while a landed projection
+    /// is pending) is unreachable once prefix rewrites are compounds that CAS on the authority
+    /// memory knows. Reconcile still refuses there and counts it; tests assert it stays zero.
+    pub static DEFECT_LOG_COUNT: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    /// The disk state a pending projection is reconciled against once memory moved past its
+    /// `before`: the raw `authority.json` bytes (`None` when absent) and the chat file bytes.
+    #[derive(Debug, Clone)]
+    pub struct NativeReconcileRead {
+        pub authority: Option<Arc<[u8]>>,
+        pub chat: Arc<[u8]>,
+    }
+
+    /// A `Rewrite` compound: the rewritten checkpoint and history, committed by the authority
+    /// rename.
+    #[derive(Debug, Clone)]
+    pub struct NativeRewriteWrite {
+        pub commit: NativeCompoundCommit,
+        pub authority_bytes: Arc<[u8]>,
+        pub checkpoint: Arc<NativeCheckpoint>,
+        pub image_bytes: Arc<[u8]>,
+        pub pending: NativePendingProtection,
+    }
+
+    /// A prefix rewrite of the ordinary history, as the persistence worker commits it. `before`
+    /// is the chat file the rewrite was computed against, `image_bytes` the rewritten history.
+    /// `write` is the native compound when memory knows a checkpoint; without one the chat file
+    /// is replaced only while no native authority exists.
+    #[derive(Debug, Clone)]
+    pub struct NativeHistoryRewrite {
+        pub before: NativeHistoryBefore,
+        pub image_bytes: Arc<[u8]>,
+        pub write: Option<NativeRewriteWrite>,
+    }
+
+    impl NativeHistoryRewrite {
+        pub fn new(
+            before: &[ConversationItem],
+            after: &[ConversationItem],
+            write: Option<NativeRewriteWrite>,
+        ) -> Result<Self, NativeUnavailable> {
+            let before_bytes = history_jsonl(before)?;
+            Ok(Self {
+                before: NativeHistoryBefore {
+                    boundary: history_boundary(before)?,
+                    byte_len: before_bytes.len() as u64,
+                    raw_digest: digest(&before_bytes),
+                },
+                image_bytes: history_jsonl(after)?.into(),
+                write,
+            })
+        }
+    }
+
+    impl NativeRewriteWrite {
+        pub fn validate(&self) -> Result<(), NativeUnavailable> {
+            self.commit.validate()?;
+            let image = self
+                .commit
+                .after_image
+                .as_ref()
+                .ok_or(NativeUnavailable::InvalidReference)?;
+            if self.commit.operation != NativeCompoundOperation::Rewrite
+                || self.commit.projection.is_some()
+                || serde_json::from_slice::<NativeCompoundCommit>(&self.authority_bytes)
+                    .map_err(|_| NativeUnavailable::InvalidReference)?
+                    != self.commit
+                || digest(&self.checkpoint.bytes) != self.commit.checkpoint.digest
+                || self.checkpoint.bytes.len() as u64 != self.commit.checkpoint.byte_len
+                || digest(&self.image_bytes) != image.blob.digest
+                || self.image_bytes.len() as u64 != image.blob.byte_len
+                || history_boundary(&strict_history_jsonl(&self.image_bytes)?)? != image.boundary
+                || self.checkpoint.record.history_boundary != image.boundary
+                || self.pending.transaction.as_deref() != Some(self.commit.transaction.as_str())
+            {
+                return Err(NativeUnavailable::InvalidReference);
+            }
+            self.checkpoint.validate()
+        }
     }
 
     pub fn history_jsonl(items: &[ConversationItem]) -> Result<Vec<u8>, NativeUnavailable> {
@@ -651,6 +789,118 @@ pub mod native {
     }
 
     impl NativeCheckpoint {
+        /// Binds this checkpoint to the `Rewrite` commit whose `checkpoint` names it.
+        fn install_rewrite_proof(
+            &mut self,
+            authority_bytes: &[u8],
+            image_bytes: &[u8],
+        ) -> Result<(), NativeUnavailable> {
+            let commit: NativeCompoundCommit = serde_json::from_slice(authority_bytes)
+                .map_err(|_| NativeUnavailable::InvalidReference)?;
+            commit.validate()?;
+            let image = commit
+                .after_image
+                .as_ref()
+                .ok_or(NativeUnavailable::InvalidReference)?;
+            if commit.operation != NativeCompoundOperation::Rewrite
+                || commit.projection.is_some()
+                || digest(&self.bytes) != commit.checkpoint.digest
+                || self.bytes.len() as u64 != commit.checkpoint.byte_len
+                || self.record.lineage.id != commit.lineage
+                || self.record.high_water != commit.high_water
+                || self.record.generation != commit.high_water
+                || self.record.previous_checkpoint != commit.previous_checkpoint
+                || digest(image_bytes) != image.blob.digest
+                || image_bytes.len() as u64 != image.blob.byte_len
+                || history_boundary(&strict_history_jsonl(image_bytes)?)? != image.boundary
+                || image.boundary != self.record.history_boundary
+            {
+                return Err(NativeUnavailable::InvalidReference);
+            }
+            self.authority_digest = Some(digest(authority_bytes));
+            self.compound_lineage = true;
+            self.compound_proof = None;
+            self.rewrite_proof = Some(Arc::new(commit));
+            Ok(())
+        }
+
+        /// A prefix rewrite changes only where accounting links point into ordinary history:
+        /// each link keeps its item (order preserved) or becomes source-only, and the active view
+        /// links are the previous ones, remapped, without the source-only ones.
+        fn rewrite_extends(&self, previous: &Self) -> Result<(), NativeUnavailable> {
+            let commit = self
+                .rewrite_proof
+                .as_ref()
+                .ok_or(NativeUnavailable::InvalidReference)?;
+            if self.source != previous.source
+                || self.identity != previous.identity
+                || self.messages_metadata != previous.messages_metadata
+                || self.record.source != previous.record.source
+                || self.ledger.groups != previous.ledger.groups
+                || self.ledger.lifecycle != previous.ledger.lifecycle
+                || self.ledger.usage != previous.ledger.usage
+                || self.ledger.observations != previous.ledger.observations
+                || self.ledger.transitions != previous.ledger.transitions
+                || self.ledger.accounting.len() != previous.ledger.accounting.len()
+                || commit.previous_generation != previous.record.generation
+                || commit.previous_checkpoint.as_ref().map(|r| r.digest.as_str())
+                    != Some(digest(&previous.bytes).as_str())
+                || commit.before.boundary.items < previous.record.history_boundary.items
+            {
+                return Err(NativeUnavailable::InvalidReference);
+            }
+            let mut moved: Vec<(u64, Option<u64>)> = Vec::new();
+            for (old, new) in previous.ledger.accounting.iter().zip(&self.ledger.accounting) {
+                let mut unmoved = new.clone();
+                unmoved.view_item = old.view_item;
+                unmoved.view_digest = old.view_digest.clone();
+                unmoved.role = old.role.clone();
+                if unmoved != *old
+                    || (new.role != old.role
+                        && !(new.view_item.is_none() && new.role == "SourceOnly"))
+                    || (old.view_item.is_none() && new.view_item.is_some())
+                {
+                    return Err(NativeUnavailable::InvalidReference);
+                }
+                if let Some(at) = old.view_item {
+                    moved.push((at, new.view_item));
+                }
+            }
+            moved.sort();
+            moved.dedup();
+            let mut last: Option<(u64, u64)> = None;
+            for (at, to) in moved {
+                let Some(to) = to else { continue };
+                if let Some((was_at, was_to)) = last
+                    && (was_at == at || was_to >= to)
+                {
+                    return Err(NativeUnavailable::InvalidReference);
+                }
+                last = Some((at, to));
+            }
+            let mut expected = previous.active.clone();
+            expected.view_links = previous
+                .active
+                .view_links
+                .iter()
+                .map(|old| {
+                    self.ledger
+                        .accounting
+                        .iter()
+                        .find(|new| new.source == old.source)
+                        .cloned()
+                        .ok_or(NativeUnavailable::InvalidReference)
+                })
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .filter(|link| link.view_item.is_some())
+                .collect();
+            if expected != self.active {
+                return Err(NativeUnavailable::InvalidReference);
+            }
+            Ok(())
+        }
+
         fn verify_compound_policy(
             &self,
             previous: &Self,
@@ -1425,6 +1675,7 @@ pub mod native {
             commit.transaction = commit.projection_transaction()?;
             commit.validate()?;
             let authority_bytes: Arc<[u8]> = encode_native(&commit, NATIVE_CONTROL_BYTES)?.into();
+            checkpoint.rewrite_proof = None;
             checkpoint.compound_proof = Some(Arc::new(ValidatedCompoundProof {
                 metadata,
                 commit: commit.clone(),
@@ -1522,6 +1773,160 @@ pub mod native {
     }
 
     impl NativeCheckpoint {
+        /// Build the `Rewrite` compound that moves this checkpoint from `before` (the history it
+        /// describes) to `after` (the rewritten history). Every view link follows its item to the
+        /// first equal item at or after the previous link's position in `after`; a link whose item
+        /// is gone becomes source-only. Nothing else in the checkpoint changes. Deterministic, so
+        /// the writer re-derives it from the disk checkpoint to check the write extends it.
+        pub fn prepare_rewrite(
+            &self,
+            before: &[ConversationItem],
+            after: &[ConversationItem],
+        ) -> Result<NativeRewriteWrite, NativeUnavailable> {
+            self.validate()?;
+            if self.record.generation == 0 {
+                return Err(NativeUnavailable::Incomplete);
+            }
+            let previous_authority_digest = Some(
+                self.authority_digest
+                    .clone()
+                    .ok_or(NativeUnavailable::Incomplete)?,
+            );
+            self.matches_history(before)?;
+            let item_digest = |item: &ConversationItem| {
+                history_boundary(std::slice::from_ref(item)).map(|boundary| boundary.digest)
+            };
+            let mut later: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+            for (index, item) in after.iter().enumerate() {
+                later.entry(item_digest(item)?).or_default().push(index);
+            }
+            let mut positions = Vec::with_capacity(before.len());
+            let mut cursor = 0usize;
+            for item in before {
+                let found = later
+                    .get(&item_digest(item)?)
+                    .and_then(|indices| indices.iter().copied().find(|index| *index >= cursor));
+                if let Some(index) = found {
+                    cursor = index + 1;
+                }
+                positions.push(found.map(|index| index as u64));
+            }
+            let mut ledger = self.ledger.clone();
+            for link in &mut ledger.accounting {
+                let Some(old) = link.view_item else {
+                    continue;
+                };
+                let old = usize::try_from(old).map_err(|_| NativeUnavailable::InvalidReference)?;
+                let new = *positions.get(old).ok_or(NativeUnavailable::StaleHistory)?;
+                link.view_item = new;
+                link.view_digest = new
+                    .map(|index| item_digest(&after[index as usize]))
+                    .transpose()?;
+                if new.is_none() {
+                    link.role = "SourceOnly".into();
+                }
+            }
+            let mut active = self.active.clone();
+            active.view_links = self
+                .active
+                .view_links
+                .iter()
+                .map(|old| {
+                    ledger
+                        .accounting
+                        .iter()
+                        .find(|new| new.source == old.source)
+                        .cloned()
+                        .ok_or(NativeUnavailable::InvalidReference)
+                })
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .filter(|link| link.view_item.is_some())
+                .collect();
+            let mut checkpoint = self.clone();
+            checkpoint.compound_proof = None;
+            checkpoint.rewrite_proof = None;
+            checkpoint.record.generation = checkpoint
+                .record
+                .generation
+                .checked_add(1)
+                .ok_or(NativeUnavailable::Capacity)?;
+            checkpoint.record.high_water = checkpoint.record.generation;
+            checkpoint.record.previous_checkpoint = Some(add_raw_blob(
+                &mut checkpoint.blobs,
+                &mut checkpoint.blob_kinds,
+                "checkpoint",
+                &self.bytes,
+            )?);
+            checkpoint.replace_partitions(active, ledger, after)?;
+            let image_bytes: Arc<[u8]> = history_jsonl(after)?.into();
+            NativeResource::CurrentBytes.admit(image_bytes.len() as u64, 0)?;
+            let before_bytes = history_jsonl(before)?;
+            let mut commit = NativeCompoundCommit {
+                record_kind: "native_compound_commit".into(),
+                schema_version: 3,
+                policy_revision: 1,
+                reader_floor: 3,
+                limits_revision: 2,
+                lineage: checkpoint.record.lineage.id.clone(),
+                high_water: checkpoint.record.high_water,
+                checkpoint: NativeBlobRef {
+                    kind: "checkpoint".into(),
+                    byte_len: checkpoint.bytes.len() as u64,
+                    digest: digest(&checkpoint.bytes),
+                },
+                transaction: String::new(),
+                operation: NativeCompoundOperation::Rewrite,
+                previous_generation: self.record.generation,
+                previous_checkpoint: checkpoint.record.previous_checkpoint.clone(),
+                previous_authority_digest,
+                before: NativeHistoryBefore {
+                    boundary: history_boundary(before)?,
+                    byte_len: before_bytes.len() as u64,
+                    raw_digest: digest(&before_bytes),
+                },
+                after_image: Some(NativeHistoryAfterImage {
+                    format_version: 1,
+                    blob: NativeBlobRef {
+                        kind: "ordinary_history_jsonl".into(),
+                        byte_len: image_bytes.len() as u64,
+                        digest: digest(&image_bytes),
+                    },
+                    boundary: checkpoint.record.history_boundary.clone(),
+                }),
+                projection: None,
+            };
+            commit.transaction = commit.rewrite_transaction()?;
+            commit.validate()?;
+            let authority_bytes: Arc<[u8]> = encode_native(&commit, NATIVE_CONTROL_BYTES)?.into();
+            checkpoint.install_rewrite_proof(&authority_bytes, &image_bytes)?;
+            checkpoint.validate()?;
+            checkpoint.matches_history(after)?;
+            let mut pending = NativePendingProtection {
+                transaction: Some(commit.transaction.clone()),
+                ..Default::default()
+            };
+            pending
+                .dependencies
+                .extend(checkpoint.blobs.keys().cloned());
+            pending.dependencies.extend([
+                digest(&checkpoint.bytes),
+                digest(&image_bytes),
+                digest(&authority_bytes),
+            ]);
+            let write = NativeRewriteWrite {
+                commit,
+                authority_bytes,
+                checkpoint: Arc::new(checkpoint),
+                image_bytes,
+                pending,
+            };
+            write.validate()?;
+            Ok(write)
+        }
+    }
+
+    impl NativeCheckpoint {
         pub fn empty_projection_input(
             lineage: String,
             history: &[ConversationItem],
@@ -1596,6 +2001,7 @@ pub mod native {
                 blobs,
                 blob_kinds,
                 compound_proof: None,
+                rewrite_proof: None,
                 authority_digest: None,
                 compound_lineage: false,
             })
@@ -2523,7 +2929,17 @@ pub mod native {
             bytes: Vec<u8>,
             load: impl FnMut(&NativeBlobRef) -> Result<Vec<u8>, NativeUnavailable>,
         ) -> Result<Self, NativeUnavailable> {
-            Self::decode_impl(bytes, None, load)
+            Self::decode_impl(bytes, None, None, load)
+        }
+
+        /// Decodes a checkpoint a `Rewrite` compound wrote, under that commit.
+        pub fn decode_with_rewrite_proof(
+            bytes: Vec<u8>,
+            authority_bytes: &[u8],
+            image_bytes: &[u8],
+            load: impl FnMut(&NativeBlobRef) -> Result<Vec<u8>, NativeUnavailable>,
+        ) -> Result<Self, NativeUnavailable> {
+            Self::decode_impl(bytes, None, Some((authority_bytes, image_bytes)), load)
         }
 
         pub fn decode_with_compound_proof(
@@ -2531,12 +2947,13 @@ pub mod native {
             proof: NativeCompoundProofInput,
             load: impl FnMut(&NativeBlobRef) -> Result<Vec<u8>, NativeUnavailable>,
         ) -> Result<Self, NativeUnavailable> {
-            Self::decode_impl(bytes, Some(proof), load)
+            Self::decode_impl(bytes, Some(proof), None, load)
         }
 
         fn decode_impl(
             bytes: Vec<u8>,
             proof: Option<NativeCompoundProofInput>,
+            rewrite: Option<(&[u8], &[u8])>,
             mut load: impl FnMut(&NativeBlobRef) -> Result<Vec<u8>, NativeUnavailable>,
         ) -> Result<Self, NativeUnavailable> {
             NativeResource::ControlBytes.admit(bytes.len() as u64, 0)?;
@@ -2701,11 +3118,15 @@ pub mod native {
                 blobs,
                 blob_kinds,
                 compound_proof: None,
+                rewrite_proof: None,
                 authority_digest: None,
                 compound_lineage: false,
             };
             if let Some(proof) = proof {
                 checkpoint.install_compound_proof(proof)?;
+            }
+            if let Some((authority_bytes, image_bytes)) = rewrite {
+                checkpoint.install_rewrite_proof(authority_bytes, image_bytes)?;
             }
             checkpoint.validate()?;
             Ok(checkpoint)
@@ -3052,6 +3473,9 @@ pub mod native {
             if self.compound_proof.is_some() {
                 return self.projection_extends(previous);
             }
+            if self.rewrite_proof.is_some() {
+                return self.rewrite_extends(previous);
+            }
             let old_records = primary_records(&previous.ledger)?;
             let new_records = primary_records(&self.ledger)?;
             if !old_records
@@ -3228,6 +3652,7 @@ pub mod native {
             self.validate_primary_record(&original)?;
             let mut next = self.clone();
             next.compound_proof = None;
+            next.rewrite_proof = None;
             next.authority_digest = None;
             let response = &self.source.responses[original.occurrence as usize];
             if decision == NativePrimaryDecision::Committed {
@@ -3371,6 +3796,7 @@ pub mod native {
             self.matches_history(items)?;
             let mut next = self.clone();
             next.compound_proof = None;
+            next.rewrite_proof = None;
             next.authority_digest = None;
             for (record, clients) in targets {
                 let response = self.validate_primary_record(&record)?;
@@ -4346,6 +4772,7 @@ pub mod native {
                 blobs,
                 blob_kinds,
                 compound_proof: None,
+                rewrite_proof: None,
                 authority_digest: None,
                 compound_lineage: false,
             };
@@ -4938,6 +5365,7 @@ pub mod native {
                     blobs: BTreeMap::new(),
                     blob_kinds: BTreeMap::new(),
                     compound_proof: None,
+                    rewrite_proof: None,
                     authority_digest: None,
                     compound_lineage: false,
                 };
@@ -5710,6 +6138,7 @@ pub mod native {
             }
             let mut next = self.clone();
             next.compound_proof = None;
+            next.rewrite_proof = None;
             next.authority_digest = None;
             let body = add_raw_blob(&mut next.blobs, &mut next.blob_kinds, "snapshot_body", body)?;
             let snapshot = NativeSnapshot {
@@ -5749,6 +6178,7 @@ pub mod native {
             self.validate()?;
             let mut next = self.clone();
             next.compound_proof = None;
+            next.rewrite_proof = None;
             next.compound_lineage = false;
             next.authority_digest = None;
             next.record.previous_checkpoint = Some(add_raw_blob(

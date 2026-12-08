@@ -6330,6 +6330,26 @@ impl xai_chat_state::ChatPersistence for K2lgNPersistence {
             self.log.clone(),
         )
     }
+    fn read_native_reconcile(
+        &mut self,
+    ) -> tokio::sync::oneshot::Receiver<
+        Result<xai_chat_state::persistence::native::NativeReconcileRead, k2_history::NativeUnavailable>,
+    > {
+        xai_chat_state::ChatPersistence::read_native_reconcile(&mut self.inner)
+    }
+    fn acked_history_rewrites(&self) -> bool {
+        xai_chat_state::ChatPersistence::acked_history_rewrites(&self.inner)
+    }
+    fn persist_native_rewrite_and_ack(
+        &mut self,
+        rewrite: xai_chat_state::persistence::native::NativeHistoryRewrite,
+    ) -> tokio::sync::oneshot::Receiver<Result<(), k2_history::NativeUnavailable>> {
+        self.log
+            .lock()
+            .unwrap()
+            .push(("native".into(), json!("rewrite")));
+        xai_chat_state::ChatPersistence::persist_native_rewrite_and_ack(&mut self.inner, rewrite)
+    }
     fn persist_native_checkpoint_and_ack(
         &mut self,
         write: xai_chat_state::persistence::native::NativeWrite,
