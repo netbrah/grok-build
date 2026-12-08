@@ -1534,8 +1534,8 @@ fn n15_h1_missing_authority_with_native_control_files_refuses_the_plain_replace(
 /// window, and the chat file is `after ++ prompt ++ filler` (c32: the disk has an item memory
 /// lacks), so the registration's reconcile re-derives a memory that is over the window
 /// (`actor/mod.rs` `reconcile_moved_native_projection`, divergent branch). Returns the fixture
-/// and the window (one hundred tokens over the estimate memory has now).
-async fn kp_bud_grow_fixture() -> (NativeProjectionDiskFixture, u64) {
+/// and the window (`window`, or one hundred tokens over the estimate memory has now).
+async fn kp_bud_grow_fixture(window: Option<u64>) -> (NativeProjectionDiskFixture, u64) {
     let fixture = native_projection_disk_fixture_with_prefix(vec![ConversationItem::system(
         "kp-bud system",
     )])
@@ -1550,7 +1550,7 @@ async fn kp_bud_grow_fixture() -> (NativeProjectionDiskFixture, u64) {
     disk.extend(n15_jsonl(&[ConversationItem::user(KP_BUD_FILLER.repeat(600))]));
     std::fs::write(n15_chat_file(&fixture), &disk).unwrap();
     assert!(n15_pending(&fixture).await, "setup: the landed projection is still pending");
-    let window = small + 100;
+    let window = window.unwrap_or(small + 100);
     let actor = &fixture.session.actor;
     let mut config = actor.chat_state_handle.get_sampling_config().await.unwrap();
     config.context_window = std::num::NonZeroU64::new(window).unwrap();
@@ -1568,7 +1568,7 @@ async fn kp_bud_grow_fixture() -> (NativeProjectionDiskFixture, u64) {
 #[test]
 fn kp_bud_registration_reconcile_that_grows_memory_refuses_the_over_window_sample() {
     n15_local(async {
-        let (fixture, window) = kp_bud_grow_fixture().await;
+        let (fixture, window) = kp_bud_grow_fixture(None).await;
         let turn = kp_bud_run(&fixture, window, true).await;
         assert_eq!(turn.over_window_samples(), 0, "the turn sampled the grown history over the window");
         assert_eq!(
@@ -1578,5 +1578,28 @@ fn kp_bud_registration_reconcile_that_grows_memory_refuses_the_over_window_sampl
             n15_error_field(&turn.outcome, "message")
         );
         assert!(!n15_pending(&fixture).await, "setup: the registration reconciled the landed projection");
+    });
+}
+
+/// kp-bud D1 (formal HANDOFF-formal-kpbud-joint.md@7528f15): the same grown history, but the
+/// window leaves room for a compacted history. The pre-sampling compaction and the top gate run
+/// before the registration and see the small memory; only the registration's reconcile grows
+/// it, and the refuse-only gate would then refuse a turn that one compaction fixes. The turn
+/// reconciles a landed projection first (`reconcile_pending_projection_before_compaction`), so
+/// the top gate sees the history the registration would adopt and compacts it once.
+#[test]
+fn kp_bud_turn_start_reconcile_lets_one_compaction_fix_a_grown_history() {
+    n15_local(async {
+        let (fixture, window) = kp_bud_grow_fixture(Some(1000)).await;
+        let turn = kp_bud_run(&fixture, window, true).await;
+        assert!(
+            turn.outcome.is_ok(),
+            "the turn was refused although one compaction fits: {:?}",
+            n15_error_field(&turn.outcome, "message")
+        );
+        assert_eq!(turn.summaries(), 1, "the grown history was not compacted once");
+        assert_eq!(turn.samples().len(), 1, "the turn did not sample once");
+        assert_eq!(turn.over_window_samples(), 0, "the turn sampled the grown history");
+        assert!(!n15_pending(&fixture).await, "the projection is still pending");
     });
 }
