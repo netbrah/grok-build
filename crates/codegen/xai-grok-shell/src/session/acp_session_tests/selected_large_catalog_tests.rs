@@ -13,6 +13,7 @@ struct CatalogProjectionCommit {
     dependency_syncs: usize,
     dependency_reuses: usize,
     dependency_reads: usize,
+    directory_syncs: usize,
     elapsed: std::time::Duration,
 }
 
@@ -56,6 +57,11 @@ fn catalog_projection_commits(
             "dependency_verify_read" => {
                 if let Some((_, commit)) = open.as_mut() {
                     commit.dependency_reads += 1;
+                }
+            }
+            "dependency_directory_sync" => {
+                if let Some((_, commit)) = open.as_mut() {
+                    commit.directory_syncs += 1;
                 }
             }
             "acknowledgement" => {
@@ -108,9 +114,22 @@ async fn catalog_session(
     tool_count: usize,
     probe: CatalogProbe,
 ) -> (NativeHistorySession, Arc<std::sync::atomic::AtomicUsize>) {
+    catalog_session_reopening(server, tool_count, probe, None).await
+}
+
+/// `catalog_session`, or with `previous` the same session resumed from its directory.
+async fn catalog_session_reopening(
+    server: &MockInferenceServer,
+    tool_count: usize,
+    probe: CatalogProbe,
+    previous: Option<NativeHistorySession>,
+) -> (NativeHistorySession, Arc<std::sync::atomic::AtomicUsize>) {
     assert!(tool_count >= 1);
     crate::session::persistence::set_next_native_projection_probe(probe);
-    let session = NativeHistorySession::new(server).await;
+    let session = match previous {
+        Some(previous) => NativeHistorySession::resume(server, previous).await,
+        None => NativeHistorySession::new(server).await,
+    };
     let actor = session.actor.clone();
     let mut sampling = actor.chat_state_handle.get_sampling_config().await.unwrap();
     sampling.supports_search_tool = true;
@@ -349,9 +368,10 @@ fn selected_catalog_search_then_client_call_completes_with_one_tool() {
 /// schema was made durable by the earlier capture in the same process, so the continuation commit
 /// syncs only its new dependencies and reuses the rest.
 const CATALOG_COMMIT_SYNC_SLACK: usize = 2;
-/// Barriers one continuation projection commit may take regardless of catalog size (11 observed:
-/// the new checkpoint parts, metadata, image, commit record, backup and staging).
-const CATALOG_COMMIT_SYNC_CEILING: usize = 24;
+/// Barriers one continuation projection commit may take regardless of catalog size (11 observed,
+/// solo and 6-way, fresh and after a cold resume: the new checkpoint parts, metadata, image,
+/// commit record, backup and staging). The ceiling leaves headroom of 3.
+const CATALOG_COMMIT_SYNC_CEILING: usize = 14;
 
 /// What the parallel suite checks about a Selected turn over `tool_count` tools whether or not the
 /// turn then completes: the client call ran once, the capture and continuation projection commits
@@ -714,4 +734,181 @@ fn walkdir_native_history(root: &std::path::Path) -> std::path::PathBuf {
         None
     }
     find(root).unwrap_or_else(|| root.join("native_history"))
+}
+
+/// One fresh Selected turn over `tool_count` tools, then the same session resumed from disk with an
+/// empty durable-flag table, as in a new process, and its first turn.
+#[derive(Debug)]
+struct ResumedCatalogTurn {
+    fresh: CatalogTurn,
+    /// Storage phases seen while the session reopened, before its first prompt.
+    open_phases: std::collections::BTreeMap<&'static str, usize>,
+    resumed: CatalogTurn,
+}
+
+fn catalog_recorder() -> (
+    Arc<std::sync::Mutex<Vec<(&'static str, std::time::Instant)>>>,
+    CatalogProbe,
+) {
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = events.clone();
+    (
+        events,
+        Arc::new(move |phase| {
+            recorded
+                .lock()
+                .unwrap()
+                .push((phase, std::time::Instant::now()));
+            Ok(())
+        }),
+    )
+}
+
+fn selected_catalog_resumed_turn(tool_count: usize) -> ResumedCatalogTurn {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), move || {
+        super::length_salvage_tests::block_on_session(move || {
+            super::length_salvage_tests::current_thread_local(async move {
+                let server = MockInferenceServer::start().await.unwrap();
+                server.enqueue_response(
+                    "/v1/messages",
+                    native_history_script(catalog_first_response()),
+                );
+                server.enqueue_response(
+                    "/v1/messages",
+                    super::length_salvage_tests::messages_stop_sse("catalog turn finished"),
+                );
+                let (events, probe) = catalog_recorder();
+                let (session, executions) = catalog_session(&server, tool_count, probe).await;
+                let outcome = run_native_history_prompt(
+                    &session.actor,
+                    "look the row up in the catalog",
+                    "selected-catalog",
+                )
+                .await;
+                let fresh_requests = server.messages_request_count();
+                let fresh = CatalogTurn {
+                    code: catalog_error_field(&outcome, "code"),
+                    message: catalog_error_field(&outcome, "message"),
+                    completed: outcome.is_ok(),
+                    primary_requests: fresh_requests,
+                    client_executions: executions.load(std::sync::atomic::Ordering::SeqCst),
+                    continuation_has_client_result: false,
+                    commits: catalog_projection_commits(&events.lock().unwrap()),
+                };
+                // A new process starts with an empty durable-flag table.
+                crate::session::storage::jsonl::native_durable::forget_under(session.directory.path());
+                server.enqueue_response(
+                    "/v1/messages",
+                    super::length_salvage_tests::messages_stop_sse("resumed turn finished"),
+                );
+                let (events, probe) = catalog_recorder();
+                let (session, executions) =
+                    catalog_session_reopening(&server, tool_count, probe, Some(session)).await;
+                let opened = events.lock().unwrap().len();
+                let mut open_phases = std::collections::BTreeMap::new();
+                for (phase, _) in &events.lock().unwrap()[..opened] {
+                    *open_phases.entry(*phase).or_insert(0) += 1;
+                }
+                let outcome = run_native_history_prompt(
+                    &session.actor,
+                    "look at the row again",
+                    "selected-catalog-resumed",
+                )
+                .await;
+                let resumed = CatalogTurn {
+                    code: catalog_error_field(&outcome, "code"),
+                    message: catalog_error_field(&outcome, "message"),
+                    completed: outcome.is_ok(),
+                    primary_requests: server.messages_request_count() - fresh_requests,
+                    client_executions: executions.load(std::sync::atomic::Ordering::SeqCst),
+                    continuation_has_client_result: false,
+                    commits: catalog_projection_commits(&events.lock().unwrap()[opened..]),
+                };
+                sender
+                    .send(ResumedCatalogTurn {
+                        fresh,
+                        open_phases,
+                        resumed,
+                    })
+                    .unwrap();
+                drop(session);
+            });
+        });
+    });
+    let turn = receiver.recv().unwrap();
+    let first = turn.resumed.commits.first().cloned().unwrap_or_default();
+    let fresh_capture = turn.fresh.commits.first().cloned().unwrap_or_default();
+    let fresh_continuation = turn.fresh.commits.get(1).cloned().unwrap_or_default();
+    eprintln!(
+        "SELECTED_CATALOG_RESUME tools={tool_count} fresh_capture_ms={} fresh_capture_syncs={} fresh_continuation_ms={} fresh_continuation_syncs={} fresh_continuation_reads={} fresh_completed={} fresh_code={} fresh_commits={} open={:?} resumed_completed={} resumed_code={} resumed_message={:?} resumed_commits={} first_ms={} first_syncs={} first_dir_syncs={} first_reads={} first_reuses={}",
+        fresh_capture.elapsed.as_millis(),
+        fresh_capture.dependency_syncs,
+        fresh_continuation.elapsed.as_millis(),
+        fresh_continuation.dependency_syncs,
+        fresh_continuation.dependency_reads,
+        turn.fresh.completed,
+        turn.fresh.code,
+        turn.fresh.commits.len(),
+        turn.open_phases,
+        turn.resumed.completed,
+        turn.resumed.code,
+        turn.resumed.message,
+        turn.resumed.commits.len(),
+        first.elapsed.as_millis(),
+        first.dependency_syncs,
+        first.directory_syncs,
+        first.dependency_reads,
+        first.dependency_reuses,
+    );
+    turn
+}
+
+/// Directory barrier bound for the first projection commit of a resumed session. The new process
+/// has no durable flags, so it re-syncs every retained dependency file (about 300 here). Those
+/// files share two directories (`blobs/`, `history/`), each synced once per commit. The backup,
+/// staging, chat mirror, materialized marker and current mirror keep one barrier each, for 7.
+const RESUMED_COMMIT_DIRECTORY_SYNC_CEILING: usize = 8;
+/// The chat-state acknowledgement deadline for a projection commit.
+const PROJECTION_ACK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A resumed 300-tool Selected session's first commit runs under the 5 s projection deadline, not
+/// the capture deadline, so the cold durability work for the retained catalog must not be in it.
+/// The open re-establishes the dependencies the visible authority names (verify read, file
+/// barrier, one directory barrier per directory, fd stamp) before the session is used, and the
+/// first commit then syncs only its new dependencies: no per-retained-dependency term.
+#[test]
+fn selected_catalog_resumed_session_first_commit_bounds_its_barriers_with_300_tools() {
+    let turn = selected_catalog_resumed_turn(300);
+    let first = turn
+        .resumed
+        .commits
+        .first()
+        .unwrap_or_else(|| panic!("the resumed session acknowledged no projection commit: {turn:?}"));
+    assert!(
+        !turn.resumed.message.contains("Indeterminate"),
+        "the resumed session's first commit missed the acknowledgement deadline: {turn:?}"
+    );
+    assert!(
+        first.elapsed < PROJECTION_ACK_DEADLINE,
+        "the resumed session's first commit took {:?}: {turn:?}",
+        first.elapsed
+    );
+    let open_syncs = turn.open_phases.get("dependency_file_sync").copied().unwrap_or(0);
+    assert!(
+        open_syncs >= 299,
+        "the open re-establishes the retained catalog once, outside the window: {turn:?}"
+    );
+    assert!(
+        first.dependency_syncs <= CATALOG_COMMIT_SYNC_CEILING,
+        "the first commit after a resume re-synced retained dependencies: {first:?}"
+    );
+    assert!(
+        first.dependency_reads >= 299,
+        "the first commit still reads back every reused dependency: {first:?}"
+    );
+    assert!(
+        first.directory_syncs <= RESUMED_COMMIT_DIRECTORY_SYNC_CEILING,
+        "the resumed commit synced a directory per dependency: {first:?}"
+    );
 }
