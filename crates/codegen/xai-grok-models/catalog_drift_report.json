@@ -1,6 +1,6 @@
 {
  "schema_version": 1,
- "generated_at": "2026-10-20T02:05:49Z",
+ "generated_at": "2026-12-08T20:41:51Z",
  "gate": "scripts/catalog_gate.py (apex-ayl.128 ZC-SUBSET-DRIFT-1)",
  "inputs": {
   "generated": {
@@ -13,13 +13,13 @@
  },
  "counts": {
   "on_proxy": 85,
-  "overlay_rows": 12,
+  "overlay_rows": 13,
   "curated": 8,
   "skipped": 73,
   "new_unlisted": 4,
   "removed_but_curated": 0,
   "skip_stale": 0,
-  "bake_listed_off_proxy": 0
+  "bake_listed_off_proxy": 1
  },
  "classification": {
   "curated": [
@@ -334,7 +334,9 @@
   ],
   "removed_but_curated": [],
   "skip_stale": [],
-  "bake_listed_off_proxy": []
+  "bake_listed_off_proxy": [
+   "gpt-6.2-sol"
+  ]
  },
  "effort_advisory": {
   "status": "skipped",

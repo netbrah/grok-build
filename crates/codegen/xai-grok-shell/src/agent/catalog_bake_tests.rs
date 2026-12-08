@@ -41,16 +41,8 @@ use crate::agent::config::{
 use crate::models::DefaultModelEntry;
 use crate::sampling::ApiBackend;
 
-/// 2026-09-22 curation cut (ZC-SUBSET-CURATION-1 / apex-ayl.129): the
-/// baked catalog is the operator-approved 8-row zero-config menu
-/// (curated overlay rows only; the `bake` list is empty — grok-4.5 was
-/// cut); CTXWIN-1M-1M (apex-ayl.136, 2026-09-23) adds four 1M
-/// context-window twin rows (id = twin key, model = base wire slug,
-/// riding the base slug's generated caps): 8 base + 4 twin = 12.
-/// Drift is the gate's job, not a constant bump: a different model
-/// count fails the python suite's `generated: 76 models` check at
-/// exfil time.
-const BUNDLED_ROW_COUNT: usize = 12;
+/// Eight curated base rows, four 1M twins, and the explicit gpt-6.2-sol bake entry.
+const BUNDLED_ROW_COUNT: usize = 13;
 
 /// A synthetic prefetched (live) row: the proxy omitted `context_window`
 /// (the fetch hydration placeholder — seam-eligible for donor inheritance)
@@ -445,13 +437,14 @@ fn grok_bake_is_historical() -> bool {
         "gpt-6-luna",
         "gpt-6.1-sol",
         "gpt-6.1-sol-1m",
+        "gpt-6.2-sol",
         if historical { "grok-4.6" } else { "grok-4.7" },
     ];
     expected.sort_unstable();
     assert_eq!(
         entries.keys().map(String::as_str).collect::<Vec<_>>(),
         expected,
-        "historical replay and final retirement are the only accepted twelve-row states"
+        "historical replay and final retirement preserve the approved catalog IDs"
     );
     historical
 }
