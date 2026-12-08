@@ -413,6 +413,9 @@ fn selected_catalog_io_probe() {
 }
 
 const PENDING_NEXT_PROMPT: &str = "second prompt after the refusal";
+/// Upper bound on each event wait in the refused-projection test; reaching it fails the test
+/// through its assertions rather than hanging it.
+const PENDING_EVENT_BOUND: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// What a Selected session looks like after its continuation projection was refused
 /// `Indeterminate` and the next prompt ran.
@@ -455,12 +458,18 @@ fn selected_pending_redrive() -> PendingRedrive {
                 let executed: Arc<std::sync::OnceLock<Arc<std::sync::atomic::AtomicUsize>>> =
                     Default::default();
                 let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                let (counter, dir, log, ran, hold) = (
+                // The held write waits for the refusal instead of sleeping past a guess at the
+                // acknowledgement waits, so the test means the same thing if those waits change.
+                let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+                let landed = Arc::new(tokio::sync::Notify::new());
+                let (counter, dir, log, ran, hold, released, land) = (
                     commits.clone(),
                     session_dir.clone(),
                     published.clone(),
                     executed.clone(),
                     held.clone(),
+                    release.clone(),
+                    landed.clone(),
                 );
                 let probe: CatalogProbe = Arc::new(move |phase| {
                     match phase {
@@ -471,7 +480,16 @@ fn selected_pending_redrive() -> PendingRedrive {
                             });
                             if after_client && !hold.swap(true, std::sync::atomic::Ordering::SeqCst)
                             {
-                                std::thread::sleep(std::time::Duration::from_secs(11));
+                                // Storage runs this on a blocking thread, so waiting here holds
+                                // the write without stalling the turn that times out on it.
+                                let (flag, signal) = &*released;
+                                let _released = signal
+                                    .wait_timeout_while(
+                                        flag.lock().unwrap(),
+                                        PENDING_EVENT_BOUND,
+                                        |released| !*released,
+                                    )
+                                    .unwrap();
                                 return Err(std::io::Error::other(
                                     "held projection write fails late",
                                 ));
@@ -501,6 +519,7 @@ fn selected_pending_redrive() -> PendingRedrive {
                                 image.contains(CATALOG_CALL_ID),
                                 image.contains(PENDING_NEXT_PROMPT),
                             ));
+                            land.notify_one();
                         }
                         _ => {}
                     }
@@ -517,8 +536,22 @@ fn selected_pending_redrive() -> PendingRedrive {
                     "selected-pending-refused",
                 )
                 .await;
-                // Let the held write finish failing.
-                tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+                // The turn has been refused: let the held write fail, then wait for the queued
+                // second attempt to publish the refused turn's projection (or give up at the
+                // bound and let the assertions report what was published).
+                {
+                    let (flag, signal) = &*release;
+                    *flag.lock().unwrap() = true;
+                    signal.notify_all();
+                }
+                let refused_turn_landed =
+                    || published.lock().unwrap().iter().any(|published| published.1);
+                let _ = tokio::time::timeout(PENDING_EVENT_BOUND, async {
+                    while !refused_turn_landed() {
+                        landed.notified().await;
+                    }
+                })
+                .await;
                 let published_before_next = published.lock().unwrap().len();
                 let next = run_native_history_prompt(
                     &session.actor,
@@ -587,6 +620,18 @@ fn selected_projection_refused_indeterminate_still_commits() {
             .any(|published| published.1),
         "the refused turn's projection was published before the next prompt: {observed:?}"
     );
+    // Current behavior of the next prompt, pinned here and not ruled on: it is refused
+    // StaleHistory, and its prompt reaches the chat file but not the in-memory conversation.
+    assert_eq!(
+        (observed.next_code.as_str(), observed.next_message.as_str()),
+        (
+            "native_history_compound_refused",
+            "native compound projection refused: StaleHistory"
+        ),
+        "{observed:?}"
+    );
+    assert!(!observed.memory_has_next_prompt, "{observed:?}");
+    assert!(observed.chat_file_has_next_prompt, "{observed:?}");
 }
 
 fn walkdir_native_history(root: &std::path::Path) -> std::path::PathBuf {
