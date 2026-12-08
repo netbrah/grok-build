@@ -34,7 +34,11 @@ InitB == InitI /\ bf = FALSE /\ nbf = 0 /\ pu = FALSE
 MemPlain == PLAINNP /\ ~pend /\ (ckb = "before" \/ bf)
 Held == BFIX = "b" /\ bf /\ ind
 
+\* SplitIndet refuses a rewrite while Indeterminate (NG); H1's path is the one exception: after a
+\* failed bootstrap (bf) memory has no checkpoint and the plain guarded replace does not look at
+\* the Indeterminate flag
 B_RwMem ==
+  /\ ~ind \/ bf
   /\ \E k \in RWKINDS:
        IF MemPlain /\ PLAINFIX = "guarded" /\ k # "integ"
        THEN ~Held /\ RewriteMemG(k) /\ UNCHANGED <<sv, ind>>
