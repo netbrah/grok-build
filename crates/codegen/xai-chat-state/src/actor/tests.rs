@@ -13657,6 +13657,8 @@ struct KpbDisk {
     hold_native: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Inject a failed native read (the bootstrap leaves native unavailable).
     fail_read: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Advertise the acked guarded replace for plain-path rewrites (n15 split).
+    acked: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Lose ordinary history replaces and fail the acked rewrite (n15 split).
     fail_replace: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Hold history rewrites and reconcile reads unanswered (n15 split, LATE).
@@ -13738,6 +13740,9 @@ impl crate::ChatPersistence for KpbPersistence {
             return;
         }
         *self.0.history.lock().unwrap() = items.to_vec();
+    }
+    fn acked_history_rewrites(&self) -> bool {
+        self.0.acked.load(std::sync::atomic::Ordering::SeqCst)
     }
     fn persist_native_rewrite_and_ack(
         &mut self,
@@ -15599,6 +15604,7 @@ async fn n15_split_plain_rewrite_installs_only_on_the_ack() {
     *disk.history.lock().unwrap() = items.clone();
     let mut actor = kpb_session(&items, &disk).await;
     assert!(!actor.native_rewrites_are_compound(), "setup: the plain path");
+    disk.acked.store(true, SeqCst);
     disk.fail_replace.store(true, SeqCst);
     actor.replace_conversation(n15_compacted(), true);
     actor.settle_native_rewrite().await;

@@ -83,6 +83,12 @@ pub trait ChatPersistence: Send + 'static {
     /// materialization. Without one the chat file is replaced only while no native authority
     /// exists and it still holds `before`. Queued chat writes are flushed first. A backend
     /// without native history refuses, and the caller keeps memory as it is.
+    /// Whether history rewrites (compaction, prune, repair) go through the acked guarded
+    /// replace (`persist_native_rewrite_and_ack`) on the plain path too (n15 split).
+    fn acked_history_rewrites(&self) -> bool {
+        false
+    }
+
     fn persist_native_rewrite_and_ack(
         &mut self,
         _rewrite: native::NativeHistoryRewrite,
