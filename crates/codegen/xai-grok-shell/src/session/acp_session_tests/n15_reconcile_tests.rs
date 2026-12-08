@@ -1668,3 +1668,61 @@ fn n15w_marker_only_partial_retire_refuses_the_plain_replace() {
         assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&on_disk), "the chat file was rewritten");
     });
 }
+
+/// kp-wedge (b): after a non-compound checkpoint's caller rewrote the history, the disk holds the
+/// first compound anchored on the legacy head, memory and the chat file agree, and the next
+/// Selected registration (which reads the checkpoint back from disk) is not refused.
+async fn n15w_assert_anchored_after(fixture: &NativeProjectionDiskFixture, legacy: &[u8], what: &str) {
+    fixture.fifo_flush().await;
+    let authority = std::fs::read(n15_native_history_dir(fixture.directory.path()).join("authority.json")).unwrap();
+    let commit: serde_json::Value = serde_json::from_slice(&authority).unwrap();
+    assert_eq!(commit["record_kind"], "native_compound_commit", "{what} did not commit a compound: {commit}");
+    assert_eq!(
+        commit["previous_authority_digest"],
+        xai_chat_state::persistence::native::digest(legacy),
+        "{what} is not anchored on the legacy head"
+    );
+    assert_eq!(n15_chat_bytes(fixture), n15_jsonl(&n15_memory(fixture).await), "{what}: memory and the chat file differ");
+    assert_eq!(n15_register(fixture, "n15w-after-caller").await, Ok(()), "registration refused after {what}");
+    n15_assert_no_defect();
+}
+
+/// N1 (b): the system prompt publish of the /memory toggle (`memory_control.rs`) swaps the
+/// system head. On a non-compound checkpoint it goes through the guarded settle.
+#[test]
+fn n15w_memory_toggle_prompt_publish_commits_an_anchored_rewrite_and_registers() {
+    n15_local(async {
+        let (fixture, legacy) = n15w_legacy_fixture().await;
+        let before = n15_memory(&fixture).await;
+        fixture.session.actor.publish_agent_prompt().await;
+        assert_ne!(
+            n15_jsonl(&n15_memory(&fixture).await),
+            n15_jsonl(&before),
+            "setup: the publish did not change the history"
+        );
+        n15w_assert_anchored_after(&fixture, &legacy, "the system prompt publish").await;
+    });
+}
+
+/// N1 (b): `ensure_prefix_ready` runs on every prompt that follows a deferred prefix, and inserts
+/// the user message prefix with a full replace. On a non-compound checkpoint it goes through the
+/// guarded settle.
+#[test]
+fn n15w_ensure_prefix_ready_commits_an_anchored_rewrite_and_registers() {
+    n15_local(async {
+        let (fixture, legacy) = n15w_legacy_fixture().await;
+        let before = n15_memory(&fixture).await;
+        fixture
+            .session
+            .actor
+            .deferred_prefix
+            .arm(tokio::spawn(async { "n15w user message prefix".to_string() }), false);
+        fixture.session.actor.ensure_prefix_ready().await;
+        assert_ne!(
+            n15_jsonl(&n15_memory(&fixture).await),
+            n15_jsonl(&before),
+            "setup: the prefix did not change the history"
+        );
+        n15w_assert_anchored_after(&fixture, &legacy, "ensure_prefix_ready").await;
+    });
+}
