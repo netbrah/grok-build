@@ -15762,6 +15762,150 @@ async fn n15_split_plain_rewrite_installs_only_on_the_ack() {
     assert_eq!(jsonl(&disk.history.lock().unwrap()), jsonl(&n15_compacted()), "and reaches disk");
 }
 
+/// kp-bud reseed cap (formal HANDOFF-formal-kpbud-compaction-discovery.md section B): the model
+/// reported `total_tokens` is 2 and a delta of 3 was added after it (a reconcile that grew
+/// memory, or a push), so the estimate is 5. A compaction that keeps the history at 5 must not
+/// reseed the estimate down to the model-reported 2: the gate would then pass a 5-token history
+/// against a window of 4. The cap is `total_tokens + estimated_tokens_since_model`.
+#[tokio::test]
+async fn kp_bud_compaction_reseed_cap_keeps_the_delta_since_the_model_response() {
+    let h = TestHarness::new();
+    h.handle
+        .push_user_message(ConversationItem::user("m".repeat(8)));
+    h.handle.record_token_usage(2);
+    h.handle
+        .push_user_message(ConversationItem::user("d".repeat(12)));
+    let before = h.handle.get_estimated_total_tokens().await;
+    assert_eq!(before, 5, "setup: model-reported 2 plus a delta of 3");
+    let history = h.handle.get_conversation().await;
+    let installed = h
+        .handle
+        .replace_conversation_for_compaction_acked(history)
+        .await;
+    assert!(installed, "setup: the compaction installed");
+    let after = h.handle.get_estimated_total_tokens().await;
+    assert!(
+        after >= 5,
+        "the compaction reseed capped the estimate at the model-reported total: {after} < 5"
+    );
+}
+
+/// kp-bud reseed cap, upper side: the cap must also stop a reseed from raising the estimate
+/// above the pre-replace estimate. Provider ratio 11 on a history of 1k; after the response a
+/// 25k tool result is pushed, so the live estimate is 36k. A compaction that keeps that history
+/// scales 26k by 11 (= 286k). The cap is `total_tokens + estimated_tokens_since_model` = 36k, so
+/// the result must be 36k. Removing the cap entirely leaves 286k.
+#[tokio::test]
+async fn kp_bud_compaction_reseed_cap_bounds_a_scaled_estimate_above_the_pre_replace_estimate() {
+    let h = TestHarness::new();
+    h.handle
+        .push_user_message(ConversationItem::user("y".repeat(4000)));
+    h.handle.record_token_usage(11_000);
+    h.handle
+        .push_tool_result(ConversationItem::tool_result("c1", "z".repeat(100_000)));
+    let before = h.handle.get_estimated_total_tokens().await;
+    assert_eq!(before, 36_000, "setup: model-reported 11k plus a 25k delta");
+    let history = h.handle.get_conversation().await;
+    let installed = h
+        .handle
+        .replace_conversation_for_compaction_acked(history)
+        .await;
+    assert!(installed, "setup: the compaction installed");
+    let after = h.handle.get_estimated_total_tokens().await;
+    assert_eq!(
+        after, 36_000,
+        "the compaction reseed went above the pre-replace estimate (provider ratio applied to \
+         post-response deltas): {after}"
+    );
+}
+
+/// A bare in-process actor for the N-me2 swap tests (no native bootstrap).
+fn kp_bud_bare_actor(conversation: Vec<ConversationItem>) -> ChatStateActor {
+    let (mock, _persistence) = MockChatPersistence::new();
+    let (_tx, rx) = mpsc::unbounded_channel();
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    ChatStateActor {
+        state: super::state::ChatState::new(conversation, test_config()),
+        pruning_config: Default::default(),
+        persistence: Box::new(mock),
+        cmd_rx: rx,
+        event_tx,
+        cancellation_token: tokio_util::sync::CancellationToken::new(),
+        native_build_sequence: 0,
+        actor_nonce: 1,
+        native_timeouts: crate::actor::NativeTimeouts::PRODUCTION,
+    }
+}
+
+fn kp_bud_actor_estimate(actor: &ChatStateActor) -> u64 {
+    actor
+        .state
+        .total_tokens
+        .saturating_add(actor.state.estimated_tokens_since_model)
+}
+
+/// kp-bud N-me2, stale-low resume base (formal HANDOFF-formal-kpbud-estimate-delta.md,
+/// `delta_full_d1_cmp_c8_grow_low2`, V 19/19/6: est 3 vs history 5 after the swap). A resumed
+/// session restores the persisted provider total (spawn.rs -> `restore_snapshot`, since = 0);
+/// items appended after that response are in the history but not in the total. A reconcile swap
+/// that does not change the history size adds a delta of 0, so the pure delta leaves the
+/// estimate below the history. The swap must lift the estimate to the history.
+#[tokio::test]
+async fn kp_bud_swap_lifts_a_stale_low_resume_base_to_the_history() {
+    let history = vec![ConversationItem::user("r".repeat(20))];
+    let mut actor = kp_bud_bare_actor(history.clone());
+    let items = super::state::estimate_conversation_tokens(&history);
+    assert_eq!(items, 5, "setup: the history is 5 tokens");
+    let mut snap = actor.snapshot();
+    snap.total_tokens = 3;
+    actor.restore_snapshot(snap);
+    assert_eq!(kp_bud_actor_estimate(&actor), 3, "setup: the resumed base is 3, under the history");
+
+    actor.swap_native_conversation(history.clone());
+
+    let est = kp_bud_actor_estimate(&actor);
+    let after = super::state::estimate_conversation_tokens(&actor.state.conversation);
+    assert!(
+        est >= after,
+        "the swap left the estimate below the history: estimate {est}, history {after}"
+    );
+}
+
+/// kp-bud N-me2, unreconciled growth (formal HANDOFF-formal-kpbud-estimate-delta.md,
+/// `delta_full_d1_cmp_c8_grow_bump1`, V 60/51/7). Memory grew through a path that does not update
+/// the estimate (the tail-only integrity repair, mutations.rs:209, or the non-compaction install,
+/// :390), so the base already lags the history. A later reconcile swap then grows it again. The
+/// pure delta adds only the swap's own growth and keeps the earlier lag. The swap must lift the
+/// estimate to the new history.
+#[tokio::test]
+async fn kp_bud_swap_lifts_a_base_that_lags_after_unreconciled_growth() {
+    let small = vec![ConversationItem::user("a".repeat(8))];
+    let mut actor = kp_bud_bare_actor(small.clone());
+    actor.record_token_usage(super::state::estimate_conversation_tokens(&small));
+    // Unreconciled growth: the history grows, the estimate does not.
+    let mut grown = small.clone();
+    grown.push(ConversationItem::user("b".repeat(16)));
+    actor.state.conversation = grown.clone();
+    let grown_items = super::state::estimate_conversation_tokens(&grown);
+    assert!(
+        kp_bud_actor_estimate(&actor) < grown_items,
+        "setup: the estimate lags the grown history"
+    );
+    // The reconcile swap grows it further.
+    let mut swapped = grown.clone();
+    swapped.push(ConversationItem::user("c".repeat(8)));
+
+    actor.swap_native_conversation(swapped);
+
+    let est = kp_bud_actor_estimate(&actor);
+    let after = super::state::estimate_conversation_tokens(&actor.state.conversation);
+    assert!(
+        est >= after,
+        "the swap left the estimate below the history: estimate {est}, history {after}"
+    );
+}
+
+
 // ============================================================================
 // kp-ih: a capture write that outlives the shell's evidence acknowledgement wait
 // ============================================================================

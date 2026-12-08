@@ -891,6 +891,15 @@ impl ChatStateActor {
             } => {
                 self.replace_conversation(items, is_compaction);
             }
+            ChatStateCommand::ReplaceConversationForCompactionAcked { items, reply } => {
+                self.replace_conversation(items, true);
+                let installed = if self.state.native.pending_rewrite.is_some() {
+                    self.settle_native_rewrite().await
+                } else {
+                    true
+                };
+                let _ = reply.send(installed);
+            }
             ChatStateCommand::RepairHistory {
                 dry_run,
                 turn_active,
@@ -1619,7 +1628,7 @@ impl ChatStateActor {
             "native projection landed under a divergent chat file: memory re-derived from disk"
         );
         self.snapshot_turn_slice();
-        self.state.conversation = history;
+        self.swap_native_conversation(history);
         self.rebase_turn_capture_offset();
         self.state.native.history_revision = self
             .state
@@ -1636,6 +1645,38 @@ impl ChatStateActor {
         Ok(())
     }
 
+    /// kp-bud: a reconcile that swaps memory's history must not leave the budget estimate
+    /// behind it (`GetEstimatedTotalTokens` is `total_tokens + estimated_tokens_since_model`, and
+    /// neither follows a plain swap). Every reconcile swap (adopt, re-derive, commit) goes through
+    /// here, so none can skip the raise. `since += max(delta, history - estimate)`, where `delta`
+    /// is what the swap grew the history's own estimate by and `history - estimate` is the gap
+    /// from the current estimate to the new history: the delta keeps a provider overhead already
+    /// in the estimate, and the floor lifts a base that already lags the history. Never lower it
+    /// (an over-count only compacts early, and the next model response reseeds).
+    fn swap_native_conversation(
+        &mut self,
+        conversation: Vec<xai_grok_sampling_types::ConversationItem>,
+    ) {
+        // kp-bud N-me1: add what the swap added to the history's own estimate, so a provider
+        // overhead already in the estimate is kept. Flooring the estimate to the new history's
+        // size lost that overhead and let a history over the window by it through.
+        let before = state::estimate_conversation_tokens(&self.state.conversation);
+        self.state.conversation = conversation;
+        let after = state::estimate_conversation_tokens(&self.state.conversation);
+        // kp-bud N-me2 (formal HANDOFF-formal-kpbud-estimate-delta.md): the delta alone inherits a
+        // base that already lags the history (a resumed session whose persisted total predates
+        // appended items, or growth that bypassed this helper). Take the larger of the delta and
+        // the gap from the current estimate to the new history, so the estimate ends at
+        // max(estimate + delta, after) and never above it by more than the delta.
+        let delta = after.saturating_sub(before);
+        let estimate = self
+            .state
+            .total_tokens
+            .saturating_add(self.state.estimated_tokens_since_model);
+        let floor_gap = after.saturating_sub(estimate);
+        self.state.estimated_tokens_since_model += delta.max(floor_gap);
+    }
+
     fn adopt_native_projection(
         &mut self,
         pending: &crate::persistence::native::NativePendingProjection,
@@ -1644,7 +1685,7 @@ impl ChatStateActor {
     {
         use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
         self.snapshot_turn_slice();
-        self.state.conversation = conversation;
+        self.swap_native_conversation(conversation);
         self.rebase_turn_capture_offset();
         self.state.native.history_revision = self
             .state
@@ -1823,7 +1864,7 @@ impl ChatStateActor {
             return Err(NativeUnavailable::InvalidReference);
         }
         self.snapshot_turn_slice();
-        self.state.conversation = stage.durable_after.clone();
+        self.swap_native_conversation(stage.durable_after.clone());
         self.rebase_turn_capture_offset();
         self.state.native.history_revision = self
             .state
