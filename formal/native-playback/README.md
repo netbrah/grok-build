@@ -145,3 +145,10 @@ sibling of AnchorRoute with ROUTE el, two whole-file writers (strip "S", switch 
 each `off`/`bypass` (today)/`via_guard`/`settle`, the c_raw pin (RAW, BeforeOK, PinSound), a write
 failure (WFAIL), the cancel-ack window (UNANCH) and a stale-head reopen (STALE with MaxRO 1).
 PLAIN el (f0d39687), stalehead (the ruled shape), el_tight_stale, anyauth.
+
+## kp-wedge #51 at ef8ae584a: settle wait, pre-strip backup, quarantine (StripRouteAck, LoadNormalizeQ)
+
+- `spec/StripRouteAck.tla`: StripRoute plus `ACKMODE` (`atomic` = StripRoute, `staged` = the in-actor settle wait of ef8ae584a split into SBegin / PBackup / PWrite / SAck), `BACKUP` (`none` = ef8ae584a, `settle` = the pre-strip backup made durable inside the settle, refusing on failure; `BKFAIL`, `MaxBkF`), `ABORT` (the caller drops the reply) and `PDEP` (`none` = the code; `actor` = a persistence step that needs the blocked actor, the deadlock the in-actor wait would hit). New checks: NoWaitIndet, WaitEnds, ReplyAnswered, BackupBeforeApplied, BackupPreStrip. Cfgs: `python3 gen-strip-route-ack-cfgs.py` (6400).
+- `spec/LoadNormalizeQ.tla`: LoadNormalize plus `OPT = "c_raw_q"`, the shipped quarantine (`durable_quarantine`, jsonl/mod.rs:3728-3749), with `QPRE` (an older `.jsonl.corrupt` of other bytes) and `QTMP` (the fix: temp copy, fsync, rename). Cfgs: `python3 gen-load-normalize-q-cfgs.py` (315).
+- `spec/SpawnInstall.tla`: SHAPE `gonly_sh` (the storage-side stalehead plain guard on the spawn install).
+- Receipts: `logs/ef8-51g/` (8244 rows, Mac), `logs/load-normalize-qx-ef8/` (2 rows, box).
