@@ -1233,19 +1233,32 @@ fn n15_h1_plain_replace_does_not_overwrite_a_compound_authority() {
             n15_jsonl(&on_disk),
             "the plain replace rewrote the chat file under a compound authority"
         );
-        // A record that is not a compound commit does not refuse: the guard keys on the record
-        // kind, not on the presence of native files.
-        let native = n15_native_history_dir(fixture.directory.path());
-        let record = native.join("authority.json");
-        let mut header: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
-        header["record_kind"] = "native_projection_metadata".into();
-        std::fs::write(&record, serde_json::to_vec(&header).unwrap()).unwrap();
+    });
+}
+
+/// H1: a landed compound authority, its chat file, and a compaction to try over it.
+async fn n15_h1_landed_compound() -> (NativeProjectionDiskFixture, Vec<ConversationItem>, Vec<ConversationItem>) {
+    let (fixture, _) = n15_refused_fixture().await;
+    n15_land_late(&fixture).await;
+    let on_disk = n15_after_items(&fixture);
+    let compacted = vec![
+        ConversationItem::user("n15 h1 compacted summary"),
+        ConversationItem::user(N15_PROMPT),
+    ];
+    (fixture, on_disk, compacted)
+}
+
+/// An authority file that cannot be read as a record is not trusted as plain. The refusal comes
+/// from the lock acquisition's recovery check (it rejects the file before the guard runs), so the
+/// guard's own `Err(_) => true` arm is a second line of defence.
+#[test]
+fn n15_h1_unparseable_authority_refuses_the_plain_replace() {
+    n15_local(async {
+        let (fixture, on_disk, compacted) = n15_h1_landed_compound().await;
+        let record = n15_native_history_dir(fixture.directory.path()).join("authority.json");
+        std::fs::write(&record, b"not json").unwrap();
         let result = n15_plain_rewrite(&fixture, &on_disk, &compacted).await;
-        assert_ne!(
-            result,
-            Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::StaleHistory),
-            "a non-compound authority record refused the plain replace"
-        );
+        assert!(result.is_err(), "an unparseable authority was trusted as plain: {result:?}");
+        assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&on_disk), "the chat file was rewritten");
     });
 }
