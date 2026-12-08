@@ -1,0 +1,10 @@
+host: Apple M4 Max, Darwin arm64
+java: openjdk version "25.0.1" 2025-10-21
+tla2tools: TLC2 2026.11.19 rev bc1b506, sha256 fdffef247f563ef6edbfd44958d2a82db79e7564e07cb673262d896353fa6713
+model: spec/SpawnInstall.tla blob c8a2b48018d6618ef03f9703c47566fb5be3c0b6 (standalone, unchanged)
+prod: netbrah/grok-build PR #51 af20dcb5 (read-only): 904ceaba install_spawned_conversation = replace_conversation_guarded(R) only (acp_session_impl/spawn.rs:324-336, call :1582); replace_conversation_guarded queues the rewrite intent (xai-chat-state actor/mutations.rs:205-221), settle routes compound (B_anchor) or guarded plain (:284-420)
+cmd: JAVA=<homebrew openjdk> TLA2TOOLS=<path to tla2tools.jar> MODULE=SpawnInstall LIST=<the gonly rows of spawn-install-cfgs.txt> OUT=logs/si-g WORKERS=1 ./run-reconcile.sh
+cfg list: the 324 SI_gonly_* rows of spawn-install-cfgs.txt; every result, generated, distinct and depth equals logs/spawn-install (0 differences)
+logs with Finished in: 324 of 324
+raw TLC logs are kept off-repo; summary.tsv has every result; TRACES.txt has the head env NoWedge counterexample
+run ended: 2026-12-08 12:00 EST
