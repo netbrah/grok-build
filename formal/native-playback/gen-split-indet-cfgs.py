@@ -38,5 +38,8 @@ for v, consts in VARS.items():
     # liveness with an eventual reopen (one reload allowed, taken under fairness while flagged)
     for p in ["RegistrationLive", "IndClears", "PendClears"]:
         cfg(f"SX_{v}_reopen__{p}", consts, prop=p, MaxCrashA=1, LIVEREOPEN="TRUE")
+# two rewrites (recur) can each end Indeterminate: one reopen per occurrence
+for p in ["RegistrationLive", "IndClears", "PendClears"]:
+    cfg(f"SX_all_recur_droprun_reopen2__{p}", VARS["all_recur_droprun"], prop=p, MaxCrashA=2, LIVEREOPEN="TRUE")
 open("split-indet-cfgs.txt", "w").write("\n".join(rows) + "\n")
 print(len(rows))
