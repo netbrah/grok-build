@@ -301,16 +301,15 @@ impl SessionActor {
             };
             let route =
                 target_route_from_row(&sampling_config, row_supports_search_tool, &declared_tools);
-            let has_searchable_tools = xai_grok_sampling_types::SearchAdmission::for_row(
+            // Same post-strip vote and history demote as the primary turn (n9),
+            // so the switch arm agrees with the next turn's stored mode.
+            let vote = super::switch_projection::vote_native_history(
+                &sampling_config.api_backend,
                 row_supports_search_tool,
                 &declared_tools,
-            )
-            .has_searchable_tools;
-            let native_requirement = super::switch_projection::select_native_history(
-                sampling_config.api_backend.clone(),
-                row_supports_search_tool,
-                has_searchable_tools,
+                |tool| tool.function.name.as_str(),
             );
+            let native_requirement = self.settle_native_mode(vote).await;
             let outcome = self
                 .apply_switch_projection(
                     &sampling_config.model,
