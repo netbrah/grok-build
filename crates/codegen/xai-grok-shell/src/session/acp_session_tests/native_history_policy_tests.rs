@@ -17651,5 +17651,135 @@ fn kpu3_t5_client_discovery_demotes_and_site3_matches() {
     });
 }
 
+/// n9 history shapes for the mode-parity test.
+#[derive(Clone, Copy, Debug)]
+enum Kpn9History {
+    /// Client-kind discovery in history: every site demotes to Inactive (ruling 4).
+    ClientDiscovery,
+    /// Only the Messages bridge pair is declared: the post-strip surface is
+    /// empty, so every site reads Inactive (ruling 1).
+    BridgeOnly,
+    /// Admitted Messages with searchable tools and no client-kind discovery:
+    /// every site reads Selected.
+    Plain,
+}
+
+/// n9 (harness-lead ruling, commitcomment-213908647): every production site that
+/// re-derives the native mode reads the post-strip surface and the client-kind
+/// demote, as the primary turn does. One history, one admitted Messages row,
+/// row selector on: primary (`turn.rs`), side call (`parent_cached_request`),
+/// compaction (`prepare_compaction_tool_surface`), and the idle model switch
+/// (`handle_set_session_model`) must agree.
+fn kpn9_mode_parity(shape: Kpn9History) {
+    use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::{
+        Inactive, Selected,
+    };
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {
+        super::length_salvage_tests::block_on_session(move || {
+            super::length_salvage_tests::current_thread_local(async move {
+                let server = xai_grok_test_support::MockInferenceServer::start()
+                    .await
+                    .expect("mock server");
+                for _ in 0..4 {
+                    server.enqueue_response(
+                        "/v1/messages",
+                        super::length_salvage_tests::messages_stop_sse("kpn9 sent"),
+                    );
+                }
+                let session = stale_history_session(&server).await;
+                let actor = session.actor.clone();
+                match shape {
+                    Kpn9History::ClientDiscovery => {
+                        actor
+                            .chat_state_handle
+                            .push_user_message_and_ack(kpu3_client_discovery("kpn9-client-query"))
+                            .await;
+                    }
+                    Kpn9History::BridgeOnly => kpu3_bridge_only(&actor).await,
+                    Kpn9History::Plain => {}
+                }
+                let expected = match shape {
+                    Kpn9History::ClientDiscovery | Kpn9History::BridgeOnly => Inactive,
+                    Kpn9History::Plain => Selected,
+                };
+                kpu3_reset_counts();
+
+                // Primary turn.
+                let _ = run_native_history_prompt(&actor, "kpn9 primary", "kpn9-primary").await;
+                let primary = super::switch_projection::PRIMARY_NATIVE_SELECTIONS
+                    .with(|log| log.borrow().last().map(|row| row.requirement));
+
+                // Side call: the production AuxCall shape over the same history.
+                let setup = actor.prepare_side_call().await.expect("kpn9 side-call setup");
+                let tools = actor.prepare_side_call_tool_specs(&setup.binding).await;
+                super::switch_projection::SITE3_MODE_PAIRS.with(|pairs| pairs.borrow_mut().clear());
+                let _ = actor.parent_cached_request(super::side_call::AuxCall {
+                    items: actor.chat_state_handle.get_conversation().await,
+                    tools,
+                    hosted_tools: Vec::new(),
+                    model: setup.binding.config.model.clone(),
+                    supports_search_tool: setup.binding.config.supports_search_tool,
+                    reasoning_effort: setup.binding.config.reasoning_effort,
+                    ultra_wire_effort: setup.binding.config.ultra_wire_effort,
+                    backend: setup.binding.config.api_backend.clone(),
+                    conv_id: "kpn9-aux".into(),
+                    req_id: "kpn9-aux-request".into(),
+                    pending_switch: None,
+                });
+                let side_call = super::switch_projection::SITE3_MODE_PAIRS
+                    .with(|pairs| pairs.borrow().last().map(|(stored, _)| *stored));
+
+                // Compaction tool surface.
+                super::switch_projection::SITE3_MODE_PAIRS.with(|pairs| pairs.borrow_mut().clear());
+                let _ = actor.prepare_compaction_tool_surface(&setup.binding).await;
+                let compaction = super::switch_projection::SITE3_MODE_PAIRS
+                    .with(|pairs| pairs.borrow().last().map(|(stored, _)| *stored));
+
+                // Idle model switch onto a second admitted Messages row.
+                install_messages_row(&actor, "kpn9-next", &server, true);
+                super::switch_projection::SWITCH_PROJECTION_ARM.with(|arm| arm.set(None));
+                let _ = actor
+                    .handle_set_session_model(crate::session::SessionModelSwitch {
+                        sampling_config: sampler_row("kpn9-next", &server),
+                        use_concise: false,
+                        is_family_switch: false,
+                        apply_prompt_override: false,
+                        skip_prompt_rewrite: false,
+                        auto_compact_threshold_percent: 85,
+                        system_prompt_label: xai_grok_agent::DEFAULT_SYSTEM_PROMPT_LABEL.to_owned(),
+                        context_window_selection: crate::session::SwitchContextWindow::Preserve,
+                        supported_context_windows: Vec::new(),
+                    })
+                    .await;
+                let model_switch = super::switch_projection::SWITCH_PROJECTION_ARM
+                    .with(|arm| arm.get())
+                    .map(|arm| if arm == "native" { Selected } else { Inactive });
+
+                assert_eq!(
+                    [primary, side_call, compaction, model_switch],
+                    [Some(expected); 4],
+                    "KPN9_MODE_PARITY {shape:?}: [primary, side_call, compaction, model_switch]"
+                );
+                assert_eq!(kpu3_defects(), 0, "KPN9_NO_DEFECT {shape:?}: no site reached a defect path");
+            });
+        });
+    });
+}
+
+#[test]
+fn kpn9_mode_parity_client_discovery_demotes_every_site() {
+    kpn9_mode_parity(Kpn9History::ClientDiscovery);
+}
+
+#[test]
+fn kpn9_mode_parity_bridge_only_is_inactive_at_every_site() {
+    kpn9_mode_parity(Kpn9History::BridgeOnly);
+}
+
+#[test]
+fn kpn9_mode_parity_plain_is_selected_at_every_site() {
+    kpn9_mode_parity(Kpn9History::Plain);
+}
+
 include!("accepted_evidence_tests.rs");
 include!("selected_large_catalog_tests.rs");
