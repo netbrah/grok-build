@@ -15454,3 +15454,238 @@ async fn r3_c15_selected_late_result_keeps_stamped_synthetic() {
 async fn r3_c17_selected_late_result_after_halt_keeps_stamped_synthetic() {
     r3_selected_late_result_leg(KpbCancelRoute::HarnessHalt, "c17 selected").await;
 }
+// ============================================================================
+// kp-ih: a capture write that outlives the shell's evidence acknowledgement wait
+// ============================================================================
+
+/// Mock persistence whose native generation writes, once `armed`, wait for a `release`
+/// permit before acknowledging; `entered` reports each held write. This is the delay a busy
+/// disk puts between the actor building a capture candidate and the write's acknowledgement.
+struct KpihGatedPersistence {
+    inner: MockChatPersistence,
+    armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    entered: mpsc::UnboundedSender<()>,
+    release: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+impl KpihGatedPersistence {
+    fn gate(
+        &self,
+        acked: tokio::sync::oneshot::Receiver<
+            Result<crate::persistence::native::NativeAppendAck, S3lUnavailable>,
+        >,
+    ) -> tokio::sync::oneshot::Receiver<
+        Result<crate::persistence::native::NativeAppendAck, S3lUnavailable>,
+    > {
+        if !self.armed.load(std::sync::atomic::Ordering::SeqCst) {
+            return acked;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = self.entered.send(());
+        let release = self.release.clone();
+        tokio::spawn(async move {
+            release.acquire().await.unwrap().forget();
+            let _ = tx.send(acked.await.unwrap_or(Err(S3lUnavailable::Persistence)));
+        });
+        rx
+    }
+}
+
+impl crate::ChatPersistence for KpihGatedPersistence {
+    fn persist_message(&mut self, item: &ConversationItem) {
+        self.inner.persist_message(item);
+    }
+    fn persist_working_directory_switch_and_ack(
+        &mut self,
+        item: &ConversationItem,
+    ) -> tokio::sync::oneshot::Receiver<Result<crate::StrictAppendAck, crate::StrictAppendError>>
+    {
+        self.inner.persist_working_directory_switch_and_ack(item)
+    }
+    fn replace_history(&mut self, items: &[ConversationItem]) {
+        self.inner.replace_history(items);
+    }
+    fn replace_history_for_strip_and_ack(
+        &mut self,
+        items: &[ConversationItem],
+    ) -> tokio::sync::oneshot::Receiver<std::io::Result<()>> {
+        self.inner.replace_history_for_strip_and_ack(items)
+    }
+    fn flush(&mut self) {
+        self.inner.flush();
+    }
+    fn read_native_history(
+        &mut self,
+    ) -> tokio::sync::oneshot::Receiver<
+        Result<crate::persistence::native::NativeRead, S3lUnavailable>,
+    > {
+        self.inner.read_native_history()
+    }
+    fn persist_native_generation_and_ack(
+        &mut self,
+        write: crate::persistence::native::NativeWrite,
+    ) -> tokio::sync::oneshot::Receiver<
+        Result<crate::persistence::native::NativeAppendAck, S3lUnavailable>,
+    > {
+        let acked = self.inner.persist_native_generation_and_ack(write);
+        self.gate(acked)
+    }
+    fn persist_native_projection_and_ack(
+        &mut self,
+        write: crate::persistence::native::NativeProjectionWrite,
+    ) -> tokio::sync::oneshot::Receiver<
+        Result<
+            xai_grok_sampling_types::conversation::native_search_history::NativeCompoundAck,
+            S3lUnavailable,
+        >,
+    > {
+        self.inner.persist_native_projection_and_ack(write)
+    }
+    fn persist_native_checkpoint_and_ack(
+        &mut self,
+        write: crate::persistence::native::NativeWrite,
+        pending: crate::persistence::native::NativePendingProtection,
+    ) -> tokio::sync::oneshot::Receiver<
+        Result<crate::persistence::native::NativeAppendAck, S3lUnavailable>,
+    > {
+        let acked = self.inner.persist_native_checkpoint_and_ack(write, pending);
+        self.gate(acked)
+    }
+}
+
+/// The shell waits 6 s for an evidence acknowledgement and then handles the request's next
+/// events. Once `Completed` released the request, its `End` evidence arrives unowned and
+/// revokes the lease's view (`sampling_events.rs`, `NativeAttemptEvidence` arm). On a busy
+/// disk that happens while the actor is still waiting on the accepted attempt's capture
+/// write. The attempt was delivered while the turn owned the request, so it stays
+/// view-authorized: the capture must install with its pending primary, and the turn's
+/// `Committed` resolution must publish the response's view links. Before kp-ih the actor
+/// re-read the live lease after the write, refused its own record (`InvalidReference`), left
+/// the written generation uninstalled, and the resolution failed `StaleHistory`; the next
+/// Selected plan then found output members without a view item (`InvalidHistory`).
+#[tokio::test]
+async fn kpih_end_revocation_during_capture_write_keeps_attempt_authorized() {
+    use crate::persistence::native::{NativeAppendAck, NativePrimaryDecision};
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let (inner, _persistence_rx) = MockChatPersistence::new();
+    let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (entered_tx, mut entered) = mpsc::unbounded_channel();
+    let release = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let token = tokio_util::sync::CancellationToken::new();
+    let handle = ChatStateActor::spawn(
+        Vec::new(),
+        test_config(),
+        Box::new(KpihGatedPersistence {
+            inner,
+            armed: armed.clone(),
+            entered: entered_tx,
+            release: release.clone(),
+        }),
+        event_tx,
+        token.clone(),
+    );
+    let request = "kpih-commit";
+    let lease = handle
+        .begin_native_primary_capture("mock".into(), request.into(), 1, None)
+        .await
+        .unwrap();
+    let mut attempt = u3_reference_attempt(&["alpha__lookup", "zeta__fetch"]);
+    let items: Vec<_> = attempt
+        .blocks
+        .iter()
+        .map(
+            |block| xai_grok_sampling_types::ConversationItem::Discovery {
+                item: xai_grok_sampling_types::tool_search::ToolSearchItem::from_wire(
+                    serde_json::from_str(&block.raw).unwrap(),
+                )
+                .unwrap(),
+            },
+        )
+        .collect();
+    attempt.view_roles = vec![Some((0, "Discovery".into())), Some((1, "Discovery".into()))];
+    attempt.view_digests = items
+        .iter()
+        .map(|item| {
+            crate::persistence::native::history_boundary(std::slice::from_ref(item))
+                .unwrap()
+                .digest
+        })
+        .collect();
+    assert!(
+        lease.view_authorized(),
+        "the turn owns the request when the attempt is delivered"
+    );
+
+    armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let attempt_ack = tokio::spawn({
+        let handle = handle.clone();
+        let lease = lease.clone();
+        async move {
+            handle
+                .append_native_evidence(
+                    request.into(),
+                    lease,
+                    NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt)),
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered.recv())
+        .await
+        .expect("the capture write reaches persistence")
+        .unwrap();
+    // The shell's acknowledgement wait expired (it marks the lease `Indeterminate`);
+    // `Completed` released the request, so the unowned `End` revokes the view and queues
+    // behind the held write.
+    lease.unavailable(NativeUnavailable::Indeterminate);
+    lease.revoke_view();
+    let end_ack = tokio::spawn({
+        let handle = handle.clone();
+        let lease = lease.clone();
+        async move {
+            handle
+                .append_native_evidence(request.into(), lease, NativeEvidenceEvent::End)
+                .await
+        }
+    });
+    tokio::task::yield_now().await;
+    armed.store(false, std::sync::atomic::Ordering::SeqCst);
+    release.add_permits(1);
+
+    let attempt_ack = attempt_ack.await.unwrap();
+    assert!(
+        matches!(attempt_ack, Ok(NativeAppendAck::Applied { .. })),
+        "the attempt delivered while owned installs after the late write: {attempt_ack:?}"
+    );
+    end_ack.await.unwrap().unwrap();
+    for item in &items {
+        handle.push_model_output(item.clone());
+    }
+    handle.get_conversation().await;
+    let resolved = handle
+        .resolve_native_primary(lease.clone(), NativePrimaryDecision::Committed)
+        .await;
+    assert!(
+        matches!(resolved, Ok(NativeAppendAck::Applied { .. })),
+        "the Committed resolution publishes the attempt: {resolved:?}"
+    );
+    let checkpoint = handle
+        .read_native_history()
+        .await
+        .unwrap()
+        .checkpoint
+        .unwrap();
+    let viewed = checkpoint
+        .ledger
+        .accounting
+        .iter()
+        .filter(|link| link.source.producing_binding == request && link.view_item.is_some())
+        .count();
+    assert_eq!(
+        viewed,
+        items.len(),
+        "every output member of the committed response has its view item"
+    );
+    token.cancel();
+}
