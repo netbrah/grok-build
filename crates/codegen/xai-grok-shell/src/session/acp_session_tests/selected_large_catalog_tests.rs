@@ -396,11 +396,11 @@ fn selected_catalog_continuation_commit_reuses_the_catalog_with_300_tools() {
     );
 }
 
-/// End to end over 300 tools. Under parallel load the continuation's plan is sometimes refused
-/// `InvalidHistory` after its projection commit was acknowledged; that refusal is in plan
-/// validation, not storage, and has its own fix.
+/// End to end over 300 tools. Under parallel load the capture write of 300 schemas outlived the
+/// shell's evidence acknowledgement wait and the continuation's plan was refused `InvalidHistory`;
+/// kp-ih keeps the recorded authorization (see
+/// `selected_turn_completes_when_capture_write_outlives_evidence_ack`).
 #[test]
-#[ignore = "blocked on InvalidHistory native_search_history.rs:4621 fix (SEQUENCE row kp-ih), branch engineering-lead/kp-selected-invalid-history"]
 fn selected_catalog_search_then_client_call_completes_with_300_tools() {
     assert_selected_catalog_turn_completes(300);
 }
