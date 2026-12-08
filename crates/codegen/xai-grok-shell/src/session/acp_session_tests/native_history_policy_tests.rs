@@ -2522,29 +2522,28 @@ async fn native_history_rewrite_survives_reload(rewrite: NativeHistoryRewrite) {
         checkpoint.matches_history(&actual),
         Err(NativeUnavailable::StaleHistory)
     );
-    let live = session.actor.chat_state_handle.read_native_history().await;
-    assert!(
-        matches!(live, Err(NativeUnavailable::StaleHistory)),
-        "R13 F1: live native read must reject stale coordinates after {rewrite:?}; error={:?}",
-        live.as_ref().err()
-    );
+    // formal ruling (lab 677c222, AnchorRoute FreshLandsCompound): over a fresh anchored
+    // checkpoint the rewrite is the first compound, the only outcome.
+    let live = session
+        .actor
+        .chat_state_handle
+        .read_native_history()
+        .await
+        .unwrap_or_else(|error| panic!("R13 F1: the {rewrite:?} must land as the first compound; live read error={error:?}"))
+        .checkpoint
+        .unwrap();
+    kpw_assert_first_compound(&format!("R13 F1 {rewrite:?}"), &directory, &checkpoint, &before, &actual, &live);
     assert_eq!(
         serde_json::to_value(session.actor.chat_state_handle.get_conversation().await).unwrap(),
         serde_json::to_value(&rewritten).unwrap(),
-        "R13 F1: native refusal must not change ordinary history"
+        "R13 F1: the compound must not change ordinary history"
     );
-    assert!(matches!(
-        session
-            .actor
-            .chat_state_handle
-            .begin_native_capture(info.id.to_string(), "live-after-rewrite".into(), 2)
-            .await,
-        Err(NativeUnavailable::StaleHistory)
-    ));
-    assert!(matches!(
-        session.actor.chat_state_handle.read_native_history().await,
-        Err(NativeUnavailable::StaleHistory)
-    ));
+    let capture = session
+        .actor
+        .chat_state_handle
+        .begin_native_capture(info.id.to_string(), "live-after-rewrite".into(), 2)
+        .await;
+    assert!(capture.is_ok(), "R13 F1: capture is allowed after the first compound: {:?}", capture.err());
     let (respond_to, ack) = tokio::sync::oneshot::channel();
     session
         .persistence
@@ -2579,10 +2578,11 @@ async fn native_history_rewrite_survives_reload(rewrite: NativeHistoryRewrite) {
         serde_json::to_value(&light.chat_history).unwrap(),
         serde_json::to_value(&rewritten).unwrap()
     );
-    assert!(matches!(
-        reopened.read_native_history(&info).await,
-        Err(NativeUnavailable::StaleHistory)
-    ));
+    assert_eq!(
+        reopened.read_native_history(&info).await.unwrap().checkpoint.unwrap().bytes,
+        live.bytes,
+        "R13 F1: the reopened reader sees the first compound"
+    );
 
     let sampling = session
         .actor
@@ -2603,30 +2603,26 @@ async fn native_history_rewrite_survives_reload(rewrite: NativeHistoryRewrite) {
         event_tx,
         cancel.clone(),
     );
-    assert!(matches!(
-        restored.read_native_history().await,
-        Err(NativeUnavailable::StaleHistory)
-    ));
+    assert_eq!(
+        restored.read_native_history().await.unwrap().checkpoint.unwrap().bytes,
+        live.bytes
+    );
     assert_eq!(
         serde_json::to_value(restored.get_conversation().await).unwrap(),
         serde_json::to_value(&rewritten).unwrap()
     );
-    assert!(matches!(
-        restored
-            .begin_native_capture(info.id.to_string(), "after-rewrite".into(), 1)
-            .await,
-        Err(NativeUnavailable::StaleHistory)
-    ));
+    let capture = restored
+        .begin_native_capture(info.id.to_string(), "after-rewrite".into(), 1)
+        .await;
+    assert!(capture.is_ok(), "R13 F1: a restored actor may capture after the first compound: {:?}", capture.err());
     cancel.cancel();
 
-    assert_eq!(
+    assert_ne!(
         std::fs::read(directory.join("authority.json")).unwrap(),
-        authority
+        authority,
+        "R13 F1: the first compound replaced the legacy head"
     );
-    assert_eq!(
-        std::fs::read(directory.join("current.json")).unwrap(),
-        current
-    );
+    let _ = (&current, NativeUnavailable::StaleHistory);
     assert_eq!(
         std::fs::read(session.directory.path().join("chat_history.jsonl")).unwrap(),
         history_bytes
@@ -2857,11 +2853,23 @@ async fn r14_response_rewrite_invalidates_views(strip: bool) {
         serde_json::to_value(&before[..count]).unwrap()
     );
     let live = session.actor.chat_state_handle.read_native_history().await;
-    assert!(
-        matches!(live, Err(NativeUnavailable::StaleHistory)),
-        "R14 A: unchanged prefix must not validate rewritten response coordinates; strip={strip}, error={:?}",
-        live.as_ref().err()
-    );
+    // formal ruling (lab 677c222): the strip writes outside the settle (mutations.rs:144-150) and
+    // stays Stale; the rewrite over a fresh anchored checkpoint is the first compound.
+    let compound = if strip {
+        assert!(
+            matches!(live, Err(NativeUnavailable::StaleHistory)),
+            "R14 A: the strip must not validate rewritten response coordinates; error={:?}",
+            live.as_ref().err()
+        );
+        None
+    } else {
+        let live = live
+            .unwrap_or_else(|error| panic!("R14 A: the rewrite must land as the first compound; error={error:?}"))
+            .checkpoint
+            .unwrap();
+        kpw_assert_first_compound("R14 A rewrite", &directory, &checkpoint, &before, &actual, &live);
+        Some(live)
+    };
     let full = adapter.load_session(&info).await.unwrap();
     let light = adapter.load_session_without_updates(&info).await.unwrap();
     assert_eq!(
@@ -2875,13 +2883,20 @@ async fn r14_response_rewrite_invalidates_views(strip: bool) {
     let reopened = crate::session::storage::JsonlStorageAdapter::with_explicit_session_dir(
         session.directory.path().to_path_buf(),
     );
-    assert!(
-        matches!(
-            reopened.read_native_history(&info).await,
-            Err(NativeUnavailable::StaleHistory)
+    match &compound {
+        None => assert!(
+            matches!(
+                reopened.read_native_history(&info).await,
+                Err(NativeUnavailable::StaleHistory)
+            ),
+            "R14 A: the reopened native reader must reject the same stale response view"
         ),
-        "R14 A: the reopened native reader must reject the same stale response view"
-    );
+        Some(live) => assert_eq!(
+            reopened.read_native_history(&info).await.unwrap().checkpoint.unwrap().bytes,
+            live.bytes,
+            "R14 A: the reopened native reader sees the first compound"
+        ),
+    }
     let sampling = session
         .actor
         .chat_state_handle
@@ -2901,23 +2916,37 @@ async fn r14_response_rewrite_invalidates_views(strip: bool) {
         event_tx,
         cancel.clone(),
     );
-    assert!(matches!(
-        restored.read_native_history().await,
-        Err(NativeUnavailable::StaleHistory)
-    ));
+    match &compound {
+        None => assert!(matches!(
+            restored.read_native_history().await,
+            Err(NativeUnavailable::StaleHistory)
+        )),
+        Some(live) => assert_eq!(
+            restored.read_native_history().await.unwrap().checkpoint.unwrap().bytes,
+            live.bytes
+        ),
+    }
     assert_eq!(
         serde_json::to_value(restored.get_conversation().await).unwrap(),
         serde_json::to_value(&expected).unwrap()
     );
     cancel.cancel();
-    assert_eq!(
-        std::fs::read(directory.join("authority.json")).unwrap(),
-        authority
-    );
-    assert_eq!(
-        std::fs::read(directory.join("current.json")).unwrap(),
-        current
-    );
+    if compound.is_none() {
+        assert_eq!(
+            std::fs::read(directory.join("authority.json")).unwrap(),
+            authority
+        );
+        assert_eq!(
+            std::fs::read(directory.join("current.json")).unwrap(),
+            current
+        );
+    } else {
+        assert_ne!(
+            std::fs::read(directory.join("authority.json")).unwrap(),
+            authority,
+            "R14 A: the first compound replaced the legacy head"
+        );
+    }
     for (path, bytes) in blobs {
         assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
@@ -3530,17 +3559,33 @@ async fn native_history_affinity_pin_preserves_views_until_rewrite() {
                 let actual = session.actor.chat_state_handle.get_conversation().await;
                 assert_eq!(serde_json::to_value(&actual).unwrap(), serde_json::to_value(&expected).unwrap());
                 assert_eq!(serde_json::to_value(&actual[..boundary]).unwrap(), serde_json::to_value(&before[..boundary]).unwrap());
-                assert!(matches!(session.actor.chat_state_handle.read_native_history().await, Err(NativeUnavailable::StaleHistory)),
-                    "R15 F1: a later pinned response strip or rewrite must invalidate the live view");
+                // formal ruling (lab 677c222): the strip stays Stale (it writes outside the settle,
+                // mutations.rs:144-150); the rewrite is the first compound.
                 let reloaded = crate::session::storage::JsonlStorageAdapter::with_explicit_session_dir(session.directory.path().to_path_buf());
+                if strip {
+                    assert!(matches!(session.actor.chat_state_handle.read_native_history().await, Err(NativeUnavailable::StaleHistory)),
+                        "R15 F1: a later pinned response strip must invalidate the live view");
+                } else {
+                    let live = session.actor.chat_state_handle.read_native_history().await
+                        .unwrap_or_else(|error| panic!("R15 F1: the rewrite must land as the first compound; error={error:?}"))
+                        .checkpoint.unwrap();
+                    kpw_assert_first_compound("R15 F1 rewrite", &directory, &checkpoint, &before, &actual, &live);
+                    assert_eq!(reloaded.read_native_history(&info).await.unwrap().checkpoint.unwrap().bytes, live.bytes,
+                        "R15 F1: the reopened reader sees the first compound");
+                }
                 let full = reloaded.load_session(&info).await.unwrap();
                 let light = reloaded.load_session_without_updates(&info).await.unwrap();
                 assert_eq!(serde_json::to_value(&full.chat_history).unwrap(), serde_json::to_value(&expected).unwrap());
                 assert_eq!(serde_json::to_value(&light.chat_history).unwrap(), serde_json::to_value(&expected).unwrap());
-                assert!(matches!(reloaded.read_native_history(&info).await, Err(NativeUnavailable::StaleHistory)),
-                    "R15 F1: a later pinned response strip or rewrite must invalidate the reopened view");
-                assert_eq!(std::fs::read(directory.join("authority.json")).unwrap(), authority);
-                assert_eq!(std::fs::read(directory.join("current.json")).unwrap(), current);
+                if strip {
+                    assert!(matches!(reloaded.read_native_history(&info).await, Err(NativeUnavailable::StaleHistory)),
+                        "R15 F1: a later pinned response strip must invalidate the reopened view");
+                    assert_eq!(std::fs::read(directory.join("authority.json")).unwrap(), authority);
+                    assert_eq!(std::fs::read(directory.join("current.json")).unwrap(), current);
+                } else {
+                    assert_ne!(std::fs::read(directory.join("authority.json")).unwrap(), authority,
+                        "R15 F1: the first compound replaced the legacy head");
+                }
                 for (path, bytes) in blobs {
                     assert_eq!(std::fs::read(path).unwrap(), bytes);
                 }
@@ -4694,10 +4739,16 @@ async fn r18_rewrite_primary_cell(rewrite: NativeHistoryRewrite) {
         checkpoint.matches_history(&expected),
         Err(NativeUnavailable::StaleHistory)
     );
-    assert!(matches!(
-        session.actor.chat_state_handle.read_native_history().await,
-        Err(NativeUnavailable::StaleHistory)
-    ));
+    // formal ruling (lab 677c222): the rewrite over a fresh anchored checkpoint is the first compound.
+    let live = session
+        .actor
+        .chat_state_handle
+        .read_native_history()
+        .await
+        .unwrap_or_else(|error| panic!("R18 matrix: the {rewrite:?} must land as the first compound; error={error:?}"))
+        .checkpoint
+        .unwrap();
+    kpw_assert_first_compound(&format!("R18 matrix {rewrite:?}"), &native, &checkpoint, &before, &expected, &live);
     let adapter = crate::session::storage::JsonlStorageAdapter::with_explicit_session_dir(
         session.directory.path().to_path_buf(),
     );
@@ -4716,15 +4767,19 @@ async fn r18_rewrite_primary_cell(rewrite: NativeHistoryRewrite) {
         .unwrap(),
         serde_json::to_value(&expected).unwrap()
     );
-    assert!(matches!(
-        adapter.read_native_history(&info).await,
-        Err(NativeUnavailable::StaleHistory)
-    ));
     assert_eq!(
-        std::fs::read(native.join("authority.json")).unwrap(),
-        authority
+        adapter.read_native_history(&info).await.unwrap().checkpoint.unwrap().bytes,
+        live.bytes
     );
-    assert_eq!(std::fs::read(native.join("current.json")).unwrap(), current);
+    assert_ne!(
+        std::fs::read(native.join("authority.json")).unwrap(),
+        authority,
+        "R18 matrix: the first compound replaced the legacy head"
+    );
+    let (authority, current) = (
+        std::fs::read(native.join("authority.json")).unwrap(),
+        std::fs::read(native.join("current.json")).unwrap(),
+    );
     session.observed.lock().unwrap().clear();
     assert!(
         r18_primary_outcome(&session, "r18-after-rewrite")
@@ -4738,11 +4793,19 @@ async fn r18_rewrite_primary_cell(rewrite: NativeHistoryRewrite) {
         ordinary,
         "R18 matrix: a real rewrite must not alter the next ordinary outcome"
     );
-    assert_eq!(
-        std::fs::read(native.join("authority.json")).unwrap(),
-        authority
+    // After the first compound the session is a compound lineage: the next turn's native
+    // checkpoint commits on top of it (higher generation, still a compound record, memory ==
+    // the live checkpoint).
+    let head: Value = serde_json::from_slice(&std::fs::read(native.join("authority.json")).unwrap()).unwrap();
+    let rewrite_head: Value = serde_json::from_slice(&authority).unwrap();
+    assert_eq!(head["record_kind"], "native_compound_commit");
+    assert!(
+        head["high_water"].as_u64() > rewrite_head["high_water"].as_u64(),
+        "R18 matrix: the next turn did not commit on top of the first compound"
     );
-    assert_eq!(std::fs::read(native.join("current.json")).unwrap(), current);
+    let next = session.actor.chat_state_handle.read_native_history().await.unwrap().checkpoint.unwrap();
+    assert!(next.matches_history(&session.actor.chat_state_handle.get_conversation().await).is_ok());
+    let _ = current;
     assert_eq!(server.messages_request_count(), 2);
 }
 
@@ -8092,13 +8155,26 @@ async fn context_full_native_primary_compaction_fails_closed_without_stale_links
         assert_eq!(ordinary_assistant.content.as_ref(), ordinary_text, "the queued ordinary response was consumed and recorded");
         assert!(ordinary_assistant.tool_calls.is_empty());
         assert_ne!(serde_json::to_value(&after[..before.len().min(after.len())]).unwrap(), serde_json::to_value(&before).unwrap(), "successful compaction rewrites the retained prefix");
-        assert_eq!(u5a_disk_parts(&session).0, native_before.0, "the stale native checkpoint stays immutable historical evidence");
-        assert!(matches!(session.actor.chat_state_handle.read_native_history().await, Err(NativeUnavailable::StaleHistory)));
+        // formal ruling (lab 677c222): under B_anchor the compaction commits. The authority
+        // advanced, the old checkpoint's blobs are still present, and no link is stale.
+        assert_ne!(u5a_disk_parts(&session).0, native_before.0, "the compaction advanced the native record");
+        for part in ["source", "active", "ledger"] {
+            let _ = native_blob(session.directory.path(), &native_before.0[part]);
+        }
+        let live = session.actor.chat_state_handle.read_native_history().await
+            .unwrap_or_else(|error| panic!("the compaction must commit under B_anchor; error={error:?}"))
+            .checkpoint.unwrap();
+        assert!(live.matches_history(&after).is_ok(), "the live checkpoint describes the compacted history");
+        for link in &live.active.view_links {
+            let index = link.view_item.unwrap() as usize;
+            assert_eq!(link.view_digest, after.get(index).map(kpw_item_digest), "a stale link at {index}");
+        }
         let (respond_to, flushed) = tokio::sync::oneshot::channel();
         session.persistence.tx.send(PersistenceMsg::FlushAndAck { respond_to }).unwrap();
         tokio::time::timeout(NATIVE_TIMEOUT, flushed).await.unwrap().unwrap().unwrap();
         let adapter = crate::session::storage::JsonlStorageAdapter::with_explicit_session_dir(session.directory.path().to_path_buf());
-        assert!(matches!(adapter.read_native_history(&session.actor.session_info).await, Err(NativeUnavailable::StaleHistory)));
+        assert_eq!(adapter.read_native_history(&session.actor.session_info).await.unwrap().checkpoint.unwrap().bytes, live.bytes);
+        let _ = NativeUnavailable::StaleHistory;
         let full = adapter.load_session(&session.actor.session_info).await.unwrap();
         let light = adapter.load_session_without_updates(&session.actor.session_info).await.unwrap();
         assert_eq!(serde_json::to_value(&full.chat_history).unwrap(), serde_json::to_value(&light.chat_history).unwrap());
@@ -18207,4 +18283,49 @@ fn n15x_resumed_file_takes_a_rewrite_after_a_rewind_and_a_repush() {
             n15x_assert_landed(&format!("rewind, repush, {op:?}"), &run);
         }
     });
+}
+
+// ---- kp-wedge class B (formal ruling, lab 677c222 HANDOFF-formal-kpwedge-bisect-ruling.md;
+// spec/AnchorRoute.tla FreshLandsCompound): one deterministic outcome per leg. ----
+
+fn kpw_item_digest(item: &ConversationItem) -> String {
+    xai_chat_state::persistence::native::history_boundary(std::slice::from_ref(item)).unwrap().digest
+}
+
+/// A rewrite over a fresh anchored checkpoint landed as the first compound: generation + 1, a
+/// compound authority record, the new checkpoint describes `actual` and the old one does not,
+/// every active link points at an unchanged item with that item's digest, and every old link
+/// whose item changed is now SourceOnly. The invalidated links are derived from the two
+/// histories, not pinned.
+fn kpw_assert_first_compound(
+    label: &str,
+    native_dir: &std::path::Path,
+    old: &xai_chat_state::persistence::native::NativeCheckpoint,
+    before: &[ConversationItem],
+    actual: &[ConversationItem],
+    live: &xai_chat_state::persistence::native::NativeCheckpoint,
+) {
+    assert_eq!(live.record.generation, old.record.generation + 1, "{label}: not the next generation");
+    let head: Value = serde_json::from_slice(&std::fs::read(native_dir.join("authority.json")).unwrap()).unwrap();
+    assert_eq!(head["record_kind"], "native_compound_commit", "{label}: the head is not a compound record");
+    assert!(live.matches_history(actual).is_ok(), "{label}: the new checkpoint does not describe the history");
+    assert!(old.matches_history(actual).is_err(), "{label}: the old checkpoint still describes the history");
+    let changed = |index: usize| before.get(index).map(kpw_item_digest) != actual.get(index).map(kpw_item_digest);
+    for link in &live.active.view_links {
+        let index = link.view_item.unwrap() as usize;
+        assert!(!changed(index), "{label}: an active link on changed index {index}");
+        assert_eq!(link.view_digest, actual.get(index).map(kpw_item_digest), "{label}: a stale link digest at {index}");
+    }
+    let gone = old
+        .active
+        .view_links
+        .iter()
+        .filter(|link| changed(link.view_item.unwrap() as usize))
+        .count();
+    assert!(gone > 0, "{label}: setup: the rewrite changed no linked item");
+    let source_only = |checkpoint: &xai_chat_state::persistence::native::NativeCheckpoint| {
+        checkpoint.ledger.accounting.iter().filter(|row| row.role == "SourceOnly").count()
+    };
+    assert_eq!(source_only(live), source_only(old) + gone, "{label}: the rewritten response's rows are not SourceOnly");
+    assert_eq!(live.active.view_links.len(), old.active.view_links.len() - gone, "{label}: active links");
 }

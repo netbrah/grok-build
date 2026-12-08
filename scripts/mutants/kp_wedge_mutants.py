@@ -240,6 +240,21 @@ MUTANTS = [
          old="        self.state.native.loaded_pin = None; // kp-wedge item 1: a whole-file write\n",
          new="",
          pkg="xai-grok-shell", tests=["n15x_resumed_file_takes_a_rewrite_after_a_rewind_and_a_repush"]),
+    # ---- class B (formal ruling lab 677c222): the deterministic first-compound asserts kill an anchor drop ----
+    dict(id="M41", rule="class B: prepare_rewrite drops the anchor (a fresh anchored checkpoint is the first compound)",
+         file=f"{CS}/persistence.rs",
+         old="                    .or_else(|| self.rewrite_anchor().map(str::to_owned))\n",
+         new="",
+         pkg="xai-grok-shell", tests=["native_history_response_rewrite_invalidates_item_digest",
+                                       "native_history_compaction_reopens_ordinary_history"]),
+    dict(id="M42", rule="class B: the route drops the anchor term (anchored rewrites go plain)",
+         file=f"{CS}/actor/mutations.rs",
+         old=("checkpoint.compound_lineage\n"
+              "                        || (checkpoint.rewrite_anchor().is_some()\n"
+              "                            && checkpoint.matches_history(&self.state.conversation).is_ok())"),
+         new="checkpoint.compound_lineage",
+         pkg="xai-grok-shell", tests=["native_history_response_rewrite_invalidates_item_digest",
+                                       "native_history_compaction_reopens_ordinary_history"]),
 ]
 
 
