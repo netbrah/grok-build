@@ -14215,10 +14215,14 @@ async fn kp_port_b_compound_lineage_cancel_uses_the_checkpoint_write() {
     kpb_selected(&mut actor);
     actor.push_user_message(ConversationItem::user("next prompt"));
     let log = disk.log();
-    assert!(log.contains(&"kc") && !log.contains(&"k"), "log={log:?}");
+    // n15 split: on a compound lineage the tail-only repair is appended, never replaced.
+    assert!(
+        log.contains(&"kc") && !log.contains(&"k") && !log.contains(&"h"),
+        "log={log:?}"
+    );
     let kc = log.iter().position(|e| *e == "kc").unwrap();
-    let h = log.iter().position(|e| *e == "h").unwrap();
-    assert!(kc < h, "checkpoint before history on the compound path too");
+    let m = log.iter().position(|e| *e == "m").expect("the repaired tail is appended");
+    assert!(kc < m, "checkpoint before the repaired history on the compound path too");
     actor.settle_native_cancel_ack().await;
     assert_eq!(actor.state.native.unavailable, None);
     let stored = disk.stored();
