@@ -1186,3 +1186,52 @@ fn n15_split_stale_pending_compaction_reconciles_without_a_selected_registration
         n15_assert_no_defect();
     });
 }
+
+/// Send a plain rewrite (no checkpoint write) through the real persistence worker, the way an
+/// actor whose memory holds no checkpoint issues it.
+async fn n15_plain_rewrite(
+    fixture: &NativeProjectionDiskFixture,
+    before: &[ConversationItem],
+    after: &[ConversationItem],
+) -> Result<(), xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable> {
+    let rewrite =
+        xai_chat_state::persistence::native::NativeHistoryRewrite::new(before, after, None).unwrap();
+    let (respond_to, reply) = tokio::sync::oneshot::channel();
+    fixture
+        .fifo_sender()
+        .send(PersistenceMsg::PersistNativeRewriteAndAck { rewrite, respond_to })
+        .unwrap();
+    reply.await.unwrap()
+}
+
+/// H1 (harness-lead review 6238560505 on #48): the plain guarded replace must not overwrite the
+/// chat file under a compound authority. An actor whose bootstrap failed or timed out holds no
+/// checkpoint, so memory routes its rewrite as plain (`native_rewrites_are_compound` is false)
+/// although storage holds a compound authority memory never read. The storage guard is the only
+/// thing left between that rewrite and the compound's chat file.
+#[test]
+fn n15_h1_plain_replace_does_not_overwrite_a_compound_authority() {
+    n15_local(async {
+        let (fixture, _) = n15_refused_fixture().await;
+        n15_land_late(&fixture).await;
+        let on_disk = n15_after_items(&fixture);
+        let authority = n15_native_history_dir(fixture.directory.path()).join("authority.json");
+        let header: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&authority).unwrap()).unwrap();
+        assert_eq!(
+            header["record_kind"], "native_compound_commit",
+            "setup: storage holds a compound authority"
+        );
+        let compacted = vec![
+            ConversationItem::user("n15 h1 compacted summary"),
+            ConversationItem::user(N15_PROMPT),
+        ];
+        let result = n15_plain_rewrite(&fixture, &on_disk, &compacted).await;
+        assert!(result.is_err(), "the plain replace overwrote a compound authority: {result:?}");
+        assert_eq!(
+            n15_chat_bytes(&fixture),
+            n15_jsonl(&on_disk),
+            "the plain replace rewrote the chat file under a compound authority"
+        );
+    });
+}
