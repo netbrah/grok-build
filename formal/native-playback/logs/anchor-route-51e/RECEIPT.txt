@@ -1,0 +1,12 @@
+runner: Mac (Apple M4 Max), openjdk 25.0.1, 10 run-reconcile.sh shards in parallel, -workers 1 each
+tla2tools: TLC2 2026.11.19 rev bc1b506, sha256 fdffef247f563ef6edbfd44958d2a82db79e7564e07cb673262d896353fa6713
+model: spec/AnchorRoute.tla sha256 f5ffe43317e15fc6de117752cbf50a7eb61bf5de899b529fa0c8da3fdd22c900 (blob 8c5c09d7), identical on box and Mac
+cfgs: python3 gen-anchor-route-cfgs.py -> anchor-route-cfgs.txt (5382 rows = 1344 knob rows x {safety, outcome, RewriteLands, RewriteLandsUnlessIndet} + 6 witness rows)
+knobs: ROUTE base (13cc2834) | cc (cc3546d9 mutations.rs:177) | el (80b17007 mutations.rs:183);
+       PLAIN af (af20dcb5) | any (ea8983a rule) | el (f0d39687) | el_stale | stalehead | el_tight | el_tight_stale;
+       BOOTFAIL, STALE, NEWER, UNANCH (cancel-ack window, mutations.rs:1146-1155 + actor/mod.rs:321/332), MaxRO 0/1, MaxCrash 0/1, MaxTry 2
+prod: netbrah/grok-build PR #51 494289bf (read-only)
+cmd: cd formal/native-playback && JAVA=<openjdk> TLA2TOOLS=<tla2tools.jar> MODULE=AnchorRoute LIST=<shard of anchor-route-cfgs.txt> OUT=logs/<shard> WORKERS=1 ./run-reconcile.sh
+logs with Finished in: 5382 of 5382; ERROR rows: 0; raw logs kept off-repo
+TRACES.txt: the counterexamples cited in the lab handoff HANDOFF-formal-kpwedge-bisect-ruling.md
+run: 2026-12-08 14:49-14:55 EST

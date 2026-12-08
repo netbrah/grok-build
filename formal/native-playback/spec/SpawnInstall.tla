@@ -13,6 +13,8 @@
           "el"     snapshot + install_conversation_unpersisted (#51 ccc112e8)
           "guarded" snapshot + replace_conversation_guarded (HL's ruling as EL tried it)
           "gonly"  replace_conversation_guarded alone, no snapshot
+          "gonly_el" gonly with f0d39687's plain guard (refuse under a head unless memory knows
+                   a checkpoint; in this model the plain branch always has ck = "none")
           "acked"  snapshot with a written/skipped reply; written -> unpersisted install,
                    otherwise replace_conversation_guarded
           "idem"   snapshot + guarded settle whose plain path accepts chat = after as applied
@@ -86,7 +88,8 @@ Settle == pc = "settle" /\ intent /\ ~q /\ intent' = FALSE /\ pc' = "done"
           THEN ch' = "R" /\ aimg' = "R" /\ auth' = "cmp" /\ mem' = "R" /\ ck' = "R" /\ UNCHANGED wedge
           ELSE UNCHANGED <<ch, auth, aimg, mem, ck, wedge>>
      ELSE \* the guarded plain replace (#48): refused under a compound authority, checks before
-          IF auth = "cmp" THEN UNCHANGED <<ch, auth, aimg, mem, ck, wedge>>
+          \* gonly_el (#51 f0d39687): also refused under a head when memory knows no checkpoint
+          IF auth = "cmp" \/ (SHAPE = "gonly_el" /\ auth = "head") THEN UNCHANGED <<ch, auth, aimg, mem, ck, wedge>>
           ELSE IF ch = mem
           THEN ch' = "R" /\ mem' = "R" /\ wedge' = (wedge \/ auth = "head") /\ UNCHANGED <<auth, aimg, ck>>
           ELSE IF SHAPE = "idem" /\ ch = "R"

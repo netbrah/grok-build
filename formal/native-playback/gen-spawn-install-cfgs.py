@@ -5,7 +5,8 @@ Rows: SHAPE x AUTH x (FIFO ok, or FIFO unreg/dead x FB) x {clean, env}; env = bo
 snapshot I/O failure; MaxCrash 1 on safety rows, 0 on liveness rows (clean only)."""
 import os
 os.chdir(os.path.dirname(os.path.abspath(__file__)))
-SHAPES = ["old", "el", "guarded", "gonly", "acked", "idem"]
+import sys
+SHAPES = sys.argv[1:] or ["old", "el", "guarded", "gonly", "acked", "idem"]
 AUTHS = ["none", "head", "cmp"]
 FBS = ["plain", "none", "guarded", "fail"]
 INVS = ["MemChatAgree", "NoUnguardedUnderCompound", "NoLostUpdate", "NativeUsable", "NoWedge"]
@@ -31,5 +32,5 @@ for s in SHAPES:
                      BOOTFAIL="FALSE", SNAPFAIL="FALSE", MaxCrash=0)
             for p in PROPS:
                 cfg(f"{tag}_live__{p}", c, prop=p)
-open("spawn-install-cfgs.txt", "w").write("\n".join(rows) + "\n")
+open("spawn-install-cfgs.txt" if not sys.argv[1:] else "spawn-install-" + "-".join(sys.argv[1:]) + "-cfgs.txt", "w").write("\n".join(rows) + "\n")
 print(len(rows))
