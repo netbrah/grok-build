@@ -324,11 +324,20 @@ impl JsonlStorageAdapter {
         self.reopen_native_durable_with(info, NATIVE_REOPEN_BUDGET).await;
     }
 
+    /// `budget` is a hard bound on how long the open waits: the wait itself is cut at the
+    /// deadline, so a read or fsync stuck on a stalled disk cannot hold the open. A blocking call
+    /// cannot be cancelled, so the task is detached and left to finish that one call; it checks
+    /// the same deadline before every further read, barrier and flag and so does nothing else.
+    /// It cannot race the first commit either: it holds the native disk locks until it returns,
+    /// so the commit waits for them (or is refused `native_lock_busy` and fails closed), and by
+    /// then the task has flagged nothing and has stopped.
     async fn reopen_native_durable_with(&self, info: &Info, budget: std::time::Duration) {
         self.forget_native_durable_on_open(info);
+        let deadline = std::time::Instant::now() + budget;
         let adapter = self.clone();
         let info = info.clone();
-        let _ = tokio::task::spawn_blocking(move || adapter.s3_reestablish(&info, budget)).await;
+        let task = tokio::task::spawn_blocking(move || adapter.s3_reestablish_until(&info, deadline));
+        let _ = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), task).await;
     }
     fn session_dir(&self, info: &Info) -> PathBuf {
         match &self.dir_mode {
@@ -3715,6 +3724,35 @@ pub(crate) const NATIVE_REOPEN_BUDGET: std::time::Duration = std::time::Duration
 #[derive(Default)]
 struct NativeParentBarriers {
     files: Vec<(PathBuf, Option<std::fs::Metadata>)>,
+    /// Set by the open-time gate: no read, barrier or flag starts after this instant.
+    deadline: Option<std::time::Instant>,
+}
+
+/// The open-time gate ran out of budget; it stops without flagging anything it had not finished.
+#[derive(Debug)]
+struct NativeReopenExpired;
+
+impl std::fmt::Display for NativeReopenExpired {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("native_reopen_budget_spent")
+    }
+}
+
+impl std::error::Error for NativeReopenExpired {}
+
+fn native_reopen_expired(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<NativeReopenExpired>())
+}
+
+impl NativeParentBarriers {
+    fn check_deadline(&self) -> io::Result<()> {
+        match self.deadline {
+            Some(deadline) if std::time::Instant::now() >= deadline => {
+                Err(io::Error::new(io::ErrorKind::TimedOut, NativeReopenExpired))
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 impl JsonlStorageAdapter {
@@ -3761,11 +3799,13 @@ impl JsonlStorageAdapter {
                 )
             })?;
             if !synced.contains(&parent) {
+                barriers.check_deadline()?;
                 self.native_phase("dependency_directory_sync")?;
                 super::sync_parent_dir_durable(destination)?;
                 synced.push(parent);
             }
         }
+        barriers.check_deadline()?;
         for (destination, metadata) in &barriers.files {
             self.native_durable_event("parent_synced", destination);
             if let Some(metadata) = metadata {
@@ -3787,10 +3827,13 @@ impl JsonlStorageAdapter {
         barriers: &mut NativeParentBarriers,
     ) -> io::Result<()> {
         use xai_chat_state::persistence::native::digest;
+        barriers.check_deadline()?;
         let addressed = immutable && native_content_addressed(destination, bytes);
         if immutable && destination.exists() {
             self.native_phase("dependency_verify_read")?;
-            let actual = crate::session::workflow::store::read_bounded_nofollow(
+            // One open serves the byte compare, the file barrier and the stamp, so all three
+            // describe the same file.
+            let (actual, file) = crate::session::workflow::store::read_bounded_nofollow_file(
                 destination,
                 bytes.len() as u64,
             )?;
@@ -3803,14 +3846,7 @@ impl JsonlStorageAdapter {
             if addressed && native_durable::is_durable(destination) {
                 return self.native_phase("dependency_durable_reuse");
             }
-            let mut options = OpenOptions::new();
-            options.read(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.custom_flags(libc::O_NOFOLLOW);
-            }
-            let file = options.open(destination)?;
+            barriers.check_deadline()?;
             self.native_phase("dependency_file_sync")?;
             super::sync_file_durable(&file)?;
             self.native_durable_event("file_synced", destination);
@@ -3842,6 +3878,7 @@ impl JsonlStorageAdapter {
         }
         let mut file = options.open(&temporary)?;
         file.write_all(bytes)?;
+        barriers.check_deadline()?;
         self.native_phase("dependency_file_sync")?;
         super::sync_file_durable(&file)?;
         self.native_durable_event("file_synced", destination);
@@ -3883,7 +3920,17 @@ impl JsonlStorageAdapter {
     /// The dependencies the visible authority names, re-established as described on
     /// [`Self::reopen_native_durable`]. Returns how many files were flagged.
     fn s3_reestablish(&self, info: &Info, budget: std::time::Duration) -> io::Result<usize> {
-        let deadline = std::time::Instant::now() + budget;
+        self.s3_reestablish_until(info, std::time::Instant::now() + budget)
+    }
+
+    /// Same, stopping at `deadline`: every blob read, file read, file barrier, directory barrier
+    /// and flag is preceded by a deadline check, and past it nothing is flagged (flags are set
+    /// only after the last directory barrier), so a spent budget returns 0.
+    fn s3_reestablish_until(&self, info: &Info, deadline: std::time::Instant) -> io::Result<usize> {
+        let expired = || std::time::Instant::now() >= deadline;
+        if expired() {
+            return Ok(0);
+        }
         let native = self.session_dir(info).join("native_history");
         if !native.join("authority.json").exists() {
             return Ok(0);
@@ -3900,7 +3947,12 @@ impl JsonlStorageAdapter {
             xai_grok_sampling_types::native_search_history::NATIVE_CONTROL_BYTES,
         )?;
         let named = std::cell::RefCell::new(Vec::new());
-        Self::s3_generation_sync_with(&authority, &|reference| {
+        let spent = std::cell::Cell::new(false);
+        let walked = Self::s3_generation_sync_with(&authority, &|reference| {
+            if expired() {
+                spent.set(true);
+                return Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence);
+            }
             self.native_phase("reopen_blob_read").map_err(|_| {
                 xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence
             })?;
@@ -3909,21 +3961,26 @@ impl JsonlStorageAdapter {
                 .borrow_mut()
                 .push((Self::s3_reference_path(&native, reference)?, bytes.clone()));
             Ok(bytes)
-        })
-        .map_err(|reason| io::Error::new(io::ErrorKind::InvalidData, format!("{reason:?}")))?;
-        let mut barriers = NativeParentBarriers::default();
+        });
+        if spent.get() {
+            return Ok(0);
+        }
+        walked.map_err(|reason| io::Error::new(io::ErrorKind::InvalidData, format!("{reason:?}")))?;
+        let mut barriers = NativeParentBarriers { deadline: Some(deadline), ..Default::default() };
         let mut seen = std::collections::HashSet::new();
         for (path, bytes) in named.into_inner() {
-            if std::time::Instant::now() >= deadline {
-                break;
-            }
             if seen.insert(path.clone()) && path.exists() {
-                self.s3_write_file_deferred(&path, &bytes, "reopen", true, &mut barriers)?;
+                match self.s3_write_file_deferred(&path, &bytes, "reopen", true, &mut barriers) {
+                    Err(error) if native_reopen_expired(&error) => return Ok(0),
+                    result => result?,
+                }
             }
         }
         let flagged = barriers.files.len();
-        self.s3_sync_parents(barriers)?;
-        Ok(flagged)
+        match self.s3_sync_parents(barriers) {
+            Err(error) if native_reopen_expired(&error) => Ok(0),
+            result => result.map(|()| flagged),
+        }
     }
 
     fn s3_reference_path(
