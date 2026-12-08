@@ -17911,3 +17911,120 @@ fn n15w_spawn_install_writes_the_reconciled_history_without_native_authority() {
         assert_eq!(file, n15w_bytes(&reconciled), "the chat file is not the reconciled history");
     });
 }
+
+// ---- kp-wedge item 1 (formal, HANDOFF-formal-kpwedge-normalize.md, ruling c_raw): resumed files
+// that load normalizes. Memory holds the normalized history, the chat file holds the raw bytes
+// the load read, so the guarded replace's byte compare of `before` refuses forever. Each file
+// must take the spawn install, a compaction and a guarded replace. ----
+
+#[derive(Clone, Copy, Debug)]
+enum N15xOp {
+    SpawnInstall,
+    Compaction,
+    GuardedReplace,
+}
+
+/// Resume `legacy` as a session would (the real loader, then an actor over the session's
+/// persistence), run `op` with a replacement R, and return (chat file after, memory after, R).
+async fn n15x_resumed(legacy: &[u8], op: N15xOp) -> (Vec<u8>, Vec<ConversationItem>, Vec<ConversationItem>) {
+    use crate::session::storage::StorageAdapter;
+    let server = MockInferenceServer::start().await.unwrap();
+    let session = U5aPrimarySession::new(&server).await;
+    let info = session.actor.session_info.clone();
+    let chat_file = session.directory.path().join("chat_history.jsonl");
+    std::fs::write(&chat_file, legacy).unwrap();
+    let adapter = crate::session::storage::JsonlStorageAdapter::with_explicit_session_dir(
+        session.directory.path().to_path_buf(),
+    );
+    let full = adapter.load_session(&info).await.unwrap();
+    let loaded = full.chat_history.clone();
+    let sampling = session.actor.chat_state_handle.get_sampling_config().await.unwrap();
+    let (event_tx, _events) = tokio::sync::mpsc::unbounded_channel();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let restored = xai_chat_state::ChatStateActor::spawn(
+        full.chat_history,
+        sampling,
+        Box::new(crate::session::chat_persistence::ChannelChatPersistence::new(
+            session.persistence.tx.clone(),
+        )),
+        event_tx,
+        cancel.clone(),
+    );
+    let mut replacement = loaded.clone();
+    replacement.push(ConversationItem::user("n15x replacement tail"));
+    match op {
+        N15xOp::SpawnInstall => super::spawn::install_spawned_conversation(&restored, replacement.clone()),
+        N15xOp::Compaction => restored.replace_conversation_for_compaction(replacement.clone()),
+        N15xOp::GuardedReplace => restored.replace_conversation_guarded(replacement.clone()),
+    }
+    let memory = restored.get_conversation().await;
+    let (respond_to, flushed) = tokio::sync::oneshot::channel();
+    session.persistence.tx.send(PersistenceMsg::FlushAndAck { respond_to }).unwrap();
+    flushed.await.unwrap().unwrap();
+    let file = std::fs::read(&chat_file).unwrap();
+    cancel.cancel();
+    (file, memory, replacement)
+}
+
+async fn n15x_assert_takes_every_rewrite(label: &str, legacy: &[u8]) {
+    for op in [N15xOp::SpawnInstall, N15xOp::Compaction, N15xOp::GuardedReplace] {
+        let (file, memory, replacement) = n15x_resumed(legacy, op).await;
+        assert_eq!(
+            file,
+            n15w_bytes(&replacement),
+            "{label}: {op:?} did not land on a resumed file that load normalizes (memory {} items)",
+            memory.len()
+        );
+        assert_eq!(
+            n15w_bytes(&memory),
+            file,
+            "{label}: {op:?} left memory and the chat file apart"
+        );
+    }
+}
+
+/// A legacy inline-reasoning file: load reconstructs a sibling Reasoning item.
+#[test]
+fn n15x_resumed_legacy_inline_reasoning_file_takes_every_rewrite() {
+    n15w_spawn_local(async {
+        let legacy = [
+            r#"{"type":"system","content":"You are helpful."}"#,
+            r#"{"type":"user","content":[{"type":"text","text":"cats and dogs"}]}"#,
+            r#"{"type":"assistant","content":"results...","reasoning":{"text":"the results are about cats","encrypted":"enc-blob","id":"rs_legacy"},"model_id":"grok-build"}"#,
+        ]
+        .join("\n")
+            + "\n";
+        n15x_assert_takes_every_rewrite("inline reasoning", legacy.as_bytes()).await;
+    });
+}
+
+/// A file with a line the loader drops (an unparseable discovery row): the loaded history has one
+/// item fewer than the file has lines, and the original is quarantined.
+#[test]
+fn n15x_resumed_file_with_a_dropped_discovery_line_takes_every_rewrite() {
+    n15w_spawn_local(async {
+        let legacy = [
+            r#"{"type":"system","content":"You are helpful."}"#,
+            r#"{"type":"discovery","content":"torn"#,
+            r#"{"type":"user","content":[{"type":"text","text":"cats and dogs"}]}"#,
+        ]
+        .join("\n")
+            + "\n";
+        n15x_assert_takes_every_rewrite("dropped discovery line", legacy.as_bytes()).await;
+    });
+}
+
+/// A file an older serializer wrote: the same items with another key order and spacing. Load is
+/// lossless, memory's encoding differs from the bytes.
+#[test]
+fn n15x_resumed_old_serializer_file_takes_every_rewrite() {
+    n15w_spawn_local(async {
+        let legacy = [
+            r#"{"content": "You are helpful.", "type": "system"}"#,
+            r#"{"content": [{"text": "cats and dogs", "type": "text"}], "type": "user"}"#,
+        ]
+        .join("\n")
+            + "\n";
+        n15x_assert_takes_every_rewrite("old serializer", legacy.as_bytes()).await;
+    });
+}
