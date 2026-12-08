@@ -3538,7 +3538,7 @@ impl NativeDiskLocks {
 /// length and timestamps it had when this process synced it. Any other file (one left by an earlier
 /// process, copied in, replaced or rewritten) takes the full verify-and-sync path again, and so
 /// does every file after the table is cleared.
-mod native_durable {
+pub(crate) mod native_durable {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
@@ -3609,14 +3609,21 @@ mod native_durable {
         table().remove(path);
     }
 
-    pub(super) fn forget_under(directory: &Path) {
+    /// Call before deleting a directory tree, so no entry outlives the files it describes.
+    pub(crate) fn forget_under(directory: &Path) {
         table().retain(|path, _| !path.starts_with(directory));
     }
 
     /// Raw table membership, without the identity check that `is_durable` adds.
     #[cfg(test)]
-    pub(super) fn remembered(path: &Path) -> bool {
+    pub(crate) fn remembered(path: &Path) -> bool {
         table().contains_key(path)
+    }
+
+    /// Records `path` as if this process had just synced it and its parent directory.
+    #[cfg(test)]
+    pub(crate) fn remember_for_test(path: &Path) {
+        remember(path, &std::fs::symlink_metadata(path).unwrap());
     }
 }
 

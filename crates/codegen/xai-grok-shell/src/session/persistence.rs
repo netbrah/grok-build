@@ -3726,6 +3726,7 @@ fn cleanup_session_dir(session_dir: &Path, ttl_days: u32) -> CleanupStats {
         }
     };
     if is_stale(last_activity, ttl_days) {
+        crate::session::storage::jsonl::native_durable::forget_under(session_dir);
         match std::fs::remove_dir_all(session_dir) {
             Ok(()) => {
                 stats.sessions_removed += 1;
