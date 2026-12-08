@@ -15594,6 +15594,82 @@ async fn n15_split_unknown_rewrite_outcome_fails_native_closed() {
     );
 }
 
+/// LATE, formal's addendum (HANDOFF-formal-kplc-reopen.md@79bafb8): once an unknown rewrite
+/// outcome failed native closed, nothing in-process clears it (later rewrites and settles leave
+/// it), and a reopen over the same disk clears it and takes the history that landed.
+#[tokio::test]
+async fn n15_split_unknown_rewrite_outcome_stays_closed_until_a_reopen() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (mut base, items, _) = kpb_completed();
+    base.compound_lineage = true;
+    base.authority_digest = Some(crate::persistence::native::digest(b"n15 authority"));
+    let disk = KpbDisk::with(&base);
+    *disk.history.lock().unwrap() = items.clone();
+    let mut actor = kpb_session(&items, &disk).await;
+    disk.hold_rewrite.store(true, SeqCst);
+    actor.replace_conversation(n15_compacted(), true);
+    actor.settle_native_rewrite().await;
+    disk.land_held_rewrites();
+    assert_eq!(actor.state.native.unavailable, Some(S3lUnavailable::Indeterminate), "setup");
+    disk.hold_rewrite.store(false, SeqCst);
+    actor.replace_conversation(n15_compacted(), true);
+    actor.settle_native_rewrite().await;
+    actor.settle_native_rewrite().await;
+    assert_eq!(
+        actor.state.native.unavailable,
+        Some(S3lUnavailable::Indeterminate),
+        "an in-process rewrite or settle cleared the fail-closed state"
+    );
+    let landed = disk.history.lock().unwrap().clone();
+    let jsonl = |items: &[ConversationItem]| crate::persistence::native::history_jsonl(items).unwrap();
+    assert_eq!(jsonl(&landed), jsonl(&n15_compacted()), "setup: the late rewrite landed");
+    let reopened = kpb_actor(landed.clone(), &disk).await;
+    assert_eq!(reopened.state.native.unavailable, None, "the reopen did not clear it");
+    assert_eq!(jsonl(&reopened.state.conversation), jsonl(&landed), "the reopen did not take the landed history");
+}
+
+/// Plain path, formal's addendum (HANDOFF-formal-kplc-reopen.md@79bafb8): a compaction on a
+/// session whose checkpoint is not a compound lineage rewrites items inside that checkpoint's
+/// boundary. After it commits and the session reopens, a Selected registration must not be
+/// refused by the stale checkpoint (the wedge across a reopen).
+#[tokio::test]
+#[ignore = "RED, open design question: a non-compound checkpoint has no authority digest, so it cannot take a Rewrite compound; routing it there defers every compaction"]
+async fn n15_split_non_compound_checkpoint_compaction_registers_after_a_reopen() {
+    use std::sync::atomic::Ordering::SeqCst;
+    use xai_grok_sampling_types::conversation::native_search_history::NativeProjectionOwner;
+    let (base, items, _) = kpb_completed();
+    assert!(!base.compound_lineage, "setup: a non-compound checkpoint");
+    let disk = KpbDisk::with(&base);
+    *disk.history.lock().unwrap() = items.clone();
+    disk.acked.store(true, SeqCst);
+    let mut actor = kpb_session(&items, &disk).await;
+    actor.replace_conversation(n15_compacted(), true);
+    actor.settle_native_rewrite().await;
+    let jsonl = |items: &[ConversationItem]| crate::persistence::native::history_jsonl(items).unwrap();
+    let on_disk = disk.history.lock().unwrap().clone();
+    assert_eq!(jsonl(&on_disk), jsonl(&n15_compacted()), "setup: the compaction committed");
+    assert_eq!(jsonl(&actor.state.conversation), jsonl(&on_disk), "setup: memory took it");
+    let config = kpb_messages_config();
+    let mut reopened = kpb_actor_with(on_disk, &disk, config.clone()).await;
+    let key = reopened.state.native.issuer.registration_key();
+    let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let guard = reopened
+        .register_native_history_owner(
+            key,
+            "mock".into(),
+            "owner-run".into(),
+            kpb_domain(&config),
+            NativeProjectionOwner::OwningPrimary,
+            active,
+        )
+        .await;
+    assert!(
+        guard.is_ok(),
+        "registration after the reopen was refused: {:?}",
+        guard.as_ref().err()
+    );
+}
+
 /// Plain path (no pending projection, no compound lineage): a compaction whose replace is lost
 /// must not leave memory ahead of disk. Memory installs only on the guarded replace's ack.
 #[tokio::test]
