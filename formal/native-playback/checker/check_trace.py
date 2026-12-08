@@ -11,7 +11,7 @@ Prints: PASS|FAIL <trace> MODE CUT gen/distinct/depth
 """
 import json, os, re, subprocess, sys, tempfile, shutil
 HERE = os.path.dirname(os.path.abspath(__file__)); SPEC = os.path.join(HERE, "..", "spec")
-JAR = os.environ.get("TLA2TOOLS", "/workspace/harness-lab/tools/tla2tools.jar")
+JAR = os.environ.get("TLA2TOOLS") or sys.exit("set TLA2TOOLS to tla2tools.jar")
 def lit(s):
     f = lambda k, d="any": '"%s"' % s.get(k, d)
     return "[op |-> %s, b |-> %s, sst |-> %s, out |-> %s, mode |-> %s, raw |-> %s, d2 |-> %s]" % (

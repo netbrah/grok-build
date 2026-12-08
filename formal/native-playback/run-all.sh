@@ -3,7 +3,7 @@
 # Needs java and tla2tools.jar (run with TLC2 2026.11.19 rev bc1b506) (TLA2TOOLS=/path/to/tla2tools.jar).
 set -u
 cd "$(dirname "$0")"
-JAR=${TLA2TOOLS:-/workspace/harness-lab/tools/tla2tools.jar}
+JAR=${TLA2TOOLS:?set TLA2TOOLS to tla2tools.jar}
 mkdir -p logs
 pat=${1:-*}
 for cfg in cfg/$pat.cfg cfg-reuse/$pat.cfg ${PENDING:+cfg-pending/$pat.cfg}; do
