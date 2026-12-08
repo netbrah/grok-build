@@ -700,18 +700,15 @@ fn selected_projection_refused_indeterminate_still_commits() {
             .any(|published| published.1),
         "the refused turn's projection was published before the next prompt: {observed:?}"
     );
-    // These pin the n15 defect, not intended behavior: the next prompt is refused StaleHistory,
-    // and its prompt reaches the chat file but not the in-memory conversation. The n15 fix flips
-    // these three asserts on purpose.
+    // The n15 fix (#48) flips what this test used to pin as the n15 defect: the next prompt was
+    // refused StaleHistory and reached the chat file but not memory. Now the pending projection
+    // reconciles, so the next prompt completes and reaches both memory and the chat file.
     assert_eq!(
         (observed.next_code.as_str(), observed.next_message.as_str()),
-        (
-            "native_history_compound_refused",
-            "native compound projection refused: StaleHistory"
-        ),
+        ("", ""),
         "{observed:?}"
     );
-    assert!(!observed.memory_has_next_prompt, "{observed:?}");
+    assert!(observed.memory_has_next_prompt, "{observed:?}");
     assert!(observed.chat_file_has_next_prompt, "{observed:?}");
 }
 
