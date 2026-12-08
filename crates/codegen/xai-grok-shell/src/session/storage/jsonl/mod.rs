@@ -2331,13 +2331,9 @@ impl StorageAdapter for JsonlStorageAdapter {
                         // A missing authority.json beside other native control files is a partial
                         // retire, not a session without native authority (as
                         // native_generation_sync treats it).
-                        let mut published = false;
-                        for name in ["authority.required", "current.json", "backup.json"] {
-                            if std::fs::symlink_metadata(native.join(name)).is_ok() {
-                                published = true;
-                            }
-                        }
-                        published
+                        ["authority.required", "current.json", "backup.json"]
+                            .into_iter()
+                            .any(|name| native_control_file_present(&native.join(name)))
                     }
                     Err(_) => true,
                 };
@@ -3774,6 +3770,15 @@ impl NativeDiskLocks {
         }
         Ok(Self { transaction, chat })
     }
+}
+
+/// Whether a native control file is there, failing closed: anything but NotFound (a permission
+/// or other I/O error included) counts as present, as `native_generation_sync` treats it.
+fn native_control_file_present(path: &Path) -> bool {
+    !matches!(
+        std::fs::symlink_metadata(path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound
+    )
 }
 
 fn native_io_error(
