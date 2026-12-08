@@ -524,7 +524,7 @@ impl SessionActor {
             Some(block) => format!("{}\n\n{block}", system_prompt.trim_end_matches('\n')),
             None => system_prompt,
         };
-        self.chat_state_handle.replace_system_head(&head).await;
+        self.chat_state_handle.replace_system_head_guarded(&head).await;
         tracing::info!(
             session_id = %self.session_info.id.0,
             memory_v2_enabled,
