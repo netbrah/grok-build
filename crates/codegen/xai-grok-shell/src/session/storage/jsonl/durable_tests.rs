@@ -2661,3 +2661,290 @@ async fn native_projection_serializes_ordinary_append_and_rewrite() {
         })
         .await;
 }
+
+/// Dependency files of a native tree, relative to `root`.
+fn native_dependency_files(root: &std::path::Path) -> std::collections::BTreeSet<std::path::PathBuf> {
+    let mut files = std::collections::BTreeSet::new();
+    for directory in ["native_history/blobs", "native_history/history"] {
+        let Ok(entries) = std::fs::read_dir(root.join(directory)) else {
+            continue;
+        };
+        for entry in entries {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                files.insert(std::path::Path::new(directory).join(entry.file_name()));
+            }
+        }
+    }
+    files
+}
+
+/// Files whose durability log shows both the file barrier and the parent directory barrier.
+fn native_logged_durable(
+    events: &[(String, std::path::PathBuf)],
+    root: &std::path::Path,
+) -> std::collections::BTreeSet<std::path::PathBuf> {
+    let relative = |event: &str| -> std::collections::BTreeSet<std::path::PathBuf> {
+        events
+            .iter()
+            .filter(|(logged, _)| logged == event)
+            .filter_map(|(_, path)| path.strip_prefix(root).ok().map(std::path::Path::to_path_buf))
+            .collect()
+    };
+    relative("file_synced")
+        .intersection(&relative("parent_synced"))
+        .cloned()
+        .collect()
+}
+
+/// Power loss after the last completed barrier: `target` gets a copy of `source` without the
+/// dependency files outside `survivors`, which a lost page cache could have dropped.
+fn native_power_loss_copy(
+    source: &std::path::Path,
+    target: &std::path::Path,
+    survivors: &std::collections::BTreeSet<std::path::PathBuf>,
+) -> usize {
+    native_crash_copy_tree(source, target);
+    let mut dropped = 0;
+    for file in native_dependency_files(target) {
+        if !survivors.contains(&file) {
+            std::fs::remove_file(target.join(&file)).unwrap();
+            dropped += 1;
+        }
+    }
+    dropped
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_projection_reused_dependencies_survive_power_loss_after_ack() {
+    use crate::session::acp_session::native_history_policy_tests::native_projection_disk_fixture;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut fixture = native_projection_disk_fixture().await;
+            let root = fixture.directory.path().to_path_buf();
+            // Treat the tree as reopened: nothing in it counts as synced by this process.
+            super::native_durable::forget_under(&root);
+            let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let log = events.clone();
+            let adapter = JsonlStorageAdapter::with_explicit_session_dir(root.clone())
+                .with_native_durability_log(move |event, path| {
+                    log.lock().unwrap().push((event.to_owned(), path.to_path_buf()));
+                });
+            let first = adapter
+                .persist_native_projection_and_ack(&fixture.info, fixture.write.clone())
+                .await
+                .unwrap();
+            let durable_after_first = native_logged_durable(&events.lock().unwrap(), &root);
+            let first_events = events.lock().unwrap().len();
+            let next = fixture.next_projection().await;
+            let shared = next
+                .checkpoint
+                .blobs
+                .keys()
+                .filter(|hash| fixture.write.checkpoint.blobs.contains_key(*hash))
+                .count();
+            assert!(shared > 0, "the successor retains dependencies of the first commit");
+            let second = adapter
+                .persist_native_projection_and_ack(&fixture.info, next.clone())
+                .await
+                .unwrap();
+            assert_eq!(second.generation(), first.generation() + 1);
+            let resynced: Vec<_> = events.lock().unwrap()[first_events..]
+                .iter()
+                .filter(|(event, path)| {
+                    event == "file_synced"
+                        && path
+                            .strip_prefix(&root)
+                            .is_ok_and(|relative| {
+                                // Only immutable dependency files are reusable; control files
+                                // (staging, backup, current) are rewritten on every commit.
+                                (relative.starts_with("native_history/blobs")
+                                    || relative.starts_with("native_history/history"))
+                                    && durable_after_first.contains(relative)
+                            })
+                })
+                .cloned()
+                .collect();
+            assert!(
+                resynced.is_empty(),
+                "a dependency this process already made durable is synced again: {resynced:?}"
+            );
+            let survivors = native_logged_durable(&events.lock().unwrap(), &root);
+            let crashed = tempfile::tempdir().unwrap();
+            let dropped = native_power_loss_copy(&root, crashed.path(), &survivors);
+            eprintln!("power loss dropped {dropped} unsynced dependency files; {} survive", survivors.len());
+            let reopened = JsonlStorageAdapter::with_explicit_session_dir(crashed.path().to_path_buf());
+            let native = reopened
+                .read_native_history(&fixture.info)
+                .await
+                .expect("every dependency of the acknowledged commit survives power loss")
+                .checkpoint
+                .unwrap();
+            assert_eq!(native.record.generation, second.generation());
+            let full = reopened.load_session(&fixture.info).await.unwrap();
+            native.matches_history(&full.chat_history).unwrap();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_projection_reuse_crash_child() {
+    use std::io::Write;
+    let Some(first) = std::env::var_os("S3_REUSE_FIRST") else {
+        return;
+    };
+    let second = std::env::var_os("S3_REUSE_SECOND").unwrap();
+    let target = std::env::var_os("S3_REUSE_TARGET").unwrap();
+    let phase = std::env::var("S3_REUSE_PHASE").unwrap();
+    let log_path = std::env::var_os("S3_REUSE_LOG").unwrap();
+    let (info, first) = native_crash_read_payload(std::path::Path::new(&first));
+    let (_, second) = native_crash_read_payload(std::path::Path::new(&second));
+    let log = std::sync::Mutex::new(
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_path)
+            .unwrap(),
+    );
+    let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hold = armed.clone();
+    let adapter = JsonlStorageAdapter::with_explicit_session_dir(target.into())
+        .with_native_durability_log(move |event, path| {
+            writeln!(log.lock().unwrap(), "{event}\t{}", path.display()).unwrap();
+        })
+        .with_native_projection_probe(move |actual| {
+            if hold.load(std::sync::atomic::Ordering::SeqCst) && actual == phase {
+                println!("S3-REUSE-PHASE");
+                std::io::stdout().flush().unwrap();
+                loop {
+                    std::thread::park();
+                }
+            }
+            Ok(())
+        });
+    let acknowledged = adapter
+        .persist_native_projection_and_ack(&info, first)
+        .await
+        .unwrap();
+    println!("S3-REUSE-ACK {}", acknowledged.generation());
+    std::io::stdout().flush().unwrap();
+    armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let result = adapter.persist_native_projection_and_ack(&info, second).await;
+    panic!("the selected phase of the reusing commit was not reached: {result:?}");
+}
+
+/// Kill a process in the middle of a commit that reuses dependencies it made durable in an
+/// earlier, acknowledged commit; then apply power loss to whatever it had not synced. The reopened
+/// tree must still hold the acknowledged generation (or the new one, if its authority landed).
+#[tokio::test(flavor = "current_thread")]
+async fn native_projection_kill_during_reusing_commit_keeps_acknowledged_dependencies() {
+    use crate::session::acp_session::native_history_policy_tests::native_projection_disk_fixture;
+    use tokio::io::AsyncBufReadExt;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut fixture = native_projection_disk_fixture().await;
+            let pristine = tempfile::tempdir().unwrap();
+            native_crash_copy_tree(fixture.directory.path(), pristine.path());
+            // The successor is built from the fixture's own tree after its first commit.
+            JsonlStorageAdapter::with_explicit_session_dir(fixture.directory.path().to_path_buf())
+                .persist_native_projection_and_ack(&fixture.info, fixture.write.clone())
+                .await
+                .unwrap();
+            let next = fixture.next_projection().await;
+            let payloads = tempfile::tempdir().unwrap();
+            let first_payload = payloads.path().join("first.json");
+            let second_payload = payloads.path().join("second.json");
+            native_crash_write_payload(&first_payload, &fixture.write, &fixture.info);
+            native_crash_write_payload(&second_payload, &next, &fixture.info);
+            for phase in [
+                "before_history_file_sync",
+                "dependency_durable_reuse",
+                "staging",
+                "authority_rename",
+                "head_parent_sync",
+                "acknowledgement",
+            ] {
+                let target = tempfile::tempdir().unwrap();
+                native_crash_copy_tree(pristine.path(), target.path());
+                let preexisting = native_dependency_files(target.path());
+                let log_path = payloads.path().join(format!("{phase}.log"));
+                let scope = xai_tty_utils::ProcessScope::new();
+                let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+                command
+                    .args([
+                        "--exact",
+                        "session::storage::jsonl::durable_tests::native_projection_reuse_crash_child",
+                        "--nocapture",
+                    ])
+                    .env("S3_REUSE_FIRST", &first_payload)
+                    .env("S3_REUSE_SECOND", &second_payload)
+                    .env("S3_REUSE_TARGET", target.path())
+                    .env("S3_REUSE_PHASE", phase)
+                    .env("S3_REUSE_LOG", &log_path)
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null())
+                    .kill_on_drop(true);
+                let (mut child, _owner) = scope.spawn(command).unwrap();
+                let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+                let mut acknowledged = None;
+                let reached = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                    while let Some(line) = lines.next_line().await.unwrap() {
+                        if let Some(generation) = line.strip_prefix("S3-REUSE-ACK ") {
+                            acknowledged = Some(generation.parse::<u64>().unwrap());
+                        }
+                        if line == "S3-REUSE-PHASE" {
+                            return true;
+                        }
+                    }
+                    false
+                })
+                .await;
+                scope.kill_all();
+                let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    reached.unwrap(),
+                    "the child must reach {phase} in the reusing commit"
+                );
+                assert!(!status.success());
+                let acknowledged = acknowledged.expect("the first commit was acknowledged");
+                let events: Vec<(String, std::path::PathBuf)> = std::fs::read_to_string(&log_path)
+                    .unwrap()
+                    .lines()
+                    .map(|line| {
+                        let (event, path) = line.split_once('\t').unwrap();
+                        (event.to_owned(), path.into())
+                    })
+                    .collect();
+                let mut survivors = native_logged_durable(&events, target.path());
+                survivors.extend(preexisting);
+                let crashed = tempfile::tempdir().unwrap();
+                let dropped = native_power_loss_copy(target.path(), crashed.path(), &survivors);
+                let reopened =
+                    JsonlStorageAdapter::with_explicit_session_dir(crashed.path().to_path_buf());
+                let native = reopened
+                    .read_native_history(&fixture.info)
+                    .await
+                    .unwrap_or_else(|error| {
+                        panic!("killed at {phase}, {dropped} unsynced files dropped: {error:?}")
+                    })
+                    .checkpoint
+                    .unwrap();
+                assert!(
+                    native.record.generation == acknowledged
+                        || native.record.generation == acknowledged + 1,
+                    "killed at {phase}: generation {} after acknowledging {acknowledged}",
+                    native.record.generation
+                );
+                let full = reopened.load_session(&fixture.info).await.unwrap();
+                native.matches_history(&full.chat_history).unwrap();
+                eprintln!(
+                    "S3_REUSE_KILL phase={phase} acknowledged={acknowledged} reopened={} dropped={dropped}",
+                    native.record.generation
+                );
+            }
+        })
+        .await;
+}
