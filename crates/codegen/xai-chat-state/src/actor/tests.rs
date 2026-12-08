@@ -16045,3 +16045,31 @@ async fn n15_split_plain_rewrite_installs_only_on_the_ack() {
     assert_eq!(jsonl(&actor.state.conversation), jsonl(&n15_compacted()), "the next compaction installs");
     assert_eq!(jsonl(&disk.history.lock().unwrap()), jsonl(&n15_compacted()), "and reaches disk");
 }
+
+/// kp-bud reseed cap (formal HANDOFF-formal-kpbud-compaction-discovery.md section B): the model
+/// reported `total_tokens` is 2 and a delta of 3 was added after it (a reconcile that grew
+/// memory, or a push), so the estimate is 5. A compaction that keeps the history at 5 must not
+/// reseed the estimate down to the model-reported 2: the gate would then pass a 5-token history
+/// against a window of 4. The cap is `total_tokens + estimated_tokens_since_model`.
+#[tokio::test]
+async fn kp_bud_compaction_reseed_cap_keeps_the_delta_since_the_model_response() {
+    let h = TestHarness::new();
+    h.handle
+        .push_user_message(ConversationItem::user("m".repeat(8)));
+    h.handle.record_token_usage(2);
+    h.handle
+        .push_user_message(ConversationItem::user("d".repeat(12)));
+    let before = h.handle.get_estimated_total_tokens().await;
+    assert_eq!(before, 5, "setup: model-reported 2 plus a delta of 3");
+    let history = h.handle.get_conversation().await;
+    let installed = h
+        .handle
+        .replace_conversation_for_compaction_acked(history)
+        .await;
+    assert!(installed, "setup: the compaction installed");
+    let after = h.handle.get_estimated_total_tokens().await;
+    assert!(
+        after >= 5,
+        "the compaction reseed capped the estimate at the model-reported total: {after} < 5"
+    );
+}
