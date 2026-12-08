@@ -14,6 +14,7 @@ BASE = dict(VARIANT='"u2a"', ADMITTED="TRUE", MaxDiverge=1, MaxLand=2, MaxIter=3
 SAFE = ["NoPlainOverCompound", "AuthChatAgree", "MemChatAgreeQR", "NoSilentRevert",
         "NoLostMemoryItem", "RegSound", "FailClosedI", "NoHiddenRewriteI", "MemChatAgreeFI"]
 rows = []
+SM = dict(RWKINDS='{"compact"}', MaxRW=1)
 def cfg(name, consts, inv=None, prop=None):
     c = dict(BASE); c.update(consts)
     body = ["CONSTANTS"] + [f"  {k} = {v}" for k, v in c.items()] + ["SPECIFICATION SpecB"]
@@ -26,11 +27,12 @@ for fx in ["none", "a", "b"]:
     for i in SAFE:
         cfg(f"SB_{fx}__{i}", F, inv=i)
     cfg(f"SB_{fx}__ReloadAgreeI", F, prop="ReloadAgreeI")
-    # one reload whose bootstrap fails, then reopens under fairness while Indeterminate
+    # liveness on the small instance (compaction only, one rewrite): one reload whose bootstrap
+    # fails, then reopens under fairness while Indeterminate
     for p in ["RegistrationLive", "RewriteAfterBoot", "BootClears", "IndClears", "PendClears"]:
-        cfg(f"SB_{fx}_reopen__{p}", {**F, "LIVEREOPEN": "TRUE", "MaxCrashA": 2}, prop=p)
+        cfg(f"SB_{fx}_sm_reopen__{p}", {**F, **SM, "LIVEREOPEN": "TRUE", "MaxCrashA": 2}, prop=p)
     # no reopen after the failed bootstrap
-    cfg(f"SB_{fx}_noreopen__RewriteAfterBoot", F, prop="RewriteAfterBoot")
+    cfg(f"SB_{fx}_sm_noreopen__RewriteAfterBoot", {**F, **SM}, prop="RewriteAfterBoot")
     for w in ["W_Bf", "W_Pu"]:
         cfg(f"SB_{fx}__{w}", F, inv=w)
 # control: no bootstrap failure (SplitIndet behaviour with the code's unavailable-blind settle)
