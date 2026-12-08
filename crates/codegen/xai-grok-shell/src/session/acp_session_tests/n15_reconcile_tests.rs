@@ -1,18 +1,15 @@
-// Reconciling a refused Selected projection on the next owner registration (n15).
+// Reconciling a refused Selected projection's pending record (n15).
 //
 // A Selected continuation refused `Indeterminate` keeps its staged projection pending in memory,
-// and the next owner registration re-sends it before reading the native history back
-// (xai-chat-state actor/mod.rs:1257, :1324-1365). These tests drive the two shortest paths where
-// that re-send goes wrong and assert the safe outcome, so each is RED until reconcile changes:
+// and the next owner registration reconciles it before reading native history back
+// (xai-chat-state actor/mod.rs `reconcile_native_projection`). The write can land after the
+// refusal, and later items reach memory and the chat file before the reconcile runs.
 //
-// - landed late: the refused write lands after the refusal and the next prompt is appended to
-//   the chat file. The re-send is acknowledged through the idempotent path, and the adopt at
-//   actor/mod.rs:1353 replaces memory with the staged after image, dropping the next prompt.
-// - never landed: the write never lands and the next prompt grows the chat file. The re-send
-//   fails StaleHistory, pending stays set, and every later Selected registration is refused
-//   `native_history_owner_refused` (turn.rs:3273) until the process restarts.
-//
-// They are ignored so the shell gate is not blocked while the reconcile design is open.
+// - The two `n15_trace_*` tests drive the shortest failing paths end to end through real turns:
+//   (a) the loss, landed late then the next prompt; (b) the wedge, never landed then the next
+//   prompt grows the chat file.
+// - `n15_c30`..`n15_c36` drive each reconcile case on a captured projection.
+// - The landed-then-compaction wedge is open and ignored.
 
 const N15_CALL_ID: &str = "toolu_n15_client_call";
 
@@ -153,6 +150,8 @@ struct N15Reconcile {
     published_before_next: usize,
     memory_has_next_prompt: bool,
     chat_file_has_next_prompt: bool,
+    memory_matches_chat_file: bool,
+    pending_after: bool,
 }
 
 /// Refuse a Selected continuation with a projection write that holds the storage lock past both
@@ -277,6 +276,16 @@ fn n15_refused_then_next(never_land: bool, third_turn: bool) -> N15Reconcile {
                     &session.actor.chat_state_handle.get_conversation().await,
                 )
                 .unwrap();
+                let memory_jsonl = xai_chat_state::persistence::native::history_jsonl(
+                    &session.actor.chat_state_handle.get_conversation().await,
+                )
+                .unwrap();
+                let pending_after = session
+                    .actor
+                    .chat_state_handle
+                    .native_projection_pending()
+                    .await
+                    .unwrap_or(true);
                 let (respond_to, flushed) = tokio::sync::oneshot::channel();
                 session
                     .persistence
@@ -291,6 +300,13 @@ fn n15_refused_then_next(never_land: bool, third_turn: bool) -> N15Reconcile {
                 .load_session(&session.actor.session_info)
                 .await
                 .map(|loaded| serde_json::to_string(&loaded.chat_history).unwrap())
+                .unwrap_or_default();
+                let chat_bytes = std::fs::read(
+                    session
+                        .directory
+                        .path()
+                        .join(crate::session::storage::CHAT_HISTORY_FILE),
+                )
                 .unwrap_or_default();
                 sender
                     .send(N15Reconcile {
@@ -307,6 +323,8 @@ fn n15_refused_then_next(never_land: bool, third_turn: bool) -> N15Reconcile {
                         published_before_next,
                         memory_has_next_prompt: memory.contains(N15_NEXT_PROMPT),
                         chat_file_has_next_prompt: disk.contains(N15_NEXT_PROMPT),
+                        memory_matches_chat_file: memory_jsonl == chat_bytes,
+                        pending_after,
                     })
                     .unwrap();
                 drop(session);
@@ -317,11 +335,6 @@ fn n15_refused_then_next(never_land: bool, third_turn: bool) -> N15Reconcile {
     eprintln!("N15_RECONCILE never_land={never_land} {observed:?}");
     observed
 }
-
-/// Documents current behavior; it is not a ruling on intent. A Selected continuation whose
-/// projection write outlives both acknowledgement waits is refused `Indeterminate`, yet the
-/// refused turn's projection (its client result included) still commits: the actor's second
-/// attempt stays queued in the persistence actor and lands once the held first attempt fails,
 
 fn n15_native_history_dir(root: &std::path::Path) -> std::path::PathBuf {
     fn find(directory: &std::path::Path) -> Option<std::path::PathBuf> {
@@ -344,11 +357,19 @@ fn n15_native_history_dir(root: &std::path::Path) -> std::path::PathBuf {
     find(root).unwrap_or_else(|| root.join("native_history"))
 }
 
-/// Landed late: after reconcile, memory still holds the next prompt the chat file holds.
+// ---- Selected traces (formal's shortest counterexamples) ----
+
+/// Trace (a), the loss: the refused projection lands late, the next prompt is appended, and the
+/// next Selected registration reconciles. Memory keeps the prompt and equals the chat file, and
+/// the turn proceeds. Also kills M-c31 (drop pending at the Indeterminate refusal): without the
+/// pending record, memory stays the staged `before` while the chat file holds the after image.
 #[test]
-#[ignore = "n15: pending formal"]
-fn n15_landed_late_reconcile_keeps_the_next_prompt_in_memory() {
+fn n15_trace_a_landed_late_then_next_prompt_keeps_memory_and_chat_file_equal() {
     let observed = n15_refused_then_next(false, false);
+    assert_eq!(
+        observed.refused_code, "native_history_compound_refused",
+        "setup: the continuation was refused: {observed:?}"
+    );
     assert!(
         observed.published[..observed.published_before_next]
             .iter()
@@ -363,14 +384,23 @@ fn n15_landed_late_reconcile_keeps_the_next_prompt_in_memory() {
         observed.memory_has_next_prompt,
         "reconcile dropped the next prompt from memory: {observed:?}"
     );
+    assert!(
+        observed.memory_matches_chat_file,
+        "memory and the chat file disagree after reconcile: {observed:?}"
+    );
+    assert_eq!(observed.next_code, "", "the next turn was refused: {observed:?}");
+    assert!(!observed.pending_after, "the projection is still pending: {observed:?}");
 }
 
-/// Never landed: once the next prompt grew the chat file, later Selected registrations are not
-/// refused by the stale pending projection.
+/// Trace (b), the wedge: the refused projection never lands and the next prompt grows the chat
+/// file. Neither the next registration nor a later one is refused by the stale pending record.
 #[test]
-#[ignore = "n15: pending formal"]
-fn n15_never_landed_grown_chat_file_does_not_wedge_selected_registration() {
+fn n15_trace_b_never_landed_grown_chat_file_does_not_wedge_selected_registration() {
     let observed = n15_refused_then_next(true, true);
+    assert_eq!(
+        observed.refused_code, "native_history_compound_refused",
+        "setup: the continuation was refused: {observed:?}"
+    );
     assert!(
         !observed.published[..observed.published_before_next]
             .iter()
@@ -390,4 +420,406 @@ fn n15_never_landed_grown_chat_file_does_not_wedge_selected_registration() {
         Some("native_history_owner_refused"),
         "a later registration was still refused: {observed:?}"
     );
+    assert!(
+        observed.memory_has_next_prompt && observed.memory_matches_chat_file,
+        "memory lost the next prompt or disagrees with the chat file: {observed:?}"
+    );
+    assert!(!observed.pending_after, "the projection is still pending: {observed:?}");
+}
+
+// ---- reconcile cases c30-c36 on a captured projection ----
+//
+// `native_projection_disk_fixture` refuses a Selected projection before it reaches disk, so the
+// actor holds it pending and memory is its staged `before`. "Landed late" sends the same staged
+// write to the real persistence worker afterwards; "never landed" leaves it unsent.
+
+const N15_PROMPT: &str = "n15 next prompt after the refused projection";
+
+fn n15_jsonl(items: &[ConversationItem]) -> Vec<u8> {
+    xai_chat_state::persistence::native::history_jsonl(items).unwrap()
+}
+
+fn n15_chat_file(fixture: &NativeProjectionDiskFixture) -> std::path::PathBuf {
+    fixture
+        .directory
+        .path()
+        .join(crate::session::storage::CHAT_HISTORY_FILE)
+}
+
+fn n15_chat_bytes(fixture: &NativeProjectionDiskFixture) -> Vec<u8> {
+    std::fs::read(n15_chat_file(fixture)).unwrap_or_default()
+}
+
+async fn n15_memory(fixture: &NativeProjectionDiskFixture) -> Vec<ConversationItem> {
+    fixture.session.actor.chat_state_handle.get_conversation().await
+}
+
+async fn n15_pending(fixture: &NativeProjectionDiskFixture) -> bool {
+    fixture
+        .session
+        .actor
+        .chat_state_handle
+        .native_projection_pending()
+        .await
+        .expect("chat-state actor is alive")
+}
+
+fn n15_before_items(fixture: &NativeProjectionDiskFixture) -> usize {
+    fixture.write.commit.before.boundary.items as usize
+}
+
+fn n15_after_items(fixture: &NativeProjectionDiskFixture) -> Vec<ConversationItem> {
+    xai_chat_state::persistence::native::strict_history_jsonl(&fixture.write.image_bytes).unwrap()
+}
+
+/// The fixture after the refusal: the projection is pending and memory is its staged `before`.
+async fn n15_refused_fixture() -> (NativeProjectionDiskFixture, Vec<ConversationItem>) {
+    let fixture = native_projection_disk_fixture().await;
+    assert!(n15_pending(&fixture).await, "setup: the refused projection is pending");
+    let before = n15_memory(&fixture).await;
+    assert_eq!(
+        xai_chat_state::persistence::native::history_boundary(&before).unwrap(),
+        fixture.write.commit.before.boundary,
+        "setup: memory is the staged before"
+    );
+    assert_eq!(
+        n15_chat_bytes(&fixture),
+        n15_jsonl(&before),
+        "setup: the chat file is the staged before"
+    );
+    assert_ne!(
+        fixture.write.image_bytes.as_ref(),
+        n15_jsonl(&before).as_slice(),
+        "setup: the projection changes history"
+    );
+    (fixture, before)
+}
+
+/// Land the refused projection late, through the real persistence worker.
+async fn n15_land_late(fixture: &NativeProjectionDiskFixture) {
+    fixture
+        .fifo_projection_ack(fixture.write.clone())
+        .await
+        .expect("the refused projection lands late");
+    assert_eq!(
+        n15_chat_bytes(fixture),
+        fixture.write.image_bytes.to_vec(),
+        "setup: the late landing materialized the after image"
+    );
+}
+
+/// Append `items` through the actor (memory and chat file) and flush them to disk.
+async fn n15_append(fixture: &NativeProjectionDiskFixture, items: Vec<ConversationItem>) {
+    for item in items {
+        fixture
+            .session
+            .actor
+            .chat_state_handle
+            .push_user_messages_batch_and_ack(vec![item])
+            .await
+            .unwrap();
+    }
+    fixture.fifo_flush().await;
+}
+
+/// Replace the conversation the way compaction does and wait until the rewrite reached the
+/// persistence worker.
+async fn n15_compact(fixture: &NativeProjectionDiskFixture, items: Vec<ConversationItem>) {
+    fixture
+        .session
+        .actor
+        .chat_state_handle
+        .replace_conversation_for_compaction(items);
+    let _ = n15_memory(fixture).await;
+    fixture.fifo_flush().await;
+}
+
+fn n15_domain(fixture: &NativeProjectionDiskFixture) -> xai_grok_sampling_types::conversation::native_search_history::NativeReplayDomain {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    NativeReplayDomain {
+        backend: xai_grok_sampling_types::ApiBackend::Messages,
+        dialect: NativeReplayDialect::Messages,
+        model: "u5a".into(),
+        row: "u5a".into(),
+        provider: "offline".into(),
+        deployment: "loopback".into(),
+        deployment_revision: "1".into(),
+        endpoint: format!("{}/messages", fixture.server.url()),
+        principal: "nonsecret-fixture".into(),
+    }
+}
+
+/// One Selected owner registration (it reconciles first, `actor/mod.rs:1257`).
+async fn n15_register(
+    fixture: &NativeProjectionDiskFixture,
+    request: &str,
+) -> Result<(), xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable> {
+    let actor = &fixture.session.actor;
+    actor
+        .session_turn_active
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let owner = actor
+        .chat_state_handle
+        .register_native_history_owner(
+            actor.session_id_string(),
+            request.into(),
+            n15_domain(fixture),
+            xai_grok_sampling_types::conversation::native_search_history::NativeProjectionOwner::OwningPrimary,
+            actor.session_turn_active.clone(),
+        )
+        .await;
+    owner.map(drop)
+}
+
+fn n15_local<F: std::future::Future<Output = ()>>(test: F) {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(tokio::task::LocalSet::new().run_until(test));
+}
+
+/// c30: never landed, the next prompt is persisted, and the next Selected registration clears
+/// the pending projection without adopting it and proceeds. Kills M-c30.
+#[test]
+fn n15_c30_never_landed_next_registration_clears_pending_and_proceeds() {
+    n15_local(async {
+        let (fixture, before) = n15_refused_fixture().await;
+        let prompt = ConversationItem::user(N15_PROMPT);
+        n15_append(&fixture, vec![prompt.clone()]).await;
+        let mut expected = before.clone();
+        expected.push(prompt);
+        assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&expected), "setup: the prompt grew the chat file");
+        let registered = n15_register(&fixture, "n15-c30").await;
+        assert_eq!(registered, Ok(()), "the next Selected registration was refused");
+        assert!(!n15_pending(&fixture).await, "the superseded projection is still pending");
+        let memory = n15_memory(&fixture).await;
+        assert_eq!(n15_jsonl(&memory), n15_jsonl(&expected), "memory is not before ++ prompt");
+        assert_eq!(n15_jsonl(&memory), n15_chat_bytes(&fixture), "memory and the chat file disagree");
+    });
+}
+
+/// c31: landed late with nothing after it. Reconcile adopts the after image once.
+#[test]
+fn n15_c31_landed_late_alone_adopts_the_after_image() {
+    n15_local(async {
+        let (fixture, _) = n15_refused_fixture().await;
+        n15_land_late(&fixture).await;
+        let reconciled = fixture
+            .session
+            .actor
+            .chat_state_handle
+            .reconcile_native_history_projection()
+            .await;
+        assert_eq!(reconciled, Ok(()));
+        assert!(!n15_pending(&fixture).await, "the landed projection is still pending");
+        let memory = n15_memory(&fixture).await;
+        assert_eq!(n15_jsonl(&memory), fixture.write.image_bytes.to_vec(), "memory is not the after image");
+        assert_eq!(n15_jsonl(&memory), n15_chat_bytes(&fixture), "memory and the chat file disagree");
+    });
+}
+
+/// c32: landed late, then the chat file diverges from after ++ memory's later items. Reconcile
+/// refuses, keeps the projection pending, and changes neither memory nor the chat file. Leg 1
+/// rewrites the later item on disk with the same item count (kills M-c33, a count-only suffix
+/// check); leg 2 adds an item memory lacks.
+#[test]
+fn n15_c32_landed_late_divergent_chat_file_refuses_and_keeps_pending() {
+    n15_local(async {
+        for leg in ["rewritten suffix item", "extra disk item"] {
+            let (fixture, before) = n15_refused_fixture().await;
+            n15_land_late(&fixture).await;
+            let prompt = ConversationItem::user(N15_PROMPT);
+            n15_append(&fixture, vec![prompt.clone()]).await;
+            let mut disk = fixture.write.image_bytes.to_vec();
+            match leg {
+                "rewritten suffix item" => {
+                    disk.extend(n15_jsonl(&[ConversationItem::user("n15 rewritten on disk")]))
+                }
+                _ => {
+                    disk.extend(n15_jsonl(&[prompt.clone()]));
+                    disk.extend(n15_jsonl(&[ConversationItem::user("n15 only on disk")]));
+                }
+            }
+            std::fs::write(n15_chat_file(&fixture), &disk).unwrap();
+            let reconciled = fixture
+                .session
+                .actor
+                .chat_state_handle
+                .reconcile_native_history_projection()
+                .await;
+            assert!(reconciled.is_err(), "{leg}: a divergent chat file was reconciled");
+            assert!(n15_pending(&fixture).await, "{leg}: the projection was dropped");
+            let mut expected = before.clone();
+            expected.push(prompt);
+            assert_eq!(
+                n15_jsonl(&n15_memory(&fixture).await),
+                n15_jsonl(&expected),
+                "{leg}: memory changed"
+            );
+            assert_eq!(n15_chat_bytes(&fixture), disk, "{leg}: the chat file was rewritten");
+        }
+    });
+}
+
+/// c33: landed late, then the next prompt is persisted. Reconcile adopts after ++ prompt; memory
+/// ends with the prompt and equals the chat file. Kills M-c30.
+#[test]
+fn n15_c33_landed_late_then_next_prompt_rebases_onto_the_prompt() {
+    n15_local(async {
+        let (fixture, _) = n15_refused_fixture().await;
+        n15_land_late(&fixture).await;
+        let prompt = ConversationItem::user(N15_PROMPT);
+        n15_append(&fixture, vec![prompt.clone()]).await;
+        let mut expected = n15_after_items(&fixture);
+        expected.push(prompt);
+        assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&expected), "setup: the chat file is after ++ prompt");
+        let reconciled = fixture
+            .session
+            .actor
+            .chat_state_handle
+            .reconcile_native_history_projection()
+            .await;
+        assert_eq!(reconciled, Ok(()));
+        assert!(!n15_pending(&fixture).await, "the landed projection is still pending");
+        let memory = n15_memory(&fixture).await;
+        assert_eq!(n15_jsonl(&memory), n15_jsonl(&expected), "memory is not after ++ prompt");
+        assert_eq!(n15_jsonl(&memory), n15_chat_bytes(&fixture), "memory and the chat file disagree");
+        assert_eq!(n15_register(&fixture, "n15-c33").await, Ok(()), "the next registration was refused");
+    });
+}
+
+/// c34: landed late, then the prompt, an interjection and a monitor reminder. All three survive
+/// in order after the after image.
+#[test]
+fn n15_c34_landed_late_then_prompt_interjection_and_reminder_survive_in_order() {
+    n15_local(async {
+        let (fixture, _) = n15_refused_fixture().await;
+        n15_land_late(&fixture).await;
+        let later = vec![
+            ConversationItem::user(N15_PROMPT),
+            ConversationItem::user("n15 interjection drained at the safe point"),
+            ConversationItem::system_reminder(xai_grok_tools::reminders::wrap_reminder(
+                "n15 monitor event",
+            )),
+        ];
+        n15_append(&fixture, later.clone()).await;
+        let mut expected = n15_after_items(&fixture);
+        expected.extend(later);
+        assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&expected), "setup: the chat file is after ++ later");
+        let reconciled = fixture
+            .session
+            .actor
+            .chat_state_handle
+            .reconcile_native_history_projection()
+            .await;
+        assert_eq!(reconciled, Ok(()));
+        assert!(!n15_pending(&fixture).await, "the landed projection is still pending");
+        let memory = n15_memory(&fixture).await;
+        assert_eq!(n15_jsonl(&memory), n15_jsonl(&expected), "memory is not after ++ later, in order");
+        assert_eq!(n15_jsonl(&memory), n15_chat_bytes(&fixture), "memory and the chat file disagree");
+    });
+}
+
+/// c35: landed late, then compaction replaced history. No adopt, the projection stays pending,
+/// memory keeps the compacted history (the remaining gap). Leg 1 compacts memory and the chat
+/// file. Leg 2 loses the compaction's disk write and compacts to `before.items` summary items
+/// plus the prompt, so the chat file is still after ++ prompt and only the memory-prefix guard
+/// refuses (kills M-c32).
+#[test]
+fn n15_c35_landed_late_then_compaction_does_not_adopt() {
+    n15_local(async {
+        for lost_write in [false, true] {
+            let (fixture, _) = n15_refused_fixture().await;
+            n15_land_late(&fixture).await;
+            let prompt = ConversationItem::user(N15_PROMPT);
+            n15_append(&fixture, vec![prompt.clone()]).await;
+            let mut compacted: Vec<ConversationItem> = if lost_write {
+                (0..n15_before_items(&fixture))
+                    .map(|index| ConversationItem::user(format!("n15 compacted summary {index}")))
+                    .collect()
+            } else {
+                vec![ConversationItem::user("n15 compacted summary")]
+            };
+            compacted.push(prompt.clone());
+            fixture
+                .session
+                .drop_chat_replace
+                .store(lost_write, std::sync::atomic::Ordering::SeqCst);
+            n15_compact(&fixture, compacted.clone()).await;
+            let mut after_prompt = n15_after_items(&fixture);
+            after_prompt.push(prompt.clone());
+            let disk = n15_chat_bytes(&fixture);
+            if lost_write {
+                assert_eq!(disk, n15_jsonl(&after_prompt), "setup: the compaction write was lost");
+            } else {
+                assert_eq!(disk, n15_jsonl(&compacted), "setup: compaction rewrote the chat file");
+            }
+            let reconciled = fixture
+                .session
+                .actor
+                .chat_state_handle
+                .reconcile_native_history_projection()
+                .await;
+            assert!(reconciled.is_err(), "lost_write={lost_write}: adopted over compaction");
+            assert!(n15_pending(&fixture).await, "lost_write={lost_write}: the projection was dropped");
+            assert_eq!(
+                n15_jsonl(&n15_memory(&fixture).await),
+                n15_jsonl(&compacted),
+                "lost_write={lost_write}: memory lost the compaction"
+            );
+            assert_eq!(n15_chat_bytes(&fixture), disk, "lost_write={lost_write}: the chat file was rewritten");
+        }
+    });
+}
+
+/// c36: never landed, the next prompt is persisted. Reconcile clears the pending projection and
+/// keeps the prompt; nothing is adopted. Kills M-c30.
+#[test]
+fn n15_c36_never_landed_reconcile_clears_pending_and_keeps_the_prompt() {
+    n15_local(async {
+        let (fixture, before) = n15_refused_fixture().await;
+        let prompt = ConversationItem::user(N15_PROMPT);
+        n15_append(&fixture, vec![prompt.clone()]).await;
+        let reconciled = fixture
+            .session
+            .actor
+            .chat_state_handle
+            .reconcile_native_history_projection()
+            .await;
+        assert_eq!(reconciled, Ok(()));
+        assert!(!n15_pending(&fixture).await, "the superseded projection is still pending");
+        let mut expected = before;
+        expected.push(prompt);
+        let memory = n15_memory(&fixture).await;
+        assert_eq!(n15_jsonl(&memory), n15_jsonl(&expected), "memory is not before ++ prompt");
+        assert_eq!(n15_jsonl(&memory), n15_chat_bytes(&fixture), "memory and the chat file disagree");
+        assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&expected), "the chat file was rewritten");
+    });
+}
+
+/// Open (n15-compaction, not fixed): landed late, then compaction. Selected registration should
+/// not stay refused until restart; today the pending projection is kept and every registration
+/// refuses. RED until formal settles the design.
+#[test]
+#[ignore = "n15-compaction: pending formal"]
+fn n15_compaction_after_late_landing_does_not_wedge_selected_registration() {
+    n15_local(async {
+        let (fixture, _) = n15_refused_fixture().await;
+        n15_land_late(&fixture).await;
+        let prompt = ConversationItem::user(N15_PROMPT);
+        n15_append(&fixture, vec![prompt.clone()]).await;
+        let compacted = vec![ConversationItem::user("n15 compacted summary"), prompt];
+        n15_compact(&fixture, compacted.clone()).await;
+        assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&compacted), "setup: compaction rewrote the chat file");
+        for attempt in ["n15-compaction-1", "n15-compaction-2"] {
+            assert_eq!(n15_register(&fixture, attempt).await, Ok(()), "{attempt}: registration refused");
+        }
+        assert!(!n15_pending(&fixture).await, "the projection is still pending");
+        assert_eq!(
+            n15_jsonl(&n15_memory(&fixture).await),
+            n15_jsonl(&compacted),
+            "memory lost the compaction"
+        );
+    });
 }

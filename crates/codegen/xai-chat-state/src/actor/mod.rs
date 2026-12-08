@@ -348,6 +348,9 @@ impl ChatStateActor {
                 let result = self.reconcile_native_projection().await;
                 let _ = reply.send(result);
             }
+            ChatStateCommand::NativeProjectionPending { reply } => {
+                let _ = reply.send(self.state.native.pending_projection.is_some());
+            }
             ChatStateCommand::RegisterNativeHistoryOwner {
                 key,
                 lineage,
