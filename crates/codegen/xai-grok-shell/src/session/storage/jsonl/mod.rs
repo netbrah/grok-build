@@ -2308,21 +2308,9 @@ impl StorageAdapter for JsonlStorageAdapter {
             let Some(write) = rewrite.write else {
                 let _locks = HistoryIoLocks::acquire(&chat, "rewrite", Some(deadline))
                     .map_err(native_io_error)?;
-                // The guarded replace of the plain path: refused under a compound authority
-                // (memory would know its lineage) or a chat file that is not `before`. Native
-                // files of a non-compound lineage are left as the ordinary replace leaves them.
-                let compound = match crate::session::workflow::store::read_bounded_nofollow(
-                    &native.join("authority.json"),
-                    NATIVE_CONTROL_BYTES,
-                ) {
-                    Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
-                        .map_or(true, |header| header.get("record_kind").is_some()),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-                    Err(_) => true,
-                };
-                if compound || std::fs::symlink_metadata(native.join("authority.required")).is_ok() {
-                    return Err(NativeUnavailable::StaleHistory);
-                }
+                // The guarded replace of the plain path (memory holds no compound lineage): the
+                // ordinary replace, refused when the chat file is not `before`. Native files are
+                // left as the ordinary replace leaves them.
                 read_before()?;
                 super::write_bytes_atomic(&chat, &rewrite.image_bytes).map_err(native_io_error)?;
                 let cwd_switch_bookkeeping_generation = image
