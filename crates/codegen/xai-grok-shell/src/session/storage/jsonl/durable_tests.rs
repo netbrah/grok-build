@@ -2851,3 +2851,58 @@ async fn native_marker_alone_refuses_the_guarded_legacy_replace() {
         "a lone materialized.json let the legacy replace overwrite the chat file"
     );
 }
+
+// ---- kp-wedge (c): a resumed legacy file that load normalizes ----
+// Formal's ruling (SpawnInstall.tla, lab@d72dc75): the spawn install is replace_conversation_guarded(R)
+// only, and the guarded plain replace compares the chat bytes with memory's encoding of `before`.
+// Load upgrades legacy inline `reasoning` in memory to a sibling item and does not rewrite disk
+// (read_chat_history_sync), so the file is not memory's encoding of the loaded history.
+
+const NATIVE_WEDGE_LEGACY_LINES: [&str; 3] = [
+    r#"{"type":"system","content":"You are helpful."}"#,
+    r#"{"type":"user","content":[{"type":"text","text":"cats and dogs"}]}"#,
+    r#"{"type":"assistant","content":"results...","reasoning":{"text":"the results are about cats","encrypted":"enc-blob","id":"rs_legacy"},"model_id":"grok-build"}"#,
+];
+
+async fn native_wedge_legacy_file(
+    dir: &tempfile::TempDir,
+) -> (JsonlStorageAdapter, Info, std::path::PathBuf, Vec<u8>, Vec<ConversationItem>) {
+    let info = info();
+    let adapter = JsonlStorageAdapter::with_explicit_session_dir(dir.path().to_path_buf());
+    adapter.init_session(&info, default_model_id()).await.unwrap();
+    let chat = adapter.session_dir(&info).join("chat_history.jsonl");
+    let legacy = (NATIVE_WEDGE_LEGACY_LINES.join("\n") + "\n").into_bytes();
+    std::fs::write(&chat, &legacy).unwrap();
+    let loaded = adapter.read_chat_history_sync(chat.clone(), crate::session::persistence::CHAT_FORMAT_VERSION).unwrap();
+    (adapter, info, chat, legacy, loaded)
+}
+
+/// The premise: load normalizes the legacy file, so memory's encoding of what it loaded differs
+/// from the bytes on disk.
+#[tokio::test(flavor = "current_thread")]
+async fn native_wedge_load_normalizes_a_resumed_legacy_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_adapter, _info, _chat, legacy, loaded) = native_wedge_legacy_file(&dir).await;
+    let encoded = xai_chat_state::persistence::native::history_jsonl(&loaded).unwrap();
+    assert_eq!(loaded.len(), 4, "setup: system + user + reconstructed reasoning + assistant");
+    assert_ne!(encoded, legacy, "load did not normalize the legacy file");
+}
+
+/// The guarded plain replace of R over that file: `before` is the loaded (normalized) history,
+/// the file holds the legacy bytes, so the replace is refused and nothing changes. R can never
+/// land through this path on such a file (resumed-session compaction has the same `before` check).
+#[tokio::test(flavor = "current_thread")]
+async fn native_wedge_guarded_plain_replace_refuses_a_resumed_legacy_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (adapter, info, chat, legacy, loaded) = native_wedge_legacy_file(&dir).await;
+    let mut reconciled = loaded.clone();
+    reconciled.push(ConversationItem::user("spawn reconciled prefix"));
+    let rewrite = xai_chat_state::persistence::native::NativeHistoryRewrite::new(&loaded, &reconciled, None).unwrap();
+    let result = adapter.persist_native_rewrite_and_ack(&info, rewrite).await;
+    assert_eq!(
+        result,
+        Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::StaleHistory),
+        "the guarded plain replace did not refuse the normalized legacy file: {result:?}"
+    );
+    assert_eq!(std::fs::read(&chat).unwrap(), legacy, "the chat file changed");
+}

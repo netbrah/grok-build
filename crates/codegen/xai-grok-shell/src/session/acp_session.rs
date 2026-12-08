@@ -1451,11 +1451,7 @@ const SYSTEM_PROMPT_FILENAME: &str = "system_prompt.txt";
 /// Synchronously and atomically rewrite `{session_dir}/chat_history.jsonl`.
 /// `chat_state_handle.replace_conversation` persists the same content, but only after two async actor hops.
 /// Whichever atomic `rename` lands last wins and the content is identical, so the two writers can never produce a torn file.
-/// Returns whether the snapshot reached its persistence FIFO.
-fn persist_chat_history_jsonl_sync(
-    session_info: &SessionInfo,
-    conversation: &[ConversationItem],
-) -> bool {
+fn persist_chat_history_jsonl_sync(session_info: &SessionInfo, conversation: &[ConversationItem]) {
     if let Err(error) = crate::session::persistence::enqueue_guarded_legacy_replace(
         session_info,
         conversation.to_vec(),
@@ -1464,9 +1460,7 @@ fn persist_chat_history_jsonl_sync(
             ?error,
             "legacy snapshot could not reach its persistence FIFO"
         );
-        return false;
     }
-    true
 }
 /// Persist the exact rendered system prompt to `{session_dir}/system_prompt.txt`.
 /// Should match the first System entry in `chat_history.jsonl` modulo trailing newlines (`canonical_system_prompt_eq`).
