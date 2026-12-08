@@ -3279,6 +3279,175 @@ async fn native_durable_flag_needs_the_same_file_not_the_same_path() {
         .await;
 }
 
+/// A durable file of a throwaway session, marked as synced by this process.
+#[cfg(unix)]
+fn native_remembered_blob(session: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let blob = session.join("native_history/blobs").join(format!("{name}.json"));
+    std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+    std::fs::write(&blob, b"{}").unwrap();
+    super::native_durable::remember_for_test(&blob);
+    assert!(super::native_durable::remembered(&blob));
+    blob
+}
+
+/// Rule 2: opening a session, new or woken in the same process, forgets every durable flag under
+/// it, because another writer may have changed its files while it was closed. Other sessions keep
+/// theirs.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn native_durable_flags_are_dropped_when_the_session_is_opened() {
+    use crate::session::persistence::{ExplicitSessionOpen, new_with_explicit_dir};
+    let home = tempfile::TempDir::new().unwrap();
+    let _env = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
+    let session = home.path().join("opened-session");
+    let other = native_remembered_blob(&home.path().join("other-session"), "other");
+    let info = Info {
+        id: acp::SessionId::new("durable-open"),
+        cwd: home.path().to_string_lossy().into_owned(),
+    };
+    let open = |mode: ExplicitSessionOpen| {
+        new_with_explicit_dir(
+            &info,
+            session.clone(),
+            default_model_id(),
+            crate::sampling::Client::new(xai_grok_sampler::SamplerConfig::default()).unwrap(),
+            "test-model".to_owned(),
+            mode,
+        )
+    };
+    let before_new = native_remembered_blob(&session, "before-new");
+    drop(
+        open(ExplicitSessionOpen::New {
+            identity: None,
+            next_trace_turn: None,
+        })
+        .await
+        .unwrap(),
+    );
+    assert!(
+        !super::native_durable::remembered(&before_new),
+        "a new session open trusted a file it did not sync"
+    );
+    let before_wake = native_remembered_blob(&session, "before-wake");
+    drop(open(ExplicitSessionOpen::Wake).await.unwrap());
+    assert!(
+        !super::native_durable::remembered(&before_wake),
+        "an in-process reopen trusted a file synced before it"
+    );
+    assert!(
+        super::native_durable::remembered(&other),
+        "opening one session forgets only that session's files"
+    );
+}
+
+/// Rule 2: deleting a session through the adapter forgets the durable flags under it.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn native_durable_flags_are_dropped_when_the_session_is_deleted() {
+    let home = tempfile::TempDir::new().unwrap();
+    let session = home.path().join("deleted-session");
+    let blob = native_remembered_blob(&session, "deleted");
+    let info = Info {
+        id: acp::SessionId::new("durable-delete"),
+        cwd: home.path().to_string_lossy().into_owned(),
+    };
+    JsonlStorageAdapter::with_explicit_session_dir(session.clone())
+        .delete_session(&info)
+        .await
+        .unwrap();
+    assert!(!session.exists());
+    assert!(
+        !super::native_durable::remembered(&blob),
+        "a deleted session keeps no durable flag"
+    );
+}
+
+/// Child half of [`native_durable_flags_do_not_survive_the_process`]: commit the payload on the
+/// tree and report how many dependencies were reused and synced. Does nothing unless spawned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_durable_fresh_process_child() {
+    let Some(payload) = std::env::var_os("S3_FRESH_PAYLOAD") else {
+        return;
+    };
+    let tree = std::path::PathBuf::from(std::env::var_os("S3_FRESH_TREE").unwrap());
+    let (info, write) = native_crash_read_payload(std::path::Path::new(&payload));
+    let trace = NativeRuleTrace::default();
+    native_rule_adapter(&tree, trace.clone(), None)
+        .persist_native_projection_and_ack(&info, write)
+        .await
+        .unwrap();
+    let trace = trace.lock().unwrap();
+    let count = |phase: &str| trace.iter().filter(|(name, _)| *name == phase).count();
+    println!(
+        "S3-FRESH reuses={} synced={}",
+        count("dependency_durable_reuse"),
+        count("file_synced")
+    );
+}
+
+/// Rule 2: the flags live in process memory only, so a process that starts after a crash (or any
+/// exit) trusts nothing. The parent makes a tree's dependencies durable and would reuse them
+/// itself; a fresh process committing the same payload on the same tree must sync them again.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn native_durable_flags_do_not_survive_the_process() {
+    use crate::session::acp_session::native_history_policy_tests::native_projection_disk_fixture;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let fixture = native_projection_disk_fixture().await;
+            let tree = native_rule_tree(fixture.directory.path());
+            for _ in 0..2 {
+                native_rule_adapter(tree.path(), NativeRuleTrace::default(), None)
+                    .persist_native_projection_and_ack(&fixture.info, fixture.write.clone())
+                    .await
+                    .unwrap();
+            }
+            let control = NativeRuleTrace::default();
+            native_rule_adapter(tree.path(), control.clone(), None)
+                .persist_native_projection_and_ack(&fixture.info, fixture.write.clone())
+                .await
+                .unwrap();
+            assert!(
+                control.lock().unwrap().iter().any(|(name, _)| *name == "dependency_durable_reuse"),
+                "control: this process reuses what it synced"
+            );
+            let payloads = tempfile::tempdir().unwrap();
+            let payload = payloads.path().join("payload.json");
+            native_crash_write_payload(&payload, &fixture.write, &fixture.info);
+            let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "session::storage::jsonl::durable_tests::native_durable_fresh_process_child",
+                    "--nocapture",
+                ])
+                .env("S3_FRESH_PAYLOAD", &payload)
+                .env("S3_FRESH_TREE", tree.path())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .output()
+                .await
+                .unwrap();
+            assert!(output.status.success(), "the fresh process commits the payload");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let report = stdout
+                .lines()
+                .find_map(|line| line.strip_prefix("S3-FRESH "))
+                .unwrap_or_else(|| panic!("no report from the fresh process: {stdout}"));
+            let field = |key: &str| -> usize {
+                report
+                    .split(' ')
+                    .find_map(|pair| pair.strip_prefix(key)?.strip_prefix('='))
+                    .unwrap()
+                    .parse()
+                    .unwrap()
+            };
+            assert_eq!(field("reuses"), 0, "a fresh process trusted a flag: {report}");
+            assert!(field("synced") > 0, "a fresh process synced nothing: {report}");
+        })
+        .await;
+}
+
 /// Rule 2: the flag lives in process memory and is dropped when cleanup deletes the file.
 #[tokio::test(flavor = "current_thread")]
 async fn native_durable_flag_is_dropped_when_cleanup_deletes_the_file() {
