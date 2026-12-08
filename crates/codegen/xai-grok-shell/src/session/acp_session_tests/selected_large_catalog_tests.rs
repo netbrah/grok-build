@@ -12,6 +12,7 @@
 struct CatalogProjectionCommit {
     dependency_syncs: usize,
     dependency_reuses: usize,
+    dependency_reads: usize,
     elapsed: std::time::Duration,
 }
 
@@ -50,6 +51,11 @@ fn catalog_projection_commits(
             "dependency_durable_reuse" => {
                 if let Some((_, commit)) = open.as_mut() {
                     commit.dependency_reuses += 1;
+                }
+            }
+            "dependency_verify_read" => {
+                if let Some((_, commit)) = open.as_mut() {
+                    commit.dependency_reads += 1;
                 }
             }
             "acknowledgement" => {
@@ -367,12 +373,17 @@ fn assert_selected_catalog_commit_acknowledged(tool_count: usize) -> CatalogProj
         .get(1)
         .unwrap_or_else(|| panic!("the continuation projection commit was not acknowledged: {turn:?}"))
         .clone();
+    assert!(
+        continuation.dependency_reads >= continuation.dependency_reuses,
+        "every reused dependency is still read back and compared: {continuation:?}"
+    );
     eprintln!(
-        "SELECTED_CATALOG_ACK tools={tool_count} capture_ms={} continuation_ms={} syncs={} reuses={} completed={} code={}",
+        "SELECTED_CATALOG_ACK tools={tool_count} capture_ms={} continuation_ms={} syncs={} reuses={} reads={} completed={} code={}",
         turn.commits[0].elapsed.as_millis(),
         continuation.elapsed.as_millis(),
         continuation.dependency_syncs,
         continuation.dependency_reuses,
+        continuation.dependency_reads,
         turn.completed,
         turn.code
     );
@@ -418,12 +429,13 @@ fn selected_projection_commit_dependency_io_is_flat_in_catalog_size() {
         "every unchanged catalog schema is reused, not re-synced: {large:?}"
     );
     eprintln!(
-        "SELECTED_CATALOG_SCALING ack_ms_1={} ack_ms_300={} syncs_1={} syncs_300={} reuses_300={}",
+        "SELECTED_CATALOG_SCALING ack_ms_1={} ack_ms_300={} syncs_1={} syncs_300={} reuses_300={} reads_300={}",
         small.elapsed.as_millis(),
         large.elapsed.as_millis(),
         small.dependency_syncs,
         large.dependency_syncs,
-        large.dependency_reuses
+        large.dependency_reuses,
+        large.dependency_reads
     );
 }
 
@@ -447,9 +459,10 @@ fn selected_catalog_io_probe() {
             turn.commits
                 .iter()
                 .map(|commit| format!(
-                    "[syncs={} reuses={} ms={}]",
+                    "[syncs={} reuses={} reads={} ms={}]",
                     commit.dependency_syncs,
                     commit.dependency_reuses,
+                    commit.dependency_reads,
                     commit.elapsed.as_millis()
                 ))
                 .collect::<Vec<_>>()

@@ -306,6 +306,11 @@ impl JsonlStorageAdapter {
         let chat_file = dir.join(super::CHAT_HISTORY_FILE);
         self.read_chat_history_sync_bounded(chat_file, CHAT_FORMAT_VERSION, max_bytes, max_items)
     }
+    /// Call when a session is opened: no file under it counts as synced by this process until this
+    /// process syncs it again, because another writer may have changed it while it was closed.
+    pub(crate) fn forget_native_durable_on_open(&self, info: &Info) {
+        native_durable::forget_under(&self.session_dir(info));
+    }
     fn session_dir(&self, info: &Info) -> PathBuf {
         match &self.dir_mode {
             SessionDirMode::FromRoot(root) => {
@@ -3530,24 +3535,27 @@ impl NativeDiskLocks {
 /// Every native commit names all of the dependency files its checkpoint retains: source blocks,
 /// ledger and snapshot parts, and one eligible schema per catalog tool. Those files are immutable
 /// and named by the digest of their bytes. Once one has passed its file barrier and its parent
-/// directory barrier it is on stable media, and its name pins its bytes. Re-reading and re-syncing
-/// it on every later commit repeats barriers that already completed, and with a large tool catalog
-/// that repetition alone can outlast the chat-state acknowledgement deadline.
+/// directory barrier it is on stable media. Re-syncing it on every later commit repeats barriers
+/// that already completed, and with a large tool catalog that repetition alone can outlast the
+/// chat-state acknowledgement deadline.
+///
+/// Reuse skips only the two barriers. Every commit still reads each existing dependency back and
+/// compares its bytes, so a foreign rewrite is refused at commit time on every platform and
+/// timestamp grain, instead of being acknowledged and then refused by the next load.
 ///
 /// An entry is trusted only while the path is still the same regular file, with the same identity,
 /// length and timestamps it had when this process synced it. Any other file (one left by an earlier
-/// process, copied in, replaced or rewritten) takes the full verify-and-sync path again, and so
-/// does every file after the table is cleared.
+/// process, copied in, replaced or rewritten) takes the full sync path again, and so does every
+/// file after the table is cleared. Opening a session forgets every entry under it, so a writer
+/// that ran while the session was closed is never trusted.
 ///
-/// A reused file skips the byte compare the full path does. The stamp covers that only as finely as
-/// the filesystem's timestamps: a same-size in-place rewrite inside one timestamp tick (a coarse
-/// kernel clock, or the 1-2 s granularity of HFS+, FAT and some NFS mounts) keeps the stamp, and its
-/// changed bytes would be accepted unread. That is a loss of integrity checking, not of durability:
-/// the file was synced, and nothing in this process writes a digest-named file in place.
+/// Assumption: while this process has the session open, no other writer replaces a dependency
+/// with the same bytes without syncing them. The byte compare catches different bytes; a stamp
+/// cannot tell an unsynced same-bytes replacement inside one timestamp tick (a coarse kernel clock,
+/// or the 1-2 s granularity of HFS+, FAT and some NFS mounts) from the file this process synced.
 ///
-/// Without unix file identity (device, inode, ctime) the stamp would be only length and mtime, which
-/// cannot tell a replaced file from the original, so reuse is off there and every commit takes the
-/// full path, byte compare included.
+/// Without unix file identity (device, inode, ctime) the stamp would be only length and mtime,
+/// which `utimes` can forge, so reuse is off there and every commit takes the full path.
 pub(crate) mod native_durable {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
@@ -3683,10 +3691,8 @@ impl JsonlStorageAdapter {
     ) -> io::Result<()> {
         use xai_chat_state::persistence::native::digest;
         let addressed = immutable && native_content_addressed(destination, bytes);
-        if addressed && native_durable::is_durable(destination) {
-            return self.native_phase("dependency_durable_reuse");
-        }
         if immutable && destination.exists() {
+            self.native_phase("dependency_verify_read")?;
             let actual = crate::session::workflow::store::read_bounded_nofollow(
                 destination,
                 bytes.len() as u64,
@@ -3696,6 +3702,9 @@ impl JsonlStorageAdapter {
                     io::ErrorKind::InvalidData,
                     "native dependency bytes changed",
                 ));
+            }
+            if addressed && native_durable::is_durable(destination) {
+                return self.native_phase("dependency_durable_reuse");
             }
             let mut options = OpenOptions::new();
             options.read(true);
