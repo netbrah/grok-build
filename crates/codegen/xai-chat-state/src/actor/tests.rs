@@ -13657,6 +13657,27 @@ struct KpbDisk {
     hold_native: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Inject a failed native read (the bootstrap leaves native unavailable).
     fail_read: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Lose ordinary history replaces and fail the acked rewrite (n15 split).
+    fail_replace: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Hold history rewrites and reconcile reads unanswered (n15 split, LATE).
+    hold_rewrite: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    held_rewrites: std::sync::Arc<
+        std::sync::Mutex<
+            Vec<(
+                crate::persistence::native::NativeHistoryRewrite,
+                tokio::sync::oneshot::Sender<Result<(), S3lUnavailable>>,
+            )>,
+        >,
+    >,
+    held_reads: std::sync::Arc<
+        std::sync::Mutex<
+            Vec<
+                tokio::sync::oneshot::Sender<
+                    Result<crate::persistence::native::NativeReconcileRead, S3lUnavailable>,
+                >,
+            >,
+        >,
+    >,
     held: std::sync::Arc<
         std::sync::Mutex<
             Vec<
@@ -13680,6 +13701,20 @@ impl KpbDisk {
     fn stored(&self) -> std::sync::Arc<S3lCheckpoint> {
         self.checkpoint.lock().unwrap().clone().unwrap()
     }
+    /// Apply a history rewrite the way the storage commits it.
+    fn apply_rewrite(&self, rewrite: &crate::persistence::native::NativeHistoryRewrite) {
+        *self.history.lock().unwrap() =
+            crate::persistence::native::strict_history_jsonl(&rewrite.image_bytes).unwrap();
+        if let Some(write) = &rewrite.write {
+            *self.checkpoint.lock().unwrap() = Some(write.checkpoint.clone());
+        }
+    }
+    /// The held rewrites land after every deadline passed; nobody is told.
+    fn land_held_rewrites(&self) {
+        for (rewrite, _ack) in self.held_rewrites.lock().unwrap().drain(..) {
+            self.apply_rewrite(&rewrite);
+        }
+    }
 }
 
 struct KpbPersistence(KpbDisk);
@@ -13699,7 +13734,47 @@ impl crate::ChatPersistence for KpbPersistence {
     }
     fn replace_history(&mut self, items: &[ConversationItem]) {
         self.0.log.lock().unwrap().push("h");
+        if self.0.fail_replace.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         *self.0.history.lock().unwrap() = items.to_vec();
+    }
+    fn persist_native_rewrite_and_ack(
+        &mut self,
+        rewrite: crate::persistence::native::NativeHistoryRewrite,
+    ) -> tokio::sync::oneshot::Receiver<Result<(), S3lUnavailable>> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.0.log.lock().unwrap().push("rw");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self.0.hold_rewrite.load(SeqCst) {
+            self.0.held_rewrites.lock().unwrap().push((rewrite, tx));
+            return rx;
+        }
+        if self.0.fail_replace.load(SeqCst) {
+            let _ = tx.send(Err(S3lUnavailable::Persistence));
+            return rx;
+        }
+        self.0.apply_rewrite(&rewrite);
+        let _ = tx.send(Ok(()));
+        rx
+    }
+    fn read_native_reconcile(
+        &mut self,
+    ) -> tokio::sync::oneshot::Receiver<
+        Result<crate::persistence::native::NativeReconcileRead, S3lUnavailable>,
+    > {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self.0.hold_rewrite.load(std::sync::atomic::Ordering::SeqCst) {
+            self.0.held_reads.lock().unwrap().push(tx);
+            return rx;
+        }
+        let chat = crate::persistence::native::history_jsonl(&self.0.history.lock().unwrap())
+            .unwrap();
+        let _ = tx.send(Ok(crate::persistence::native::NativeReconcileRead {
+            authority: None,
+            chat: chat.into(),
+        }));
+        rx
     }
     fn replace_history_for_strip_and_ack(
         &mut self,
@@ -14211,6 +14286,7 @@ async fn kp_port_b_compound_lineage_cancel_uses_the_checkpoint_write() {
     let (mut base, items, _) = kpb_live();
     base.compound_lineage = true;
     let disk = KpbDisk::with(&base);
+    *disk.history.lock().unwrap() = items.clone();
     let mut actor = kpb_session(&items, &disk).await;
     kpb_selected(&mut actor);
     actor.push_user_message(ConversationItem::user("next prompt"));
@@ -14220,9 +14296,27 @@ async fn kp_port_b_compound_lineage_cancel_uses_the_checkpoint_write() {
         log.contains(&"kc") && !log.contains(&"k") && !log.contains(&"h"),
         "log={log:?}"
     );
+    assert_eq!(
+        log.iter().filter(|e| **e == "m").count(),
+        2,
+        "the repaired result and the prompt are each appended once, log={log:?}"
+    );
     let kc = log.iter().position(|e| *e == "kc").unwrap();
     let m = log.iter().position(|e| *e == "m").expect("the repaired tail is appended");
     assert!(kc < m, "checkpoint before the repaired history on the compound path too");
+    assert!(actor.state.native.pending_rewrite.is_none(), "the tail repair is not left queued");
+    let history = disk.history.lock().unwrap().clone();
+    assert_eq!(history.len(), items.len() + 2, "history={history:?}");
+    assert!(
+        matches!(&history[items.len()], ConversationItem::ToolResult(tr) if tr.tool_call_id == "c1"),
+        "the synthetic result follows the trailing call: {:?}",
+        history[items.len()]
+    );
+    assert_eq!(
+        crate::persistence::native::history_jsonl(&history[items.len() + 1..]).unwrap(),
+        crate::persistence::native::history_jsonl(&[ConversationItem::user("next prompt")]).unwrap(),
+        "the prompt follows the synthetic result"
+    );
     actor.settle_native_cancel_ack().await;
     assert_eq!(actor.state.native.unavailable, None);
     let stored = disk.stored();
@@ -15457,4 +15551,67 @@ async fn r3_c15_selected_late_result_keeps_stamped_synthetic() {
 #[tokio::test]
 async fn r3_c17_selected_late_result_after_halt_keeps_stamped_synthetic() {
     r3_selected_late_result_leg(KpbCancelRoute::HarnessHalt, "c17 selected").await;
+}
+
+// ---- n15 split, formal HANDOFF-formal-n15-split-impl.md@ece3eff ----
+
+fn n15_compacted() -> Vec<ConversationItem> {
+    vec![ConversationItem::user("n15 compacted summary")]
+}
+
+/// LATE: the rewrite's ack and the landed check both pass their 5 s deadline, then the rewrite
+/// lands. Disk is rewritten and memory is not, so the unknown outcome must fail native closed
+/// (Indeterminate) instead of being dropped as a deferral.
+#[tokio::test]
+async fn n15_split_unknown_rewrite_outcome_fails_native_closed() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (mut base, items, _) = kpb_completed();
+    base.compound_lineage = true;
+    base.authority_digest = Some(crate::persistence::native::digest(b"n15 authority"));
+    let disk = KpbDisk::with(&base);
+    *disk.history.lock().unwrap() = items.clone();
+    let mut actor = kpb_session(&items, &disk).await;
+    disk.hold_rewrite.store(true, SeqCst);
+    actor.replace_conversation(n15_compacted(), true);
+    assert!(actor.state.native.pending_rewrite.is_some(), "setup: the compaction waits as a compound");
+    actor.settle_native_rewrite().await;
+    assert!(disk.log().contains(&"rw"), "setup: the compound rewrite was sent, log={:?}", disk.log());
+    disk.land_held_rewrites();
+    assert_eq!(
+        crate::persistence::native::history_jsonl(&actor.state.conversation).unwrap(),
+        crate::persistence::native::history_jsonl(&items).unwrap(),
+        "memory never took the unacknowledged rewrite"
+    );
+    assert_eq!(
+        actor.state.native.unavailable,
+        Some(S3lUnavailable::Indeterminate),
+        "an unknown rewrite outcome fails native closed"
+    );
+}
+
+/// Plain path (no pending projection, no compound lineage): a compaction whose replace is lost
+/// must not leave memory ahead of disk. Memory installs only on the guarded replace's ack.
+#[tokio::test]
+async fn n15_split_plain_rewrite_installs_only_on_the_ack() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (base, items, _) = kpb_completed();
+    let disk = KpbDisk::with(&base);
+    *disk.history.lock().unwrap() = items.clone();
+    let mut actor = kpb_session(&items, &disk).await;
+    assert!(!actor.native_rewrites_are_compound(), "setup: the plain path");
+    disk.fail_replace.store(true, SeqCst);
+    actor.replace_conversation(n15_compacted(), true);
+    actor.settle_native_rewrite().await;
+    let jsonl = |items: &[ConversationItem]| crate::persistence::native::history_jsonl(items).unwrap();
+    assert_eq!(
+        jsonl(&actor.state.conversation),
+        jsonl(&disk.history.lock().unwrap()),
+        "a lost replace left memory and disk apart"
+    );
+    assert!(actor.state.native.pending_rewrite.is_none());
+    disk.fail_replace.store(false, SeqCst);
+    actor.replace_conversation(n15_compacted(), true);
+    actor.settle_native_rewrite().await;
+    assert_eq!(jsonl(&actor.state.conversation), jsonl(&n15_compacted()), "the next compaction installs");
+    assert_eq!(jsonl(&disk.history.lock().unwrap()), jsonl(&n15_compacted()), "and reaches disk");
 }
