@@ -22,7 +22,9 @@ SKIP = ["--skip", "actor::tests::native_history_retention_and_reader_limits"]
 MUTANTS = [
     dict(id="M1", rule="step 4: an anchored non-compound checkpoint routes rewrites as compounds",
          file=f"{CS}/actor/mutations.rs",
-         old="checkpoint.compound_lineage || checkpoint.rewrite_anchor().is_some()",
+         old=("checkpoint.compound_lineage\n"
+              "                        || (checkpoint.rewrite_anchor().is_some()\n"
+              "                            && checkpoint.matches_history(&self.state.conversation).is_ok())"),
          new="checkpoint.compound_lineage",
          pkg="xai-chat-state", tests=["n15w_", "n15_split_non_compound"]),
     dict(id="M2", rule="step 2: prepare_rewrite returns the anchor instead of Incomplete",
@@ -179,6 +181,65 @@ MUTANTS = [
          old="let write = if self.native_rewrites_are_compound() {",
          new="let write = if false {",
          pkg="xai-chat-state", tests=["n15w_spawn_install_commits_r_as_a_compound_and_memory_equals_disk"]),
+    # ---- kp-wedge item 1 (c_raw): one mutant per arm ----
+    dict(id="M31", rule="c_raw: the settle binds the load's raw pin (not memory's encoding)",
+         file=f"{CS}/actor/mutations.rs",
+         old=".and_then(|pin| pin.before(&before))",
+         new=".and_then(|pin| pin.before(&before).filter(|_| false))",
+         pkg="xai-grok-shell", tests=["n15x_resumed_old_serializer_file_takes_every_rewrite"]),
+    dict(id="M32", rule="c_raw: the spawned actor keeps the pin of the load it starts from",
+         file=f"{CS}/actor/mod.rs",
+         old="loaded_pin.filter(|pin| {",
+         new="loaded_pin.filter(|pin| false && {",
+         pkg="xai-grok-shell", tests=["n15x_resumed_old_serializer_file_takes_every_rewrite"]),
+    dict(id="M33", rule="c_raw: the pin is used only while memory still starts with the loaded prefix",
+         file=f"{CS}/persistence.rs",
+         old="            if history_boundary(prefix).ok()? != self.prefix {\n                return None;\n            }\n",
+         new="            let _ = prefix;\n",
+         pkg="xai-chat-state", tests=["c_raw_pin_before"]),
+    dict(id="M34", rule="c_raw: lines appended since the load extend the pinned digest",
+         file=f"{CS}/persistence.rs",
+         old="            state.update(&tail);\n",
+         new="            let _ = &tail;\n",
+         pkg="xai-grok-shell", tests=["n15x_resumed_file_takes_a_rewrite_after_an_append"]),
+    dict(id="M35", rule="c_raw: a rewrite (whole-file write) clears the pin",
+         file=f"{CS}/actor/mutations.rs",
+         old="        // The chat file now holds the canonical image (kp-wedge item 1).\n        self.state.native.loaded_pin = None;\n",
+         new="",
+         pkg="xai-grok-shell", tests=["n15x_resumed_file_takes_a_second_rewrite_after_the_first"]),
+    dict(id="M36", rule="c_raw: no durable quarantine, no pin (no rewrite over a lossy load)",
+         file=f"{SH}/session/storage/jsonl/mod.rs",
+         old="                quarantine_durable = false;\n",
+         new="",
+         pkg="xai-grok-shell", tests=["n15x_lossy_load_without_a_durable_quarantine_refuses_every_rewrite"]),
+    dict(id="M37", rule="c_raw: a lossy load quarantines exactly the bytes it read",
+         file=f"{SH}/session/storage/jsonl/mod.rs",
+         old="            if let Err(e) = durable_quarantine(&path, &contents) {",
+         new="            if let Err(e) = Ok::<(), io::Error>(()) {",
+         pkg="xai-grok-shell", tests=["n15x_lossy_load_quarantines_the_raw_bytes_before_a_rewrite"]),
+    dict(id="M38", rule="c_raw: the compound boundary check parses the pinned bytes with the normalizing loader",
+         file=f"{SH}/session/storage/jsonl/mod.rs",
+         old="let before_items = normalized_history(&adapter, &info, &before);",
+         new="let before_items = xai_chat_state::persistence::native::strict_history_jsonl(&before)?;",
+         pkg="xai-grok-shell", tests=["n15x_", "n15w_", "native_wedge"]),
+    dict(id="M39", rule="c_raw: the compound storage derives its commit from the raw before bytes",
+         file=f"{SH}/session/storage/jsonl/mod.rs",
+         old=("let derived = previous.prepare_rewrite_from(\n"
+              "                xai_grok_sampling_types::conversation::native_search_history::NativeHistoryBefore {\n"
+              "                    boundary: before_boundary,\n"
+              "                    byte_len: before.len() as u64,\n"
+              "                    raw_digest: digest(&before),\n"
+              "                },\n"
+              "                &before_items,\n"
+              "                &image,\n"
+              "            )?;"),
+         new="let derived = previous.prepare_rewrite(&before_items, &image)?;",
+         pkg="xai-grok-shell", tests=["n15x_", "n15w_", "native_wedge"]),
+    dict(id="M40", rule="c_raw: a truncation (whole-file write) clears the pin",
+         file=f"{CS}/actor/queries.rs",
+         old="        self.state.native.loaded_pin = None; // kp-wedge item 1: a whole-file write\n",
+         new="",
+         pkg="xai-grok-shell", tests=["n15x_"]),
 ]
 
 

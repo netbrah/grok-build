@@ -17922,17 +17922,43 @@ enum N15xOp {
     SpawnInstall,
     Compaction,
     GuardedReplace,
+    /// An ordinary append (the pin stays, the canonical line follows the raw bytes).
+    Append,
 }
 
 /// Resume `legacy` as a session would (the real loader, then an actor over the session's
 /// persistence), run `op` with a replacement R, and return (chat file after, memory after, R).
 async fn n15x_resumed(legacy: &[u8], op: N15xOp) -> (Vec<u8>, Vec<ConversationItem>, Vec<ConversationItem>) {
+    let run = n15x_resumed_ops(legacy, |_| {}, &[op]).await;
+    (run.file, run.memory, run.last)
+}
+
+/// What a resumed run left behind.
+struct N15xRun {
+    file: Vec<u8>,
+    memory: Vec<ConversationItem>,
+    /// What the last op asked for (R, or memory plus the appended item).
+    last: Vec<ConversationItem>,
+    loaded: Vec<ConversationItem>,
+    /// `chat_history.jsonl.corrupt` after the load and the ops, if any.
+    quarantine: Option<Vec<u8>>,
+}
+
+/// Resume `legacy` (after `prepare` ran on the session directory) and run `ops` in order, each
+/// on top of what memory then holds. Append pushes one user item; the others replace with
+/// memory plus one tail item.
+async fn n15x_resumed_ops(
+    legacy: &[u8],
+    prepare: impl FnOnce(&std::path::Path),
+    ops: &[N15xOp],
+) -> N15xRun {
     use crate::session::storage::StorageAdapter;
     let server = MockInferenceServer::start().await.unwrap();
     let session = U5aPrimarySession::new(&server).await;
     let info = session.actor.session_info.clone();
     let chat_file = session.directory.path().join("chat_history.jsonl");
     std::fs::write(&chat_file, legacy).unwrap();
+    prepare(session.directory.path());
     let adapter = crate::session::storage::JsonlStorageAdapter::with_explicit_session_dir(
         session.directory.path().to_path_buf(),
     );
@@ -17953,20 +17979,36 @@ async fn n15x_resumed(legacy: &[u8], op: N15xOp) -> (Vec<u8>, Vec<ConversationIt
         event_tx,
         cancel.clone(),
     );
-    let mut replacement = loaded.clone();
-    replacement.push(ConversationItem::user("n15x replacement tail"));
-    match op {
-        N15xOp::SpawnInstall => super::spawn::install_spawned_conversation(&restored, replacement.clone()),
-        N15xOp::Compaction => restored.replace_conversation_for_compaction(replacement.clone()),
-        N15xOp::GuardedReplace => restored.replace_conversation_guarded(replacement.clone()),
+    let mut last = loaded.clone();
+    for (step, op) in ops.iter().enumerate() {
+        let mut replacement = restored.get_conversation().await;
+        let tail = if step == 0 {
+            "n15x replacement tail".to_owned()
+        } else {
+            format!("n15x replacement tail {step}")
+        };
+        replacement.push(ConversationItem::user(tail.as_str()));
+        match op {
+            N15xOp::SpawnInstall => super::spawn::install_spawned_conversation(&restored, replacement.clone()),
+            N15xOp::Compaction => restored.replace_conversation_for_compaction(replacement.clone()),
+            N15xOp::GuardedReplace => restored.replace_conversation_guarded(replacement.clone()),
+            N15xOp::Append => {
+                restored
+                    .push_user_message_and_ack(ConversationItem::user(tail.as_str()))
+                    .await;
+            }
+        }
+        last = replacement;
+        let _ = restored.get_conversation().await;
+        let (respond_to, flushed) = tokio::sync::oneshot::channel();
+        session.persistence.tx.send(PersistenceMsg::FlushAndAck { respond_to }).unwrap();
+        flushed.await.unwrap().unwrap();
     }
     let memory = restored.get_conversation().await;
-    let (respond_to, flushed) = tokio::sync::oneshot::channel();
-    session.persistence.tx.send(PersistenceMsg::FlushAndAck { respond_to }).unwrap();
-    flushed.await.unwrap().unwrap();
     let file = std::fs::read(&chat_file).unwrap();
+    let quarantine = std::fs::read(chat_file.with_extension("jsonl.corrupt")).ok();
     cancel.cancel();
-    (file, memory, replacement)
+    N15xRun { file, memory, last, loaded, quarantine }
 }
 
 async fn n15x_assert_takes_every_rewrite(label: &str, legacy: &[u8]) {
@@ -18029,5 +18071,102 @@ fn n15x_resumed_old_serializer_file_takes_every_rewrite() {
         .join("\n")
             + "\n";
         n15x_assert_takes_every_rewrite("old serializer", legacy.as_bytes()).await;
+    });
+}
+
+const N15X_OLD_SERIALIZER: &str = concat!(
+    r#"{"content": "You are helpful.", "type": "system"}"#,
+    "\n",
+    r#"{"content": [{"text": "cats and dogs", "type": "text"}], "type": "user"}"#,
+    "\n"
+);
+
+const N15X_DROPPED_LINE: &str = concat!(
+    r#"{"type":"system","content":"You are helpful."}"#,
+    "\n",
+    r#"{"type":"discovery","content":"torn"#,
+    "\n",
+    r#"{"type":"user","content":[{"type":"text","text":"cats and dogs"}]}"#,
+    "\n"
+);
+
+fn n15x_assert_landed(label: &str, run: &N15xRun) {
+    assert_eq!(run.file, n15w_bytes(&run.last), "{label}: the last op did not land (memory {} items)", run.memory.len());
+    assert_eq!(n15w_bytes(&run.memory), run.file, "{label}: memory and the chat file are apart");
+}
+
+/// c_raw arm "append keeps the pin": the file is the raw bytes plus memory's line for the
+/// appended item, and every rewrite after the append still lands.
+#[test]
+fn n15x_resumed_file_takes_a_rewrite_after_an_append() {
+    n15w_spawn_local(async {
+        for op in [N15xOp::SpawnInstall, N15xOp::Compaction, N15xOp::GuardedReplace] {
+            let run = n15x_resumed_ops(N15X_OLD_SERIALIZER.as_bytes(), |_| {}, &[N15xOp::Append, op]).await;
+            n15x_assert_landed(&format!("append then {op:?}"), &run);
+        }
+    });
+}
+
+/// c_raw arm "a whole-file write clears the pin": after the first rewrite the file is memory's
+/// encoding, so the second rewrite must bind that, not the bytes the load read.
+#[test]
+fn n15x_resumed_file_takes_a_second_rewrite_after_the_first() {
+    n15w_spawn_local(async {
+        for ops in [
+            [N15xOp::GuardedReplace, N15xOp::Compaction],
+            [N15xOp::Compaction, N15xOp::GuardedReplace],
+            [N15xOp::SpawnInstall, N15xOp::GuardedReplace],
+        ] {
+            let run = n15x_resumed_ops(N15X_OLD_SERIALIZER.as_bytes(), |_| {}, &ops).await;
+            n15x_assert_landed(&format!("{ops:?}"), &run);
+        }
+    });
+}
+
+/// c_raw arm "the quarantine is durable first": a lossy load copies exactly the bytes it read to
+/// `.jsonl.corrupt` before any rewrite replaces them.
+#[test]
+fn n15x_lossy_load_quarantines_the_raw_bytes_before_a_rewrite() {
+    n15w_spawn_local(async {
+        let run = n15x_resumed_ops(N15X_DROPPED_LINE.as_bytes(), |_| {}, &[N15xOp::Compaction]).await;
+        n15x_assert_landed("dropped line", &run);
+        assert_eq!(
+            run.quarantine.as_deref(),
+            Some(N15X_DROPPED_LINE.as_bytes()),
+            "the lossy load's bytes are not quarantined"
+        );
+    });
+}
+
+/// c_raw arm "no durable quarantine, no rewrite": when the quarantine copy cannot be written
+/// (both quarantine names are dangling symlinks), the load hands out no pin and every rewrite
+/// is refused; the file keeps the bytes the load read.
+#[test]
+fn n15x_lossy_load_without_a_durable_quarantine_refuses_every_rewrite() {
+    n15w_spawn_local(async {
+        let legacy = N15X_DROPPED_LINE.as_bytes();
+        let digest = xai_chat_state::persistence::native::digest(legacy);
+        for op in [N15xOp::SpawnInstall, N15xOp::Compaction, N15xOp::GuardedReplace] {
+            let run = n15x_resumed_ops(
+                legacy,
+                |dir| {
+                    let missing = dir.join("n15x-missing-target");
+                    std::os::unix::fs::symlink(&missing, dir.join("chat_history.jsonl.corrupt")).unwrap();
+                    std::os::unix::fs::symlink(
+                        &missing,
+                        dir.join(format!("chat_history.jsonl.corrupt.{}", &digest[..16])),
+                    )
+                    .unwrap();
+                },
+                &[op],
+            )
+            .await;
+            assert_eq!(run.file, legacy, "{op:?}: a rewrite replaced a lossy load's bytes without a durable quarantine");
+            assert_eq!(
+                n15w_bytes(&run.memory),
+                n15w_bytes(&run.loaded),
+                "{op:?}: memory took R although the chat file kept the loaded bytes"
+            );
+        }
     });
 }
