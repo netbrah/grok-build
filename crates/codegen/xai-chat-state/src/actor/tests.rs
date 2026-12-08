@@ -15725,3 +15725,32 @@ async fn kp_bud_compaction_reseed_cap_keeps_the_delta_since_the_model_response()
         "the compaction reseed capped the estimate at the model-reported total: {after} < 5"
     );
 }
+
+/// kp-bud reseed cap, upper side: the cap must also stop a reseed from raising the estimate
+/// above the pre-replace estimate. Provider ratio 11 on a history of 1k; after the response a
+/// 25k tool result is pushed, so the live estimate is 36k. A compaction that keeps that history
+/// scales 26k by 11 (= 286k). The cap is `total_tokens + estimated_tokens_since_model` = 36k, so
+/// the result must be 36k. Removing the cap entirely leaves 286k.
+#[tokio::test]
+async fn kp_bud_compaction_reseed_cap_bounds_a_scaled_estimate_above_the_pre_replace_estimate() {
+    let h = TestHarness::new();
+    h.handle
+        .push_user_message(ConversationItem::user("y".repeat(4000)));
+    h.handle.record_token_usage(11_000);
+    h.handle
+        .push_tool_result(ConversationItem::tool_result("c1", "z".repeat(100_000)));
+    let before = h.handle.get_estimated_total_tokens().await;
+    assert_eq!(before, 36_000, "setup: model-reported 11k plus a 25k delta");
+    let history = h.handle.get_conversation().await;
+    let installed = h
+        .handle
+        .replace_conversation_for_compaction_acked(history)
+        .await;
+    assert!(installed, "setup: the compaction installed");
+    let after = h.handle.get_estimated_total_tokens().await;
+    assert_eq!(
+        after, 36_000,
+        "the compaction reseed went above the pre-replace estimate (provider ratio applied to \
+         post-response deltas): {after}"
+    );
+}
