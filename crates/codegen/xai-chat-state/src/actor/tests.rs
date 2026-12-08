@@ -16194,3 +16194,34 @@ async fn n15w_spawn_install_crash_after_the_commit_point_registers_after_a_reope
     assert_eq!(reopened.state.native.unavailable, None, "the reopen failed native closed");
     assert!(n15w_register(&mut reopened).await.is_ok(), "registration after the crash and reopen was refused");
 }
+
+// ---- kp-wedge item 1 (formal's ruling c_raw): the loaded-history pin ----
+
+/// The pin's `before` is the raw bytes the load read, extended by the canonical lines appended
+/// since; memory's boundary is kept. A memory whose first items are not the pinned load gets no
+/// pinned `before` (the caller falls back to the canonical encoding).
+#[test]
+fn c_raw_pin_before_is_the_raw_bytes_plus_appended_canonical_lines() {
+    use crate::persistence::native::{LoadedHistoryPin, canonical_before, digest, history_boundary, history_jsonl};
+    let loaded = vec![ConversationItem::system("You are helpful."), ConversationItem::user("cats")];
+    let raw = b"{\"content\": \"You are helpful.\", \"type\": \"system\"}\n{\"content\": \"cats\", \"type\": \"user\"}\n".to_vec();
+    assert_ne!(raw, history_jsonl(&loaded).unwrap(), "setup: the raw bytes are not memory's encoding");
+    let pin = LoadedHistoryPin::new(&raw, &loaded).expect("a newline-terminated file is pinned");
+    assert_eq!(pin.raw_digest(), digest(&raw));
+    let at_load = pin.before(&loaded).unwrap();
+    assert_eq!((at_load.byte_len, at_load.raw_digest.clone()), (raw.len() as u64, digest(&raw)));
+    assert_eq!(at_load.boundary, history_boundary(&loaded).unwrap());
+    let mut grown = loaded.clone();
+    grown.push(ConversationItem::user("appended"));
+    let mut file = raw.clone();
+    file.extend(history_jsonl(&grown[2..]).unwrap());
+    let after_append = pin.before(&grown).unwrap();
+    assert_eq!((after_append.byte_len, after_append.raw_digest), (file.len() as u64, digest(&file)));
+    assert_eq!(after_append.boundary, history_boundary(&grown).unwrap());
+    let mut edited = grown.clone();
+    edited[1] = ConversationItem::user("cats, edited in place");
+    assert!(pin.before(&edited).is_none(), "an in-place edit of the pinned prefix kept the pin");
+    assert!(pin.before(&loaded[..1]).is_none(), "a truncation below the pin kept it");
+    assert_eq!(canonical_before(&loaded).unwrap().raw_digest, digest(&history_jsonl(&loaded).unwrap()));
+    assert!(LoadedHistoryPin::new(b"{\"type\":\"user\"}", &loaded).is_none(), "a file without a final newline was pinned");
+}

@@ -83,6 +83,13 @@ pub trait ChatPersistence: Send + 'static {
     /// materialization. Without one the chat file is replaced only while no native authority
     /// exists and it still holds `before`. Queued chat writes are flushed first. A backend
     /// without native history refuses, and the caller keeps memory as it is.
+    /// kp-wedge item 1 (c_raw): the fingerprint of the raw chat bytes the load read, handed to
+    /// the actor once at spawn. `None` when the backend has none (the actor then encodes
+    /// `before` canonically, as before).
+    fn take_loaded_history_pin(&mut self) -> Option<native::LoadedHistoryPin> {
+        None
+    }
+
     /// Whether history rewrites (compaction, prune, repair) go through the acked guarded
     /// replace (`persist_native_rewrite_and_ack`) on the plain path too (n15 split).
     fn acked_history_rewrites(&self) -> bool {
@@ -241,6 +248,10 @@ pub mod native {
         /// A prefix rewrite computed but not yet committed (n15, RECON=split). Memory keeps its
         /// history until the native compound is acknowledged.
         pub pending_rewrite: Option<NativeRewriteIntent>,
+        /// kp-wedge item 1 (c_raw): the raw bytes the load read, as len + digest state. Cleared by
+        /// every whole-file write and every installed rewrite; checked against memory's prefix at
+        /// use.
+        pub loaded_pin: Option<LoadedHistoryPin>,
     }
 
     /// A rewrite of memory's first `base_len` items into `image`, waiting for its compound.
@@ -389,6 +400,98 @@ pub mod native {
         pub fn over_known_checkpoint(mut self) -> Self {
             self.over_known_checkpoint = true;
             self
+        }
+    }
+
+    impl NativeHistoryRewrite {
+        /// kp-wedge item 1 (c_raw): a rewrite whose `before` is the given fingerprint (the raw
+        /// bytes the load read plus the canonical lines appended since) instead of memory's
+        /// canonical encoding. The boundary is still memory's.
+        pub fn with_before(
+            before: NativeHistoryBefore,
+            after: &[ConversationItem],
+            write: Option<NativeRewriteWrite>,
+        ) -> Result<Self, NativeUnavailable> {
+            Ok(Self {
+                before,
+                image_bytes: history_jsonl(after)?.into(),
+                write,
+                over_known_checkpoint: false,
+            })
+        }
+    }
+
+    /// Memory's canonical encoding of `before` as the chat file it expects.
+    pub fn canonical_before(before: &[ConversationItem]) -> Result<NativeHistoryBefore, NativeUnavailable> {
+        let bytes = history_jsonl(before)?;
+        Ok(NativeHistoryBefore {
+            boundary: history_boundary(before)?,
+            byte_len: bytes.len() as u64,
+            raw_digest: digest(&bytes),
+        })
+    }
+
+    /// kp-wedge item 1 (formal's ruling c_raw, HANDOFF-formal-kpwedge-normalize.md): the load
+    /// is not injective (legacy reasoning, dropped or stripped lines, other serializers), so a
+    /// resumed file's bytes need not be memory's encoding of what it loaded. Memory pins the raw
+    /// bytes the load read under its lock: their length and digest (kept as the SHA-256 state so
+    /// the canonical lines appended since extend it). A rewrite's `before` is that fingerprint,
+    /// the storage's CAS stays a byte compare and recovery is unchanged.
+    #[derive(Clone)]
+    pub struct LoadedHistoryPin {
+        pub byte_len: u64,
+        pub items: usize,
+        pub prefix: NativeHistoryBoundary,
+        state: Sha256,
+    }
+
+    impl std::fmt::Debug for LoadedHistoryPin {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("LoadedHistoryPin")
+                .field("byte_len", &self.byte_len)
+                .field("items", &self.items)
+                .field("raw_digest", &self.raw_digest())
+                .finish()
+        }
+    }
+
+    impl LoadedHistoryPin {
+        /// `raw`: the bytes the load read; `loaded`: what it loaded them to. `None` for a file
+        /// that does not end in a newline (an append would not extend it line by line).
+        pub fn new(raw: &[u8], loaded: &[ConversationItem]) -> Option<Self> {
+            if raw.last().is_some_and(|byte| *byte != b'\n') {
+                return None;
+            }
+            let mut state = Sha256::new();
+            state.update(raw);
+            Some(Self {
+                byte_len: raw.len() as u64,
+                items: loaded.len(),
+                prefix: history_boundary(loaded).ok()?,
+                state,
+            })
+        }
+
+        pub fn raw_digest(&self) -> String {
+            format!("{:x}", self.state.clone().finalize())
+        }
+
+        /// The chat file memory expects for `before`: the pinned raw bytes plus the canonical
+        /// lines of the items after them. `None` when `before` does not start with the pinned
+        /// load (memory changed it in place), so the caller falls back to the canonical encoding.
+        pub fn before(&self, before: &[ConversationItem]) -> Option<NativeHistoryBefore> {
+            let prefix = before.get(..self.items)?;
+            if history_boundary(prefix).ok()? != self.prefix {
+                return None;
+            }
+            let tail = history_jsonl(&before[self.items..]).ok()?;
+            let mut state = self.state.clone();
+            state.update(&tail);
+            Some(NativeHistoryBefore {
+                boundary: history_boundary(before).ok()?,
+                byte_len: self.byte_len + tail.len() as u64,
+                raw_digest: format!("{:x}", state.finalize()),
+            })
         }
     }
 
@@ -1835,7 +1938,22 @@ pub mod native {
             before: &[ConversationItem],
             after: &[ConversationItem],
         ) -> Result<NativeRewriteWrite, NativeUnavailable> {
+            self.prepare_rewrite_from(canonical_before(before)?, before, after)
+        }
+
+        /// `prepare_rewrite` with the chat file fingerprint `before_file` the commit binds as
+        /// `before` (kp-wedge item 1, c_raw): the raw bytes a load read, or the bytes the storage
+        /// read when it re-derives the write. Its boundary must be `before`'s.
+        pub fn prepare_rewrite_from(
+            &self,
+            before_file: NativeHistoryBefore,
+            before: &[ConversationItem],
+            after: &[ConversationItem],
+        ) -> Result<NativeRewriteWrite, NativeUnavailable> {
             self.validate()?;
+            if before_file.boundary != history_boundary(before)? {
+                return Err(NativeUnavailable::StaleHistory);
+            }
             if self.record.generation == 0 {
                 return Err(NativeUnavailable::Incomplete);
             }
@@ -1917,7 +2035,6 @@ pub mod native {
             checkpoint.replace_partitions(active, ledger, after)?;
             let image_bytes: Arc<[u8]> = history_jsonl(after)?.into();
             NativeResource::CurrentBytes.admit(image_bytes.len() as u64, 0)?;
-            let before_bytes = history_jsonl(before)?;
             let mut commit = NativeCompoundCommit {
                 record_kind: "native_compound_commit".into(),
                 schema_version: 3,
@@ -1936,11 +2053,7 @@ pub mod native {
                 previous_generation: self.record.generation,
                 previous_checkpoint: checkpoint.record.previous_checkpoint.clone(),
                 previous_authority_digest,
-                before: NativeHistoryBefore {
-                    boundary: history_boundary(before)?,
-                    byte_len: before_bytes.len() as u64,
-                    raw_digest: digest(&before_bytes),
-                },
+                before: before_file,
                 after_image: Some(NativeHistoryAfterImage {
                     format_version: 1,
                     blob: NativeBlobRef {

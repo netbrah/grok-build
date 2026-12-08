@@ -136,6 +136,7 @@ impl ChatStateActor {
         let changed = mutate(&mut self.state.conversation);
         let mut disk_ack = None;
         if changed > 0 {
+            self.state.native.loaded_pin = None; // kp-wedge item 1: a whole-file write
             self.note_native_history_change();
             match kind {
                 HistoryRewrite::IntegrityRepair | HistoryRewrite::RetainedPrune => {
@@ -306,6 +307,18 @@ impl ChatStateActor {
             let before = conversation.clone();
             let mut after = intent.image.clone();
             after.extend_from_slice(&before[intent.base_len..]);
+            // kp-wedge item 1 (c_raw): the chat file memory expects is the raw bytes its load read
+            // (plus the lines appended since) while memory still starts with that load.
+            let Ok(before_file) = self
+                .state
+                .native
+                .loaded_pin
+                .as_ref()
+                .and_then(|pin| pin.before(&before))
+                .map_or_else(|| crate::persistence::native::canonical_before(&before), Ok)
+            else {
+                return false;
+            };
             // The plain path (no pending projection, no compound lineage) is the guarded replace:
             // the storage refuses it under a compound authority and checks `before`.
             let write = if self.native_rewrites_are_compound() {
@@ -386,7 +399,7 @@ impl ChatStateActor {
                     return false;
                 }
                 match &read.checkpoint {
-                    Some(checkpoint) => match checkpoint.prepare_rewrite(&before, &after) {
+                    Some(checkpoint) => match checkpoint.prepare_rewrite_from(before_file.clone(), &before, &after) {
                         Ok(write) => Some(write),
                         Err(reason) => {
                             tracing::warn!(kind = intent.kind, ?reason, "native rewrite deferred: compound refused");
@@ -398,7 +411,7 @@ impl ChatStateActor {
             } else {
                 None
             };
-            let Ok(mut rewrite) = NativeHistoryRewrite::new(&before, &after, write.clone()) else {
+            let Ok(mut rewrite) = NativeHistoryRewrite::with_before(before_file, &after, write.clone()) else {
                 return false;
             };
             if write.is_none() && self.state.native.checkpoint.is_some() {
@@ -472,6 +485,8 @@ impl ChatStateActor {
         let base_estimate = super::state::estimate_conversation_tokens(&items);
         let estimated_tokens = reseed.then(|| self.reseed_total_tokens(base_estimate));
         self.state.conversation = items;
+        // The chat file now holds the canonical image (kp-wedge item 1).
+        self.state.native.loaded_pin = None;
         self.note_native_history_change();
         if let Some(estimated_tokens) = estimated_tokens {
             self.state.estimated_tokens_since_model = 0;
@@ -1811,6 +1826,7 @@ impl ChatStateActor {
         // `harness_trace_buffer` / `harness_trace_turns` intentionally untouched:
         // the planner/verifier subagents ran, so their sealed trace turns survive
         // a conversation replace (same intent as the `TruncateToPromptIndex` arm).
+        self.state.native.loaded_pin = None; // kp-wedge item 1: a whole-file write
         self.persistence.replace_history(&items);
         let base_estimate = super::state::estimate_conversation_tokens(&items);
         let estimated_tokens = self.reseed_total_tokens(base_estimate);
