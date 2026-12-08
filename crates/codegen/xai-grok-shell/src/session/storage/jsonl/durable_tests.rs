@@ -3062,14 +3062,26 @@ async fn native_durable_flag_waits_for_the_parent_directory_barrier() {
             .await;
             let tree = native_rule_tree(template.path());
             let target = tree.path().join(&relative);
+            let authority = tree.path().join("native_history/authority.json");
+            let authority_before = std::fs::read(&authority).unwrap();
+            let failed_trace = NativeRuleTrace::default();
             let failed = native_rule_adapter(
                 tree.path(),
-                NativeRuleTrace::default(),
+                failed_trace.clone(),
                 Some(("dependency_directory_sync", index)),
             )
             .persist_native_projection_and_ack(&fixture.info, fixture.write.clone())
             .await;
             assert!(failed.is_err(), "the injected directory barrier failure fails the commit");
+            assert!(
+                !failed_trace.lock().unwrap().iter().any(|(name, _)| *name == "authority_rename"),
+                "the commit reached its authority rename after a failed directory barrier"
+            );
+            assert_eq!(
+                std::fs::read(&authority).unwrap(),
+                authority_before,
+                "a failed directory barrier published the authority"
+            );
             assert!(target.exists(), "the new file was renamed into place before its directory barrier");
             assert!(
                 !super::native_durable::remembered(&target),

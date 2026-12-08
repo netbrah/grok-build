@@ -322,9 +322,10 @@ fn selected_catalog_search_then_client_call_completes_with_one_tool() {
 /// schema was made durable by the earlier capture in the same process, so the continuation commit
 /// syncs only its new dependencies and reuses the rest.
 const CATALOG_COMMIT_SYNC_SLACK: usize = 2;
-/// Barriers one continuation projection commit may take regardless of catalog size (11 observed:
-/// the new checkpoint parts, metadata, image, commit record, backup and staging).
-const CATALOG_COMMIT_SYNC_CEILING: usize = 24;
+/// Barriers one continuation projection commit may take regardless of catalog size (11 observed,
+/// solo and 6-way, fresh and after a cold resume: the new checkpoint parts, metadata, image,
+/// commit record, backup and staging). The ceiling leaves headroom of 3.
+const CATALOG_COMMIT_SYNC_CEILING: usize = 14;
 
 /// What the parallel suite checks about a Selected turn over `tool_count` tools whether or not the
 /// turn then completes: the client call ran once, the capture and continuation projection commits
