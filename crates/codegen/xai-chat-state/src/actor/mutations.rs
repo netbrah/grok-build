@@ -165,7 +165,11 @@ impl ChatStateActor {
 
     /// kp-wedge (formal's B_anchor step 4): a non-compound checkpoint with a legacy head anchor
     /// routes its rewrites as compounds too, so they commit as the first compound instead of a
-    /// plain replace that leaves the checkpoint describing the old history (the wedge).
+    /// plain replace that leaves the checkpoint describing the old history (the wedge). Only a
+    /// checkpoint that still describes memory's history can be extended: the settle reads the
+    /// disk authority with `matches_history`, so over an already stale checkpoint (an earlier
+    /// plain replace changed the history) the compound could never commit and compaction would
+    /// fail with `compaction_not_committed`. That case keeps the plain path.
     pub(super) fn native_rewrites_are_compound(&self) -> bool {
         self.state.native.pending_projection.is_some()
             || self
@@ -174,7 +178,9 @@ impl ChatStateActor {
                 .checkpoint
                 .as_ref()
                 .is_some_and(|checkpoint| {
-                    checkpoint.compound_lineage || checkpoint.rewrite_anchor().is_some()
+                    checkpoint.compound_lineage
+                        || (checkpoint.rewrite_anchor().is_some()
+                            && checkpoint.matches_history(&self.state.conversation).is_ok())
                 })
     }
 
