@@ -1702,7 +1702,9 @@ impl ChatStateActor {
             return Err(NativeUnavailable::InvalidReference);
         }
         self.snapshot_turn_slice();
+        let before = state::estimate_conversation_tokens(&self.state.conversation);
         self.state.conversation = stage.durable_after.clone();
+        self.raise_token_estimate_to_history(before);
         self.rebase_turn_capture_offset();
         self.state.native.history_revision = self
             .state
