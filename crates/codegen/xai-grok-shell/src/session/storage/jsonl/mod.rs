@@ -3612,6 +3612,12 @@ mod native_durable {
     pub(super) fn forget_under(directory: &Path) {
         table().retain(|path, _| !path.starts_with(directory));
     }
+
+    /// Raw table membership, without the identity check that `is_durable` adds.
+    #[cfg(test)]
+    pub(super) fn remembered(path: &Path) -> bool {
+        table().contains_key(path)
+    }
 }
 
 /// A dependency path whose file stem is the digest of the bytes written there.
