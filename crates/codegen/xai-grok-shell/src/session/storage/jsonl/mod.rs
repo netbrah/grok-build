@@ -2264,7 +2264,8 @@ impl StorageAdapter for JsonlStorageAdapter {
     /// `Rewrite` compound: CAS on the authority and the chat file it was built on, the writer
     /// re-derives the rewritten checkpoint from the disk one, then blobs, after image, staging,
     /// the authority rename (the commit point) and materialization of the chat file. Without one
-    /// the chat file is replaced only while no native authority exists and it holds `before`.
+    /// the chat file is replaced only while no compound authority exists (`native_compound_commit`)
+    /// and it holds `before`.
     async fn persist_native_rewrite_and_ack(
         &self,
         info: &Info,
@@ -2308,9 +2309,30 @@ impl StorageAdapter for JsonlStorageAdapter {
             let Some(write) = rewrite.write else {
                 let _locks = HistoryIoLocks::acquire(&chat, "rewrite", Some(deadline))
                     .map_err(native_io_error)?;
-                // The guarded replace of the plain path (memory holds no compound lineage): the
-                // ordinary replace, refused when the chat file is not `before`. Native files are
-                // left as the ordinary replace leaves them.
+                // The guarded replace of the plain path: the ordinary replace, refused when the
+                // chat file is not `before`, and refused under a real compound authority
+                // (`record_kind == native_compound_commit`), which memory may never have read (a
+                // failed or timed-out bootstrap leaves it with no checkpoint, so it routes the
+                // rewrite as plain). `authority.required` is not a compound marker: every v3
+                // authority publication writes it, compound or not. Native files of a
+                // non-compound lineage are left as the ordinary replace leaves them.
+                let compound = match crate::session::workflow::store::read_bounded_nofollow(
+                    &native.join("authority.json"),
+                    NATIVE_CONTROL_BYTES,
+                ) {
+                    Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes).map_or(
+                        true,
+                        |header| {
+                            header.get("record_kind").and_then(serde_json::Value::as_str)
+                                == Some("native_compound_commit")
+                        },
+                    ),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                    Err(_) => true,
+                };
+                if compound {
+                    return Err(NativeUnavailable::StaleHistory);
+                }
                 read_before()?;
                 super::write_bytes_atomic(&chat, &rewrite.image_bytes).map_err(native_io_error)?;
                 let cwd_switch_bookkeeping_generation = image
