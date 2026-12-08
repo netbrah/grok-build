@@ -1271,6 +1271,21 @@ fn kp_bud_is_sample(body: &Value) -> bool {
 /// Push the prompt, put the window under the estimate, and run one turn; replies are queued
 /// for a summary and the sample.
 async fn kp_bud_turn(fixture: &NativeProjectionDiskFixture) -> KpBudTurn {
+    fixture
+        .session
+        .actor
+        .chat_state_handle
+        .push_user_message_and_ack(ConversationItem::user(KP_BUD_PROMPT))
+        .await;
+    let window = kp_bud_window_under_estimate(fixture).await;
+    kp_bud_run(fixture, window, false).await
+}
+
+/// Run one turn under `window`; replies are queued for a summary and the sample.
+///
+/// `selected` runs the turn as a Selected owner: it registers a native owner after the
+/// pre-sampling compaction (`turn.rs` registration, then the refuse-only gate).
+async fn kp_bud_run(fixture: &NativeProjectionDiskFixture, window: u64, selected: bool) -> KpBudTurn {
     let actor = &fixture.session.actor;
     fixture.server.enqueue_response("/v1/messages", kp_bud_summary());
     for reply in ["kp-bud turn finished", "kp-bud spare"] {
@@ -1280,21 +1295,32 @@ async fn kp_bud_turn(fixture: &NativeProjectionDiskFixture) -> KpBudTurn {
         );
     }
     let seen = fixture.server.request_bodies().len();
-    actor
-        .chat_state_handle
-        .push_user_message_and_ack(ConversationItem::user(KP_BUD_PROMPT))
-        .await;
-    let window = kp_bud_window_under_estimate(fixture).await;
-    let outcome = actor
-        .process_conversation_turn_with_recovery(
-            "kp-bud-over-window",
-            None,
-            None,
-            None,
-            &mut length_salvage::LengthSalvage::new(None),
-            &mut Default::default(),
-        )
-        .await;
+    let mut salvage = length_salvage::LengthSalvage::new(None);
+    let mut extra = Default::default();
+    let run = actor.process_conversation_turn_with_recovery(
+        "kp-bud-over-window",
+        None,
+        None,
+        None,
+        &mut salvage,
+        &mut extra,
+    );
+    let outcome = if selected {
+        actor
+            .session_turn_active
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        super::switch_projection::HISTORY_S3_TEST_DOMAIN
+            .scope(
+                n15_domain(fixture),
+                super::switch_projection::HISTORY_S3_TEST_REQUIREMENT.scope(
+                    xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected,
+                    run,
+                ),
+            )
+            .await
+    } else {
+        run.await
+    };
     let requests = fixture.server.request_bodies()[seen..].to_vec();
     let tokens_after = actor.chat_state_handle.get_estimated_total_tokens().await;
     let turn = KpBudTurn {
@@ -1500,5 +1526,57 @@ fn n15_h1_missing_authority_with_native_control_files_refuses_the_plain_replace(
             "authority.json missing with {others:?} present was trusted as plain: {result:?}"
         );
         assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&on_disk), "the chat file was rewritten");
+    });
+}
+
+/// The kp-bud "grow" shape (formal BudgetJoint, `grow`: the landed after image is larger than
+/// memory). A landed projection is pending, memory is `before ++ prompt` and well under the
+/// window, and the chat file is `after ++ prompt ++ filler` (c32: the disk has an item memory
+/// lacks), so the registration's reconcile re-derives a memory that is over the window
+/// (`actor/mod.rs` `reconcile_moved_native_projection`, divergent branch). Returns the fixture
+/// and the window (one hundred tokens over the estimate memory has now).
+async fn kp_bud_grow_fixture() -> (NativeProjectionDiskFixture, u64) {
+    let fixture = native_projection_disk_fixture_with_prefix(vec![ConversationItem::system(
+        "kp-bud system",
+    )])
+    .await;
+    assert!(n15_pending(&fixture).await, "setup: the refused projection is pending");
+    n15_land_late(&fixture).await;
+    let prompt = ConversationItem::user(KP_BUD_PROMPT);
+    n15_append(&fixture, vec![prompt.clone()]).await;
+    let small = fixture.session.actor.chat_state_handle.get_estimated_total_tokens().await;
+    let mut disk = fixture.write.image_bytes.to_vec();
+    disk.extend(n15_jsonl(&[prompt]));
+    disk.extend(n15_jsonl(&[ConversationItem::user(KP_BUD_FILLER.repeat(600))]));
+    std::fs::write(n15_chat_file(&fixture), &disk).unwrap();
+    assert!(n15_pending(&fixture).await, "setup: the landed projection is still pending");
+    let window = small + 100;
+    let actor = &fixture.session.actor;
+    let mut config = actor.chat_state_handle.get_sampling_config().await.unwrap();
+    config.context_window = std::num::NonZeroU64::new(window).unwrap();
+    actor.chat_state_handle.update_sampling_config(config);
+    let _ = actor.chat_state_handle.get_sampling_config().await;
+    eprintln!("KP_BUD_GROW setup memory_estimate={small} window={window}");
+    (fixture, window)
+}
+
+/// kp-bud Me (formal BudgetJoint mutant "Me": no gate after the registration). A Selected turn
+/// starts under the window; the registration's reconcile re-derives a history that is over it.
+/// The refuse-only gate right before the request is built (`turn.rs`, after the registration)
+/// is the only thing between that history and an oversize sample: the turn is refused visibly
+/// with `context_budget_exceeded` and nothing over the window goes out.
+#[test]
+fn kp_bud_registration_reconcile_that_grows_memory_refuses_the_over_window_sample() {
+    n15_local(async {
+        let (fixture, window) = kp_bud_grow_fixture().await;
+        let turn = kp_bud_run(&fixture, window, true).await;
+        assert_eq!(turn.over_window_samples(), 0, "the turn sampled the grown history over the window");
+        assert_eq!(
+            n15_error_field(&turn.outcome, "code"),
+            "context_budget_exceeded",
+            "the over-window turn was not refused visibly: {:?}",
+            n15_error_field(&turn.outcome, "message")
+        );
+        assert!(!n15_pending(&fixture).await, "setup: the registration reconciled the landed projection");
     });
 }
