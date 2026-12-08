@@ -1,0 +1,56 @@
+name	module	exit	result	generated	distinct	depth	finished
+SI_droprun__MemChatAgreeF	SplitImpl	0	No error has been found	2469396	1763852	35	1
+SI_droprun__MemChatAgreeQR	SplitImpl	0	No error has been found	2469396	1763852	35	1
+SI_droprun__NoHiddenRewrite	SplitImpl	0	No error has been found	2469396	1763852	35	1
+SI_droprun__NoLostMemoryItem	SplitImpl	0	No error has been found	2469396	1763852	35	1
+SI_droprun__NoSilentRevert	SplitImpl	0	No error has been found	2469396	1763852	35	1
+SI_droprun__PendClears	SplitImpl	0	No error has been found	239690	155830	32	1
+SI_droprun__RegSound	SplitImpl	0	No error has been found	2469396	1763852	35	1
+SI_droprun__RegistrationLive	SplitImpl	0	No error has been found	239690	155830	32	1
+SI_droprun__W_Dropped	SplitImpl	12	Invariant W_Dropped is violated	238	175	5	1
+SI_late__MemChatAgreeF	SplitImpl	12	Invariant MemChatAgreeF is violated	193	155	5	1
+SI_late__MemChatAgreeQR	SplitImpl	0	No error has been found	4469340	3157916	38	1
+SI_late__NoHiddenRewrite	SplitImpl	12	Invariant NoHiddenRewrite is violated	238	174	5	1
+SI_late__NoLostMemoryItem	SplitImpl	0	No error has been found	4469340	3157916	38	1
+SI_late__NoSilentRevert	SplitImpl	0	No error has been found	4469340	3157916	38	1
+SI_late__PendClears	SplitImpl	0	No error has been found	345314	242662	35	1
+SI_late__RegSound	SplitImpl	0	No error has been found	4469340	3157916	38	1
+SI_late__RegistrationLive	SplitImpl	13	Temporal property RegistrationLive was violated	34415	23782	15	1
+SI_late__W_Dropped	SplitImpl	12	Invariant W_Dropped is violated	232	166	5	1
+SI_norecur__MemChatAgreeF	SplitImpl	0	No error has been found	2385852	1701692	35	1
+SI_norecur__MemChatAgreeQR	SplitImpl	0	No error has been found	2385852	1701692	35	1
+SI_norecur__NoHiddenRewrite	SplitImpl	0	No error has been found	2385852	1701692	35	1
+SI_norecur__NoLostMemoryItem	SplitImpl	0	No error has been found	2385852	1701692	35	1
+SI_norecur__NoSilentRevert	SplitImpl	0	No error has been found	2385852	1701692	35	1
+SI_norecur__PendClears	SplitImpl	0	No error has been found	231794	153574	32	1
+SI_norecur__RegSound	SplitImpl	0	No error has been found	2385852	1701692	35	1
+SI_norecur__RegistrationLive	SplitImpl	0	No error has been found	231794	153574	32	1
+SI_norecur__W_Dropped	SplitImpl	12	Invariant W_Dropped is violated	271	192	5	1
+SI_plainnp__MemChatAgreeF	SplitImpl	12	Invariant MemChatAgreeF is violated	224	164	5	1
+SI_plainnp__MemChatAgreeQR	SplitImpl	0	No error has been found	4325196	3017532	39	1
+SI_plainnp__NoHiddenRewrite	SplitImpl	0	No error has been found	4325196	3017532	39	1
+SI_plainnp__NoLostMemoryItem	SplitImpl	0	No error has been found	4325196	3017532	39	1
+SI_plainnp__NoSilentRevert	SplitImpl	0	No error has been found	4325196	3017532	39	1
+SI_plainnp__PendClears	SplitImpl	0	No error has been found	315266	226518	37	1
+SI_plainnp__RegSound	SplitImpl	0	No error has been found	4325196	3017532	39	1
+SI_plainnp__RegistrationLive	SplitImpl	13	Temporal property RegistrationLive was violated	315266	226518	37	1
+SI_plainnp__W_Dropped	SplitImpl	12	Invariant W_Dropped is violated	1159	918	6	1
+SI_recur__MemChatAgreeF	SplitImpl	0	No error has been found	5626780	3474796	36	1
+SI_recur__MemChatAgreeQR	SplitImpl	0	No error has been found	5626780	3474796	36	1
+SI_recur__NoHiddenRewrite	SplitImpl	0	No error has been found	5626780	3474796	36	1
+SI_recur__NoLostMemoryItem	SplitImpl	0	No error has been found	5626780	3474796	36	1
+SI_recur__NoSilentRevert	SplitImpl	0	No error has been found	5626780	3474796	36	1
+SI_recur__PendClears	SplitImpl	0	No error has been found	471634	282758	34	1
+SI_recur__RegSound	SplitImpl	0	No error has been found	5626780	3474796	36	1
+SI_recur__RegistrationLive	SplitImpl	0	No error has been found	471634	282758	34	1
+SI_recur__W_Dropped	SplitImpl	12	Invariant W_Dropped is violated	220	161	5	1
+SI_recur__W_Recur	SplitImpl	12	Invariant W_Recur is violated	989	813	6	1
+SI_recurdroprun__MemChatAgreeF	SplitImpl	0	No error has been found	5970052	3681996	36	1
+SI_recurdroprun__MemChatAgreeQR	SplitImpl	0	No error has been found	5970052	3681996	36	1
+SI_recurdroprun__NoHiddenRewrite	SplitImpl	0	No error has been found	5970052	3681996	36	1
+SI_recurdroprun__NoLostMemoryItem	SplitImpl	0	No error has been found	5970052	3681996	36	1
+SI_recurdroprun__NoSilentRevert	SplitImpl	0	No error has been found	5970052	3681996	36	1
+SI_recurdroprun__PendClears	SplitImpl	0	No error has been found	502842	290278	34	1
+SI_recurdroprun__RegSound	SplitImpl	0	No error has been found	5970052	3681996	36	1
+SI_recurdroprun__RegistrationLive	SplitImpl	0	No error has been found	502842	290278	34	1
+SI_recurdroprun__W_Dropped	SplitImpl	12	Invariant W_Dropped is violated	242	181	5	1
