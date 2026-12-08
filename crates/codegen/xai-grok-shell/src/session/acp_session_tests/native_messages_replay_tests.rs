@@ -6337,6 +6337,9 @@ impl xai_chat_state::ChatPersistence for K2lgNPersistence {
     > {
         xai_chat_state::ChatPersistence::read_native_reconcile(&mut self.inner)
     }
+    fn acked_history_rewrites(&self) -> bool {
+        xai_chat_state::ChatPersistence::acked_history_rewrites(&self.inner)
+    }
     fn persist_native_rewrite_and_ack(
         &mut self,
         rewrite: xai_chat_state::persistence::native::NativeHistoryRewrite,

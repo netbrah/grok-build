@@ -81,6 +81,9 @@ impl ChatPersistence for ChannelChatPersistence {
             .send(PersistenceMsg::ReadNativeReconcile { respond_to });
         receiver
     }
+    fn acked_history_rewrites(&self) -> bool {
+        true
+    }
     fn persist_native_rewrite_and_ack(
         &mut self,
         rewrite: xai_chat_state::persistence::native::NativeHistoryRewrite,

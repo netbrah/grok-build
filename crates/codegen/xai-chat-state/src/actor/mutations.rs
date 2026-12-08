@@ -126,7 +126,7 @@ impl ChatStateActor {
         if matches!(
             kind,
             HistoryRewrite::IntegrityRepair | HistoryRewrite::RetainedPrune
-        ) && self.native_rewrites_are_compound()
+        ) && self.rewrites_settle()
         {
             return (self.queue_native_rewrite(kind, mutate), None);
         }
@@ -158,6 +158,10 @@ impl ChatStateActor {
     }
     /// Prefix rewrites are native compounds once memory knows a compound checkpoint or holds a
     /// pending projection (n15, RECON=split). Otherwise the ordinary replace runs as before.
+    pub(super) fn rewrites_settle(&self) -> bool {
+        self.native_rewrites_are_compound() || self.persistence.acked_history_rewrites()
+    }
+
     pub(super) fn native_rewrites_are_compound(&self) -> bool {
         self.state.native.pending_projection.is_some()
             || self
@@ -228,94 +232,150 @@ impl ChatStateActor {
     /// failed write changes nothing; the rewrite runs again at its next trigger.
     pub(super) async fn settle_native_rewrite(&mut self) {
         use crate::persistence::native::{NativeHistoryRewrite, history_boundary};
-        let Some(intent) = self.state.native.pending_rewrite.take() else {
+        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+        let Some(mut intent) = self.state.native.pending_rewrite.take() else {
             return;
         };
-        let conversation = &self.state.conversation;
-        if conversation.len() < intent.base_len
-            || history_boundary(&conversation[..intent.base_len]).ok()
-                != Some(intent.base_boundary.clone())
-        {
-            tracing::info!(kind = intent.kind, "native rewrite dropped: memory changed under it");
-            return;
-        }
-        let before = conversation.clone();
-        let mut after = intent.image.clone();
-        after.extend_from_slice(&before[intent.base_len..]);
-        let read = match tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            self.persistence.read_native_history(),
-        )
-        .await
-        {
-            Ok(Ok(Ok(read))) => read,
-            other => {
-                tracing::info!(
-                    kind = intent.kind,
-                    reason = ?other.map(|reply| reply.map(|read| read.map(|_| ()))),
-                    "native rewrite deferred: the disk authority could not be read"
-                );
+        let mut reconciled = false;
+        loop {
+            let conversation = &self.state.conversation;
+            if conversation.len() < intent.base_len
+                || history_boundary(&conversation[..intent.base_len]).ok()
+                    != Some(intent.base_boundary.clone())
+            {
+                tracing::info!(kind = intent.kind, "native rewrite dropped: memory changed under it");
                 return;
             }
-        };
-        let known = self.state.native.checkpoint.as_ref().map(|checkpoint| &checkpoint.bytes);
-        if read.checkpoint.as_ref().map(|checkpoint| &checkpoint.bytes) != known {
-            tracing::info!(
-                kind = intent.kind,
-                "native rewrite deferred: the disk authority is not the one memory knows"
-            );
-            return;
-        }
-        let write = match &read.checkpoint {
-            Some(checkpoint) => match checkpoint.prepare_rewrite(&before, &after) {
-                Ok(write) => Some(write),
-                Err(reason) => {
-                    tracing::warn!(kind = intent.kind, ?reason, "native rewrite deferred: compound refused");
+            let before = conversation.clone();
+            let mut after = intent.image.clone();
+            after.extend_from_slice(&before[intent.base_len..]);
+            // The plain path (no pending projection, no compound lineage) is the guarded replace:
+            // the storage refuses it under a compound authority and checks `before`.
+            let write = if self.native_rewrites_are_compound() {
+                let read = match tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    self.persistence.read_native_history(),
+                )
+                .await
+                {
+                    Ok(Ok(Ok(read))) => read,
+                    other => {
+                        tracing::info!(
+                            kind = intent.kind,
+                            reason = ?other.map(|reply| reply.map(|read| read.map(|_| ()))),
+                            "native rewrite deferred: the disk authority could not be read"
+                        );
+                        return;
+                    }
+                };
+                let known =
+                    self.state.native.checkpoint.as_ref().map(|checkpoint| &checkpoint.bytes);
+                if read.checkpoint.as_ref().map(|checkpoint| &checkpoint.bytes) != known {
+                    // A landed projection can stay pending for as long as no Selected turn
+                    // registers; reconcile it here so the rewrite does not defer forever.
+                    if !reconciled && self.state.native.pending_projection.is_some() {
+                        reconciled = true;
+                        let tail = before[intent.base_len..].to_vec();
+                        let result = self.reconcile_native_projection().await;
+                        let conversation = &self.state.conversation;
+                        let rebased = conversation.len().checked_sub(tail.len());
+                        if result.is_ok()
+                            && self.state.native.pending_projection.is_none()
+                            && intent.compaction
+                            && let Some(base_len) = rebased
+                            && history_boundary(&conversation[base_len..]).ok()
+                                == history_boundary(&tail).ok()
+                            && let Ok(base_boundary) = history_boundary(&conversation[..base_len])
+                        {
+                            tracing::info!(
+                                kind = intent.kind,
+                                "native rewrite retried on the reconciled history"
+                            );
+                            intent.base_len = base_len;
+                            intent.base_boundary = base_boundary;
+                            continue;
+                        }
+                        tracing::info!(
+                            kind = intent.kind,
+                            ?result,
+                            "native rewrite dropped: the pending projection was reconciled under it"
+                        );
+                        return;
+                    }
+                    tracing::info!(
+                        kind = intent.kind,
+                        "native rewrite deferred: the disk authority is not the one memory knows"
+                    );
                     return;
                 }
-            },
-            None => None,
-        };
-        let Ok(rewrite) = NativeHistoryRewrite::new(&before, &after, write.clone()) else {
-            return;
-        };
-        let acknowledged = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            self.persistence.persist_native_rewrite_and_ack(rewrite.clone()),
-        )
-        .await;
-        let landed = match acknowledged {
-            Ok(Ok(Ok(()))) => true,
-            Ok(Ok(Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::StaleHistory))) => false,
-            _ => self.native_rewrite_landed(&rewrite).await,
-        };
-        if !landed {
-            tracing::info!(kind = intent.kind, "native rewrite deferred: the compound did not commit");
+                match &read.checkpoint {
+                    Some(checkpoint) => match checkpoint.prepare_rewrite(&before, &after) {
+                        Ok(write) => Some(write),
+                        Err(reason) => {
+                            tracing::warn!(kind = intent.kind, ?reason, "native rewrite deferred: compound refused");
+                            return;
+                        }
+                    },
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let Ok(rewrite) = NativeHistoryRewrite::new(&before, &after, write.clone()) else {
+                return;
+            };
+            let acknowledged = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                self.persistence.persist_native_rewrite_and_ack(rewrite.clone()),
+            )
+            .await;
+            let landed = match acknowledged {
+                Ok(Ok(Ok(()))) => Some(true),
+                Ok(Ok(Err(NativeUnavailable::StaleHistory))) => Some(false),
+                _ => self.native_rewrite_landed(&rewrite).await,
+            };
+            match landed {
+                Some(true) => {}
+                Some(false) => {
+                    tracing::info!(kind = intent.kind, "native rewrite deferred: the rewrite did not commit");
+                    return;
+                }
+                None => {
+                    // The write may still land after both deadlines (formal's LATE): disk would
+                    // be rewritten with memory on the old history, so fail native closed.
+                    tracing::error!(
+                        kind = intent.kind,
+                        "native rewrite outcome unknown: native history fails closed"
+                    );
+                    self.state.native.unavailable = Some(NativeUnavailable::Indeterminate);
+                    return;
+                }
+            }
+            if let Some(write) = write {
+                self.state.native.checkpoint = Some(write.checkpoint);
+            }
+            self.install_rewritten_conversation(after, intent.compaction);
             return;
         }
-        if let Some(write) = write {
-            self.state.native.checkpoint = Some(write.checkpoint);
-        }
-        self.install_rewritten_conversation(after, intent.compaction);
     }
 
-    /// After an unacknowledged rewrite, whether its commit point is on disk.
+    /// After an unacknowledged rewrite, whether it is on disk; `None` when that is unknown.
     async fn native_rewrite_landed(
         &mut self,
         rewrite: &crate::persistence::native::NativeHistoryRewrite,
-    ) -> bool {
+    ) -> Option<bool> {
         let Ok(Ok(Ok(read))) = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             self.persistence.read_native_reconcile(),
         )
         .await
         else {
-            return false;
+            return None;
         };
-        match &rewrite.write {
+        Some(match &rewrite.write {
             Some(write) => read.authority.as_deref() == Some(write.authority_bytes.as_ref()),
-            None => read.authority.is_none() && read.chat == rewrite.image_bytes,
-        }
+            None => read.chat == rewrite.image_bytes,
+        })
     }
 
     /// Memory takes a committed rewrite; a compaction also reseeds token totals.
@@ -1621,11 +1681,12 @@ impl ChatStateActor {
         is_compaction: bool,
     ) {
         if is_compaction
-            && self.native_rewrites_are_compound()
+            && self.rewrites_settle()
             && let Ok(base_boundary) =
                 crate::persistence::native::history_boundary(&self.state.conversation)
         {
-            // n15 split: a compaction is a native compound; memory waits for its commit.
+            // n15 split: a compaction is a native compound, or the guarded replace on the plain
+            // path; memory waits for its ack either way.
             self.state.native.pending_rewrite =
                 Some(crate::persistence::native::NativeRewriteIntent {
                     kind: "compaction",

@@ -760,8 +760,8 @@ fn n15_c36_never_landed_reconcile_clears_pending_and_keeps_the_prompt() {
 
 // ---- rewrites of memory's `before` prefix while the projection is pending ----
 
-/// Rewrite trace, failed replace: landed late, the prompt, then a compaction whose chat replace
-/// is lost (the worker only warns). Memory holds the compacted image, the chat file the after
+/// Rewrite trace, failed replace: landed late, the prompt, then a compaction whose write fails
+/// (the compound's image write meets other bytes, after the reconcile it runs first). Memory holds the compacted image, the chat file the after
 /// image and the prompt. Reconcile must not adopt the after image over memory; it re-derives
 /// memory from the chat file, as a restart would, and drops the pending record. Kills
 /// M-clear-first (drop pending before re-deriving: memory and the chat file stay apart).
@@ -772,12 +772,14 @@ fn n15_trace_rewrite_failed_replace_rederives_memory_from_the_chat_file() {
         n15_land_late(&fixture).await;
         let prompt = ConversationItem::user(N15_PROMPT);
         n15_append(&fixture, vec![prompt.clone()]).await;
-        fixture
-            .session
-            .drop_chat_replace
-            .store(true, std::sync::atomic::Ordering::SeqCst);
         let compacted = vec![ConversationItem::user("n15 compacted summary"), prompt.clone()];
+        let image = n15_native_history_dir(fixture.directory.path()).join("history").join(format!(
+            "{}.jsonl",
+            xai_chat_state::persistence::native::digest(&n15_jsonl(&compacted))
+        ));
+        std::fs::write(&image, b"n15 not the image").unwrap();
         n15_compact(&fixture, compacted.clone()).await;
+        std::fs::remove_file(&image).unwrap();
         let mut on_disk = n15_after_items(&fixture);
         on_disk.push(prompt);
         assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&on_disk), "setup: the compaction write was lost");
@@ -798,11 +800,12 @@ fn n15_trace_rewrite_failed_replace_rederives_memory_from_the_chat_file() {
 }
 
 /// Rewrite trace, the wedge: landed late, the prompt, then a compaction. The compaction is a
-/// compound whose CAS on the authority is stale while the landed projection is pending, so it is
-/// deferred (memory and the chat file keep after ++ prompt). Later Selected registrations are not
-/// refused, the pending record clears, and memory equals the chat file.
+/// compound whose CAS on the authority is stale while the landed projection is pending, so it
+/// reconciles the pending record first (the rebase onto the prompt) and then commits on the
+/// rebased history. Later Selected registrations are not refused, nothing is pending, and memory
+/// equals the chat file.
 #[test]
-fn n15_c38_trace_rewrite_landed_then_compaction_is_deferred_and_does_not_wedge_selected_registration() {
+fn n15_c38_trace_rewrite_landed_then_compaction_reconciles_first_and_does_not_wedge_selected_registration() {
     n15_local(async {
         let (fixture, _) = n15_refused_fixture().await;
         n15_land_late(&fixture).await;
@@ -810,9 +813,9 @@ fn n15_c38_trace_rewrite_landed_then_compaction_is_deferred_and_does_not_wedge_s
         n15_append(&fixture, vec![prompt.clone()]).await;
         let compacted = vec![ConversationItem::user("n15 compacted summary"), prompt.clone()];
         n15_compact(&fixture, compacted.clone()).await;
-        let mut expected = n15_after_items(&fixture);
-        expected.push(prompt);
-        assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&expected), "setup: the compaction was deferred");
+        let _ = prompt;
+        let expected = compacted.clone();
+        assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&expected), "setup: the compaction committed after the reconcile");
         let mut refusals = Vec::new();
         for attempt in ["n15-rewrite-1", "n15-rewrite-2"] {
             if let Err(reason) = n15_register(&fixture, attempt).await {
@@ -822,7 +825,7 @@ fn n15_c38_trace_rewrite_landed_then_compaction_is_deferred_and_does_not_wedge_s
         assert!(refusals.is_empty(), "Selected registration refused: {refusals:?}");
         assert!(!n15_pending(&fixture).await, "the projection is still pending");
         let memory = n15_memory(&fixture).await;
-        assert_eq!(n15_jsonl(&memory), n15_jsonl(&expected), "memory is not after ++ prompt");
+        assert_eq!(n15_jsonl(&memory), n15_jsonl(&expected), "memory lost the compaction");
         assert_eq!(n15_jsonl(&memory), n15_chat_bytes(&fixture), "memory and the chat file disagree");
         n15_assert_no_defect();
     });
