@@ -1518,6 +1518,9 @@ pub struct PersistenceHandle {
     pub tx: mpsc::UnboundedSender<PersistenceMsg>,
     noop: bool,
     disk_full_rx: watch::Receiver<bool>,
+    /// kp-wedge item 1 (c_raw): the pin of the raw chat bytes the load that made this handle
+    /// read; the session's chat-state actor takes it once.
+    loaded_pin: Arc<std::sync::Mutex<Option<xai_chat_state::persistence::native::LoadedHistoryPin>>>,
 }
 
 fn actor_channel() -> (
@@ -1533,6 +1536,7 @@ fn actor_channel() -> (
         tx,
         noop: false,
         disk_full_rx,
+        loaded_pin: Default::default(),
     };
     (handle, rx, weak, disk_full_tx)
 }
@@ -1581,6 +1585,7 @@ impl PersistenceHandle {
             tx,
             noop: false,
             disk_full_rx,
+            loaded_pin: Default::default(),
         }
     }
 
@@ -1590,11 +1595,21 @@ impl PersistenceHandle {
             tx,
             noop: true,
             disk_full_rx: watch::channel(false).1,
+            loaded_pin: Default::default(),
         }
     }
 
     pub fn is_noop(&self) -> bool {
         self.noop
+    }
+
+    /// Hand the pin of the load that made this handle to its chat-state actor (once).
+    pub(crate) fn set_loaded_history_pin(&self, pin: Option<xai_chat_state::persistence::native::LoadedHistoryPin>) {
+        *self.loaded_pin.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = pin;
+    }
+
+    pub(crate) fn take_loaded_history_pin(&self) -> Option<xai_chat_state::persistence::native::LoadedHistoryPin> {
+        self.loaded_pin.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take()
     }
 
     #[cfg(test)]
@@ -3331,6 +3346,7 @@ pub(crate) async fn load_light(
     let updates_file_path = storage.updates_file_path(&loaded_info);
     let rewind_points_file_path = storage.rewind_points_file_path(&loaded_info);
 
+    let chat_pin = persisted.chat_pin.take();
     let persisted_info = PersistedInfo {
         summary: persisted.summary,
         chat_history: persisted.chat_history,
@@ -3345,6 +3361,7 @@ pub(crate) async fn load_light(
     };
 
     let (handle, rx, summary_tx, disk_full_tx) = actor_channel();
+    handle.set_loaded_history_pin(chat_pin);
     let legacy_sync_registration = register_legacy_sync(&loaded_info, &handle.tx);
 
     let storage: Arc<dyn StorageAdapter> = Arc::new(storage);
