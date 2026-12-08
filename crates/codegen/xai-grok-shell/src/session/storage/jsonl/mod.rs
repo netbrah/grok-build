@@ -2327,7 +2327,18 @@ impl StorageAdapter for JsonlStorageAdapter {
                                 == Some("native_compound_commit")
                         },
                     ),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        // A missing authority.json beside other native control files is a partial
+                        // retire, not a session without native authority (as
+                        // native_generation_sync treats it).
+                        let mut published = false;
+                        for name in ["authority.required", "current.json", "backup.json"] {
+                            if std::fs::symlink_metadata(native.join(name)).is_ok() {
+                                published = true;
+                            }
+                        }
+                        published
+                    }
                     Err(_) => true,
                 };
                 if compound {
