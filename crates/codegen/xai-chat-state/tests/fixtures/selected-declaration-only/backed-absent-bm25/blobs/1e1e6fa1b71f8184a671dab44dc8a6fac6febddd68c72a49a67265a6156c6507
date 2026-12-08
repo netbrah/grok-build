@@ -1,0 +1,1 @@
+{"version":1,"namespace_kind":"grok_build","qualified_namespace":"fixture","child_name":"tool_search_tool_bm25","schema":{"kind":"eligible_schema","byte_len":62,"digest":"32062bdb9024160d3b9816f12ba2f337808ee107449f8bf08d55b0026944f51e"},"binding":{"kind":"producing_binding","byte_len":129,"digest":"2294c3641c9e034f3237fd05ea02ce59537bc937995e7c0f515ba56f4850fa7b"}}

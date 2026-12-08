@@ -2395,6 +2395,7 @@ fn k1_prepare(
             authorship: &authorship,
         },
         &NativeProjectionInputs {
+            messages_replay_declarations: &xai_grok_sampling_types::conversation::native_search_history::NativeMessagesReplayDeclarations::default(),
             target_model_id: &model,
             target: &route,
             tools: &request.tools,
@@ -3923,6 +3924,7 @@ fn k2_core(
             authorship: &authorship,
         },
         &NativeProjectionInputs {
+            messages_replay_declarations: &xai_grok_sampling_types::conversation::native_search_history::NativeMessagesReplayDeclarations::for_request(request, &target),
             target_model_id: &domain.model,
             target: &target,
             tools: &request.tools,

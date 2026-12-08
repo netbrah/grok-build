@@ -1,0 +1,1 @@
+{"version":1,"namespace_kind":"grok_build","qualified_namespace":"grok_build","child_name":"monitor","schema":{"kind":"eligible_schema","byte_len":252,"digest":"48f0040e611ef5d59720099ab85f33cd873b6b66cc2bac664a8c9bd65007f2b2"},"binding":{"kind":"producing_binding","byte_len":150,"digest":"b8ce1fcc843bda8d71d15bf2f27389ec74a4430c80d4c99a247eaccf89c6b657"}}
