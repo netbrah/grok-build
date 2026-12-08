@@ -17944,9 +17944,12 @@ async fn n15x_resumed(legacy: &[u8], op: N15xOp) -> (Vec<u8>, Vec<ConversationIt
     let restored = xai_chat_state::ChatStateActor::spawn(
         full.chat_history,
         sampling,
-        Box::new(crate::session::chat_persistence::ChannelChatPersistence::new(
-            session.persistence.tx.clone(),
-        )),
+        Box::new(
+            crate::session::chat_persistence::ChannelChatPersistence::new(
+                session.persistence.tx.clone(),
+            )
+            .with_loaded_history_pin(full.chat_pin),
+        ),
         event_tx,
         cancel.clone(),
     );

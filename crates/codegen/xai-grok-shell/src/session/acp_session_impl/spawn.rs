@@ -739,8 +739,8 @@ pub(crate) async fn spawn_session_actor(
         conversation.clone(),
         chat_state_sampling_config,
         actor_pruning_config,
-        Box::new(super::chat_persistence::ChannelChatPersistence::new(
-            persistence.tx.clone(),
+        Box::new(super::chat_persistence::ChannelChatPersistence::from_handle(
+            &persistence,
         )),
         chat_state_event_tx,
         tokio_util::sync::CancellationToken::new(),

@@ -1103,6 +1103,19 @@ impl JsonlStorageAdapter {
         max_bytes: usize,
         max_items: usize,
     ) -> io::Result<Vec<ConversationItem>> {
+        self.read_chat_history_sync_pinned(path, chat_format_version, max_bytes, max_items)
+            .map(|(items, _)| items)
+    }
+    /// The load, plus the pin of the raw bytes it read under its lock (kp-wedge item 1, c_raw).
+    /// No pin when a lossy load's quarantine copy could not be made durable: a rewrite over
+    /// such a load must not run.
+    fn read_chat_history_sync_pinned(
+        &self,
+        path: PathBuf,
+        chat_format_version: u8,
+        max_bytes: usize,
+        max_items: usize,
+    ) -> io::Result<(Vec<ConversationItem>, Option<xai_chat_state::persistence::native::LoadedHistoryPin>)> {
         let _locks = HistoryIoLocks::acquire(
             &path,
             "read",
@@ -1124,7 +1137,7 @@ impl JsonlStorageAdapter {
             return if native.is_some() {
                 Err(invalid())
             } else {
-                Ok(Vec::new())
+                Ok((Vec::new(), None))
             };
         }
         // merge: size and symlink caps around the extracted parser
@@ -1178,15 +1191,16 @@ impl JsonlStorageAdapter {
             stripped,
             first_skipped,
         } = load;
+        let mut quarantine_durable = true;
         if first_skipped.is_some() || stripped > 0 {
-            let quarantine = path.with_extension("jsonl.corrupt");
-            if !quarantine.exists()
-                && let Err(e) = std::fs::copy(&path, &quarantine)
-            {
+            // kp-wedge item 1 (c_raw): a rewrite may later replace these bytes, so the copy of
+            // exactly these bytes must be durable first (file and directory synced).
+            if let Err(e) = durable_quarantine(&path, &contents) {
+                quarantine_durable = false;
                 tracing::warn!(
                     error = %e,
-                    path = %quarantine.display(),
-                    "failed to write chat history quarantine copy"
+                    path = %path.display(),
+                    "failed to write a durable chat history quarantine copy; rewrites stay refused"
                 );
             }
         }
@@ -1218,7 +1232,10 @@ impl JsonlStorageAdapter {
                 "reconstructed legacy reasoning siblings from pre-sibling-split session"
             );
         }
-        Ok(items)
+        let pin = quarantine_durable
+            .then(|| xai_chat_state::persistence::native::LoadedHistoryPin::new(&contents, &items))
+            .flatten();
+        Ok((items, pin))
     }
     /// Apply a typed [`SummaryPatch`](super::summary_write::SummaryPatch) to this session's `summary.json` under an exclusive sidecar lock.
     /// The read-modify-write thus serializes against every other writer (including a second persistence actor on reconnect, or another process).
@@ -1716,7 +1733,8 @@ impl StorageAdapter for JsonlStorageAdapter {
         let summary = self.read_summary_sync(info)?;
         let chat_file = self.chat_file(info);
         self.ensure_chat_history(info, summary.chat_format_version)?;
-        let chat_history = self.read_chat_history_sync(chat_file, summary.chat_format_version)?;
+        let (chat_history, chat_pin) =
+            self.read_chat_history_sync_pinned(chat_file, summary.chat_format_version, usize::MAX, usize::MAX)?;
         let updates = self.read_updates_jsonl(self.updates_file(info))?;
         let plan_state = self.read_optional_json_sync::<TodoState>(&self.plan_file(info))?;
         let plan_mode_state = self
@@ -1739,6 +1757,7 @@ impl StorageAdapter for JsonlStorageAdapter {
         let result = PersistedData {
             summary,
             chat_history,
+            chat_pin,
             updates,
             plan_state,
             plan_mode_state,
@@ -1771,7 +1790,8 @@ impl StorageAdapter for JsonlStorageAdapter {
         let summary = self.read_summary_sync(info)?;
         let chat_file = self.chat_file(info);
         self.ensure_chat_history(info, summary.chat_format_version)?;
-        let chat_history = self.read_chat_history_sync(chat_file, summary.chat_format_version)?;
+        let (chat_history, chat_pin) =
+            self.read_chat_history_sync_pinned(chat_file, summary.chat_format_version, usize::MAX, usize::MAX)?;
         let plan_state = self.read_optional_json_sync::<TodoState>(&self.plan_file(info))?;
         let plan_mode_state = self
             .read_optional_json_sync::<crate::session::plan_mode::PlanModeSnapshot>(
@@ -1792,6 +1812,7 @@ impl StorageAdapter for JsonlStorageAdapter {
         let result = super::PersistedDataLight {
             summary,
             chat_history,
+            chat_pin,
             plan_state,
             plan_mode_state,
             signals,
@@ -1934,7 +1955,8 @@ impl StorageAdapter for JsonlStorageAdapter {
                     return Err(NativeUnavailable::StaleHistory);
                 }
                 let bytes = std::fs::read(&chat).map_err(|_| NativeUnavailable::StaleHistory)?;
-                let history = xai_chat_state::persistence::native::strict_history_jsonl(&bytes)?;
+                // kp-wedge item 1 (c_raw): the history the load makes of these bytes.
+                let history = normalized_history(&adapter, &info, &bytes);
                 checkpoint.matches_history(&history)?;
                 Ok(xai_chat_state::persistence::native::NativeRead {
                     lineage,
@@ -2390,11 +2412,22 @@ impl StorageAdapter for JsonlStorageAdapter {
                 return Err(NativeUnavailable::StaleHistory);
             }
             let before = read_before()?;
-            let before_items = strict_history_jsonl(&before)?;
-            if history_boundary(&before_items)? != write.commit.before.boundary {
+            // kp-wedge item 1 (c_raw): `before` may be the raw bytes a load normalized; parse
+            // them as the load did, and bind exactly those bytes.
+            let before_items = normalized_history(&adapter, &info, &before);
+            let before_boundary = history_boundary(&before_items)?;
+            if before_boundary != write.commit.before.boundary {
                 return Err(NativeUnavailable::StaleHistory);
             }
-            let derived = previous.prepare_rewrite(&before_items, &image)?;
+            let derived = previous.prepare_rewrite_from(
+                xai_grok_sampling_types::conversation::native_search_history::NativeHistoryBefore {
+                    boundary: before_boundary,
+                    byte_len: before.len() as u64,
+                    raw_digest: digest(&before),
+                },
+                &before_items,
+                &image,
+            )?;
             if derived.authority_bytes != write.authority_bytes
                 || derived.checkpoint.bytes != write.checkpoint.bytes
             {
@@ -3682,6 +3715,46 @@ fn parse_chat_history_lines(contents: &[u8], chat_format_version: u8) -> ChatHis
         stripped,
         first_skipped,
     }
+}
+
+/// kp-wedge item 1 (c_raw): copy `contents` (the bytes a lossy load read from `path`) to its
+/// quarantine and sync the copy and the directory. An existing `*.jsonl.corrupt` with other bytes
+/// is kept and the copy goes beside it under a digest suffix.
+fn durable_quarantine(path: &std::path::Path, contents: &[u8]) -> io::Result<()> {
+    let mut quarantine = path.with_extension("jsonl.corrupt");
+    if std::fs::symlink_metadata(&quarantine).is_ok() {
+        let same = std::fs::read(&quarantine).is_ok_and(|existing| existing == contents);
+        if !same {
+            let digest = xai_chat_state::persistence::native::digest(contents);
+            quarantine = path.with_extension(format!("jsonl.corrupt.{}", &digest[..16]));
+        }
+    }
+    let file = if std::fs::symlink_metadata(&quarantine).is_ok() {
+        if std::fs::read(&quarantine)? != contents {
+            return Err(io::Error::other("quarantine copy differs from the loaded bytes"));
+        }
+        std::fs::File::open(&quarantine)?
+    } else {
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&quarantine)?;
+        std::io::Write::write_all(&mut file, contents)?;
+        file
+    };
+    super::sync_file_durable(&file)?;
+    super::sync_parent_dir_durable(&quarantine)
+}
+
+/// The history a load would make of `bytes` (kp-wedge item 1, c_raw): the normalizing loader,
+/// with the session's chat format version.
+fn normalized_history(
+    adapter: &JsonlStorageAdapter,
+    info: &Info,
+    bytes: &[u8],
+) -> Vec<ConversationItem> {
+    let version = adapter
+        .read_summary_sync(info)
+        .map(|summary| summary.chat_format_version)
+        .unwrap_or(crate::session::persistence::CHAT_FORMAT_VERSION);
+    parse_chat_history_lines(bytes, version).items
 }
 
 #[cfg(test)]
