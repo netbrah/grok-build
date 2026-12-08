@@ -13659,6 +13659,19 @@ struct KpbDisk {
     hold_native: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Inject a failed native read (the bootstrap leaves native unavailable).
     fail_read: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Hold the native read unanswered (a read that never returns).
+    hold_read: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    held_reads: std::sync::Arc<
+        std::sync::Mutex<
+            Vec<
+                tokio::sync::oneshot::Sender<
+                    Result<crate::persistence::native::NativeRead, S3lUnavailable>,
+                >,
+            >,
+        >,
+    >,
+    /// Apply native writes to the disk but hold their acknowledgements (written, never acked).
+    apply_then_hold: std::sync::Arc<std::sync::atomic::AtomicBool>,
     held: std::sync::Arc<
         std::sync::Mutex<
             Vec<
@@ -13718,6 +13731,10 @@ impl crate::ChatPersistence for KpbPersistence {
         Result<crate::persistence::native::NativeRead, S3lUnavailable>,
     > {
         let (tx, rx) = tokio::sync::oneshot::channel();
+        if self.0.hold_read.load(std::sync::atomic::Ordering::SeqCst) {
+            self.0.held_reads.lock().unwrap().push(tx);
+            return rx;
+        }
         if self.0.fail_read.load(std::sync::atomic::Ordering::SeqCst) {
             let _ = tx.send(Err(S3lUnavailable::Persistence));
             return rx;
@@ -13777,6 +13794,10 @@ impl KpbDisk {
             *stored = Some(write.checkpoint);
             Ok(ack)
         };
+        if self.apply_then_hold.load(SeqCst) {
+            self.held.lock().unwrap().push(tx);
+            return rx;
+        }
         let _ = tx.send(result);
         rx
     }
@@ -15557,6 +15578,37 @@ impl crate::ChatPersistence for KpihGatedPersistence {
     }
 }
 
+/// A two-member discovery attempt with its view roles and digests, and the model output items
+/// the turn would push for it.
+fn kpih_attempt_and_items() -> (
+    xai_grok_sampling_types::conversation::native_search_history::NativeAttemptEvidence,
+    Vec<ConversationItem>,
+) {
+    let mut attempt = u3_reference_attempt(&["alpha__lookup", "zeta__fetch"]);
+    let items: Vec<_> = attempt
+        .blocks
+        .iter()
+        .map(
+            |block| xai_grok_sampling_types::ConversationItem::Discovery {
+                item: xai_grok_sampling_types::tool_search::ToolSearchItem::from_wire(
+                    serde_json::from_str(&block.raw).unwrap(),
+                )
+                .unwrap(),
+            },
+        )
+        .collect();
+    attempt.view_roles = vec![Some((0, "Discovery".into())), Some((1, "Discovery".into()))];
+    attempt.view_digests = items
+        .iter()
+        .map(|item| {
+            crate::persistence::native::history_boundary(std::slice::from_ref(item))
+                .unwrap()
+                .digest
+        })
+        .collect();
+    (attempt, items)
+}
+
 /// The shell waits 6 s for an evidence acknowledgement and then handles the request's next
 /// events. Once `Completed` released the request, its `End` evidence arrives unowned and
 /// revokes the lease's view (`sampling_events.rs`, `NativeAttemptEvidence` arm). On a busy
@@ -15594,28 +15646,7 @@ async fn kpih_end_revocation_during_capture_write_keeps_attempt_authorized() {
         .begin_native_primary_capture("mock".into(), request.into(), 1, None)
         .await
         .unwrap();
-    let mut attempt = u3_reference_attempt(&["alpha__lookup", "zeta__fetch"]);
-    let items: Vec<_> = attempt
-        .blocks
-        .iter()
-        .map(
-            |block| xai_grok_sampling_types::ConversationItem::Discovery {
-                item: xai_grok_sampling_types::tool_search::ToolSearchItem::from_wire(
-                    serde_json::from_str(&block.raw).unwrap(),
-                )
-                .unwrap(),
-            },
-        )
-        .collect();
-    attempt.view_roles = vec![Some((0, "Discovery".into())), Some((1, "Discovery".into()))];
-    attempt.view_digests = items
-        .iter()
-        .map(|item| {
-            crate::persistence::native::history_boundary(std::slice::from_ref(item))
-                .unwrap()
-                .digest
-        })
-        .collect();
+    let (attempt, items) = kpih_attempt_and_items();
     assert!(
         lease.view_authorized(),
         "the turn owns the request when the attempt is delivered"
@@ -15692,4 +15723,379 @@ async fn kpih_end_revocation_during_capture_write_keeps_attempt_authorized() {
         "every output member of the committed response has its view item"
     );
     token.cancel();
+}
+
+// ============================================================================
+// kp-ih: every native-history wait that expires logs a warning and fails closed
+// ============================================================================
+
+/// Collects the `WARN`/`ERROR` events of the thread that installed it, one line per event
+/// (`LEVEL field=value ...`).
+#[derive(Clone, Default)]
+struct KpihWarnLog(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+struct KpihFields(String);
+
+impl tracing::field::Visit for KpihFields {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        use std::fmt::Write;
+        let _ = write!(self.0, " {}={value:?}", field.name());
+    }
+}
+
+impl tracing::Subscriber for KpihWarnLog {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::WARN
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut fields = KpihFields(String::new());
+        event.record(&mut fields);
+        self.0
+            .lock()
+            .unwrap()
+            .push(format!("{}{}", event.metadata().level(), fields.0));
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+impl KpihWarnLog {
+    /// The warnings naming `site`.
+    fn site(&self, site: &str) -> Vec<String> {
+        let needle = format!("site=\"{site}\"");
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.contains(&needle))
+            .cloned()
+            .collect()
+    }
+    fn all(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+/// `field=<number>` out of one warning line.
+fn kpih_field_ms(line: &str, field: &str) -> u64 {
+    let rest = line.split(&format!(" {field}=")).nth(1).unwrap();
+    rest.split(' ').next().unwrap().parse().unwrap()
+}
+
+const KPIH_SHORT_LIMIT: Duration = Duration::from_millis(300);
+
+fn kpih_stored_generation(disk: &KpbDisk) -> Option<u64> {
+    disk.checkpoint
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|checkpoint| checkpoint.record.generation)
+}
+
+fn kpih_spawn(
+    disk: &KpbDisk,
+    timeouts: crate::actor::NativeTimeouts,
+) -> (
+    crate::handle::ChatStateHandle,
+    tokio_util::sync::CancellationToken,
+) {
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let token = tokio_util::sync::CancellationToken::new();
+    let handle = ChatStateActor::spawn_with_native_timeouts(
+        Vec::new(),
+        test_config(),
+        Default::default(),
+        Box::new(KpbPersistence(disk.clone())),
+        event_tx,
+        token.clone(),
+        timeouts,
+    );
+    (handle, token)
+}
+
+/// Stall the accepted attempt's capture write past the capture limit (shortened from 30 s to
+/// 300 ms by the test hook) and check what the user sees and what the disk holds.
+/// `written` selects the disk's side of the stall: the write never reached the disk, or it
+/// reached the disk and only its acknowledgement is late.
+async fn kpih_capture_write_stall_leg(written: bool) {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let log = KpihWarnLog::default();
+    let _subscriber = tracing::subscriber::set_default(log.clone());
+    let disk = KpbDisk::default();
+    let (handle, token) = kpih_spawn(
+        &disk,
+        crate::actor::NativeTimeouts {
+            capture_write: KPIH_SHORT_LIMIT,
+            ..crate::actor::NativeTimeouts::PRODUCTION
+        },
+    );
+    let request = "kpih-stall";
+    let lease = handle
+        .begin_native_primary_capture("mock".into(), request.into(), 1, None)
+        .await
+        .unwrap();
+    let (attempt, _items) = kpih_attempt_and_items();
+    let before = kpih_stored_generation(&disk);
+    let stall = if written {
+        &disk.apply_then_hold
+    } else {
+        &disk.hold_native
+    };
+    stall.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let started = std::time::Instant::now();
+    let refused = handle
+        .append_native_evidence(
+            request.into(),
+            lease.clone(),
+            NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt)),
+        )
+        .await;
+    let waited = started.elapsed();
+    assert_eq!(
+        refused.err(),
+        Some(NativeUnavailable::Indeterminate),
+        "written={written}: the stalled capture write refuses Indeterminate"
+    );
+    assert!(
+        waited >= KPIH_SHORT_LIMIT && waited < Duration::from_secs(5),
+        "written={written}: the refusal comes at the configured limit, waited={waited:?}"
+    );
+
+    // The warning names the site and carries the configured limit and the time spent.
+    let warned = log.site("capture_write");
+    assert_eq!(
+        warned.len(),
+        1,
+        "written={written}: warnings: {:?}",
+        log.all()
+    );
+    assert!(warned[0].starts_with("WARN "), "{}", warned[0]);
+    assert_eq!(kpih_field_ms(&warned[0], "limit_ms"), 300, "{}", warned[0]);
+    assert!(
+        kpih_field_ms(&warned[0], "elapsed_ms") >= 300,
+        "{}",
+        warned[0]
+    );
+    assert_eq!(
+        log.all().len(),
+        1,
+        "written={written}: no other warning: {:?}",
+        log.all()
+    );
+
+    // Disk: nothing written, or written and holding a generation past the old one.
+    let after = kpih_stored_generation(&disk);
+    if written {
+        assert!(
+            after > before,
+            "written={written}: the write is on disk: before={before:?} after={after:?}"
+        );
+    } else {
+        assert_eq!(after, before, "written={written}: nothing reached the disk");
+    }
+
+    // The next prompt: history still takes it; native history refuses visibly.
+    handle.push_user_message(ConversationItem::user("next prompt"));
+    let conversation = handle.get_conversation().await;
+    assert!(
+        conversation.iter().any(|item| matches!(
+            item,
+            ConversationItem::User(user) if user.content.iter().any(|part| matches!(
+                part,
+                xai_grok_sampling_types::ContentPart::Text { text } if &**text == "next prompt"
+            ))
+        )),
+        "written={written}: the next prompt is accepted: {conversation:?}"
+    );
+    assert_eq!(
+        handle.read_native_history().await.err(),
+        Some(NativeUnavailable::Indeterminate),
+        "written={written}: a Selected read refuses visibly"
+    );
+    assert_eq!(
+        handle
+            .begin_native_primary_capture("mock".into(), "kpih-next".into(), 2, None)
+            .await
+            .err(),
+        Some(NativeUnavailable::Indeterminate),
+        "written={written}: the next Selected capture refuses visibly"
+    );
+    token.cancel();
+
+    // Reopen from the disk as it stands.
+    stall.store(false, std::sync::atomic::Ordering::SeqCst);
+    let history = disk.history.lock().unwrap().clone();
+    let reopened = kpb_actor_with(history, &disk, test_config()).await;
+    assert_eq!(
+        reopened.state.native.lineage.as_deref(),
+        Some("mock"),
+        "written={written}: the reopened session reads its lineage"
+    );
+    assert_eq!(
+        reopened
+            .state
+            .native
+            .checkpoint
+            .as_ref()
+            .map(|c| c.record.generation),
+        after,
+        "written={written}: the reopened session loads exactly what is on disk"
+    );
+    assert_eq!(
+        reopened.state.native.unavailable, None,
+        "written={written}: the reopen loads cleanly"
+    );
+}
+
+#[tokio::test]
+async fn kpih_capture_write_stall_refuses_indeterminate_and_logs_when_nothing_was_written() {
+    kpih_capture_write_stall_leg(false).await;
+}
+
+#[tokio::test]
+async fn kpih_capture_write_stall_refuses_indeterminate_and_logs_when_written_but_unacked() {
+    kpih_capture_write_stall_leg(true).await;
+}
+
+/// The primary-decision write is the second 5 s site: a stalled `Committed` resolution
+/// refuses Indeterminate, logs, and leaves the disk on the attempt's generation.
+#[tokio::test]
+async fn kpih_primary_write_stall_refuses_indeterminate_and_logs() {
+    use crate::persistence::native::NativePrimaryDecision;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let log = KpihWarnLog::default();
+    let _subscriber = tracing::subscriber::set_default(log.clone());
+    let disk = KpbDisk::default();
+    let (handle, token) = kpih_spawn(
+        &disk,
+        crate::actor::NativeTimeouts {
+            primary_write: KPIH_SHORT_LIMIT,
+            ..crate::actor::NativeTimeouts::PRODUCTION
+        },
+    );
+    let request = "kpih-primary";
+    let lease = handle
+        .begin_native_primary_capture("mock".into(), request.into(), 1, None)
+        .await
+        .unwrap();
+    let (attempt, items) = kpih_attempt_and_items();
+    handle
+        .append_native_evidence(
+            request.into(),
+            lease.clone(),
+            NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt)),
+        )
+        .await
+        .unwrap();
+    for item in &items {
+        handle.push_model_output(item.clone());
+    }
+    handle.get_conversation().await;
+    let attempt_generation = kpih_stored_generation(&disk);
+    assert!(attempt_generation.is_some());
+    assert!(log.all().is_empty(), "{:?}", log.all());
+
+    disk.hold_native
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let refused = handle
+        .resolve_native_primary(lease, NativePrimaryDecision::Committed)
+        .await;
+    assert_eq!(refused.err(), Some(NativeUnavailable::Indeterminate));
+    let warned = log.site("primary_write");
+    assert_eq!(warned.len(), 1, "{:?}", log.all());
+    assert_eq!(kpih_field_ms(&warned[0], "limit_ms"), 300, "{}", warned[0]);
+    assert!(
+        kpih_field_ms(&warned[0], "elapsed_ms") >= 300,
+        "{}",
+        warned[0]
+    );
+    assert_eq!(kpih_stored_generation(&disk), attempt_generation);
+    assert_eq!(
+        handle.read_native_history().await.err(),
+        Some(NativeUnavailable::Indeterminate)
+    );
+    token.cancel();
+}
+
+/// The bootstrap read is the third 5 s site: a read that never returns leaves native history
+/// unavailable (Indeterminate) and logs; the actor still starts.
+#[tokio::test]
+async fn kpih_bootstrap_read_stall_marks_indeterminate_and_logs() {
+    let log = KpihWarnLog::default();
+    let _subscriber = tracing::subscriber::set_default(log.clone());
+    let disk = KpbDisk::default();
+    disk.hold_read
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (_tx, rx) = mpsc::unbounded_channel();
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let mut actor = ChatStateActor {
+        state: super::state::ChatState::new(Vec::new(), test_config()),
+        pruning_config: Default::default(),
+        persistence: Box::new(KpbPersistence(disk.clone())),
+        cmd_rx: rx,
+        event_tx,
+        cancellation_token: tokio_util::sync::CancellationToken::new(),
+        native_build_sequence: 0,
+        actor_nonce: 1,
+        native_timeouts: crate::actor::NativeTimeouts {
+            bootstrap_read: KPIH_SHORT_LIMIT,
+            ..crate::actor::NativeTimeouts::PRODUCTION
+        },
+    };
+    actor.bootstrap_native_history().await;
+    assert_eq!(
+        actor.state.native.unavailable,
+        Some(S3lUnavailable::Indeterminate)
+    );
+    let warned = log.site("bootstrap_read");
+    assert_eq!(warned.len(), 1, "{:?}", log.all());
+    assert_eq!(kpih_field_ms(&warned[0], "limit_ms"), 300, "{}", warned[0]);
+    assert!(
+        kpih_field_ms(&warned[0], "elapsed_ms") >= 300,
+        "{}",
+        warned[0]
+    );
+}
+
+/// The cancel-acknowledgement settle is the fourth 5 s site: two held acknowledgements share
+/// one deadline and log one warning.
+#[tokio::test]
+async fn kpih_cancel_ack_settle_stall_marks_indeterminate_and_logs_once() {
+    use crate::persistence::native::NativeCancelAck;
+    let log = KpihWarnLog::default();
+    let _subscriber = tracing::subscriber::set_default(log.clone());
+    let (base, items, _) = kpb_live();
+    let disk = KpbDisk::with(&base);
+    let mut actor = kpb_session(&items, &disk).await;
+    actor.native_timeouts.cancel_settle = KPIH_SHORT_LIMIT;
+    kpb_selected(&mut actor);
+    disk.hold_native
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    actor.push_user_message(ConversationItem::user("next prompt"));
+    let (_held, receiver) = tokio::sync::oneshot::channel();
+    actor.state.native.cancel_ack.push(NativeCancelAck {
+        receiver,
+        generation: 99,
+        digest: "held".into(),
+    });
+    assert_eq!(actor.state.native.cancel_ack.len(), 2);
+    actor.settle_native_cancel_ack().await;
+    assert_eq!(
+        actor.state.native.unavailable,
+        Some(S3lUnavailable::Indeterminate)
+    );
+    let warned = log.site("cancel_ack_settle");
+    assert_eq!(warned.len(), 1, "{:?}", log.all());
+    assert_eq!(kpih_field_ms(&warned[0], "limit_ms"), 300, "{}", warned[0]);
+    assert!(
+        kpih_field_ms(&warned[0], "elapsed_ms") >= 300,
+        "{}",
+        warned[0]
+    );
 }
