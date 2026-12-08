@@ -1,0 +1,40 @@
+BlobReopenImpl traces (PR #46 c4f9f88a). Compact form: state, action, changed variables.
+
+Error: Invariant W_Partial is violated.
+== BRI_noext__W_Partial.log
+1 Initial  {}
+2 NextI line 41, col 6 to line 42, col 58 {'ph': '"commit"'}
+3 NextI line 44, col 21 to line 45, col 69 {'sd': '<<"ours", "none", "none">>', 'vis': '<<"ours", "none", "none">>', 'st': '<<1, 0, 0>>'}
+4 NextI line 44, col 21 to line 45, col 69 {'sd': '<<"ours", "ours", "none">>', 'vis': '<<"ours", "ours", "none">>', 'st': '<<1, 1, 0>>'}
+5 NextI line 41, col 6 to line 42, col 58 {'ent': '<<1, 1, 99>>', 'se': '<<TRUE, TRUE, FALSE>>'}
+6 NextI line 41, col 6 to line 42, col 58 {'ph': '"renamed"'}
+7 NextI line 41, col 6 to line 42, col 58 {'ph': '"closed"', 'ostate': '"none"', 'ent': '<<99, 99, 99>>'}
+8 NextI line 41, col 6 to line 42, col 58 {'ph': '"opening"', 'otodo': '{1, 2}'}
+9 OpenStepI(1) line 19, col 17 to line 19, col 63 {'otodo': '{2}', 'opend': '{1}', 'osync': '1', 'ost': '<<1, 99, 99>>'}
+
+Error: Invariant NoAckNonDurable is violated.
+== BRI_coarse_open__SAFE.log
+1 Initial  {}
+2 NextI line 41, col 6 to line 42, col 58 {'ph': '"commit"'}
+3 NextI line 44, col 21 to line 45, col 69 {'sd': '<<"none", "ours", "none">>', 'vis': '<<"none", "ours", "none">>', 'st': '<<0, 1, 0>>'}
+4 NextI line 41, col 6 to line 42, col 58 {'ent': '<<99, 1, 99>>', 'se': '<<FALSE, TRUE, FALSE>>'}
+5 NextI line 41, col 6 to line 42, col 58 {'ph': '"renamed"'}
+6 NextI line 41, col 6 to line 42, col 58 {'ph': '"ready"', 'acked': '1'}
+7 NextI line 44, col 21 to line 45, col 69 {'sd': '<<"none", "none", "none">>'}
+8 NextI line 41, col 6 to line 42, col 58 {'ph': '"commit"'}
+9 NextI line 44, col 21 to line 45, col 69 {}
+10 NextI line 41, col 6 to line 42, col 58 {'ph': '"renamed"'}
+11 NextI line 41, col 6 to line 42, col 58 {'ph': '"ready"', 'acked': '2', 'badnd': 'TRUE'}
+
+Error: Invariant NoRetainedSyncInWindow is violated.
+== BRI_noext_fail__NoRetainedSyncInWindow.log
+1 Initial  {}
+2 NextI line 41, col 6 to line 42, col 58 {'ph': '"commit"'}
+3 NextI line 44, col 21 to line 45, col 69 {'sd': '<<"ours", "none", "none">>', 'vis': '<<"ours", "none", "none">>', 'st': '<<1, 0, 0>>'}
+4 NextI line 41, col 6 to line 42, col 58 {'ent': '<<1, 99, 99>>', 'se': '<<TRUE, FALSE, FALSE>>'}
+5 NextI line 41, col 6 to line 42, col 58 {'ph': '"renamed"'}
+6 NextI line 41, col 6 to line 42, col 58 {'ph': '"closed"', 'ostate': '"none"', 'ent': '<<99, 99, 99>>'}
+7 NextI line 41, col 6 to line 42, col 58 {'ph': '"opening"', 'otodo': '{1}'}
+8 NextI line 41, col 6 to line 42, col 58 {'ph': '"ready"', 'ostate': '"failed"', 'otodo': '{}', 'fails': '1'}
+9 NextI line 41, col 6 to line 42, col 58 {'ph': '"commit"'}
+10 NextI line 44, col 21 to line 45, col 69 {'wret': '1'}
