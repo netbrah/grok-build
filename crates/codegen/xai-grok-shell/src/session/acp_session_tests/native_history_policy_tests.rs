@@ -9703,6 +9703,23 @@ impl NativeProjectionDiskFixture {
 }
 
 pub(crate) async fn native_projection_disk_fixture() -> NativeProjectionDiskFixture {
+    native_projection_disk_fixture_with(Vec::new(), Vec::new()).await
+}
+
+/// `native_projection_disk_fixture` with `prefix` in history before the source turn. Assistant
+/// and tool-result items go in as model output, everything else as user messages.
+pub(crate) async fn native_projection_disk_fixture_with_prefix(
+    prefix: Vec<ConversationItem>,
+) -> NativeProjectionDiskFixture {
+    native_projection_disk_fixture_with(prefix, Vec::new()).await
+}
+
+/// `native_projection_disk_fixture_with_prefix`, plus `tail` user items pushed after the owning
+/// prompt, so they end the refused projection's `before`.
+pub(crate) async fn native_projection_disk_fixture_with(
+    prefix: Vec<ConversationItem>,
+    tail: Vec<ConversationItem>,
+) -> NativeProjectionDiskFixture {
     use xai_grok_sampling_types::conversation::native_search_history::*;
     let server = MockInferenceServer::start().await.unwrap();
     server.enqueue_response(
@@ -9711,6 +9728,23 @@ pub(crate) async fn native_projection_disk_fixture() -> NativeProjectionDiskFixt
     );
     let mut session = U5aPrimarySession::new(&server).await;
     session.release_decision.add_permits(1);
+    for item in prefix {
+        match item {
+            ConversationItem::ToolResult(_) => session.actor.chat_state_handle.push_tool_result(item),
+            ConversationItem::Assistant(_) => {
+                session.actor.chat_state_handle.push_assistant_response(item)
+            }
+            item => {
+                session
+                    .actor
+                    .chat_state_handle
+                    .push_user_messages_batch_and_ack(vec![item])
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+    let _ = session.actor.chat_state_handle.get_conversation().await;
     session
         .actor
         .chat_state_handle
@@ -9759,6 +9793,14 @@ pub(crate) async fn native_projection_disk_fixture() -> NativeProjectionDiskFixt
         .chat_state_handle
         .push_user_message_and_ack(ConversationItem::user("compound fixture owning projection"))
         .await;
+    for item in tail {
+        session
+            .actor
+            .chat_state_handle
+            .push_user_messages_batch_and_ack(vec![item])
+            .await
+            .unwrap();
+    }
     let domain = NativeReplayDomain {
         backend: xai_grok_sampling_types::ApiBackend::Messages,
         dialect: NativeReplayDialect::Messages,
