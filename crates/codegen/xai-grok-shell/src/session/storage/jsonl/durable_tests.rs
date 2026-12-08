@@ -2946,3 +2946,34 @@ async fn native_wedge_first_compound_over_a_normalized_chat_file_binds_the_raw_b
         assert_eq!(std::fs::read(&chat).unwrap(), history_jsonl(&compacted).unwrap(), "the compound did not land");
     }).await;
 }
+
+/// kp-wedge item 2 + item 1 (stalehead over a normalized file): the legacy head still describes
+/// a chat file that the load normalizes (indented lines). A plain rewrite that binds exactly
+/// those raw bytes passes the `before` check, so only the head check stands between R and a
+/// wedge. That check must parse the file as the load does, see that the head describes it, and
+/// refuse.
+#[tokio::test(flavor = "current_thread")]
+async fn native_wedge_plain_rewrite_beside_a_head_describing_a_normalized_file_is_refused() {
+    use xai_chat_state::persistence::native::{NativeHistoryRewrite, history_jsonl};
+    tokio::task::LocalSet::new().run_until(async {
+        let (fixture, _history, head, _) = native_wedge_legacy().await;
+        let chat = fixture.directory.path().join("chat_history.jsonl");
+        let canonical = std::fs::read(&chat).unwrap();
+        let raw: Vec<u8> = canonical
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .flat_map(|line| [b" ".as_slice(), line, b"\n".as_slice()].concat())
+            .collect();
+        std::fs::write(&chat, &raw).unwrap();
+        let reader = JsonlStorageAdapter::with_explicit_session_dir(fixture.directory.path().to_path_buf());
+        assert!(reader.read_native_history(&fixture.info).await.is_ok(), "setup: the head still describes the normalized file");
+        let full = reader.load_session(&fixture.info).await.unwrap();
+        let before = full.chat_pin.expect("pinned").before(&full.chat_history).unwrap();
+        let rewrite = NativeHistoryRewrite::with_before(before, &native_wedge_compacted(), None).unwrap();
+        let result = reader.persist_native_rewrite_and_ack(&fixture.info, rewrite).await;
+        assert!(result.is_err(), "a plain rewrite was written beside a head that still describes the file: {result:?}");
+        assert_eq!(std::fs::read(&chat).unwrap(), raw, "the chat file changed");
+        assert_eq!(std::fs::read(fixture.directory.path().join("native_history/authority.json")).unwrap(), head);
+        let _ = history_jsonl(&native_wedge_compacted());
+    }).await;
+}

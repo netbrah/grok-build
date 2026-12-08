@@ -1825,12 +1825,8 @@ fn n15w_plain_rewrite_beside_a_head_that_still_describes_the_chat_is_refused() {
         let on_disk = n15_memory(&fixture).await;
         let compacted = vec![ConversationItem::user("n15w cancel-window compacted")];
         let chat_before = n15_chat_bytes(&fixture);
-        let rewrite = xai_chat_state::persistence::native::NativeHistoryRewrite::new(&on_disk, &compacted, None)
-            .unwrap()
-            .over_known_checkpoint();
-        let (respond_to, reply) = tokio::sync::oneshot::channel();
-        fixture.fifo_sender().send(PersistenceMsg::PersistNativeRewriteAndAck { rewrite, respond_to }).unwrap();
-        let result = reply.await.unwrap();
+        // Memory's belief does not reach the storage (no flag); the disk decides.
+        let result = n15_plain_rewrite(&fixture, &on_disk, &compacted).await;
         assert!(result.is_err(), "a plain rewrite was written beside a head that still describes the chat file: {result:?}");
         assert_eq!(n15_chat_bytes(&fixture), chat_before, "the chat file was rewritten beside the legacy head");
         let authority = std::fs::read(n15_native_history_dir(fixture.directory.path()).join("authority.json")).unwrap();
