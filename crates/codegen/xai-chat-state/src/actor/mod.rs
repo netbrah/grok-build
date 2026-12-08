@@ -32,6 +32,100 @@ use xai_grok_sampling_types::{ConversationItem, SamplingConfig, TraceContext};
 /// instance can never be replayed against a live one.
 static ACTOR_NONCE_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// The limits on the actor's native-history persistence waits. Each expiry fails native
+/// history closed as `Indeterminate` and logs a `warn!` naming the site (see
+/// `warn_native_timeout`). Production always uses [`Self::PRODUCTION`]: the actor only
+/// stores a different value in test builds (`ChatStateActor::native_timeouts`), so tests can
+/// reach an expiry without waiting.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NativeTimeouts {
+    /// `bootstrap_native_history`: the native-history read at actor start.
+    pub bootstrap_read: std::time::Duration,
+    /// `append_native_evidence`: the capture write for an attempt.
+    pub capture_write: std::time::Duration,
+    /// `resolve_native_primary`: the primary-decision write.
+    pub primary_write: std::time::Duration,
+    /// `settle_native_cancel_ack`: one shared deadline for every queued cancel acknowledgement.
+    pub cancel_settle: std::time::Duration,
+    /// `reload_native_history_from_disk`: the native-history read.
+    pub reload_read: std::time::Duration,
+    /// `register_native_history_owner`: the native-history read.
+    pub register_read: std::time::Duration,
+    /// `reconcile_native_projection`: the acknowledgement of a pending projection write.
+    pub reconcile_ack: std::time::Duration,
+    /// `reconcile_moved_native_projection`: the chat-file and authority read.
+    pub reconcile_moved_read: std::time::Duration,
+    /// `reconcile_moved_native_projection`: the disk read when the chat file diverged.
+    pub reconcile_moved_disk_read: std::time::Duration,
+    /// `prepare_native_projection`: the divergence read of the persisted checkpoint.
+    pub prepare_read: std::time::Duration,
+    /// `commit_native_prepared_projection`: the projection write's acknowledgement.
+    pub projection_ack: std::time::Duration,
+    /// `commit_native_prepared_projection`: the acknowledgement of the one retry.
+    pub projection_retry_ack: std::time::Duration,
+}
+
+impl NativeTimeouts {
+    pub(crate) const PRODUCTION: Self = Self {
+        bootstrap_read: std::time::Duration::from_secs(5),
+        capture_write: std::time::Duration::from_secs(30),
+        primary_write: std::time::Duration::from_secs(5),
+        cancel_settle: std::time::Duration::from_secs(5),
+        reload_read: std::time::Duration::from_secs(5),
+        register_read: std::time::Duration::from_secs(5),
+        reconcile_ack: std::time::Duration::from_secs(5),
+        reconcile_moved_read: std::time::Duration::from_secs(5),
+        reconcile_moved_disk_read: std::time::Duration::from_secs(5),
+        prepare_read: std::time::Duration::from_secs(5),
+        projection_ack: std::time::Duration::from_secs(5),
+        projection_retry_ack: std::time::Duration::from_secs(5),
+    };
+}
+
+/// Log one expired native-history wait: the site, its configured limit and the time actually
+/// spent. The caller fails native history closed (`Indeterminate`) right after.
+pub(crate) fn warn_native_timeout(
+    site: &'static str,
+    limit: std::time::Duration,
+    started: tokio::time::Instant,
+) {
+    tracing::warn!(
+        site,
+        limit_ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX),
+        elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        "native history wait timed out; native history fails closed as Indeterminate"
+    );
+}
+
+/// Await one persistence reply under `limit`. A timeout and a dropped reply channel both map
+/// to `Indeterminate`, as before; each logs a distinct warning naming `site`.
+async fn await_native_reply<T>(
+    site: &'static str,
+    limit: std::time::Duration,
+    reply: tokio::sync::oneshot::Receiver<
+        Result<T, xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>,
+    >,
+) -> Result<T, xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable> {
+    use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+    let started = tokio::time::Instant::now();
+    match tokio::time::timeout(limit, reply).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => {
+            tracing::warn!(
+                site,
+                source = "reply_dropped",
+                elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "native history persistence dropped its reply; native history fails closed as Indeterminate"
+            );
+            Err(NativeUnavailable::Indeterminate)
+        }
+        Err(_) => {
+            warn_native_timeout(site, limit, started);
+            Err(NativeUnavailable::Indeterminate)
+        }
+    }
+}
+
 pub struct ChatStateActor {
     /// Internal state — conversation, tokens, config, etc.
     state: ChatState,
@@ -49,6 +143,10 @@ pub struct ChatStateActor {
     native_build_sequence: u64,
     /// Per-actor-instance nonce, minted once at spawn.
     actor_nonce: u64,
+    /// Limits on native-history persistence waits. Test builds only: production reads
+    /// `NativeTimeouts::PRODUCTION` through `Self::native_timeouts()`.
+    #[cfg(test)]
+    native_timeouts: NativeTimeouts,
 }
 
 impl ChatStateActor {
@@ -282,9 +380,51 @@ impl ChatStateActor {
         event_tx: mpsc::UnboundedSender<ChatStateEvent>,
         cancellation_token: tokio_util::sync::CancellationToken,
     ) -> ChatStateHandle {
+        let (actor, cmd_tx) = Self::assemble(
+            initial_conversation,
+            sampling_config,
+            pruning_config,
+            persistence,
+            event_tx,
+            cancellation_token,
+        );
+        Self::launch(actor, cmd_tx)
+    }
+
+    /// Spawn the actor with shortened native-history limits, so a test reaches an expiry
+    /// without waiting for the production limit. Test builds only.
+    #[cfg(test)]
+    fn spawn_with_native_timeouts(
+        initial_conversation: Vec<ConversationItem>,
+        sampling_config: SamplingConfig,
+        pruning_config: PruningConfig,
+        persistence: Box<dyn ChatPersistence>,
+        event_tx: mpsc::UnboundedSender<ChatStateEvent>,
+        cancellation_token: tokio_util::sync::CancellationToken,
+        native_timeouts: NativeTimeouts,
+    ) -> ChatStateHandle {
+        let (mut actor, cmd_tx) = Self::assemble(
+            initial_conversation,
+            sampling_config,
+            pruning_config,
+            persistence,
+            event_tx,
+            cancellation_token,
+        );
+        actor.native_timeouts = native_timeouts;
+        Self::launch(actor, cmd_tx)
+    }
+
+    fn assemble(
+        initial_conversation: Vec<ConversationItem>,
+        sampling_config: SamplingConfig,
+        pruning_config: PruningConfig,
+        persistence: Box<dyn ChatPersistence>,
+        event_tx: mpsc::UnboundedSender<ChatStateEvent>,
+        cancellation_token: tokio_util::sync::CancellationToken,
+    ) -> (Self, mpsc::UnboundedSender<ChatStateCommand>) {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let actor_nonce = ACTOR_NONCE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
         let actor = ChatStateActor {
             state: ChatState::new(initial_conversation, sampling_config),
             pruning_config,
@@ -294,12 +434,28 @@ impl ChatStateActor {
             cancellation_token,
             native_build_sequence: 0,
             actor_nonce,
+            #[cfg(test)]
+            native_timeouts: NativeTimeouts::PRODUCTION,
         };
+        (actor, cmd_tx)
+    }
 
+    fn launch(actor: Self, cmd_tx: mpsc::UnboundedSender<ChatStateCommand>) -> ChatStateHandle {
         let registration_key = actor.state.native.issuer.registration_key();
         tokio::spawn(actor.run());
-
         ChatStateHandle::new(cmd_tx).with_native_registration_key(registration_key)
+    }
+
+    /// The native-history wait limits: always the production values outside test builds.
+    fn native_timeouts(&self) -> NativeTimeouts {
+        #[cfg(test)]
+        {
+            self.native_timeouts
+        }
+        #[cfg(not(test))]
+        {
+            NativeTimeouts::PRODUCTION
+        }
     }
 
     /// Main actor loop — processes commands until shutdown or cancellation.
@@ -1217,14 +1373,12 @@ impl ChatStateActor {
         bool,
         xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
     > {
-        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
-        let read = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+        let read = await_native_reply(
+            "reload_read",
+            self.native_timeouts().reload_read,
             self.persistence.read_native_history(),
         )
-        .await
-        .map_err(|_| NativeUnavailable::Indeterminate)?
-        .map_err(|_| NativeUnavailable::Indeterminate)??;
+        .await?;
         match read.checkpoint {
             Some(checkpoint) => {
                 self.state.native.lineage = Some(read.lineage);
@@ -1264,13 +1418,12 @@ impl ChatStateActor {
             return Err(NativeUnavailable::Incomplete);
         }
         self.reconcile_native_projection().await?;
-        let read = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+        let read = await_native_reply(
+            "register_read",
+            self.native_timeouts().register_read,
             self.persistence.read_native_history(),
         )
-        .await
-        .map_err(|_| NativeUnavailable::Indeterminate)?
-        .map_err(|_| NativeUnavailable::Indeterminate)??;
+        .await?;
         if read.lineage != lineage {
             return Err(NativeUnavailable::StaleHistory);
         }
@@ -1348,14 +1501,13 @@ impl ChatStateActor {
         if !intact || self.state.conversation.len() != count {
             return self.reconcile_moved_native_projection(pending, count, intact).await;
         }
-        let acknowledgement = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+        let acknowledgement = await_native_reply(
+            "reconcile_ack",
+            self.native_timeouts().reconcile_ack,
             self.persistence
                 .persist_native_projection_and_ack(pending.stage.write.clone()),
         )
-        .await
-        .map_err(|_| NativeUnavailable::Indeterminate)?
-        .map_err(|_| NativeUnavailable::Indeterminate)??;
+        .await?;
         let expected = &pending.stage.write;
         if acknowledgement.transaction() != expected.commit.transaction
             || acknowledgement.generation() != expected.commit.high_water
@@ -1393,13 +1545,12 @@ impl ChatStateActor {
     {
         use crate::persistence::native::{digest, history_jsonl, strict_history_jsonl};
         use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
-        let read = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+        let read = await_native_reply(
+            "reconcile_moved_read",
+            self.native_timeouts().reconcile_moved_read,
             self.persistence.read_native_reconcile(),
         )
-        .await
-        .map_err(|_| NativeUnavailable::Indeterminate)?
-        .map_err(|_| NativeUnavailable::Indeterminate)??;
+        .await?;
         let commit = &pending.stage.write.commit;
         if read.authority.as_deref() != Some(pending.stage.write.authority_bytes.as_ref()) {
             tracing::info!("native projection superseded: the staged write never landed");
@@ -1455,13 +1606,12 @@ impl ChatStateActor {
             }
         }
         let history = strict_history_jsonl(&read.chat)?;
-        let disk = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+        let disk = await_native_reply(
+            "reconcile_moved_disk_read",
+            self.native_timeouts().reconcile_moved_disk_read,
             self.persistence.read_native_history(),
         )
-        .await
-        .map_err(|_| NativeUnavailable::Indeterminate)?
-        .map_err(|_| NativeUnavailable::Indeterminate)??;
+        .await?;
         let checkpoint = disk.checkpoint.ok_or(NativeUnavailable::StaleHistory)?;
         checkpoint.matches_history(&history)?;
         tracing::warn!(
@@ -1568,13 +1718,12 @@ impl ChatStateActor {
         // jsonl CAS would then return a plain StaleHistory (u1a).
         let checkpoint =
             if checkpoint.record.generation != 0 {
-                let read = tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
+                let read = await_native_reply(
+                    "prepare_read",
+                    self.native_timeouts().prepare_read,
                     self.persistence.read_native_history(),
                 )
-                .await
-                .map_err(|_| NativeUnavailable::Indeterminate)?
-                .map_err(|_| NativeUnavailable::Indeterminate)??;
+                .await?;
                 let persisted = match read.checkpoint {
                     Some(checkpoint) => checkpoint,
                     None => {
@@ -1642,26 +1791,23 @@ impl ChatStateActor {
                 preparation: preparation.clone(),
                 stage: stage.clone(),
             });
-        let first = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+        let first = await_native_reply(
+            "projection_ack",
+            self.native_timeouts().projection_ack,
             self.persistence
                 .persist_native_projection_and_ack(stage.write.clone()),
         )
-        .await
-        .map_err(|_| NativeUnavailable::Indeterminate)
-        .and_then(|result| result.map_err(|_| NativeUnavailable::Indeterminate))
-        .and_then(|result| result);
+        .await;
         let acknowledgement = match first {
             Ok(acknowledgement) => acknowledgement,
             Err(NativeUnavailable::Indeterminate) if self.native_owner_is_current(&token) => {
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
+                await_native_reply(
+                    "projection_ack_retry",
+                    self.native_timeouts().projection_retry_ack,
                     self.persistence
                         .persist_native_projection_and_ack(stage.write.clone()),
                 )
-                .await
-                .map_err(|_| NativeUnavailable::Indeterminate)?
-                .map_err(|_| NativeUnavailable::Indeterminate)??
+                .await?
             }
             Err(reason) => return Err(reason),
         };
