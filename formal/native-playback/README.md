@@ -137,3 +137,11 @@ the same command settles), a reopen and a crash. ROUTE `base` is 13cc2834, `cc` 
 `stalehead`, `el_tight` and `el_tight_stale`. The `outcome` rows check which result a rewrite
 must have (FreshLandsCompound, StaleLandsPlain), the class-B question.
 `SpawnInstall` gains SHAPE `gonly_el` (f0d39687 on the spawn install; `logs/spawn-install-gonly_el-51e`).
+
+## kp-wedge #51 follow-up: strip and switch projection as writers (StripRoute)
+
+`spec/StripRoute.tla` (7936 rows, `gen-strip-route-cfgs.py`; receipts in `logs/strip-route-51f`) is a
+sibling of AnchorRoute with ROUTE el, two whole-file writers (strip "S", switch projection "W"),
+each `off`/`bypass` (today)/`via_guard`/`settle`, the c_raw pin (RAW, BeforeOK, PinSound), a write
+failure (WFAIL), the cancel-ack window (UNANCH) and a stale-head reopen (STALE with MaxRO 1).
+PLAIN el (f0d39687), stalehead (the ruled shape), el_tight_stale, anyauth.
