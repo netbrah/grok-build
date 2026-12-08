@@ -156,6 +156,8 @@ struct N15Reconcile {
     chat_file_has_next_prompt: bool,
     memory_matches_chat_file: bool,
     pending_after: bool,
+    /// Times the reconcile logged "native projection rebased onto later items" during the run.
+    rebase_logs: usize,
 }
 
 /// Refuse a Selected continuation with a projection write that holds the storage lock past both
@@ -165,9 +167,14 @@ struct N15Reconcile {
 /// pending projection never lands while the next prompt grows the chat file. With `third_turn`,
 /// one more prompt runs afterwards.
 fn n15_refused_then_next(never_land: bool, third_turn: bool) -> N15Reconcile {
+    let rebase_logs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = rebase_logs.clone();
     let (sender, receiver) = std::sync::mpsc::channel();
     crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), move || {
         super::length_salvage_tests::block_on_session(move || {
+            let capture = N15TraceCapture::default();
+            let dispatch = n15_trace_capture_dispatch(&capture);
+            tracing::dispatcher::with_default(&dispatch, move || {
             super::length_salvage_tests::current_thread_local(async move {
                 let server = MockInferenceServer::start().await.unwrap();
                 server
@@ -329,15 +336,68 @@ fn n15_refused_then_next(never_land: bool, third_turn: bool) -> N15Reconcile {
                         chat_file_has_next_prompt: disk.contains(N15_NEXT_PROMPT),
                         memory_matches_chat_file: memory_jsonl == chat_bytes,
                         pending_after,
+                        rebase_logs: 0,
                     })
                     .unwrap();
                 drop(session);
             });
+            counted.store(
+                n15_rebase_log_count(&capture),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            });
         });
     });
-    let observed = receiver.recv().unwrap();
+    let mut observed = receiver.recv().unwrap();
+    observed.rebase_logs = rebase_logs.load(std::sync::atomic::Ordering::SeqCst);
     eprintln!("N15_RECONCILE never_land={never_land} {observed:?}");
     observed
+}
+
+/// Captures the tracing output of one test thread. The session's chat-state actor runs as a
+/// `tokio::spawn` task on the same current-thread runtime, so its reconcile logs land here too.
+#[derive(Clone, Default)]
+struct N15TraceCapture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for N15TraceCapture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for N15TraceCapture {
+    type Writer = N15TraceCapture;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+fn n15_trace_capture_dispatch(capture: &N15TraceCapture) -> tracing::Dispatch {
+    use tracing_subscriber::layer::SubscriberExt;
+    tracing::Dispatch::new(
+        tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(capture.clone()),
+        ),
+    )
+}
+
+/// The production log `reconcile_moved_native_projection` writes on its rebase branch, right
+/// before it adopts after ++ later (xai-chat-state actor/mod.rs). The end state of the two
+/// end-to-end tests is the same when the whole reconcile is a no-op, so this log is what shows
+/// the next registration reconciled the landed projection onto the later prompt.
+const N15_REBASE_LOG: &str = "native projection rebased onto later items";
+
+fn n15_rebase_log_count(capture: &N15TraceCapture) -> usize {
+    String::from_utf8_lossy(&capture.0.lock().unwrap())
+        .matches(N15_REBASE_LOG)
+        .count()
 }
 
 fn n15_native_history_dir(root: &std::path::Path) -> std::path::PathBuf {
@@ -394,6 +454,10 @@ fn n15_trace_a_landed_late_then_next_prompt_keeps_memory_and_chat_file_equal() {
     );
     assert_eq!(observed.next_code, "", "the next turn was refused: {observed:?}");
     assert!(!observed.pending_after, "the projection is still pending: {observed:?}");
+    assert_eq!(
+        observed.rebase_logs, 1,
+        "the next registration did not reconcile the landed projection onto the later prompt: {observed:?}"
+    );
 }
 
 /// Trace (b), the wedge: the refused projection never lands and the next prompt grows the chat
