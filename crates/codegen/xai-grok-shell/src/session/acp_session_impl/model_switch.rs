@@ -200,7 +200,7 @@ impl SessionActor {
                     break;
                 }
             }
-            self.chat_state_handle.replace_conversation(conversation);
+            self.chat_state_handle.replace_conversation_guarded(conversation);
         } else if !apply_prompt_override {
             tracing::info!(
                 session_id = %self.session_info.id.0,
@@ -654,7 +654,7 @@ impl SessionActor {
                 );
             }
             self.inject_baseline_skill_reminder(&mut conversation).await;
-            self.chat_state_handle.replace_conversation(conversation);
+            self.chat_state_handle.replace_conversation_guarded(conversation);
         }
         save_prompt_context(&self.session_info, &new_prompt_context);
         save_system_prompt(&self.session_info, &new_system_prompt);
@@ -684,7 +684,7 @@ impl SessionActor {
         }
         let Some(changed) = self
             .chat_state_handle
-            .replace_system_head(&system_prompt)
+            .replace_system_head_guarded(&system_prompt)
             .await
         else {
             tracing::error!(
