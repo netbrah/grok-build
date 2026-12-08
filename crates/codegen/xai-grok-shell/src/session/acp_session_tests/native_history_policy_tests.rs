@@ -17924,6 +17924,10 @@ enum N15xOp {
     GuardedReplace,
     /// An ordinary append (the pin stays, the canonical line follows the raw bytes).
     Append,
+    /// Rewind to before the first prompt (a truncation: a whole-file write).
+    RewindToFirstPrompt,
+    /// Push the loaded history's last item again (memory is the loaded history once more).
+    RepushLoadedLast,
 }
 
 /// Resume `legacy` as a session would (the real loader, then an actor over the session's
@@ -17981,6 +17985,7 @@ async fn n15x_resumed_ops(
     );
     let mut last = loaded.clone();
     for (step, op) in ops.iter().enumerate() {
+        #[allow(unused_assignments)]
         let mut replacement = restored.get_conversation().await;
         let tail = if step == 0 {
             "n15x replacement tail".to_owned()
@@ -17996,6 +18001,16 @@ async fn n15x_resumed_ops(
                 restored
                     .push_user_message_and_ack(ConversationItem::user(tail.as_str()))
                     .await;
+            }
+            N15xOp::RewindToFirstPrompt => {
+                // The loaded user item is prompt 0 once the actor counts it as a prompt.
+                restored.increment_prompt_index();
+                restored.truncate_to_prompt_index(0).await;
+                replacement = restored.get_conversation().await;
+            }
+            N15xOp::RepushLoadedLast => {
+                restored.push_user_message_and_ack(loaded.last().unwrap().clone()).await;
+                replacement = restored.get_conversation().await;
             }
         }
         last = replacement;
@@ -18167,6 +18182,29 @@ fn n15x_lossy_load_without_a_durable_quarantine_refuses_every_rewrite() {
                 n15w_bytes(&run.loaded),
                 "{op:?}: memory took R although the chat file kept the loaded bytes"
             );
+        }
+    });
+}
+
+/// c_raw arm "a truncation clears the pin": a rewind to before the loaded prompt rewrites the
+/// whole file in memory's encoding; pushing the loaded item back makes memory the loaded history again, so a pin kept
+/// across the rewind would still validate and bind bytes the file no longer holds.
+#[test]
+fn n15x_resumed_file_takes_a_rewrite_after_a_rewind_and_a_repush() {
+    n15w_spawn_local(async {
+        let legacy = N15X_OLD_SERIALIZER.as_bytes();
+        let setup = n15x_resumed_ops(legacy, |_| {}, &[N15xOp::RewindToFirstPrompt, N15xOp::RepushLoadedLast]).await;
+        assert_eq!(n15w_bytes(&setup.memory), n15w_bytes(&setup.loaded), "setup: memory is the loaded history again");
+        assert_eq!(setup.file, n15w_bytes(&setup.loaded), "setup: the rewind rewrote the file in memory's encoding");
+        assert_ne!(setup.file, legacy, "setup: the file no longer holds the loaded bytes");
+        for op in [N15xOp::Compaction, N15xOp::GuardedReplace] {
+            let run = n15x_resumed_ops(
+                legacy,
+                |_| {},
+                &[N15xOp::RewindToFirstPrompt, N15xOp::RepushLoadedLast, op],
+            )
+            .await;
+            n15x_assert_landed(&format!("rewind, repush, {op:?}"), &run);
         }
     });
 }

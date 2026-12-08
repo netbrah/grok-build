@@ -221,7 +221,7 @@ MUTANTS = [
          file=f"{SH}/session/storage/jsonl/mod.rs",
          old="let before_items = normalized_history(&adapter, &info, &before);",
          new="let before_items = xai_chat_state::persistence::native::strict_history_jsonl(&before)?;",
-         pkg="xai-grok-shell", tests=["n15x_", "n15w_", "native_wedge"]),
+         pkg="xai-grok-shell", tests=["native_wedge_first_compound_over_a_normalized_chat_file_binds_the_raw_bytes"]),
     dict(id="M39", rule="c_raw: the compound storage derives its commit from the raw before bytes",
          file=f"{SH}/session/storage/jsonl/mod.rs",
          old=("let derived = previous.prepare_rewrite_from(\n"
@@ -234,12 +234,12 @@ MUTANTS = [
               "                &image,\n"
               "            )?;"),
          new="let derived = previous.prepare_rewrite(&before_items, &image)?;",
-         pkg="xai-grok-shell", tests=["n15x_", "n15w_", "native_wedge"]),
+         pkg="xai-grok-shell", tests=["native_wedge_first_compound_over_a_normalized_chat_file_binds_the_raw_bytes"]),
     dict(id="M40", rule="c_raw: a truncation (whole-file write) clears the pin",
          file=f"{CS}/actor/queries.rs",
          old="        self.state.native.loaded_pin = None; // kp-wedge item 1: a whole-file write\n",
          new="",
-         pkg="xai-grok-shell", tests=["n15x_"]),
+         pkg="xai-grok-shell", tests=["n15x_resumed_file_takes_a_rewrite_after_a_rewind_and_a_repush"]),
 ]
 
 
