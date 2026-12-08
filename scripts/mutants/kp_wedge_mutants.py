@@ -129,6 +129,16 @@ MUTANTS = [
          old='chain(NATIVE_PUBLISHED_FILES) {\n            if native_control_file_present(&native.join(name)) {\n                return Err(',
          new='chain(["authority.required", "current.json", "backup.json"]) {\n            if native_control_file_present(&native.join(name)) {\n                return Err(',
          pkg="xai-grok-shell", tests=["native_marker_alone_refuses_the_non_native"]),
+    dict(id="M21", rule="(b) the /memory prompt publish goes through the guarded settle (N1)",
+         file=f"{SH}/session/acp_session_impl/memory_control.rs",
+         old="self.chat_state_handle.replace_system_head_guarded(&head).await;",
+         new="self.chat_state_handle.replace_system_head(&head).await;",
+         pkg="xai-grok-shell", tests=["n15w_memory_toggle"]),
+    dict(id="M22", rule="(b) ensure_prefix_ready goes through the guarded settle (N1)",
+         file=f"{SH}/session/acp_session_impl/session_setup.rs",
+         old="self.chat_state_handle.replace_conversation_guarded(conversation);",
+         new="self.chat_state_handle.replace_conversation(conversation);",
+         pkg="xai-grok-shell", tests=["n15w_ensure_prefix"]),
 ]
 
 
