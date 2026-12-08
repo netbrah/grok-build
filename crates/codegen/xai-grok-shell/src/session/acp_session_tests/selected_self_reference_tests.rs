@@ -21,6 +21,7 @@ enum ReplayScenario {
     CollisionBm25,
     CollisionPlaceholder,
     OldFNew,
+    N15Rewrite,
 }
 
 pub(super) fn fixture_info() -> Option<crate::session::info::Info> {
@@ -428,6 +429,9 @@ async fn replay(control: bool, placeholder: bool) -> Vec<u8> {
     }
     if scenario == ReplayScenario::OldFNew {
         selected_old_f_and_new_group(&session, &server, &expected).await;
+    }
+    if scenario == ReplayScenario::N15Rewrite {
+        selected_n15_rewrite_and_reload(&session, &server, &expected).await;
     }
     raw.as_bytes().to_vec()
 }
@@ -1356,6 +1360,120 @@ async fn selected_old_f_and_new_group(
 #[serial_test::serial(selected_self_reference)]
 fn selected_persisted_f_never_revives_while_new_eligible_group_replays() {
     run_scenario(ReplayScenario::OldFNew);
+}
+
+async fn selected_n15_rewrite_and_reload(
+    session: &NativeHistorySession,
+    server: &MockInferenceServer,
+    expected: &[Value],
+) {
+    use xai_grok_sampling_types::conversation::native_search_history::{
+        NativeEligibleMemberIdentity, NativeIdentityExtension, NativeUnavailable,
+    };
+    let actor = &session.actor;
+    let kept = selected_flush_and_reload(session).await;
+    assert!(
+        kept.active
+            .dispositions
+            .values()
+            .all(|value| value == "KEEP")
+    );
+    let result = kept
+        .source
+        .ordered_blocks
+        .iter()
+        .find(|block| {
+            serde_json::from_slice::<Value>(&kept.blobs[&block.block.digest]).unwrap()
+                == expected[3]
+        })
+        .unwrap();
+    let mut reference = result.coordinates.clone();
+    reference.submember = Some(3);
+    let NativeIdentityExtension::Revision2 {
+        eligible_member_links,
+        ..
+    } = &kept.identity
+    else {
+        unreachable!()
+    };
+    let link = eligible_member_links
+        .iter()
+        .find(|link| link.source == reference)
+        .unwrap();
+    assert_eq!(
+        link.identity,
+        NativeEligibleMemberIdentity::Unavailable {
+            reason: NativeUnavailable::UnknownIdentity
+        }
+    );
+    let before = actor.chat_state_handle.get_conversation().await;
+    let mut compacted = before.clone();
+    let prefix = compacted
+        .iter()
+        .position(|item| matches!(item, ConversationItem::User(_)))
+        .unwrap();
+    compacted[prefix] = ConversationItem::user("selected compacted prefix summary");
+    assert_ne!(
+        xai_chat_state::persistence::native::history_jsonl(&before).unwrap(),
+        xai_chat_state::persistence::native::history_jsonl(&compacted).unwrap()
+    );
+    actor
+        .chat_state_handle
+        .replace_conversation_for_compaction(compacted.clone());
+    let _ = actor.chat_state_handle.get_conversation().await;
+    let rewritten = selected_flush_and_reload(session).await;
+    assert!(rewritten.rewrite_proof.is_some());
+    assert!(rewritten.compound_proof.is_none());
+    assert!(rewritten.record.generation > kept.record.generation);
+    assert_eq!(rewritten.source, kept.source);
+    assert_eq!(rewritten.identity, kept.identity);
+    assert_eq!(rewritten.active.dispositions, kept.active.dispositions);
+    assert_eq!(
+        xai_chat_state::persistence::native::history_jsonl(
+            &actor.chat_state_handle.get_conversation().await
+        )
+        .unwrap(),
+        xai_chat_state::persistence::native::history_jsonl(&compacted).unwrap()
+    );
+    for block in &kept.source.ordered_blocks {
+        assert_eq!(
+            rewritten.blobs[&block.block.digest],
+            kept.blobs[&block.block.digest]
+        );
+    }
+    server.enqueue_response(
+        "/v1/messages",
+        super::super::length_salvage_tests::messages_stop_sse("rewritten replay complete"),
+    );
+    run_native_history_prompt(
+        actor,
+        "selected rewritten replay",
+        "selected-rewritten-next",
+    )
+    .await
+    .unwrap();
+    assert_eq!(captured_native_values(server), expected);
+    let request = server
+        .requests()
+        .into_iter()
+        .filter(|request| request.path == "/v1/messages")
+        .last()
+        .unwrap();
+    assert_eq!(
+        framed_native_bytes(request.raw_body.as_ref().unwrap().as_bytes()),
+        include_bytes!("selected_sonnet_native_base.bytes")
+    );
+    let prepared = selected_flush_and_reload(session).await;
+    assert!(prepared.rewrite_proof.is_none());
+    assert!(prepared.compound_proof.is_some());
+    assert_eq!(prepared.identity, kept.identity);
+    assert_eq!(prepared.active.dispositions, kept.active.dispositions);
+}
+
+#[test]
+#[serial_test::serial(selected_self_reference)]
+fn selected_kept_self_reference_survives_n15_rewrite_and_reload() {
+    run_scenario(ReplayScenario::N15Rewrite);
 }
 
 fn selected_wire_control_bodies() -> std::collections::BTreeMap<String, String> {
