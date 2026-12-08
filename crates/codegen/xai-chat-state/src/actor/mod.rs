@@ -1479,6 +1479,7 @@ impl ChatStateActor {
         );
         self.snapshot_turn_slice();
         self.state.conversation = history;
+        self.raise_token_estimate_to_history();
         self.rebase_turn_capture_offset();
         self.state.native.history_revision = self
             .state
@@ -1495,6 +1496,21 @@ impl ChatStateActor {
         Ok(())
     }
 
+    /// kp-bud: a reconcile that swaps memory's history must not leave the budget estimate
+    /// behind it (`GetEstimatedTotalTokens` is `total_tokens + estimated_tokens_since_model`, and
+    /// neither follows a plain swap). Raise the estimate to the new history's size when it grew;
+    /// never lower it (an over-count only compacts early, and the next model response reseeds).
+    fn raise_token_estimate_to_history(&mut self) {
+        let history = state::estimate_conversation_tokens(&self.state.conversation);
+        let current = self
+            .state
+            .total_tokens
+            .saturating_add(self.state.estimated_tokens_since_model);
+        if history > current {
+            self.state.estimated_tokens_since_model += history - current;
+        }
+    }
+
     fn adopt_native_projection(
         &mut self,
         pending: &crate::persistence::native::NativePendingProjection,
@@ -1504,6 +1520,7 @@ impl ChatStateActor {
         use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
         self.snapshot_turn_slice();
         self.state.conversation = conversation;
+        self.raise_token_estimate_to_history();
         self.rebase_turn_capture_offset();
         self.state.native.history_revision = self
             .state
