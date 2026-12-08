@@ -207,6 +207,13 @@ pub enum ChatStateCommand {
         is_compaction: bool,
     },
 
+    /// Replace history for compaction and reply once the rewrite settled: `true` only when
+    /// memory took the compacted history (kp-bud: an acked compaction).
+    ReplaceConversationForCompactionAcked {
+        items: Vec<ConversationItem>,
+        reply: oneshot::Sender<bool>,
+    },
+
     /// Out-of-band history repair; `dry_run` only reports.
     /// `turn_active` is re-checked inside the handler: a caller-side check races turn start.
     /// At processing time the command is refused or runs on pre-turn state.

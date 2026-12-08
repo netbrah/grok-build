@@ -229,12 +229,13 @@ impl ChatStateActor {
     /// authority memory knows, then the rewritten checkpoint and history behind the authority
     /// rename. Memory takes the image (plus anything appended since) only when the write is
     /// acknowledged. A stale authority (a landed projection is pending, or disk moved) or a
-    /// failed write changes nothing; the rewrite runs again at its next trigger.
-    pub(super) async fn settle_native_rewrite(&mut self) {
+    /// failed write changes nothing; the rewrite runs again at its next trigger. Returns whether
+    /// memory took the rewrite.
+    pub(super) async fn settle_native_rewrite(&mut self) -> bool {
         use crate::persistence::native::{NativeHistoryRewrite, history_boundary};
         use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
         let Some(mut intent) = self.state.native.pending_rewrite.take() else {
-            return;
+            return false;
         };
         let mut reconciled = false;
         loop {
@@ -244,7 +245,7 @@ impl ChatStateActor {
                     != Some(intent.base_boundary.clone())
             {
                 tracing::info!(kind = intent.kind, "native rewrite dropped: memory changed under it");
-                return;
+                return false;
             }
             let before = conversation.clone();
             let mut after = intent.image.clone();
@@ -265,7 +266,7 @@ impl ChatStateActor {
                             reason = ?other.map(|reply| reply.map(|read| read.map(|_| ()))),
                             "native rewrite deferred: the disk authority could not be read"
                         );
-                        return;
+                        return false;
                     }
                 };
                 let known =
@@ -300,20 +301,20 @@ impl ChatStateActor {
                             ?result,
                             "native rewrite dropped: the pending projection was reconciled under it"
                         );
-                        return;
+                        return false;
                     }
                     tracing::info!(
                         kind = intent.kind,
                         "native rewrite deferred: the disk authority is not the one memory knows"
                     );
-                    return;
+                    return false;
                 }
                 match &read.checkpoint {
                     Some(checkpoint) => match checkpoint.prepare_rewrite(&before, &after) {
                         Ok(write) => Some(write),
                         Err(reason) => {
                             tracing::warn!(kind = intent.kind, ?reason, "native rewrite deferred: compound refused");
-                            return;
+                            return false;
                         }
                     },
                     None => None,
@@ -322,7 +323,7 @@ impl ChatStateActor {
                 None
             };
             let Ok(rewrite) = NativeHistoryRewrite::new(&before, &after, write.clone()) else {
-                return;
+                return false;
             };
             let acknowledged = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
@@ -338,7 +339,7 @@ impl ChatStateActor {
                 Some(true) => {}
                 Some(false) => {
                     tracing::info!(kind = intent.kind, "native rewrite deferred: the rewrite did not commit");
-                    return;
+                    return false;
                 }
                 None => {
                     // The write may still land after both deadlines (formal's LATE): disk would
@@ -348,14 +349,14 @@ impl ChatStateActor {
                         "native rewrite outcome unknown: native history fails closed"
                     );
                     self.state.native.unavailable = Some(NativeUnavailable::Indeterminate);
-                    return;
+                    return false;
                 }
             }
             if let Some(write) = write {
                 self.state.native.checkpoint = Some(write.checkpoint);
             }
             self.install_rewritten_conversation(after, intent.compaction);
-            return;
+            return true;
         }
     }
 
