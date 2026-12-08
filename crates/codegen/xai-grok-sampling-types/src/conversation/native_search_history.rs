@@ -5838,6 +5838,10 @@ pub struct NativeHistoryAfterImage {
 pub enum NativeCompoundOperation {
     Projection,
     NativeCheckpoint,
+    /// A prefix rewrite of the ordinary history (compaction, retained prune, stranded-reminder
+    /// pop) committed with its checkpoint: the after image is the rewritten history and the
+    /// authority rename is the commit point (n15, RECON=split). No projection metadata.
+    Rewrite,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -5907,8 +5911,51 @@ impl NativeCompoundCommit {
                 Ok(())
             }
             (NativeCompoundOperation::NativeCheckpoint, None, None) => Ok(()),
+            (NativeCompoundOperation::Rewrite, Some(image), None)
+                if image.format_version == 1
+                    && reference(&image.blob, "ordinary_history_jsonl", NATIVE_ROLE_BYTES)
+                    && is_hex64(&image.boundary.digest)
+                    && self.rewrite_transaction()? == self.transaction =>
+            {
+                Ok(())
+            }
             _ => Err(NativeUnavailable::InvalidReference),
         }
+    }
+
+    /// Transaction key of a `Rewrite` compound: the same inputs as a projection key, without
+    /// projection metadata, under its own prefix.
+    pub fn rewrite_transaction(&self) -> Result<String, NativeUnavailable> {
+        #[derive(Serialize)]
+        struct Key<'a> {
+            lineage: &'a str,
+            previous_generation: u64,
+            previous_checkpoint_digest: Option<&'a str>,
+            previous_authority_digest: Option<&'a str>,
+            before: &'a NativeHistoryBefore,
+            after_image: &'a NativeHistoryAfterImage,
+            checkpoint_digest: &'a str,
+        }
+        let bytes = serde_json::to_vec(&Key {
+            lineage: &self.lineage,
+            previous_generation: self.previous_generation,
+            previous_checkpoint_digest: self
+                .previous_checkpoint
+                .as_ref()
+                .map(|reference| reference.digest.as_str()),
+            previous_authority_digest: self.previous_authority_digest.as_deref(),
+            before: &self.before,
+            after_image: self
+                .after_image
+                .as_ref()
+                .ok_or(NativeUnavailable::InvalidReference)?,
+            checkpoint_digest: &self.checkpoint.digest,
+        })
+        .map_err(|_| NativeUnavailable::Fidelity)?;
+        Ok(format!(
+            "s3r:{}",
+            super::projection::native_content_digest(&bytes)
+        ))
     }
 
     pub fn projection_transaction(&self) -> Result<String, NativeUnavailable> {

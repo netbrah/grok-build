@@ -2223,6 +2223,249 @@ impl StorageAdapter for JsonlStorageAdapter {
         .map_err(|_| NativeUnavailable::Indeterminate)?
     }
 
+    async fn read_native_reconcile(
+        &self,
+        info: &Info,
+    ) -> Result<
+        xai_chat_state::persistence::native::NativeReconcileRead,
+        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+    > {
+        use xai_grok_sampling_types::conversation::native_search_history::*;
+        let adapter = self.clone();
+        let info = info.clone();
+        tokio::task::spawn_blocking(move || {
+            let chat = adapter.chat_file(&info);
+            let _locks = HistoryIoLocks::acquire(
+                &chat,
+                "read",
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(1000)),
+            )
+            .map_err(native_io_error)?;
+            let authority = match crate::session::workflow::store::read_bounded_nofollow(
+                &adapter.session_dir(&info).join("native_history").join("authority.json"),
+                NATIVE_CONTROL_BYTES,
+            ) {
+                Ok(bytes) => Some(bytes.into()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(_) => return Err(NativeUnavailable::InvalidReference),
+            };
+            let chat = match std::fs::read(&chat) {
+                Ok(bytes) => bytes.into(),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new().into(),
+                Err(_) => return Err(NativeUnavailable::Persistence),
+            };
+            Ok(xai_chat_state::persistence::native::NativeReconcileRead { authority, chat })
+        })
+        .await
+        .map_err(|_| NativeUnavailable::Indeterminate)?
+    }
+
+    /// n15 (RECON=split): commit a prefix rewrite. With a checkpoint write this is one native
+    /// `Rewrite` compound: CAS on the authority and the chat file it was built on, the writer
+    /// re-derives the rewritten checkpoint from the disk one, then blobs, after image, staging,
+    /// the authority rename (the commit point) and materialization of the chat file. Without one
+    /// the chat file is replaced only while no native authority exists and it holds `before`.
+    async fn persist_native_rewrite_and_ack(
+        &self,
+        info: &Info,
+        rewrite: xai_chat_state::persistence::native::NativeHistoryRewrite,
+    ) -> Result<(), xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>
+    {
+        use xai_chat_state::persistence::native::{digest, history_boundary, strict_history_jsonl};
+        use xai_grok_sampling_types::conversation::native_search_history::*;
+        if let Some(write) = &rewrite.write {
+            write.validate()?;
+            if write.image_bytes != rewrite.image_bytes || write.commit.before != rewrite.before {
+                return Err(NativeUnavailable::InvalidReference);
+            }
+        }
+        let image = strict_history_jsonl(&rewrite.image_bytes)?;
+        let adapter = self.clone();
+        let info = info.clone();
+        tokio::task::spawn_blocking(move || {
+            let session = adapter
+                .create_session_dir_owner_only(&info)
+                .map_err(native_io_error)?;
+            let native = session.join("native_history");
+            let chat = adapter.chat_file(&info);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1000);
+            let read_before = || {
+                crate::session::workflow::store::read_bounded_nofollow(
+                    &chat,
+                    rewrite.before.byte_len,
+                )
+                .map_err(|_| NativeUnavailable::StaleHistory)
+                .and_then(|bytes| {
+                    if bytes.len() as u64 != rewrite.before.byte_len
+                        || digest(&bytes) != rewrite.before.raw_digest
+                    {
+                        Err(NativeUnavailable::StaleHistory)
+                    } else {
+                        Ok(bytes)
+                    }
+                })
+            };
+            let Some(write) = rewrite.write else {
+                let _locks = HistoryIoLocks::acquire(&chat, "rewrite", Some(deadline))
+                    .map_err(native_io_error)?;
+                for name in [
+                    "authority.json",
+                    "authority.required",
+                    "current.json",
+                    "backup.json",
+                ] {
+                    if std::fs::symlink_metadata(native.join(name)).is_ok() {
+                        return Err(NativeUnavailable::StaleHistory);
+                    }
+                }
+                read_before()?;
+                super::write_bytes_atomic(&chat, &rewrite.image_bytes).map_err(native_io_error)?;
+                super::summary_write::apply_patch_locked(
+                    &adapter.summary_file(&info),
+                    &adapter.summary_lock_file(&info),
+                    &super::summary_write::SummaryPatch {
+                        chat_messages: Some(super::summary_write::CounterOp::Set(image.len())),
+                        chat_format_version: Some(CHAT_FORMAT_VERSION),
+                        ..Default::default()
+                    },
+                )
+                .map_err(native_io_error)?;
+                return Ok(());
+            };
+            let _locks = NativeDiskLocks::acquire(&native, &chat, "rewrite", Some(deadline))
+                .map_err(native_io_error)?;
+            let current = match crate::session::workflow::store::read_bounded_nofollow(
+                &native.join("authority.json"),
+                NATIVE_CONTROL_BYTES,
+            ) {
+                Ok(bytes) => Some(digest(&bytes)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(_) => return Err(NativeUnavailable::InvalidReference),
+            };
+            if current != write.commit.previous_authority_digest {
+                return Err(NativeUnavailable::StaleHistory);
+            }
+            adapter.s3_recover_selected(&native, &chat)?;
+            let (authority, previous) =
+                Self::native_generation_sync(&native)?.ok_or(NativeUnavailable::StaleHistory)?;
+            if authority.high_water != write.commit.previous_generation {
+                return Err(NativeUnavailable::StaleHistory);
+            }
+            let before = read_before()?;
+            let before_items = strict_history_jsonl(&before)?;
+            if history_boundary(&before_items)? != write.commit.before.boundary {
+                return Err(NativeUnavailable::StaleHistory);
+            }
+            let derived = previous.prepare_rewrite(&before_items, &image)?;
+            if derived.authority_bytes != write.authority_bytes
+                || derived.checkpoint.bytes != write.checkpoint.bytes
+            {
+                return Err(NativeUnavailable::InvalidReference);
+            }
+            adapter
+                .native_phase("before_history_file_sync")
+                .map_err(native_io_error)?;
+            let mirror = OpenOptions::new()
+                .read(true)
+                .open(&chat)
+                .map_err(native_io_error)?;
+            super::sync_file_durable(&mirror).map_err(native_io_error)?;
+            super::sync_parent_dir_durable(&chat).map_err(native_io_error)?;
+            adapter.s3_cleanup(&native, Some(&write.pending))?;
+            Self::s3_reserve(
+                &native,
+                &write.checkpoint,
+                None,
+                Some(&write.image_bytes),
+                &write.authority_bytes,
+            )?;
+            adapter.native_phase("backup").map_err(native_io_error)?;
+            adapter
+                .s3_write_file(&native.join("backup.json"), &previous.bytes, "backup", false)
+                .map_err(native_io_error)?;
+            for (hash, bytes) in &write.checkpoint.blobs {
+                let kind = match write.checkpoint.blob_kinds.get(hash).map(String::as_str) {
+                    Some(
+                        "raw_block" | "partial_input_json" | "producing_binding"
+                        | "eligible_schema" | "eligible_snapshot" | "source",
+                    ) => "source",
+                    Some("active") => "active",
+                    Some("ledger") => "ledger",
+                    Some("snapshot" | "snapshot_body") => "snapshot",
+                    Some("checkpoint") => "checkpoint",
+                    _ => return Err(NativeUnavailable::InvalidReference),
+                };
+                adapter
+                    .s3_write_file(&native.join("blobs").join(format!("{hash}.json")), bytes, kind, true)
+                    .map_err(native_io_error)?;
+            }
+            adapter
+                .s3_write_file(
+                    &native
+                        .join("blobs")
+                        .join(format!("{}.json", write.commit.checkpoint.digest)),
+                    &write.checkpoint.bytes,
+                    "checkpoint",
+                    true,
+                )
+                .map_err(native_io_error)?;
+            let after = write
+                .commit
+                .after_image
+                .as_ref()
+                .ok_or(NativeUnavailable::InvalidReference)?;
+            adapter
+                .s3_write_file(
+                    &native.join("history").join(format!("{}.jsonl", after.blob.digest)),
+                    &write.image_bytes,
+                    "image",
+                    true,
+                )
+                .map_err(native_io_error)?;
+            adapter
+                .s3_write_file(
+                    &native
+                        .join("blobs")
+                        .join(format!("{}.json", digest(&write.authority_bytes))),
+                    &write.authority_bytes,
+                    "commit",
+                    true,
+                )
+                .map_err(native_io_error)?;
+            adapter.native_phase("staging").map_err(native_io_error)?;
+            adapter
+                .s3_write_file(&native.join("staging.json"), &write.checkpoint.bytes, "staging", false)
+                .map_err(native_io_error)?;
+            let current = crate::session::workflow::store::read_bounded_nofollow(
+                &native.join("authority.json"),
+                NATIVE_CONTROL_BYTES,
+            )
+            .ok()
+            .map(|bytes| digest(&bytes));
+            if current != write.commit.previous_authority_digest {
+                return Err(NativeUnavailable::StaleHistory);
+            }
+            read_before()?;
+            adapter
+                .native_phase("authority_rename")
+                .map_err(native_io_error)?;
+            adapter
+                .s3_authority_rename(&native, &write.authority_bytes)
+                .map_err(|_| NativeUnavailable::Indeterminate)?;
+            adapter
+                .native_phase("head_parent_sync")
+                .map_err(|_| NativeUnavailable::Indeterminate)?;
+            super::sync_dir_durable(&native).map_err(|_| NativeUnavailable::Indeterminate)?;
+            adapter.s3_recover_selected(&native, &chat)?;
+            adapter
+                .native_phase("acknowledgement")
+                .map_err(|_| NativeUnavailable::Indeterminate)?;
+            Ok(())
+        })
+        .await
+        .map_err(|_| NativeUnavailable::Indeterminate)?
+    }
+
     async fn retire_native_projection_recovery(
         &self,
         info: &Info,
@@ -3708,6 +3951,21 @@ impl JsonlStorageAdapter {
                 },
                 |reference| Self::s3_read_reference(native, reference),
             )?
+        } else if commit.operation == NativeCompoundOperation::Rewrite {
+            let image = Self::s3_read_reference(
+                native,
+                &commit
+                    .after_image
+                    .as_ref()
+                    .ok_or(NativeUnavailable::InvalidReference)?
+                    .blob,
+            )?;
+            NativeCheckpoint::decode_with_rewrite_proof(
+                checkpoint_bytes,
+                authority_bytes,
+                &image,
+                |reference| Self::s3_read_reference(native, reference),
+            )?
         } else {
             NativeCheckpoint::decode(checkpoint_bytes, |reference| {
                 Self::s3_read_reference(native, reference)
@@ -3798,7 +4056,10 @@ impl JsonlStorageAdapter {
                 Err(_) => return Err(NativeUnavailable::Persistence),
             };
         let mirror_digest = digest(&mirror);
-        if commit.operation == NativeCompoundOperation::Projection {
+        if matches!(
+            commit.operation,
+            NativeCompoundOperation::Projection | NativeCompoundOperation::Rewrite
+        ) {
             if mirror_digest == commit.before.raw_digest
                 && mirror.len() as u64 == commit.before.byte_len
             {
