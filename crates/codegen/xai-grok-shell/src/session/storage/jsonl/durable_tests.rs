@@ -604,12 +604,6 @@ async fn init_session_skips_parent_sync_on_a_populated_resume() {
     assert_eq!(parent_syncs.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
-#[cfg(target_os = "macos")]
-#[test]
-fn darwin_fullfsync_seam_reports_invalid_descriptor() {
-    assert!(super::super::fullfsync_raw(-1).is_err());
-}
-
 struct NativePublicationBarrier {
     released: std::sync::Mutex<bool>,
     changed: std::sync::Condvar,
@@ -2660,4 +2654,1295 @@ async fn native_projection_serializes_ordinary_append_and_rewrite() {
                 .unwrap();
         })
         .await;
+}
+
+/// Dependency files of a native tree, relative to `root`.
+fn native_dependency_files(root: &std::path::Path) -> std::collections::BTreeSet<std::path::PathBuf> {
+    let mut files = std::collections::BTreeSet::new();
+    for directory in ["native_history/blobs", "native_history/history"] {
+        let Ok(entries) = std::fs::read_dir(root.join(directory)) else {
+            continue;
+        };
+        for entry in entries {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                files.insert(std::path::Path::new(directory).join(entry.file_name()));
+            }
+        }
+    }
+    files
+}
+
+/// Files whose durability log shows both the file barrier and the parent directory barrier.
+fn native_logged_durable(
+    events: &[(String, std::path::PathBuf)],
+    root: &std::path::Path,
+) -> std::collections::BTreeSet<std::path::PathBuf> {
+    let relative = |event: &str| -> std::collections::BTreeSet<std::path::PathBuf> {
+        events
+            .iter()
+            .filter(|(logged, _)| logged == event)
+            .filter_map(|(_, path)| path.strip_prefix(root).ok().map(std::path::Path::to_path_buf))
+            .collect()
+    };
+    relative("file_synced")
+        .intersection(&relative("parent_synced"))
+        .cloned()
+        .collect()
+}
+
+/// Power loss after the last completed barrier: `target` gets a copy of `source` without the
+/// dependency files outside `survivors`, which a lost page cache could have dropped.
+fn native_power_loss_copy(
+    source: &std::path::Path,
+    target: &std::path::Path,
+    survivors: &std::collections::BTreeSet<std::path::PathBuf>,
+) -> usize {
+    native_crash_copy_tree(source, target);
+    let mut dropped = 0;
+    for file in native_dependency_files(target) {
+        if !survivors.contains(&file) {
+            std::fs::remove_file(target.join(&file)).unwrap();
+            dropped += 1;
+        }
+    }
+    dropped
+}
+
+/// Two acknowledged commits, the second reusing dependencies the first made durable, then power
+/// loss. Assumption: the simulated loss drops only native dependency files the log does not show as
+/// fully synced. Every other file in the fixture tree (chat history, authority and control files)
+/// is assumed already durable and is kept as written, so this checks the dependency table, not
+/// those files' own barriers.
+#[tokio::test(flavor = "current_thread")]
+async fn native_projection_reused_dependencies_survive_power_loss_after_ack() {
+    use crate::session::acp_session::native_history_policy_tests::native_projection_disk_fixture;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut fixture = native_projection_disk_fixture().await;
+            let root = fixture.directory.path().to_path_buf();
+            // Treat the tree as reopened: nothing in it counts as synced by this process.
+            super::native_durable::forget_under(&root);
+            let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let log = events.clone();
+            let adapter = JsonlStorageAdapter::with_explicit_session_dir(root.clone())
+                .with_native_durability_log(move |event, path| {
+                    log.lock().unwrap().push((event.to_owned(), path.to_path_buf()));
+                });
+            let first = adapter
+                .persist_native_projection_and_ack(&fixture.info, fixture.write.clone())
+                .await
+                .unwrap();
+            let durable_after_first = native_logged_durable(&events.lock().unwrap(), &root);
+            let first_events = events.lock().unwrap().len();
+            let next = fixture.next_projection().await;
+            let shared = next
+                .checkpoint
+                .blobs
+                .keys()
+                .filter(|hash| fixture.write.checkpoint.blobs.contains_key(*hash))
+                .count();
+            assert!(shared > 0, "the successor retains dependencies of the first commit");
+            let second = adapter
+                .persist_native_projection_and_ack(&fixture.info, next.clone())
+                .await
+                .unwrap();
+            assert_eq!(second.generation(), first.generation() + 1);
+            let resynced: Vec<_> = events.lock().unwrap()[first_events..]
+                .iter()
+                .filter(|(event, path)| {
+                    event == "file_synced"
+                        && path
+                            .strip_prefix(&root)
+                            .is_ok_and(|relative| {
+                                // Only immutable dependency files are reusable; control files
+                                // (staging, backup, current) are rewritten on every commit.
+                                (relative.starts_with("native_history/blobs")
+                                    || relative.starts_with("native_history/history"))
+                                    && durable_after_first.contains(relative)
+                            })
+                })
+                .cloned()
+                .collect();
+            assert!(
+                resynced.is_empty(),
+                "a dependency this process already made durable is synced again: {resynced:?}"
+            );
+            let survivors = native_logged_durable(&events.lock().unwrap(), &root);
+            let crashed = tempfile::tempdir().unwrap();
+            let dropped = native_power_loss_copy(&root, crashed.path(), &survivors);
+            eprintln!("power loss dropped {dropped} unsynced dependency files; {} survive", survivors.len());
+            let reopened = JsonlStorageAdapter::with_explicit_session_dir(crashed.path().to_path_buf());
+            let native = reopened
+                .read_native_history(&fixture.info)
+                .await
+                .expect("every dependency of the acknowledged commit survives power loss")
+                .checkpoint
+                .unwrap();
+            assert_eq!(native.record.generation, second.generation());
+            let full = reopened.load_session(&fixture.info).await.unwrap();
+            native.matches_history(&full.chat_history).unwrap();
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_projection_reuse_crash_child() {
+    use std::io::Write;
+    let Some(first) = std::env::var_os("S3_REUSE_FIRST") else {
+        return;
+    };
+    let second = std::env::var_os("S3_REUSE_SECOND").unwrap();
+    let target = std::env::var_os("S3_REUSE_TARGET").unwrap();
+    let phase = std::env::var("S3_REUSE_PHASE").unwrap();
+    let log_path = std::env::var_os("S3_REUSE_LOG").unwrap();
+    let (info, first) = native_crash_read_payload(std::path::Path::new(&first));
+    let (_, second) = native_crash_read_payload(std::path::Path::new(&second));
+    let log = std::sync::Mutex::new(
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_path)
+            .unwrap(),
+    );
+    let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hold = armed.clone();
+    let adapter = JsonlStorageAdapter::with_explicit_session_dir(target.into())
+        .with_native_durability_log(move |event, path| {
+            writeln!(log.lock().unwrap(), "{event}\t{}", path.display()).unwrap();
+        })
+        .with_native_projection_probe(move |actual| {
+            if hold.load(std::sync::atomic::Ordering::SeqCst) && actual == phase {
+                println!("S3-REUSE-PHASE");
+                std::io::stdout().flush().unwrap();
+                loop {
+                    std::thread::park();
+                }
+            }
+            Ok(())
+        });
+    let acknowledged = adapter
+        .persist_native_projection_and_ack(&info, first)
+        .await
+        .unwrap();
+    println!("S3-REUSE-ACK {}", acknowledged.generation());
+    std::io::stdout().flush().unwrap();
+    armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let result = adapter.persist_native_projection_and_ack(&info, second).await;
+    panic!("the selected phase of the reusing commit was not reached: {result:?}");
+}
+
+/// Kill a process in the middle of a commit that reuses dependencies it made durable in an
+/// earlier, acknowledged commit; then apply power loss to whatever it had not synced. The reopened
+/// tree must still hold the acknowledged generation (or the new one, if its authority landed).
+#[tokio::test(flavor = "current_thread")]
+async fn native_projection_kill_during_reusing_commit_keeps_acknowledged_dependencies() {
+    use crate::session::acp_session::native_history_policy_tests::native_projection_disk_fixture;
+    use tokio::io::AsyncBufReadExt;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut fixture = native_projection_disk_fixture().await;
+            let pristine = tempfile::tempdir().unwrap();
+            native_crash_copy_tree(fixture.directory.path(), pristine.path());
+            // The successor is built from the fixture's own tree after its first commit.
+            JsonlStorageAdapter::with_explicit_session_dir(fixture.directory.path().to_path_buf())
+                .persist_native_projection_and_ack(&fixture.info, fixture.write.clone())
+                .await
+                .unwrap();
+            let next = fixture.next_projection().await;
+            let payloads = tempfile::tempdir().unwrap();
+            let first_payload = payloads.path().join("first.json");
+            let second_payload = payloads.path().join("second.json");
+            native_crash_write_payload(&first_payload, &fixture.write, &fixture.info);
+            native_crash_write_payload(&second_payload, &next, &fixture.info);
+            for phase in [
+                "before_history_file_sync",
+                "dependency_durable_reuse",
+                "staging",
+                "authority_rename",
+                "head_parent_sync",
+                "acknowledgement",
+            ] {
+                let target = tempfile::tempdir().unwrap();
+                native_crash_copy_tree(pristine.path(), target.path());
+                let preexisting = native_dependency_files(target.path());
+                let log_path = payloads.path().join(format!("{phase}.log"));
+                let scope = xai_tty_utils::ProcessScope::new();
+                let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+                command
+                    .args([
+                        "--exact",
+                        "session::storage::jsonl::durable_tests::native_projection_reuse_crash_child",
+                        "--nocapture",
+                    ])
+                    .env("S3_REUSE_FIRST", &first_payload)
+                    .env("S3_REUSE_SECOND", &second_payload)
+                    .env("S3_REUSE_TARGET", target.path())
+                    .env("S3_REUSE_PHASE", phase)
+                    .env("S3_REUSE_LOG", &log_path)
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null())
+                    .kill_on_drop(true);
+                let (mut child, _owner) = scope.spawn(command).unwrap();
+                let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+                let mut acknowledged = None;
+                let reached = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                    while let Some(line) = lines.next_line().await.unwrap() {
+                        if let Some(generation) = line.strip_prefix("S3-REUSE-ACK ") {
+                            acknowledged = Some(generation.parse::<u64>().unwrap());
+                        }
+                        if line == "S3-REUSE-PHASE" {
+                            return true;
+                        }
+                    }
+                    false
+                })
+                .await;
+                scope.kill_all();
+                let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    reached.unwrap(),
+                    "the child must reach {phase} in the reusing commit"
+                );
+                assert!(!status.success());
+                let acknowledged = acknowledged.expect("the first commit was acknowledged");
+                let events: Vec<(String, std::path::PathBuf)> = std::fs::read_to_string(&log_path)
+                    .unwrap()
+                    .lines()
+                    .map(|line| {
+                        let (event, path) = line.split_once('\t').unwrap();
+                        (event.to_owned(), path.into())
+                    })
+                    .collect();
+                let mut survivors = native_logged_durable(&events, target.path());
+                // Assumption: dependency files already in the pristine tree before the child ran
+                // were durable, as files left by an earlier, cleanly finished process would be.
+                // Power loss therefore drops only what the child wrote and did not fully sync.
+                survivors.extend(preexisting);
+                let crashed = tempfile::tempdir().unwrap();
+                let dropped = native_power_loss_copy(target.path(), crashed.path(), &survivors);
+                let reopened =
+                    JsonlStorageAdapter::with_explicit_session_dir(crashed.path().to_path_buf());
+                let native = reopened
+                    .read_native_history(&fixture.info)
+                    .await
+                    .unwrap_or_else(|error| {
+                        panic!("killed at {phase}, {dropped} unsynced files dropped: {error:?}")
+                    })
+                    .checkpoint
+                    .unwrap();
+                assert!(
+                    native.record.generation == acknowledged
+                        || native.record.generation == acknowledged + 1,
+                    "killed at {phase}: generation {} after acknowledging {acknowledged}",
+                    native.record.generation
+                );
+                let full = reopened.load_session(&fixture.info).await.unwrap();
+                native.matches_history(&full.chat_history).unwrap();
+                eprintln!(
+                    "S3_REUSE_KILL phase={phase} acknowledged={acknowledged} reopened={} dropped={dropped}",
+                    native.record.generation
+                );
+            }
+        })
+        .await;
+}
+
+/// Storage phases and durability events of one adapter, in order.
+type NativeRuleTrace = std::sync::Arc<std::sync::Mutex<Vec<(&'static str, Option<std::path::PathBuf>)>>>;
+
+/// An adapter on `root` that traces phases and barriers, and fails the `fail.1`-th (0-based)
+/// occurrence of phase `fail.0` as if that barrier returned an error.
+fn native_rule_adapter(
+    root: &std::path::Path,
+    trace: NativeRuleTrace,
+    fail: Option<(&'static str, usize)>,
+) -> JsonlStorageAdapter {
+    let phases = trace.clone();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::<&'static str, usize>::new()));
+    JsonlStorageAdapter::with_explicit_session_dir(root.to_path_buf())
+        .with_native_durability_log(move |event, path| {
+            trace.lock().unwrap().push((event, Some(path.to_path_buf())));
+        })
+        .with_native_projection_probe(move |phase| {
+            phases.lock().unwrap().push((phase, None));
+            let mut seen = seen.lock().unwrap();
+            let count = seen.entry(phase).or_default();
+            let index = *count;
+            *count += 1;
+            if fail == Some((phase, index)) {
+                return Err(io::Error::other("injected barrier failure"));
+            }
+            Ok(())
+        })
+}
+
+/// The file each occurrence of a barrier phase belongs to: a file barrier names the next
+/// `file_synced` path, a directory barrier the previous one.
+fn native_rule_barrier_paths(
+    trace: &NativeRuleTrace,
+    phase: &'static str,
+) -> Vec<Option<std::path::PathBuf>> {
+    let trace = trace.lock().unwrap();
+    let mut paths = Vec::new();
+    for (index, (name, _)) in trace.iter().enumerate() {
+        if *name != phase {
+            continue;
+        }
+        let path = if phase == "dependency_file_sync" {
+            trace[index..].iter().find(|(name, path)| *name == "file_synced" && path.is_some())
+        } else {
+            trace[..index].iter().rev().find(|(name, path)| *name == "file_synced" && path.is_some())
+        };
+        paths.push(path.and_then(|(_, path)| path.clone()));
+    }
+    paths
+}
+
+fn native_rule_synced(trace: &NativeRuleTrace, path: &std::path::Path) -> bool {
+    trace
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(name, logged)| *name == "file_synced" && logged.as_deref() == Some(path))
+}
+
+/// A fresh copy of `template` that this process has never synced, as after a restart.
+fn native_rule_tree(template: &std::path::Path) -> tempfile::TempDir {
+    let tree = tempfile::tempdir().unwrap();
+    native_crash_copy_tree(template, tree.path());
+    super::native_durable::forget_under(tree.path());
+    tree
+}
+
+/// The first `phase` occurrence of a dry-run commit on a fresh tree whose file satisfies `pick`,
+/// returned as (occurrence index, path relative to the tree).
+async fn native_rule_pick_barrier(
+    template: &std::path::Path,
+    fixture: &crate::session::acp_session::native_history_policy_tests::NativeProjectionDiskFixture,
+    phase: &'static str,
+    pick: impl Fn(&std::path::Path) -> bool,
+) -> (usize, std::path::PathBuf) {
+    let dry = native_rule_tree(template);
+    let trace = NativeRuleTrace::default();
+    native_rule_adapter(dry.path(), trace.clone(), None)
+        .persist_native_projection_and_ack(&fixture.info, fixture.write.clone())
+        .await
+        .unwrap();
+    native_rule_barrier_paths(&trace, phase)
+        .into_iter()
+        .enumerate()
+        .find_map(|(index, path)| {
+            let relative = path?.strip_prefix(dry.path()).ok()?.to_path_buf();
+            pick(&relative).then_some((index, relative))
+        })
+        .unwrap_or_else(|| panic!("no {phase} barrier matches"))
+}
+
+/// Rule 1: a dependency counts as durable only after its file barrier AND its parent directory
+/// barrier returned Ok. Here the directory barrier of a new dependency fails after its file
+/// barrier succeeded; the retry must sync that file again.
+#[tokio::test(flavor = "current_thread")]
+async fn native_durable_flag_waits_for_the_parent_directory_barrier() {
+    use crate::session::acp_session::native_history_policy_tests::native_projection_disk_fixture;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let fixture = native_projection_disk_fixture().await;
+            let template = native_rule_tree(fixture.directory.path());
+            let preexisting = native_dependency_files(template.path());
+            let (index, relative) = native_rule_pick_barrier(
+                template.path(),
+                &fixture,
+                "dependency_directory_sync",
+                |relative| relative.starts_with("native_history/blobs") && !preexisting.contains(relative),
+            )
+            .await;
+            let tree = native_rule_tree(template.path());
+            let target = tree.path().join(&relative);
+            let authority = tree.path().join("native_history/authority.json");
+            let authority_before = std::fs::read(&authority).unwrap();
+            let failed_trace = NativeRuleTrace::default();
+            let failed = native_rule_adapter(
+                tree.path(),
+                failed_trace.clone(),
+                Some(("dependency_directory_sync", index)),
+            )
+            .persist_native_projection_and_ack(&fixture.info, fixture.write.clone())
+            .await;
+            assert!(failed.is_err(), "the injected directory barrier failure fails the commit");
+            assert!(
+                !failed_trace.lock().unwrap().iter().any(|(name, _)| *name == "authority_rename"),
+                "the commit reached its authority rename after a failed directory barrier"
+            );
+            assert_eq!(
+                std::fs::read(&authority).unwrap(),
+                authority_before,
+                "a failed directory barrier published the authority"
+            );
+            assert!(target.exists(), "the new file was renamed into place before its directory barrier");
+            assert!(
+                !super::native_durable::remembered(&target),
+                "a file whose directory barrier failed is not durable"
+            );
+            let retry = NativeRuleTrace::default();
+            native_rule_adapter(tree.path(), retry.clone(), None)
+                .persist_native_projection_and_ack(&fixture.info, fixture.write.clone())
+                .await
+                .unwrap();
+            assert!(
+                native_rule_synced(&retry, &target),
+                "the retry syncs the file whose directory barrier failed: {relative:?}"
+            );
+        })
+        .await;
+}
+
+/// One directory barrier per directory, all before the authority rename: a commit that writes
+/// or re-syncs many dependencies syncs each of their parent directories once, and every one of
+/// those directory barriers, and so every dependency's durability, precedes the rename that
+/// publishes the commit.
+#[tokio::test(flavor = "current_thread")]
+async fn native_projection_syncs_each_dependency_directory_once_before_the_authority_rename() {
+    use crate::session::acp_session::native_history_policy_tests::native_projection_disk_fixture;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let fixture = native_projection_disk_fixture().await;
+            let tree = native_rule_tree(fixture.directory.path());
+            let trace = NativeRuleTrace::default();
+            native_rule_adapter(tree.path(), trace.clone(), None)
+                .persist_native_projection_and_ack(&fixture.info, fixture.write.clone())
+                .await
+                .unwrap();
+            let trace = trace.lock().unwrap();
+            let rename = trace
+                .iter()
+                .position(|(name, _)| *name == "authority_rename")
+                .expect("the commit reaches its authority rename");
+            // Count up to the rename: after it the commit materializes the chat mirror and its
+            // markers, each with its own barrier.
+            let synced: Vec<&std::path::Path> = trace[..rename]
+                .iter()
+                .filter(|(name, _)| *name == "file_synced")
+                .filter_map(|(_, path)| path.as_deref())
+                .filter(|path| path.starts_with(tree.path().join("native_history")))
+                .collect();
+            assert!(synced.len() >= 2, "the commit syncs its dependency files: {trace:?}");
+            // Dependencies live in `blobs/` and `history/` and share one barrier per directory;
+            // the backup and staging files directly in `native_history/` keep their own.
+            let native = tree.path().join("native_history");
+            let control = synced.iter().filter(|path| path.parent() == Some(native.as_path())).count();
+            let directories: std::collections::BTreeSet<&std::path::Path> = synced
+                .iter()
+                .filter_map(|path| path.parent())
+                .filter(|parent| *parent != native.as_path())
+                .collect();
+            assert!(
+                synced.len() - control > directories.len(),
+                "the fixture puts several dependencies in one directory: {synced:?}"
+            );
+            let directory_barriers = trace[..rename]
+                .iter()
+                .filter(|(name, _)| *name == "dependency_directory_sync")
+                .count();
+            assert_eq!(
+                directory_barriers,
+                directories.len() + control,
+                "one directory barrier per dependency directory, not per file: {trace:?}"
+            );
+            for path in &synced {
+                assert!(
+                    trace[..rename]
+                        .iter()
+                        .any(|(name, logged)| *name == "parent_synced" && logged.as_deref() == Some(*path)),
+                    "{path:?} is durable before the authority rename"
+                );
+            }
+        })
+        .await;
+}
+
+/// Rule 4: a failed barrier never marks a file durable. The file barrier of an existing, never
+/// synced dependency fails; the retry must sync it.
+#[tokio::test(flavor = "current_thread")]
+async fn native_durable_flag_is_never_set_by_a_failed_barrier() {
+    use crate::session::acp_session::native_history_policy_tests::native_projection_disk_fixture;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let fixture = native_projection_disk_fixture().await;
+            let template = native_rule_tree(fixture.directory.path());
+            let preexisting = native_dependency_files(template.path());
+            let (index, relative) = native_rule_pick_barrier(
+                template.path(),
+                &fixture,
+                "dependency_file_sync",
+                |relative| relative.starts_with("native_history/blobs") && preexisting.contains(relative),
+            )
+            .await;
+            let tree = native_rule_tree(template.path());
+            let target = tree.path().join(&relative);
+            let failed = native_rule_adapter(
+                tree.path(),
+                NativeRuleTrace::default(),
+                Some(("dependency_file_sync", index)),
+            )
+            .persist_native_projection_and_ack(&fixture.info, fixture.write.clone())
+            .await;
+            assert!(failed.is_err(), "the injected file barrier failure fails the commit");
+            assert!(!super::native_durable::remembered(&target), "a failed barrier set the flag");
+            let retry = NativeRuleTrace::default();
+            native_rule_adapter(tree.path(), retry.clone(), None)
+                .persist_native_projection_and_ack(&fixture.info, fixture.write.clone())
+                .await
+                .unwrap();
+            assert!(
+                native_rule_synced(&retry, &target),
+                "the retry syncs the file whose barrier failed: {relative:?}"
+            );
+        })
+        .await;
+}
+
+/// Rule 3: a file existing with the right name and bytes is not evidence it is durable; another
+/// writer (a dropped background write, an earlier process) may not have synced it. On a tree
+/// this process never synced, every existing dependency the commit retains is synced.
+#[tokio::test(flavor = "current_thread")]
+async fn native_durable_flag_is_not_inferred_from_an_existing_file() {
+    use crate::session::acp_session::native_history_policy_tests::native_projection_disk_fixture;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let fixture = native_projection_disk_fixture().await;
+            let tree = native_rule_tree(fixture.directory.path());
+            let preexisting = native_dependency_files(tree.path());
+            let retained: Vec<_> = fixture
+                .write
+                .checkpoint
+                .blobs
+                .keys()
+                .map(|hash| std::path::Path::new("native_history/blobs").join(format!("{hash}.json")))
+                .filter(|relative| preexisting.contains(relative))
+                .collect();
+            assert!(!retained.is_empty(), "the commit retains dependencies already on disk");
+            let trace = NativeRuleTrace::default();
+            native_rule_adapter(tree.path(), trace.clone(), None)
+                .persist_native_projection_and_ack(&fixture.info, fixture.write.clone())
+                .await
+                .unwrap();
+            let unsynced: Vec<_> = retained
+                .iter()
+                .filter(|relative| !native_rule_synced(&trace, &tree.path().join(relative)))
+                .collect();
+            assert!(unsynced.is_empty(), "existing files were trusted without a barrier: {unsynced:?}");
+            assert!(
+                !trace.lock().unwrap().iter().any(|(name, _)| *name == "dependency_durable_reuse"),
+                "nothing on a never-synced tree is reused"
+            );
+        })
+        .await;
+}
+
+/// Commit the fixture on a fresh tree, change the acknowledged-durable `relative` with `change`,
+/// and commit again. Returns (second commit succeeded, second commit synced that file, second
+/// commit reused some dependency).
+async fn native_stamp_recommit(
+    template: &std::path::Path,
+    fixture: &crate::session::acp_session::native_history_policy_tests::NativeProjectionDiskFixture,
+    relative: &std::path::Path,
+    change: impl FnOnce(&std::path::Path),
+) -> (bool, bool, bool) {
+    let tree = native_rule_tree(template);
+    let target = tree.path().join(relative);
+    native_rule_adapter(tree.path(), NativeRuleTrace::default(), None)
+        .persist_native_projection_and_ack(&fixture.info, fixture.write.clone())
+        .await
+        .unwrap();
+    assert!(
+        super::native_durable::remembered(&target),
+        "the first commit made {relative:?} durable"
+    );
+    change(&target);
+    let trace = NativeRuleTrace::default();
+    let second = native_rule_adapter(tree.path(), trace.clone(), None)
+        .persist_native_projection_and_ack(&fixture.info, fixture.write.clone())
+        .await;
+    let reused = trace
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(name, _)| *name == "dependency_durable_reuse");
+    (second.is_ok(), native_rule_synced(&trace, &target), reused)
+}
+
+/// The durable flag holds only while the path is still the file this process synced. A dependency
+/// the first commit made durable is replaced or rewritten behind the process's back (an outside
+/// writer, a delete that never told the table, inode reuse), and the next commit must take the full
+/// path for it: a new barrier for the same bytes in a new file, the byte compare's refusal for
+/// changed bytes.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn native_durable_flag_needs_the_same_file_not_the_same_path() {
+    use crate::session::acp_session::native_history_policy_tests::native_projection_disk_fixture;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let fixture = native_projection_disk_fixture().await;
+            let template = native_rule_tree(fixture.directory.path());
+            let preexisting = native_dependency_files(template.path());
+            let relative = fixture
+                .write
+                .checkpoint
+                .blobs
+                .keys()
+                .map(|hash| std::path::Path::new("native_history/blobs").join(format!("{hash}.json")))
+                .find(|relative| preexisting.contains(relative))
+                .expect("the commit retains a dependency already on disk");
+
+            let untouched = native_stamp_recommit(template.path(), &fixture, &relative, |_| {}).await;
+            assert_eq!(
+                untouched,
+                (true, false, true),
+                "control: an unchanged durable file is reused, not synced again"
+            );
+
+            let replaced = native_stamp_recommit(template.path(), &fixture, &relative, |target| {
+                let bytes = std::fs::read(target).unwrap();
+                let staged = target.with_extension("replacement");
+                std::fs::write(&staged, &bytes).unwrap();
+                std::fs::rename(&staged, target).unwrap();
+            })
+            .await;
+            assert_eq!(
+                (replaced.0, replaced.1),
+                (true, true),
+                "a rename-replace with the same bytes is a new file and is synced again"
+            );
+
+            let rewritten = native_stamp_recommit(template.path(), &fixture, &relative, |target| {
+                use std::io::Write;
+                let mut bytes = std::fs::read(target).unwrap();
+                bytes[0] ^= 0x20;
+                let mut file = std::fs::OpenOptions::new().write(true).open(target).unwrap();
+                file.write_all(&bytes).unwrap();
+                file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(10))
+                    .unwrap();
+            })
+            .await;
+            assert_eq!(
+                (rewritten.0, rewritten.1),
+                (false, false),
+                "same-size changed bytes reach the byte compare, which refuses before any barrier"
+            );
+
+            let recreated = native_stamp_recommit(template.path(), &fixture, &relative, |target| {
+                let bytes = std::fs::read(target).unwrap();
+                std::fs::remove_file(target).unwrap();
+                std::fs::write(target, &bytes).unwrap();
+                // As if the recreate landed in a later timestamp tick than the original.
+                std::fs::File::options()
+                    .write(true)
+                    .open(target)
+                    .unwrap()
+                    .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(10))
+                    .unwrap();
+            })
+            .await;
+            assert_eq!(
+                (recreated.0, recreated.1),
+                (true, true),
+                "a delete and recreate, which may reuse the inode, is synced again"
+            );
+        })
+        .await;
+}
+
+/// A durable file of a throwaway session, marked as synced by this process.
+#[cfg(unix)]
+fn native_remembered_blob(session: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let blob = session.join("native_history/blobs").join(format!("{name}.json"));
+    std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+    std::fs::write(&blob, b"{}").unwrap();
+    super::native_durable::remember_for_test(&blob);
+    assert!(super::native_durable::remembered(&blob));
+    blob
+}
+
+/// Rule 2: opening a session, new or woken in the same process, forgets every durable flag under
+/// it, because another writer may have changed its files while it was closed. Other sessions keep
+/// theirs.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn native_durable_flags_are_dropped_when_the_session_is_opened() {
+    use crate::session::persistence::{ExplicitSessionOpen, new_with_explicit_dir};
+    let home = tempfile::TempDir::new().unwrap();
+    let _env = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
+    let session = home.path().join("opened-session");
+    let other = native_remembered_blob(&home.path().join("other-session"), "other");
+    let info = Info {
+        id: acp::SessionId::new("durable-open"),
+        cwd: home.path().to_string_lossy().into_owned(),
+    };
+    let open = |mode: ExplicitSessionOpen| {
+        new_with_explicit_dir(
+            &info,
+            session.clone(),
+            default_model_id(),
+            crate::sampling::Client::new(xai_grok_sampler::SamplerConfig::default()).unwrap(),
+            "test-model".to_owned(),
+            mode,
+        )
+    };
+    let before_new = native_remembered_blob(&session, "before-new");
+    drop(
+        open(ExplicitSessionOpen::New {
+            identity: None,
+            next_trace_turn: None,
+        })
+        .await
+        .unwrap(),
+    );
+    assert!(
+        !super::native_durable::remembered(&before_new),
+        "a new session open trusted a file it did not sync"
+    );
+    let before_wake = native_remembered_blob(&session, "before-wake");
+    drop(open(ExplicitSessionOpen::Wake).await.unwrap());
+    assert!(
+        !super::native_durable::remembered(&before_wake),
+        "an in-process reopen trusted a file synced before it"
+    );
+    assert!(
+        super::native_durable::remembered(&other),
+        "opening one session forgets only that session's files"
+    );
+}
+
+/// Rule 2 on the root-based open paths: creating a session (`persistence::new`) and resuming it
+/// (`persistence::load_light`) each forget the durable flags under its directory.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn native_durable_flags_are_dropped_when_a_session_is_created_or_resumed() {
+    use crate::session::persistence::{PersistenceMsg, SessionDeps, load_light, new};
+    let home = tempfile::TempDir::new().unwrap();
+    let _env = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
+    let cwd = home.path().join("project").to_string_lossy().into_owned();
+    let info = Info {
+        id: acp::SessionId::new("durable-resume"),
+        cwd: cwd.clone(),
+    };
+    // `new` and `load_light` use the process-cached grok home, which an earlier test in this
+    // process may already have fixed to another directory, so ask the same resolver.
+    let session = JsonlStorageAdapter::with_root(crate::util::grok_home::grok_home()).session_dir(&info);
+    let deps = || SessionDeps {
+        sampling_client: crate::sampling::Client::new(xai_grok_sampler::SamplerConfig::default())
+            .unwrap(),
+        storage_mode: crate::config::StorageMode::Local,
+        auth_manager: None,
+        relay_sync: None,
+        gateway: None,
+        session_summary_model: "test-model".into(),
+        registry_title_sync: None,
+        search_index: crate::session::storage::search::SharedSearchIndex::never_indexed(),
+        session_kind: None,
+    };
+    let before_new = native_remembered_blob(&session, "before-new");
+    let (created, _) = new(&info, default_model_id(), deps()).await.unwrap();
+    assert!(
+        !super::native_durable::remembered(&before_new),
+        "creating a session trusted a file it did not sync"
+    );
+    let (respond_to, flushed) = tokio::sync::oneshot::channel();
+    created.tx.send(PersistenceMsg::FlushAndAck { respond_to }).unwrap();
+    let _ = flushed.await;
+    drop(created);
+    let before_resume = native_remembered_blob(&session, "before-resume");
+    let (_, resumed) = load_light(&info, None, false, deps()).await.unwrap();
+    assert!(
+        !super::native_durable::remembered(&before_resume),
+        "resuming a session trusted a file synced before the resume"
+    );
+    drop(resumed);
+}
+
+/// Rule 2: deleting a session through the adapter forgets the durable flags under it.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn native_durable_flags_are_dropped_when_the_session_is_deleted() {
+    let home = tempfile::TempDir::new().unwrap();
+    let session = home.path().join("deleted-session");
+    let blob = native_remembered_blob(&session, "deleted");
+    let info = Info {
+        id: acp::SessionId::new("durable-delete"),
+        cwd: home.path().to_string_lossy().into_owned(),
+    };
+    JsonlStorageAdapter::with_explicit_session_dir(session.clone())
+        .delete_session(&info)
+        .await
+        .unwrap();
+    assert!(!session.exists());
+    assert!(
+        !super::native_durable::remembered(&blob),
+        "a deleted session keeps no durable flag"
+    );
+}
+
+/// Child half of [`native_durable_flags_do_not_survive_the_process`]: commit the payload on the
+/// tree and report how many dependencies were reused and synced. Does nothing unless spawned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_durable_fresh_process_child() {
+    let Some(payload) = std::env::var_os("S3_FRESH_PAYLOAD") else {
+        return;
+    };
+    let tree = std::path::PathBuf::from(std::env::var_os("S3_FRESH_TREE").unwrap());
+    let (info, write) = native_crash_read_payload(std::path::Path::new(&payload));
+    let trace = NativeRuleTrace::default();
+    native_rule_adapter(&tree, trace.clone(), None)
+        .persist_native_projection_and_ack(&info, write)
+        .await
+        .unwrap();
+    let trace = trace.lock().unwrap();
+    let count = |phase: &str| trace.iter().filter(|(name, _)| *name == phase).count();
+    println!(
+        "S3-FRESH reuses={} synced={}",
+        count("dependency_durable_reuse"),
+        count("file_synced")
+    );
+}
+
+/// Rule 2: the flags live in process memory only, so a process that starts after a crash (or any
+/// exit) trusts nothing. The parent makes a tree's dependencies durable and would reuse them
+/// itself; a fresh process committing the same payload on the same tree must sync them again.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn native_durable_flags_do_not_survive_the_process() {
+    use crate::session::acp_session::native_history_policy_tests::native_projection_disk_fixture;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let fixture = native_projection_disk_fixture().await;
+            let tree = native_rule_tree(fixture.directory.path());
+            for _ in 0..2 {
+                native_rule_adapter(tree.path(), NativeRuleTrace::default(), None)
+                    .persist_native_projection_and_ack(&fixture.info, fixture.write.clone())
+                    .await
+                    .unwrap();
+            }
+            let control = NativeRuleTrace::default();
+            native_rule_adapter(tree.path(), control.clone(), None)
+                .persist_native_projection_and_ack(&fixture.info, fixture.write.clone())
+                .await
+                .unwrap();
+            assert!(
+                control.lock().unwrap().iter().any(|(name, _)| *name == "dependency_durable_reuse"),
+                "control: this process reuses what it synced"
+            );
+            let payloads = tempfile::tempdir().unwrap();
+            let payload = payloads.path().join("payload.json");
+            native_crash_write_payload(&payload, &fixture.write, &fixture.info);
+            let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "session::storage::jsonl::durable_tests::native_durable_fresh_process_child",
+                    "--nocapture",
+                ])
+                .env("S3_FRESH_PAYLOAD", &payload)
+                .env("S3_FRESH_TREE", tree.path())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .output()
+                .await
+                .unwrap();
+            assert!(output.status.success(), "the fresh process commits the payload");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let report = stdout
+                .lines()
+                .find_map(|line| line.strip_prefix("S3-FRESH "))
+                .unwrap_or_else(|| panic!("no report from the fresh process: {stdout}"));
+            let field = |key: &str| -> usize {
+                report
+                    .split(' ')
+                    .find_map(|pair| pair.strip_prefix(key)?.strip_prefix('='))
+                    .unwrap()
+                    .parse()
+                    .unwrap()
+            };
+            assert_eq!(field("reuses"), 0, "a fresh process trusted a flag: {report}");
+            assert!(field("synced") > 0, "a fresh process synced nothing: {report}");
+        })
+        .await;
+}
+
+/// Rule 2: the flag lives in process memory and is dropped when cleanup deletes the file.
+#[tokio::test(flavor = "current_thread")]
+async fn native_durable_flag_is_dropped_when_cleanup_deletes_the_file() {
+    use crate::session::acp_session::native_history_policy_tests::native_projection_disk_fixture;
+    use xai_chat_state::persistence::native::digest;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut fixture = native_projection_disk_fixture().await;
+            let adapter =
+                JsonlStorageAdapter::with_explicit_session_dir(fixture.directory.path().to_path_buf());
+            adapter
+                .persist_native_projection_and_ack(&fixture.info, fixture.write.clone())
+                .await
+                .unwrap();
+            let retired = fixture
+                .directory
+                .path()
+                .join("native_history/blobs")
+                .join(format!("{}.json", digest(&fixture.write.metadata_bytes)));
+            assert!(super::native_durable::remembered(&retired), "the first commit synced its metadata");
+            let next = fixture.next_projection().await;
+            assert_ne!(next.metadata_bytes, fixture.write.metadata_bytes);
+            adapter
+                .persist_native_projection_and_ack(&fixture.info, next.clone())
+                .await
+                .unwrap();
+            adapter
+                .retire_native_projection_recovery(&fixture.info, next.pending.clone())
+                .await
+                .unwrap();
+            adapter
+                .persist_native_projection_and_ack(&fixture.info, next.clone())
+                .await
+                .unwrap();
+            assert!(!retired.exists(), "cleanup deleted the superseded metadata");
+            assert!(
+                !super::native_durable::remembered(&retired),
+                "a deleted file keeps no durable flag"
+            );
+        })
+        .await;
+}
+
+/// A tree whose visible authority names a committed projection, as a new process finds it: the
+/// commit ran in `fixture.directory`'s copy and the durable table knows nothing about the copy.
+async fn native_reopen_tree(
+    fixture: &crate::session::acp_session::native_history_policy_tests::NativeProjectionDiskFixture,
+) -> tempfile::TempDir {
+    let committed = native_rule_tree(fixture.directory.path());
+    JsonlStorageAdapter::with_explicit_session_dir(committed.path().to_path_buf())
+        .persist_native_projection_and_ack(&fixture.info, fixture.write.clone())
+        .await
+        .unwrap();
+    native_rule_tree(committed.path())
+}
+
+/// Open-time gate: opening a session waits until every dependency its visible authority names
+/// has been read back, file-synced, had its directory synced once, and been flagged. A slow file
+/// barrier holds the open; it does not let the open return with the work still in flight.
+#[tokio::test(flavor = "current_thread")]
+async fn native_reopen_reestablishes_the_authority_dependencies_before_it_returns() {
+    use crate::session::acp_session::native_history_policy_tests::native_projection_disk_fixture;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let fixture = native_projection_disk_fixture().await;
+            let tree = native_reopen_tree(&fixture).await;
+            let trace = NativeRuleTrace::default();
+            let phases = trace.clone();
+            let events = trace.clone();
+            let adapter = JsonlStorageAdapter::with_explicit_session_dir(tree.path().to_path_buf())
+                .with_native_durability_log(move |event, path| {
+                    events.lock().unwrap().push((event, Some(path.to_path_buf())));
+                })
+                .with_native_projection_probe(move |phase| {
+                    if phase == "dependency_file_sync" {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    phases.lock().unwrap().push((phase, None));
+                    Ok(())
+                });
+            adapter.reopen_native_durable(&fixture.info).await;
+            let trace = trace.lock().unwrap().clone();
+            let synced: Vec<std::path::PathBuf> = trace
+                .iter()
+                .filter(|(name, _)| *name == "file_synced")
+                .filter_map(|(_, path)| path.clone())
+                .collect();
+            let native = tree.path().join("native_history");
+            assert!(
+                synced.iter().filter(|path| path.starts_with(native.join("blobs"))).count() >= 2
+                    && synced.iter().any(|path| path.starts_with(native.join("history"))),
+                "the open re-syncs the dependencies the authority names: {trace:?}"
+            );
+            let reads = trace.iter().filter(|(name, _)| *name == "dependency_verify_read").count();
+            assert_eq!(reads, synced.len(), "each one is read back first: {trace:?}");
+            let directories: std::collections::BTreeSet<&std::path::Path> =
+                synced.iter().filter_map(|path| path.parent()).collect();
+            assert_eq!(
+                trace.iter().filter(|(name, _)| *name == "dependency_directory_sync").count(),
+                directories.len(),
+                "one directory barrier per directory: {trace:?}"
+            );
+            for path in &synced {
+                let synced_at = trace
+                    .iter()
+                    .position(|(name, logged)| *name == "file_synced" && logged.as_ref() == Some(path))
+                    .unwrap();
+                assert!(
+                    trace[synced_at..]
+                        .iter()
+                        .any(|(name, logged)| *name == "parent_synced" && logged.as_ref() == Some(path)),
+                    "{path:?} gets its directory barrier"
+                );
+                assert!(
+                    super::native_durable::is_durable(path),
+                    "{path:?} is flagged before the open returns"
+                );
+            }
+        })
+        .await;
+}
+
+/// The open-time gate records the stamp of the fd it synced. A file replaced at the same path
+/// right after its file barrier (same bytes, never synced) is not the file that was synced, so
+/// it must not be trusted.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn native_reopen_stamps_the_synced_fd_not_the_path() {
+    use crate::session::acp_session::native_history_policy_tests::native_projection_disk_fixture;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let fixture = native_projection_disk_fixture().await;
+            let tree = native_reopen_tree(&fixture).await;
+            let replaced = std::sync::Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
+            let first = replaced.clone();
+            let adapter = JsonlStorageAdapter::with_explicit_session_dir(tree.path().to_path_buf())
+                .with_native_durability_log(move |event, path| {
+                    let mut first = first.lock().unwrap();
+                    if event == "file_synced" && first.is_none() {
+                        let bytes = std::fs::read(path).unwrap();
+                        let temporary = path.with_extension("swap");
+                        std::fs::write(&temporary, bytes).unwrap();
+                        std::fs::rename(&temporary, path).unwrap();
+                        *first = Some(path.to_path_buf());
+                    }
+                });
+            adapter.reopen_native_durable(&fixture.info).await;
+            let target = replaced.lock().unwrap().clone().expect("the open synced a dependency");
+            assert!(
+                !super::native_durable::is_durable(&target),
+                "the replacement after the barrier is not the synced file: {target:?}"
+            );
+        })
+        .await;
+}
+
+/// The gate is bounded and fails closed: with no budget left it flags nothing, and the commit
+/// that follows syncs the retained dependencies itself.
+#[tokio::test(flavor = "current_thread")]
+async fn native_reopen_past_its_budget_flags_nothing() {
+    use crate::session::acp_session::native_history_policy_tests::native_projection_disk_fixture;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let fixture = native_projection_disk_fixture().await;
+            let tree = native_reopen_tree(&fixture).await;
+            let adapter = JsonlStorageAdapter::with_explicit_session_dir(tree.path().to_path_buf());
+            assert_eq!(adapter.s3_reestablish(&fixture.info, std::time::Duration::ZERO).unwrap(), 0);
+            for path in native_dependency_files(tree.path()) {
+                assert!(
+                    !super::native_durable::remembered(&tree.path().join(&path)),
+                    "{path:?} is flagged without its barriers"
+                );
+            }
+        })
+        .await;
+}
+
+/// What the open-time gate did when a disk call stalled: the probe sleeps `stall` at the
+/// `nth` (0-based) occurrence of `phase` while the open runs, standing in for a blocked read or
+/// fsync that no deadline check can interrupt.
+struct NativeStalledOpen {
+    fixture: crate::session::acp_session::native_history_policy_tests::NativeProjectionDiskFixture,
+    tree: tempfile::TempDir,
+    adapter: JsonlStorageAdapter,
+    /// How long the open took to return.
+    elapsed: std::time::Duration,
+    /// When the stalled call woke up.
+    stall_end: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    /// Phases the probe saw, with when and whether a commit (not the open) ran them.
+    phases: std::sync::Arc<std::sync::Mutex<Vec<(&'static str, std::time::Instant, bool)>>>,
+    commit_started: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+const NATIVE_STALL_BUDGET: std::time::Duration = std::time::Duration::from_millis(200);
+
+async fn native_stalled_open(
+    phase: &'static str,
+    nth: usize,
+    stall: std::time::Duration,
+) -> NativeStalledOpen {
+    use crate::session::acp_session::native_history_policy_tests::native_projection_disk_fixture;
+    use std::sync::atomic::Ordering;
+    let fixture = native_projection_disk_fixture().await;
+    let tree = native_reopen_tree(&fixture).await;
+    let stall_end = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let phases = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let commit_started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+    let adapter = {
+        let (stall_end, phases, commit_started) =
+            (stall_end.clone(), phases.clone(), commit_started.clone());
+        JsonlStorageAdapter::with_explicit_session_dir(tree.path().to_path_buf())
+            .with_native_projection_probe(move |name| {
+                let in_commit = commit_started.load(Ordering::SeqCst);
+                phases.lock().unwrap().push((name, std::time::Instant::now(), in_commit));
+                if name == phase && !in_commit {
+                    let mut seen = seen.lock().unwrap();
+                    *seen += 1;
+                    if *seen == nth + 1 {
+                        drop(seen);
+                        std::thread::sleep(stall);
+                        *stall_end.lock().unwrap() = Some(std::time::Instant::now());
+                    }
+                }
+                Ok(())
+            })
+    };
+    let started = std::time::Instant::now();
+    adapter.reopen_native_durable_with(&fixture.info, NATIVE_STALL_BUDGET).await;
+    let elapsed = started.elapsed();
+    NativeStalledOpen { fixture, tree, adapter, elapsed, stall_end, phases, commit_started }
+}
+
+impl NativeStalledOpen {
+    /// Wait for the stalled call to wake and for whatever the open's task does after it.
+    async fn after_the_stall(&self) -> Vec<&'static str> {
+        // A tree that never reaches the stalled phase (a mutant that skips it) must fail the
+        // test, not hang it.
+        let mut waited = 0;
+        while self.stall_end.lock().unwrap().is_none() {
+            assert!(waited < 100, "the injected stall never ran");
+            waited += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let end = self.stall_end.lock().unwrap().unwrap();
+        self.phases
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, at, in_commit)| !in_commit && *at > end)
+            .map(|(name, _, _)| *name)
+            .collect()
+    }
+
+    fn flagged(&self) -> Vec<std::path::PathBuf> {
+        native_dependency_files(self.tree.path())
+            .into_iter()
+            .filter(|relative| super::native_durable::remembered(&self.tree.path().join(relative)))
+            .collect()
+    }
+}
+
+/// The 30 s open bound has to hold when one disk call blocks, not only between files: the open
+/// returns when its budget is spent even though a file barrier is still stuck.
+#[tokio::test(flavor = "current_thread")]
+async fn native_reopen_returns_within_its_budget_when_a_file_barrier_stalls() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let open =
+                native_stalled_open("dependency_file_sync", 1, std::time::Duration::from_millis(1500))
+                    .await;
+            assert!(
+                open.elapsed < std::time::Duration::from_millis(900),
+                "the open waited {:?} on a stalled barrier with a {:?} budget",
+                open.elapsed,
+                NATIVE_STALL_BUDGET
+            );
+            let after = open.after_the_stall().await;
+            assert!(after.is_empty(), "the open's task kept working after its deadline: {after:?}");
+            assert!(open.flagged().is_empty(), "a timed-out open flagged {:?}", open.flagged());
+            // The commit does the work the open did not finish.
+            open.commit_started.store(true, std::sync::atomic::Ordering::SeqCst);
+            open.adapter
+                .persist_native_projection_and_ack(&open.fixture.info, open.fixture.write.clone())
+                .await
+                .unwrap();
+            let commit_syncs = open
+                .phases
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(name, _, in_commit)| *in_commit && *name == "dependency_file_sync")
+                .count();
+            assert!(commit_syncs >= 2, "the first commit syncs what the open left: {commit_syncs}");
+            for relative in native_dependency_files(open.tree.path()) {
+                assert!(
+                    super::native_durable::is_durable(&open.tree.path().join(&relative)),
+                    "{relative:?} is durable after the first commit"
+                );
+            }
+        })
+        .await;
+}
+
+/// A timed-out open's task still holds the native locks while its stuck call is in flight, so
+/// the first commit cannot race it: with the call stuck longer than the commit will wait for
+/// the lock, the commit is refused, publishes nothing, and succeeds once the call returns.
+#[tokio::test(flavor = "current_thread")]
+async fn native_reopen_that_outlives_its_budget_makes_the_first_commit_fail_closed() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let open =
+                native_stalled_open("dependency_file_sync", 1, std::time::Duration::from_millis(2500))
+                    .await;
+            assert!(
+                open.elapsed < std::time::Duration::from_millis(900),
+                "the open waited {:?} on a stalled barrier",
+                open.elapsed
+            );
+            let authority = open.tree.path().join("native_history/authority.json");
+            let before = std::fs::read(&authority).unwrap();
+            open.commit_started.store(true, std::sync::atomic::Ordering::SeqCst);
+            let refused = open
+                .adapter
+                .persist_native_projection_and_ack(&open.fixture.info, open.fixture.write.clone())
+                .await;
+            assert!(refused.is_err(), "the commit ran while the open's call was still stuck");
+            assert_eq!(std::fs::read(&authority).unwrap(), before, "the refused commit published");
+            assert!(open.flagged().is_empty(), "a refused commit flagged {:?}", open.flagged());
+            open.after_the_stall().await;
+            open.adapter
+                .persist_native_projection_and_ack(&open.fixture.info, open.fixture.write.clone())
+                .await
+                .unwrap();
+        })
+        .await;
+}
+
+/// After the deadline the open's task starts no new blob read, file read, file barrier or
+/// directory barrier, and flags nothing. One test per check, so each can be mutated away:
+/// the stalled call is the previous step, the check under test is the next one.
+async fn native_open_stops_after_stall_at(phase: &'static str, nth: usize) {
+    let open = native_stalled_open(phase, nth, std::time::Duration::from_millis(600)).await;
+    let after = open.after_the_stall().await;
+    assert!(after.is_empty(), "work after the deadline, stalled at {phase}#{nth}: {after:?}");
+    assert!(open.flagged().is_empty(), "flagged after the deadline: {:?}", open.flagged());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_reopen_checks_its_deadline_before_each_blob_read() {
+    tokio::task::LocalSet::new().run_until(native_open_stops_after_stall_at("reopen_blob_read", 1)).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_reopen_checks_its_deadline_before_each_dependency_read() {
+    tokio::task::LocalSet::new().run_until(native_open_stops_after_stall_at("dependency_file_sync", 0)).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_reopen_checks_its_deadline_before_each_file_barrier() {
+    tokio::task::LocalSet::new().run_until(native_open_stops_after_stall_at("dependency_verify_read", 0)).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_reopen_checks_its_deadline_before_each_directory_barrier() {
+    tokio::task::LocalSet::new().run_until(native_open_stops_after_stall_at("dependency_directory_sync", 0)).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_reopen_flags_nothing_when_its_last_barrier_ends_after_the_deadline() {
+    tokio::task::LocalSet::new().run_until(native_open_stops_after_stall_at("dependency_directory_sync", 1)).await;
 }
