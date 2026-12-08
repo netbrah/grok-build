@@ -324,10 +324,14 @@ impl SessionActor {
         SwitchProjectionOutcome::Stored(outcome)
     }
 
-    /// h1 B1 (apex ruling 15 addendum 13). A real `WriteFailed` already rewrote
-    /// memory (`xai-chat-state` `rewrite_history` mutates before the ack and never
-    /// rolls back), so the next projection is `NoMatch` while the disk still holds
-    /// the unprojected history. After a `WriteFailed`, a `NoMatch` settles only
+    /// h1 B1 (apex ruling 15 addendum 13). Without a settling storage a real
+    /// `WriteFailed` already rewrote memory (`xai-chat-state` `rewrite_history`
+    /// mutates before the ack and never rolls back), so the next projection is
+    /// `NoMatch` while the disk still holds the unprojected history. With a settling
+    /// storage (production `ChannelChatPersistence`; kp-wedge item 6) the projection
+    /// is a rewrite intent and memory takes it only on the ack, so a `WriteFailed`
+    /// leaves memory unprojected and the next projection is `Applied`/`WriteFailed`
+    /// again; the marker below is then only conservative. After a `WriteFailed`, a `NoMatch` settles only
     /// through a disk-acked rewrite of the current history; until that write is
     /// acked the outcome stays `WriteFailed` and the pending marker stays armed.
     /// A `NoMatch` with no earlier failure still settles as before.
@@ -342,9 +346,10 @@ impl SessionActor {
         outcome
     }
 
-    /// h1 B1 + N4 (apex ruling 15 addenda 13 and 17): every strip-flavour rewrite
-    /// (`ImageStrip`, `ModelBoundStrip`, `SwitchProjection`) mutates memory before its
-    /// disk ack and never rolls back (`xai-chat-state` `rewrite_history`). After any
+    /// h1 B1 + N4 (apex ruling 15 addenda 13 and 17): without a settling storage every
+    /// strip-flavour rewrite (`ImageStrip`, `ModelBoundStrip`, `SwitchProjection`)
+    /// mutates memory before its disk ack and never rolls back (`xai-chat-state`
+    /// `rewrite_history`); with one (kp-wedge item 6) memory moves only on the ack. After any
     /// of them comes back `WriteFailed`, the disk is behind memory, so a later
     /// switch projection that finds nothing to change must still land an acked
     /// rewrite before it clears the pending marker. Any acked full-history rewrite
