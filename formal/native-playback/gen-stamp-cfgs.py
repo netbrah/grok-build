@@ -32,6 +32,8 @@ row("BS_m_noforget_fd_fine_between__SAFE", "fd", "fine", "between", "keep", "m_n
 row("BS_m_noforget_fd_coarse_noext__SAFE", "fd", "coarse", "between", "keep", "m_noforget", NOEXT, MaxExt=0)
 row("BS_m_persist_fd_fine_closed_forget__SAFE", "fd", "fine", "closed", "forget", "m_persist", SAFE)
 row("BS_m_persist_fd_coarse_closed_forget__SAFE", "fd", "coarse", "closed", "forget", "m_persist", SAFE)
+row("BS_m_persist_fd_fine_closed_keep__SAFE", "fd", "fine", "closed", "keep", "m_persist", SAFE)
+row("BS_m_persist_fd_fine_between__SAFE", "fd", "fine", "between", "keep", "m_persist", SAFE)
 row("BS_m_persist_fd_coarse_noext__SAFE", "fd", "coarse", "between", "keep", "m_persist", NOEXT, MaxExt=0)
 # (5) witnesses
 row("BS_fd_fine_between__W_NoSkip", "fd", "fine", "between", "keep", "none", "W_NoSkip")

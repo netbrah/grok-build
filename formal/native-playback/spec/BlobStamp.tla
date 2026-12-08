@@ -240,14 +240,15 @@ ExtCreate(b) ==
 
 \* power loss: a non-durable file vanishes, or keeps its metadata (same stamp) with lost
 \* or intact data; durable files stay; the process dies (table gone unless m_persist);
-\* the new process reopens the session and restarts the in-flight commit
+\* the new process reopens the session (REOPEN "forget": open clears even a persisted
+\* table) and restarts the in-flight commit
 Crash ==
   /\ crashes < MaxCrash /\ crashes' = crashes + 1
   /\ \E fate \in [B -> {"gone", "bad", "kept"}]:
        /\ pres' = [b \in B |-> IF pres[b] /\ ~dur[b] THEN fate[b] # "gone" ELSE pres[b]]
        /\ good' = [b \in B |-> IF pres[b] /\ ~dur[b] THEN fate[b] = "kept" /\ good[b] ELSE good[b]]
   /\ dur' = [b \in B |-> pres'[b]]
-  /\ ent' = IF MUT = "m_persist" THEN ent ELSE [b \in B |-> NONE]
+  /\ ent' = IF MUT = "m_persist" /\ REOPEN = "keep" THEN ent ELSE [b \in B |-> NONE]
   /\ todo' = (IF phase = "run" THEN crefs ELSE todo) /\ step' = "idle" /\ pb' = 0 /\ pst' = NONE
   /\ sk' = {}
   /\ open' = TRUE
