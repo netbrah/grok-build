@@ -2694,3 +2694,108 @@ fn native_control_file_present_fails_closed_on_io_errors() {
         assert!(present, "a permission error counted as absent");
     }
 }
+
+// ---- kp-wedge: B_anchor step 3 on the real storage (formal, HANDOFF-formal-kpbud-joint.md@7528f15) ----
+
+/// The fixture's disk (a legacy head, the refused projection never landed), its chat history, the
+/// legacy head bytes, and the legacy checkpoint as a load reads it.
+async fn native_wedge_legacy() -> (
+    crate::session::acp_session::native_history_policy_tests::NativeProjectionDiskFixture,
+    Vec<ConversationItem>,
+    Vec<u8>,
+    xai_chat_state::persistence::native::NativeCheckpoint,
+) {
+    use crate::session::acp_session::native_history_policy_tests::native_projection_disk_fixture;
+    use xai_chat_state::persistence::native::digest;
+    let fixture = native_projection_disk_fixture().await;
+    let native = fixture.directory.path().join("native_history");
+    let head = std::fs::read(native.join("authority.json")).unwrap();
+    let header: serde_json::Value = serde_json::from_slice(&head).unwrap();
+    assert!(header.get("record_kind").is_none(), "setup: a legacy head, got {header}");
+    let reader = JsonlStorageAdapter::with_explicit_session_dir(fixture.directory.path().to_path_buf());
+    let checkpoint = reader.read_native_history(&fixture.info).await.unwrap().checkpoint.unwrap();
+    assert!(!checkpoint.compound_lineage, "setup: a non-compound checkpoint");
+    // B_anchor step 1 at load: the legacy head's digest is the anchor.
+    assert_eq!(checkpoint.legacy_anchor.as_deref(), Some(digest(&head).as_str()), "the load did not record the anchor");
+    let history = reader.load_session(&fixture.info).await.unwrap().chat_history;
+    (fixture, history, head, (*checkpoint).clone())
+}
+
+fn native_wedge_compacted() -> Vec<ConversationItem> {
+    vec![ConversationItem::user("native wedge compacted summary")]
+}
+
+/// The first compound over the legacy head commits (backup.json keeps the legacy checkpoint) and a
+/// reopen reads a compound checkpoint that describes the chat file.
+#[tokio::test(flavor = "current_thread")]
+async fn native_wedge_first_compound_anchored_on_the_legacy_head_commits_and_reopens() {
+    use xai_chat_state::persistence::native::{NativeHistoryRewrite, digest};
+    tokio::task::LocalSet::new().run_until(async {
+        let (fixture, history, head, checkpoint) = native_wedge_legacy().await;
+        let native = fixture.directory.path().join("native_history");
+        let write = checkpoint.prepare_rewrite(&history, &native_wedge_compacted()).unwrap();
+        assert_eq!(write.commit.previous_authority_digest.as_deref(), Some(digest(&head).as_str()));
+        let rewrite = NativeHistoryRewrite::new(&history, &native_wedge_compacted(), Some(write.clone())).unwrap();
+        let adapter = JsonlStorageAdapter::with_explicit_session_dir(fixture.directory.path().to_path_buf());
+        assert_eq!(adapter.persist_native_rewrite_and_ack(&fixture.info, rewrite).await, Ok(()));
+        assert_eq!(std::fs::read(native.join("authority.json")).unwrap(), write.authority_bytes.to_vec());
+        assert_eq!(std::fs::read(native.join("backup.json")).unwrap(), checkpoint.bytes.to_vec(), "backup.json is not the legacy checkpoint");
+        let reader = JsonlStorageAdapter::with_explicit_session_dir(fixture.directory.path().to_path_buf());
+        let reopened = reader.read_native_history(&fixture.info).await.unwrap().checkpoint.unwrap();
+        let chat = reader.load_session(&fixture.info).await.unwrap().chat_history;
+        assert!(reopened.compound_lineage, "the reopen did not read the compound");
+        assert_eq!(reopened.legacy_anchor, None, "a compound carries no legacy anchor");
+        assert_eq!(reopened.matches_history(&chat), Ok(()), "the reopened checkpoint does not describe the chat file");
+    }).await;
+}
+
+/// The first CAS: a first compound anchored on any head but the one on disk is refused StaleHistory
+/// before anything is written (B_naive_nocas, a foreign or stale anchor).
+#[tokio::test(flavor = "current_thread")]
+async fn native_wedge_first_compound_with_a_foreign_anchor_is_refused() {
+    use xai_chat_state::persistence::native::NativeHistoryRewrite;
+    use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+    tokio::task::LocalSet::new().run_until(async {
+        let (fixture, history, head, mut checkpoint) = native_wedge_legacy().await;
+        let native = fixture.directory.path().join("native_history");
+        let chat_before = std::fs::read(fixture.directory.path().join("chat_history.jsonl")).unwrap();
+        checkpoint.authority_digest = None;
+        checkpoint.legacy_anchor = Some("f".repeat(64));
+        let write = checkpoint.prepare_rewrite(&history, &native_wedge_compacted()).unwrap();
+        let rewrite = NativeHistoryRewrite::new(&history, &native_wedge_compacted(), Some(write)).unwrap();
+        let adapter = JsonlStorageAdapter::with_explicit_session_dir(fixture.directory.path().to_path_buf());
+        assert_eq!(adapter.persist_native_rewrite_and_ack(&fixture.info, rewrite).await, Err(NativeUnavailable::StaleHistory));
+        assert_eq!(std::fs::read(native.join("authority.json")).unwrap(), head, "the legacy head was replaced");
+        assert_eq!(std::fs::read(fixture.directory.path().join("chat_history.jsonl")).unwrap(), chat_before);
+    }).await;
+}
+
+/// The re-CAS: another writer publishes a newer legacy head while the first compound stages; the
+/// authority rename (the commit point) is refused and the newer head stays.
+#[tokio::test(flavor = "current_thread")]
+async fn native_wedge_newer_head_during_staging_is_refused_at_the_re_cas() {
+    use xai_chat_state::persistence::native::NativeHistoryRewrite;
+    use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+    tokio::task::LocalSet::new().run_until(async {
+        let (fixture, history, head, checkpoint) = native_wedge_legacy().await;
+        let native = fixture.directory.path().join("native_history");
+        let chat_before = std::fs::read(fixture.directory.path().join("chat_history.jsonl")).unwrap();
+        let mut newer: serde_json::Value = serde_json::from_slice(&head).unwrap();
+        newer["transaction"] = serde_json::Value::String("native-wedge-newer-writer".into());
+        let newer = serde_json::to_vec(&newer).unwrap();
+        let write = checkpoint.prepare_rewrite(&history, &native_wedge_compacted()).unwrap();
+        let rewrite = NativeHistoryRewrite::new(&history, &native_wedge_compacted(), Some(write)).unwrap();
+        let authority = native.join("authority.json");
+        let swapped = newer.clone();
+        let adapter = JsonlStorageAdapter::with_explicit_session_dir(fixture.directory.path().to_path_buf())
+            .with_native_projection_probe(move |phase| {
+                if phase == "staging" {
+                    std::fs::write(&authority, &swapped)?;
+                }
+                Ok(())
+            });
+        assert_eq!(adapter.persist_native_rewrite_and_ack(&fixture.info, rewrite).await, Err(NativeUnavailable::StaleHistory));
+        assert_eq!(std::fs::read(native.join("authority.json")).unwrap(), newer, "the newer head was replaced");
+        assert_eq!(std::fs::read(fixture.directory.path().join("chat_history.jsonl")).unwrap(), chat_before);
+    }).await;
+}
