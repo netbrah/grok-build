@@ -17652,3 +17652,4 @@ fn kpu3_t5_client_discovery_demotes_and_site3_matches() {
 }
 
 include!("accepted_evidence_tests.rs");
+include!("selected_large_catalog_tests.rs");

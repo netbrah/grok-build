@@ -38,7 +38,11 @@ pub struct JsonlStorageAdapter {
     #[cfg(test)]
     native_projection_probe:
         Option<std::sync::Arc<dyn Fn(&'static str) -> io::Result<()> + Send + Sync>>,
+    #[cfg(test)]
+    native_durability_log: Option<std::sync::Arc<NativeDurabilityLog>>,
 }
+#[cfg(test)]
+type NativeDurabilityLog = dyn Fn(&'static str, &Path) + Send + Sync;
 #[cfg(test)]
 type AppendProbe = dyn Fn(AppendDurability) -> io::Result<()> + Send + Sync;
 #[cfg(test)]
@@ -165,6 +169,17 @@ impl JsonlStorageAdapter {
         self.native_projection_probe = Some(std::sync::Arc::new(probe));
         self
     }
+    /// Records each completed barrier of a native dependency file: `file_synced` after its bytes
+    /// and `parent_synced` after its directory entry. Crash tests replay this log to decide which
+    /// files a power loss could have dropped.
+    #[cfg(test)]
+    pub(crate) fn with_native_durability_log(
+        mut self,
+        log: impl Fn(&'static str, &Path) + Send + Sync + 'static,
+    ) -> Self {
+        self.native_durability_log = Some(std::sync::Arc::new(log));
+        self
+    }
     pub fn new() -> Self {
         Self {
             dir_mode: SessionDirMode::FromRoot(crate::util::grok_home::grok_home()),
@@ -178,6 +193,8 @@ impl JsonlStorageAdapter {
             parent_sync_probe: None,
             #[cfg(test)]
             native_projection_probe: None,
+            #[cfg(test)]
+            native_durability_log: None,
         }
     }
     pub fn with_root(root_dir: PathBuf) -> Self {
@@ -193,6 +210,8 @@ impl JsonlStorageAdapter {
             parent_sync_probe: None,
             #[cfg(test)]
             native_projection_probe: None,
+            #[cfg(test)]
+            native_durability_log: None,
         }
     }
     /// Create an adapter that writes directly to `session_dir`, bypassing the `{root}/sessions/{cwd}/{id}/` path computation.
@@ -210,6 +229,8 @@ impl JsonlStorageAdapter {
             parent_sync_probe: None,
             #[cfg(test)]
             native_projection_probe: None,
+            #[cfg(test)]
+            native_durability_log: None,
         }
     }
     #[cfg(test)]
@@ -225,6 +246,8 @@ impl JsonlStorageAdapter {
             parent_sync_probe: None,
             #[cfg(test)]
             native_projection_probe: None,
+            #[cfg(test)]
+            native_durability_log: None,
         }
     }
     /// [`Self::with_update_append_probe`] plus a probe observing (and able to fail) every [`StorageAdapter::sync_session_files_selected`] barrier.
@@ -243,6 +266,8 @@ impl JsonlStorageAdapter {
             parent_sync_probe: None,
             #[cfg(test)]
             native_projection_probe: None,
+            #[cfg(test)]
+            native_durability_log: None,
         }
     }
     /// Fail (or observe) the per-append file barrier after `write_all`.
@@ -1825,6 +1850,7 @@ impl StorageAdapter for JsonlStorageAdapter {
     }
     async fn delete_session(&self, info: &Info) -> io::Result<()> {
         let dir = self.session_dir(info);
+        native_durable::forget_under(&dir);
         match tokio::fs::remove_dir_all(&dir).await {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -3499,6 +3525,103 @@ impl NativeDiskLocks {
     }
 }
 
+/// Content-addressed native dependency files that this process has already made durable.
+///
+/// Every native commit names all of the dependency files its checkpoint retains: source blocks,
+/// ledger and snapshot parts, and one eligible schema per catalog tool. Those files are immutable
+/// and named by the digest of their bytes. Once one has passed its file barrier and its parent
+/// directory barrier it is on stable media, and its name pins its bytes. Re-reading and re-syncing
+/// it on every later commit repeats barriers that already completed, and with a large tool catalog
+/// that repetition alone can outlast the chat-state acknowledgement deadline.
+///
+/// An entry is trusted only while the path is still the same regular file, with the same identity,
+/// length and timestamps it had when this process synced it. Any other file (one left by an earlier
+/// process, copied in, replaced or rewritten) takes the full verify-and-sync path again, and so
+/// does every file after the table is cleared.
+mod native_durable {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+
+    /// Clearing the table only costs one re-sync per file, so the bound just caps memory.
+    const MAX_ENTRIES: usize = 1 << 16;
+
+    #[cfg(unix)]
+    type Stamp = (u64, u64, u64, i64, i64, i64, i64);
+    #[cfg(not(unix))]
+    type Stamp = (u64, std::time::SystemTime);
+
+    static DURABLE: LazyLock<Mutex<HashMap<PathBuf, Stamp>>> = LazyLock::new(Default::default);
+
+    fn table() -> MutexGuard<'static, HashMap<PathBuf, Stamp>> {
+        DURABLE.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn stamp(metadata: &std::fs::Metadata) -> Option<Stamp> {
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some((
+                metadata.dev(),
+                metadata.ino(),
+                metadata.size(),
+                metadata.mtime(),
+                metadata.mtime_nsec(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ))
+        }
+        #[cfg(not(unix))]
+        {
+            Some((metadata.len(), metadata.modified().ok()?))
+        }
+    }
+
+    /// True only if `path` was synced by this process and is still that same file.
+    pub(super) fn is_durable(path: &Path) -> bool {
+        let Some(expected) = table().get(path).copied() else {
+            return false;
+        };
+        let current = std::fs::symlink_metadata(path).ok();
+        if current.as_ref().and_then(stamp) == Some(expected) {
+            return true;
+        }
+        table().remove(path);
+        false
+    }
+
+    /// Call only after both the file barrier and the parent directory barrier succeeded.
+    pub(super) fn remember(path: &Path, metadata: &std::fs::Metadata) {
+        let Some(stamp) = stamp(metadata) else {
+            return;
+        };
+        let mut table = table();
+        if table.len() >= MAX_ENTRIES && !table.contains_key(path) {
+            table.clear();
+        }
+        table.insert(path.to_path_buf(), stamp);
+    }
+
+    pub(super) fn forget(path: &Path) {
+        table().remove(path);
+    }
+
+    pub(super) fn forget_under(directory: &Path) {
+        table().retain(|path, _| !path.starts_with(directory));
+    }
+}
+
+/// A dependency path whose file stem is the digest of the bytes written there.
+fn native_content_addressed(destination: &Path, bytes: &[u8]) -> bool {
+    destination
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| stem == xai_chat_state::persistence::native::digest(bytes))
+}
+
 fn native_io_error(
     error: io::Error,
 ) -> xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable {
@@ -3520,6 +3643,14 @@ impl JsonlStorageAdapter {
         Ok(())
     }
 
+    fn native_durable_event(&self, event: &'static str, path: &Path) {
+        #[cfg(test)]
+        if let Some(log) = &self.native_durability_log {
+            log(event, path);
+        }
+        let _ = (event, path);
+    }
+
     fn s3_write_file(
         &self,
         destination: &Path,
@@ -3528,6 +3659,10 @@ impl JsonlStorageAdapter {
         immutable: bool,
     ) -> io::Result<()> {
         use xai_chat_state::persistence::native::digest;
+        let addressed = immutable && native_content_addressed(destination, bytes);
+        if addressed && native_durable::is_durable(destination) {
+            return self.native_phase("dependency_durable_reuse");
+        }
         if immutable && destination.exists() {
             let actual = crate::session::workflow::store::read_bounded_nofollow(
                 destination,
@@ -3549,8 +3684,16 @@ impl JsonlStorageAdapter {
             let file = options.open(destination)?;
             self.native_phase("dependency_file_sync")?;
             super::sync_file_durable(&file)?;
+            self.native_durable_event("file_synced", destination);
             self.native_phase("dependency_directory_sync")?;
-            return super::sync_parent_dir_durable(destination);
+            super::sync_parent_dir_durable(destination)?;
+            self.native_durable_event("parent_synced", destination);
+            if addressed {
+                if let Ok(metadata) = file.metadata() {
+                    native_durable::remember(destination, &metadata);
+                }
+            }
+            return Ok(());
         }
         let parent = destination.parent().ok_or_else(|| {
             io::Error::new(
@@ -3576,10 +3719,18 @@ impl JsonlStorageAdapter {
         file.write_all(bytes)?;
         self.native_phase("dependency_file_sync")?;
         super::sync_file_durable(&file)?;
+        self.native_durable_event("file_synced", destination);
         drop(file);
         std::fs::rename(&temporary, destination)?;
         self.native_phase("dependency_directory_sync")?;
-        super::sync_parent_dir_durable(destination)
+        super::sync_parent_dir_durable(destination)?;
+        self.native_durable_event("parent_synced", destination);
+        if addressed {
+            if let Ok(metadata) = std::fs::symlink_metadata(destination) {
+                native_durable::remember(destination, &metadata);
+            }
+        }
+        Ok(())
     }
 
     fn s3_authority_rename(&self, native: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -3984,6 +4135,7 @@ impl JsonlStorageAdapter {
                             continue;
                         }
                     }
+                    native_durable::forget(&entry.path());
                     std::fs::remove_file(entry.path())
                         .map_err(|_| NativeUnavailable::Persistence)?;
                     removed = true;
