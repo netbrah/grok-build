@@ -15948,6 +15948,76 @@ async fn n15w_repair_history_goes_through_the_guarded_settle() {
     assert_eq!(n15w_jsonl(&actor.state.conversation), n15w_jsonl(&disk.history.lock().unwrap()));
 }
 
+/// N1 (formal; model_switch.rs:687): the system-prompt swap through the guarded settle commits
+/// as the anchored first compound, never the fire-and-forget replace, and registers after a reopen.
+#[tokio::test]
+async fn n15w_system_head_swap_goes_through_the_guarded_settle() {
+    let (disk, mut actor, _, _) = n15w_session().await;
+    let head = disk.authority.lock().unwrap().clone().unwrap();
+    assert!(actor.replace_system_head_guarded("n15w swapped system prompt"));
+    actor.settle_native_rewrite().await;
+    let log = disk.log();
+    assert!(!log.contains(&"h"), "the swap took the unguarded replace, log={log:?}");
+    n15w_assert_anchored_rewrite(&disk, &head, "system head");
+    assert!(matches!(actor.state.conversation.first(), Some(ConversationItem::System(_))), "memory took the head");
+    let on_disk = disk.history.lock().unwrap().clone();
+    assert_eq!(n15w_jsonl(&actor.state.conversation), n15w_jsonl(&on_disk));
+    let mut reopened = kpb_actor_with(on_disk, &disk, kpb_messages_config()).await;
+    let guard = n15w_register(&mut reopened).await;
+    assert!(guard.is_ok(), "registration after the reopen was refused: {:?}", guard.as_ref().err());
+}
+
+/// N1 (formal; goal pruning, model switch :203/:657, rewind, session mode): a full replace through
+/// the guarded settle commits as the anchored first compound, memory takes it on the ack, and the
+/// token totals re-base on the installed history as the plain replace did.
+#[tokio::test]
+async fn n15w_guarded_full_replace_commits_anchored_and_reseeds() {
+    let (disk, mut actor, _, _) = n15w_session().await;
+    let head = disk.authority.lock().unwrap().clone().unwrap();
+    let replaced = vec![ConversationItem::user("n15w replaced history")];
+    actor.replace_conversation_guarded(replaced.clone());
+    assert_eq!(disk.history.lock().unwrap().len(), kpb_completed().1.len(), "nothing lands before the settle");
+    actor.settle_native_rewrite().await;
+    let log = disk.log();
+    assert!(!log.contains(&"h"), "the replace took the unguarded path, log={log:?}");
+    n15w_assert_anchored_rewrite(&disk, &head, "full replace");
+    assert_eq!(n15w_jsonl(&actor.state.conversation), n15w_jsonl(&replaced), "memory did not take it");
+    assert_eq!(
+        actor.state.estimate_at_last_response,
+        super::state::estimate_conversation_tokens(&replaced),
+        "the token totals did not re-base on the replaced history"
+    );
+}
+
+/// B_anchor steps 1-2 on the checkpoint: a non-compound checkpoint's first compound is anchored on
+/// its legacy head; without an anchor (or at generation 0) prepare_rewrite stays Incomplete, and a
+/// compound lineage never falls back to an anchor.
+#[test]
+fn n15w_prepare_rewrite_uses_the_legacy_anchor_only_where_it_applies() {
+    let (mut base, items, _) = kpb_completed();
+    assert!(!base.compound_lineage && base.record.generation > 0, "setup");
+    base.authority_digest = None;
+    base.legacy_anchor = None;
+    assert_eq!(base.prepare_rewrite(&items, &n15_compacted()).err(), Some(S3lUnavailable::Incomplete), "no anchor");
+    let anchor = kpb_legacy_head_digest(&base, "kpb-legacy");
+    base.legacy_anchor = Some(anchor.clone());
+    assert_eq!(base.rewrite_anchor(), Some(anchor.as_str()));
+    let write = base.prepare_rewrite(&items, &n15_compacted()).expect("the anchored first compound");
+    assert_eq!(write.commit.previous_authority_digest.as_deref(), Some(anchor.as_str()));
+    assert_eq!(write.checkpoint.legacy_anchor, None, "the compound carries no anchor");
+    assert!(write.checkpoint.compound_lineage);
+    let mut compound = base.clone();
+    compound.compound_lineage = true;
+    assert_eq!(compound.rewrite_anchor(), None, "a compound lineage has no legacy anchor");
+    assert_eq!(compound.prepare_rewrite(&items, &n15_compacted()).err(), Some(S3lUnavailable::Incomplete));
+    let mut fresh = S3lCheckpoint::empty_projection_input("mock".into(), &items).unwrap();
+    fresh.legacy_anchor = Some(anchor);
+    assert_eq!(fresh.rewrite_anchor(), None, "generation 0 has no legacy anchor");
+    assert!(fresh.prepare_rewrite(&items, &n15_compacted()).is_err(), "generation 0 never rewrites");
+    let successor = base.successor_generation().unwrap();
+    assert_eq!(successor.legacy_anchor, None, "a successor never carries the anchor");
+}
+
 /// Plain path (no pending projection, no compound lineage): a compaction whose replace is lost
 /// must not leave memory ahead of disk. Memory installs only on the guarded replace's ack.
 #[tokio::test]
