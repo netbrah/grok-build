@@ -1,0 +1,55 @@
+name	module	exit	result	generated	distinct	depth	finished
+RC_none_u2a_load__SAFE	Reconcile	0	No error has been found	10159	4848	21	1
+RC_today_u2a__OLD	Reconcile	0	No error has been found	24584	14052	27	1
+RC_today_u2a_skew__MB_R22	Reconcile	12	Invariant MB_R22 is violated	191	130	5	1
+RC_today_u2a__NoLostMemoryItem	Reconcile	12	Invariant NoLostMemoryItem is violated	1260	865	8	1
+RC_today_u2a__MemChatAgree	Reconcile	12	Invariant MemChatAgree is violated	1183	800	8	1
+RC_today_u2a__W_Wedge	Reconcile	12	Invariant W_Wedge is violated	874	560	8	1
+RC_today_u2a__PendClears	Reconcile	13	Temporal property PendClears was violated	14042	7694	26	1
+RC_add38_u2a__OLD	Reconcile	0	No error has been found	24720	14500	27	1
+RC_add38_u2a_skew__MB_R22	Reconcile	12	Invariant MB_R22 is violated	174	113	5	1
+RC_add38_u2a__NoLostMemoryItem	Reconcile	0	No error has been found	24720	14500	27	1
+RC_add38_u2a__MemChatAgree	Reconcile	0	No error has been found	24720	14500	27	1
+RC_add38_u2a__W_Wedge	Reconcile	12	Invariant W_Wedge is violated	854	549	9	1
+RC_add38_u2a__PendClears	Reconcile	13	Temporal property PendClears was violated	14042	7830	26	1
+RC_rebase_u2a__OLD	Reconcile	0	No error has been found	23592	13124	26	1
+RC_rebase_u2a_skew__MB_R22	Reconcile	12	Invariant MB_R22 is violated	375	261	6	1
+RC_rebase_u2a__NoLostMemoryItem	Reconcile	0	No error has been found	23592	13124	26	1
+RC_rebase_u2a__MemChatAgree	Reconcile	0	No error has been found	23592	13124	26	1
+RC_rebase_u2a__W_Wedge	Reconcile	0	No error has been found	13666	7078	25	1
+RC_rebase_u2a__PendClears	Reconcile	0	No error has been found	13666	7078	25	1
+RC_today_u2a__W_Moved	Reconcile	12	Invariant W_Moved is violated	471	309	6	1
+RC_mclearlanded_u2a__MemChatAgree	Reconcile	12	Invariant MemChatAgree is violated	540	341	7	1
+RC_mdivadopt_u2a__NoLostMemoryItem	Reconcile	12	Invariant NoLostMemoryItem is violated	812	519	8	1
+RC_mredrive_u2a__NoLostMemoryItem	Reconcile	12	Invariant NoLostMemoryItem is violated	715	451	8	1
+RC_mnoclear_u2a__W_Wedge	Reconcile	12	Invariant W_Wedge is violated	844	542	8	1
+RC_mdropatrefusal_u2a__MemChatAgree	Reconcile	12	Invariant MemChatAgree is violated	393	242	7	1
+RC_mnoclear_u2a__PendClears	Reconcile	13	Temporal property PendClears was violated	14418	8206	26	1
+RC_mredrive_u2a__PendClears	Reconcile	13	Temporal property PendClears was violated	14042	7694	26	1
+RC_none_u3a_load__SAFE	Reconcile	0	No error has been found	10159	4848	21	1
+RC_today_u3a__OLD	Reconcile	0	No error has been found	24584	14052	27	1
+RC_today_u3a_skew__MB_R22	Reconcile	0	No error has been found	18704	11278	27	1
+RC_today_u3a__NoLostMemoryItem	Reconcile	12	Invariant NoLostMemoryItem is violated	1237	847	8	1
+RC_today_u3a__MemChatAgree	Reconcile	12	Invariant MemChatAgree is violated	1244	845	8	1
+RC_today_u3a__W_Wedge	Reconcile	12	Invariant W_Wedge is violated	857	550	9	1
+RC_today_u3a__PendClears	Reconcile	13	Temporal property PendClears was violated	14042	7694	26	1
+RC_add38_u3a__OLD	Reconcile	0	No error has been found	24720	14500	27	1
+RC_add38_u3a_skew__MB_R22	Reconcile	0	No error has been found	18772	11502	27	1
+RC_add38_u3a__NoLostMemoryItem	Reconcile	0	No error has been found	24720	14500	27	1
+RC_add38_u3a__MemChatAgree	Reconcile	0	No error has been found	24720	14500	27	1
+RC_add38_u3a__W_Wedge	Reconcile	12	Invariant W_Wedge is violated	811	517	8	1
+RC_add38_u3a__PendClears	Reconcile	13	Temporal property PendClears was violated	14042	7830	26	1
+RC_rebase_u3a__OLD	Reconcile	0	No error has been found	23592	13124	26	1
+RC_rebase_u3a_skew__MB_R22	Reconcile	0	No error has been found	18208	10814	26	1
+RC_rebase_u3a__NoLostMemoryItem	Reconcile	0	No error has been found	23592	13124	26	1
+RC_rebase_u3a__MemChatAgree	Reconcile	0	No error has been found	23592	13124	26	1
+RC_rebase_u3a__W_Wedge	Reconcile	0	No error has been found	13666	7078	25	1
+RC_rebase_u3a__PendClears	Reconcile	0	No error has been found	13666	7078	25	1
+RC_today_u3a__W_Moved	Reconcile	12	Invariant W_Moved is violated	431	288	6	1
+RC_mclearlanded_u3a__MemChatAgree	Reconcile	12	Invariant MemChatAgree is violated	602	378	8	1
+RC_mdivadopt_u3a__NoLostMemoryItem	Reconcile	12	Invariant NoLostMemoryItem is violated	699	438	8	1
+RC_mredrive_u3a__NoLostMemoryItem	Reconcile	12	Invariant NoLostMemoryItem is violated	864	555	9	1
+RC_mnoclear_u3a__W_Wedge	Reconcile	12	Invariant W_Wedge is violated	812	520	8	1
+RC_mdropatrefusal_u3a__MemChatAgree	Reconcile	12	Invariant MemChatAgree is violated	399	248	7	1
+RC_mnoclear_u3a__PendClears	Reconcile	13	Temporal property PendClears was violated	14418	8206	26	1
+RC_mredrive_u3a__PendClears	Reconcile	13	Temporal property PendClears was violated	14042	7694	26	1
