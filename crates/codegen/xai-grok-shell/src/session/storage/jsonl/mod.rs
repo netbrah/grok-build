@@ -3538,6 +3538,16 @@ impl NativeDiskLocks {
 /// length and timestamps it had when this process synced it. Any other file (one left by an earlier
 /// process, copied in, replaced or rewritten) takes the full verify-and-sync path again, and so
 /// does every file after the table is cleared.
+///
+/// A reused file skips the byte compare the full path does. The stamp covers that only as finely as
+/// the filesystem's timestamps: a same-size in-place rewrite inside one timestamp tick (a coarse
+/// kernel clock, or the 1-2 s granularity of HFS+, FAT and some NFS mounts) keeps the stamp, and its
+/// changed bytes would be accepted unread. That is a loss of integrity checking, not of durability:
+/// the file was synced, and nothing in this process writes a digest-named file in place.
+///
+/// Without unix file identity (device, inode, ctime) the stamp would be only length and mtime, which
+/// cannot tell a replaced file from the original, so reuse is off there and every commit takes the
+/// full path, byte compare included.
 pub(crate) mod native_durable {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
@@ -3549,7 +3559,7 @@ pub(crate) mod native_durable {
     #[cfg(unix)]
     type Stamp = (u64, u64, u64, i64, i64, i64, i64);
     #[cfg(not(unix))]
-    type Stamp = (u64, std::time::SystemTime);
+    type Stamp = ();
 
     static DURABLE: LazyLock<Mutex<HashMap<PathBuf, Stamp>>> = LazyLock::new(Default::default);
 
@@ -3576,7 +3586,7 @@ pub(crate) mod native_durable {
         }
         #[cfg(not(unix))]
         {
-            Some((metadata.len(), metadata.modified().ok()?))
+            None
         }
     }
 
@@ -3733,13 +3743,18 @@ impl JsonlStorageAdapter {
         self.native_phase("dependency_file_sync")?;
         super::sync_file_durable(&file)?;
         self.native_durable_event("file_synced", destination);
+        // Unix keeps the synced handle open across the rename so the stamp below describes the
+        // file this process synced, not whatever the path names by then. Its stamp is read after
+        // the rename because rename can change ctime (ext4 does).
+        #[cfg(not(unix))]
         drop(file);
         std::fs::rename(&temporary, destination)?;
         self.native_phase("dependency_directory_sync")?;
         super::sync_parent_dir_durable(destination)?;
         self.native_durable_event("parent_synced", destination);
+        #[cfg(unix)]
         if addressed {
-            if let Ok(metadata) = std::fs::symlink_metadata(destination) {
+            if let Ok(metadata) = file.metadata() {
                 native_durable::remember(destination, &metadata);
             }
         }
