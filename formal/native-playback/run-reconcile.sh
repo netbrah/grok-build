@@ -8,7 +8,7 @@ JAVA=${JAVA:-java}; JAR=${TLA2TOOLS:?set TLA2TOOLS to tla2tools.jar}
 LIST=${LIST:-reconcile-cfgs.txt}; OUT=${OUT:-logs/reconcile}; mkdir -p "$OUT"
 SUM=$OUT/summary.tsv; printf 'name\tmodule\texit\tresult\tgenerated\tdistinct\tdepth\tfinished\n' > "$SUM"
 for n in $(cat "$LIST"); do
-  m=Reconcile
+  m=${MODULE:-Reconcile}
   ( cd spec && timeout 900 "$JAVA" -Xmx4g -XX:+UseParallelGC -XX:ParallelGCThreads=2 -XX:CICompilerCount=2 \
       -cp "$JAR" tlc2.TLC -deadlock -workers ${WORKERS:-4} -noGenerateSpecTE \
       -metadir "/tmp/tlc-rc-$n" -config "../cfg/$n.cfg" "$m.tla" ) > "$OUT/$n.raw" 2>&1
