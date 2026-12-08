@@ -1770,6 +1770,21 @@ impl ChatStateActor {
         items: Vec<ConversationItem>,
         is_compaction: bool,
     ) {
+        self.replace_conversation_with(items, is_compaction, true);
+    }
+
+    /// `replace_conversation` for a history the caller persisted itself (the spawn install):
+    /// memory takes it, nothing is sent to the persistence worker.
+    pub(super) fn install_conversation_unpersisted(&mut self, items: Vec<ConversationItem>) {
+        self.replace_conversation_with(items, false, false);
+    }
+
+    fn replace_conversation_with(
+        &mut self,
+        items: Vec<ConversationItem>,
+        is_compaction: bool,
+        persist: bool,
+    ) {
         if is_compaction
             && self.rewrites_settle()
             && let Ok(base_boundary) =
@@ -1795,7 +1810,9 @@ impl ChatStateActor {
         // `harness_trace_buffer` / `harness_trace_turns` intentionally untouched:
         // the planner/verifier subagents ran, so their sealed trace turns survive
         // a conversation replace (same intent as the `TruncateToPromptIndex` arm).
-        self.persistence.replace_history(&items);
+        if persist {
+            self.persistence.replace_history(&items);
+        }
         let base_estimate = super::state::estimate_conversation_tokens(&items);
         let estimated_tokens = self.reseed_total_tokens(base_estimate);
         self.state.conversation = items;

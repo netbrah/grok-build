@@ -738,6 +738,9 @@ impl ChatStateActor {
             ChatStateCommand::ReplaceConversationGuarded { items } => {
                 self.replace_conversation_guarded(items);
             }
+            ChatStateCommand::InstallConversationUnpersisted { items } => {
+                self.install_conversation_unpersisted(items);
+            }
             ChatStateCommand::ReplaceConversationForCompactionAcked { items, reply } => {
                 self.replace_conversation(items, true);
                 let installed = if self.state.native.pending_rewrite.is_some() {
