@@ -1375,6 +1375,249 @@ fn n15_split_stale_pending_compaction_reconciles_without_a_selected_registration
     });
 }
 
+// kp-bud: the compaction budget (formal BudgetSample, design (iii)): reconcile before every
+// compaction, an acked compaction, a budget gate before every sample, and a visible refuse.
+
+const KP_BUD_PROMPT: &str = "kp-bud prompt over the window";
+const KP_BUD_FILLER: &str = "kp-bud filler ";
+
+/// The n15 refused fixture with a system message first (compaction needs one), landed late,
+/// plus a user filler that only a compaction removes (a user item, so the token estimate
+/// counts it).
+async fn kp_bud_fixture() -> NativeProjectionDiskFixture {
+    let fixture = native_projection_disk_fixture_with_prefix(vec![ConversationItem::system(
+        "kp-bud system",
+    )])
+    .await;
+    assert!(n15_pending(&fixture).await, "setup: the refused projection is pending");
+    n15_land_late(&fixture).await;
+    fixture
+        .session
+        .actor
+        .chat_state_handle
+        .push_user_message_and_ack(ConversationItem::user(KP_BUD_FILLER.repeat(600)))
+        .await;
+    fixture.fifo_flush().await;
+    fixture
+}
+
+/// A summary long enough not to count as degenerate (500 characters at least).
+fn kp_bud_summary() -> ScriptedResponse {
+    super::length_salvage_tests::messages_stop_sse(
+        &"kp-bud compacted summary: the session looked a row up in the catalog. ".repeat(10),
+    )
+}
+
+/// Set the context window one token under the current estimate. Returns the window.
+async fn kp_bud_window_under_estimate(fixture: &NativeProjectionDiskFixture) -> u64 {
+    let actor = &fixture.session.actor;
+    let estimated = actor.chat_state_handle.get_estimated_total_tokens().await;
+    let window = estimated - 1;
+    let mut config = actor.chat_state_handle.get_sampling_config().await.unwrap();
+    config.context_window = std::num::NonZeroU64::new(window).unwrap();
+    actor.chat_state_handle.update_sampling_config(config);
+    let _ = actor.chat_state_handle.get_sampling_config().await;
+    eprintln!(
+        "KP_BUD_SETUP estimated={estimated} window={window} suppressed={}",
+        actor.compaction.is_suppressed()
+    );
+    window
+}
+
+struct KpBudTurn {
+    outcome: Result<super::types::TurnOutcome, acp::Error>,
+    /// Request bodies the turn sent, in order.
+    requests: Vec<Value>,
+    window: u64,
+    tokens_after: u64,
+}
+
+impl KpBudTurn {
+    /// Requests that sample the turn; the rest carry the summarizer's instruction.
+    fn samples(&self) -> Vec<&Value> {
+        self.requests.iter().filter(|body| kp_bud_is_sample(body)).collect()
+    }
+    fn summaries(&self) -> usize {
+        self.requests.len() - self.samples().len()
+    }
+    /// Samples that still carry the filler. The window is under the pre-turn estimate, so
+    /// any such sample went out over the window.
+    fn over_window_samples(&self) -> usize {
+        self.samples()
+            .iter()
+            .filter(|body| body.to_string().contains(KP_BUD_FILLER))
+            .count()
+    }
+}
+
+fn kp_bud_is_sample(body: &Value) -> bool {
+    !body
+        .to_string()
+        .contains("produce a faithful, concise summary of the conversation")
+}
+
+/// Push the prompt, put the window under the estimate, and run one turn; replies are queued
+/// for a summary and the sample.
+async fn kp_bud_turn(fixture: &NativeProjectionDiskFixture) -> KpBudTurn {
+    fixture
+        .session
+        .actor
+        .chat_state_handle
+        .push_user_message_and_ack(ConversationItem::user(KP_BUD_PROMPT))
+        .await;
+    let window = kp_bud_window_under_estimate(fixture).await;
+    kp_bud_run(fixture, window, false).await
+}
+
+/// Run one turn under `window`; replies are queued for a summary and the sample.
+///
+/// `selected` runs the turn as a Selected owner: it registers a native owner after the
+/// pre-sampling compaction (`turn.rs` registration, then the refuse-only gate).
+async fn kp_bud_run(fixture: &NativeProjectionDiskFixture, window: u64, selected: bool) -> KpBudTurn {
+    let actor = &fixture.session.actor;
+    fixture.server.enqueue_response("/v1/messages", kp_bud_summary());
+    for reply in ["kp-bud turn finished", "kp-bud spare"] {
+        fixture.server.enqueue_response(
+            "/v1/messages",
+            super::length_salvage_tests::messages_stop_sse(reply),
+        );
+    }
+    let seen = fixture.server.request_bodies().len();
+    let mut salvage = length_salvage::LengthSalvage::new(None);
+    let mut extra = Default::default();
+    let run = actor.process_conversation_turn_with_recovery(
+        "kp-bud-over-window",
+        None,
+        None,
+        None,
+        &mut salvage,
+        &mut extra,
+    );
+    let outcome = if selected {
+        actor
+            .session_turn_active
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        super::switch_projection::HISTORY_S3_TEST_DOMAIN
+            .scope(
+                n15_domain(fixture),
+                super::switch_projection::HISTORY_S3_TEST_REQUIREMENT.scope(
+                    xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected,
+                    run,
+                ),
+            )
+            .await
+    } else {
+        run.await
+    };
+    let requests = fixture.server.request_bodies()[seen..].to_vec();
+    let tokens_after = actor.chat_state_handle.get_estimated_total_tokens().await;
+    let turn = KpBudTurn {
+        outcome,
+        requests,
+        window,
+        tokens_after,
+    };
+    eprintln!(
+        "KP_BUD requests={} samples={} summaries={} over_window={} window={} tokens_after={} code={:?} message={:?}",
+        turn.requests.len(),
+        turn.samples().len(),
+        turn.summaries(),
+        turn.over_window_samples(),
+        turn.window,
+        turn.tokens_after,
+        n15_error_field(&turn.outcome, "code"),
+        n15_error_field(&turn.outcome, "message"),
+    );
+    turn
+}
+
+/// The RED of kp-bud, and (a): a landed projection is pending, the disk is slow once (the next
+/// reconcile read outlives the actor's 5 s wait), and the history is over the window when the
+/// turn starts. The compaction must still land and the turn sample the compacted history;
+/// nothing over the window goes out, and the turn is not refused.
+#[test]
+fn kp_bud_pending_projection_deferred_compaction_does_not_sample_over_the_window() {
+    n15_local(async {
+        let fixture = kp_bud_fixture().await;
+        fixture
+            .session
+            .stall_next_reconcile_read
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let turn = kp_bud_turn(&fixture).await;
+        assert_eq!(turn.over_window_samples(), 0, "the turn sampled the history over the window");
+        assert!(turn.summaries() > 0, "setup: the turn compacted");
+        assert_eq!(turn.samples().len(), 1, "the turn did not sample once");
+        assert!(
+            turn.outcome.is_ok(),
+            "the turn was refused although the compaction could land: {:?}",
+            n15_error_field(&turn.outcome, "message")
+        );
+        assert!(!n15_pending(&fixture).await, "the projection is still pending");
+    });
+}
+
+/// kp-bud (b): a compaction whose rewrite is not acknowledged is a failed compaction, and memory
+/// keeps its history.
+#[test]
+fn kp_bud_unacknowledged_compaction_is_reported_failed() {
+    n15_local(async {
+        let fixture = kp_bud_fixture().await;
+        let actor = &fixture.session.actor;
+        let window = kp_bud_window_under_estimate(&fixture).await;
+        fixture
+            .session
+            .fail_native_rewrites
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        fixture.server.enqueue_response("/v1/messages", kp_bud_summary());
+        let seen = fixture.server.request_bodies().len();
+        let result = actor
+            .run_compact_only(
+                super::compaction::AutoCompactTriggerInfo {
+                    tokens_used: window + 1,
+                    context_window: window,
+                    percentage: 100,
+                    reason_override: None,
+                },
+                false,
+            )
+            .await;
+        eprintln!(
+            "KP_BUD_COMPACT result={result:?} requests={}",
+            fixture.server.request_bodies().len() - seen
+        );
+        assert!(
+            fixture.server.request_bodies().len() > seen,
+            "setup: the compaction summarized"
+        );
+        let memory = n15_memory(&fixture).await;
+        assert!(
+            serde_json::to_string(&memory).unwrap().contains(KP_BUD_FILLER),
+            "setup: memory kept its history"
+        );
+        assert!(result.is_err(), "a compaction that did not commit reported success");
+    });
+}
+
+/// kp-bud (c), (d): the compaction's rewrite fails and the history stays over the window. The
+/// sample is refused with a visible error; nothing over the window is sent.
+#[test]
+fn kp_bud_failed_compaction_refuses_the_over_window_sample_visibly() {
+    n15_local(async {
+        let fixture = kp_bud_fixture().await;
+        fixture
+            .session
+            .fail_native_rewrites
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let turn = kp_bud_turn(&fixture).await;
+        assert_eq!(turn.over_window_samples(), 0, "the turn sampled the history over the window");
+        assert!(turn.outcome.is_err(), "the over-window sample was not refused");
+        assert!(
+            !n15_error_field(&turn.outcome, "message").is_empty(),
+            "the refusal is not visible"
+        );
+    });
+}
+
 /// Send a plain rewrite (no checkpoint write) through the real persistence worker, the way an
 /// actor whose memory holds no checkpoint issues it.
 async fn n15_plain_rewrite(
@@ -1472,4 +1715,109 @@ fn n15_h1_missing_authority_with_native_control_files_refuses_the_plain_replace(
         );
         assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&on_disk), "the chat file was rewritten");
     });
+}
+
+/// The kp-bud "grow" shape (formal BudgetJoint, `grow`: the landed after image is larger than
+/// memory). A landed projection is pending, memory is `before ++ prompt` and well under the
+/// window, and the chat file is `after ++ prompt ++ filler` (c32: the disk has an item memory
+/// lacks), so the registration's reconcile re-derives a memory that is over the window
+/// (`actor/mod.rs` `reconcile_moved_native_projection`, divergent branch). Returns the fixture
+/// and the window (`window`, or one hundred tokens over the estimate memory has now).
+async fn kp_bud_grow_fixture(window: Option<u64>) -> (NativeProjectionDiskFixture, u64) {
+    let fixture = native_projection_disk_fixture_with_prefix(vec![ConversationItem::system(
+        "kp-bud system",
+    )])
+    .await;
+    assert!(n15_pending(&fixture).await, "setup: the refused projection is pending");
+    n15_land_late(&fixture).await;
+    let prompt = ConversationItem::user(KP_BUD_PROMPT);
+    n15_append(&fixture, vec![prompt.clone()]).await;
+    let small = fixture.session.actor.chat_state_handle.get_estimated_total_tokens().await;
+    let mut disk = fixture.write.image_bytes.to_vec();
+    disk.extend(n15_jsonl(&[prompt]));
+    disk.extend(n15_jsonl(&[ConversationItem::user(KP_BUD_FILLER.repeat(600))]));
+    std::fs::write(n15_chat_file(&fixture), &disk).unwrap();
+    assert!(n15_pending(&fixture).await, "setup: the landed projection is still pending");
+    let window = window.unwrap_or(small + 100);
+    let actor = &fixture.session.actor;
+    let mut config = actor.chat_state_handle.get_sampling_config().await.unwrap();
+    config.context_window = std::num::NonZeroU64::new(window).unwrap();
+    actor.chat_state_handle.update_sampling_config(config);
+    let _ = actor.chat_state_handle.get_sampling_config().await;
+    eprintln!("KP_BUD_GROW setup memory_estimate={small} window={window}");
+    (fixture, window)
+}
+
+/// kp-bud Me (formal BudgetJoint mutant "Me": no gate after the registration). A Selected turn
+/// starts under the window; the registration's reconcile re-derives a history that is over it.
+/// The refuse-only gate right before the request is built (`turn.rs`, after the registration)
+/// is the only thing between that history and an oversize sample: the turn is refused visibly
+/// with `context_budget_exceeded` and nothing over the window goes out.
+#[test]
+fn kp_bud_registration_reconcile_that_grows_memory_refuses_the_over_window_sample() {
+    n15_local(async {
+        let (fixture, window) = kp_bud_grow_fixture(None).await;
+        let turn = kp_bud_run(&fixture, window, true).await;
+        assert_eq!(turn.over_window_samples(), 0, "the turn sampled the grown history over the window");
+        assert_eq!(
+            n15_error_field(&turn.outcome, "code"),
+            "context_budget_exceeded",
+            "the over-window turn was not refused visibly: {:?}",
+            n15_error_field(&turn.outcome, "message")
+        );
+        assert!(!n15_pending(&fixture).await, "setup: the registration reconciled the landed projection");
+    });
+}
+
+/// kp-bud D1 (formal HANDOFF-formal-kpbud-joint.md@7528f15): the same grown history, but the
+/// window leaves room for a compacted history. The pre-sampling compaction and the top gate run
+/// before the registration and see the small memory; only the registration's reconcile grows
+/// it, and the refuse-only gate would then refuse a turn that one compaction fixes. The turn
+/// reconciles a landed projection first (`reconcile_pending_projection_before_compaction`), so
+/// the top gate sees the history the registration would adopt and compacts it once.
+#[test]
+#[ignore = "D1 is RED-only: with the turn-start reconcile the compaction runs, then a Selected turn's native plan refuses InvalidHistory (xai-grok-sampling-types native_search_history.rs:4096: the checkpoint still keeps 2 Discovery members, the compacted request has none); the D1 fix is saved as a patch until that is ruled on"]
+fn kp_bud_turn_start_reconcile_lets_one_compaction_fix_a_grown_history() {
+    n15_local(async {
+        let (fixture, window) = kp_bud_grow_fixture(Some(1000)).await;
+        let turn = kp_bud_run(&fixture, window, true).await;
+        assert!(
+            turn.outcome.is_ok(),
+            "the turn was refused although one compaction fits: {:?}",
+            n15_error_field(&turn.outcome, "message")
+        );
+        assert_eq!(turn.summaries(), 1, "the grown history was not compacted once");
+        assert_eq!(turn.samples().len(), 1, "the turn did not sample once");
+        assert_eq!(turn.over_window_samples(), 0, "the turn sampled the grown history");
+        assert!(!n15_pending(&fixture).await, "the projection is still pending");
+    });
+}
+
+/// kp-bud N-me1: the provider reported more tokens than the history's own estimate (system and
+/// tool overhead). The registration's reconcile re-derives a larger history. The estimate must
+/// grow by what the history gained, keeping the overhead, or a history over the window by that
+/// overhead passes the gate.
+#[test]
+fn kp_bud_reconcile_growth_keeps_the_provider_overhead_in_the_estimate() {
+    n15_local(async {
+        let (fixture, _) = kp_bud_grow_fixture(None).await;
+        let h = &fixture.session.actor.chat_state_handle;
+        let before_items = state_estimate(&n15_memory(&fixture).await);
+        h.record_token_usage(before_items + 500);
+        let before = h.get_estimated_total_tokens().await;
+        let r = h.reconcile_native_history_projection().await;
+        let after_items = state_estimate(&n15_memory(&fixture).await);
+        let after = h.get_estimated_total_tokens().await;
+        eprintln!("NME1 reconcile={r:?} before={before} after={after} items_before={before_items} items_after={after_items}");
+        assert!(after_items > before_items, "setup: the reconcile did not grow the history");
+        assert_eq!(
+            after,
+            before + (after_items - before_items),
+            "the estimate lost the provider overhead across the reconcile"
+        );
+    });
+}
+
+fn state_estimate(items: &[ConversationItem]) -> u64 {
+    xai_chat_state::estimate_conversation_tokens(items)
 }
