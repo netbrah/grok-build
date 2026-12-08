@@ -150,7 +150,7 @@ MUTANTS = [
          file=f"{SH}/session/storage/jsonl/mod.rs",
          old="                read_before()?;\n                super::write_bytes_atomic(&chat, &rewrite.image_bytes)",
          new="                super::write_bytes_atomic(&chat, &rewrite.image_bytes)",
-         pkg="xai-grok-shell", tests=["native_wedge_guarded_plain"]),
+         pkg="xai-grok-shell", tests=["native_wedge_guarded_plain", "native_wedge_plain_rewrite_after_a_foreign_write_is_refused"]),
     dict(id="M25", rule="(d) the on-disk session repair refuses under native authority",
          file=f"{SH}/session/storage/jsonl/mod.rs",
          old="guard_non_native_history_target(&self.chat_file(info)).map(drop)",
@@ -281,6 +281,18 @@ MUTANTS = [
          old="                let outcome = if self.settle_native_rewrite().await {\n",
          new="                let outcome = if { self.settle_native_rewrite().await; true } {\n",
          pkg="xai-chat-state", tests=["kpw6_refused_strip_leaves_memory_unstripped"]),
+    # item 4 (c_raw map): NoClobber on the compound arm, crash recovery of the quarantine.
+    dict(id="M48", rule="item 4: the compound CAS checks the chat file's raw digest (NoClobber)",
+         file=f"{SH}/session/storage/jsonl/mod.rs",
+         old=("            if current != write.commit.previous_authority_digest\n"
+              "                || digest(&before) != write.commit.before.raw_digest\n"),
+         new="            if current != write.commit.previous_authority_digest\n",
+         pkg="xai-grok-shell", tests=["native_wedge_compound_rewrite_after_a_foreign_write_is_refused"]),
+    dict(id="M49", rule="item 4: a restart reuses the quarantine copy of the same bytes",
+         file=f"{SH}/session/storage/jsonl/mod.rs",
+         old="        let same = std::fs::read(&quarantine).is_ok_and(|existing| existing == contents);\n",
+         new="        let same = false;\n",
+         pkg="xai-grok-shell", tests=["native_wedge_lossy_load_after_a_crash_reuses_the_quarantine_and_rewrites"]),
 ]
 
 
