@@ -3222,28 +3222,17 @@ impl SessionActor {
             let native_requirement = if let Some(stored) = stored_native_requirement {
                 stored
             } else {
-                let has_searchable_tools = xai_grok_sampling_types::SearchAdmission::for_row(
+                // Demote is a production selector input (ruling 4). A
+                // HISTORY_S3 force stays as forced, including Selected over an
+                // unadmitted request. The shared vote is the one every
+                // re-deriving site uses (n9).
+                let vote = super::switch_projection::vote_native_history(
+                    &backend,
                     supports_search_tool,
                     effective_tools.specs(),
-                )
-                .has_searchable_tools;
-                let selected = super::switch_projection::select_native_history(
-                    backend,
-                    supports_search_tool,
-                    has_searchable_tools,
+                    |spec| spec.name.as_str(),
                 );
-                // Demote is a production selector input (ruling 4). A
-                // HISTORY_S3 force already returned above the predicate and
-                // stays as forced, including Selected over an unadmitted request.
-                let requirement = if selected
-                    == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected
-                    && !super::switch_projection::history_s3_forced()
-                {
-                    let items = self.chat_state_handle.get_conversation().await;
-                    super::switch_projection::demote_selected_for_client_discovery(selected, &items)
-                } else {
-                    selected
-                };
+                let requirement = self.settle_native_mode(vote).await;
                 stored_native_requirement = Some(requirement);
                 requirement
             };
