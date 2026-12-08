@@ -2959,11 +2959,15 @@ async fn native_wedge_plain_rewrite_beside_a_head_describing_a_normalized_file_i
         let (fixture, _history, head, _) = native_wedge_legacy().await;
         let chat = fixture.directory.path().join("chat_history.jsonl");
         let canonical = std::fs::read(&chat).unwrap();
-        let raw: Vec<u8> = canonical
-            .split(|byte| *byte == b'\n')
-            .filter(|line| !line.is_empty())
-            .flat_map(|line| [b" ".as_slice(), line, b"\n".as_slice()].concat())
-            .collect();
+        // Indented lines plus a torn row: the normalizing loader reads the head's history out of
+        // it, a strict parse refuses it (kills M43; indentation alone is valid strict JSONL).
+        let mut raw = Vec::new();
+        for (index, line) in canonical.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()).enumerate() {
+            raw.extend_from_slice(&[b" ".as_slice(), line, b"\n".as_slice()].concat());
+            if index == 0 {
+                raw.extend_from_slice(b"{\"type\":\"discovery\",\"content\":\"torn\n");
+            }
+        }
         std::fs::write(&chat, &raw).unwrap();
         let reader = JsonlStorageAdapter::with_explicit_session_dir(fixture.directory.path().to_path_buf());
         assert!(reader.read_native_history(&fixture.info).await.is_ok(), "setup: the head still describes the normalized file");
@@ -3001,13 +3005,44 @@ async fn native_wedge_compound_rewrite_after_a_foreign_write_is_refused() {
         let at = edited.windows(8).position(|window| window == b"\"text\":\"").expect("setup: a text field") + 8;
         assert!(edited[at].is_ascii_alphabetic(), "setup: a letter to flip");
         edited[at] ^= 0x20;
+        let native_files = || {
+            let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(fixture.directory.path().join("native_history"))
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| entry.path().is_file())
+                .map(|entry| (entry.file_name().to_string_lossy().into_owned(), std::fs::read(entry.path()).unwrap()))
+                .collect();
+            files.sort();
+            files
+        };
+        let untouched = native_files();
         for (what, foreign) in [("append", appended), ("same-length edit", edited)] {
             std::fs::write(&chat, &foreign).unwrap();
             let result = adapter.persist_native_rewrite_and_ack(&fixture.info, rewrite.clone()).await;
             assert!(result.is_err(), "{what}: the compound clobbered a foreign write: {result:?}");
             assert_eq!(std::fs::read(&chat).unwrap(), foreign, "{what}: the foreign write was lost");
             assert_eq!(std::fs::read(fixture.directory.path().join("native_history/authority.json")).unwrap(), head, "{what}: the head moved");
+            // The first `before` check refuses before any backup or staging is written.
+            assert_eq!(native_files(), untouched, "{what}: a refused compound wrote native files");
         }
+        // A foreign write that lands while the compound stages: only the re-check before the
+        // authority rename sees it.
+        std::fs::write(&chat, &loaded).unwrap();
+        let racing = {
+            let chat = chat.clone();
+            let foreign = edited_for_race(&loaded);
+            JsonlStorageAdapter::with_explicit_session_dir(fixture.directory.path().to_path_buf())
+                .with_native_projection_probe(move |phase| {
+                    if phase == "staging" {
+                        std::fs::write(&chat, &foreign)?;
+                    }
+                    Ok(())
+                })
+        };
+        let result = racing.persist_native_rewrite_and_ack(&fixture.info, rewrite.clone()).await;
+        assert!(result.is_err(), "staging race: the compound clobbered a foreign write: {result:?}");
+        assert_eq!(std::fs::read(&chat).unwrap(), edited_for_race(&loaded), "staging race: the foreign write was lost");
+        assert_eq!(std::fs::read(fixture.directory.path().join("native_history/authority.json")).unwrap(), head, "staging race: the head moved");
         // Control: over the bytes memory loaded the same compound lands.
         std::fs::write(&chat, &loaded).unwrap();
         assert_eq!(adapter.persist_native_rewrite_and_ack(&fixture.info, rewrite).await, Ok(()));
@@ -3088,4 +3123,12 @@ async fn native_wedge_lossy_load_after_a_crash_reuses_the_quarantine_and_rewrite
         assert_eq!(std::fs::read(&chat).unwrap(), history_jsonl(&compacted).unwrap());
         assert_eq!(std::fs::read(chat.with_extension("jsonl.corrupt")).unwrap(), raw, "the quarantine lost the original bytes");
     }).await;
+}
+
+/// The chat file with the first letter of its first text field case-flipped (same length).
+fn edited_for_race(loaded: &[u8]) -> Vec<u8> {
+    let mut edited = loaded.to_vec();
+    let at = edited.windows(8).position(|window| window == b"\"text\":\"").expect("setup: a text field") + 8;
+    edited[at] ^= 0x20;
+    edited
 }

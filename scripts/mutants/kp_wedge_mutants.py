@@ -282,11 +282,18 @@ MUTANTS = [
          new="                let outcome = if { self.settle_native_rewrite().await; true } {\n",
          pkg="xai-chat-state", tests=["kpw6_refused_strip_leaves_memory_unstripped"]),
     # item 4 (c_raw map): NoClobber on the compound arm, crash recovery of the quarantine.
-    dict(id="M48", rule="item 4: the compound CAS checks the chat file's raw digest (NoClobber)",
+    dict(id="M48", rule="item 4: the compound rewrite re-checks `before` before the authority rename (NoClobber race)",
          file=f"{SH}/session/storage/jsonl/mod.rs",
-         old=("            if current != write.commit.previous_authority_digest\n"
-              "                || digest(&before) != write.commit.before.raw_digest\n"),
-         new="            if current != write.commit.previous_authority_digest\n",
+         old=("            read_before()?;\n"
+              "            adapter\n"
+              "                .native_phase(\"authority_rename\")\n"),
+         new=("            adapter\n"
+              "                .native_phase(\"authority_rename\")\n"),
+         pkg="xai-grok-shell", tests=["native_wedge_compound_rewrite_after_a_foreign_write_is_refused"]),
+    dict(id="M50", rule="item 4: the compound rewrite checks `before` before it writes any native file",
+         file=f"{SH}/session/storage/jsonl/mod.rs",
+         old="            let before = read_before()?;\n",
+         new="            let before = std::fs::read(&chat).map_err(|_| NativeUnavailable::StaleHistory)?;\n",
          pkg="xai-grok-shell", tests=["native_wedge_compound_rewrite_after_a_foreign_write_is_refused"]),
     dict(id="M49", rule="item 4: a restart reuses the quarantine copy of the same bytes",
          file=f"{SH}/session/storage/jsonl/mod.rs",
