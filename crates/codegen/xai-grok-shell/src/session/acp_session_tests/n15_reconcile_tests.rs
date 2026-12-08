@@ -1502,3 +1502,47 @@ fn n15_h1_missing_authority_with_native_control_files_refuses_the_plain_replace(
         assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&on_disk), "the chat file was rewritten");
     });
 }
+
+// ---- kp-wedge: B_anchor on the real storage (formal, HANDOFF-formal-kpbud-joint.md@7528f15) ----
+
+/// The refused fixture after its pending projection was cleared without landing (c30): the disk
+/// holds the legacy head of the ordinary commit, memory a non-compound checkpoint.
+async fn n15w_legacy_fixture() -> (NativeProjectionDiskFixture, Vec<u8>) {
+    let (fixture, _) = n15_refused_fixture().await;
+    n15_append(&fixture, vec![ConversationItem::user(N15_PROMPT)]).await;
+    assert_eq!(n15_register(&fixture, "n15w-clear").await, Ok(()), "setup: the pending record cleared");
+    assert!(!n15_pending(&fixture).await, "setup: nothing pending");
+    let authority = std::fs::read(n15_native_history_dir(fixture.directory.path()).join("authority.json")).unwrap();
+    let header: serde_json::Value = serde_json::from_slice(&authority).unwrap();
+    assert!(header.get("record_kind").is_none(), "setup: a legacy head, got {header}");
+    (fixture, authority)
+}
+
+/// The wedge on the real storage: a compaction on a non-compound checkpoint commits as the first
+/// compound, a Rewrite anchored on the legacy head's digest; memory, the chat file and the disk
+/// checkpoint agree, so the next Selected registration (which reads the checkpoint back from
+/// disk as a reopen does) is not refused.
+#[test]
+fn n15w_legacy_head_compaction_commits_an_anchored_rewrite_and_registers() {
+    n15_local(async {
+        let (fixture, legacy) = n15w_legacy_fixture().await;
+        let compacted = vec![
+            ConversationItem::user("n15w compacted summary"),
+            ConversationItem::user(N15_PROMPT),
+        ];
+        n15_compact(&fixture, compacted.clone()).await;
+        assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&compacted), "setup: the compaction committed");
+        assert_eq!(n15_jsonl(&n15_memory(&fixture).await), n15_jsonl(&compacted), "setup: memory took it");
+        let authority = std::fs::read(n15_native_history_dir(fixture.directory.path()).join("authority.json")).unwrap();
+        let commit: serde_json::Value = serde_json::from_slice(&authority).unwrap();
+        assert_eq!(commit["record_kind"], "native_compound_commit", "the compaction did not commit a compound: {commit}");
+        assert_eq!(commit["operation"], "rewrite", "the first compound is not a Rewrite: {commit}");
+        assert_eq!(
+            commit["previous_authority_digest"],
+            xai_chat_state::persistence::native::digest(&legacy),
+            "the first compound is not anchored on the legacy head"
+        );
+        assert_eq!(n15_register(&fixture, "n15w-after-compaction").await, Ok(()), "registration refused");
+        n15_assert_no_defect();
+    });
+}

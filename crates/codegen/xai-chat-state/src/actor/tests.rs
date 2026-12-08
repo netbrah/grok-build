@@ -13689,9 +13689,58 @@ struct KpbDisk {
             >,
         >,
     >,
+    /// Model authority.json the way the jsonl storage keeps it (kp-wedge): an ordinary write
+    /// publishes a legacy head (`NativeGenerationAuthority`), a read of a non-compound
+    /// checkpoint carries that head's digest (jsonl `native_generation_sync`), and a compound
+    /// rewrite CASes `previous_authority_digest` against it and publishes its own commit.
+    legacy_heads: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Digest of the modelled authority.json (`None`: absent or not modelled).
+    authority: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+}
+
+/// Digest of the legacy head the jsonl storage publishes for an ordinary write of `checkpoint`
+/// (jsonl `persist_native_generation_and_ack`: lineage, high water, checkpoint ref, transaction).
+fn kpb_legacy_head_digest(checkpoint: &S3lCheckpoint, transaction: &str) -> String {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let authority = NativeGenerationAuthority {
+        schema_version: checkpoint.record.schema_version,
+        lineage: checkpoint.record.lineage.id.clone(),
+        high_water: checkpoint.record.high_water,
+        checkpoint: NativeBlobRef {
+            kind: "checkpoint".into(),
+            byte_len: checkpoint.bytes.len() as u64,
+            digest: crate::persistence::native::digest(&checkpoint.bytes),
+        },
+        transaction: transaction.into(),
+    };
+    crate::persistence::native::digest(&encode_native(&authority, NATIVE_CONTROL_BYTES).unwrap())
 }
 
 impl KpbDisk {
+    /// `with`, plus a legacy head over `checkpoint` (a non-compound session as the jsonl storage
+    /// holds it).
+    fn with_legacy_head(checkpoint: &S3lCheckpoint) -> Self {
+        let disk = Self::with(checkpoint);
+        disk.legacy_heads.store(true, std::sync::atomic::Ordering::SeqCst);
+        *disk.authority.lock().unwrap() = Some(kpb_legacy_head_digest(checkpoint, "kpb-legacy"));
+        disk
+    }
+    /// The stored checkpoint as a read returns it: a non-compound one carries the legacy head's
+    /// digest, as jsonl `native_generation_sync` sets it.
+    fn read_checkpoint(&self) -> Option<std::sync::Arc<S3lCheckpoint>> {
+        let stored = self.checkpoint.lock().unwrap().clone();
+        if !self.legacy_heads.load(std::sync::atomic::Ordering::SeqCst) {
+            return stored;
+        }
+        stored.map(|checkpoint| {
+            if checkpoint.compound_lineage {
+                return checkpoint;
+            }
+            let mut read = (*checkpoint).clone();
+            read.authority_digest = self.authority.lock().unwrap().clone();
+            std::sync::Arc::new(read)
+        })
+    }
     fn with(checkpoint: &S3lCheckpoint) -> Self {
         let disk = Self::default();
         *disk.checkpoint.lock().unwrap() = Some(std::sync::Arc::new(checkpoint.clone()));
@@ -13709,6 +13758,10 @@ impl KpbDisk {
             crate::persistence::native::strict_history_jsonl(&rewrite.image_bytes).unwrap();
         if let Some(write) = &rewrite.write {
             *self.checkpoint.lock().unwrap() = Some(write.checkpoint.clone());
+            if self.legacy_heads.load(std::sync::atomic::Ordering::SeqCst) {
+                *self.authority.lock().unwrap() =
+                    Some(crate::persistence::native::digest(&write.authority_bytes));
+            }
         }
     }
     /// The held rewrites land after every deadline passed; nobody is told.
@@ -13759,6 +13812,14 @@ impl crate::ChatPersistence for KpbPersistence {
             let _ = tx.send(Err(S3lUnavailable::Persistence));
             return rx;
         }
+        if let Some(write) = &rewrite.write
+            && self.0.legacy_heads.load(SeqCst)
+            && *self.0.authority.lock().unwrap() != write.commit.previous_authority_digest
+        {
+            // jsonl persist_native_rewrite_and_ack: the CAS on the authority memory knows.
+            let _ = tx.send(Err(S3lUnavailable::StaleHistory));
+            return rx;
+        }
         self.0.apply_rewrite(&rewrite);
         let _ = tx.send(Ok(()));
         rx
@@ -13802,7 +13863,7 @@ impl crate::ChatPersistence for KpbPersistence {
         }
         let _ = tx.send(Ok(crate::persistence::native::NativeRead {
             lineage: "mock".into(),
-            checkpoint: self.0.checkpoint.lock().unwrap().clone(),
+            checkpoint: self.0.read_checkpoint(),
         }));
         rx
     }
@@ -13852,6 +13913,10 @@ impl KpbDisk {
                 generation: write.checkpoint.record.generation,
                 digest: crate::persistence::native::digest(&write.checkpoint.bytes),
             };
+            if self.legacy_heads.load(SeqCst) {
+                *self.authority.lock().unwrap() = (!write.checkpoint.compound_lineage)
+                    .then(|| kpb_legacy_head_digest(&write.checkpoint, &write.transaction));
+            }
             *stored = Some(write.checkpoint);
             Ok(ack)
         };
@@ -15632,14 +15697,16 @@ async fn n15_split_unknown_rewrite_outcome_stays_closed_until_a_reopen() {
 /// session whose checkpoint is not a compound lineage rewrites items inside that checkpoint's
 /// boundary. After it commits and the session reopens, a Selected registration must not be
 /// refused by the stale checkpoint (the wedge across a reopen).
+///
+/// kp-wedge (formal's B_anchor, HANDOFF-formal-kpbud-joint.md@7528f15): the disk holds the legacy
+/// head an ordinary commit publishes, as the jsonl storage does.
 #[tokio::test]
-#[ignore = "RED, open design question: a non-compound checkpoint has no authority digest, so it cannot take a Rewrite compound; routing it there defers every compaction"]
 async fn n15_split_non_compound_checkpoint_compaction_registers_after_a_reopen() {
     use std::sync::atomic::Ordering::SeqCst;
     use xai_grok_sampling_types::conversation::native_search_history::NativeProjectionOwner;
     let (base, items, _) = kpb_completed();
     assert!(!base.compound_lineage, "setup: a non-compound checkpoint");
-    let disk = KpbDisk::with(&base);
+    let disk = KpbDisk::with_legacy_head(&base);
     *disk.history.lock().unwrap() = items.clone();
     disk.acked.store(true, SeqCst);
     let mut actor = kpb_session(&items, &disk).await;
@@ -15668,6 +15735,214 @@ async fn n15_split_non_compound_checkpoint_compaction_registers_after_a_reopen()
         "registration after the reopen was refused: {:?}",
         guard.as_ref().err()
     );
+}
+
+// ---- kp-wedge: B_anchor legs (formal, HANDOFF-formal-kpbud-joint.md@7528f15, "The ignored RED
+// test": registration in-process before the reopen, a crash between the commit point and the
+// install, a Selected commit after registration, and a stale or foreign head refused) ----
+
+fn n15w_jsonl(items: &[ConversationItem]) -> Vec<u8> {
+    crate::persistence::native::history_jsonl(items).unwrap()
+}
+
+/// One Selected owner registration over `actor` (Messages config, as the reopen tests use).
+async fn n15w_register(
+    actor: &mut ChatStateActor,
+) -> Result<crate::NativeHistoryOwnerGuard, S3lUnavailable> {
+    use xai_grok_sampling_types::conversation::native_search_history::NativeProjectionOwner;
+    let config = actor.state.sampling_config.clone();
+    let key = actor.state.native.issuer.registration_key();
+    let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    actor
+        .register_native_history_owner(
+            key,
+            "mock".into(),
+            "owner-run".into(),
+            kpb_domain(&config),
+            NativeProjectionOwner::OwningPrimary,
+            active,
+        )
+        .await
+}
+
+/// A non-compound session over a legacy head, in-session, with the Messages config.
+async fn n15w_session() -> (KpbDisk, ChatStateActor, Vec<ConversationItem>, S3lCheckpoint) {
+    let (base, items, _) = kpb_completed();
+    assert!(!base.compound_lineage, "setup: a non-compound checkpoint");
+    assert!(base.record.generation > 0, "setup: a published generation");
+    let disk = KpbDisk::with_legacy_head(&base);
+    *disk.history.lock().unwrap() = items.clone();
+    disk.acked.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut actor = kpb_session(&items, &disk).await;
+    actor.state.sampling_config = kpb_messages_config();
+    (disk, actor, items, base)
+}
+
+/// The first rewrite on a non-compound checkpoint is a compound anchored on the legacy head: the
+/// disk authority becomes a Rewrite commit whose previous authority is the head memory knew.
+fn n15w_assert_anchored_rewrite(disk: &KpbDisk, head: &str, leg: &str) {
+    let stored = disk.stored();
+    assert!(stored.compound_lineage, "{leg}: the rewrite did not commit as a compound");
+    let proof = stored.rewrite_proof.as_ref().expect("a Rewrite commit wrote the checkpoint");
+    assert_eq!(
+        proof.previous_authority_digest.as_deref(),
+        Some(head),
+        "{leg}: the first compound is not anchored on the legacy head"
+    );
+    assert_eq!(
+        disk.authority.lock().unwrap().as_deref(),
+        stored.authority_digest.as_deref(),
+        "{leg}: the disk authority is not the Rewrite commit"
+    );
+}
+
+/// Leg 1: the compaction commits as an anchored compound, and a Selected registration in the same
+/// process (before any reopen) is not refused.
+#[tokio::test]
+async fn n15w_non_compound_compaction_registers_in_process_before_a_reopen() {
+    let (disk, mut actor, _, _) = n15w_session().await;
+    let head = disk.authority.lock().unwrap().clone().unwrap();
+    actor.replace_conversation(n15_compacted(), true);
+    actor.settle_native_rewrite().await;
+    assert_eq!(n15w_jsonl(&disk.history.lock().unwrap()), n15w_jsonl(&n15_compacted()), "setup: committed");
+    assert_eq!(n15w_jsonl(&actor.state.conversation), n15w_jsonl(&n15_compacted()), "setup: installed");
+    n15w_assert_anchored_rewrite(&disk, &head, "in-process");
+    let guard = n15w_register(&mut actor).await;
+    assert!(guard.is_ok(), "in-process registration was refused: {:?}", guard.as_ref().err());
+}
+
+/// Leg 2: the compound reaches its commit point (the authority rename) and the process dies before
+/// memory installs it. The reopen takes the committed history, and registration is not refused.
+#[tokio::test]
+async fn n15w_crash_between_the_commit_point_and_the_install_registers_after_a_reopen() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (disk, mut actor, items, _) = n15w_session().await;
+    let head = disk.authority.lock().unwrap().clone().unwrap();
+    disk.hold_rewrite.store(true, SeqCst);
+    actor.replace_conversation(n15_compacted(), true);
+    actor.settle_native_rewrite().await;
+    assert_eq!(n15w_jsonl(&actor.state.conversation), n15w_jsonl(&items), "memory never took it");
+    disk.land_held_rewrites();
+    disk.hold_rewrite.store(false, SeqCst);
+    drop(actor);
+    n15w_assert_anchored_rewrite(&disk, &head, "crash");
+    let on_disk = disk.history.lock().unwrap().clone();
+    assert_eq!(n15w_jsonl(&on_disk), n15w_jsonl(&n15_compacted()), "setup: the commit landed");
+    let mut reopened = kpb_actor_with(on_disk.clone(), &disk, kpb_messages_config()).await;
+    assert_eq!(reopened.state.native.unavailable, None, "the reopen failed native closed");
+    let guard = n15w_register(&mut reopened).await;
+    assert!(guard.is_ok(), "registration after the crash and reopen was refused: {:?}", guard.as_ref().err());
+}
+
+/// Leg 3: after the reopen and registration, the next Selected commit extends the Rewrite
+/// checkpoint (the chain from the legacy head through the first compound stays valid).
+#[tokio::test]
+async fn n15w_selected_commit_after_registration_extends_the_rewrite() {
+    let (disk, mut actor, _, _) = n15w_session().await;
+    actor.replace_conversation(n15_compacted(), true);
+    actor.settle_native_rewrite().await;
+    let on_disk = disk.history.lock().unwrap().clone();
+    let mut reopened = kpb_actor_with(on_disk, &disk, kpb_messages_config()).await;
+    let guard = n15w_register(&mut reopened).await;
+    assert!(guard.is_ok(), "registration after the reopen was refused: {:?}", guard.as_ref().err());
+    let registered = reopened.state.native.checkpoint.clone().expect("registration read the checkpoint");
+    assert!(registered.compound_lineage, "the registered checkpoint is not the compound");
+    assert_eq!(
+        registered.authority_digest, *disk.authority.lock().unwrap(),
+        "memory's authority is not the disk's Rewrite commit"
+    );
+    let next = registered.successor_generation().expect("a successor of the Rewrite checkpoint");
+    assert_eq!(
+        next.record.previous_checkpoint.as_ref().map(|reference| reference.digest.clone()),
+        Some(crate::persistence::native::digest(&registered.bytes)),
+        "the next commit does not chain to the Rewrite checkpoint"
+    );
+    assert_eq!(next.record.generation, registered.record.generation + 1);
+    assert_eq!(next.extends(&registered), Ok(()), "the next commit does not extend the Rewrite");
+}
+
+/// Leg 4a (B, foreign head): disk holds the same checkpoint under an authority memory never saw.
+/// The first compound is not anchored on it: nothing commits, memory and the chat file keep their
+/// history.
+#[tokio::test]
+async fn n15w_foreign_head_is_refused() {
+    let (disk, mut actor, items, base) = n15w_session().await;
+    let foreign = kpb_legacy_head_digest(&base, "kpb-foreign-writer");
+    *disk.authority.lock().unwrap() = Some(foreign.clone());
+    actor.replace_conversation(n15_compacted(), true);
+    actor.settle_native_rewrite().await;
+    assert_eq!(n15w_jsonl(&disk.history.lock().unwrap()), n15w_jsonl(&items), "the chat file was rewritten over a foreign head");
+    assert_eq!(n15w_jsonl(&actor.state.conversation), n15w_jsonl(&items), "memory took a rewrite over a foreign head");
+    assert_eq!(disk.authority.lock().unwrap().as_deref(), Some(foreign.as_str()), "the foreign head was replaced");
+    assert!(!disk.stored().compound_lineage, "a compound committed over a foreign head");
+}
+
+/// Leg 4b (B, stale head): another writer advanced the legacy head after memory read it. Nothing
+/// commits over the newer head.
+#[tokio::test]
+async fn n15w_stale_head_is_refused() {
+    let (disk, mut actor, items, base) = n15w_session().await;
+    let newer = base.successor_generation().unwrap();
+    let newer_head = kpb_legacy_head_digest(&newer, "kpb-newer-writer");
+    *disk.checkpoint.lock().unwrap() = Some(std::sync::Arc::new(newer));
+    *disk.authority.lock().unwrap() = Some(newer_head.clone());
+    actor.replace_conversation(n15_compacted(), true);
+    actor.settle_native_rewrite().await;
+    assert_eq!(n15w_jsonl(&disk.history.lock().unwrap()), n15w_jsonl(&items), "the chat file was rewritten over a newer head");
+    assert_eq!(n15w_jsonl(&actor.state.conversation), n15w_jsonl(&items), "memory took a rewrite over a newer head");
+    assert_eq!(disk.authority.lock().unwrap().as_deref(), Some(newer_head.as_str()), "the newer head was replaced");
+}
+
+/// Leg 5 (B_anchor step 1, in process): the anchor is the head an ordinary commit in this process
+/// published (here a cancel transition), not only one read at load. The compaction after it
+/// commits anchored on that head and registers after a reopen.
+#[tokio::test]
+async fn n15w_anchor_follows_an_in_process_ordinary_commit() {
+    let (base, items, _) = kpb_live();
+    let disk = KpbDisk::with_legacy_head(&base);
+    *disk.history.lock().unwrap() = items.clone();
+    disk.acked.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut actor = kpb_session(&items, &disk).await;
+    actor.state.sampling_config = kpb_messages_config();
+    kpb_selected(&mut actor);
+    actor.push_user_message(ConversationItem::user("n15w next prompt"));
+    actor.settle_native_cancel_ack().await;
+    actor.settle_native_rewrite().await;
+    assert!(disk.log().contains(&"k"), "setup: an ordinary commit ran in process, log={:?}", disk.log());
+    assert_eq!(actor.state.native.unavailable, None, "setup");
+    let head = disk.authority.lock().unwrap().clone().unwrap();
+    assert_ne!(head, kpb_legacy_head_digest(&base, "kpb-legacy"), "setup: the head moved in process");
+    let mut compacted = n15_compacted();
+    compacted.push(ConversationItem::user("n15w next prompt"));
+    actor.replace_conversation(compacted.clone(), true);
+    actor.settle_native_rewrite().await;
+    assert_eq!(n15w_jsonl(&disk.history.lock().unwrap()), n15w_jsonl(&compacted), "the compaction did not commit");
+    n15w_assert_anchored_rewrite(&disk, &head, "in-process head");
+    let on_disk = disk.history.lock().unwrap().clone();
+    let mut reopened = kpb_actor_with(on_disk, &disk, kpb_messages_config()).await;
+    let guard = n15w_register(&mut reopened).await;
+    assert!(guard.is_ok(), "registration after the reopen was refused: {:?}", guard.as_ref().err());
+}
+
+/// N1 (formal, mutations.rs:1191): repair_history rewrites through the guarded settle, as an
+/// anchored compound on a non-compound checkpoint, never the fire-and-forget replace.
+#[tokio::test]
+async fn n15w_repair_history_goes_through_the_guarded_settle() {
+    let (disk, mut actor, _, _) = n15w_session().await;
+    let head = disk.authority.lock().unwrap().clone().unwrap();
+    actor
+        .state
+        .conversation
+        .push(ConversationItem::tool_result("n15w-orphan", "no call answers this"));
+    disk.log.lock().unwrap().clear();
+    let report = actor.repair_history(false);
+    assert!(report.changed(), "setup: the repair changed the history");
+    actor.settle_native_rewrite().await;
+    let log = disk.log();
+    assert!(!log.contains(&"h"), "repair_history took the unguarded replace, log={log:?}");
+    assert!(log.contains(&"rw"), "repair_history did not go through the settle, log={log:?}");
+    n15w_assert_anchored_rewrite(&disk, &head, "repair_history");
+    assert_eq!(n15w_jsonl(&actor.state.conversation), n15w_jsonl(&disk.history.lock().unwrap()));
 }
 
 /// Plain path (no pending projection, no compound lineage): a compaction whose replace is lost
