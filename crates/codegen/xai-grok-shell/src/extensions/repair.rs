@@ -123,6 +123,15 @@ async fn repair_on_disk(grok_root: &std::path::Path, session_id: &str, dry_run: 
     let report = xai_chat_state::compaction_utils::repair_history(&mut chat_history);
 
     if report.changed() && !dry_run {
+        // A plain rewrite under native authority leaves the native files describing the old
+        // history (formal's N1), so it is refused, not retried another way.
+        storage
+            .refuse_plain_rewrite_under_native_authority(&info)
+            .map_err(|e| {
+                acp::Error::internal_error().data(format!(
+                    "repair refused: the session has native history authority ({e})"
+                ))
+            })?;
         storage
             .replace_chat_history(&info, &chat_history)
             .await
