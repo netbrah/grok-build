@@ -3110,17 +3110,29 @@ impl SessionActor {
             if self.tool_context.task_output_token_budget.is_none() && !turn_parked.is_parked() {
                 self.refresh_token_if_expired().await;
             }
+            let mut compaction_ran = false;
             if self.tool_context.task_output_token_budget.is_none()
                 && !turn_parked.is_parked()
                 && !salvage.awaiting_continuation()
                 && let Some(trigger_info) = self.check_auto_compact_needed().await
-                && let Err(e) = self.run_compact_only(trigger_info, false).await
             {
-                tracing::error!(error = %e, "Pre-sampling auto-compaction failed");
-                if Self::is_auth_compact_error(&e) {
-                    return Err(self.surface_compact_auth_failure(e).await);
+                compaction_ran = true;
+                if let Err(e) = self.run_compact_only(trigger_info, false).await {
+                    tracing::error!(error = %e, "Pre-sampling auto-compaction failed");
+                    if Self::is_auth_compact_error(&e) {
+                        return Err(self.surface_compact_auth_failure(e).await);
+                    }
                 }
             }
+            // kp-bud (c): the budget gate before every sample. The tool-loop preflight and every
+            // re-sample `continue` back here, so no sample skips it.
+            self.budget_gate_before_sample(
+                !compaction_ran
+                    && self.tool_context.task_output_token_budget.is_none()
+                    && !turn_parked.is_parked()
+                    && !salvage.awaiting_continuation(),
+            )
+            .await?;
             let due_reminder = {
                 let mut state = self.long_reasoning_turn_state.lock();
                 if salvage.awaiting_continuation() {
@@ -3286,6 +3298,9 @@ impl SessionActor {
                     let _ = self.chat_state_handle.get_sampling_config().await;
                 }
             }
+            // kp-bud (c): registration can reconcile a pending projection and grow memory; check
+            // the budget again on the history this request is built from (refuse-only).
+            self.budget_gate_before_sample(false).await?;
             let build_req_start = std::time::Instant::now();
             let build_request_span =
                 xai_grok_telemetry::region::Region::from_span(tracing::info_span!(
