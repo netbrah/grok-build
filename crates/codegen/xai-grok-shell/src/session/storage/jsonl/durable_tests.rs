@@ -3946,3 +3946,224 @@ async fn native_reopen_checks_its_deadline_before_each_directory_barrier() {
 async fn native_reopen_flags_nothing_when_its_last_barrier_ends_after_the_deadline() {
     tokio::task::LocalSet::new().run_until(native_open_stops_after_stall_at("dependency_directory_sync", 1)).await;
 }
+
+// kp-ih: every storage-originated Indeterminate says where it came from.
+
+/// Every event seen on a thread that carries the dispatcher, as its fields.
+#[derive(Clone, Default)]
+struct KpihStorageLog(
+    std::sync::Arc<std::sync::Mutex<Vec<std::collections::BTreeMap<String, String>>>>,
+);
+
+impl KpihStorageLog {
+    /// The warnings that name the store as their source.
+    fn from_storage(&self) -> Vec<std::collections::BTreeMap<String, String>> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|fields| {
+                fields
+                    .get("source")
+                    .is_some_and(|source| source == "storage")
+            })
+            .cloned()
+            .collect()
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for KpihStorageLog {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _context: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        struct Fields(std::collections::BTreeMap<String, String>);
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.insert(field.name().into(), format!("{value:?}"));
+            }
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                self.0.insert(field.name().into(), value.into());
+            }
+        }
+        let mut fields = Fields(Default::default());
+        fields
+            .0
+            .insert("level".into(), event.metadata().level().to_string());
+        event.record(&mut fields);
+        self.0.lock().unwrap().push(fields.0);
+    }
+}
+
+thread_local! {
+    static KPIH_DISPATCH_GUARD: std::cell::RefCell<Option<tracing::dispatcher::DefaultGuard>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A current-thread runtime whose own thread and every blocking-pool thread log into `log`,
+/// since the storage operations run in `spawn_blocking`.
+fn kpih_logging_runtime(
+    log: &KpihStorageLog,
+) -> (tokio::runtime::Runtime, tracing::dispatcher::DefaultGuard) {
+    use tracing_subscriber::prelude::*;
+    let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(log.clone()));
+    let thread_dispatch = dispatch.clone();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .on_thread_start(move || {
+            let guard = tracing::dispatcher::set_default(&thread_dispatch);
+            KPIH_DISPATCH_GUARD.with(|slot| *slot.borrow_mut() = Some(guard));
+        })
+        .build()
+        .unwrap();
+    (runtime, tracing::dispatcher::set_default(&dispatch))
+}
+
+/// A failed or timed-out step of a projection write maps to the same refusal as before and
+/// logs where it came from: `source="storage"`, the kind and, for I/O, the operation and the
+/// OS error kind. A plain non-timeout error from `native_io_error` stays `Persistence` and
+/// logs nothing here.
+#[test]
+fn kpih_storage_io_failures_log_source_storage() {
+    use crate::session::acp_session::native_history_policy_tests::native_projection_disk_fixture;
+    use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+    let log = KpihStorageLog::default();
+    let (runtime, _guard) = kpih_logging_runtime(&log);
+    runtime.block_on(tokio::task::LocalSet::new().run_until(async {
+        let fixture = native_projection_disk_fixture().await;
+        // (phase, error kind, expected result, expected warning as (kind, op, io_kind))
+        let legs: [(
+            &str,
+            io::ErrorKind,
+            NativeUnavailable,
+            Option<(&str, &str, &str)>,
+        ); 4] = [
+            (
+                "head_parent_sync",
+                io::ErrorKind::Other,
+                NativeUnavailable::Indeterminate,
+                Some(("io_error", "projection_head_parent_sync", "Other")),
+            ),
+            (
+                "acknowledgement",
+                io::ErrorKind::PermissionDenied,
+                NativeUnavailable::Indeterminate,
+                Some((
+                    "io_error",
+                    "projection_acknowledgement_phase",
+                    "PermissionDenied",
+                )),
+            ),
+            (
+                "authority_rename",
+                io::ErrorKind::TimedOut,
+                NativeUnavailable::Indeterminate,
+                Some(("io_timed_out", "", "")),
+            ),
+            (
+                "authority_rename",
+                io::ErrorKind::Other,
+                NativeUnavailable::Persistence,
+                None,
+            ),
+        ];
+        for (phase, kind, expected, warning) in legs {
+            let directory = tempfile::tempdir().unwrap();
+            native_crash_copy_tree(fixture.directory.path(), directory.path());
+            log.0.lock().unwrap().clear();
+            let adapter =
+                JsonlStorageAdapter::with_explicit_session_dir(directory.path().to_path_buf())
+                    .with_native_projection_probe(move |actual| {
+                        if actual == phase {
+                            return Err(io::Error::new(kind, "kpih injected"));
+                        }
+                        Ok(())
+                    });
+            let result = adapter
+                .persist_native_projection_and_ack(&fixture.info, fixture.write.clone())
+                .await;
+            assert_eq!(result.err(), Some(expected), "{phase} {kind:?}");
+            let seen = log.from_storage();
+            match warning {
+                None => assert!(seen.is_empty(), "{phase} {kind:?}: {seen:?}"),
+                Some((warn_kind, op, io_kind)) => {
+                    assert_eq!(seen.len(), 1, "{phase} {kind:?}: {seen:?}");
+                    assert_eq!(seen[0]["level"], "WARN");
+                    assert_eq!(seen[0]["kind"], warn_kind, "{seen:?}");
+                    if !op.is_empty() {
+                        assert_eq!(seen[0]["op"], op, "{seen:?}");
+                        assert_eq!(seen[0]["io_kind"], io_kind, "{seen:?}");
+                    }
+                }
+            }
+        }
+    }));
+}
+
+/// A storage task that panics is a join error: Indeterminate, with a warning that says so.
+#[test]
+fn kpih_storage_join_error_logs_source_storage() {
+    use crate::session::acp_session::native_history_policy_tests::native_projection_disk_fixture;
+    use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+    let log = KpihStorageLog::default();
+    let (runtime, _guard) = kpih_logging_runtime(&log);
+    runtime.block_on(tokio::task::LocalSet::new().run_until(async {
+        let fixture = native_projection_disk_fixture().await;
+        let directory = tempfile::tempdir().unwrap();
+        native_crash_copy_tree(fixture.directory.path(), directory.path());
+        log.0.lock().unwrap().clear();
+        let adapter =
+            JsonlStorageAdapter::with_explicit_session_dir(directory.path().to_path_buf())
+                .with_native_projection_probe(|actual| {
+                    if actual == "head_parent_sync" {
+                        panic!("kpih injected storage task panic");
+                    }
+                    Ok(())
+                });
+        let result = adapter
+            .persist_native_projection_and_ack(&fixture.info, fixture.write.clone())
+            .await;
+        assert_eq!(result.err(), Some(NativeUnavailable::Indeterminate));
+        let seen = log.from_storage();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(seen[0]["level"], "WARN");
+        assert_eq!(seen[0]["kind"], "join_error");
+        assert_eq!(seen[0]["op"], "persist_native_projection");
+        assert_eq!(seen[0]["panicked"], "true");
+        assert_eq!(seen[0]["cancelled"], "false");
+    }));
+}
+
+/// A selected history whose ordinary mirror diverged from the committed projection fails
+/// closed as Indeterminate and says `kind="divergent_mirror"`.
+#[test]
+fn kpih_storage_divergent_mirror_logs_source_storage() {
+    use crate::session::acp_session::native_history_policy_tests::native_projection_disk_fixture;
+    use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+    let log = KpihStorageLog::default();
+    let (runtime, _guard) = kpih_logging_runtime(&log);
+    runtime.block_on(tokio::task::LocalSet::new().run_until(async {
+        let fixture = native_projection_disk_fixture().await;
+        let directory = tempfile::tempdir().unwrap();
+        native_crash_copy_tree(fixture.directory.path(), directory.path());
+        let adapter =
+            JsonlStorageAdapter::with_explicit_session_dir(directory.path().to_path_buf());
+        adapter
+            .persist_native_projection_and_ack(&fixture.info, fixture.write.clone())
+            .await
+            .unwrap();
+        let native = directory.path().join("native_history");
+        let chat = directory.path().join("chat_history.jsonl");
+        std::fs::write(&chat, b"{\"diverged\":true}\n").unwrap();
+        let _ = std::fs::remove_file(native.join("materialized.json"));
+        log.0.lock().unwrap().clear();
+        let result = adapter.s3_recover_selected(&native, &chat);
+        assert_eq!(result.err(), Some(NativeUnavailable::Indeterminate));
+        let seen = log.from_storage();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(seen[0]["level"], "WARN");
+        assert_eq!(seen[0]["kind"], "divergent_mirror");
+        assert_eq!(seen[0]["classification"], "operator_repair_required");
+    }));
+}
