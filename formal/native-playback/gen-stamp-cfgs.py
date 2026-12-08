@@ -35,6 +35,10 @@ row("BS_m_persist_fd_coarse_closed_forget__SAFE", "fd", "coarse", "closed", "for
 row("BS_m_persist_fd_fine_closed_keep__SAFE", "fd", "fine", "closed", "keep", "m_persist", SAFE)
 row("BS_m_persist_fd_fine_between__SAFE", "fd", "fine", "between", "keep", "m_persist", SAFE)
 row("BS_m_persist_fd_coarse_noext__SAFE", "fd", "coarse", "between", "keep", "m_persist", NOEXT, MaxExt=0)
+# (4b) integrity alone (NoAckNonDurable is listed first in SAFE and fires first on a same-stamp rewrite)
+for st, gr in [("off", "coarse"), ("off", "fine"), ("path", "coarse"), ("fd", "coarse"), ("fd", "fine"), ("nonunix", "fine")]:
+    row(f"BS_{st}_{gr}_between__NoAckForeign", st, gr, "between", "keep", "none", "TypeOK NoAckForeign")
+row("BS_fd_coarse_closed_forget__NoAckForeign", "fd", "coarse", "closed", "forget", "none", "TypeOK NoAckForeign")
 # (5) witnesses
 row("BS_fd_fine_between__W_NoSkip", "fd", "fine", "between", "keep", "none", "W_NoSkip")
 row("BS_fd_fine_noext__W_NoCrashAfterSkipAck", "fd", "fine", "between", "keep", "none", "W_NoCrashAfterSkipAck", MaxExt=0)
