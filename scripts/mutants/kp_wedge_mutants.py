@@ -159,6 +159,16 @@ MUTANTS = [
          old="&& checkpoint.matches_history(&self.state.conversation).is_ok())",
          new="&& true)",
          pkg="xai-grok-shell", tests=["native_history_policy_tests::c1_accepted_5_5_retained_allows_compaction"]),
+    dict(id="M27", rule="item 2: a plain rewrite memory routed without a checkpoint refuses under a legacy head",
+         file=f"{SH}/session/storage/jsonl/mod.rs",
+         old="                                || !rewrite.over_known_checkpoint\n",
+         new="",
+         pkg="xai-grok-shell", tests=["n15w_bootstrap_timeout_plain_replace_refuses_a_legacy_head"]),
+    dict(id="M28", rule="item 2: the actor marks its stale-checkpoint plain rewrite as over a known checkpoint",
+         file=f"{CS}/actor/mutations.rs",
+         old="if write.is_none() && self.state.native.checkpoint.is_some() {",
+         new="if false {",
+         pkg="xai-grok-shell", tests=["native_history_policy_tests::c1_accepted_5_5_retained_allows_compaction"]),
 ]
 
 
