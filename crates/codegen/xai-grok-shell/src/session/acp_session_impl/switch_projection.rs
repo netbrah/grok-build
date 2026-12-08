@@ -564,6 +564,72 @@ pub(crate) fn demote_selected_for_client_discovery(
     }
 }
 
+/// The post-strip vote on a declared tool surface, before the history demote
+/// (n9, harness-lead ruling commitcomment-213908647). Every production site that
+/// derives the native mode goes through [`vote_native_history`] and then
+/// [`NativeModeVote::settle`], so the Messages bridge strip (ruling 1) and the
+/// client-kind discovery demote (ruling 4) cannot drift between the primary
+/// turn, `current_row_native_history`, the side call, compaction, and the idle
+/// model switch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use = "a Selected vote must be settled against the history"]
+pub(crate) struct NativeModeVote {
+    requirement: NativeHistoryRequirement,
+    needs_history: bool,
+}
+
+impl NativeModeVote {
+    /// True when the vote is Selected and not forced by the projection harness,
+    /// so the history must be read for the demote. Callers that fetch the
+    /// history with an await skip that await when this is false.
+    pub(crate) fn needs_history(self) -> bool {
+        self.needs_history
+    }
+
+    /// The stored mode. A forced or non-Selected vote ignores `history`; an
+    /// unforced Selected vote demotes on client-kind discovery.
+    pub(crate) fn settle(self, history: &[ConversationItem]) -> NativeHistoryRequirement {
+        if self.needs_history {
+            demote_selected_for_client_discovery(self.requirement, history)
+        } else {
+            self.requirement
+        }
+    }
+}
+
+/// Vote the native mode over the post-strip surface of `declared`. A
+/// `HISTORY_S3_TEST_REQUIREMENT` force is returned as forced and is never
+/// demoted, as on the primary turn.
+pub(crate) fn vote_native_history<T>(
+    backend: &xai_grok_sampling_types::ApiBackend,
+    supports_search_tool: bool,
+    declared: &[T],
+    name_of: impl Fn(&T) -> &str,
+) -> NativeModeVote
+where
+    T: xai_grok_sampling_types::DeclaredToolSurface + Clone,
+{
+    let strip = messages_bridge_strip_names(backend, supports_search_tool);
+    let has_searchable_tools = if strip.is_empty() {
+        xai_grok_sampling_types::SearchAdmission::for_row(supports_search_tool, declared)
+            .has_searchable_tools
+    } else {
+        let surface: Vec<T> = declared
+            .iter()
+            .filter(|tool| !strip.contains(&name_of(tool)))
+            .cloned()
+            .collect();
+        xai_grok_sampling_types::SearchAdmission::for_row(supports_search_tool, &surface)
+            .has_searchable_tools
+    };
+    let requirement =
+        select_native_history(backend.clone(), supports_search_tool, has_searchable_tools);
+    NativeModeVote {
+        requirement,
+        needs_history: requirement == NativeHistoryRequirement::Selected && !history_s3_forced(),
+    }
+}
+
 /// Read the sole production mode. Crate-internal on purpose: tests drive the
 /// Selected arm through the same private path rather than a post-build callback.
 #[cfg(test)]
@@ -793,33 +859,31 @@ impl SessionActor {
         // stays Inactive. The primary turn does not use this path: it stores
         // the bit from the tools it is about to send and reuses that stored
         // value across a StaleHistory retry.
-        let mut declared_tools = if config.supports_search_tool {
+        let declared_tools = if config.supports_search_tool {
             let tool_bridge = self.agent.borrow().tool_bridge().clone();
             tool_bridge.tool_definitions().await
         } else {
             Vec::new()
         };
-        // Same post-strip surface as the primary turn, then the demote input,
-        // so this derivation agrees with the stored mode (apex-harness ruling 4).
-        let strip = messages_bridge_strip_names(&config.api_backend, config.supports_search_tool);
-        if !strip.is_empty() {
-            declared_tools.retain(|tool| !strip.contains(&tool.function.name.as_str()));
-        }
-        let has_searchable_tools = xai_grok_sampling_types::SearchAdmission::for_row(
+        // Same post-strip surface and demote as the primary turn (n9).
+        let vote = vote_native_history(
+            &config.api_backend,
             config.supports_search_tool,
             &declared_tools,
-        )
-        .has_searchable_tools;
-        let requirement = select_native_history(
-            config.api_backend,
-            config.supports_search_tool,
-            has_searchable_tools,
+            |tool| tool.function.name.as_str(),
         );
-        if requirement != NativeHistoryRequirement::Selected || history_s3_forced() {
-            return requirement;
+        self.settle_native_mode(vote).await
+    }
+
+    /// Settle a vote against the actor's history. The history is read only when
+    /// the vote needs it, so a non-Selected or forced vote adds no await.
+    pub(super) async fn settle_native_mode(&self, vote: NativeModeVote) -> NativeHistoryRequirement {
+        if vote.needs_history() {
+            let items = self.chat_state_handle.get_conversation().await;
+            vote.settle(&items)
+        } else {
+            vote.settle(&[])
         }
-        let items = self.chat_state_handle.get_conversation().await;
-        demote_selected_for_client_discovery(requirement, &items)
     }
 }
 

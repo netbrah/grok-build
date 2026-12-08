@@ -491,21 +491,24 @@ impl BridgeDeclarationProjection {
 }
 
 impl SessionActor {
+    /// Test entry for site 3 over a request that carries its own history in
+    /// `items`. Production callers derive the stored mode against the actor's
+    /// history and call [`Self::project_bound_bridge_declarations_stored`]
+    /// (n9): compaction builds a request with no items.
+    #[cfg(test)]
     pub(super) fn project_bound_bridge_declarations(
         &self,
         request: &mut ConversationRequest,
         binding: &xai_chat_state::RequestTransportBinding,
         projection: &BridgeDeclarationProjection,
     ) -> Result<(), crate::sampling::error::SamplingError> {
-        let stored = super::switch_projection::select_native_history(
-            binding.config.api_backend.clone(),
+        let stored = super::switch_projection::vote_native_history(
+            &binding.config.api_backend,
             binding.config.supports_search_tool,
-            xai_grok_sampling_types::SearchAdmission::for_row(
-                binding.config.supports_search_tool,
-                &request.tools,
-            )
-            .has_searchable_tools,
-        );
+            &request.tools,
+            |spec| spec.name.as_str(),
+        )
+        .settle(&request.items);
         self.project_bound_bridge_declarations_stored(request, binding, projection, stored)
     }
 
@@ -567,10 +570,6 @@ impl SessionActor {
                 if !super::switch_projection::history_s3_forced() {
                     super::switch_projection::log_native_history_defect(
                         "native history defect: Selected turn reached project_absent_bridge_group",
-                    );
-                    debug_assert!(
-                        false,
-                        "Selected turn reached project_absent_bridge_group"
                     );
                     return Err(crate::sampling::error::SamplingError::InvalidConfiguration(
                         "native history defect: Selected turn reached project_absent_bridge_group",
