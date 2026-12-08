@@ -885,20 +885,17 @@ fn n15_c37_trace_rewrite_prune_on_push_is_deferred_and_keeps_the_prompt() {
     });
 }
 
-/// Flush gate: memory was rewritten (compaction write lost) and the prompt's append then failed
-/// before reaching the chat file. Re-deriving memory from the chat file would drop the prompt, so
-/// reconcile refuses while a prior append failure is outstanding and memory keeps the prompt.
-/// Kills M-no-flush (read the chat file without the flush that reports prior append failures).
+/// Flush gate: landed late, then the prompt's append failed before reaching the chat file.
+/// Reading the chat file as is would miss the prompt, so reconcile refuses while a prior append
+/// failure is outstanding and memory keeps the prompt. Kills M-no-flush (read the chat file
+/// without the flush that reports prior append failures). (Under split the compaction this setup
+/// used to run first was deferred, a no-op; since the deferral-gap fix it reconciles and commits,
+/// so it is no longer part of the setup.)
 #[test]
 fn n15_rewrite_flush_gate_failed_append_keeps_the_prompt() {
     n15_local(async {
         let (fixture, _) = n15_refused_fixture().await;
         n15_land_late(&fixture).await;
-        fixture
-            .session
-            .drop_chat_replace
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        n15_compact(&fixture, vec![ConversationItem::user("n15 compacted summary")]).await;
         let chat = n15_chat_file(&fixture);
         let mode = |bits| {
             use std::os::unix::fs::PermissionsExt;
