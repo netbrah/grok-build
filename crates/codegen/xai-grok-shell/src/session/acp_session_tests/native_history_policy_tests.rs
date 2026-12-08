@@ -7303,6 +7303,10 @@ struct U5aPrimarySession {
     native_notifications: Arc<std::sync::Mutex<Vec<Value>>>,
     /// Swallow whole-history rewrites before they reach disk (a rewrite whose write was lost).
     drop_chat_replace: Arc<std::sync::atomic::AtomicBool>,
+    /// Hold the next native reconcile read past the actor's 5 s wait (a slow disk, once).
+    stall_next_reconcile_read: Arc<std::sync::atomic::AtomicBool>,
+    /// Fail every prefix rewrite (compaction, prune, repair) before it reaches disk.
+    fail_native_rewrites: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Drop for U5aPrimarySession {
@@ -7366,6 +7370,10 @@ impl U5aPrimarySession {
         let capture_source = capture_checkpoint.clone();
         let drop_chat_replace = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let drop_replace = drop_chat_replace.clone();
+        let stall_next_reconcile_read = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stall_read = stall_next_reconcile_read.clone();
+        let fail_native_rewrites = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_rewrites = fail_native_rewrites.clone();
         let real = persistence.tx.clone();
         let resolution_ack_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let ack_count = resolution_ack_count.clone();
@@ -7428,6 +7436,17 @@ impl U5aPrimarySession {
                     }
                     PersistenceMsg::ReplaceChatHistory(_)
                         if drop_replace.load(std::sync::atomic::Ordering::SeqCst) => {}
+                    PersistenceMsg::PersistNativeRewriteAndAck { respond_to, .. }
+                        if fail_rewrites.load(std::sync::atomic::Ordering::SeqCst) =>
+                    {
+                        let _ = respond_to.send(Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence));
+                    }
+                    message @ PersistenceMsg::ReadNativeReconcile { .. }
+                        if stall_read.swap(false, std::sync::atomic::Ordering::SeqCst) =>
+                    {
+                        tokio::time::sleep(std::time::Duration::from_secs(6)).await;
+                        real.send(message).unwrap();
+                    }
                     message => {
                         real.send(message).unwrap();
                     }
@@ -7574,6 +7593,8 @@ impl U5aPrimarySession {
             lose_projection_reply,
             native_notifications,
             drop_chat_replace,
+            stall_next_reconcile_read,
+            fail_native_rewrites,
         }
     }
 }

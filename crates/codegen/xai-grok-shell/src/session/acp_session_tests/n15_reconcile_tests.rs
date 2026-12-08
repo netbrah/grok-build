@@ -1186,3 +1186,213 @@ fn n15_split_stale_pending_compaction_reconciles_without_a_selected_registration
         n15_assert_no_defect();
     });
 }
+
+// kp-bud: the compaction budget (formal BudgetSample, design (iii)): reconcile before every
+// compaction, an acked compaction, a budget gate before every sample, and a visible refuse.
+
+const KP_BUD_PROMPT: &str = "kp-bud prompt over the window";
+const KP_BUD_FILLER: &str = "kp-bud filler ";
+
+/// The n15 refused fixture with a system message first (compaction needs one), landed late,
+/// plus an assistant filler that only a compaction removes.
+async fn kp_bud_fixture() -> NativeProjectionDiskFixture {
+    let fixture = native_projection_disk_fixture_with_prefix(vec![ConversationItem::system(
+        "kp-bud system",
+    )])
+    .await;
+    assert!(n15_pending(&fixture).await, "setup: the refused projection is pending");
+    n15_land_late(&fixture).await;
+    fixture
+        .session
+        .actor
+        .chat_state_handle
+        .push_assistant_response(ConversationItem::assistant(KP_BUD_FILLER.repeat(2000)));
+    fixture.fifo_flush().await;
+    fixture
+}
+
+/// Set the context window one token under the current estimate. Returns the window.
+async fn kp_bud_window_under_estimate(fixture: &NativeProjectionDiskFixture) -> u64 {
+    let actor = &fixture.session.actor;
+    let estimated = actor.chat_state_handle.get_estimated_total_tokens().await;
+    let window = estimated - 1;
+    let mut config = actor.chat_state_handle.get_sampling_config().await.unwrap();
+    config.context_window = std::num::NonZeroU64::new(window).unwrap();
+    actor.chat_state_handle.update_sampling_config(config);
+    let _ = actor.chat_state_handle.get_sampling_config().await;
+    eprintln!(
+        "KP_BUD_SETUP estimated={estimated} window={window} suppressed={}",
+        actor.compaction.is_suppressed()
+    );
+    window
+}
+
+struct KpBudTurn {
+    outcome: Result<super::types::TurnOutcome, acp::Error>,
+    /// Request bodies the turn sent, in order.
+    requests: Vec<Value>,
+    window: u64,
+    tokens_after: u64,
+}
+
+impl KpBudTurn {
+    /// Requests that sample the turn (their last message is the prompt); the rest summarize.
+    fn samples(&self) -> Vec<&Value> {
+        self.requests.iter().filter(|body| kp_bud_is_sample(body)).collect()
+    }
+    fn summaries(&self) -> usize {
+        self.requests.len() - self.samples().len()
+    }
+    /// Samples that still carry the filler. The window is under the pre-turn estimate, so
+    /// any such sample went out over the window.
+    fn over_window_samples(&self) -> usize {
+        self.samples()
+            .iter()
+            .filter(|body| body.to_string().contains(KP_BUD_FILLER))
+            .count()
+    }
+}
+
+fn kp_bud_is_sample(body: &Value) -> bool {
+    body["messages"]
+        .as_array()
+        .and_then(|messages| messages.last())
+        .is_some_and(|last| last.to_string().contains(KP_BUD_PROMPT))
+}
+
+/// Push the prompt, put the window under the estimate, and run one turn; replies are queued
+/// for a summary and the sample.
+async fn kp_bud_turn(fixture: &NativeProjectionDiskFixture) -> KpBudTurn {
+    let actor = &fixture.session.actor;
+    for reply in ["kp-bud compacted summary", "kp-bud turn finished", "kp-bud spare"] {
+        fixture.server.enqueue_response(
+            "/v1/messages",
+            super::length_salvage_tests::messages_stop_sse(reply),
+        );
+    }
+    let seen = fixture.server.request_bodies().len();
+    actor
+        .chat_state_handle
+        .push_user_message_and_ack(ConversationItem::user(KP_BUD_PROMPT))
+        .await;
+    let window = kp_bud_window_under_estimate(fixture).await;
+    let outcome = actor
+        .process_conversation_turn_with_recovery(
+            "kp-bud-over-window",
+            None,
+            None,
+            None,
+            &mut length_salvage::LengthSalvage::new(None),
+            &mut Default::default(),
+        )
+        .await;
+    let requests = fixture.server.request_bodies()[seen..].to_vec();
+    let tokens_after = actor.chat_state_handle.get_estimated_total_tokens().await;
+    let turn = KpBudTurn {
+        outcome,
+        requests,
+        window,
+        tokens_after,
+    };
+    eprintln!(
+        "KP_BUD requests={} samples={} summaries={} over_window={} window={} tokens_after={} code={:?} message={:?}",
+        turn.requests.len(),
+        turn.samples().len(),
+        turn.summaries(),
+        turn.over_window_samples(),
+        turn.window,
+        turn.tokens_after,
+        n15_error_field(&turn.outcome, "code"),
+        n15_error_field(&turn.outcome, "message"),
+    );
+    turn
+}
+
+/// The RED of kp-bud, and (a): a landed projection is pending, the disk is slow once (the next
+/// reconcile read outlives the actor's 5 s wait), and the history is over the window when the
+/// turn starts. The compaction must still land and the turn sample the compacted history;
+/// nothing over the window goes out, and the turn is not refused.
+#[test]
+fn kp_bud_pending_projection_deferred_compaction_does_not_sample_over_the_window() {
+    n15_local(async {
+        let fixture = kp_bud_fixture().await;
+        fixture
+            .session
+            .stall_next_reconcile_read
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let turn = kp_bud_turn(&fixture).await;
+        assert_eq!(turn.over_window_samples(), 0, "the turn sampled the history over the window");
+        assert!(turn.summaries() > 0, "setup: the turn compacted");
+        assert!(
+            turn.outcome.is_ok(),
+            "the turn was refused although the compaction could land: {:?}",
+            n15_error_field(&turn.outcome, "message")
+        );
+        assert!(!n15_pending(&fixture).await, "the projection is still pending");
+    });
+}
+
+/// kp-bud (b): a compaction whose rewrite is not acknowledged is a failed compaction, and memory
+/// keeps its history.
+#[test]
+fn kp_bud_unacknowledged_compaction_is_reported_failed() {
+    n15_local(async {
+        let fixture = kp_bud_fixture().await;
+        let actor = &fixture.session.actor;
+        let window = kp_bud_window_under_estimate(&fixture).await;
+        fixture
+            .session
+            .fail_native_rewrites
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        fixture.server.enqueue_response(
+            "/v1/messages",
+            super::length_salvage_tests::messages_stop_sse("kp-bud compacted summary"),
+        );
+        let seen = fixture.server.request_bodies().len();
+        let result = actor
+            .run_compact_only(
+                super::compaction::AutoCompactTriggerInfo {
+                    tokens_used: window + 1,
+                    context_window: window,
+                    percentage: 100,
+                    reason_override: None,
+                },
+                false,
+            )
+            .await;
+        eprintln!(
+            "KP_BUD_COMPACT result={result:?} requests={}",
+            fixture.server.request_bodies().len() - seen
+        );
+        assert!(
+            fixture.server.request_bodies().len() > seen,
+            "setup: the compaction summarized"
+        );
+        let memory = n15_memory(&fixture).await;
+        assert!(
+            serde_json::to_string(&memory).unwrap().contains(KP_BUD_FILLER),
+            "setup: memory kept its history"
+        );
+        assert!(result.is_err(), "a compaction that did not commit reported success");
+    });
+}
+
+/// kp-bud (c), (d): the compaction's rewrite fails and the history stays over the window. The
+/// sample is refused with a visible error; nothing over the window is sent.
+#[test]
+fn kp_bud_failed_compaction_refuses_the_over_window_sample_visibly() {
+    n15_local(async {
+        let fixture = kp_bud_fixture().await;
+        fixture
+            .session
+            .fail_native_rewrites
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let turn = kp_bud_turn(&fixture).await;
+        assert_eq!(turn.over_window_samples(), 0, "the turn sampled the history over the window");
+        assert!(turn.outcome.is_err(), "the over-window sample was not refused");
+        assert!(
+            !n15_error_field(&turn.outcome, "message").is_empty(),
+            "the refusal is not visible"
+        );
+    });
+}
