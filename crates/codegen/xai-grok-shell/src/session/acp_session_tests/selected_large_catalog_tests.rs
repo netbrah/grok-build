@@ -613,7 +613,8 @@ fn selected_pending_redrive() -> PendingRedrive {
     observed
 }
 
-/// Documents current behavior; it is not a ruling on intent. A Selected continuation whose
+/// The refusal-then-commit is intended (formal's ruling: a late-landing witness, applied once, not
+/// a double apply). A Selected continuation whose
 /// projection write outlives both acknowledgement waits is refused `Indeterminate`, yet the
 /// refused turn's projection (its client result included) still commits: the actor's second
 /// attempt stays queued in the persistence actor and lands once the held first attempt fails,
@@ -633,8 +634,9 @@ fn selected_projection_refused_indeterminate_still_commits() {
             .any(|published| published.1),
         "the refused turn's projection was published before the next prompt: {observed:?}"
     );
-    // Current behavior of the next prompt, pinned here and not ruled on: it is refused
-    // StaleHistory, and its prompt reaches the chat file but not the in-memory conversation.
+    // These pin the n15 defect, not intended behavior: the next prompt is refused StaleHistory,
+    // and its prompt reaches the chat file but not the in-memory conversation. The n15 fix flips
+    // these three asserts on purpose.
     assert_eq!(
         (observed.next_code.as_str(), observed.next_message.as_str()),
         (
