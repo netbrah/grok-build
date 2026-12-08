@@ -2012,21 +2012,23 @@ impl StorageAdapter for JsonlStorageAdapter {
                         if bytes.as_slice() != write.authority_bytes.as_ref() {
                             return Err(NativeUnavailable::InvalidReference);
                         }
+                        let mut barriers = NativeParentBarriers::default();
                         for (hash, bytes) in write.checkpoint.blobs.iter().chain(std::iter::once((
                             &write.commit.checkpoint.digest,
                             &write.checkpoint.bytes,
                         ))) {
                             adapter
-                                .s3_write_file(
+                                .s3_write_file_deferred(
                                     &native.join("blobs").join(format!("{hash}.json")),
                                     bytes,
                                     "checkpoint",
                                     true,
+                                    &mut barriers,
                                 )
                                 .map_err(native_io_error)?;
                         }
                         adapter
-                            .s3_write_file(
+                            .s3_write_file_deferred(
                                 &native.join("blobs").join(format!(
                                     "{}.json",
                                     write
@@ -2039,10 +2041,11 @@ impl StorageAdapter for JsonlStorageAdapter {
                                 &write.metadata_bytes,
                                 "metadata",
                                 true,
+                                &mut barriers,
                             )
                             .map_err(native_io_error)?;
                         adapter
-                            .s3_write_file(
+                            .s3_write_file_deferred(
                                 &native.join("history").join(format!(
                                     "{}.jsonl",
                                     write
@@ -2056,18 +2059,21 @@ impl StorageAdapter for JsonlStorageAdapter {
                                 &write.image_bytes,
                                 "image",
                                 true,
+                                &mut barriers,
                             )
                             .map_err(native_io_error)?;
                         adapter
-                            .s3_write_file(
+                            .s3_write_file_deferred(
                                 &native
                                     .join("blobs")
                                     .join(format!("{}.json", digest(&write.authority_bytes))),
                                 &write.authority_bytes,
                                 "commit",
                                 true,
+                                &mut barriers,
                             )
                             .map_err(native_io_error)?;
+                        adapter.s3_sync_parents(barriers).map_err(native_io_error)?;
                         super::sync_dir_durable(&native).map_err(native_io_error)?;
                         adapter.s3_recover_selected(&native, &chat)?;
                         return NativeCompoundAck::from_commit(&commit, bytes);
@@ -2135,6 +2141,7 @@ impl StorageAdapter for JsonlStorageAdapter {
                     )
                     .map_err(native_io_error)?;
             }
+            let mut barriers = NativeParentBarriers::default();
             for (hash, bytes) in &write.checkpoint.blobs {
                 let kind = match write.checkpoint.blob_kinds.get(hash).map(String::as_str) {
                     Some(
@@ -2148,26 +2155,28 @@ impl StorageAdapter for JsonlStorageAdapter {
                     _ => return Err(NativeUnavailable::InvalidReference),
                 };
                 adapter
-                    .s3_write_file(
+                    .s3_write_file_deferred(
                         &native.join("blobs").join(format!("{hash}.json")),
                         bytes,
                         kind,
                         true,
+                        &mut barriers,
                     )
                     .map_err(native_io_error)?;
             }
             adapter
-                .s3_write_file(
+                .s3_write_file_deferred(
                     &native
                         .join("blobs")
                         .join(format!("{}.json", write.commit.checkpoint.digest)),
                     &write.checkpoint.bytes,
                     "checkpoint",
                     true,
+                    &mut barriers,
                 )
                 .map_err(native_io_error)?;
             adapter
-                .s3_write_file(
+                .s3_write_file_deferred(
                     &native.join("blobs").join(format!(
                         "{}.json",
                         write
@@ -2180,10 +2189,11 @@ impl StorageAdapter for JsonlStorageAdapter {
                     &write.metadata_bytes,
                     "metadata",
                     true,
+                    &mut barriers,
                 )
                 .map_err(native_io_error)?;
             adapter
-                .s3_write_file(
+                .s3_write_file_deferred(
                     &native.join("history").join(format!(
                         "{}.jsonl",
                         write
@@ -2197,18 +2207,21 @@ impl StorageAdapter for JsonlStorageAdapter {
                     &write.image_bytes,
                     "image",
                     true,
+                    &mut barriers,
                 )
                 .map_err(native_io_error)?;
             adapter
-                .s3_write_file(
+                .s3_write_file_deferred(
                     &native
                         .join("blobs")
                         .join(format!("{}.json", digest(&write.authority_bytes))),
                     &write.authority_bytes,
                     "commit",
                     true,
+                    &mut barriers,
                 )
                 .map_err(native_io_error)?;
+            adapter.s3_sync_parents(barriers).map_err(native_io_error)?;
             adapter.native_phase("staging").map_err(native_io_error)?;
             adapter
                 .s3_write_file(
@@ -2337,36 +2350,41 @@ impl StorageAdapter for JsonlStorageAdapter {
                 && current.checkpoint.digest == candidate_digest;
             if matching_current_checkpoint_retry {
                 Self::s3_generation_sync(&native, &authority_bytes)?;
+                let mut barriers = NativeParentBarriers::default();
                 for (hash, bytes) in &write.checkpoint.blobs {
                     adapter
-                        .s3_write_file(
+                        .s3_write_file_deferred(
                             &native.join("blobs").join(format!("{hash}.json")),
                             bytes,
                             "source",
                             true,
+                            &mut barriers,
                         )
                         .map_err(native_io_error)?;
                 }
                 adapter
-                    .s3_write_file(
+                    .s3_write_file_deferred(
                         &native
                             .join("blobs")
                             .join(format!("{candidate_digest}.json")),
                         &write.checkpoint.bytes,
                         "checkpoint",
                         true,
+                        &mut barriers,
                     )
                     .map_err(native_io_error)?;
                 adapter
-                    .s3_write_file(
+                    .s3_write_file_deferred(
                         &native
                             .join("blobs")
                             .join(format!("{}.json", digest(&authority_bytes))),
                         &authority_bytes,
                         "commit",
                         true,
+                        &mut barriers,
                     )
                     .map_err(native_io_error)?;
+                adapter.s3_sync_parents(barriers).map_err(native_io_error)?;
                 super::sync_dir_durable(&native).map_err(native_io_error)?;
                 adapter.s3_recover_selected(&native, &chat)?;
                 return Ok(NativeAppendAck::Applied {
@@ -2440,24 +2458,27 @@ impl StorageAdapter for JsonlStorageAdapter {
                     false,
                 )
                 .map_err(native_io_error)?;
+            let mut barriers = NativeParentBarriers::default();
             for (hash, bytes) in &write.checkpoint.blobs {
                 adapter
-                    .s3_write_file(
+                    .s3_write_file_deferred(
                         &native.join("blobs").join(format!("{hash}.json")),
                         bytes,
                         "source",
                         true,
+                        &mut barriers,
                     )
                     .map_err(native_io_error)?;
             }
             adapter
-                .s3_write_file(
+                .s3_write_file_deferred(
                     &native
                         .join("blobs")
                         .join(format!("{candidate_digest}.json")),
                     &write.checkpoint.bytes,
                     "checkpoint",
                     true,
+                    &mut barriers,
                 )
                 .map_err(native_io_error)?;
             adapter
@@ -2469,15 +2490,17 @@ impl StorageAdapter for JsonlStorageAdapter {
                 )
                 .map_err(native_io_error)?;
             adapter
-                .s3_write_file(
+                .s3_write_file_deferred(
                     &native
                         .join("blobs")
                         .join(format!("{}.json", digest(&bytes))),
                     &bytes,
                     "commit",
                     true,
+                    &mut barriers,
                 )
                 .map_err(native_io_error)?;
+            adapter.s3_sync_parents(barriers).map_err(native_io_error)?;
             adapter
                 .s3_authority_rename(&native, &bytes)
                 .map_err(|_| NativeUnavailable::Indeterminate)?;
@@ -3664,6 +3687,13 @@ fn native_io_error(
     }
 }
 
+/// Files one commit has written or re-synced whose parent directory barrier is still owed, each
+/// with the stamp to remember once that barrier is taken.
+#[derive(Default)]
+struct NativeParentBarriers {
+    files: Vec<(PathBuf, Option<std::fs::Metadata>)>,
+}
+
 impl JsonlStorageAdapter {
     fn native_phase(&self, phase: &'static str) -> io::Result<()> {
         #[cfg(test)]
@@ -3688,6 +3718,50 @@ impl JsonlStorageAdapter {
         bytes: &[u8],
         kind: &str,
         immutable: bool,
+    ) -> io::Result<()> {
+        let mut barriers = NativeParentBarriers::default();
+        self.s3_write_file_deferred(destination, bytes, kind, immutable, &mut barriers)?;
+        self.s3_sync_parents(barriers)
+    }
+
+    /// Sync each distinct parent directory of the files in `barriers` once, then mark those
+    /// files durable. A commit calls this after its last dependency file barrier and before its
+    /// authority rename, so the rename still follows every dependency's directory barrier while
+    /// the commit pays one directory barrier per directory instead of one per file.
+    fn s3_sync_parents(&self, barriers: NativeParentBarriers) -> io::Result<()> {
+        let mut synced: Vec<&Path> = Vec::new();
+        for (destination, _) in &barriers.files {
+            let parent = destination.parent().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "native destination has no parent",
+                )
+            })?;
+            if !synced.contains(&parent) {
+                self.native_phase("dependency_directory_sync")?;
+                super::sync_parent_dir_durable(destination)?;
+                synced.push(parent);
+            }
+        }
+        for (destination, metadata) in &barriers.files {
+            self.native_durable_event("parent_synced", destination);
+            if let Some(metadata) = metadata {
+                native_durable::remember(destination, metadata);
+            }
+        }
+        Ok(())
+    }
+
+    /// `s3_write_file` without the parent directory barrier: a file this writes or re-syncs is
+    /// added to `barriers` (with the stamp of the synced file when it is content addressed), and
+    /// is durable only once `s3_sync_parents` has run on them.
+    fn s3_write_file_deferred(
+        &self,
+        destination: &Path,
+        bytes: &[u8],
+        kind: &str,
+        immutable: bool,
+        barriers: &mut NativeParentBarriers,
     ) -> io::Result<()> {
         use xai_chat_state::persistence::native::digest;
         let addressed = immutable && native_content_addressed(destination, bytes);
@@ -3717,14 +3791,10 @@ impl JsonlStorageAdapter {
             self.native_phase("dependency_file_sync")?;
             super::sync_file_durable(&file)?;
             self.native_durable_event("file_synced", destination);
-            self.native_phase("dependency_directory_sync")?;
-            super::sync_parent_dir_durable(destination)?;
-            self.native_durable_event("parent_synced", destination);
-            if addressed {
-                if let Ok(metadata) = file.metadata() {
-                    native_durable::remember(destination, &metadata);
-                }
-            }
+            barriers.files.push((
+                destination.to_path_buf(),
+                addressed.then(|| file.metadata().ok()).flatten(),
+            ));
             return Ok(());
         }
         let parent = destination.parent().ok_or_else(|| {
@@ -3758,15 +3828,11 @@ impl JsonlStorageAdapter {
         #[cfg(not(unix))]
         drop(file);
         std::fs::rename(&temporary, destination)?;
-        self.native_phase("dependency_directory_sync")?;
-        super::sync_parent_dir_durable(destination)?;
-        self.native_durable_event("parent_synced", destination);
         #[cfg(unix)]
-        if addressed {
-            if let Ok(metadata) = file.metadata() {
-                native_durable::remember(destination, &metadata);
-            }
-        }
+        let stamp = addressed.then(|| file.metadata().ok()).flatten();
+        #[cfg(not(unix))]
+        let stamp = None;
+        barriers.files.push((destination.to_path_buf(), stamp));
         Ok(())
     }
 

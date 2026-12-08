@@ -810,10 +810,11 @@ fn selected_catalog_resumed_turn(tool_count: usize) -> ResumedCatalogTurn {
     turn
 }
 
-/// Barrier bound for the first projection commit of a resumed session. The new process has no
-/// durable flags, so it re-syncs every retained dependency file (about 300 here), but those files
-/// share two directories, so the commit may sync each directory once rather than once per file.
-const RESUMED_COMMIT_DIRECTORY_SYNC_CEILING: usize = 4;
+/// Directory barrier bound for the first projection commit of a resumed session. The new process
+/// has no durable flags, so it re-syncs every retained dependency file (about 300 here). Those
+/// files share two directories (`blobs/`, `history/`), each synced once per commit. The backup,
+/// staging, chat mirror, materialized marker and current mirror keep one barrier each, for 7.
+const RESUMED_COMMIT_DIRECTORY_SYNC_CEILING: usize = 8;
 /// The chat-state acknowledgement deadline for a projection commit.
 const PROJECTION_ACK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
