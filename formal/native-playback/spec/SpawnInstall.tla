@@ -15,6 +15,9 @@
           "gonly"  replace_conversation_guarded alone, no snapshot
           "gonly_el" gonly with f0d39687's plain guard (refuse under a head unless memory knows
                    a checkpoint; in this model the plain branch always has ck = "none")
+          "gonly_sh" gonly with the storage-side plain guard of ef8ae584a (77fabd34, formal's
+                   stalehead): refused under a head only while its checkpoint still describes the
+                   chat file (legacy_head_describes_chat, jsonl/mod.rs:3751-3773)
           "acked"  snapshot with a written/skipped reply; written -> unpersisted install,
                    otherwise replace_conversation_guarded
           "idem"   snapshot + guarded settle whose plain path accepts chat = after as applied
@@ -89,9 +92,11 @@ Settle == pc = "settle" /\ intent /\ ~q /\ intent' = FALSE /\ pc' = "done"
           ELSE UNCHANGED <<ch, auth, aimg, mem, ck, wedge>>
      ELSE \* the guarded plain replace (#48): refused under a compound authority, checks before
           \* gonly_el (#51 f0d39687): also refused under a head when memory knows no checkpoint
-          IF auth = "cmp" \/ (SHAPE = "gonly_el" /\ auth = "head") THEN UNCHANGED <<ch, auth, aimg, mem, ck, wedge>>
+          IF auth = "cmp" \/ (SHAPE = "gonly_el" /\ auth = "head")
+             \/ (SHAPE = "gonly_sh" /\ auth = "head" /\ aimg = ch) THEN UNCHANGED <<ch, auth, aimg, mem, ck, wedge>>
           ELSE IF ch = mem
-          THEN ch' = "R" /\ mem' = "R" /\ wedge' = (wedge \/ auth = "head") /\ UNCHANGED <<auth, aimg, ck>>
+          THEN ch' = "R" /\ mem' = "R" /\ wedge' = (wedge \/ (auth = "head" /\ (SHAPE # "gonly_sh" \/ aimg = ch)))
+               /\ UNCHANGED <<auth, aimg, ck>>
           ELSE IF SHAPE = "idem" /\ ch = "R"
           THEN mem' = "R" /\ UNCHANGED <<ch, auth, aimg, ck, wedge>>
           ELSE UNCHANGED <<ch, auth, aimg, mem, ck, wedge>>)
