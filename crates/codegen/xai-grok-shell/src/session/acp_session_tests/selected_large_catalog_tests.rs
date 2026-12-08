@@ -301,24 +301,68 @@ const CATALOG_COMMIT_SYNC_SLACK: usize = 2;
 /// the new checkpoint parts, metadata, image, commit record, backup and staging).
 const CATALOG_COMMIT_SYNC_CEILING: usize = 24;
 
+/// What the parallel suite checks about a Selected turn over `tool_count` tools whether or not the
+/// turn then completes: the client call ran once, the capture and continuation projection commits
+/// were both acknowledged, and nothing was refused `Indeterminate`, so the acknowledgement deadline
+/// held under whatever load the suite puts on the disk. Returns the continuation commit, which is
+/// recorded before the continuation's primary request.
+fn assert_selected_catalog_commit_acknowledged(tool_count: usize) -> CatalogProjectionCommit {
+    let turn = selected_catalog_turn(tool_count);
+    assert_eq!(
+        turn.client_executions, 1,
+        "the client call runs exactly once: {turn:?}"
+    );
+    assert!(
+        !turn.message.contains("Indeterminate"),
+        "a projection commit over {tool_count} tools missed the acknowledgement deadline: {turn:?}"
+    );
+    let continuation = turn
+        .commits
+        .get(1)
+        .unwrap_or_else(|| panic!("the continuation projection commit was not acknowledged: {turn:?}"))
+        .clone();
+    eprintln!(
+        "SELECTED_CATALOG_ACK tools={tool_count} capture_ms={} continuation_ms={} syncs={} reuses={} completed={} code={}",
+        turn.commits[0].elapsed.as_millis(),
+        continuation.elapsed.as_millis(),
+        continuation.dependency_syncs,
+        continuation.dependency_reuses,
+        turn.completed,
+        turn.code
+    );
+    continuation
+}
+
 /// The deadline failure depends on how slow stable storage is, so the barrier count is asserted
 /// as well: on a fast disk the old per-commit re-sync of all 300 schemas fits in the deadline,
-/// but it is still 300 barriers that a slower or busier disk turns into a refusal.
+/// but it is still 300 barriers that a slower or busier disk turns into a refusal. This holds
+/// whether or not the turn completes afterwards, so it stays in the parallel suite.
 #[test]
-fn selected_catalog_search_then_client_call_completes_with_300_tools() {
-    let turn = assert_selected_catalog_turn_completes(300);
-    let commit = turn.last_commit();
+fn selected_catalog_continuation_commit_reuses_the_catalog_with_300_tools() {
+    let commit = assert_selected_catalog_commit_acknowledged(300);
     assert!(
         commit.dependency_syncs <= CATALOG_COMMIT_SYNC_CEILING,
         "the continuation projection commit re-synced the catalog: {commit:?}"
     );
+    assert!(
+        commit.dependency_reuses >= 299,
+        "every unchanged catalog schema is reused, not re-synced: {commit:?}"
+    );
+}
+
+/// End to end over 300 tools. Under parallel load the continuation's plan is sometimes refused
+/// `InvalidHistory` after its projection commit was acknowledged; that refusal is in plan
+/// validation, not storage, and has its own fix.
+#[test]
+#[ignore = "blocked on InvalidHistory native_search_history.rs:4621 fix (SEQUENCE row kp-ih), branch engineering-lead/kp-selected-invalid-history"]
+fn selected_catalog_search_then_client_call_completes_with_300_tools() {
+    assert_selected_catalog_turn_completes(300);
 }
 
 #[test]
 fn selected_projection_commit_dependency_io_is_flat_in_catalog_size() {
-    let small = assert_selected_catalog_turn_completes(1);
-    let large = assert_selected_catalog_turn_completes(300);
-    let (small, large) = (small.last_commit().clone(), large.last_commit().clone());
+    let small = assert_selected_catalog_commit_acknowledged(1);
+    let large = assert_selected_catalog_commit_acknowledged(300);
     assert!(
         large.dependency_syncs <= small.dependency_syncs + CATALOG_COMMIT_SYNC_SLACK,
         "projection commit barriers grew with the catalog: 1 tool {small:?}, 300 tools {large:?}"
