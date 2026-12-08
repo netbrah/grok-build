@@ -124,3 +124,16 @@ pass counts are exact; counts on a violation vary by a few states between runs (
 - `EstimateRaise.tla` (kp-bud B, PR #49 9ee26a10 and d54a7419): the estimate raise vs the compaction reseed cap; RAISE none/raise/delta/both/exact (delta = swap_native_conversation, both = N-me2 max(delta, floor)), CAP total/full, knobs OV (provider overhead), MaxBump (unreconciled growth), LOW (stale-low base). cfgs `ER_*` from `gen-estimate-raise-cfgs.py` (`estimate-raise-cfgs.txt`, 2720); receipt `logs/estimate-raise/`.
 - `SpawnInstall.tla` (kp-wedge (c), PR #51 5db9d189): the spawn install, SHAPE old/el/guarded/gonly/acked/idem, FB plain/none/guarded/fail for an unreachable snapshot FIFO. cfgs `SI_*` from `gen-spawn-install-cfgs.py` (`spawn-install-cfgs.txt`, 1944); receipt `logs/spawn-install/`. gonly rows re-run at #51 af20dcb5 (904ceaba), unchanged results: `logs/spawn-install-gonly-51c/`.
 - `LoadNormalize.tla` (kp-wedge #51 af20dcb5, the load-normalization refusal): a resumed file that load normalizes vs the byte `before` checks of the guarded plain replace, the compound and recovery; OPT bytes/a_plain/a_guard/a_full/a_lossless/b_open/b_open_any/c_raw/c_raw_lossless. cfgs `LN_*` from `gen-load-normalize-cfgs.py` (`load-normalize-cfgs.txt`, 486); receipt `logs/load-normalize/`.
+
+## kp-wedge #51 @494289bf: anchored route over a stale checkpoint, the plain guard (AnchorRoute)
+
+`spec/AnchorRoute.tla` (5382 rows, `gen-anchor-route-cfgs.py`; receipts in `logs/anchor-route-51e`)
+models one rewrite retried twice over a legacy head, with an unguarded plain write outside the
+settle (STALE), a bootstrap timeout (BOOTFAIL), a newer head from another process (NEWER), the
+cancel-ack window (UNANCH: memory holds an unanchored cancel candidate when a rewrite queued in
+the same command settles), a reopen and a crash. ROUTE `base` is 13cc2834, `cc` is cc3546d9 and
+`el` is 80b17007. PLAIN is the guarded plain storage predicate under authority.json: `af`
+(af20dcb5), `any` (the ea8983a rule), `el` (f0d39687), and the candidate shapes `el_stale`,
+`stalehead`, `el_tight` and `el_tight_stale`. The `outcome` rows check which result a rewrite
+must have (FreshLandsCompound, StaleLandsPlain), the class-B question.
+`SpawnInstall` gains SHAPE `gonly_el` (f0d39687 on the spawn install; `logs/spawn-install-gonly_el-51e`).
