@@ -16,7 +16,7 @@ VARS = {
     "plainnp": dict(DROP='"norecur"', PLAINNP="TRUE", LATE="FALSE", DROPRUN="FALSE"),
     "late": dict(DROP='"norecur"', PLAINNP="FALSE", LATE="TRUE", DROPRUN="FALSE"),
 }
-SAFE = ["MemChatAgreeQR", "MemChatAgreeF", "NoSilentRevert", "NoLostMemoryItem", "RegSound", "DropAgree"]
+SAFE = ["MemChatAgreeQR", "MemChatAgreeF", "NoSilentRevert", "NoLostMemoryItem", "RegSound", "NoHiddenRewrite"]
 LIVE = ["PendClears", "RegistrationLive"]
 rows = []
 def cfg(name, consts, inv=None, prop=None):

@@ -116,8 +116,8 @@ NextS == S_Base \/ S_Start \/ S_Timeout1 \/ S_Timeout2 \/ S_BgNever \/ S_AdoptA2
 NextFairS == S_Base \/ S_Start \/ S_Timeout1 \/ S_Timeout2 \/ S_BgNever \/ S_AdoptA2 \/ S_BgLand \/ S_PushMem2 \/ S_AppendPrompt2 \/ S_Reconcile \/ S_StartRegR \/ S_ReadR \/ S_EndRegR \/ S_RwMem \/ S_RwOk \/ S_RwFail
 SpecS == InitS /\ [][NextS]_allX /\ WF_allX(NextFairS)
 
-\* a dropped compound leaves memory, the chat file and memory's view of the authority as they were
-DropAgree == (rwd /\ rwst = "failed") => (mck = ckb /\ ((~pend /\ bg # "run") => mbase = cbase))
+\* no rewrite reaches disk (chat file or checkpoint) that memory has not taken
+NoHiddenRewrite == (cbase = "cmp" \/ ckb = "cmp") => mbase = "cmp"
 \* MemChatAgree in every state but an in-flight replace (no exclusion for failed rewrites)
 MemChatAgreeF == rwst # "queued" => MemChatAgree
 W_Dropped == ~rwd
