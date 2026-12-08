@@ -1604,3 +1604,32 @@ fn kp_bud_turn_start_reconcile_lets_one_compaction_fix_a_grown_history() {
         assert!(!n15_pending(&fixture).await, "the projection is still pending");
     });
 }
+
+/// kp-bud N-me1: the provider reported more tokens than the history's own estimate (system and
+/// tool overhead). The registration's reconcile re-derives a larger history. The estimate must
+/// grow by what the history gained, keeping the overhead, or a history over the window by that
+/// overhead passes the gate.
+#[test]
+fn kp_bud_reconcile_growth_keeps_the_provider_overhead_in_the_estimate() {
+    n15_local(async {
+        let (fixture, _) = kp_bud_grow_fixture(None).await;
+        let h = &fixture.session.actor.chat_state_handle;
+        let before_items = state_estimate(&n15_memory(&fixture).await);
+        h.record_token_usage(before_items + 500);
+        let before = h.get_estimated_total_tokens().await;
+        let r = h.reconcile_native_history_projection().await;
+        let after_items = state_estimate(&n15_memory(&fixture).await);
+        let after = h.get_estimated_total_tokens().await;
+        eprintln!("NME1 reconcile={r:?} before={before} after={after} items_before={before_items} items_after={after_items}");
+        assert!(after_items > before_items, "setup: the reconcile did not grow the history");
+        assert_eq!(
+            after,
+            before + (after_items - before_items),
+            "the estimate lost the provider overhead across the reconcile"
+        );
+    });
+}
+
+fn state_estimate(items: &[ConversationItem]) -> u64 {
+    xai_chat_state::estimate_conversation_tokens(items)
+}
