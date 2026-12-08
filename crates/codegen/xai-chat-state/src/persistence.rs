@@ -6392,9 +6392,15 @@ pub mod native {
                         ),
                         "validator must reject {case} {fault}"
                     );
-                    assert!(
-                        fixture_decode(&checkpoint).is_err(),
-                        "decoder must reject {case} {fault}"
+                    let expected = if fault == "schema-kind" {
+                        NativeUnavailable::UnsupportedVersion
+                    } else {
+                        NativeUnavailable::InvalidReference
+                    };
+                    assert_eq!(
+                        fixture_decode(&checkpoint).err(),
+                        Some(expected),
+                        "decoder must reject {case} {fault} with the ruled error"
                     );
                     assert!(
                         matches!(

@@ -107,7 +107,10 @@ async fn replay(control: bool, placeholder: bool) -> Vec<u8> {
     let mut expected = raw_pairs(control, placeholder);
     if matches!(
         scenario,
-        ReplayScenario::Regex | ReplayScenario::UndeclaredRegex | ReplayScenario::RegexRetry
+        ReplayScenario::Regex
+            | ReplayScenario::UndeclaredRegex
+            | ReplayScenario::RegexRetry
+            | ReplayScenario::OldFNew
     ) {
         expected[1]["name"] = json!("tool_search_tool_regex");
         expected[1]["input"] = json!({"pattern":"fleet.*"});
@@ -117,10 +120,7 @@ async fn replay(control: bool, placeholder: bool) -> Vec<u8> {
         expected[3]["content"]["tool_references"][3]["tool_name"] =
             json!("DeferredToolPlaceholder");
     }
-    if matches!(
-        scenario,
-        ReplayScenario::MixedUnknown | ReplayScenario::OldFNew
-    ) {
+    if scenario == ReplayScenario::MixedUnknown {
         expected[3]["content"]["tool_references"]
             .as_array_mut()
             .unwrap()
@@ -272,7 +272,10 @@ async fn replay(control: bool, placeholder: bool) -> Vec<u8> {
     );
     if matches!(
         scenario,
-        ReplayScenario::Regex | ReplayScenario::UndeclaredRegex | ReplayScenario::RegexRetry
+        ReplayScenario::Regex
+            | ReplayScenario::UndeclaredRegex
+            | ReplayScenario::RegexRetry
+            | ReplayScenario::OldFNew
     ) {
         assert_eq!(
             declarations
@@ -1220,14 +1223,53 @@ async fn selected_old_f_and_new_group(
     server: &MockInferenceServer,
     original: &[Value],
 ) {
+    use xai_grok_sampling_types::conversation::native_search_history::{
+        NativeEligibleMemberIdentity, NativeIdentityExtension, NativeUnavailable,
+    };
     let actor = &session.actor;
-    let mut fresh = vec![original[0].clone(), original[2].clone()];
+    let persisted = selected_flush_and_reload(session).await;
+    let old = persisted
+        .ledger
+        .groups
+        .iter()
+        .find(|group| group.validated_join.as_deref() == original[1]["id"].as_str())
+        .unwrap();
+    assert_eq!(persisted.active.dispositions[&old.key], "F");
+    let result = persisted
+        .source
+        .ordered_blocks
+        .iter()
+        .find(|block| {
+            let raw: Value = serde_json::from_slice(&persisted.blobs[&block.block.digest]).unwrap();
+            raw == original[3]
+        })
+        .unwrap();
+    let mut reference = result.coordinates.clone();
+    reference.submember = Some(3);
+    let NativeIdentityExtension::Revision2 {
+        eligible_member_links,
+        ..
+    } = &persisted.identity
+    else {
+        unreachable!()
+    };
+    let old_link = eligible_member_links
+        .iter()
+        .find(|link| link.source == reference)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        old_link.identity,
+        NativeEligibleMemberIdentity::Unavailable {
+            reason: NativeUnavailable::UnknownIdentity
+        }
+    );
+    let mut sampling = actor.chat_state_handle.get_sampling_config().await.unwrap();
+    sampling.server_tools = Some(vec!["tool_search_tool_regex_20251119".into()]);
+    actor.chat_state_handle.update_sampling_config(sampling);
+    let mut fresh = vec![original[1].clone(), original[3].clone()];
     fresh[0]["id"] = json!("srvtoolu_fresh_eligible");
     fresh[1]["tool_use_id"] = json!("srvtoolu_fresh_eligible");
-    fresh[1]["content"]["tool_references"] = json!([
-        {"type":"tool_reference","tool_name":"fleet__storage_volume_size"},
-        {"type":"tool_reference","tool_name":"tool_search_tool_bm25"}
-    ]);
     server.enqueue_response("/v1/messages", response(&fresh));
     run_native_history_prompt(
         actor,
@@ -1265,6 +1307,25 @@ async fn selected_old_f_and_new_group(
         .find(|group| group.validated_join.as_deref() == Some("srvtoolu_fresh_eligible"))
         .unwrap();
     assert_eq!(checkpoint.active.dispositions[&new.key], "KEEP");
+    let NativeIdentityExtension::Revision2 {
+        eligible_member_links,
+        ..
+    } = &checkpoint.identity
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        eligible_member_links
+            .iter()
+            .find(|link| link.source == reference),
+        Some(&old_link)
+    );
+    for block in &persisted.source.ordered_blocks {
+        assert_eq!(
+            checkpoint.blobs[&block.block.digest],
+            persisted.blobs[&block.block.digest]
+        );
+    }
     let retained: Vec<Value> = checkpoint
         .source
         .ordered_blocks
