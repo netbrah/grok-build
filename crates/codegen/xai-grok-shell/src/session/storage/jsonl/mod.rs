@@ -3447,6 +3447,8 @@ impl JsonlStorageAdapter {
         }
         let mut checkpoint = checkpoint;
         checkpoint.authority_digest = Some(digest(&authority_bytes));
+        // kp-wedge (B_anchor step 1): the legacy head is the CAS anchor of the first compound.
+        checkpoint.legacy_anchor = Some(digest(&authority_bytes));
         Ok(Some((authority, checkpoint)))
     }
 

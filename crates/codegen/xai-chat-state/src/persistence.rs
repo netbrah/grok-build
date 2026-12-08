@@ -155,6 +155,11 @@ pub mod native {
         /// view-link remap a prefix rewrite makes, and nothing else, in `extends`.
         pub rewrite_proof: Option<Arc<NativeCompoundCommit>>,
         pub authority_digest: Option<String>,
+        /// kp-wedge (formal's B_anchor): the digest of the legacy head (the
+        /// `NativeGenerationAuthority` an ordinary commit publishes) of this non-compound
+        /// checkpoint, the CAS anchor of its first compound. Set by the storage at load and by the
+        /// actor for its own ordinary commits; a successor or a compound never carries it.
+        pub legacy_anchor: Option<String>,
         pub compound_lineage: bool,
     }
 
@@ -203,6 +208,9 @@ pub mod native {
         pub receiver: tokio::sync::oneshot::Receiver<Result<NativeAppendAck, NativeUnavailable>>,
         pub generation: u64,
         pub digest: String,
+        /// The transaction of an ordinary (non-compound) cancel write, to anchor memory's
+        /// checkpoint on its legacy head once the write is acknowledged (kp-wedge).
+        pub legacy_transaction: Option<String>,
     }
 
     #[derive(Default)]
@@ -244,6 +252,8 @@ pub mod native {
         pub base_boundary: NativeHistoryBoundary,
         pub image: Vec<ConversationItem>,
         pub compaction: bool,
+        /// Re-base token totals on install (a compaction or a full replace).
+        pub reseed: bool,
     }
 
     #[derive(Debug, Clone)]
@@ -820,6 +830,7 @@ pub mod native {
             self.authority_digest = Some(digest(authority_bytes));
             self.compound_lineage = true;
             self.compound_proof = None;
+            self.legacy_anchor = None;
             self.rewrite_proof = Some(Arc::new(commit));
             Ok(())
         }
@@ -1471,6 +1482,7 @@ pub mod native {
             }
             self.authority_digest = Some(digest(&input.authority_bytes));
             self.compound_lineage = true;
+            self.legacy_anchor = None;
             self.compound_proof = Some(Arc::new(ValidatedCompoundProof {
                 metadata,
                 commit: input.commit,
@@ -1683,6 +1695,7 @@ pub mod native {
             }));
             checkpoint.authority_digest = Some(digest(&authority_bytes));
             checkpoint.compound_lineage = true;
+            checkpoint.legacy_anchor = None;
             checkpoint.validate()?;
             let mut send_view = self.clone();
             let mut ledger = send_view.ledger.clone();
@@ -1773,6 +1786,33 @@ pub mod native {
     }
 
     impl NativeCheckpoint {
+        /// kp-wedge (B_anchor): the legacy head a first compound over this checkpoint CASes on;
+        /// `None` for a compound lineage (its own authority digest is the anchor) and for
+        /// generation 0 (nothing is published, prepare_rewrite refuses it Incomplete).
+        pub fn rewrite_anchor(&self) -> Option<&str> {
+            (!self.compound_lineage && self.record.generation > 0)
+                .then_some(self.legacy_anchor.as_deref())
+                .flatten()
+        }
+
+        /// The digest of the legacy head an ordinary commit of this checkpoint under
+        /// `transaction` publishes (jsonl `persist_native_generation_and_ack`: the
+        /// `NativeGenerationAuthority` over this lineage, high water and checkpoint).
+        pub fn legacy_head_digest(&self, transaction: &str) -> Result<String, NativeUnavailable> {
+            let authority = NativeGenerationAuthority {
+                schema_version: self.record.schema_version,
+                lineage: self.record.lineage.id.clone(),
+                high_water: self.record.high_water,
+                checkpoint: NativeBlobRef {
+                    kind: "checkpoint".into(),
+                    byte_len: self.bytes.len() as u64,
+                    digest: digest(&self.bytes),
+                },
+                transaction: transaction.to_owned(),
+            };
+            Ok(digest(&encode_native(&authority, NATIVE_CONTROL_BYTES)?))
+        }
+
         /// Build the `Rewrite` compound that moves this checkpoint from `before` (the history it
         /// describes) to `after` (the rewritten history). Every view link follows its item to the
         /// first equal item at or after the previous link's position in `after`; a link whose item
@@ -1787,9 +1827,13 @@ pub mod native {
             if self.record.generation == 0 {
                 return Err(NativeUnavailable::Incomplete);
             }
+            // kp-wedge (formal's B_anchor step 2): a non-compound checkpoint has no compound
+            // authority; its first compound is anchored on the legacy head that published it.
+            // The storage CASes the authority file against it before and after staging.
             let previous_authority_digest = Some(
                 self.authority_digest
                     .clone()
+                    .or_else(|| self.rewrite_anchor().map(str::to_owned))
                     .ok_or(NativeUnavailable::Incomplete)?,
             );
             self.matches_history(before)?;
@@ -2003,6 +2047,7 @@ pub mod native {
                 compound_proof: None,
                 rewrite_proof: None,
                 authority_digest: None,
+                legacy_anchor: None,
                 compound_lineage: false,
             })
         }
@@ -3120,6 +3165,7 @@ pub mod native {
                 compound_proof: None,
                 rewrite_proof: None,
                 authority_digest: None,
+                legacy_anchor: None,
                 compound_lineage: false,
             };
             if let Some(proof) = proof {
@@ -3648,6 +3694,7 @@ pub mod native {
             next.compound_proof = None;
             next.rewrite_proof = None;
             next.authority_digest = None;
+            next.legacy_anchor = None;
             let response = &self.source.responses[original.occurrence as usize];
             if decision == NativePrimaryDecision::Committed {
                 if !original.authorized_at_evidence {
@@ -3792,6 +3839,7 @@ pub mod native {
             next.compound_proof = None;
             next.rewrite_proof = None;
             next.authority_digest = None;
+            next.legacy_anchor = None;
             for (record, clients) in targets {
                 let response = self.validate_primary_record(&record)?;
                 abandon_response_effects(
@@ -4767,6 +4815,7 @@ pub mod native {
                 compound_proof: None,
                 rewrite_proof: None,
                 authority_digest: None,
+                legacy_anchor: None,
                 compound_lineage: false,
             };
             checkpoint.compound_lineage =
@@ -5360,6 +5409,7 @@ pub mod native {
                     compound_proof: None,
                     rewrite_proof: None,
                     authority_digest: None,
+                    legacy_anchor: None,
                     compound_lineage: false,
                 };
                 self.extends(&old)?;
@@ -6133,6 +6183,7 @@ pub mod native {
             next.compound_proof = None;
             next.rewrite_proof = None;
             next.authority_digest = None;
+            next.legacy_anchor = None;
             let body = add_raw_blob(&mut next.blobs, &mut next.blob_kinds, "snapshot_body", body)?;
             let snapshot = NativeSnapshot {
                 body,
@@ -6174,6 +6225,7 @@ pub mod native {
             next.rewrite_proof = None;
             next.compound_lineage = false;
             next.authority_digest = None;
+            next.legacy_anchor = None;
             next.record.previous_checkpoint = Some(add_raw_blob(
                 &mut next.blobs,
                 &mut next.blob_kinds,

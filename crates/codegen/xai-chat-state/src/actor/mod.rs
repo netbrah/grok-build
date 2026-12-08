@@ -735,6 +735,9 @@ impl ChatStateActor {
             } => {
                 self.replace_conversation(items, is_compaction);
             }
+            ChatStateCommand::ReplaceConversationGuarded { items } => {
+                self.replace_conversation_guarded(items);
+            }
             ChatStateCommand::ReplaceConversationForCompactionAcked { items, reply } => {
                 self.replace_conversation(items, true);
                 let installed = if self.state.native.pending_rewrite.is_some() {
@@ -841,6 +844,13 @@ impl ChatStateActor {
             }
             ChatStateCommand::ReplaceSystemHead { prompt, reply } => {
                 let changed = self.replace_system_head(&prompt);
+                let _ = reply.send(changed);
+            }
+            ChatStateCommand::ReplaceSystemHeadGuarded { prompt, reply } => {
+                let changed = self.replace_system_head_guarded(&prompt);
+                if self.state.native.pending_rewrite.is_some() {
+                    self.settle_native_rewrite().await;
+                }
                 let _ = reply.send(changed);
             }
             ChatStateCommand::CachePromptText { text } => {

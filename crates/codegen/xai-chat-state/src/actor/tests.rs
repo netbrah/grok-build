@@ -13726,7 +13726,7 @@ impl KpbDisk {
         disk
     }
     /// The stored checkpoint as a read returns it: a non-compound one carries the legacy head's
-    /// digest, as jsonl `native_generation_sync` sets it.
+    /// digest as its authority digest and anchor, as jsonl `native_generation_sync` sets them.
     fn read_checkpoint(&self) -> Option<std::sync::Arc<S3lCheckpoint>> {
         let stored = self.checkpoint.lock().unwrap().clone();
         if !self.legacy_heads.load(std::sync::atomic::Ordering::SeqCst) {
@@ -13738,6 +13738,7 @@ impl KpbDisk {
             }
             let mut read = (*checkpoint).clone();
             read.authority_digest = self.authority.lock().unwrap().clone();
+            read.legacy_anchor = self.authority.lock().unwrap().clone();
             std::sync::Arc::new(read)
         })
     }
@@ -14310,6 +14311,7 @@ async fn kp_port_b_queued_cancel_acks_all_settle() {
         receiver,
         generation: 99,
         digest: "later".into(),
+        legacy_transaction: None,
     });
     actor.settle_native_cancel_ack().await;
     assert!(actor.state.native.cancel_ack.is_empty());
@@ -14336,6 +14338,7 @@ async fn kp_port_b_cancel_ack_settle_is_bounded_by_one_deadline() {
         receiver,
         generation: 99,
         digest: "held".into(),
+        legacy_transaction: None,
     });
     let started = std::time::Instant::now();
     actor.settle_native_cancel_ack().await;

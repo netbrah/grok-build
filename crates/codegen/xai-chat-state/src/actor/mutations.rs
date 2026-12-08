@@ -156,12 +156,16 @@ impl ChatStateActor {
         }
         (changed, disk_ack)
     }
-    /// Prefix rewrites are native compounds once memory knows a compound checkpoint or holds a
-    /// pending projection (n15, RECON=split). Otherwise the ordinary replace runs as before.
+    /// Prefix rewrites are native compounds once memory knows a compound checkpoint, an anchored
+    /// non-compound one, or holds a pending projection (n15, RECON=split). Otherwise the ordinary
+    /// replace runs as before.
     pub(super) fn rewrites_settle(&self) -> bool {
         self.native_rewrites_are_compound() || self.persistence.acked_history_rewrites()
     }
 
+    /// kp-wedge (formal's B_anchor step 4): a non-compound checkpoint with a legacy head anchor
+    /// routes its rewrites as compounds too, so they commit as the first compound instead of a
+    /// plain replace that leaves the checkpoint describing the old history (the wedge).
     pub(super) fn native_rewrites_are_compound(&self) -> bool {
         self.state.native.pending_projection.is_some()
             || self
@@ -169,7 +173,52 @@ impl ChatStateActor {
                 .native
                 .checkpoint
                 .as_ref()
-                .is_some_and(|checkpoint| checkpoint.compound_lineage)
+                .is_some_and(|checkpoint| {
+                    checkpoint.compound_lineage || checkpoint.rewrite_anchor().is_some()
+                })
+    }
+
+    /// kp-wedge (B_anchor step 1): a checkpoint an ordinary (non-compound) commit publishes
+    /// carries that commit's legacy head digest, the anchor of its first compound.
+    fn anchor_on_legacy_head(
+        candidate: std::sync::Arc<crate::persistence::native::NativeCheckpoint>,
+        transaction: &str,
+    ) -> std::sync::Arc<crate::persistence::native::NativeCheckpoint> {
+        if candidate.compound_lineage {
+            return candidate;
+        }
+        match candidate.legacy_head_digest(transaction) {
+            Ok(anchor) => {
+                let mut anchored = (*candidate).clone();
+                anchored.legacy_anchor = Some(anchor);
+                std::sync::Arc::new(anchored)
+            }
+            Err(_) => candidate,
+        }
+    }
+
+    /// A full replace outside compaction (formal's N1: the system-head swap, goal pruning, model
+    /// switch, rewind, session mode and repair_history) takes the same guarded settle as a
+    /// compaction: a compound (the first one, anchored, on a non-compound checkpoint) or the
+    /// guarded plain replace, and memory installs it only on the ack. Without a settling storage
+    /// it is the ordinary replace.
+    pub(super) fn replace_conversation_guarded(&mut self, items: Vec<ConversationItem>) {
+        if self.rewrites_settle()
+            && let Ok(base_boundary) =
+                crate::persistence::native::history_boundary(&self.state.conversation)
+        {
+            self.state.native.pending_rewrite =
+                Some(crate::persistence::native::NativeRewriteIntent {
+                    kind: "replace",
+                    base_len: self.state.conversation.len(),
+                    base_boundary,
+                    image: items,
+                    compaction: false,
+                    reseed: true,
+                });
+            return;
+        }
+        self.replace_conversation(items, false);
     }
 
     /// Compute a retained prune, stranded-reminder pop or integrity repair without touching
@@ -221,6 +270,7 @@ impl ChatStateActor {
                 base_boundary,
                 image,
                 compaction: false,
+                reseed: false,
             });
         0
     }
@@ -309,6 +359,26 @@ impl ChatStateActor {
                     );
                     return false;
                 }
+                // kp-wedge (B_anchor): the first compound CASes on the legacy head memory knows,
+                // not on whichever head the read found (formal's WedgeFix CasOK: Disk = mak).
+                if let Some(anchor) = self
+                    .state
+                    .native
+                    .checkpoint
+                    .as_ref()
+                    .and_then(|checkpoint| checkpoint.rewrite_anchor())
+                    && read
+                        .checkpoint
+                        .as_ref()
+                        .and_then(|checkpoint| checkpoint.rewrite_anchor())
+                        != Some(anchor)
+                {
+                    tracing::info!(
+                        kind = intent.kind,
+                        "native rewrite deferred: the disk's legacy head is not the one memory knows"
+                    );
+                    return false;
+                }
                 match &read.checkpoint {
                     Some(checkpoint) => match checkpoint.prepare_rewrite(&before, &after) {
                         Ok(write) => Some(write),
@@ -355,7 +425,7 @@ impl ChatStateActor {
             if let Some(write) = write {
                 self.state.native.checkpoint = Some(write.checkpoint);
             }
-            self.install_rewritten_conversation(after, intent.compaction);
+            self.install_rewritten_conversation(after, intent.compaction, intent.reseed);
             return true;
         }
     }
@@ -379,14 +449,19 @@ impl ChatStateActor {
         })
     }
 
-    /// Memory takes a committed rewrite; a compaction also reseeds token totals.
-    fn install_rewritten_conversation(&mut self, items: Vec<ConversationItem>, compaction: bool) {
+    /// Memory takes a committed rewrite; a compaction or a full replace also reseeds token totals.
+    fn install_rewritten_conversation(
+        &mut self,
+        items: Vec<ConversationItem>,
+        compaction: bool,
+        reseed: bool,
+    ) {
         self.snapshot_turn_slice();
         if compaction && let Some(cap) = &mut self.state.turn_capture {
             cap.compaction_occurred = true;
         }
         let base_estimate = super::state::estimate_conversation_tokens(&items);
-        let estimated_tokens = compaction.then(|| self.reseed_total_tokens(base_estimate));
+        let estimated_tokens = reseed.then(|| self.reseed_total_tokens(base_estimate));
         self.state.conversation = items;
         self.note_native_history_change();
         if let Some(estimated_tokens) = estimated_tokens {
@@ -743,14 +818,15 @@ impl ChatStateActor {
             }
         };
         let expected_digest = digest(&candidate.bytes);
+        let transaction = format!(
+            "{}:{}:{}",
+            lease.request(),
+            lease.ordinal(),
+            candidate.record.generation
+        );
         let write = NativeWrite {
             previous_generation,
-            transaction: format!(
-                "{}:{}:{}",
-                lease.request(),
-                lease.ordinal(),
-                candidate.record.generation
-            ),
+            transaction: transaction.clone(),
             checkpoint: candidate.clone(),
         };
         let result = tokio::time::timeout(
@@ -786,7 +862,8 @@ impl ChatStateActor {
                     .limit_generations(candidate.available_capture_bytes().unwrap_or(0), copies)?;
                 owner.primary_pending =
                     candidate.pending_primary(&lease, &attempts, &self.state.conversation)?;
-                self.state.native.checkpoint = Some(candidate);
+                self.state.native.checkpoint =
+                    Some(Self::anchor_on_legacy_head(candidate, &transaction));
                 Ok(NativeAppendAck::Applied { generation, digest })
             }
             Ok(Ok(Err(reason))) => {
@@ -855,15 +932,16 @@ impl ChatStateActor {
             Err(reason) => return Err(reason),
         };
         let expected_digest = digest(&candidate.bytes);
+        let transaction = format!(
+            "primary:{}:{}:{}:{}",
+            lease.request(),
+            lease.ordinal(),
+            pending.attempt(),
+            pending.occurrence()
+        );
         let write = NativeWrite {
             previous_generation: previous.record.generation,
-            transaction: format!(
-                "primary:{}:{}:{}:{}",
-                lease.request(),
-                lease.ordinal(),
-                pending.attempt(),
-                pending.occurrence()
-            ),
+            transaction: transaction.clone(),
             checkpoint: candidate.clone(),
         };
         let result = tokio::time::timeout(
@@ -888,7 +966,8 @@ impl ChatStateActor {
             Ok(Ok(Ok(NativeAppendAck::Applied { generation, digest })))
                 if generation == candidate.record.generation && digest == expected_digest =>
             {
-                self.state.native.checkpoint = Some(candidate);
+                self.state.native.checkpoint =
+                    Some(Self::anchor_on_legacy_head(candidate, &transaction));
                 let owner = self
                     .state
                     .native
@@ -1037,13 +1116,14 @@ impl ChatStateActor {
             })
             .cloned()
             .collect();
+        let transaction = format!(
+            "cancel:{}:{}",
+            resolution.as_str(),
+            candidate.record.generation
+        );
         let write = NativeWrite {
             previous_generation: previous.record.generation,
-            transaction: format!(
-                "cancel:{}:{}",
-                resolution.as_str(),
-                candidate.record.generation
-            ),
+            transaction: transaction.clone(),
             checkpoint: candidate.clone(),
         };
         let receiver = if previous.compound_lineage {
@@ -1058,6 +1138,7 @@ impl ChatStateActor {
             receiver,
             generation: candidate.record.generation,
             digest: digest(&candidate.bytes),
+            legacy_transaction: (!previous.compound_lineage).then_some(transaction),
         });
         self.state.native.checkpoint = Some(candidate);
         NativeCancelQueued::Queued(cancelled)
@@ -1117,6 +1198,16 @@ impl ChatStateActor {
                 Ok(Ok(Ok(NativeAppendAck::Applied { generation, digest })))
                     if generation == ack.generation && digest == ack.digest =>
                 {
+                    // kp-wedge (B_anchor step 1): once the ordinary cancel write is acknowledged,
+                    // memory's checkpoint (still that write's) is anchored on its legacy head.
+                    if let Some(transaction) = &ack.legacy_transaction
+                        && let Some(checkpoint) = self.state.native.checkpoint.clone()
+                        && crate::persistence::native::digest(&checkpoint.bytes) == ack.digest
+                        && checkpoint.legacy_anchor.is_none()
+                    {
+                        self.state.native.checkpoint =
+                            Some(Self::anchor_on_legacy_head(checkpoint, transaction));
+                    }
                     continue;
                 }
                 Ok(Ok(Err(reason))) => reason,
@@ -1179,7 +1270,7 @@ impl ChatStateActor {
             let mut copy = self.state.conversation.clone();
             return crate::compaction_utils::repair_history(&mut copy);
         }
-        let mut items = std::mem::take(&mut self.state.conversation);
+        let mut items = self.state.conversation.clone();
         let report = crate::compaction_utils::repair_history(&mut items);
         if report.changed() {
             tracing::warn!(
@@ -1188,11 +1279,9 @@ impl ChatStateActor {
                 synthetic_results_inserted = report.synthetic_results_inserted,
                 "History repair modified the conversation"
             );
-            // Full replace: persists atomically and re-bases token estimates.
-            self.replace_conversation(items, false);
-        } else {
-            // Nothing changed — put the conversation back untouched.
-            self.state.conversation = items;
+            // Full replace through the guarded settle (formal's N1): memory takes it on the
+            // ack, and it re-bases token estimates.
+            self.replace_conversation_guarded(items);
         }
         report
     }
@@ -1695,6 +1784,7 @@ impl ChatStateActor {
                     base_boundary,
                     image: items,
                     compaction: true,
+                    reseed: true,
                 });
             return;
         }
@@ -1736,6 +1826,22 @@ impl ChatStateActor {
             crate::conversation_util::replace_or_insert_system_head(&mut conversation, prompt);
         debug_assert!(changed, "head mismatch must produce a change");
         self.replace_conversation(conversation, false);
+        changed
+    }
+
+    /// `replace_system_head` through the guarded settle (formal's N1: the model switch's
+    /// system-prompt swap). Memory takes the new head on the ack.
+    pub(super) fn replace_system_head_guarded(&mut self, prompt: &str) -> bool {
+        if let Some(ConversationItem::System(sys)) = self.state.conversation.first()
+            && crate::conversation_util::canonical_system_prompt_eq(sys.content.as_ref(), prompt)
+        {
+            return false;
+        }
+        let mut conversation = self.state.conversation.clone();
+        let changed =
+            crate::conversation_util::replace_or_insert_system_head(&mut conversation, prompt);
+        debug_assert!(changed, "head mismatch must produce a change");
+        self.replace_conversation_guarded(conversation);
         changed
     }
 
