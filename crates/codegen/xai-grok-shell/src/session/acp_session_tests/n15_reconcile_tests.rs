@@ -1262,3 +1262,26 @@ fn n15_h1_unparseable_authority_refuses_the_plain_replace() {
         assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&on_disk), "the chat file was rewritten");
     });
 }
+
+/// H1 extension (formal, HANDOFF-formal-kpbud-joint.md@7528f15): authority.json is missing while
+/// other native control files exist (a partial retire). The plain replace must not treat that as
+/// a session with no native authority.
+#[test]
+fn n15_h1_missing_authority_with_native_control_files_refuses_the_plain_replace() {
+    n15_local(async {
+        let (fixture, on_disk, compacted) = n15_h1_landed_compound().await;
+        let native = n15_native_history_dir(fixture.directory.path());
+        let others: Vec<&str> = ["authority.required", "current.json", "backup.json"]
+            .into_iter()
+            .filter(|name| native.join(name).exists())
+            .collect();
+        assert!(!others.is_empty(), "setup: other native control files exist: {others:?}");
+        std::fs::remove_file(native.join("authority.json")).unwrap();
+        let result = n15_plain_rewrite(&fixture, &on_disk, &compacted).await;
+        assert!(
+            result.is_err(),
+            "authority.json missing with {others:?} present was trusted as plain: {result:?}"
+        );
+        assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&on_disk), "the chat file was rewritten");
+    });
+}
