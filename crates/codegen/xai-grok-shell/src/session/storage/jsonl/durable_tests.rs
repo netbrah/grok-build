@@ -3268,6 +3268,13 @@ async fn native_durable_flag_needs_the_same_file_not_the_same_path() {
                 let bytes = std::fs::read(target).unwrap();
                 std::fs::remove_file(target).unwrap();
                 std::fs::write(target, &bytes).unwrap();
+                // As if the recreate landed in a later timestamp tick than the original.
+                std::fs::File::options()
+                    .write(true)
+                    .open(target)
+                    .unwrap()
+                    .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(10))
+                    .unwrap();
             })
             .await;
             assert_eq!(
@@ -3339,6 +3346,53 @@ async fn native_durable_flags_are_dropped_when_the_session_is_opened() {
         super::native_durable::remembered(&other),
         "opening one session forgets only that session's files"
     );
+}
+
+/// Rule 2 on the root-based open paths: creating a session (`persistence::new`) and resuming it
+/// (`persistence::load_light`) each forget the durable flags under its directory.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial]
+async fn native_durable_flags_are_dropped_when_a_session_is_created_or_resumed() {
+    use crate::session::persistence::{PersistenceMsg, SessionDeps, load_light, new};
+    let home = tempfile::TempDir::new().unwrap();
+    let _env = xai_grok_test_support::EnvGuard::set("GROK_HOME", home.path());
+    let cwd = home.path().join("project").to_string_lossy().into_owned();
+    let info = Info {
+        id: acp::SessionId::new("durable-resume"),
+        cwd: cwd.clone(),
+    };
+    let session = crate::util::grok_home::sessions_cwd_dir_in(home.path(), &cwd)
+        .join(info.id.to_string());
+    let deps = || SessionDeps {
+        sampling_client: crate::sampling::Client::new(xai_grok_sampler::SamplerConfig::default())
+            .unwrap(),
+        storage_mode: crate::config::StorageMode::Local,
+        auth_manager: None,
+        relay_sync: None,
+        gateway: None,
+        session_summary_model: "test-model".into(),
+        registry_title_sync: None,
+        search_index: crate::session::storage::search::SharedSearchIndex::never_indexed(),
+        session_kind: None,
+    };
+    let before_new = native_remembered_blob(&session, "before-new");
+    let (created, _) = new(&info, default_model_id(), deps()).await.unwrap();
+    assert!(
+        !super::native_durable::remembered(&before_new),
+        "creating a session trusted a file it did not sync"
+    );
+    let (respond_to, flushed) = tokio::sync::oneshot::channel();
+    created.tx.send(PersistenceMsg::FlushAndAck { respond_to }).unwrap();
+    let _ = flushed.await;
+    drop(created);
+    let before_resume = native_remembered_blob(&session, "before-resume");
+    let (_, resumed) = load_light(&info, None, false, deps()).await.unwrap();
+    assert!(
+        !super::native_durable::remembered(&before_resume),
+        "resuming a session trusted a file synced before the resume"
+    );
+    drop(resumed);
 }
 
 /// Rule 2: deleting a session through the adapter forgets the durable flags under it.
