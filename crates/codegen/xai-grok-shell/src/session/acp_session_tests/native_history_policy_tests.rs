@@ -7301,6 +7301,8 @@ struct U5aPrimarySession {
     >,
     lose_projection_reply: Arc<std::sync::atomic::AtomicBool>,
     native_notifications: Arc<std::sync::Mutex<Vec<Value>>>,
+    /// Swallow whole-history rewrites before they reach disk (a rewrite whose write was lost).
+    drop_chat_replace: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Drop for U5aPrimarySession {
@@ -7362,6 +7364,8 @@ impl U5aPrimarySession {
         let (checkpoint_tx, checkpoint_writes) = tokio::sync::mpsc::unbounded_channel();
         let capture_checkpoint = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let capture_source = capture_checkpoint.clone();
+        let drop_chat_replace = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let drop_replace = drop_chat_replace.clone();
         let real = persistence.tx.clone();
         let resolution_ack_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let ack_count = resolution_ack_count.clone();
@@ -7422,6 +7426,8 @@ impl U5aPrimarySession {
                             let _ = respond_to.send(result);
                         }
                     }
+                    PersistenceMsg::ReplaceChatHistory(_)
+                        if drop_replace.load(std::sync::atomic::Ordering::SeqCst) => {}
                     message => {
                         real.send(message).unwrap();
                     }
@@ -7567,6 +7573,7 @@ impl U5aPrimarySession {
             projection_acks,
             lose_projection_reply,
             native_notifications,
+            drop_chat_replace,
         }
     }
 }
