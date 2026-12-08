@@ -48,7 +48,32 @@ impl NativeHistorySession {
         max_attempts: u32,
         policy: NativeAckPolicy,
     ) -> Self {
-        let directory = tempfile::tempdir().unwrap();
+        Self::open(server, max_attempts, policy, None).await
+    }
+    /// Reopen the session `previous` wrote the way a resumed session does: a `Wake` open of the
+    /// same directory and a chat state rebuilt from the history loaded from disk.
+    async fn resume(server: &MockInferenceServer, mut previous: NativeHistorySession) -> Self {
+        let info = previous.actor.session_info.clone();
+        let directory = std::mem::replace(&mut previous.directory, tempfile::tempdir().unwrap());
+        for task in previous.tasks.drain(..) {
+            task.abort();
+            let _ = task.await;
+        }
+        drop(previous);
+        tokio::task::yield_now().await;
+        Self::open(server, 0, NativeAckPolicy::Pass, Some((directory, info))).await
+    }
+    async fn open(
+        server: &MockInferenceServer,
+        max_attempts: u32,
+        policy: NativeAckPolicy,
+        resume: Option<(tempfile::TempDir, crate::session::info::Info)>,
+    ) -> Self {
+        let resumed = resume.is_some();
+        let (directory, resumed_info) = match resume {
+            Some((directory, info)) => (directory, Some(info)),
+            None => (tempfile::tempdir().unwrap(), None),
+        };
         let config = xai_grok_sampler::SamplerConfig {
             base_url: server.url(),
             model: "test".into(),
@@ -58,12 +83,24 @@ impl NativeHistorySession {
             max_retries: Some(max_attempts),
             ..Default::default()
         };
-        let info = crate::session::info::Info {
+        let info = resumed_info.unwrap_or_else(|| crate::session::info::Info {
             id: acp::SessionId::new(format!(
                 "native-history-{}",
                 directory.path().file_name().unwrap().to_string_lossy()
             )),
             cwd: "/tmp".into(),
+        });
+        let history = if resumed {
+            use crate::session::storage::StorageAdapter;
+            crate::session::storage::JsonlStorageAdapter::with_explicit_session_dir(
+                directory.path().to_path_buf(),
+            )
+            .load_session(&info)
+            .await
+            .unwrap()
+            .chat_history
+        } else {
+            Vec::new()
         };
         let persistence = crate::session::persistence::new_with_explicit_dir(
             &info,
@@ -71,9 +108,13 @@ impl NativeHistorySession {
             acp::ModelId::new("test"),
             xai_grok_sampler::SamplingClient::new(config.clone()).unwrap(),
             "test".into(),
-            crate::session::persistence::ExplicitSessionOpen::New {
-                identity: None,
-                next_trace_turn: None,
+            if resumed {
+                crate::session::persistence::ExplicitSessionOpen::Wake
+            } else {
+                crate::session::persistence::ExplicitSessionOpen::New {
+                    identity: None,
+                    next_trace_turn: None,
+                }
             },
         )
         .await
@@ -117,6 +158,7 @@ impl NativeHistorySession {
         } else {
             persistence.tx.clone()
         };
+        let resumed_chat_tx = chat_tx.clone();
         let (gateway_tx, mut gateway_rx) = tokio::sync::mpsc::unbounded_channel();
         let gateway_task = tokio::task::spawn_local(async move {
             while let Some(message) = gateway_rx.recv().await {
@@ -134,6 +176,19 @@ impl NativeHistorySession {
             Box::new(crate::session::chat_persistence::ChannelChatPersistence::new(chat_tx)),
         )
         .await;
+        if resumed {
+            let config = actor.chat_state_handle.get_sampling_config().await.unwrap();
+            let (events, _events) = tokio::sync::mpsc::unbounded_channel();
+            actor.chat_state_handle = xai_chat_state::ChatStateActor::spawn(
+                history,
+                config,
+                Box::new(crate::session::chat_persistence::ChannelChatPersistence::new(
+                    resumed_chat_tx,
+                )),
+                events,
+                tokio_util::sync::CancellationToken::new(),
+            );
+        }
         actor.session_info = info;
         actor.max_retries = max_attempts;
         // These fixtures declare sampler attempts, not turn-level recovery attempts.
@@ -9804,6 +9859,17 @@ pub(crate) async fn native_projection_disk_fixture_with(
     prefix: Vec<ConversationItem>,
     tail: Vec<ConversationItem>,
 ) -> NativeProjectionDiskFixture {
+    native_projection_disk_fixture_with_owner_model(prefix, tail, "u5a").await
+}
+
+/// `native_projection_disk_fixture_with`, with the owning turn's replay domain on `owner_model`.
+/// A model other than the source turn's `u5a` makes the owning projection demote the source
+/// turn's native items, so the after image differs from `before`.
+pub(crate) async fn native_projection_disk_fixture_with_owner_model(
+    prefix: Vec<ConversationItem>,
+    tail: Vec<ConversationItem>,
+    owner_model: &str,
+) -> NativeProjectionDiskFixture {
     use xai_grok_sampling_types::conversation::native_search_history::*;
     let server = MockInferenceServer::start().await.unwrap();
     server.enqueue_response(
@@ -9865,6 +9931,28 @@ pub(crate) async fn native_projection_disk_fixture_with(
             .unwrap()
             .is_empty()
     );
+    if owner_model != "u5a" {
+        session
+            .actor
+            .models_manager
+            .set_current_model_id(acp::ModelId::new(owner_model.to_string()));
+        session
+            .actor
+            .handle_set_session_model(crate::session::SessionModelSwitch {
+                skip_prompt_rewrite: true,
+                ..test_model_switch(xai_grok_sampler::SamplerConfig {
+                    model: owner_model.into(),
+                    base_url: server.url(),
+                    api_key: Some("u5a-loopback".into()),
+                    api_backend: xai_grok_sampler::ApiBackend::Messages,
+                    context_window: 256_000,
+                    max_retries: Some(0),
+                    ..Default::default()
+                })
+            })
+            .await
+            .unwrap();
+    }
     session
         .capture_projection
         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -9888,8 +9976,8 @@ pub(crate) async fn native_projection_disk_fixture_with(
     let domain = NativeReplayDomain {
         backend: xai_grok_sampling_types::ApiBackend::Messages,
         dialect: NativeReplayDialect::Messages,
-        model: "u5a".into(),
-        row: "u5a".into(),
+        model: owner_model.into(),
+        row: owner_model.into(),
         provider: "offline".into(),
         deployment: "loopback".into(),
         deployment_revision: "1".into(),
@@ -18320,3 +18408,5 @@ fn kpw_assert_first_compound(
     assert_eq!(source_only(live), source_only(old) + gone, "{label}: the rewritten response's rows are not SourceOnly");
     assert_eq!(live.active.view_links.len(), old.active.view_links.len() - gone, "{label}: active links");
 }
+
+include!("selected_large_catalog_tests.rs");

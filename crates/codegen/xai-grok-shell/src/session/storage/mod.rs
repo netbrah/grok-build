@@ -71,24 +71,11 @@ fn write_bytes_atomic_with(
     }
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) fn sync_file_durable(file: &std::fs::File) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
-
-    file.sync_all()?;
-    fullfsync_raw(file.as_raw_fd())
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn fullfsync_raw(fd: std::os::fd::RawFd) -> io::Result<()> {
-    // macOS fsync may stop at volatile drive caches; F_FULLFSYNC requests stable media.
-    if unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) } == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(any(all(unix, not(target_os = "macos")), windows))]
+/// Flush `file` to stable storage. On Apple targets `File::sync_all` already issues
+/// `fcntl(F_FULLFSYNC)`, which reaches stable media rather than stopping at the drive cache
+/// (std `library/std/src/fs.rs:779-781` and `library/std/src/sys/fs/unix.rs:1381-1388` at tag
+/// 1.94.0), so no second full sync is needed.
+#[cfg(any(unix, windows))]
 pub(crate) fn sync_file_durable(file: &std::fs::File) -> io::Result<()> {
     file.sync_all()
 }
@@ -101,18 +88,9 @@ pub(crate) fn sync_file_durable(_file: &std::fs::File) -> io::Result<()> {
     ))
 }
 
-/// Fsync `dir` so entries just created or renamed into it survive power loss.
-#[cfg(target_os = "macos")]
-pub(crate) fn sync_dir_durable(dir: &Path) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
-
-    let file = std::fs::File::open(dir)?;
-    file.sync_all()?;
-    // Match file durability: macOS fsync may stop at volatile drive caches.
-    fullfsync_raw(file.as_raw_fd())
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
+/// Fsync `dir` so entries just created or renamed into it survive power loss. On Apple targets
+/// `sync_all` is `F_FULLFSYNC`, as for files.
+#[cfg(unix)]
 pub(crate) fn sync_dir_durable(dir: &Path) -> io::Result<()> {
     std::fs::File::open(dir)?.sync_all()
 }
