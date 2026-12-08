@@ -3008,6 +3008,7 @@ pub(crate) async fn new(
     } = deps;
     let root_dir = grok_home();
     let storage = JsonlStorageAdapter::with_root(root_dir);
+    storage.forget_native_durable_on_open(info);
 
     let mut summary = storage.init_session(info, model_id.clone()).await?;
     touch_worktree_for_session(info).await;
@@ -3112,6 +3113,7 @@ pub(crate) async fn new_with_explicit_dir(
         Some(probe) => storage.with_native_projection_probe(move |phase| probe(phase)),
         None => storage,
     });
+    storage.forget_native_durable_on_open(info);
 
     let is_wake = matches!(open, ExplicitSessionOpen::Wake);
     let (identity, next_trace_turn) = match open {
@@ -3272,6 +3274,7 @@ pub(crate) async fn load_light(
             None => return Err(e),
         },
     };
+    storage.forget_native_durable_on_open(&loaded_info);
     // Touch on load too: resuming must reset the worktree's gc expiry clock.
     touch_worktree_for_session(&loaded_info).await;
     if starts_attempt {
