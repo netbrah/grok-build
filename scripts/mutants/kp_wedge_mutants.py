@@ -149,6 +149,11 @@ MUTANTS = [
          old="        self.replace_conversation_with(items, false, false);",
          new="        let _ = items;",
          pkg="xai-grok-shell", tests=["n15w_spawn_install"]),
+    dict(id="M25", rule="(d) the on-disk session repair refuses under native authority",
+         file=f"{SH}/session/storage/jsonl/mod.rs",
+         old="guard_non_native_history_target(&self.chat_file(info)).map(drop)",
+         new="Ok(())",
+         pkg="xai-grok-shell", tests=["extensions::repair::tests::disk_repair_refuses"]),
 ]
 
 

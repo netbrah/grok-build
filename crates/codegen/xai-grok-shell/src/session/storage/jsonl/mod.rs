@@ -310,6 +310,12 @@ impl JsonlStorageAdapter {
     pub(super) fn updates_file(&self, info: &Info) -> PathBuf {
         self.session_dir(info).join(super::UPDATES_FILE)
     }
+    /// Refuse (an `InvalidData` error) when the session has native history authority: a plain
+    /// rewrite of its chat file would leave the native files describing the old history.
+    pub(crate) fn refuse_plain_rewrite_under_native_authority(&self, info: &Info) -> io::Result<()> {
+        guard_non_native_history_target(&self.chat_file(info)).map(drop)
+    }
+
     fn chat_file(&self, info: &Info) -> PathBuf {
         self.session_dir(info).join(super::CHAT_HISTORY_FILE)
     }
