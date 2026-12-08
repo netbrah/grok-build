@@ -2359,6 +2359,12 @@ pub(super) fn native_loaded_authority(
                     .iter()
                     .find(|link| link.source == source)
                     .ok_or(NativeUnavailable::InvalidReference)?;
+                if input
+                    .messages_replay_declarations
+                    .is_declaration_only(&raw, leaf, input.tools)
+                {
+                    continue;
+                }
                 let NativeEligibleMemberIdentity::Backed { eligible_ref } = &link.identity else {
                     return Err(NativeUnavailable::UnknownIdentity);
                 };

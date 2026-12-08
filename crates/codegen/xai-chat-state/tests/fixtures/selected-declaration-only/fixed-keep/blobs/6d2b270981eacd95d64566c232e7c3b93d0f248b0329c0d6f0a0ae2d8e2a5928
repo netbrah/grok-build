@@ -1,0 +1,1 @@
+{"type":"server_tool_use","id":"srvtoolu_test_agyxxk","name":"tool_search_tool_bm25","input":{"query":"fleet volume get size check token","limit":10}}

@@ -1,0 +1,1 @@
+{"version":1,"namespace_kind":"grok_build","qualified_namespace":"grok_build","child_name":"get_command_or_subagent_output","schema":{"kind":"eligible_schema","byte_len":976,"digest":"53ea8c97ab4a9d033c17a21092d6fd48ce41763b8e7847fb1f30063f40414bb3"},"binding":{"kind":"producing_binding","byte_len":150,"digest":"b8ce1fcc843bda8d71d15bf2f27389ec74a4430c80d4c99a247eaccf89c6b657"}}

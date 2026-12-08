@@ -471,9 +471,12 @@ pub mod native {
                 blobs: &self.blobs,
                 authorship: &authorship,
             };
+            let messages_replay_declarations =
+                NativeMessagesReplayDeclarations::for_request(request, route);
             prepare_native_history_core(
                 &history,
                 &NativeProjectionInputs {
+                    messages_replay_declarations: &messages_replay_declarations,
                     target_model_id: &domain.model,
                     target: route,
                     tools: &request.tools,
@@ -693,6 +696,7 @@ pub mod native {
             let checked = prepare_native_history_core(
                 &history,
                 &NativeProjectionInputs {
+                    messages_replay_declarations: &xai_grok_sampling_types::conversation::native_search_history::NativeMessagesReplayDeclarations::default(),
                     target_model_id: &domain.model,
                     target: &route,
                     tools: &[],
@@ -5760,6 +5764,837 @@ pub mod native {
             next.seal_capacity()?;
             next.validate()?;
             Ok(next)
+        }
+    }
+    #[cfg(test)]
+    mod selected_declaration_fixture_tests {
+        use super::*;
+        use serde_json::json;
+
+        fn fixture_inputs(
+            names: &[&str],
+        ) -> (Vec<xai_grok_sampling_types::ToolSpec>, NativeEligibleInputs) {
+            let mut entries = Vec::new();
+            let tools: Vec<_> = names.iter().enumerate().map(|(position, name)| {
+                let spec = xai_grok_sampling_types::ToolSpec {
+                    name: (*name).into(), description: Some("Synthetic fixture client".into()),
+                    parameters: json!({"type":"object","properties":{},"additionalProperties":false}),
+                    exposure: xai_grok_sampling_types::ToolExposure::Deferred,
+                };
+                let schema: Arc<[u8]> = serde_json::to_vec(&spec.parameters).unwrap().into();
+                entries.push(NativeEligibleEntry::checked(position, NativeNamespaceKind::GrokBuild,
+                    "fixture".into(), (*name).into(), spec.clone(), schema.clone(),
+                    digest(&schema)).unwrap());
+                spec
+            }).collect();
+            let inputs = NativeEligibleInputs::checked(entries, tools.len()).unwrap();
+            (tools, inputs)
+        }
+
+        fn fixture_checkpoint(case: &str) -> (NativeCheckpoint, Vec<ConversationItem>) {
+            let legacy = case.starts_with("v1");
+            let exception = if case.ends_with("placeholder") {
+                "DeferredToolPlaceholder"
+            } else if case == "regex" {
+                "tool_search_tool_regex"
+            } else if case == "web" {
+                "web_search"
+            } else {
+                "tool_search_tool_bm25"
+            };
+            let historical_collision =
+                case.starts_with("backed-absent") || case.starts_with("collision");
+            let names = if historical_collision {
+                vec!["ordinary_client", exception]
+            } else {
+                vec!["ordinary_client"]
+            };
+            let (_, inputs) = fixture_inputs(&names);
+            let mut raw = Vec::new();
+            for index in 0..if case == "v2" || case == "v3" { 3 } else { 1 } {
+                let id = format!("srvtoolu_fixture_{index}");
+                raw.push(json!({"type":"server_tool_use","id":id,"name":"tool_search_tool_bm25","input":{"query":"synthetic"}}));
+                let mut references =
+                    if case == "ordinary" || index == 0 && (case == "v2" || case == "v3") {
+                        vec![json!({"type":"tool_reference","tool_name":"ordinary_client"})]
+                    } else {
+                        vec![
+                            json!({"type":"tool_reference","tool_name":"ordinary_client"}),
+                            json!({"type":"tool_reference","tool_name":exception}),
+                        ]
+                    };
+                if legacy || case.starts_with("collision") {
+                    references = vec![json!({"type":"tool_reference","tool_name":exception})];
+                }
+                if case == "unknown" {
+                    references.push(json!({"type":"tool_reference","tool_name":"departed_tool"}));
+                }
+                raw.push(json!({"type":"tool_search_tool_result","tool_use_id":id,
+                    "content":{"type":"tool_search_tool_search_result","tool_references":references}}));
+            }
+            let items: Vec<_> = raw
+                .iter()
+                .map(|value| ConversationItem::Discovery {
+                    item: xai_grok_sampling_types::tool_search::ToolSearchItem::from_wire(
+                        value.clone(),
+                    )
+                    .unwrap(),
+                })
+                .collect();
+            let mut attempt = NativeAttemptEvidence {
+                attempt: 1,
+                admitted: true,
+                response_started: true,
+                provider_response_id: Some(json!("msg_synthetic_fixture")),
+                source_stop_reason: Some("end_turn".into()),
+                stream_complete: true,
+                status: NativeResponseStatus::Accepted,
+                blocks: raw
+                    .iter()
+                    .enumerate()
+                    .map(|(index, value)| NativeCapturedBlock {
+                        wire_index: index as u32,
+                        arrival_ordinal: index as u64,
+                        raw: value.to_string(),
+                        partial_json: None,
+                        state: NativeBlockState::ClosedFaithful,
+                    })
+                    .collect(),
+                usage: BTreeMap::from([
+                    ("input_tokens".into(), json!(1)),
+                    ("output_tokens".into(), json!(0)),
+                ]),
+                messages_metadata: NativeMessagesCapture::CompatibilityUnrecorded,
+                latency_ms: Some(1),
+                http_dispatches: 1,
+                observed_bytes: 1024,
+                failed_block: None,
+                view_roles: items
+                    .iter()
+                    .enumerate()
+                    .map(|(index, _)| Some((index as u64, "Discovery".into())))
+                    .collect(),
+                view_digests: items
+                    .iter()
+                    .map(|item| history_boundary(std::slice::from_ref(item)).unwrap().digest)
+                    .collect(),
+            };
+            if case == "v3" {
+                attempt.messages_metadata = serde_json::from_value(json!({"Observed":{
+                    "observations":[{"ordinal":0,"kind":"MessageStart","terminal":false,"usage":{"Value":{"input_tokens":1,"output_tokens":0}},"stop_reason":"Null","stop_sequence":"Missing","stop_details":"Missing"},
+                        {"ordinal":1,"kind":"MessageDelta","terminal":true,"usage":{"Value":{"input_tokens":1,"output_tokens":0}},"stop_reason":{"Value":"end_turn"},"stop_sequence":"Missing","stop_details":"Missing"}],
+                    "finalized":{"usage":{"Value":{"input_tokens":1,"output_tokens":0}},"stop_reason":{"Value":"end_turn"},"stop_sequence":"Missing","stop_details":"Missing","terminal_observation":1},"coverage":"Complete"
+                }})).unwrap();
+            }
+            let lease = NativeCaptureLease::issue(
+                "selected-fixture".into(),
+                "fixture-request".into(),
+                1,
+                1,
+                NATIVE_SOURCE_BYTES,
+            );
+            let mut checkpoint = NativeCheckpoint::append_with_identity(
+                None,
+                &lease,
+                &[Arc::new(attempt)],
+                &[],
+                (!legacy).then_some(&inputs),
+            )
+            .unwrap();
+            if case == "v1-f" {
+                checkpoint
+                    .active
+                    .dispositions
+                    .insert(checkpoint.ledger.groups[0].key.clone(), "F".into());
+            } else if case == "v2" || case == "v3" {
+                checkpoint
+                    .active
+                    .dispositions
+                    .insert(checkpoint.ledger.groups[0].key.clone(), "KEEP".into());
+                checkpoint
+                    .active
+                    .dispositions
+                    .insert(checkpoint.ledger.groups[2].key.clone(), "F".into());
+            }
+            fixture_reseal(&mut checkpoint);
+            checkpoint.validate().unwrap();
+            (checkpoint, items)
+        }
+
+        fn fixture_reseal(checkpoint: &mut NativeCheckpoint) {
+            checkpoint.blobs.retain(|digest, _| {
+                !matches!(
+                    checkpoint.blob_kinds[digest].as_str(),
+                    "source" | "active" | "ledger"
+                )
+            });
+            checkpoint
+                .blob_kinds
+                .retain(|digest, _| checkpoint.blobs.contains_key(digest));
+            checkpoint.record.source = add_blob(
+                &mut checkpoint.blobs,
+                &mut checkpoint.blob_kinds,
+                "source",
+                source_profile_encoding(&checkpoint.source, &checkpoint.identity).unwrap(),
+            )
+            .unwrap();
+            checkpoint.record.lineage.source_digest = checkpoint.record.source.digest.clone();
+            checkpoint.ledger.source_digest = checkpoint.record.source.digest.clone();
+            for link in checkpoint
+                .ledger
+                .accounting
+                .iter_mut()
+                .chain(&mut checkpoint.active.view_links)
+            {
+                link.source_digest = checkpoint.record.source.digest.clone();
+            }
+            if let NativeIdentityExtension::Revision2 {
+                eligible_member_accounting,
+                ..
+            } = &mut checkpoint.identity
+            {
+                for witness in eligible_member_accounting {
+                    witness.source_digest = checkpoint.record.source.digest.clone();
+                }
+            }
+            checkpoint.record.active = add_json(
+                &mut checkpoint.blobs,
+                &mut checkpoint.blob_kinds,
+                "active",
+                &checkpoint.active,
+                NATIVE_ACTIVE_BYTES,
+            )
+            .unwrap();
+            checkpoint.ledger.active_digest = checkpoint.record.active.digest.clone();
+            checkpoint.record.ledger = add_blob(
+                &mut checkpoint.blobs,
+                &mut checkpoint.blob_kinds,
+                "ledger",
+                ledger_profile_encoding(
+                    &checkpoint.ledger,
+                    &checkpoint.identity,
+                    &checkpoint.messages_metadata,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            checkpoint.bytes = encode_native(&checkpoint.record, NATIVE_CONTROL_BYTES)
+                .unwrap()
+                .into();
+            checkpoint.seal_capacity().unwrap();
+        }
+
+        fn fixture_normalized(checkpoint: &NativeCheckpoint) -> serde_json::Value {
+            let (links, accounting) = match &checkpoint.identity {
+                NativeIdentityExtension::Revision1Unknown => (json!(null), json!(null)),
+                NativeIdentityExtension::Revision2 {
+                    eligible_member_links,
+                    eligible_member_accounting,
+                } => (
+                    json!(eligible_member_links),
+                    json!(eligible_member_accounting),
+                ),
+            };
+            let messages = match &checkpoint.messages_metadata {
+                NativeMessagesMetadataState::LegacyUnrecorded => json!(null),
+                NativeMessagesMetadataState::Revision3 {
+                    messages_response_metadata,
+                } => json!(messages_response_metadata),
+            };
+            json!({"record":checkpoint.record,"source":checkpoint.source,"active":checkpoint.active,
+                "ledger":checkpoint.ledger,"eligible_links":links,"eligible_accounting":accounting,"messages_metadata":messages})
+        }
+
+        fn fixture_export(
+            directory: &std::path::Path,
+            case: &str,
+            checkpoint: &NativeCheckpoint,
+            items: &[ConversationItem],
+            producer: &str,
+        ) {
+            let decoded = NativeCheckpoint::decode(checkpoint.bytes.to_vec(), |reference| {
+                Ok(checkpoint.blobs[&reference.digest].to_vec())
+            })
+            .unwrap();
+            assert!(
+                fixture_normalized(&decoded) == fixture_normalized(checkpoint),
+                "generated decode mismatch"
+            );
+            checkpoint.matches_history(items).unwrap();
+            std::fs::create_dir_all(directory.join("blobs")).unwrap();
+            let mut files = BTreeMap::new();
+            for (name, bytes) in [
+                ("checkpoint.json".to_owned(), checkpoint.bytes.to_vec()),
+                (
+                    "history.json".to_owned(),
+                    serde_json::to_vec(items).unwrap(),
+                ),
+                (
+                    "expected.json".to_owned(),
+                    serde_json::to_vec(&fixture_normalized(&decoded)).unwrap(),
+                ),
+            ]
+            .into_iter()
+            .chain(
+                decoded
+                    .blobs
+                    .iter()
+                    .map(|(digest, bytes)| (format!("blobs/{digest}"), bytes.to_vec())),
+            ) {
+                let digest = digest(&bytes);
+                std::fs::write(directory.join(&name), bytes).unwrap();
+                files.insert(name, digest);
+            }
+            let manifest = json!({"producer_commit":producer,"profile":checkpoint.record.schema_version,"case":case,"files":files});
+            std::fs::write(
+                directory.join("case.json"),
+                serde_json::to_vec_pretty(&manifest).unwrap(),
+            )
+            .unwrap();
+        }
+
+        #[test]
+        fn selected_generate_old_checkpoint_bundles() {
+            let Some(directory) = std::env::var_os("SELECTED_COMPAT_GENERATE") else {
+                return;
+            };
+            let producer = std::env::var("SELECTED_ORACLE_PRODUCER").unwrap();
+            assert_eq!(producer.len(), 40);
+            for case in [
+                "v1-nonf",
+                "v1-f",
+                "v2",
+                "v3",
+                "backed-absent-bm25",
+                "backed-absent-placeholder",
+            ] {
+                let (checkpoint, items) = fixture_checkpoint(case);
+                fixture_export(
+                    &std::path::PathBuf::from(&directory).join(case),
+                    case,
+                    &checkpoint,
+                    &items,
+                    &producer,
+                );
+            }
+        }
+
+        fn fixture_domain() -> NativeReplayDomain {
+            NativeReplayDomain {
+                backend: xai_grok_sampling_types::ApiBackend::Messages,
+                dialect:
+                    xai_grok_sampling_types::conversation::projection::NativeReplayDialect::Messages,
+                model: "test".into(),
+                row: "selected-fixture".into(),
+                provider: "offline".into(),
+                deployment: "synthetic".into(),
+                deployment_revision: "1".into(),
+                endpoint: "http://127.0.0.1/v1/messages".into(),
+                principal: "synthetic".into(),
+            }
+        }
+
+        fn fixture_request(
+            items: Vec<ConversationItem>,
+            names: &[&str],
+        ) -> xai_grok_sampling_types::ConversationRequest {
+            let (tools, inputs) = fixture_inputs(names);
+            let admission = xai_grok_sampling_types::SearchAdmission::for_row(true, &tools);
+            xai_grok_sampling_types::ConversationRequest {
+                items,
+                tools,
+                model: Some("test".into()),
+                search_admission: Some(admission),
+                native_eligible_inputs: Some(Arc::new(inputs)),
+                ..Default::default()
+            }
+        }
+
+        fn fixture_core(
+            checkpoint: &NativeCheckpoint,
+            request: &xai_grok_sampling_types::ConversationRequest,
+        ) -> Result<NativeHistoryCore, NativeUnavailable> {
+            use xai_grok_sampling_types::conversation::projection::{Boundary, TargetRoute};
+            let route = TargetRoute::new(
+                xai_grok_sampling_types::ApiBackend::Messages,
+                Boundary::Vertex,
+                request.search_admission.unwrap(),
+            );
+            checkpoint.core_for_request(
+                request,
+                &route,
+                &fixture_domain(),
+                &NativePendingContext::default(),
+            )
+        }
+
+        #[test]
+        fn selected_declarations_keep_and_never_load_client_authority() {
+            use xai_grok_sampling_types::conversation::projection::NativeHistoryAction::Keep;
+            for case in [
+                "bm25",
+                "placeholder",
+                "regex",
+                "backed-absent-bm25",
+                "backed-absent-placeholder",
+            ] {
+                let (checkpoint, items) = fixture_checkpoint(case);
+                let before = fixture_normalized(&checkpoint);
+                let mut request = fixture_request(items, &["ordinary_client"]);
+                if case == "regex" {
+                    request.server_tools = Some(vec!["tool_search_tool_regex_20251119".into()]);
+                }
+                let core = fixture_core(&checkpoint, &request).unwrap();
+                assert!(
+                    core.decision
+                        .groups
+                        .iter()
+                        .all(|group| group.action == Keep),
+                    "declared native result must keep: {case}"
+                );
+                assert_eq!(core.loaded.definitions.len(), 1);
+                assert_eq!(
+                    core.loaded.definitions[0].invocation_name,
+                    "ordinary_client"
+                );
+                assert!(
+                    core.loaded
+                        .promotion_names
+                        .iter()
+                        .all(|name| name == "ordinary_client")
+                );
+                assert!(
+                    core.loaded
+                        .names
+                        .iter()
+                        .all(|(name, _)| name == "ordinary_client")
+                );
+                let (control, control_items) = fixture_checkpoint("ordinary");
+                let control_core = fixture_core(
+                    &control,
+                    &fixture_request(control_items, &["ordinary_client"]),
+                )
+                .unwrap();
+                assert!(
+                    core.loaded == control_core.loaded,
+                    "declaration-only references grant no client schema or cache authority"
+                );
+                assert!(
+                    fixture_normalized(&checkpoint) == before,
+                    "preparation must not rewrite capture evidence"
+                );
+                let NativeIdentityExtension::Revision2 {
+                    eligible_member_links,
+                    ..
+                } = &checkpoint.identity
+                else {
+                    unreachable!()
+                };
+                assert_eq!(
+                    core.accounting.references.len(),
+                    eligible_member_links.len()
+                );
+                for (reference, link) in
+                    core.accounting.references.iter().zip(eligible_member_links)
+                {
+                    assert!(reference.source == link.source && reference.identity == link.identity);
+                }
+            }
+        }
+
+        #[test]
+        fn selected_declarations_fail_closed_for_unemitted_and_unknown_names() {
+            use xai_grok_sampling_types::conversation::projection::NativeHistoryAction::F;
+            for (case, admitted, configured) in [
+                ("regex", true, None),
+                (
+                    "placeholder",
+                    false,
+                    Some("tool_search_tool_regex_20251119"),
+                ),
+                ("unknown", true, None),
+                ("web", true, Some("web_search_20250305")),
+            ] {
+                let (checkpoint, items) = fixture_checkpoint(case);
+                let mut request = fixture_request(items, &["ordinary_client"]);
+                request.search_admission = Some(xai_grok_sampling_types::SearchAdmission::for_row(
+                    admitted,
+                    &request.tools,
+                ));
+                request.server_tools = configured.map(|name| vec![name.into()]);
+                let body =
+                    serde_json::to_value(xai_grok_sampling_types::build_messages_request(&request))
+                        .unwrap();
+                let tools = body["tools"].as_array().unwrap();
+                if !admitted {
+                    assert!(
+                        tools
+                            .iter()
+                            .any(|tool| tool["name"] == "tool_search_tool_regex")
+                    );
+                    assert!(
+                        !tools
+                            .iter()
+                            .any(|tool| tool["name"] == "DeferredToolPlaceholder"
+                                || tool["name"] == "tool_search_tool_bm25")
+                    );
+                }
+                if case == "web" {
+                    assert!(tools.iter().any(|tool| tool["name"] == "web_search"));
+                }
+                let core = fixture_core(&checkpoint, &request).unwrap();
+                assert!(
+                    core.decision.groups.iter().all(|group| group.action == F),
+                    "undeclared or unknown result must demote: {case}"
+                );
+                assert!(core.loaded.definitions.is_empty());
+            }
+        }
+
+        #[test]
+        fn selected_current_client_collision_keeps_client_validation() {
+            use xai_grok_sampling_types::conversation::projection::NativeHistoryAction::{F, Keep};
+            for (case, name) in [
+                ("collision-bm25", "tool_search_tool_bm25"),
+                ("collision-placeholder", "DeferredToolPlaceholder"),
+            ] {
+                let (checkpoint, items) = fixture_checkpoint(case);
+                let mut request = fixture_request(items, &["ordinary_client", name]);
+                let core = fixture_core(&checkpoint, &request).unwrap();
+                assert_eq!(core.decision.groups[0].action, Keep);
+                assert!(
+                    core.loaded
+                        .definitions
+                        .iter()
+                        .any(|definition| definition.invocation_name == name)
+                );
+                request.native_eligible_inputs = None;
+                assert_eq!(
+                    fixture_core(&checkpoint, &request).unwrap().decision.groups[0].action,
+                    F
+                );
+                let (mut tools, _) = fixture_inputs(&["ordinary_client", name]);
+                tools[1].parameters =
+                    json!({"type":"object","properties":{"changed":{"type":"string"}}});
+                request.tools = tools;
+                let entries = request
+                    .tools
+                    .iter()
+                    .enumerate()
+                    .map(|(position, spec)| {
+                        let schema: Arc<[u8]> =
+                            serde_json::to_vec(&spec.parameters).unwrap().into();
+                        NativeEligibleEntry::checked(
+                            position,
+                            NativeNamespaceKind::GrokBuild,
+                            "fixture".into(),
+                            spec.name.clone(),
+                            spec.clone(),
+                            schema.clone(),
+                            digest(&schema),
+                        )
+                        .unwrap()
+                    })
+                    .collect();
+                request.native_eligible_inputs = Some(Arc::new(
+                    NativeEligibleInputs::checked(entries, request.tools.len()).unwrap(),
+                ));
+                assert_eq!(
+                    fixture_core(&checkpoint, &request).unwrap().decision.groups[0].action,
+                    F
+                );
+            }
+        }
+
+        #[test]
+        fn selected_old_f_remains_f_while_new_declared_group_keeps() {
+            use xai_grok_sampling_types::conversation::projection::NativeHistoryAction::{F, Keep};
+            let (checkpoint, items) = fixture_checkpoint("v2");
+            let source_before = checkpoint.source.clone();
+            let core =
+                fixture_core(&checkpoint, &fixture_request(items, &["ordinary_client"])).unwrap();
+            assert_eq!(
+                core.decision
+                    .groups
+                    .iter()
+                    .map(|group| group.action.clone())
+                    .collect::<Vec<_>>(),
+                vec![Keep, Keep, F]
+            );
+            assert!(checkpoint.source == source_before);
+        }
+
+        fn fixture_decode(
+            checkpoint: &NativeCheckpoint,
+        ) -> Result<NativeCheckpoint, NativeUnavailable> {
+            NativeCheckpoint::decode(checkpoint.bytes.to_vec(), |reference| {
+                checkpoint
+                    .blobs
+                    .get(&reference.digest)
+                    .map(|bytes| bytes.to_vec())
+                    .ok_or(NativeUnavailable::InvalidReference)
+            })
+        }
+
+        #[test]
+        fn selected_exceptional_backed_snapshot_corruption_refuses() {
+            for case in ["backed-absent-bm25", "backed-absent-placeholder"] {
+                for fault in ["binding", "schema-kind", "schema-bytes"] {
+                    let (mut checkpoint, items) = fixture_checkpoint(case);
+                    let old = checkpoint.source.eligible_snapshots[1].clone();
+                    let mut snapshot: NativeEligibleSnapshot =
+                        serde_json::from_slice(&checkpoint.blobs[&old.digest]).unwrap();
+                    if fault == "schema-bytes" {
+                        checkpoint.blobs.insert(
+                            snapshot.schema.digest.clone(),
+                            Arc::from(b"corrupt".as_slice()),
+                        );
+                    } else {
+                        if fault == "binding" {
+                            snapshot.binding = add_json(&mut checkpoint.blobs, &mut checkpoint.blob_kinds,
+                                "producing_binding", &json!({"request":"different-fixture","generation":1,"origin":{"status":"Unknown"}}), NATIVE_SOURCE_BYTES).unwrap();
+                        } else {
+                            snapshot.schema.kind = "raw_block".into();
+                        }
+                        checkpoint.blobs.remove(&old.digest);
+                        checkpoint.blob_kinds.remove(&old.digest);
+                        let replacement = add_json(
+                            &mut checkpoint.blobs,
+                            &mut checkpoint.blob_kinds,
+                            "eligible_snapshot",
+                            &snapshot,
+                            NATIVE_SNAPSHOT_BYTES,
+                        )
+                        .unwrap();
+                        checkpoint.source.eligible_snapshots[1] = replacement.clone();
+                        let NativeIdentityExtension::Revision2 {
+                            eligible_member_links,
+                            ..
+                        } = &mut checkpoint.identity
+                        else {
+                            unreachable!()
+                        };
+                        for link in eligible_member_links {
+                            if let NativeEligibleMemberIdentity::Backed { eligible_ref } =
+                                &mut link.identity
+                            {
+                                if *eligible_ref == old {
+                                    *eligible_ref = replacement.clone();
+                                }
+                            }
+                        }
+                    }
+                    fixture_reseal(&mut checkpoint);
+                    assert!(
+                        matches!(
+                            checkpoint.validate(),
+                            Err(NativeUnavailable::InvalidReference)
+                        ),
+                        "validator must reject {case} {fault}"
+                    );
+                    assert!(
+                        fixture_decode(&checkpoint).is_err(),
+                        "decoder must reject {case} {fault}"
+                    );
+                    assert!(
+                        matches!(
+                            fixture_core(
+                                &checkpoint,
+                                &fixture_request(items, &["ordinary_client"])
+                            ),
+                            Err(NativeUnavailable::InvalidReference)
+                        ),
+                        "core must reject {case} {fault}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn selected_malformed_identity_evidence_refuses() {
+            for fault in ["missing-link", "witness-digest", "capacity"] {
+                let (mut checkpoint, items) = fixture_checkpoint("bm25");
+                let NativeIdentityExtension::Revision2 {
+                    eligible_member_links,
+                    ..
+                } = &mut checkpoint.identity
+                else {
+                    unreachable!()
+                };
+                if fault == "missing-link" {
+                    eligible_member_links.pop();
+                }
+                if fault == "capacity" {
+                    eligible_member_links.last_mut().unwrap().identity =
+                        NativeEligibleMemberIdentity::Unavailable {
+                            reason: NativeUnavailable::Capacity,
+                        };
+                }
+                fixture_reseal(&mut checkpoint);
+                if fault == "witness-digest" {
+                    let NativeIdentityExtension::Revision2 {
+                        eligible_member_accounting,
+                        ..
+                    } = &mut checkpoint.identity
+                    else {
+                        unreachable!()
+                    };
+                    eligible_member_accounting.last_mut().unwrap().source_digest = "0".repeat(64);
+                    checkpoint.blobs.remove(&checkpoint.record.ledger.digest);
+                    checkpoint
+                        .blob_kinds
+                        .remove(&checkpoint.record.ledger.digest);
+                    checkpoint.record.ledger = add_blob(
+                        &mut checkpoint.blobs,
+                        &mut checkpoint.blob_kinds,
+                        "ledger",
+                        ledger_profile_encoding(
+                            &checkpoint.ledger,
+                            &checkpoint.identity,
+                            &checkpoint.messages_metadata,
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+                    checkpoint.bytes = encode_native(&checkpoint.record, NATIVE_CONTROL_BYTES)
+                        .unwrap()
+                        .into();
+                    checkpoint.seal_capacity().unwrap();
+                }
+                assert!(
+                    matches!(
+                        fixture_decode(&checkpoint),
+                        Err(NativeUnavailable::InvalidReference)
+                    ),
+                    "decode must reject {fault}"
+                );
+                assert!(
+                    matches!(
+                        fixture_core(&checkpoint, &fixture_request(items, &["ordinary_client"])),
+                        Err(NativeUnavailable::InvalidReference)
+                    ),
+                    "core must reject {fault}"
+                );
+            }
+        }
+
+        #[test]
+        fn selected_legacy_capture_upgrade_supplies_declaration_witnesses() {
+            use xai_grok_sampling_types::conversation::projection::NativeHistoryAction::{F, Keep};
+            for case in ["v1-nonf", "v1-f"] {
+                let (checkpoint, items) = fixture_checkpoint(case);
+                let request = fixture_request(items.clone(), &["ordinary_client"]);
+                assert_eq!(
+                    fixture_core(&checkpoint, &request).unwrap().decision.groups[0].action,
+                    F
+                );
+                let text = json!({"type":"text","text":"synthetic capture upgrade"});
+                let attempt = NativeAttemptEvidence {
+                    attempt: 1,
+                    admitted: true,
+                    response_started: true,
+                    provider_response_id: Some(json!("msg_upgrade")),
+                    source_stop_reason: Some("end_turn".into()),
+                    stream_complete: true,
+                    status: NativeResponseStatus::Accepted,
+                    blocks: vec![NativeCapturedBlock {
+                        wire_index: 0,
+                        arrival_ordinal: 0,
+                        raw: text.to_string(),
+                        partial_json: None,
+                        state: NativeBlockState::ClosedFaithful,
+                    }],
+                    usage: BTreeMap::new(),
+                    messages_metadata: NativeMessagesCapture::CompatibilityUnrecorded,
+                    latency_ms: Some(1),
+                    http_dispatches: 1,
+                    observed_bytes: 128,
+                    failed_block: None,
+                    view_roles: vec![],
+                    view_digests: vec![],
+                };
+                let lease = NativeCaptureLease::issue(
+                    "selected-fixture".into(),
+                    "upgrade-request".into(),
+                    2,
+                    2,
+                    NATIVE_SOURCE_BYTES,
+                );
+                let upgraded = NativeCheckpoint::append_with_identity(
+                    Some(&checkpoint),
+                    &lease,
+                    &[Arc::new(attempt)],
+                    &items,
+                    request.native_eligible_inputs.as_deref(),
+                )
+                .unwrap();
+                assert_eq!(upgraded.record.schema_version, 2);
+                let core = fixture_core(&upgraded, &request).unwrap();
+                assert_eq!(
+                    core.decision.groups[0].action,
+                    if case == "v1-f" { F } else { Keep }
+                );
+                assert!(core.loaded.definitions.is_empty());
+                upgraded.validate().unwrap();
+            }
+        }
+
+        #[test]
+        fn selected_historical_backed_declarations_keep_without_current_client() {
+            use xai_grok_sampling_types::conversation::projection::NativeHistoryAction::Keep;
+            for case in ["backed-absent-bm25", "backed-absent-placeholder"] {
+                let (checkpoint, items) = fixture_checkpoint(case);
+                let original = fixture_normalized(&checkpoint);
+                let core = fixture_core(&checkpoint, &fixture_request(items, &["ordinary_client"]))
+                    .unwrap();
+                assert!(
+                    core.decision
+                        .groups
+                        .iter()
+                        .all(|group| group.action == Keep),
+                    "historical declaration snapshot must keep: {case}"
+                );
+                assert!(
+                    core.loaded
+                        .definitions
+                        .iter()
+                        .all(|definition| definition.invocation_name == "ordinary_client")
+                );
+                assert_eq!(core.loaded.definitions.len(), 1);
+                for member in &core.decision.members {
+                    let block = checkpoint
+                        .source
+                        .ordered_blocks
+                        .iter()
+                        .find(|block| block.coordinates == member.source)
+                        .unwrap();
+                    let raw: serde_json::Value =
+                        serde_json::from_slice(&checkpoint.blobs[&block.block.digest]).unwrap();
+                    assert!(member.raw.as_ref() == Some(&raw));
+                }
+                assert!(fixture_normalized(&checkpoint) == original);
+            }
+        }
+        #[test]
+        fn selected_unknown_reference_atomically_demotes() {
+            let (checkpoint, items) = fixture_checkpoint("unknown");
+            let core =
+                fixture_core(&checkpoint, &fixture_request(items, &["ordinary_client"])).unwrap();
+            assert_eq!(
+                core.decision.groups[0].action,
+                xai_grok_sampling_types::conversation::projection::NativeHistoryAction::F
+            );
+        }
+
+        #[test]
+        fn selected_undeclared_regex_reference_atomically_demotes() {
+            let (checkpoint, items) = fixture_checkpoint("regex");
+            let core =
+                fixture_core(&checkpoint, &fixture_request(items, &["ordinary_client"])).unwrap();
+            assert_eq!(
+                core.decision.groups[0].action,
+                xai_grok_sampling_types::conversation::projection::NativeHistoryAction::F
+            );
         }
     }
 }

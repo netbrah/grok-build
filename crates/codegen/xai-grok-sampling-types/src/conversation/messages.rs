@@ -918,6 +918,110 @@ fn d2_answer_reference_names(item: &tool_search::ToolSearchItem) -> Vec<String> 
     names
 }
 
+pub(super) struct GeneratedMessagesDeclarations {
+    configured: Vec<crate::messages::ToolParam>,
+    placeholder: Option<crate::messages::ToolParam>,
+    fallback: Option<crate::messages::ToolParam>,
+}
+
+impl GeneratedMessagesDeclarations {
+    pub(super) fn replay_names(&self) -> std::collections::BTreeSet<String> {
+        use crate::messages::{ToolParam, ToolServer};
+        let mut names: std::collections::BTreeSet<_> = self
+            .configured
+            .iter()
+            .chain(self.fallback.iter())
+            .filter_map(|tool| match tool {
+                ToolParam::Server(
+                    ToolServer::ToolSearchToolBm2520251119 { name, .. }
+                    | ToolServer::ToolSearchToolRegex20251119 { name, .. },
+                ) => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        if let Some(ToolParam::Custom(placeholder)) = &self.placeholder {
+            names.insert(placeholder.name.clone());
+        }
+        names
+    }
+}
+
+pub(super) fn generated_messages_declarations(
+    req: &ConversationRequest,
+) -> GeneratedMessagesDeclarations {
+    use crate::messages::{ToolParam, ToolServer};
+    let configured = {
+        let mut emitted = Vec::new();
+        // Canonical dated type strings (the config layer resolved family
+        // names + soft-refused unknown slugs).
+        if let Some(ref members) = req.server_tools {
+            for t in members {
+                match crate::messages::server_tool_from_type(t) {
+                    Some(mut member) => {
+                        // mcp_toolset: the producer fills the required
+                        // mcp_server_name from the row's pairing key. The
+                        // config layer HARD-refuses pairing violations,
+                        // so the None arm is a defensive backstop, never
+                        // a panic (SDD §3.5, FIX-PASS R4/R5).
+                        if let crate::messages::ToolServer::McpToolset {
+                            ref mut mcp_server_name,
+                            ..
+                        } = member
+                        {
+                            match req.mcp_toolset_server.clone() {
+                                Some(name) => *mcp_server_name = name,
+                                None => {
+                                    tracing::warn!(
+                                        "mcp_toolset without mcp_toolset_server \
+                                         (config-layer hard-refusal backstop); \
+                                         skipping member"
+                                    );
+                                    continue;
+                                }
+                            }
+                        }
+                        emitted.push(ToolParam::Server(member));
+                    }
+                    None => tracing::warn!(
+                        type = %t,
+                        "unknown server-tool type string (config-layer \
+                         validated); skipping"
+                    ),
+                }
+            }
+        }
+        emitted
+    };
+    let admitted = req.search_admission.is_some_and(SearchAdmission::admitted);
+    let placeholder = admitted.then(|| ToolParam::Custom(crate::messages::ToolCustom {
+        name: "DeferredToolPlaceholder".to_owned(),
+        description: Some("Reserved placeholder that keeps deferred tool loading active; never call this tool.".to_owned()),
+        input_schema: serde_json::json!({"type":"object","properties":{}}),
+        cache_control: None, defer_loading: Some(true),
+    }));
+    let fallback = (admitted
+        && !configured.iter().any(|tool| {
+            matches!(
+                tool,
+                ToolParam::Server(ToolServer::ToolSearchToolBm2520251119 { .. })
+            )
+        }))
+    .then(|| {
+        ToolParam::Server(ToolServer::ToolSearchToolBm2520251119 {
+            name: "tool_search_tool_bm25".to_owned(),
+            allowed_callers: None,
+            cache_control: None,
+            defer_loading: None,
+            strict: None,
+        })
+    });
+    GeneratedMessagesDeclarations {
+        configured,
+        placeholder,
+        fallback,
+    }
+}
+
 pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::MessagesRequest {
     use crate::messages::{
         ContentBlock, Message, MessageContent, MessageRole, MessagesRequest, MessagesRequestParts,
@@ -998,48 +1102,8 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
     // // cannot be fail-closed-checked here. Cut 2 replaces the warn below
     // // with the real check; until then it fires whenever materialisation
     // // actually appends.
-    let emitted_server_tools = {
-        let mut emitted = Vec::new();
-        // Canonical dated type strings (the config layer resolved family
-        // names + soft-refused unknown slugs).
-        if let Some(ref members) = req.server_tools {
-            for t in members {
-                match crate::messages::server_tool_from_type(t) {
-                    Some(mut member) => {
-                        // mcp_toolset: the producer fills the required
-                        // mcp_server_name from the row's pairing key. The
-                        // config layer HARD-refuses pairing violations,
-                        // so the None arm is a defensive backstop, never
-                        // a panic (SDD §3.5, FIX-PASS R4/R5).
-                        if let crate::messages::ToolServer::McpToolset {
-                            ref mut mcp_server_name,
-                            ..
-                        } = member
-                        {
-                            match req.mcp_toolset_server.clone() {
-                                Some(name) => *mcp_server_name = name,
-                                None => {
-                                    tracing::warn!(
-                                        "mcp_toolset without mcp_toolset_server \
-                                         (config-layer hard-refusal backstop); \
-                                         skipping member"
-                                    );
-                                    continue;
-                                }
-                            }
-                        }
-                        emitted.push(ToolParam::Server(member));
-                    }
-                    None => tracing::warn!(
-                        type = %t,
-                        "unknown server-tool type string (config-layer \
-                         validated); skipping"
-                    ),
-                }
-            }
-        }
-        emitted
-    };
+    let generated = generated_messages_declarations(req);
+    let emitted_server_tools = generated.configured;
     // History must not create a tool surface for a deliberately tool-free request.
     let no_current_tool_surface = req.tools.is_empty()
         && emitted_server_tools.is_empty()
@@ -1738,18 +1802,8 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
         // CC5 gate, not this cut's). It is donor parity, NOT a provider
         // requirement (R-7.4): never dispatched, and it counts as deferred
         // for H-12 (a `[placeholder]`-only tools[] trips it by design).
-        if admitted {
-            mapped.push(ToolParam::Custom(crate::messages::ToolCustom {
-                name: "DeferredToolPlaceholder".to_owned(),
-                description: Some(
-                    "Reserved placeholder that keeps deferred tool loading \
-                     active; never call this tool."
-                        .to_owned(),
-                ),
-                input_schema: serde_json::json!({"type": "object", "properties": {}}),
-                cache_control: None,
-                defer_loading: Some(true),
-            }));
+        if let Some(placeholder) = generated.placeholder {
+            mapped.push(placeholder);
         }
         // R-3 (apex-waj.36 cut 2; SPEC-W2 R-3; re-ruled by apex-hw0c fix-1): the
         // search carrier declaration — the only tool that loads deferred schemas.
@@ -1832,80 +1886,9 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
             );
         }
         mapped.extend(emitted_server_tools);
-        // apex-nfdb (MSGVENDORDECL-1): the provider-executed search trigger, derived
-        // from admission (the fold mirrors the Responses twin,
-        // `conversation/responses.rs:814`); a non-admitted row emits nothing here.
-        // The bundled config rung reads `supports_search_tool` through at
-        // `xai-grok-shell/src/agent/config.rs:4915` while hardcoding
-        // `server_tools: None` at `:4978`, so the `req.server_tools` block above can
-        // never express this entry from a baked value.
-        //
-        // Position is load-bearing: it must stay AFTER the R-6 stamp site
-        // (`conversation/messages.rs:1544-1545`), whose scrutinee matches only a
-        // `ToolParam::Custom` (`:1556-1557`). Appended before it, this entry takes the
-        // `last` slot and the marker leaves `tools[]` altogether rather than moving
-        // onto it — measured: brief §3's reorder mutant leaves zero `cache_control`
-        // entries under `tools[]`. Killed by
-        // `nfdb_n4_vendor_entry_never_collects_the_r6_cache_marker`.
-        //
-        // Suppressed when already declared, never duplicated: ONE `SamplingConfig`
-        // writes both request fields — the tool surface
-        // (`xai-chat-state/src/actor/request_builder.rs:88`) and `server_tools`
-        // (`:106`) — and `server_tool_from_type` maps the dated slug to this same
-        // variant with this same `name` (`src/messages.rs:1216-1222`), so a row that
-        // both admits and selects `tool_search` would otherwise project the
-        // declaration twice. The guard only sees that config-produced member because
-        // this block runs after its projection (`:1664`); both facts are pinned by
-        // `nfdb_n6_admitted_row_never_declares_the_vendor_entry_twice`, measured red
-        // for an append above `:1664`.
-        //
-        // Two open questions ride on this append, both owed a lane-N ruling. (1)
-        // Auxiliary side-calls reach it too: they admit over the turn's real tool
-        // surface (`xai-grok-shell/src/session/acp_session_impl/side_call.rs:139-142`,
-        // tools from `acp_session_impl/recap.rs:176`) while never executing tools
-        // themselves (`acp_session_impl/side_call.rs:160-161`), so a /btw call now
-        // declares a search the provider can run inside it. (2) The same admission
-        // also drives R-7's placeholder (`:1569-1581`) and the R-3 carrier
-        // canonicalisation (`:1604-1617`), and the R-2 advertisement keys off it plus
-        // `d2_carrier_declared` and a non-empty deferred set (`:1463-1467`), so a
-        // registering preset can put all of them in one `tools[]` beside this entry.
-        //
-        // Every 200 arm in the pinned capture declares this entry at `tools[0]`, never
-        // last: the shipped position is unproven, so the §6 harness capture must
-        // exercise a trailing placement before the baked flag is banked as firing.
-        if admitted
-            && !mapped.iter().any(|tool| {
-                matches!(
-                    tool,
-                    ToolParam::Server(
-                        crate::messages::ToolServer::ToolSearchToolBm2520251119 { .. }
-                    )
-                )
-            })
-        {
-            mapped.push(ToolParam::Server(
-                crate::messages::ToolServer::ToolSearchToolBm2520251119 {
-                    // Both values are pinned from the 200-returning probe
-                    // `~/hts-o-durable/captures/20261008T011235Z-vertex-native-search/A1-nobeta.req.json`:
-                    // `name` is NOT the dated slug, and `type` is this variant's serde
-                    // rename (`src/messages.rs:935`). The `None`s below omit every
-                    // optional key, so the entry serialises exactly the `{type, name}`
-                    // pair every 200 arm carries. The all-deferred control
-                    // (`N1-all-deferred.req.json`, HTTP 400) sets `defer_loading: true`
-                    // on this very entry and is refused with "At least one tool must
-                    // have defer_loading=false".
-                    //
-                    // `server_tool_from_type` builds this same pair for the same slug
-                    // (`src/messages.rs:1216-1222`), so the bytes have two authors:
-                    // `nfdb_n1_...` pins this entry to the probe and `nfdb_n7_...` pins
-                    // the map's arm to the same pair; a rename must move both sites.
-                    name: "tool_search_tool_bm25".to_owned(),
-                    allowed_callers: None,
-                    cache_control: None,
-                    defer_loading: None,
-                    strict: None,
-                },
-            ));
+        // The fallback retains its position after configured server tools and client cache markers.
+        if let Some(fallback) = generated.fallback {
+            mapped.push(fallback);
         }
         if mapped.is_empty() {
             None

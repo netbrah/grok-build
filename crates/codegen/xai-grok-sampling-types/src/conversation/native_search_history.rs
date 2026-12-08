@@ -2699,6 +2699,45 @@ pub enum NativeIdentityExtension {
     },
 }
 
+/// Request-local replay backing. This value grants no client execution authority.
+#[derive(Debug, Default)]
+pub struct NativeMessagesReplayDeclarations {
+    names: std::collections::BTreeSet<String>,
+}
+
+impl NativeMessagesReplayDeclarations {
+    pub fn for_request(
+        request: &crate::ConversationRequest,
+        route: &super::projection::TargetRoute,
+    ) -> Self {
+        if route.backend() != crate::ApiBackend::Messages {
+            return Self::default();
+        }
+        Self {
+            names: super::messages::generated_messages_declarations(request).replay_names(),
+        }
+    }
+
+    pub(super) fn is_declaration_only(
+        &self,
+        raw: &Value,
+        reference: &NativeCandidateReference<'_>,
+        tools: &[super::ToolSpec],
+    ) -> bool {
+        let NativeCandidateReference::Tool {
+            namespace: None,
+            name,
+            declaration: None,
+        } = reference
+        else {
+            return false;
+        };
+        raw.get("type").and_then(Value::as_str) == Some("tool_search_tool_result")
+            && self.names.contains(*name)
+            && !tools.iter().any(|tool| tool.name == *name)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeCandidateReference<'a> {
     Tool {
@@ -7007,6 +7046,7 @@ mod tests {
                 authorship: &authorship,
             },
             &NativeProjectionInputs {
+                messages_replay_declarations: &crate::conversation::native_search_history::NativeMessagesReplayDeclarations::default(),
                 target_model_id: "passive-target",
                 target: &target,
                 tools: &[],
@@ -7868,6 +7908,7 @@ mod tests {
                 authorship: &BTreeMap::new(),
             },
             &NativeProjectionInputs {
+                messages_replay_declarations: &crate::conversation::native_search_history::NativeMessagesReplayDeclarations::default(),
                 target_model_id: &domain.model,
                 target: &target,
                 tools: &[],
@@ -8639,6 +8680,7 @@ mod tests {
                 authorship: &authorship,
             },
             &NativeProjectionInputs {
+                messages_replay_declarations: &crate::conversation::native_search_history::NativeMessagesReplayDeclarations::default(),
                 target_model_id: "s3f-target",
                 target: &target,
                 tools: &[],
@@ -9096,6 +9138,7 @@ mod tests {
                 authorship: &authorship,
             },
             &NativeProjectionInputs {
+                messages_replay_declarations: &crate::conversation::native_search_history::NativeMessagesReplayDeclarations::default(),
                 target_model_id: "claude-opus-5.5",
                 target: &target,
                 tools: &[],
