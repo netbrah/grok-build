@@ -153,7 +153,7 @@ mod tests {
     /// S3a (apex-ayl.142, T2): the two capability flags parse from the
     /// baked catalog; absent-on-row = off by default.
     ///
-    /// apex-waj.55 Option B: the bake is the operator-approved 12-row menu,
+    /// apex-waj.55 Option B: the bake is the operator-approved menu,
     /// so the flags are pinned to menu rows. The six non-menu rows spec §2
     /// also names (gpt-5.5, gpt-5.4, gpt-5.4-mini, gpt-5.2, glm-5.2,
     /// qwen3.8-27b) are skip-listed — they carry their flags only where a
@@ -182,7 +182,8 @@ mod tests {
                 "gpt-5.6-terra-1m",
                 "gpt-6-luna",
                 "gpt-6.1-sol",
-                "gpt-6.1-sol-1m"
+                "gpt-6.1-sol-1m",
+                "gpt-6.2-sol"
             ]
         );
         for id in [

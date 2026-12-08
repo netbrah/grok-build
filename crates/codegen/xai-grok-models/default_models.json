@@ -588,6 +588,67 @@
    "use_responses_lite": true
   },
   {
+   "id": "gpt-6.2-sol",
+   "model": "gpt-6.2-sol",
+   "api_backend": "responses",
+   "auto_compact_threshold_percent": 80,
+   "cache_ttl": null,
+   "compaction_at_tokens": true,
+   "compactions_remaining": 1,
+   "context_window": 262144,
+   "description": "OpenAI GPT-6.2 Sol frontier agentic coding model",
+   "extra_headers": {},
+   "max_completion_tokens": 128000,
+   "model_family": "codex",
+   "multi_agent_v2": true,
+   "name": "GPT-6.2 Sol",
+   "reasoning_effort": "low",
+   "reasoning_efforts": [
+    {
+     "id": "low",
+     "value": "low",
+     "label": "Low Effort",
+     "default": true
+    },
+    {
+     "id": "medium",
+     "value": "medium",
+     "label": "Medium Effort",
+     "default": false
+    },
+    {
+     "id": "high",
+     "value": "high",
+     "label": "High Effort",
+     "default": false
+    },
+    {
+     "id": "xhigh",
+     "value": "xhigh",
+     "label": "Extra High Effort",
+     "default": false
+    },
+    {
+     "id": "max",
+     "value": "max",
+     "label": "Max Effort",
+     "default": false
+    },
+    {
+     "id": "ultra",
+     "value": "ultra",
+     "label": "Ultra Effort",
+     "default": false
+    }
+   ],
+   "strict_responses_input": true,
+   "supports_backend_search": false,
+   "supports_reasoning_effort": true,
+   "supports_search_tool": false,
+   "system_prompt_label": "GPT-6.2 Sol",
+   "use_responses_lite": true
+  },
+  {
    "id": "grok-4.7",
    "model": "grok-4.7",
    "context_window": 524288,

@@ -431,12 +431,8 @@ def test_d_committed_artifacts():
     rows = merged.get("models")
     check("merged models is an array", isinstance(rows, list))
     by_id = {r["id"]: r for r in rows}
-    # apex-ayl.136 (CTXWIN-1M-1M): the menu is now 8 base rows + 4
-    # 1M-twin rows (claude-opus-5.5-1m / claude-sonnet-5.5-1m /
-    # gpt-6.1-sol-1m / gpt-5.6-terra-1m) — 12 merged rows.
-    check("12 merged rows (the 8-row curated menu, apex-ayl.129, + the "
-          "four 1M twin rows, apex-ayl.136)",
-          len(rows) == 12, f"got {len(rows)}")
+    check("13 merged rows: eight curated bases, four 1M twins, and gpt-6.2-sol",
+          len(rows) == 13, f"got {len(rows)}")
     check("row set = bake_row_ids (F1 product ruling ∪ twin rows: the "
           "curated menu rides; unlisted/skipped on-proxy models do not)",
           set(by_id) == gate.bake_row_ids(gen["models"], ov["models"],
@@ -546,15 +542,7 @@ def test_d_committed_artifacts():
     check("committed artifact == merge of committed inputs",
           [by_id[r["id"]] for r in rows] == [m1[i] for i in sorted(m1)]
           and {k: v for k, v in merged.items() if k != "models"} == gate.extract_role_pins(ov))
-    # F1 (CRITICAL INVARIANT — the product ruling): on the CURRENT
-    # overlay the merge output must be deterministic and
-    # BYTE-IDENTICAL to the freshly baked in-tree artifact (merged=12,
-    # the 8-row curated zero-config menu + the four 1M twin rows,
-    # apex-ayl.136; drift=curated:8/skipped:73/
-    # unlisted:4/removed:0/skip_stale:0 — apex-ayl.129 curation cut,
-    # 2026-09-22; the old invariant pinned the 77-row .128 pre-cut
-    # baseline against git HEAD). Re-bake to a temp out and cmp
-    # against the committed default_models.json.
+    # Re-baking the current inputs must reproduce the committed bytes.
     with tempfile.TemporaryDirectory() as td:
         base_out = os.path.join(td, "default_models.json")
         proc = run_gate(os.path.join(MODELS_DIR, "catalog_generated.json"),
@@ -565,7 +553,7 @@ def test_d_committed_artifacts():
         last = proc.stderr.splitlines()[-1] if proc.stderr else ""
         check("F1 baseline invariant: the exact baseline OK line",
               last.startswith(
-                  "OK merged=12 overlay_entries=12 schema_errors=0 warns=0 "
+                  "OK merged=13 overlay_entries=13 schema_errors=0 warns=0 "
                   "drift=curated:8/skipped:73/unlisted:4/removed:0/"
                   "skip_stale:0 out="),
               last)
@@ -577,9 +565,8 @@ def test_d_committed_artifacts():
               "committed default_models.json (cmp)",
               baked == committed,
               f"baked={len(baked)}B committed={len(committed)}B")
-        check("F1 baseline invariant: merged row count is 12 (8 base + 4 "
-              "twin rows, apex-ayl.136)",
-              len(json.load(open(base_out))["models"]) == 12)
+        check("F1 baseline invariant: merged row count is 13",
+              len(json.load(open(base_out))["models"]) == 13)
     # v4: the drift report bakes with every bake (committed alongside).
     drift_p = os.path.join(MODELS_DIR, "catalog_drift_report.json")
     check("drift report committed with the bake", os.path.isfile(drift_p))
@@ -1765,6 +1752,16 @@ def _row_swap_expected_rows():
             if model == "gpt-6.1-sol":
                 row["description"] = "Latest frontier agentic coding model"
             rows[mid] = row
+    sol62_menu = _row_swap_menu("low medium high xhigh max ultra", "low")
+    sol62_menu[3]["label"] = "Extra High Effort"
+    rows["gpt-6.2-sol"] = full_entry(
+        "gpt-6.2-sol", "responses", "codex", sol62_menu,
+        id="gpt-6.2-sol", model="gpt-6.2-sol", name="GPT-6.2 Sol",
+        system_prompt_label="GPT-6.2 Sol",
+        description="OpenAI GPT-6.2 Sol frontier agentic coding model",
+        context_window=262144, max_completion_tokens=128000,
+        multi_agent_v2=True, strict_responses_input=True,
+        use_responses_lite=True, supports_search_tool=False)
     for model, label, values in (
         ("gemini-3.1-pro-preview", "Gemini 3.1 Pro Preview", "high ultra medium low"),
         ("gemini-3.8-flash", "Gemini 3.8 Flash", "low medium high ultra"),
@@ -1802,7 +1799,7 @@ def _check_row_swap_artifact(candidate_path=None):
     expected = _row_swap_expected_rows()
     rows = candidate.get("models")
     check("row swap: models array", isinstance(rows, list))
-    check("row swap: exact twelve-row identities",
+    check("row swap: exact approved catalog identities",
           [r.get("id") for r in rows] == sorted(expected),
           repr([r.get("id") for r in rows]))
     by_id = {r["id"]: r for r in rows}
@@ -1837,7 +1834,7 @@ _GROK_47_IDS = (
     "claude-sonnet-5.5", "claude-sonnet-5.5-1m",
     "gemini-3.1-pro-preview", "gemini-3.8-flash",
     "gpt-5.6-terra", "gpt-5.6-terra-1m", "gpt-6-luna",
-    "gpt-6.1-sol", "gpt-6.1-sol-1m", "grok-4.7",
+    "gpt-6.1-sol", "gpt-6.1-sol-1m", "gpt-6.2-sol", "grok-4.7",
 )
 
 
@@ -1888,7 +1885,8 @@ def test_t_grok_47_artifact_contract(candidate_path=None, overlay_path=None,
               repr([row.get("id") for row in rows]))
         by_id = {row["id"]: row for row in rows}
         renamed = [mid for mid in _GROK_47_IDS
-                   if mid.startswith(("claude-", "gpt-6", "grok-"))]
+                   if mid.startswith(("claude-", "gpt-6", "grok-"))
+                   and mid != "gpt-6.2-sol"]
         check("grok 4.7: eight renamed rows explicitly search-off",
               len(renamed) == 8
               and all(by_id[mid].get("supports_search_tool") is False for mid in renamed))
@@ -1899,16 +1897,16 @@ def test_t_grok_47_artifact_contract(candidate_path=None, overlay_path=None,
               grok == _grok_47_expected_row())
         other_rows = {key: row for key, row in _row_swap_expected_rows().items()
                       if key not in ("grok-4.6", "grok-4.7")}
-        check("grok 4.7: eleven reviewed post-U3 rows unchanged",
-              len(other_rows) == 11
+        check("grok 4.7: twelve other approved rows",
+              len(other_rows) == 12
               and {key: row for key, row in by_id.items() if key != "grok-4.7"} == other_rows)
         check("grok 4.7: four Terra role pins and no extra root fields",
               {key: value for key, value in candidate.items() if key != "models"}
               == {pin: "gpt-5.6-terra" for pin in
                   ("default", "web_search", "image_description", "session_summary")})
         overlay = json.load(open(source_overlay))
-        check("grok 4.7: no forced bake or explicit base model alias",
-              overlay.get("bake") == []
+        check("grok 4.7: only gpt-6.2-sol is force-baked; no Grok base alias",
+              overlay.get("bake") == ["gpt-6.2-sol"]
               and "grok-4.6" not in overlay["models"]
               and "model" not in overlay["models"]["grok-4.7"])
         skip = [entry for entry in overlay["skip"]

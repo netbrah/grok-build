@@ -12302,13 +12302,14 @@ fn grok_bake_is_historical() -> bool {
         "gpt-6-luna",
         "gpt-6.1-sol",
         "gpt-6.1-sol-1m",
+        "gpt-6.2-sol",
         if historical { "grok-4.6" } else { "grok-4.7" },
     ];
     expected.sort_unstable();
     assert_eq!(
         entries.keys().map(String::as_str).collect::<Vec<_>>(),
         expected,
-        "historical replay and final retirement are the only accepted twelve-row states"
+        "historical replay and final retirement preserve the approved catalog IDs"
     );
     historical
 }
