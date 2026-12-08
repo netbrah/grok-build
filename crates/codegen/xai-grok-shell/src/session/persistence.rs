@@ -3051,6 +3051,7 @@ pub(crate) async fn new(
     } = deps;
     let root_dir = grok_home();
     let storage = JsonlStorageAdapter::with_root(root_dir);
+    storage.reopen_native_durable(info).await;
 
     let mut summary = storage.init_session(info, model_id.clone()).await?;
     touch_worktree_for_session(info).await;
@@ -3155,6 +3156,7 @@ pub(crate) async fn new_with_explicit_dir(
         Some(probe) => storage.with_native_projection_probe(move |phase| probe(phase)),
         None => storage,
     });
+    storage.reopen_native_durable(info).await;
 
     let is_wake = matches!(open, ExplicitSessionOpen::Wake);
     let (identity, next_trace_turn) = match open {
@@ -3315,6 +3317,7 @@ pub(crate) async fn load_light(
             None => return Err(e),
         },
     };
+    storage.reopen_native_durable(&loaded_info).await;
     // Touch on load too: resuming must reset the worktree's gc expiry clock.
     touch_worktree_for_session(&loaded_info).await;
     if starts_attempt {
@@ -3769,6 +3772,7 @@ fn cleanup_session_dir(session_dir: &Path, ttl_days: u32) -> CleanupStats {
         }
     };
     if is_stale(last_activity, ttl_days) {
+        crate::session::storage::jsonl::native_durable::forget_under(session_dir);
         match std::fs::remove_dir_all(session_dir) {
             Ok(()) => {
                 stats.sessions_removed += 1;
