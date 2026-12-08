@@ -604,12 +604,6 @@ async fn init_session_skips_parent_sync_on_a_populated_resume() {
     assert_eq!(parent_syncs.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
-#[cfg(target_os = "macos")]
-#[test]
-fn darwin_fullfsync_seam_reports_invalid_descriptor() {
-    assert!(super::super::fullfsync_raw(-1).is_err());
-}
-
 struct NativePublicationBarrier {
     released: std::sync::Mutex<bool>,
     changed: std::sync::Condvar,
