@@ -3088,6 +3088,70 @@ async fn native_durable_flag_waits_for_the_parent_directory_barrier() {
         .await;
 }
 
+/// One directory barrier per directory, all before the authority rename: a commit that writes
+/// or re-syncs many dependencies syncs each of their parent directories once, and every one of
+/// those directory barriers, and so every dependency's durability, precedes the rename that
+/// publishes the commit.
+#[tokio::test(flavor = "current_thread")]
+async fn native_projection_syncs_each_dependency_directory_once_before_the_authority_rename() {
+    use crate::session::acp_session::native_history_policy_tests::native_projection_disk_fixture;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let fixture = native_projection_disk_fixture().await;
+            let tree = native_rule_tree(fixture.directory.path());
+            let trace = NativeRuleTrace::default();
+            native_rule_adapter(tree.path(), trace.clone(), None)
+                .persist_native_projection_and_ack(&fixture.info, fixture.write.clone())
+                .await
+                .unwrap();
+            let trace = trace.lock().unwrap();
+            let rename = trace
+                .iter()
+                .position(|(name, _)| *name == "authority_rename")
+                .expect("the commit reaches its authority rename");
+            // Count up to the rename: after it the commit materializes the chat mirror and its
+            // markers, each with its own barrier.
+            let synced: Vec<&std::path::Path> = trace[..rename]
+                .iter()
+                .filter(|(name, _)| *name == "file_synced")
+                .filter_map(|(_, path)| path.as_deref())
+                .filter(|path| path.starts_with(tree.path().join("native_history")))
+                .collect();
+            assert!(synced.len() >= 2, "the commit syncs its dependency files: {trace:?}");
+            // Dependencies live in `blobs/` and `history/` and share one barrier per directory;
+            // the backup and staging files directly in `native_history/` keep their own.
+            let native = tree.path().join("native_history");
+            let control = synced.iter().filter(|path| path.parent() == Some(native.as_path())).count();
+            let directories: std::collections::BTreeSet<&std::path::Path> = synced
+                .iter()
+                .filter_map(|path| path.parent())
+                .filter(|parent| *parent != native.as_path())
+                .collect();
+            assert!(
+                synced.len() - control > directories.len(),
+                "the fixture puts several dependencies in one directory: {synced:?}"
+            );
+            let directory_barriers = trace[..rename]
+                .iter()
+                .filter(|(name, _)| *name == "dependency_directory_sync")
+                .count();
+            assert_eq!(
+                directory_barriers,
+                directories.len() + control,
+                "one directory barrier per dependency directory, not per file: {trace:?}"
+            );
+            for path in &synced {
+                assert!(
+                    trace[..rename]
+                        .iter()
+                        .any(|(name, logged)| *name == "parent_synced" && logged.as_deref() == Some(*path)),
+                    "{path:?} is durable before the authority rename"
+                );
+            }
+        })
+        .await;
+}
+
 /// Rule 4: a failed barrier never marks a file durable. The file barrier of an existing, never
 /// synced dependency fails; the retry must sync it.
 #[tokio::test(flavor = "current_thread")]
@@ -3356,8 +3420,9 @@ async fn native_durable_flags_are_dropped_when_a_session_is_created_or_resumed()
         id: acp::SessionId::new("durable-resume"),
         cwd: cwd.clone(),
     };
-    let session = crate::util::grok_home::sessions_cwd_dir_in(home.path(), &cwd)
-        .join(info.id.to_string());
+    // `new` and `load_light` use the process-cached grok home, which an earlier test in this
+    // process may already have fixed to another directory, so ask the same resolver.
+    let session = JsonlStorageAdapter::with_root(crate::util::grok_home::grok_home()).session_dir(&info);
     let deps = || SessionDeps {
         sampling_client: crate::sampling::Client::new(xai_grok_sampler::SamplerConfig::default())
             .unwrap(),
