@@ -1,0 +1,11 @@
+host: Apple M4 Max, Darwin arm64
+java: openjdk version "25.0.1" 2025-10-21
+tla2tools: TLC2 2026.11.19 rev bc1b506, sha256 fdffef247f563ef6edbfd44958d2a82db79e7564e07cb673262d896353fa6713
+model: spec/BlobReopenImpl.tla blob 20a70d3b57d17d65121c57eb626c3710ec091bc0 (unchanged since logs/blob-reopen-impl)
+prod: netbrah/grok-build PR #46 head 50905a47 (= 8ce426f0 + a test-only commit; read-only): the open-time gate is all-or-nothing (s3_reestablish_until returns 0 and flags nothing once the deadline passes; flags only after the last directory barrier, jsonl/mod.rs:3802-3808), the stamp comes from the synced fd (read_bounded_nofollow_file), the detached task holds the native disk locks (jsonl/mod.rs:3939) - i.e. the BRI_nopartial_ rows (PARTIAL FALSE, STAMPAT "sync")
+cmd: JAVA=<homebrew openjdk> TLA2TOOLS=<path to tla2tools.jar> MODULE=BlobReopenImpl LIST=reopen-impl-46b-cfgs.txt OUT=logs/blob-reopen-impl-46b WORKERS=4 ./run-reconcile.sh
+cfg list: reopen-impl-46b-cfgs.txt (17) = the BRI_nopartial_* rows of reopen-impl-cfgs.txt
+logs with 'Finished in': 17 of 17
+expected VIOLATED as in BlobReopen's receipt: *_coarse_open__SAFE, *_noext_fail__NoRetainedSyncInWindow, W_*; every verdict equals logs/blob-reopen-impl's BRI_nopartial_ row; passing rows have identical counts
+raw TLC logs are kept off-repo; summary.tsv has every result
+run ended: 2026-12-08 09:09 EST

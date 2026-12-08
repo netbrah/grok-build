@@ -1,0 +1,385 @@
+name	module	exit	result	generated	distinct	depth	finished
+ER_none_total_d1_cmp_c8_shr__TypeOK	EstimateRaise	0	No error has been found	1449	922	21	1
+ER_none_total_d1_cmp_c8_shr__NoRefuseWhileFits	EstimateRaise	0	No error has been found	1449	922	21	1
+ER_none_total_d1_cmp_c8_grow__TypeOK	EstimateRaise	0	No error has been found	915	584	21	1
+ER_none_total_d1_cmp_c8_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	915	584	21	1
+ER_none_total_d1_cmp_c4_shr__TypeOK	EstimateRaise	0	No error has been found	1056	710	21	1
+ER_none_total_d1_cmp_c4_shr__NoRefuseWhileFits	EstimateRaise	0	No error has been found	1056	710	21	1
+ER_none_total_d1_cmp_c4_grow__TypeOK	EstimateRaise	0	No error has been found	591	410	21	1
+ER_none_total_d1_cmp_c4_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	591	410	21	1
+ER_none_total_d1_nocmp_c8_shr__TypeOK	EstimateRaise	0	No error has been found	1996	1749	22	1
+ER_none_total_d1_nocmp_c8_shr__NoRefuseWhileFits	EstimateRaise	12	Invariant NoRefuseWhileFits is violated	139	133	9	1
+ER_none_total_d1_nocmp_c8_grow__TypeOK	EstimateRaise	0	No error has been found	212	179	16	1
+ER_none_total_d1_nocmp_c8_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	212	179	16	1
+ER_none_total_d1_nocmp_c4_shr__TypeOK	EstimateRaise	0	No error has been found	1996	1749	22	1
+ER_none_total_d1_nocmp_c4_shr__NoRefuseWhileFits	EstimateRaise	12	Invariant NoRefuseWhileFits is violated	139	133	9	1
+ER_none_total_d1_nocmp_c4_grow__TypeOK	EstimateRaise	0	No error has been found	212	179	16	1
+ER_none_total_d1_nocmp_c4_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	212	179	16	1
+ER_none_total_reg_cmp_c8_shr__TypeOK	EstimateRaise	0	No error has been found	1792	912	17	1
+ER_none_total_reg_cmp_c8_shr__NoRefuseWhileFits	EstimateRaise	0	No error has been found	1792	912	17	1
+ER_none_total_reg_cmp_c8_grow__TypeOK	EstimateRaise	0	No error has been found	1146	584	17	1
+ER_none_total_reg_cmp_c8_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	1146	584	17	1
+ER_none_total_reg_cmp_c4_shr__TypeOK	EstimateRaise	0	No error has been found	1119	708	17	1
+ER_none_total_reg_cmp_c4_shr__NoRefuseWhileFits	EstimateRaise	0	No error has been found	1119	708	17	1
+ER_none_total_reg_cmp_c4_grow__TypeOK	EstimateRaise	0	No error has been found	703	448	17	1
+ER_none_total_reg_cmp_c4_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	703	448	17	1
+ER_none_total_reg_nocmp_c8_shr__TypeOK	EstimateRaise	0	No error has been found	607	492	18	1
+ER_none_total_reg_nocmp_c8_shr__NoRefuseWhileFits	EstimateRaise	0	No error has been found	607	492	18	1
+ER_none_total_reg_nocmp_c8_grow__TypeOK	EstimateRaise	0	No error has been found	127	100	12	1
+ER_none_total_reg_nocmp_c8_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	127	100	12	1
+ER_none_total_reg_nocmp_c4_shr__TypeOK	EstimateRaise	0	No error has been found	607	492	18	1
+ER_none_total_reg_nocmp_c4_shr__NoRefuseWhileFits	EstimateRaise	0	No error has been found	607	492	18	1
+ER_none_total_reg_nocmp_c4_grow__TypeOK	EstimateRaise	0	No error has been found	127	100	12	1
+ER_none_total_reg_nocmp_c4_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	127	100	12	1
+ER_none_full_d1_cmp_c8_shr__TypeOK	EstimateRaise	0	No error has been found	1621	1020	21	1
+ER_none_full_d1_cmp_c8_shr__NoRefuseWhileFits	EstimateRaise	0	No error has been found	1621	1020	21	1
+ER_none_full_d1_cmp_c8_grow__TypeOK	EstimateRaise	0	No error has been found	1006	638	21	1
+ER_none_full_d1_cmp_c8_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	1006	638	21	1
+ER_none_full_d1_cmp_c4_shr__TypeOK	EstimateRaise	0	No error has been found	1056	710	21	1
+ER_none_full_d1_cmp_c4_shr__NoRefuseWhileFits	EstimateRaise	0	No error has been found	1056	710	21	1
+ER_none_full_d1_cmp_c4_grow__TypeOK	EstimateRaise	0	No error has been found	591	410	21	1
+ER_none_full_d1_cmp_c4_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	591	410	21	1
+ER_none_full_d1_nocmp_c8_shr__TypeOK	EstimateRaise	0	No error has been found	1996	1749	22	1
+ER_none_full_d1_nocmp_c8_shr__NoRefuseWhileFits	EstimateRaise	12	Invariant NoRefuseWhileFits is violated	139	133	9	1
+ER_none_full_d1_nocmp_c8_grow__TypeOK	EstimateRaise	0	No error has been found	212	179	16	1
+ER_none_full_d1_nocmp_c8_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	212	179	16	1
+ER_none_full_d1_nocmp_c4_shr__TypeOK	EstimateRaise	0	No error has been found	1996	1749	22	1
+ER_none_full_d1_nocmp_c4_shr__NoRefuseWhileFits	EstimateRaise	12	Invariant NoRefuseWhileFits is violated	139	133	9	1
+ER_none_full_d1_nocmp_c4_grow__TypeOK	EstimateRaise	0	No error has been found	212	179	16	1
+ER_none_full_d1_nocmp_c4_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	212	179	16	1
+ER_none_full_reg_cmp_c8_shr__TypeOK	EstimateRaise	0	No error has been found	1533	780	16	1
+ER_none_full_reg_cmp_c8_shr__NoRefuseWhileFits	EstimateRaise	0	No error has been found	1533	780	16	1
+ER_none_full_reg_cmp_c8_grow__TypeOK	EstimateRaise	0	No error has been found	977	496	16	1
+ER_none_full_reg_cmp_c8_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	977	496	16	1
+ER_none_full_reg_cmp_c4_shr__TypeOK	EstimateRaise	0	No error has been found	1119	708	17	1
+ER_none_full_reg_cmp_c4_shr__NoRefuseWhileFits	EstimateRaise	0	No error has been found	1119	708	17	1
+ER_none_full_reg_cmp_c4_grow__TypeOK	EstimateRaise	0	No error has been found	703	448	17	1
+ER_none_full_reg_cmp_c4_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	703	448	17	1
+ER_none_full_reg_nocmp_c8_shr__TypeOK	EstimateRaise	0	No error has been found	607	492	18	1
+ER_none_full_reg_nocmp_c8_shr__NoRefuseWhileFits	EstimateRaise	0	No error has been found	607	492	18	1
+ER_none_full_reg_nocmp_c8_grow__TypeOK	EstimateRaise	0	No error has been found	127	100	12	1
+ER_none_full_reg_nocmp_c8_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	127	100	12	1
+ER_none_full_reg_nocmp_c4_shr__TypeOK	EstimateRaise	0	No error has been found	607	492	18	1
+ER_none_full_reg_nocmp_c4_shr__NoRefuseWhileFits	EstimateRaise	0	No error has been found	607	492	18	1
+ER_none_full_reg_nocmp_c4_grow__TypeOK	EstimateRaise	0	No error has been found	127	100	12	1
+ER_none_full_reg_nocmp_c4_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	127	100	12	1
+ER_raise_total_d1_cmp_c8_shr__TypeOK	EstimateRaise	0	No error has been found	1624	968	21	1
+ER_raise_total_d1_cmp_c8_shr__NoRefuseWhileFits	EstimateRaise	0	No error has been found	1624	968	21	1
+ER_raise_total_d1_cmp_c8_grow__TypeOK	EstimateRaise	0	No error has been found	1128	662	21	1
+ER_raise_total_d1_cmp_c8_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	1128	662	21	1
+ER_raise_total_d1_cmp_c4_shr__TypeOK	EstimateRaise	0	No error has been found	564	355	20	1
+ER_raise_total_d1_cmp_c4_shr__NoRefuseWhileFits	EstimateRaise	0	No error has been found	564	355	20	1
+ER_raise_total_d1_cmp_c4_grow__TypeOK	EstimateRaise	0	No error has been found	393	243	20	1
+ER_raise_total_d1_cmp_c4_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	393	243	20	1
+ER_raise_total_d1_nocmp_c8_shr__TypeOK	EstimateRaise	0	No error has been found	2391	2077	22	1
+ER_raise_total_d1_nocmp_c8_shr__NoRefuseWhileFits	EstimateRaise	12	Invariant NoRefuseWhileFits is violated	137	130	9	1
+ER_raise_total_d1_nocmp_c8_grow__TypeOK	EstimateRaise	0	No error has been found	234	195	16	1
+ER_raise_total_d1_nocmp_c8_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	234	195	16	1
+ER_raise_total_d1_nocmp_c4_shr__TypeOK	EstimateRaise	0	No error has been found	2391	2077	22	1
+ER_raise_total_d1_nocmp_c4_shr__NoRefuseWhileFits	EstimateRaise	12	Invariant NoRefuseWhileFits is violated	137	130	9	1
+ER_raise_total_d1_nocmp_c4_grow__TypeOK	EstimateRaise	0	No error has been found	234	195	16	1
+ER_raise_total_d1_nocmp_c4_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	234	195	16	1
+ER_raise_total_reg_cmp_c8_shr__TypeOK	EstimateRaise	0	No error has been found	2227	1080	18	1
+ER_raise_total_reg_cmp_c8_shr__NoRefuseWhileFits	EstimateRaise	0	No error has been found	2227	1080	18	1
+ER_raise_total_reg_cmp_c8_grow__TypeOK	EstimateRaise	0	No error has been found	1388	680	18	1
+ER_raise_total_reg_cmp_c8_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	1388	680	18	1
+ER_raise_total_reg_cmp_c4_shr__TypeOK	EstimateRaise	0	No error has been found	1413	792	18	1
+ER_raise_total_reg_cmp_c4_shr__NoRefuseWhileFits	EstimateRaise	0	No error has been found	1413	792	18	1
+ER_raise_total_reg_cmp_c4_grow__TypeOK	EstimateRaise	0	No error has been found	870	492	18	1
+ER_raise_total_reg_cmp_c4_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	870	492	18	1
+ER_raise_total_reg_nocmp_c8_shr__TypeOK	EstimateRaise	0	No error has been found	704	558	18	1
+ER_raise_total_reg_nocmp_c8_shr__NoRefuseWhileFits	EstimateRaise	0	No error has been found	704	558	18	1
+ER_raise_total_reg_nocmp_c8_grow__TypeOK	EstimateRaise	0	No error has been found	149	116	12	1
+ER_raise_total_reg_nocmp_c8_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	149	116	12	1
+ER_raise_total_reg_nocmp_c4_shr__TypeOK	EstimateRaise	0	No error has been found	704	558	18	1
+ER_raise_total_reg_nocmp_c4_shr__NoRefuseWhileFits	EstimateRaise	0	No error has been found	704	558	18	1
+ER_raise_total_reg_nocmp_c4_grow__TypeOK	EstimateRaise	0	No error has been found	149	116	12	1
+ER_raise_total_reg_nocmp_c4_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	149	116	12	1
+ER_raise_full_d1_cmp_c8_shr__TypeOK	EstimateRaise	0	No error has been found	893	472	19	1
+ER_raise_full_d1_cmp_c8_shr__NoRefuseWhileFits	EstimateRaise	0	No error has been found	893	472	19	1
+ER_raise_full_d1_cmp_c8_grow__TypeOK	EstimateRaise	0	No error has been found	610	310	19	1
+ER_raise_full_d1_cmp_c8_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	610	310	19	1
+ER_raise_full_d1_cmp_c4_shr__TypeOK	EstimateRaise	0	No error has been found	555	346	20	1
+ER_raise_full_d1_cmp_c4_shr__NoRefuseWhileFits	EstimateRaise	0	No error has been found	555	346	20	1
+ER_raise_full_d1_cmp_c4_grow__TypeOK	EstimateRaise	0	No error has been found	384	234	20	1
+ER_raise_full_d1_cmp_c4_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	384	234	20	1
+ER_raise_full_d1_nocmp_c8_shr__TypeOK	EstimateRaise	0	No error has been found	2391	2077	22	1
+ER_raise_full_d1_nocmp_c8_shr__NoRefuseWhileFits	EstimateRaise	12	Invariant NoRefuseWhileFits is violated	137	130	9	1
+ER_raise_full_d1_nocmp_c8_grow__TypeOK	EstimateRaise	0	No error has been found	234	195	16	1
+ER_raise_full_d1_nocmp_c8_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	234	195	16	1
+ER_raise_full_d1_nocmp_c4_shr__TypeOK	EstimateRaise	0	No error has been found	2391	2077	22	1
+ER_raise_full_d1_nocmp_c4_shr__NoRefuseWhileFits	EstimateRaise	12	Invariant NoRefuseWhileFits is violated	137	130	9	1
+ER_raise_full_d1_nocmp_c4_grow__TypeOK	EstimateRaise	0	No error has been found	234	195	16	1
+ER_raise_full_d1_nocmp_c4_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	234	195	16	1
+ER_raise_full_reg_cmp_c8_shr__TypeOK	EstimateRaise	0	No error has been found	1906	798	16	1
+ER_raise_full_reg_cmp_c8_shr__NoRefuseWhileFits	EstimateRaise	0	No error has been found	1906	798	16	1
+ER_raise_full_reg_cmp_c8_grow__TypeOK	EstimateRaise	0	No error has been found	1142	484	16	1
+ER_raise_full_reg_cmp_c8_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	1142	484	16	1
+ER_raise_full_reg_cmp_c4_shr__TypeOK	EstimateRaise	0	No error has been found	1278	702	17	1
+ER_raise_full_reg_cmp_c4_shr__NoRefuseWhileFits	EstimateRaise	0	No error has been found	1278	702	17	1
+ER_raise_full_reg_cmp_c4_grow__TypeOK	EstimateRaise	0	No error has been found	754	420	17	1
+ER_raise_full_reg_cmp_c4_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	754	420	17	1
+ER_raise_full_reg_nocmp_c8_shr__TypeOK	EstimateRaise	0	No error has been found	704	558	18	1
+ER_raise_full_reg_nocmp_c8_shr__NoRefuseWhileFits	EstimateRaise	0	No error has been found	704	558	18	1
+ER_raise_full_reg_nocmp_c8_grow__TypeOK	EstimateRaise	0	No error has been found	149	116	12	1
+ER_raise_full_reg_nocmp_c8_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	149	116	12	1
+ER_raise_full_reg_nocmp_c4_shr__TypeOK	EstimateRaise	0	No error has been found	704	558	18	1
+ER_raise_full_reg_nocmp_c4_shr__NoRefuseWhileFits	EstimateRaise	0	No error has been found	704	558	18	1
+ER_raise_full_reg_nocmp_c4_grow__TypeOK	EstimateRaise	0	No error has been found	149	116	12	1
+ER_raise_full_reg_nocmp_c4_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	149	116	12	1
+ER_exact_total_d1_cmp_c8_shr__TypeOK	EstimateRaise	0	No error has been found	1568	952	21	1
+ER_exact_total_d1_cmp_c8_shr__NoRefuseWhileFits	EstimateRaise	0	No error has been found	1568	952	21	1
+ER_exact_total_d1_cmp_c8_grow__TypeOK	EstimateRaise	0	No error has been found	1128	662	21	1
+ER_exact_total_d1_cmp_c8_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	1128	662	21	1
+ER_exact_total_d1_cmp_c4_shr__TypeOK	EstimateRaise	0	No error has been found	530	345	20	1
+ER_exact_total_d1_cmp_c4_shr__NoRefuseWhileFits	EstimateRaise	0	No error has been found	530	345	20	1
+ER_exact_total_d1_cmp_c4_grow__TypeOK	EstimateRaise	0	No error has been found	393	243	20	1
+ER_exact_total_d1_cmp_c4_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	393	243	20	1
+ER_exact_total_d1_nocmp_c8_shr__TypeOK	EstimateRaise	0	No error has been found	877	717	22	1
+ER_exact_total_d1_nocmp_c8_shr__NoRefuseWhileFits	EstimateRaise	0	No error has been found	877	717	22	1
+ER_exact_total_d1_nocmp_c8_grow__TypeOK	EstimateRaise	0	No error has been found	234	195	16	1
+ER_exact_total_d1_nocmp_c8_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	234	195	16	1
+ER_exact_total_d1_nocmp_c4_shr__TypeOK	EstimateRaise	0	No error has been found	877	717	22	1
+ER_exact_total_d1_nocmp_c4_shr__NoRefuseWhileFits	EstimateRaise	0	No error has been found	877	717	22	1
+ER_exact_total_d1_nocmp_c4_grow__TypeOK	EstimateRaise	0	No error has been found	234	195	16	1
+ER_exact_total_d1_nocmp_c4_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	234	195	16	1
+ER_exact_total_reg_cmp_c8_shr__TypeOK	EstimateRaise	0	No error has been found	2227	1080	18	1
+ER_exact_total_reg_cmp_c8_shr__NoRefuseWhileFits	EstimateRaise	0	No error has been found	2227	1080	18	1
+ER_exact_total_reg_cmp_c8_grow__TypeOK	EstimateRaise	0	No error has been found	1388	680	18	1
+ER_exact_total_reg_cmp_c8_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	1388	680	18	1
+ER_exact_total_reg_cmp_c4_shr__TypeOK	EstimateRaise	0	No error has been found	1413	792	18	1
+ER_exact_total_reg_cmp_c4_shr__NoRefuseWhileFits	EstimateRaise	0	No error has been found	1413	792	18	1
+ER_exact_total_reg_cmp_c4_grow__TypeOK	EstimateRaise	0	No error has been found	870	492	18	1
+ER_exact_total_reg_cmp_c4_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	870	492	18	1
+ER_exact_total_reg_nocmp_c8_shr__TypeOK	EstimateRaise	0	No error has been found	704	558	18	1
+ER_exact_total_reg_nocmp_c8_shr__NoRefuseWhileFits	EstimateRaise	0	No error has been found	704	558	18	1
+ER_exact_total_reg_nocmp_c8_grow__TypeOK	EstimateRaise	0	No error has been found	149	116	12	1
+ER_exact_total_reg_nocmp_c8_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	149	116	12	1
+ER_exact_total_reg_nocmp_c4_shr__TypeOK	EstimateRaise	0	No error has been found	704	558	18	1
+ER_exact_total_reg_nocmp_c4_shr__NoRefuseWhileFits	EstimateRaise	0	No error has been found	704	558	18	1
+ER_exact_total_reg_nocmp_c4_grow__TypeOK	EstimateRaise	0	No error has been found	149	116	12	1
+ER_exact_total_reg_nocmp_c4_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	149	116	12	1
+ER_exact_full_d1_cmp_c8_shr__TypeOK	EstimateRaise	0	No error has been found	859	462	19	1
+ER_exact_full_d1_cmp_c8_shr__NoRefuseWhileFits	EstimateRaise	0	No error has been found	859	462	19	1
+ER_exact_full_d1_cmp_c8_grow__TypeOK	EstimateRaise	0	No error has been found	610	310	19	1
+ER_exact_full_d1_cmp_c8_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	610	310	19	1
+ER_exact_full_d1_cmp_c4_shr__TypeOK	EstimateRaise	0	No error has been found	521	336	20	1
+ER_exact_full_d1_cmp_c4_shr__NoRefuseWhileFits	EstimateRaise	0	No error has been found	521	336	20	1
+ER_exact_full_d1_cmp_c4_grow__TypeOK	EstimateRaise	0	No error has been found	384	234	20	1
+ER_exact_full_d1_cmp_c4_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	384	234	20	1
+ER_exact_full_d1_nocmp_c8_shr__TypeOK	EstimateRaise	0	No error has been found	877	717	22	1
+ER_exact_full_d1_nocmp_c8_shr__NoRefuseWhileFits	EstimateRaise	0	No error has been found	877	717	22	1
+ER_exact_full_d1_nocmp_c8_grow__TypeOK	EstimateRaise	0	No error has been found	234	195	16	1
+ER_exact_full_d1_nocmp_c8_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	234	195	16	1
+ER_exact_full_d1_nocmp_c4_shr__TypeOK	EstimateRaise	0	No error has been found	877	717	22	1
+ER_exact_full_d1_nocmp_c4_shr__NoRefuseWhileFits	EstimateRaise	0	No error has been found	877	717	22	1
+ER_exact_full_d1_nocmp_c4_grow__TypeOK	EstimateRaise	0	No error has been found	234	195	16	1
+ER_exact_full_d1_nocmp_c4_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	234	195	16	1
+ER_exact_full_reg_cmp_c8_shr__TypeOK	EstimateRaise	0	No error has been found	1906	798	16	1
+ER_exact_full_reg_cmp_c8_shr__NoRefuseWhileFits	EstimateRaise	0	No error has been found	1906	798	16	1
+ER_exact_full_reg_cmp_c8_grow__TypeOK	EstimateRaise	0	No error has been found	1142	484	16	1
+ER_exact_full_reg_cmp_c8_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	1142	484	16	1
+ER_exact_full_reg_cmp_c4_shr__TypeOK	EstimateRaise	0	No error has been found	1278	702	17	1
+ER_exact_full_reg_cmp_c4_shr__NoRefuseWhileFits	EstimateRaise	0	No error has been found	1278	702	17	1
+ER_exact_full_reg_cmp_c4_grow__TypeOK	EstimateRaise	0	No error has been found	754	420	17	1
+ER_exact_full_reg_cmp_c4_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	754	420	17	1
+ER_exact_full_reg_nocmp_c8_shr__TypeOK	EstimateRaise	0	No error has been found	704	558	18	1
+ER_exact_full_reg_nocmp_c8_shr__NoRefuseWhileFits	EstimateRaise	0	No error has been found	704	558	18	1
+ER_exact_full_reg_nocmp_c8_grow__TypeOK	EstimateRaise	0	No error has been found	149	116	12	1
+ER_exact_full_reg_nocmp_c8_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	149	116	12	1
+ER_exact_full_reg_nocmp_c4_shr__TypeOK	EstimateRaise	0	No error has been found	704	558	18	1
+ER_exact_full_reg_nocmp_c4_shr__NoRefuseWhileFits	EstimateRaise	0	No error has been found	704	558	18	1
+ER_exact_full_reg_nocmp_c4_grow__TypeOK	EstimateRaise	0	No error has been found	149	116	12	1
+ER_exact_full_reg_nocmp_c4_grow__NoRefuseWhileFits	EstimateRaise	0	No error has been found	149	116	12	1
+ER_none_total_d1_cmp_c8_shr__NoOverBudgetSample	EstimateRaise	12	Invariant NoOverBudgetSample is violated	29	29	6	1
+ER_none_total_d1_cmp_c8_shr__EstNotBelowHist	EstimateRaise	12	Invariant EstNotBelowHist is violated	16	16	4	1
+ER_none_total_d1_cmp_c8_grow__NoOverBudgetSample	EstimateRaise	12	Invariant NoOverBudgetSample is violated	19	19	6	1
+ER_none_total_d1_cmp_c8_grow__EstNotBelowHist	EstimateRaise	12	Invariant EstNotBelowHist is violated	10	10	4	1
+ER_none_total_d1_cmp_c4_shr__NoOverBudgetSample	EstimateRaise	12	Invariant NoOverBudgetSample is violated	29	29	6	1
+ER_none_total_d1_cmp_c4_shr__EstNotBelowHist	EstimateRaise	12	Invariant EstNotBelowHist is violated	16	16	4	1
+ER_none_total_d1_cmp_c4_grow__NoOverBudgetSample	EstimateRaise	12	Invariant NoOverBudgetSample is violated	19	19	6	1
+ER_none_total_d1_cmp_c4_grow__EstNotBelowHist	EstimateRaise	12	Invariant EstNotBelowHist is violated	10	10	4	1
+ER_none_total_d1_nocmp_c8_shr__NoOverBudgetSample	EstimateRaise	12	Invariant NoOverBudgetSample is violated	29	29	6	1
+ER_none_total_d1_nocmp_c8_shr__EstNotBelowHist	EstimateRaise	12	Invariant EstNotBelowHist is violated	16	16	4	1
+ER_none_total_d1_nocmp_c8_grow__NoOverBudgetSample	EstimateRaise	12	Invariant NoOverBudgetSample is violated	19	19	6	1
+ER_none_total_d1_nocmp_c8_grow__EstNotBelowHist	EstimateRaise	12	Invariant EstNotBelowHist is violated	10	10	4	1
+ER_none_total_d1_nocmp_c4_shr__NoOverBudgetSample	EstimateRaise	12	Invariant NoOverBudgetSample is violated	29	29	6	1
+ER_none_total_d1_nocmp_c4_shr__EstNotBelowHist	EstimateRaise	12	Invariant EstNotBelowHist is violated	16	16	4	1
+ER_none_total_d1_nocmp_c4_grow__NoOverBudgetSample	EstimateRaise	12	Invariant NoOverBudgetSample is violated	19	19	6	1
+ER_none_total_d1_nocmp_c4_grow__EstNotBelowHist	EstimateRaise	12	Invariant EstNotBelowHist is violated	10	10	4	1
+ER_none_total_reg_cmp_c8_shr__NoOverBudgetSample	EstimateRaise	12	Invariant NoOverBudgetSample is violated	23	23	5	1
+ER_none_total_reg_cmp_c8_shr__EstNotBelowHist	EstimateRaise	12	Invariant EstNotBelowHist is violated	242	189	9	1
+ER_none_total_reg_cmp_c8_grow__NoOverBudgetSample	EstimateRaise	12	Invariant NoOverBudgetSample is violated	15	15	5	1
+ER_none_total_reg_cmp_c8_grow__EstNotBelowHist	EstimateRaise	12	Invariant EstNotBelowHist is violated	132	102	9	1
+ER_none_total_reg_cmp_c4_shr__NoOverBudgetSample	EstimateRaise	12	Invariant NoOverBudgetSample is violated	23	23	5	1
+ER_none_total_reg_cmp_c4_shr__EstNotBelowHist	EstimateRaise	0	No error has been found	1119	708	17	1
+ER_none_total_reg_cmp_c4_grow__NoOverBudgetSample	EstimateRaise	12	Invariant NoOverBudgetSample is violated	15	15	5	1
+ER_none_total_reg_cmp_c4_grow__EstNotBelowHist	EstimateRaise	0	No error has been found	703	448	17	1
+ER_none_total_reg_nocmp_c8_shr__NoOverBudgetSample	EstimateRaise	12	Invariant NoOverBudgetSample is violated	23	23	5	1
+ER_none_total_reg_nocmp_c8_shr__EstNotBelowHist	EstimateRaise	0	No error has been found	607	492	18	1
+ER_none_total_reg_nocmp_c8_grow__NoOverBudgetSample	EstimateRaise	12	Invariant NoOverBudgetSample is violated	15	15	5	1
+ER_none_total_reg_nocmp_c8_grow__EstNotBelowHist	EstimateRaise	0	No error has been found	127	100	12	1
+ER_none_total_reg_nocmp_c4_shr__NoOverBudgetSample	EstimateRaise	12	Invariant NoOverBudgetSample is violated	23	23	5	1
+ER_none_total_reg_nocmp_c4_shr__EstNotBelowHist	EstimateRaise	0	No error has been found	607	492	18	1
+ER_none_total_reg_nocmp_c4_grow__NoOverBudgetSample	EstimateRaise	12	Invariant NoOverBudgetSample is violated	15	15	5	1
+ER_none_total_reg_nocmp_c4_grow__EstNotBelowHist	EstimateRaise	0	No error has been found	127	100	12	1
+ER_none_full_d1_cmp_c8_shr__NoOverBudgetSample	EstimateRaise	12	Invariant NoOverBudgetSample is violated	29	29	6	1
+ER_none_full_d1_cmp_c8_shr__EstNotBelowHist	EstimateRaise	12	Invariant EstNotBelowHist is violated	16	16	4	1
+ER_none_full_d1_cmp_c8_grow__NoOverBudgetSample	EstimateRaise	12	Invariant NoOverBudgetSample is violated	19	19	6	1
+ER_none_full_d1_cmp_c8_grow__EstNotBelowHist	EstimateRaise	12	Invariant EstNotBelowHist is violated	10	10	4	1
+ER_none_full_d1_cmp_c4_shr__NoOverBudgetSample	EstimateRaise	12	Invariant NoOverBudgetSample is violated	29	29	6	1
+ER_none_full_d1_cmp_c4_shr__EstNotBelowHist	EstimateRaise	12	Invariant EstNotBelowHist is violated	16	16	4	1
+ER_none_full_d1_cmp_c4_grow__NoOverBudgetSample	EstimateRaise	12	Invariant NoOverBudgetSample is violated	19	19	6	1
+ER_none_full_d1_cmp_c4_grow__EstNotBelowHist	EstimateRaise	12	Invariant EstNotBelowHist is violated	10	10	4	1
+ER_none_full_d1_nocmp_c8_shr__NoOverBudgetSample	EstimateRaise	12	Invariant NoOverBudgetSample is violated	29	29	6	1
+ER_none_full_d1_nocmp_c8_shr__EstNotBelowHist	EstimateRaise	12	Invariant EstNotBelowHist is violated	16	16	4	1
+ER_none_full_d1_nocmp_c8_grow__NoOverBudgetSample	EstimateRaise	12	Invariant NoOverBudgetSample is violated	19	19	6	1
+ER_none_full_d1_nocmp_c8_grow__EstNotBelowHist	EstimateRaise	12	Invariant EstNotBelowHist is violated	10	10	4	1
+ER_none_full_d1_nocmp_c4_shr__NoOverBudgetSample	EstimateRaise	12	Invariant NoOverBudgetSample is violated	29	29	6	1
+ER_none_full_d1_nocmp_c4_shr__EstNotBelowHist	EstimateRaise	12	Invariant EstNotBelowHist is violated	16	16	4	1
+ER_none_full_d1_nocmp_c4_grow__NoOverBudgetSample	EstimateRaise	12	Invariant NoOverBudgetSample is violated	19	19	6	1
+ER_none_full_d1_nocmp_c4_grow__EstNotBelowHist	EstimateRaise	12	Invariant EstNotBelowHist is violated	10	10	4	1
+ER_none_full_reg_cmp_c8_shr__NoOverBudgetSample	EstimateRaise	12	Invariant NoOverBudgetSample is violated	23	23	5	1
+ER_none_full_reg_cmp_c8_shr__EstNotBelowHist	EstimateRaise	0	No error has been found	1533	780	16	1
+ER_none_full_reg_cmp_c8_grow__NoOverBudgetSample	EstimateRaise	12	Invariant NoOverBudgetSample is violated	15	15	5	1
+ER_none_full_reg_cmp_c8_grow__EstNotBelowHist	EstimateRaise	0	No error has been found	977	496	16	1
+ER_none_full_reg_cmp_c4_shr__NoOverBudgetSample	EstimateRaise	12	Invariant NoOverBudgetSample is violated	23	23	5	1
+ER_none_full_reg_cmp_c4_shr__EstNotBelowHist	EstimateRaise	0	No error has been found	1119	708	17	1
+ER_none_full_reg_cmp_c4_grow__NoOverBudgetSample	EstimateRaise	12	Invariant NoOverBudgetSample is violated	15	15	5	1
+ER_none_full_reg_cmp_c4_grow__EstNotBelowHist	EstimateRaise	0	No error has been found	703	448	17	1
+ER_none_full_reg_nocmp_c8_shr__NoOverBudgetSample	EstimateRaise	12	Invariant NoOverBudgetSample is violated	23	23	5	1
+ER_none_full_reg_nocmp_c8_shr__EstNotBelowHist	EstimateRaise	0	No error has been found	607	492	18	1
+ER_none_full_reg_nocmp_c8_grow__NoOverBudgetSample	EstimateRaise	12	Invariant NoOverBudgetSample is violated	15	15	5	1
+ER_none_full_reg_nocmp_c8_grow__EstNotBelowHist	EstimateRaise	0	No error has been found	127	100	12	1
+ER_none_full_reg_nocmp_c4_shr__NoOverBudgetSample	EstimateRaise	12	Invariant NoOverBudgetSample is violated	23	23	5	1
+ER_none_full_reg_nocmp_c4_shr__EstNotBelowHist	EstimateRaise	0	No error has been found	607	492	18	1
+ER_none_full_reg_nocmp_c4_grow__NoOverBudgetSample	EstimateRaise	12	Invariant NoOverBudgetSample is violated	15	15	5	1
+ER_none_full_reg_nocmp_c4_grow__EstNotBelowHist	EstimateRaise	0	No error has been found	127	100	12	1
+ER_raise_total_d1_cmp_c8_shr__NoOverBudgetSample	EstimateRaise	12	Invariant NoOverBudgetSample is violated	68	59	7	1
+ER_raise_total_d1_cmp_c8_shr__EstNotBelowHist	EstimateRaise	0	No error has been found	1624	968	21	1
+ER_raise_total_d1_cmp_c8_grow__NoOverBudgetSample	EstimateRaise	12	Invariant NoOverBudgetSample is violated	42	35	7	1
+ER_raise_total_d1_cmp_c8_grow__EstNotBelowHist	EstimateRaise	0	No error has been found	1128	662	21	1
+ER_raise_total_d1_cmp_c4_shr__NoOverBudgetSample	EstimateRaise	0	No error has been found	564	355	20	1
+ER_raise_total_d1_cmp_c4_shr__EstNotBelowHist	EstimateRaise	0	No error has been found	564	355	20	1
+ER_raise_total_d1_cmp_c4_grow__NoOverBudgetSample	EstimateRaise	0	No error has been found	393	243	20	1
+ER_raise_total_d1_cmp_c4_grow__EstNotBelowHist	EstimateRaise	0	No error has been found	393	243	20	1
+ER_raise_total_d1_nocmp_c8_shr__NoOverBudgetSample	EstimateRaise	0	No error has been found	2391	2077	22	1
+ER_raise_total_d1_nocmp_c8_shr__EstNotBelowHist	EstimateRaise	0	No error has been found	2391	2077	22	1
+ER_raise_total_d1_nocmp_c8_grow__NoOverBudgetSample	EstimateRaise	0	No error has been found	234	195	16	1
+ER_raise_total_d1_nocmp_c8_grow__EstNotBelowHist	EstimateRaise	0	No error has been found	234	195	16	1
+ER_raise_total_d1_nocmp_c4_shr__NoOverBudgetSample	EstimateRaise	0	No error has been found	2391	2077	22	1
+ER_raise_total_d1_nocmp_c4_shr__EstNotBelowHist	EstimateRaise	0	No error has been found	2391	2077	22	1
+ER_raise_total_d1_nocmp_c4_grow__NoOverBudgetSample	EstimateRaise	0	No error has been found	234	195	16	1
+ER_raise_total_d1_nocmp_c4_grow__EstNotBelowHist	EstimateRaise	0	No error has been found	234	195	16	1
+ER_raise_total_reg_cmp_c8_shr__NoOverBudgetSample	EstimateRaise	0	No error has been found	2227	1080	18	1
+ER_raise_total_reg_cmp_c8_shr__EstNotBelowHist	EstimateRaise	12	Invariant EstNotBelowHist is violated	240	190	9	1
+ER_raise_total_reg_cmp_c8_grow__NoOverBudgetSample	EstimateRaise	0	No error has been found	1388	680	18	1
+ER_raise_total_reg_cmp_c8_grow__EstNotBelowHist	EstimateRaise	12	Invariant EstNotBelowHist is violated	130	99	9	1
+ER_raise_total_reg_cmp_c4_shr__NoOverBudgetSample	EstimateRaise	0	No error has been found	1413	792	18	1
+ER_raise_total_reg_cmp_c4_shr__EstNotBelowHist	EstimateRaise	0	No error has been found	1413	792	18	1
+ER_raise_total_reg_cmp_c4_grow__NoOverBudgetSample	EstimateRaise	0	No error has been found	870	492	18	1
+ER_raise_total_reg_cmp_c4_grow__EstNotBelowHist	EstimateRaise	0	No error has been found	870	492	18	1
+ER_raise_total_reg_nocmp_c8_shr__NoOverBudgetSample	EstimateRaise	0	No error has been found	704	558	18	1
+ER_raise_total_reg_nocmp_c8_shr__EstNotBelowHist	EstimateRaise	0	No error has been found	704	558	18	1
+ER_raise_total_reg_nocmp_c8_grow__NoOverBudgetSample	EstimateRaise	0	No error has been found	149	116	12	1
+ER_raise_total_reg_nocmp_c8_grow__EstNotBelowHist	EstimateRaise	0	No error has been found	149	116	12	1
+ER_raise_total_reg_nocmp_c4_shr__NoOverBudgetSample	EstimateRaise	0	No error has been found	704	558	18	1
+ER_raise_total_reg_nocmp_c4_shr__EstNotBelowHist	EstimateRaise	0	No error has been found	704	558	18	1
+ER_raise_total_reg_nocmp_c4_grow__NoOverBudgetSample	EstimateRaise	0	No error has been found	149	116	12	1
+ER_raise_total_reg_nocmp_c4_grow__EstNotBelowHist	EstimateRaise	0	No error has been found	149	116	12	1
+ER_raise_full_d1_cmp_c8_shr__NoOverBudgetSample	EstimateRaise	0	No error has been found	893	472	19	1
+ER_raise_full_d1_cmp_c8_shr__EstNotBelowHist	EstimateRaise	0	No error has been found	893	472	19	1
+ER_raise_full_d1_cmp_c8_grow__NoOverBudgetSample	EstimateRaise	0	No error has been found	610	310	19	1
+ER_raise_full_d1_cmp_c8_grow__EstNotBelowHist	EstimateRaise	0	No error has been found	610	310	19	1
+ER_raise_full_d1_cmp_c4_shr__NoOverBudgetSample	EstimateRaise	0	No error has been found	555	346	20	1
+ER_raise_full_d1_cmp_c4_shr__EstNotBelowHist	EstimateRaise	0	No error has been found	555	346	20	1
+ER_raise_full_d1_cmp_c4_grow__NoOverBudgetSample	EstimateRaise	0	No error has been found	384	234	20	1
+ER_raise_full_d1_cmp_c4_grow__EstNotBelowHist	EstimateRaise	0	No error has been found	384	234	20	1
+ER_raise_full_d1_nocmp_c8_shr__NoOverBudgetSample	EstimateRaise	0	No error has been found	2391	2077	22	1
+ER_raise_full_d1_nocmp_c8_shr__EstNotBelowHist	EstimateRaise	0	No error has been found	2391	2077	22	1
+ER_raise_full_d1_nocmp_c8_grow__NoOverBudgetSample	EstimateRaise	0	No error has been found	234	195	16	1
+ER_raise_full_d1_nocmp_c8_grow__EstNotBelowHist	EstimateRaise	0	No error has been found	234	195	16	1
+ER_raise_full_d1_nocmp_c4_shr__NoOverBudgetSample	EstimateRaise	0	No error has been found	2391	2077	22	1
+ER_raise_full_d1_nocmp_c4_shr__EstNotBelowHist	EstimateRaise	0	No error has been found	2391	2077	22	1
+ER_raise_full_d1_nocmp_c4_grow__NoOverBudgetSample	EstimateRaise	0	No error has been found	234	195	16	1
+ER_raise_full_d1_nocmp_c4_grow__EstNotBelowHist	EstimateRaise	0	No error has been found	234	195	16	1
+ER_raise_full_reg_cmp_c8_shr__NoOverBudgetSample	EstimateRaise	0	No error has been found	1906	798	16	1
+ER_raise_full_reg_cmp_c8_shr__EstNotBelowHist	EstimateRaise	0	No error has been found	1906	798	16	1
+ER_raise_full_reg_cmp_c8_grow__NoOverBudgetSample	EstimateRaise	0	No error has been found	1142	484	16	1
+ER_raise_full_reg_cmp_c8_grow__EstNotBelowHist	EstimateRaise	0	No error has been found	1142	484	16	1
+ER_raise_full_reg_cmp_c4_shr__NoOverBudgetSample	EstimateRaise	0	No error has been found	1278	702	17	1
+ER_raise_full_reg_cmp_c4_shr__EstNotBelowHist	EstimateRaise	0	No error has been found	1278	702	17	1
+ER_raise_full_reg_cmp_c4_grow__NoOverBudgetSample	EstimateRaise	0	No error has been found	754	420	17	1
+ER_raise_full_reg_cmp_c4_grow__EstNotBelowHist	EstimateRaise	0	No error has been found	754	420	17	1
+ER_raise_full_reg_nocmp_c8_shr__NoOverBudgetSample	EstimateRaise	0	No error has been found	704	558	18	1
+ER_raise_full_reg_nocmp_c8_shr__EstNotBelowHist	EstimateRaise	0	No error has been found	704	558	18	1
+ER_raise_full_reg_nocmp_c8_grow__NoOverBudgetSample	EstimateRaise	0	No error has been found	149	116	12	1
+ER_raise_full_reg_nocmp_c8_grow__EstNotBelowHist	EstimateRaise	0	No error has been found	149	116	12	1
+ER_raise_full_reg_nocmp_c4_shr__NoOverBudgetSample	EstimateRaise	0	No error has been found	704	558	18	1
+ER_raise_full_reg_nocmp_c4_shr__EstNotBelowHist	EstimateRaise	0	No error has been found	704	558	18	1
+ER_raise_full_reg_nocmp_c4_grow__NoOverBudgetSample	EstimateRaise	0	No error has been found	149	116	12	1
+ER_raise_full_reg_nocmp_c4_grow__EstNotBelowHist	EstimateRaise	0	No error has been found	149	116	12	1
+ER_exact_total_d1_cmp_c8_shr__NoOverBudgetSample	EstimateRaise	12	Invariant NoOverBudgetSample is violated	67	58	7	1
+ER_exact_total_d1_cmp_c8_shr__EstNotBelowHist	EstimateRaise	0	No error has been found	1568	952	21	1
+ER_exact_total_d1_cmp_c8_grow__NoOverBudgetSample	EstimateRaise	12	Invariant NoOverBudgetSample is violated	42	35	7	1
+ER_exact_total_d1_cmp_c8_grow__EstNotBelowHist	EstimateRaise	0	No error has been found	1128	662	21	1
+ER_exact_total_d1_cmp_c4_shr__NoOverBudgetSample	EstimateRaise	0	No error has been found	530	345	20	1
+ER_exact_total_d1_cmp_c4_shr__EstNotBelowHist	EstimateRaise	0	No error has been found	530	345	20	1
+ER_exact_total_d1_cmp_c4_grow__NoOverBudgetSample	EstimateRaise	0	No error has been found	393	243	20	1
+ER_exact_total_d1_cmp_c4_grow__EstNotBelowHist	EstimateRaise	0	No error has been found	393	243	20	1
+ER_exact_total_d1_nocmp_c8_shr__NoOverBudgetSample	EstimateRaise	0	No error has been found	877	717	22	1
+ER_exact_total_d1_nocmp_c8_shr__EstNotBelowHist	EstimateRaise	0	No error has been found	877	717	22	1
+ER_exact_total_d1_nocmp_c8_grow__NoOverBudgetSample	EstimateRaise	0	No error has been found	234	195	16	1
+ER_exact_total_d1_nocmp_c8_grow__EstNotBelowHist	EstimateRaise	0	No error has been found	234	195	16	1
+ER_exact_total_d1_nocmp_c4_shr__NoOverBudgetSample	EstimateRaise	0	No error has been found	877	717	22	1
+ER_exact_total_d1_nocmp_c4_shr__EstNotBelowHist	EstimateRaise	0	No error has been found	877	717	22	1
+ER_exact_total_d1_nocmp_c4_grow__NoOverBudgetSample	EstimateRaise	0	No error has been found	234	195	16	1
+ER_exact_total_d1_nocmp_c4_grow__EstNotBelowHist	EstimateRaise	0	No error has been found	234	195	16	1
+ER_exact_total_reg_cmp_c8_shr__NoOverBudgetSample	EstimateRaise	0	No error has been found	2227	1080	18	1
+ER_exact_total_reg_cmp_c8_shr__EstNotBelowHist	EstimateRaise	12	Invariant EstNotBelowHist is violated	240	190	9	1
+ER_exact_total_reg_cmp_c8_grow__NoOverBudgetSample	EstimateRaise	0	No error has been found	1388	680	18	1
+ER_exact_total_reg_cmp_c8_grow__EstNotBelowHist	EstimateRaise	12	Invariant EstNotBelowHist is violated	130	99	9	1
+ER_exact_total_reg_cmp_c4_shr__NoOverBudgetSample	EstimateRaise	0	No error has been found	1413	792	18	1
+ER_exact_total_reg_cmp_c4_shr__EstNotBelowHist	EstimateRaise	0	No error has been found	1413	792	18	1
+ER_exact_total_reg_cmp_c4_grow__NoOverBudgetSample	EstimateRaise	0	No error has been found	870	492	18	1
+ER_exact_total_reg_cmp_c4_grow__EstNotBelowHist	EstimateRaise	0	No error has been found	870	492	18	1
+ER_exact_total_reg_nocmp_c8_shr__NoOverBudgetSample	EstimateRaise	0	No error has been found	704	558	18	1
+ER_exact_total_reg_nocmp_c8_shr__EstNotBelowHist	EstimateRaise	0	No error has been found	704	558	18	1
+ER_exact_total_reg_nocmp_c8_grow__NoOverBudgetSample	EstimateRaise	0	No error has been found	149	116	12	1
+ER_exact_total_reg_nocmp_c8_grow__EstNotBelowHist	EstimateRaise	0	No error has been found	149	116	12	1
+ER_exact_total_reg_nocmp_c4_shr__NoOverBudgetSample	EstimateRaise	0	No error has been found	704	558	18	1
+ER_exact_total_reg_nocmp_c4_shr__EstNotBelowHist	EstimateRaise	0	No error has been found	704	558	18	1
+ER_exact_total_reg_nocmp_c4_grow__NoOverBudgetSample	EstimateRaise	0	No error has been found	149	116	12	1
+ER_exact_total_reg_nocmp_c4_grow__EstNotBelowHist	EstimateRaise	0	No error has been found	149	116	12	1
+ER_exact_full_d1_cmp_c8_shr__NoOverBudgetSample	EstimateRaise	0	No error has been found	859	462	19	1
+ER_exact_full_d1_cmp_c8_shr__EstNotBelowHist	EstimateRaise	0	No error has been found	859	462	19	1
+ER_exact_full_d1_cmp_c8_grow__NoOverBudgetSample	EstimateRaise	0	No error has been found	610	310	19	1
+ER_exact_full_d1_cmp_c8_grow__EstNotBelowHist	EstimateRaise	0	No error has been found	610	310	19	1
+ER_exact_full_d1_cmp_c4_shr__NoOverBudgetSample	EstimateRaise	0	No error has been found	521	336	20	1
+ER_exact_full_d1_cmp_c4_shr__EstNotBelowHist	EstimateRaise	0	No error has been found	521	336	20	1
+ER_exact_full_d1_cmp_c4_grow__NoOverBudgetSample	EstimateRaise	0	No error has been found	384	234	20	1
+ER_exact_full_d1_cmp_c4_grow__EstNotBelowHist	EstimateRaise	0	No error has been found	384	234	20	1
+ER_exact_full_d1_nocmp_c8_shr__NoOverBudgetSample	EstimateRaise	0	No error has been found	877	717	22	1
+ER_exact_full_d1_nocmp_c8_shr__EstNotBelowHist	EstimateRaise	0	No error has been found	877	717	22	1
+ER_exact_full_d1_nocmp_c8_grow__NoOverBudgetSample	EstimateRaise	0	No error has been found	234	195	16	1
+ER_exact_full_d1_nocmp_c8_grow__EstNotBelowHist	EstimateRaise	0	No error has been found	234	195	16	1
+ER_exact_full_d1_nocmp_c4_shr__NoOverBudgetSample	EstimateRaise	0	No error has been found	877	717	22	1
+ER_exact_full_d1_nocmp_c4_shr__EstNotBelowHist	EstimateRaise	0	No error has been found	877	717	22	1
+ER_exact_full_d1_nocmp_c4_grow__NoOverBudgetSample	EstimateRaise	0	No error has been found	234	195	16	1
+ER_exact_full_d1_nocmp_c4_grow__EstNotBelowHist	EstimateRaise	0	No error has been found	234	195	16	1
+ER_exact_full_reg_cmp_c8_shr__NoOverBudgetSample	EstimateRaise	0	No error has been found	1906	798	16	1
+ER_exact_full_reg_cmp_c8_shr__EstNotBelowHist	EstimateRaise	0	No error has been found	1906	798	16	1
+ER_exact_full_reg_cmp_c8_grow__NoOverBudgetSample	EstimateRaise	0	No error has been found	1142	484	16	1
+ER_exact_full_reg_cmp_c8_grow__EstNotBelowHist	EstimateRaise	0	No error has been found	1142	484	16	1
+ER_exact_full_reg_cmp_c4_shr__NoOverBudgetSample	EstimateRaise	0	No error has been found	1278	702	17	1
+ER_exact_full_reg_cmp_c4_shr__EstNotBelowHist	EstimateRaise	0	No error has been found	1278	702	17	1
+ER_exact_full_reg_cmp_c4_grow__NoOverBudgetSample	EstimateRaise	0	No error has been found	754	420	17	1
+ER_exact_full_reg_cmp_c4_grow__EstNotBelowHist	EstimateRaise	0	No error has been found	754	420	17	1
+ER_exact_full_reg_nocmp_c8_shr__NoOverBudgetSample	EstimateRaise	0	No error has been found	704	558	18	1
+ER_exact_full_reg_nocmp_c8_shr__EstNotBelowHist	EstimateRaise	0	No error has been found	704	558	18	1
+ER_exact_full_reg_nocmp_c8_grow__NoOverBudgetSample	EstimateRaise	0	No error has been found	149	116	12	1
+ER_exact_full_reg_nocmp_c8_grow__EstNotBelowHist	EstimateRaise	0	No error has been found	149	116	12	1
+ER_exact_full_reg_nocmp_c4_shr__NoOverBudgetSample	EstimateRaise	0	No error has been found	704	558	18	1
+ER_exact_full_reg_nocmp_c4_shr__EstNotBelowHist	EstimateRaise	0	No error has been found	704	558	18	1
+ER_exact_full_reg_nocmp_c4_grow__NoOverBudgetSample	EstimateRaise	0	No error has been found	149	116	12	1
+ER_exact_full_reg_nocmp_c4_grow__EstNotBelowHist	EstimateRaise	0	No error has been found	149	116	12	1

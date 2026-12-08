@@ -1,0 +1,18 @@
+name	module	exit	result	generated	distinct	depth	finished
+BRI_nopartial_coarse_closed_c2__SAFE	BlobReopenImpl	0	No error has been found	20350108	7922687	36	1
+BRI_nopartial_coarse_closed_power__SAFE	BlobReopenImpl	0	No error has been found	4177486	2112144	35	1
+BRI_nopartial_coarse_closed_proc__SAFE	BlobReopenImpl	0	No error has been found	4483481	2213009	35	1
+BRI_nopartial_coarse_open__SAFE	BlobReopenImpl	12	Invariant NoAckNonDurable is violated	235926	106427	12	1
+BRI_nopartial_fine_closed_power__SAFE	BlobReopenImpl	0	No error has been found	2984399	1572027	35	1
+BRI_nopartial_fine_closed_proc__SAFE	BlobReopenImpl	0	No error has been found	3056842	1570207	35	1
+BRI_nopartial_fine_open__SAFE	BlobReopenImpl	0	No error has been found	6396804	3134339	36	1
+BRI_nopartial_noext__NoRetainedSyncInWindow	BlobReopenImpl	0	No error has been found	58105	35007	34	1
+BRI_nopartial_noext__W_AckAfterReopen	BlobReopenImpl	12	Invariant W_AckAfterReopen is violated	8987	5213	10	1
+BRI_nopartial_noext_both__SAFE	BlobReopenImpl	0	No error has been found	368715	207288	34	1
+BRI_nopartial_noext_fail__NoRetainedSyncInWindow	BlobReopenImpl	12	Invariant NoRetainedSyncInWindow is violated	13467	7515	10	1
+BRI_nopartial_noext_power__SAFE	BlobReopenImpl	0	No error has been found	289723	168379	34	1
+BRI_nopartial_noext_proc__SAFE	BlobReopenImpl	0	No error has been found	265547	150347	34	1
+BRI_nopartial_nonunix_closed__SAFE	BlobReopenImpl	0	No error has been found	5683676	2810166	35	1
+BRI_nopartial_nonunix_noext__SAFE	BlobReopenImpl	0	No error has been found	368715	207288	34	1
+BRI_nopartial_nonunix_off_closed__SAFE	BlobReopenImpl	0	No error has been found	7148011	3525836	37	1
+BRI_nopartial_nonunix_off_noext__SAFE	BlobReopenImpl	0	No error has been found	463127	261686	36	1
