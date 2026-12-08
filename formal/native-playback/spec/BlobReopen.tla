@@ -98,7 +98,7 @@ Begin ==
   /\ \E N \in SUBSET B:
        /\ (av \cup N) # {}
        /\ crefs' = av \cup N /\ todo' = av \cup N
-       /\ ret' = {b \in av \cup N: Present(b)}
+       /\ ret' = {b \in av: Present(b)}   \* retained: named by the visible authority
   /\ ph' = "commit" /\ pdir' = {} /\ wsync' = 0 /\ wret' = 0
   /\ UNCHANGED <<fsv, ent, inproc, ostate, otodo, opend, cur, ghv>>
 
