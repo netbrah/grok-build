@@ -17853,3 +17853,48 @@ fn kpn9_mode_parity_plain_is_selected_at_every_site() {
 
 include!("accepted_evidence_tests.rs");
 include!("n15_reconcile_tests.rs");
+
+/// kp-wedge (c), the spawn path (spawn.rs, before the native bootstrap). Memory holds the loaded
+/// history and has no checkpoint; the spawn path installs the reconciled history. Returns the
+/// session, the loaded history, the reconciled one, and the chat file bytes before the install.
+async fn n15w_spawn_install() -> (U5aPrimarySession, Vec<ConversationItem>, Vec<ConversationItem>, Vec<u8>) {
+    let server = MockInferenceServer::start().await.unwrap();
+    let session = U5aPrimarySession::new(&server).await;
+    let handle = session.actor.chat_state_handle.clone();
+    let loaded = handle.get_conversation().await;
+    let chat_file = session.directory.path().join("chat_history.jsonl");
+    let on_disk = xai_chat_state::persistence::native::history_jsonl(&[ConversationItem::user(
+        "disk history a compound authority describes",
+    )])
+    .unwrap();
+    std::fs::write(&chat_file, &on_disk).unwrap();
+    let mut reconciled = loaded.clone();
+    reconciled.push(ConversationItem::user("spawn reconciled prefix"));
+    super::spawn::install_spawned_conversation(&session.actor.session_info, &handle, reconciled.clone());
+    let (respond_to, flushed) = tokio::sync::oneshot::channel();
+    session.chat_proxy.send(PersistenceMsg::FlushAndAck { respond_to }).unwrap();
+    flushed.await.unwrap().unwrap();
+    (session, loaded, reconciled, on_disk)
+}
+
+fn n15w_spawn_local<F: std::future::Future<Output = ()>>(test: F) {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(tokio::task::LocalSet::new().run_until(test));
+}
+
+/// No native authority: the spawn install writes the reconciled history to the chat file and
+/// memory takes it (what the plain install did).
+#[test]
+fn n15w_spawn_install_writes_the_reconciled_history_without_native_authority() {
+    n15w_spawn_local(async {
+        let (session, _loaded, reconciled, _on_disk) = n15w_spawn_install().await;
+        let file = std::fs::read(session.directory.path().join("chat_history.jsonl")).unwrap();
+        let memory = session.actor.chat_state_handle.get_conversation().await;
+        let bytes = |items: &[ConversationItem]| xai_chat_state::persistence::native::history_jsonl(items).unwrap();
+        assert_eq!(bytes(&memory), bytes(&reconciled), "memory did not take the reconciled history");
+        assert_eq!(file, bytes(&reconciled), "the chat file is not the reconciled history");
+    });
+}
