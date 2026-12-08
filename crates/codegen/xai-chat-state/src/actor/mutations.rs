@@ -44,6 +44,16 @@ pub(super) enum NativeCancelQueued {
 /// Derived-state matrix for in-place history rewrites: each kind picks turn-capture
 /// handling and persistence flavor here. Item-count-changing rewrites use
 /// [`ChatStateActor::replace_conversation`], which also reseeds token totals.
+/// How a strip-flavor rewrite reaches disk (kp-wedge item 6).
+pub(super) enum StripAck {
+    /// No settling storage: memory already took the strip and the strip-flavor replace was
+    /// sent; this is its disk ack.
+    Disk(tokio::sync::oneshot::Receiver<std::io::Result<()>>),
+    /// A settling storage: the strip waits as the rewrite intent; memory takes it only when
+    /// `settle_native_rewrite` reports it landed.
+    Settle,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) enum HistoryRewrite {
     /// Dedup / dangling-tool-call repair: may add or remove items ahead of
@@ -113,10 +123,7 @@ impl ChatStateActor {
         &mut self,
         kind: HistoryRewrite,
         mutate: impl FnOnce(&mut Vec<ConversationItem>) -> usize,
-    ) -> (
-        usize,
-        Option<tokio::sync::oneshot::Receiver<std::io::Result<()>>>,
-    ) {
+    ) -> (usize, Option<StripAck>) {
         let snapshots_capture = matches!(
             kind,
             HistoryRewrite::IntegrityRepair
@@ -129,6 +136,21 @@ impl ChatStateActor {
         ) && self.rewrites_settle()
         {
             return (self.queue_native_rewrite(kind, mutate), None);
+        }
+        // kp-wedge item 6 (formal's strip addendum, lab 76b4b59, spec/StripRoute.tla): with a
+        // settling storage the strip-flavor writers are rewrite intents too. Memory is not
+        // touched here; the caller settles the intent and memory takes the image, and the pin
+        // clears, only on the ack (`install_rewritten_conversation`). The write is the first
+        // compound over an anchored head, else the guarded plain write (`before`, stalehead).
+        if matches!(
+            kind,
+            HistoryRewrite::ImageStrip
+                | HistoryRewrite::ModelBoundStrip
+                | HistoryRewrite::SwitchProjection
+        ) && self.rewrites_settle()
+        {
+            let changed = self.queue_strip_rewrite(kind, mutate);
+            return (changed, (changed > 0).then_some(StripAck::Settle));
         }
         if snapshots_capture {
             self.snapshot_turn_slice();
@@ -145,10 +167,10 @@ impl ChatStateActor {
                 HistoryRewrite::ImageStrip
                 | HistoryRewrite::ModelBoundStrip
                 | HistoryRewrite::SwitchProjection => {
-                    disk_ack = Some(
+                    disk_ack = Some(StripAck::Disk(
                         self.persistence
                             .replace_history_for_strip_and_ack(&self.state.conversation),
-                    );
+                    ));
                 }
             }
         }
@@ -280,6 +302,106 @@ impl ChatStateActor {
                 reseed: false,
             });
         0
+    }
+
+    /// kp-wedge item 6: queue a strip-flavor rewrite (or, with `mutate` a no-op that reports
+    /// zero, `RewriteHistoryAcked`'s rewrite of memory's own history) as the waiting intent
+    /// without touching memory. Returns the change count the intent carries. The caller has
+    /// settled any earlier intent first, so none is waiting here.
+    pub(super) fn queue_strip_rewrite(
+        &mut self,
+        kind: HistoryRewrite,
+        mutate: impl FnOnce(&mut Vec<ConversationItem>) -> usize,
+    ) -> usize {
+        debug_assert!(self.state.native.pending_rewrite.is_none());
+        let mut image = self.state.conversation.clone();
+        let changed = mutate(&mut image);
+        if changed == 0 {
+            return 0;
+        }
+        let Ok(base_boundary) =
+            crate::persistence::native::history_boundary(&self.state.conversation)
+        else {
+            return 0;
+        };
+        self.state.native.pending_rewrite =
+            Some(crate::persistence::native::NativeRewriteIntent {
+                kind: match kind {
+                    HistoryRewrite::ImageStrip => "image_strip",
+                    HistoryRewrite::ModelBoundStrip => "model_bound_strip",
+                    _ => "switch_projection",
+                },
+                base_len: self.state.conversation.len(),
+                base_boundary,
+                image,
+                compaction: false,
+                reseed: false,
+            });
+        changed
+    }
+
+    /// kp-wedge item 6: a strip-flavor command settles any intent still waiting before it
+    /// queues its own, so a strip never finds the slot taken (and never reports NoMatch for it).
+    pub(super) async fn settle_waiting_rewrite(&mut self) {
+        if self.state.native.pending_rewrite.is_some() {
+            self.settle_native_rewrite().await;
+        }
+    }
+
+    /// kp-wedge item 6: answer a strip-flavor command. A settled intent replies after the settle
+    /// (in-actor): `Applied` when memory took the image on the ack, else `WriteFailed` with memory
+    /// unchanged. The no-settle path keeps its off-actor disk ack.
+    pub(super) async fn reply_strip(
+        &mut self,
+        strip: Option<(usize, StripAck)>,
+        reply: tokio::sync::oneshot::Sender<crate::StripOutcome>,
+    ) {
+        match strip {
+            None => {
+                let _ = reply.send(crate::StripOutcome::NoMatch);
+            }
+            Some((stripped, StripAck::Settle)) => {
+                let outcome = if self.settle_native_rewrite().await {
+                    crate::StripOutcome::Applied { stripped }
+                } else {
+                    crate::StripOutcome::WriteFailed { stripped }
+                };
+                let _ = reply.send(outcome);
+            }
+            Some((stripped, StripAck::Disk(ack_rx))) => {
+                // Await the disk ack off-actor: the persistence channel already orders the write,
+                // and blocking here would stall reads behind an fsync.
+                tokio::spawn(async move {
+                    let outcome = match ack_rx.await {
+                        Ok(Ok(())) => crate::StripOutcome::Applied { stripped },
+                        Ok(Err(_)) | Err(_) => crate::StripOutcome::WriteFailed { stripped },
+                    };
+                    let _ = reply.send(outcome);
+                });
+            }
+        }
+    }
+
+    /// kp-wedge item 6: `RewriteHistoryAcked` with a settling storage. The rewrite of memory's
+    /// own history is an intent through the settle like the strips (no strip bypass, no pin
+    /// clear before the ack). Returns whether it landed.
+    pub(super) async fn settle_history_rewrite_acked(&mut self) -> bool {
+        self.settle_waiting_rewrite().await;
+        let Ok(base_boundary) =
+            crate::persistence::native::history_boundary(&self.state.conversation)
+        else {
+            return false;
+        };
+        self.state.native.pending_rewrite =
+            Some(crate::persistence::native::NativeRewriteIntent {
+                kind: "rewrite_history_acked",
+                base_len: self.state.conversation.len(),
+                base_boundary,
+                image: self.state.conversation.clone(),
+                compaction: false,
+                reseed: false,
+            });
+        self.settle_native_rewrite().await
     }
 
     /// Commit the waiting rewrite as one native compound (n15, RECON=split): CAS on the
@@ -1314,7 +1436,7 @@ impl ChatStateActor {
     pub(super) fn strip_conversation_images(
         &mut self,
         urls: &[std::sync::Arc<str>],
-    ) -> Option<(usize, tokio::sync::oneshot::Receiver<std::io::Result<()>>)> {
+    ) -> Option<(usize, StripAck)> {
         let (stripped, disk_ack) =
             self.rewrite_history(HistoryRewrite::ImageStrip, |conversation| {
                 let stripped = xai_grok_sampling_types::strip_images_by_url(conversation, urls);
@@ -1336,7 +1458,7 @@ impl ChatStateActor {
     /// `None` when nothing matched, else dropped count + disk ack.
     pub(super) fn strip_model_bound_history(
         &mut self,
-    ) -> Option<(usize, tokio::sync::oneshot::Receiver<std::io::Result<()>>)> {
+    ) -> Option<(usize, StripAck)> {
         let (stripped, disk_ack) =
             self.rewrite_history(HistoryRewrite::ModelBoundStrip, |conversation| {
                 let stripped = xai_grok_sampling_types::drop_model_bound_items(conversation);
@@ -1375,7 +1497,7 @@ impl ChatStateActor {
         target_model: &str,
         target_pin: Option<&str>,
         route: &xai_grok_sampling_types::conversation::projection::TargetRoute,
-    ) -> Option<(usize, tokio::sync::oneshot::Receiver<std::io::Result<()>>)> {
+    ) -> Option<(usize, StripAck)> {
         let boundary = route.boundary();
         // apex-waj.35 (ruling `map/RULINGS-o1o5.md` §"O3, run 5"): this pass deliberately does
         // NOT persist `route.admission()`. The row's `supports_search_tool` flag belongs to the
