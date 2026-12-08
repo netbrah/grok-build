@@ -2329,8 +2329,12 @@ impl StorageAdapter for JsonlStorageAdapter {
                     Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes).map_or(
                         true,
                         |header| {
+                            // A legacy head is refused too unless memory knows a (stale)
+                            // checkpoint: without one memory could not anchor a compound, and R
+                            // beside a head describing L wedges native at the next open.
                             header.get("record_kind").and_then(serde_json::Value::as_str)
                                 == Some("native_compound_commit")
+                                || !rewrite.over_known_checkpoint
                         },
                     ),
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {

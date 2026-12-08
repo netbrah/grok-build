@@ -398,9 +398,12 @@ impl ChatStateActor {
             } else {
                 None
             };
-            let Ok(rewrite) = NativeHistoryRewrite::new(&before, &after, write.clone()) else {
+            let Ok(mut rewrite) = NativeHistoryRewrite::new(&before, &after, write.clone()) else {
                 return false;
             };
+            if write.is_none() && self.state.native.checkpoint.is_some() {
+                rewrite = rewrite.over_known_checkpoint();
+            }
             let acknowledged = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 self.persistence.persist_native_rewrite_and_ack(rewrite.clone()),
