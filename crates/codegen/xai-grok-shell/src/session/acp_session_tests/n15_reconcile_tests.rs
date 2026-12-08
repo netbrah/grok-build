@@ -156,6 +156,8 @@ struct N15Reconcile {
     chat_file_has_next_prompt: bool,
     memory_matches_chat_file: bool,
     pending_after: bool,
+    /// Times the reconcile logged "native projection rebased onto later items" during the run.
+    rebase_logs: usize,
 }
 
 /// Refuse a Selected continuation with a projection write that holds the storage lock past both
@@ -165,9 +167,14 @@ struct N15Reconcile {
 /// pending projection never lands while the next prompt grows the chat file. With `third_turn`,
 /// one more prompt runs afterwards.
 fn n15_refused_then_next(never_land: bool, third_turn: bool) -> N15Reconcile {
+    let rebase_logs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = rebase_logs.clone();
     let (sender, receiver) = std::sync::mpsc::channel();
     crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), move || {
         super::length_salvage_tests::block_on_session(move || {
+            let capture = N15TraceCapture::default();
+            let dispatch = n15_trace_capture_dispatch(&capture);
+            tracing::dispatcher::with_default(&dispatch, move || {
             super::length_salvage_tests::current_thread_local(async move {
                 let server = MockInferenceServer::start().await.unwrap();
                 server
@@ -329,15 +336,68 @@ fn n15_refused_then_next(never_land: bool, third_turn: bool) -> N15Reconcile {
                         chat_file_has_next_prompt: disk.contains(N15_NEXT_PROMPT),
                         memory_matches_chat_file: memory_jsonl == chat_bytes,
                         pending_after,
+                        rebase_logs: 0,
                     })
                     .unwrap();
                 drop(session);
             });
+            counted.store(
+                n15_rebase_log_count(&capture),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+            });
         });
     });
-    let observed = receiver.recv().unwrap();
+    let mut observed = receiver.recv().unwrap();
+    observed.rebase_logs = rebase_logs.load(std::sync::atomic::Ordering::SeqCst);
     eprintln!("N15_RECONCILE never_land={never_land} {observed:?}");
     observed
+}
+
+/// Captures the tracing output of one test thread. The session's chat-state actor runs as a
+/// `tokio::spawn` task on the same current-thread runtime, so its reconcile logs land here too.
+#[derive(Clone, Default)]
+struct N15TraceCapture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for N15TraceCapture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for N15TraceCapture {
+    type Writer = N15TraceCapture;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+fn n15_trace_capture_dispatch(capture: &N15TraceCapture) -> tracing::Dispatch {
+    use tracing_subscriber::layer::SubscriberExt;
+    tracing::Dispatch::new(
+        tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(capture.clone()),
+        ),
+    )
+}
+
+/// The production log `reconcile_moved_native_projection` writes on its rebase branch, right
+/// before it adopts after ++ later (xai-chat-state actor/mod.rs). The end state of the two
+/// end-to-end tests is the same when the whole reconcile is a no-op, so this log is what shows
+/// the next registration reconciled the landed projection onto the later prompt.
+const N15_REBASE_LOG: &str = "native projection rebased onto later items";
+
+fn n15_rebase_log_count(capture: &N15TraceCapture) -> usize {
+    String::from_utf8_lossy(&capture.0.lock().unwrap())
+        .matches(N15_REBASE_LOG)
+        .count()
 }
 
 fn n15_native_history_dir(root: &std::path::Path) -> std::path::PathBuf {
@@ -394,6 +454,10 @@ fn n15_trace_a_landed_late_then_next_prompt_keeps_memory_and_chat_file_equal() {
     );
     assert_eq!(observed.next_code, "", "the next turn was refused: {observed:?}");
     assert!(!observed.pending_after, "the projection is still pending: {observed:?}");
+    assert_eq!(
+        observed.rebase_logs, 1,
+        "the next registration did not reconcile the landed projection onto the later prompt: {observed:?}"
+    );
 }
 
 /// Trace (b), the wedge: the refused projection never lands and the next prompt grows the chat
@@ -485,7 +549,27 @@ fn n15_after_items(fixture: &NativeProjectionDiskFixture) -> Vec<ConversationIte
 
 /// The fixture after the refusal: the projection is pending and memory is its staged `before`.
 async fn n15_refused_fixture() -> (NativeProjectionDiskFixture, Vec<ConversationItem>) {
-    let fixture = native_projection_disk_fixture().await;
+    n15_refused_fixture_on(native_projection_disk_fixture().await).await
+}
+
+/// `n15_refused_fixture` for a refused projection that rewrites history: the owning turn runs on
+/// another model than the source turn, so the projection demotes the source turn's native
+/// items and its after image differs from `before`.
+async fn n15_refused_demoting_fixture() -> (NativeProjectionDiskFixture, Vec<ConversationItem>) {
+    let fixture =
+        native_projection_disk_fixture_with_owner_model(Vec::new(), Vec::new(), "u5b").await;
+    let (fixture, before) = n15_refused_fixture_on(fixture).await;
+    assert_ne!(
+        n15_jsonl(&before),
+        fixture.write.image_bytes.to_vec(),
+        "setup: the after image differs from the staged before"
+    );
+    (fixture, before)
+}
+
+async fn n15_refused_fixture_on(
+    fixture: NativeProjectionDiskFixture,
+) -> (NativeProjectionDiskFixture, Vec<ConversationItem>) {
     assert!(n15_pending(&fixture).await, "setup: the refused projection is pending");
     let before = n15_memory(&fixture).await;
     assert_eq!(
@@ -499,6 +583,28 @@ async fn n15_refused_fixture() -> (NativeProjectionDiskFixture, Vec<Conversation
         "setup: the chat file is the staged before"
     );
     (fixture, before)
+}
+
+fn n15_text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// What a reopen reads back: the chat file and the disk checkpoint, which must describe `memory`.
+async fn n15_assert_reopen_matches(fixture: &NativeProjectionDiskFixture, memory: &[ConversationItem], why: &str) {
+    let (respond_to, read) = tokio::sync::oneshot::channel();
+    fixture
+        .session
+        .chat_proxy
+        .send(PersistenceMsg::ReadNativeHistory { respond_to })
+        .unwrap();
+    let read = read.await.unwrap().unwrap();
+    let reopened = xai_chat_state::persistence::native::strict_history_jsonl(&n15_chat_bytes(fixture)).unwrap();
+    assert_eq!(n15_jsonl(&reopened), n15_jsonl(memory), "{why}: a reopen reads other history than memory");
+    let checkpoint = read.checkpoint.expect("the disk checkpoint exists");
+    assert!(
+        checkpoint.matches_history(&reopened).is_ok(),
+        "{why}: the disk checkpoint does not describe the reopened history"
+    );
 }
 
 /// Land the refused projection late, through the real persistence worker.
@@ -541,12 +647,16 @@ async fn n15_compact(fixture: &NativeProjectionDiskFixture, items: Vec<Conversat
 }
 
 fn n15_domain(fixture: &NativeProjectionDiskFixture) -> xai_grok_sampling_types::conversation::native_search_history::NativeReplayDomain {
+    n15_domain_on_model(fixture, "u5a")
+}
+
+fn n15_domain_on_model(fixture: &NativeProjectionDiskFixture, model: &str) -> xai_grok_sampling_types::conversation::native_search_history::NativeReplayDomain {
     use xai_grok_sampling_types::conversation::native_search_history::*;
     NativeReplayDomain {
         backend: xai_grok_sampling_types::ApiBackend::Messages,
         dialect: NativeReplayDialect::Messages,
-        model: "u5a".into(),
-        row: "u5a".into(),
+        model: model.into(),
+        row: model.into(),
         provider: "offline".into(),
         deployment: "loopback".into(),
         deployment_revision: "1".into(),
@@ -560,6 +670,14 @@ async fn n15_register(
     fixture: &NativeProjectionDiskFixture,
     request: &str,
 ) -> Result<(), xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable> {
+    n15_register_on_model(fixture, request, "u5a").await
+}
+
+async fn n15_register_on_model(
+    fixture: &NativeProjectionDiskFixture,
+    request: &str,
+    model: &str,
+) -> Result<(), xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable> {
     let actor = &fixture.session.actor;
     actor
         .session_turn_active
@@ -569,7 +687,7 @@ async fn n15_register(
         .register_native_history_owner(
             actor.session_id_string(),
             request.into(),
-            n15_domain(fixture),
+            n15_domain_on_model(fixture, model),
             xai_grok_sampling_types::conversation::native_search_history::NativeProjectionOwner::OwningPrimary,
             actor.session_turn_active.clone(),
         )
@@ -698,6 +816,76 @@ fn n15_c33_c39_landed_late_then_next_prompt_rebases_onto_the_prompt() {
         assert_eq!(n15_jsonl(&memory), n15_jsonl(&expected), "memory is not after ++ prompt");
         assert_eq!(n15_jsonl(&memory), n15_chat_bytes(&fixture), "memory and the chat file disagree");
         assert_eq!(n15_register(&fixture, "n15-c33").await, Ok(()), "the next registration was refused");
+    });
+}
+
+/// c40: landed late, a projection that rewrites history (the owning turn demotes the source turn's
+/// native items), then the next prompt. Memory holds `before ++ prompt`, the chat file holds
+/// `after ++ prompt`, and the two differ, so only adopting `after ++ later` converges them. Asserts
+/// the end state first (memory, chat file, disk checkpoint, reopen), the pending flag last. Kills
+/// the rebase-branch adopt (M1) and its memory install (M1c) through end-state asserts.
+#[test]
+fn n15_c40_landed_late_rewriting_projection_then_prompt_adopts_after_and_prompt() {
+    n15_local(async {
+        for via in ["reconcile", "registration"] {
+            let (fixture, _) = n15_refused_demoting_fixture().await;
+            n15_land_late(&fixture).await;
+            let prompt = ConversationItem::user(N15_PROMPT);
+            n15_append(&fixture, vec![prompt.clone()]).await;
+            let mut expected = n15_after_items(&fixture);
+            expected.push(prompt);
+            assert_eq!(n15_text(&n15_chat_bytes(&fixture)), n15_text(&n15_jsonl(&expected)), "{via}: setup: the chat file is after ++ prompt");
+            assert_ne!(
+                n15_jsonl(&n15_memory(&fixture).await),
+                n15_chat_bytes(&fixture),
+                "{via}: setup: memory (before ++ prompt) differs from the chat file"
+            );
+            if via == "reconcile" {
+                let reconciled = fixture
+                    .session
+                    .actor
+                    .chat_state_handle
+                    .reconcile_native_history_projection()
+                    .await;
+                assert_eq!(reconciled, Ok(()), "{via}: reconcile refused");
+            } else {
+                assert_eq!(n15_register_on_model(&fixture, "n15-c40", "u5b").await, Ok(()), "{via}: the registration was refused");
+            }
+            let memory = n15_memory(&fixture).await;
+            assert_eq!(n15_text(&n15_jsonl(&memory)), n15_text(&n15_jsonl(&expected)), "{via}: memory is not after ++ prompt");
+            assert_eq!(n15_text(&n15_chat_bytes(&fixture)), n15_text(&n15_jsonl(&expected)), "{via}: the chat file is not after ++ prompt");
+            n15_assert_reopen_matches(&fixture, &memory, via).await;
+            assert!(!n15_pending(&fixture).await, "{via}: the landed projection is still pending");
+            n15_assert_no_defect();
+        }
+    });
+}
+
+/// c41: as c40, then a second prompt after the reconcile. It appends to memory and the chat file
+/// on top of the adopted after image, and a reopen still reads memory.
+#[test]
+fn n15_c41_landed_late_rewriting_projection_then_two_prompts_stay_equal_across_a_reopen() {
+    n15_local(async {
+        let (fixture, _) = n15_refused_demoting_fixture().await;
+        n15_land_late(&fixture).await;
+        let first = ConversationItem::user(N15_PROMPT);
+        n15_append(&fixture, vec![first.clone()]).await;
+        let reconciled = fixture
+            .session
+            .actor
+            .chat_state_handle
+            .reconcile_native_history_projection()
+            .await;
+        assert_eq!(reconciled, Ok(()));
+        let second = ConversationItem::user("n15 second prompt after the reconcile");
+        n15_append(&fixture, vec![second.clone()]).await;
+        let mut expected = n15_after_items(&fixture);
+        expected.extend([first, second]);
+        let memory = n15_memory(&fixture).await;
+        assert_eq!(n15_text(&n15_jsonl(&memory)), n15_text(&n15_jsonl(&expected)), "memory is not after ++ both prompts");
+        assert_eq!(n15_text(&n15_chat_bytes(&fixture)), n15_text(&n15_jsonl(&expected)), "the chat file is not after ++ both prompts");
+        n15_assert_reopen_matches(&fixture, &memory, "two prompts").await;
+        assert!(!n15_pending(&fixture).await, "the landed projection is still pending");
     });
 }
 

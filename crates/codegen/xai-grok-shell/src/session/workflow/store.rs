@@ -305,6 +305,14 @@ pub(crate) fn script_revision_path(run_dir: &Path, revision: u32) -> PathBuf {
 }
 
 pub(crate) fn read_bounded_nofollow(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    read_bounded_nofollow_file(path, limit).map(|(bytes, _)| bytes)
+}
+
+/// `read_bounded_nofollow`, also returning the handle the bytes were read from.
+pub(crate) fn read_bounded_nofollow_file(
+    path: &Path,
+    limit: u64,
+) -> io::Result<(Vec<u8>, std::fs::File)> {
     let metadata = std::fs::symlink_metadata(path)?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         return Err(io::Error::new(
@@ -340,7 +348,7 @@ pub(crate) fn read_bounded_nofollow(path: &Path, limit: u64) -> io::Result<Vec<u
         ));
     }
     let mut bytes = Vec::with_capacity(opened.len() as usize);
-    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    (&file).take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limit {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -350,7 +358,7 @@ pub(crate) fn read_bounded_nofollow(path: &Path, limit: u64) -> io::Result<Vec<u
             ),
         ));
     }
-    Ok(bytes)
+    Ok((bytes, file))
 }
 
 fn atomic_write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
