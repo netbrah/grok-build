@@ -1604,3 +1604,125 @@ fn kp_bud_turn_start_reconcile_lets_one_compaction_fix_a_grown_history() {
         assert!(!n15_pending(&fixture).await, "the projection is still pending");
     });
 }
+
+
+fn kp_disc_kinds(items: &[ConversationItem]) -> String {
+    items
+        .iter()
+        .map(|item| match item {
+            ConversationItem::Discovery { .. } => "disc",
+            ConversationItem::System(_) => "sys",
+            ConversationItem::User(_) => "user",
+            ConversationItem::Assistant(_) => "asst",
+            _ => "other",
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The native ledger and active dispositions on disk.
+fn kp_disc_ledger(fixture: &NativeProjectionDiskFixture) -> (Value, Value) {
+    let dir = fixture.directory.path();
+    let record: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("native_history/current.json")).unwrap())
+            .unwrap();
+    (native_blob(dir, &record["ledger"]), native_blob(dir, &record["active"]))
+}
+
+fn kp_disc_roles(ledger: &Value) -> Vec<String> {
+    ledger["accounting"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|row| format!("{}@{}", row["role"].as_str().unwrap_or("?"), row["view_item"]))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// kp-disc (evidence only, formal HANDOFF-formal-kpbud-compaction-discovery.md): a compaction of a
+/// Selected native history drops its Discovery members. `prepare_rewrite` marks the dropped
+/// accounting links SourceOnly, but the ledger groups and the active dispositions stay, so the
+/// next Selected turn's native plan still counts those members as kept and refuses
+/// `InvalidHistory` (xai-grok-sampling-types native_search_history.rs, the kept-vs-request count).
+/// The refusal is visible and sends nothing; memory and the chat file keep the compacted history.
+#[test]
+fn kp_disc_selected_compaction_drops_discovery_then_next_selected_turn() {
+    n15_local(async {
+        let fixture = native_projection_disk_fixture_with_prefix(vec![ConversationItem::system(
+            "kp-disc system",
+        )])
+        .await;
+        n15_land_late(&fixture).await;
+        let h = &fixture.session.actor.chat_state_handle;
+        h.reconcile_native_history_projection().await.unwrap();
+        assert!(!n15_pending(&fixture).await, "setup: the landed projection is reconciled");
+        let before_kinds = kp_disc_kinds(&n15_memory(&fixture).await);
+        assert_eq!(before_kinds.matches("disc").count(), 2, "setup: two Discovery members in memory: {before_kinds}");
+        let (ledger_before, active_before) = kp_disc_ledger(&fixture);
+
+        let actor = &fixture.session.actor;
+        fixture.server.enqueue_response("/v1/messages", kp_bud_summary());
+        let compacted = actor
+            .run_compact_only(
+                super::compaction::AutoCompactTriggerInfo {
+                    tokens_used: 10_000,
+                    context_window: 1,
+                    percentage: 100,
+                    reason_override: None,
+                },
+                false,
+            )
+            .await;
+        assert!(compacted.is_ok(), "setup: the compaction failed: {compacted:?}");
+        let mem = n15_memory(&fixture).await;
+        assert_eq!(kp_disc_kinds(&mem).matches("disc").count(), 0, "setup: the compaction kept Discovery members");
+        assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&mem), "setup: the chat file is not the compacted memory");
+        let (ledger_after, active_after) = kp_disc_ledger(&fixture);
+        assert!(
+            kp_disc_roles(&ledger_after).iter().all(|role| role.starts_with("SourceOnly@null")),
+            "the dropped links are not all SourceOnly: {:?}",
+            kp_disc_roles(&ledger_after)
+        );
+        assert_eq!(ledger_after["groups"], ledger_before["groups"], "the ledger groups changed");
+        assert_eq!(active_after["dispositions"], active_before["dispositions"], "the active dispositions changed");
+
+        let first = kp_bud_run(&fixture, 1_000_000, true).await;
+        eprintln!(
+            "KP_DISC first next turn ok={} code={:?} requests={}",
+            first.outcome.is_ok(),
+            n15_error_field(&first.outcome, "code"),
+            first.requests.len()
+        );
+        let turn = kp_bud_run(&fixture, 1_000_000, true).await;
+        eprintln!(
+            "KP_DISC second next turn ok={} code={:?} requests={}",
+            turn.outcome.is_ok(),
+            n15_error_field(&turn.outcome, "code"),
+            turn.requests.len()
+        );
+        eprintln!(
+            "KP_DISC next turn ok={} code={:?} message={:?} requests={}",
+            turn.outcome.is_ok(),
+            n15_error_field(&turn.outcome, "code"),
+            n15_error_field(&turn.outcome, "message"),
+            turn.requests.len()
+        );
+        assert_eq!(
+            n15_error_field(&turn.outcome, "code"),
+            "",
+            "the next Selected turn after the compaction was refused: {}",
+            n15_error_field(&turn.outcome, "message")
+        );
+        assert_eq!(turn.samples().len(), 1, "the next Selected turn did not sample once");
+        let after = n15_memory(&fixture).await;
+        assert!(
+            mem.iter().all(|item| {
+                let line = n15_jsonl(std::slice::from_ref(item));
+                after.iter().any(|a| n15_jsonl(std::slice::from_ref(a)) == line)
+            }),
+            "the refused turn lost compacted items"
+        );
+        assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&after), "memory and the chat file disagree");
+    });
+}
