@@ -1,0 +1,119 @@
+TLC2 Version 2026.11.19.180144 (rev: bc1b506)
+Running breadth-first search Model-Checking with fp 123 and seed 8372814882725168400 with 4 workers on 16 cores with 3641MB heap and 64MB offheap memory [pid: 19971] (Mac OS X 27.2.1 aarch64, Homebrew 25.0.1 64bit, MSBDiskFPSet, DiskStateQueue).
+Parsing file /Users/op/Projects/wt/grok-build/formal--k5s6/formal/native-playback/spec/PersistAck.tla
+Parsing file /Users/op/Projects/wt/grok-build/formal--k5s6/formal/native-playback/spec/StaleHistoryRetry.tla
+Parsing file /private/var/folders/lx/93g8pxr57p3f7b9zdyb9m1yh0000gn/T/tlc-14122762165816241685/Naturals.tla (jar:file:/Users/op/Projects/harness-lab/tools/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
+Semantic processing of module Naturals
+Semantic processing of module StaleHistoryRetry
+Semantic processing of module PersistAck
+Linting of module StaleHistoryRetry
+Linting of module PersistAck
+Starting... (2026-12-07 20:25:11)
+Computing initial states...
+Computed 2 initial states...
+Finished computing initial states: 4 distinct states generated at 2026-12-07 20:25:11.
+Error: Invariant NoLostAck is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ landed = FALSE
+/\ md = FALSE
+/\ mg = 1
+/\ ap = "idle"
+/\ bg = "idle"
+/\ prep = [h |-> 0, g |-> 0, sendOk |-> TRUE]
+/\ nats = 0
+/\ refs = 0
+/\ ackg = 0
+/\ pend = FALSE
+/\ pc = "build"
+/\ disc = FALSE
+/\ dg = 1
+/\ dretries = 0
+/\ code = "none"
+/\ iters = 0
+/\ quiet = 0
+/\ retries = 0
+/\ hist = 0
+/\ last = "none"
+/\ divs = 0
+/\ crashA = 0
+/\ lands = 0
+
+State 2: <BaseA line 69, col 3 to line 74, col 45 of module PersistAck>
+/\ landed = FALSE
+/\ md = FALSE
+/\ mg = 1
+/\ ap = "idle"
+/\ bg = "idle"
+/\ prep = [h |-> 0, g |-> 1, sendOk |-> TRUE]
+/\ nats = 0
+/\ refs = 0
+/\ ackg = 0
+/\ pend = FALSE
+/\ pc = "commit"
+/\ disc = FALSE
+/\ dg = 1
+/\ dretries = 0
+/\ code = "none"
+/\ iters = 0
+/\ quiet = 0
+/\ retries = 0
+/\ hist = 0
+/\ last = "none"
+/\ divs = 0
+/\ crashA = 0
+/\ lands = 0
+
+State 3: <Start line 78, col 3 to line 80, col 55 of module PersistAck>
+/\ landed = FALSE
+/\ md = FALSE
+/\ mg = 1
+/\ ap = "wait"
+/\ bg = "run"
+/\ prep = [h |-> 0, g |-> 1, sendOk |-> TRUE]
+/\ nats = 0
+/\ refs = 0
+/\ ackg = 0
+/\ pend = TRUE
+/\ pc = "commit"
+/\ disc = FALSE
+/\ dg = 1
+/\ dretries = 0
+/\ code = "none"
+/\ iters = 0
+/\ quiet = 0
+/\ retries = 0
+/\ hist = 0
+/\ last = "none"
+/\ divs = 0
+/\ crashA = 0
+/\ lands = 0
+
+State 4: <AckEarly line 100, col 3 to line 107, col 78 of module PersistAck>
+/\ landed = FALSE
+/\ md = TRUE
+/\ mg = 2
+/\ ap = "idle"
+/\ bg = "run"
+/\ prep = [h |-> 0, g |-> 1, sendOk |-> TRUE]
+/\ nats = 0
+/\ refs = 0
+/\ ackg = 2
+/\ pend = FALSE
+/\ pc = "build"
+/\ disc = FALSE
+/\ dg = 1
+/\ dretries = 0
+/\ code = "none"
+/\ iters = 1
+/\ quiet = 0
+/\ retries = 0
+/\ hist = 1
+/\ last = "none"
+/\ divs = 0
+/\ crashA = 0
+/\ lands = 0
+
+254 states generated, 162 distinct states found, 78 states left on queue.
+The depth of the complete state graph search is 5.
+Finished in 00s at (2026-12-07 20:25:11)
