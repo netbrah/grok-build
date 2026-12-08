@@ -321,13 +321,14 @@ impl JsonlStorageAdapter {
     /// has not re-established by then stays unflagged and the commit syncs it as before. Any
     /// error leaves the files it had not finished unflagged.
     pub(crate) async fn reopen_native_durable(&self, info: &Info) {
+        self.reopen_native_durable_with(info, NATIVE_REOPEN_BUDGET).await;
+    }
+
+    async fn reopen_native_durable_with(&self, info: &Info, budget: std::time::Duration) {
         self.forget_native_durable_on_open(info);
         let adapter = self.clone();
         let info = info.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            adapter.s3_reestablish(&info, NATIVE_REOPEN_BUDGET)
-        })
-        .await;
+        let _ = tokio::task::spawn_blocking(move || adapter.s3_reestablish(&info, budget)).await;
     }
     fn session_dir(&self, info: &Info) -> PathBuf {
         match &self.dir_mode {
@@ -3900,6 +3901,9 @@ impl JsonlStorageAdapter {
         )?;
         let named = std::cell::RefCell::new(Vec::new());
         Self::s3_generation_sync_with(&authority, &|reference| {
+            self.native_phase("reopen_blob_read").map_err(|_| {
+                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence
+            })?;
             let bytes = Self::s3_read_reference(&native, reference)?;
             named
                 .borrow_mut()

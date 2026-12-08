@@ -3737,3 +3737,198 @@ async fn native_reopen_past_its_budget_flags_nothing() {
         })
         .await;
 }
+
+/// What the open-time gate did when a disk call stalled: the probe sleeps `stall` at the
+/// `nth` (0-based) occurrence of `phase` while the open runs, standing in for a blocked read or
+/// fsync that no deadline check can interrupt.
+struct NativeStalledOpen {
+    fixture: crate::session::acp_session::native_history_policy_tests::NativeProjectionDiskFixture,
+    tree: tempfile::TempDir,
+    adapter: JsonlStorageAdapter,
+    /// How long the open took to return.
+    elapsed: std::time::Duration,
+    /// When the stalled call woke up.
+    stall_end: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    /// Phases the probe saw, with when and whether a commit (not the open) ran them.
+    phases: std::sync::Arc<std::sync::Mutex<Vec<(&'static str, std::time::Instant, bool)>>>,
+    commit_started: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+const NATIVE_STALL_BUDGET: std::time::Duration = std::time::Duration::from_millis(200);
+
+async fn native_stalled_open(
+    phase: &'static str,
+    nth: usize,
+    stall: std::time::Duration,
+) -> NativeStalledOpen {
+    use crate::session::acp_session::native_history_policy_tests::native_projection_disk_fixture;
+    use std::sync::atomic::Ordering;
+    let fixture = native_projection_disk_fixture().await;
+    let tree = native_reopen_tree(&fixture).await;
+    let stall_end = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let phases = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let commit_started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+    let adapter = {
+        let (stall_end, phases, commit_started) =
+            (stall_end.clone(), phases.clone(), commit_started.clone());
+        JsonlStorageAdapter::with_explicit_session_dir(tree.path().to_path_buf())
+            .with_native_projection_probe(move |name| {
+                let in_commit = commit_started.load(Ordering::SeqCst);
+                phases.lock().unwrap().push((name, std::time::Instant::now(), in_commit));
+                if name == phase && !in_commit {
+                    let mut seen = seen.lock().unwrap();
+                    *seen += 1;
+                    if *seen == nth + 1 {
+                        drop(seen);
+                        std::thread::sleep(stall);
+                        *stall_end.lock().unwrap() = Some(std::time::Instant::now());
+                    }
+                }
+                Ok(())
+            })
+    };
+    let started = std::time::Instant::now();
+    adapter.reopen_native_durable_with(&fixture.info, NATIVE_STALL_BUDGET).await;
+    let elapsed = started.elapsed();
+    NativeStalledOpen { fixture, tree, adapter, elapsed, stall_end, phases, commit_started }
+}
+
+impl NativeStalledOpen {
+    /// Wait for the stalled call to wake and for whatever the open's task does after it.
+    async fn after_the_stall(&self) -> Vec<&'static str> {
+        loop {
+            if self.stall_end.lock().unwrap().is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let end = self.stall_end.lock().unwrap().unwrap();
+        self.phases
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, at, in_commit)| !in_commit && *at > end)
+            .map(|(name, _, _)| *name)
+            .collect()
+    }
+
+    fn flagged(&self) -> Vec<std::path::PathBuf> {
+        native_dependency_files(self.tree.path())
+            .into_iter()
+            .filter(|relative| super::native_durable::remembered(&self.tree.path().join(relative)))
+            .collect()
+    }
+}
+
+/// The 30 s open bound has to hold when one disk call blocks, not only between files: the open
+/// returns when its budget is spent even though a file barrier is still stuck.
+#[tokio::test(flavor = "current_thread")]
+async fn native_reopen_returns_within_its_budget_when_a_file_barrier_stalls() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let open =
+                native_stalled_open("dependency_file_sync", 1, std::time::Duration::from_millis(1500))
+                    .await;
+            assert!(
+                open.elapsed < std::time::Duration::from_millis(900),
+                "the open waited {:?} on a stalled barrier with a {:?} budget",
+                open.elapsed,
+                NATIVE_STALL_BUDGET
+            );
+            let after = open.after_the_stall().await;
+            assert!(after.is_empty(), "the open's task kept working after its deadline: {after:?}");
+            assert!(open.flagged().is_empty(), "a timed-out open flagged {:?}", open.flagged());
+            // The commit does the work the open did not finish.
+            open.commit_started.store(true, std::sync::atomic::Ordering::SeqCst);
+            open.adapter
+                .persist_native_projection_and_ack(&open.fixture.info, open.fixture.write.clone())
+                .await
+                .unwrap();
+            let commit_syncs = open
+                .phases
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(name, _, in_commit)| *in_commit && *name == "dependency_file_sync")
+                .count();
+            assert!(commit_syncs >= 2, "the first commit syncs what the open left: {commit_syncs}");
+            for relative in native_dependency_files(open.tree.path()) {
+                assert!(
+                    super::native_durable::is_durable(&open.tree.path().join(&relative)),
+                    "{relative:?} is durable after the first commit"
+                );
+            }
+        })
+        .await;
+}
+
+/// A timed-out open's task still holds the native locks while its stuck call is in flight, so
+/// the first commit cannot race it: with the call stuck longer than the commit will wait for
+/// the lock, the commit is refused, publishes nothing, and succeeds once the call returns.
+#[tokio::test(flavor = "current_thread")]
+async fn native_reopen_that_outlives_its_budget_makes_the_first_commit_fail_closed() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let open =
+                native_stalled_open("dependency_file_sync", 1, std::time::Duration::from_millis(2500))
+                    .await;
+            assert!(
+                open.elapsed < std::time::Duration::from_millis(900),
+                "the open waited {:?} on a stalled barrier",
+                open.elapsed
+            );
+            let authority = open.tree.path().join("native_history/authority.json");
+            let before = std::fs::read(&authority).unwrap();
+            open.commit_started.store(true, std::sync::atomic::Ordering::SeqCst);
+            let refused = open
+                .adapter
+                .persist_native_projection_and_ack(&open.fixture.info, open.fixture.write.clone())
+                .await;
+            assert!(refused.is_err(), "the commit ran while the open's call was still stuck");
+            assert_eq!(std::fs::read(&authority).unwrap(), before, "the refused commit published");
+            assert!(open.flagged().is_empty(), "a refused commit flagged {:?}", open.flagged());
+            open.after_the_stall().await;
+            open.adapter
+                .persist_native_projection_and_ack(&open.fixture.info, open.fixture.write.clone())
+                .await
+                .unwrap();
+        })
+        .await;
+}
+
+/// After the deadline the open's task starts no new blob read, file read, file barrier or
+/// directory barrier, and flags nothing. One test per check, so each can be mutated away:
+/// the stalled call is the previous step, the check under test is the next one.
+async fn native_open_stops_after_stall_at(phase: &'static str, nth: usize) {
+    let open = native_stalled_open(phase, nth, std::time::Duration::from_millis(600)).await;
+    let after = open.after_the_stall().await;
+    assert!(after.is_empty(), "work after the deadline, stalled at {phase}#{nth}: {after:?}");
+    assert!(open.flagged().is_empty(), "flagged after the deadline: {:?}", open.flagged());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_reopen_checks_its_deadline_before_each_blob_read() {
+    tokio::task::LocalSet::new().run_until(native_open_stops_after_stall_at("reopen_blob_read", 1)).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_reopen_checks_its_deadline_before_each_dependency_read() {
+    tokio::task::LocalSet::new().run_until(native_open_stops_after_stall_at("dependency_file_sync", 0)).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_reopen_checks_its_deadline_before_each_file_barrier() {
+    tokio::task::LocalSet::new().run_until(native_open_stops_after_stall_at("dependency_verify_read", 0)).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_reopen_checks_its_deadline_before_each_directory_barrier() {
+    tokio::task::LocalSet::new().run_until(native_open_stops_after_stall_at("dependency_directory_sync", 0)).await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_reopen_flags_nothing_when_its_last_barrier_ends_after_the_deadline() {
+    tokio::task::LocalSet::new().run_until(native_open_stops_after_stall_at("dependency_directory_sync", 1)).await;
+}
