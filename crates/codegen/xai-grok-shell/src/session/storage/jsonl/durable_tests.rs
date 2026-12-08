@@ -3809,11 +3809,13 @@ async fn native_stalled_open(
 impl NativeStalledOpen {
     /// Wait for the stalled call to wake and for whatever the open's task does after it.
     async fn after_the_stall(&self) -> Vec<&'static str> {
-        loop {
-            if self.stall_end.lock().unwrap().is_some() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        // A tree that never reaches the stalled phase (a mutant that skips it) must fail the
+        // test, not hang it.
+        let mut waited = 0;
+        while self.stall_end.lock().unwrap().is_none() {
+            assert!(waited < 100, "the injected stall never ran");
+            waited += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
         let end = self.stall_end.lock().unwrap().unwrap();
