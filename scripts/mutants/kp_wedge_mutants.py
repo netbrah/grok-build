@@ -139,6 +139,16 @@ MUTANTS = [
          old="self.chat_state_handle.replace_conversation_guarded(conversation);",
          new="self.chat_state_handle.replace_conversation(conversation);",
          pkg="xai-grok-shell", tests=["n15w_ensure_prefix"]),
+    dict(id="M23", rule="(c) the spawn install takes memory without a second, unguarded write",
+         file=f"{SH}/session/acp_session_impl/spawn.rs",
+         old="chat_state_handle.install_conversation_unpersisted(conversation);",
+         new="chat_state_handle.replace_conversation(conversation);",
+         pkg="xai-grok-shell", tests=["n15w_spawn_install_does_not_overwrite"]),
+    dict(id="M24", rule="(c) the unpersisted install still re-bases memory (happy path)",
+         file=f"{CS}/actor/mutations.rs",
+         old="        self.replace_conversation_with(items, false, false);",
+         new="        let _ = items;",
+         pkg="xai-grok-shell", tests=["n15w_spawn_install"]),
 ]
 
 

@@ -321,15 +321,22 @@ mod session_thread_stack_size_tests {
     }
 }
 
-/// The spawn path's history install (the last N1 caller, before the native bootstrap): the
-/// guarded legacy snapshot reaches the chat file, then memory takes the reconciled conversation.
+/// The spawn path's history install (an N1 caller, before the native bootstrap). The guarded
+/// legacy snapshot reaches the chat file (it is refused under a native authority), and memory
+/// takes the reconciled conversation without a second, unguarded write. Routing this through
+/// the guarded settle does not work: memory still holds the loaded history while the snapshot
+/// has already written the reconciled one, so the rewrite's `before` never matches the file.
 pub(super) fn install_spawned_conversation(
     session_info: &SessionInfo,
     chat_state_handle: &xai_chat_state::ChatStateHandle,
     conversation: Vec<ConversationItem>,
 ) {
-    persist_chat_history_jsonl_sync(session_info, &conversation);
-    chat_state_handle.replace_conversation(conversation);
+    if persist_chat_history_jsonl_sync(session_info, &conversation) {
+        chat_state_handle.install_conversation_unpersisted(conversation);
+    } else {
+        // No FIFO to guard the write: the ordinary replace is the only way to persist it.
+        chat_state_handle.replace_conversation(conversation);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

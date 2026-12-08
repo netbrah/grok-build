@@ -515,6 +515,15 @@ impl ChatStateHandle {
             .send(ChatStateCommand::ReplaceConversationGuarded { items });
     }
 
+    /// Replace memory's conversation without persisting it: the caller has already written the
+    /// history through its own guarded path (the spawn install, whose legacy snapshot is
+    /// refused under a native authority, so the plain replace's unguarded write must not follow).
+    pub fn install_conversation_unpersisted(&self, items: Vec<ConversationItem>) {
+        let _ = self
+            .cmd_tx
+            .send(ChatStateCommand::InstallConversationUnpersisted { items });
+    }
+
     fn send_replace(&self, items: Vec<ConversationItem>, is_compaction: bool) {
         let _ = self.cmd_tx.send(ChatStateCommand::ReplaceConversation {
             items,
