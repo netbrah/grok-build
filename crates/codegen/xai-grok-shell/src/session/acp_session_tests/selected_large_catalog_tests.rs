@@ -227,6 +227,17 @@ fn catalog_request_has_client_result(body: Option<&Value>) -> bool {
 /// One Selected Messages prompt whose first response searches, then calls one of `tool_count`
 /// registered MCP tools; the scripted second response ends the turn.
 fn selected_catalog_turn(tool_count: usize) -> CatalogTurn {
+    selected_catalog_turn_with(tool_count, None)
+}
+
+/// [`selected_catalog_turn`], with the accepted attempt's capture write held for
+/// `stall_capture` when set. A Selected session's first native write is its opening
+/// generation; its second `before_history_file_sync` barrier belongs to the capture write of
+/// the first response's accepted attempt.
+fn selected_catalog_turn_with(
+    tool_count: usize,
+    stall_capture: Option<std::time::Duration>,
+) -> CatalogTurn {
     let (sender, receiver) = std::sync::mpsc::channel();
     crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), move || {
         super::length_salvage_tests::block_on_session(move || {
@@ -242,10 +253,18 @@ fn selected_catalog_turn(tool_count: usize) -> CatalogTurn {
                 );
                 let events = Arc::new(std::sync::Mutex::new(Vec::new()));
                 let recorded = events.clone();
+                let history_barriers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 let (session, executions) = catalog_session(
                     &server,
                     tool_count,
                     Arc::new(move |phase| {
+                        if phase == "before_history_file_sync"
+                            && let Some(stall) = stall_capture
+                            && history_barriers.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                                == 1
+                        {
+                            std::thread::sleep(stall);
+                        }
                         recorded
                             .lock()
                             .unwrap()
@@ -311,6 +330,33 @@ fn assert_selected_catalog_turn_completes(tool_count: usize) -> CatalogTurn {
         "the continuation carries the client result: {turn:?}"
     );
     turn
+}
+
+/// Longer than the shell's 6 s wait for a native evidence acknowledgement
+/// (`sampling_events.rs`, `NativeAttemptEvidence` arm).
+const CAPTURE_WRITE_PAST_EVIDENCE_ACK: std::time::Duration =
+    std::time::Duration::from_millis(7_000);
+
+/// kp-ih, deterministic: the first capture write outlives the shell's evidence acknowledgement
+/// wait, as 150+ catalog schemas do on a loaded disk. The request's unowned `End` then revokes
+/// the lease's view while the actor is still persisting the accepted attempt. One tool is
+/// enough; catalog size only made the write slow. Before kp-ih the turn was refused
+/// `native_history_plan_refused` (`InvalidHistory`: an output member whose link has no view
+/// item).
+#[test]
+fn selected_turn_completes_when_capture_write_outlives_evidence_ack() {
+    let turn = selected_catalog_turn_with(1, Some(CAPTURE_WRITE_PAST_EVIDENCE_ACK));
+    assert_eq!(
+        turn.client_executions, 1,
+        "the client call runs exactly once: {turn:?}"
+    );
+    assert!(
+        turn.completed,
+        "a capture write slower than the evidence acknowledgement must not refuse the turn: code={} message={}",
+        turn.code, turn.message
+    );
+    assert_eq!(turn.primary_requests, 2, "{turn:?}");
+    assert!(turn.continuation_has_client_result, "{turn:?}");
 }
 
 #[test]
@@ -381,11 +427,11 @@ fn selected_catalog_continuation_commit_reuses_the_catalog_with_300_tools() {
     );
 }
 
-/// End to end over 300 tools. Under parallel load the continuation's plan is sometimes refused
-/// `InvalidHistory` after its projection commit was acknowledged; that refusal is in plan
-/// validation, not storage, and has its own fix.
+/// End to end over 300 tools. Under parallel load the capture write of 300 schemas outlived the
+/// shell's evidence acknowledgement wait and the continuation's plan was refused `InvalidHistory`;
+/// kp-ih keeps the recorded authorization (see
+/// `selected_turn_completes_when_capture_write_outlives_evidence_ack`).
 #[test]
-#[ignore = "blocked on InvalidHistory native_search_history.rs:4621 fix (SEQUENCE row kp-ih), branch engineering-lead/kp-selected-invalid-history"]
 fn selected_catalog_search_then_client_call_completes_with_300_tools() {
     assert_selected_catalog_turn_completes(300);
 }
