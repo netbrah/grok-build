@@ -67,6 +67,32 @@ impl ChatPersistence for ChannelChatPersistence {
             .send(PersistenceMsg::ReadNativeHistory { respond_to });
         receiver
     }
+    fn read_native_reconcile(
+        &mut self,
+    ) -> oneshot::Receiver<
+        Result<
+            xai_chat_state::persistence::native::NativeReconcileRead,
+            xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+        >,
+    > {
+        let (respond_to, receiver) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(PersistenceMsg::ReadNativeReconcile { respond_to });
+        receiver
+    }
+    fn persist_native_rewrite_and_ack(
+        &mut self,
+        rewrite: xai_chat_state::persistence::native::NativeHistoryRewrite,
+    ) -> oneshot::Receiver<
+        Result<(), xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>,
+    > {
+        let (respond_to, receiver) = oneshot::channel();
+        let _ = self
+            .tx
+            .send(PersistenceMsg::PersistNativeRewriteAndAck { rewrite, respond_to });
+        receiver
+    }
     fn persist_native_generation_and_ack(
         &mut self,
         write: xai_chat_state::persistence::native::NativeWrite,

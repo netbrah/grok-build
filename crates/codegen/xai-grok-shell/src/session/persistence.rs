@@ -265,6 +265,24 @@ pub enum PersistenceMsg {
             >,
         >,
     },
+    /// Flush queued chat writes, then read the raw authority record and the chat file under one
+    /// lock (reconcile of a pending projection after memory moved on).
+    ReadNativeReconcile {
+        respond_to: tokio::sync::oneshot::Sender<
+            Result<
+                xai_chat_state::persistence::native::NativeReconcileRead,
+                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+            >,
+        >,
+    },
+    /// Flush queued chat writes, then commit a prefix rewrite (n15 split): the native compound,
+    /// or a guarded replace while no native authority exists.
+    PersistNativeRewriteAndAck {
+        rewrite: xai_chat_state::persistence::native::NativeHistoryRewrite,
+        respond_to: tokio::sync::oneshot::Sender<
+            Result<(), xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>,
+        >,
+    },
     PersistNativeProjectionAndAck {
         write: xai_chat_state::persistence::native::NativeProjectionWrite,
         respond_to: tokio::sync::oneshot::Sender<
@@ -2245,6 +2263,31 @@ impl SessionPersistence {
                 PersistenceMsg::ReadNativeHistory { respond_to } => {
                     let result = self.storage.read_native_history(&self.info).await;
                     let _ = respond_to.send(result);
+                }
+                PersistenceMsg::ReadNativeReconcile { respond_to } => {
+                    let result = match self.flush_and_sync().await {
+                        Ok(()) => self.storage.read_native_reconcile(&self.info).await,
+                        Err(_) => Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence),
+                    };
+                    let _ = respond_to.send(result);
+                }
+                PersistenceMsg::PersistNativeRewriteAndAck { rewrite, respond_to } => {
+                    let pending = rewrite.write.as_ref().map(|write| write.pending.clone());
+                    let result = match self.flush_and_sync().await {
+                        Ok(()) => self.storage.persist_native_rewrite_and_ack(&self.info, rewrite).await,
+                        Err(_) => Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence),
+                    };
+                    let acknowledged = result.is_ok();
+                    let _ = respond_to.send(result);
+                    if acknowledged && let Some(pending) = pending {
+                        if let Err(reason) = self
+                            .storage
+                            .retire_native_projection_recovery(&self.info, pending)
+                            .await
+                        {
+                            tracing::warn!(?reason, "native rewrite retirement remains charged");
+                        }
+                    }
                 }
                 PersistenceMsg::PersistNativeProjectionAndAck { write, respond_to } => {
                     let pending = write.pending.clone();

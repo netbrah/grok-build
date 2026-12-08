@@ -318,6 +318,9 @@ impl ChatStateActor {
                         break;
                     };
                     self.handle_command(cmd).await;
+                    if self.state.native.pending_rewrite.is_some() {
+                        self.settle_native_rewrite().await;
+                    }
                 }
             }
         }
@@ -327,6 +330,9 @@ impl ChatStateActor {
     async fn handle_command(&mut self, cmd: ChatStateCommand) {
         if !self.state.native.cancel_ack.is_empty() {
             self.settle_native_cancel_ack().await;
+        }
+        if self.state.native.pending_rewrite.is_some() {
+            self.settle_native_rewrite().await;
         }
         match cmd {
             ChatStateCommand::ProjectNativeSwitchHistory {
@@ -1332,6 +1338,16 @@ impl ChatStateActor {
         let Some(pending) = self.state.native.pending_projection.clone() else {
             return Ok(());
         };
+        // n15 (RECON=split): a refused turn's projection can land after the refusal, and memory
+        // can grow before this runs. Only an unchanged memory re-sends the staged write.
+        let count = usize::try_from(pending.stage.write.commit.before.boundary.items)
+            .map_err(|_| NativeUnavailable::InvalidReference)?;
+        let intact = self.state.conversation.len() >= count
+            && crate::persistence::native::history_boundary(&self.state.conversation[..count])?
+                == pending.stage.write.commit.before.boundary;
+        if !intact || self.state.conversation.len() != count {
+            return self.reconcile_moved_native_projection(pending, count, intact).await;
+        }
         let acknowledgement = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             self.persistence
@@ -1352,8 +1368,108 @@ impl ChatStateActor {
         {
             return Err(NativeUnavailable::InvalidReference);
         }
+        let conversation = pending.stage.durable_after.clone();
+        self.adopt_native_projection(&pending, conversation)
+    }
+
+    /// Reconcile a pending projection after memory moved past its staged `before`; nothing is
+    /// re-sent. The worker flushes queued chat writes first, and a prior append that never
+    /// reached the chat file refuses here once (the flush reports it).
+    /// - Never landed (the authority on disk is not the staged one): drop the pending record,
+    ///   keep memory.
+    /// - Landed, memory's prefix is `before`, and the chat file is the after image followed by a
+    ///   prefix of memory's later items (guards 1, 2 and 4): memory becomes after ++ those items,
+    ///   and the items the chat file lacks (lost to a failed append) are appended again.
+    /// - Landed, memory's prefix is not `before` (guard 3): unreachable once prefix rewrites are
+    ///   compounds; logged as a defect and refused.
+    /// - Landed and the chat file diverged otherwise (an outside writer): memory is re-derived
+    ///   from the chat file and the disk checkpoint, as a restart would.
+    async fn reconcile_moved_native_projection(
+        &mut self,
+        pending: crate::persistence::native::NativePendingProjection,
+        count: usize,
+        intact: bool,
+    ) -> Result<(), xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>
+    {
+        use crate::persistence::native::{digest, history_jsonl, strict_history_jsonl};
+        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.persistence.read_native_reconcile(),
+        )
+        .await
+        .map_err(|_| NativeUnavailable::Indeterminate)?
+        .map_err(|_| NativeUnavailable::Indeterminate)??;
+        let commit = &pending.stage.write.commit;
+        if read.authority.as_deref() != Some(pending.stage.write.authority_bytes.as_ref()) {
+            tracing::info!("native projection superseded: the staged write never landed");
+            self.state.native.pending_projection = None;
+            return Ok(());
+        }
+        if !intact {
+            crate::persistence::native::DEFECT_LOG_COUNT
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            tracing::error!(
+                classification = "native_history_defect",
+                "native projection landed but memory's before prefix was rewritten"
+            );
+            return Err(NativeUnavailable::Indeterminate);
+        }
+        let image = commit
+            .after_image
+            .as_ref()
+            .ok_or(NativeUnavailable::InvalidReference)?;
+        let split =
+            usize::try_from(image.blob.byte_len).map_err(|_| NativeUnavailable::InvalidReference)?;
+        let later = &self.state.conversation[count..];
+        if read.chat.len() >= split && digest(&read.chat[..split]) == image.blob.digest {
+            let on_disk = &read.chat[split..];
+            let mut offset = 0usize;
+            let mut kept = 0usize;
+            for item in later {
+                if offset == on_disk.len() {
+                    break;
+                }
+                let line = history_jsonl(std::slice::from_ref(item))?;
+                if on_disk.get(offset..offset + line.len()) != Some(&line[..]) {
+                    break;
+                }
+                offset += line.len();
+                kept += 1;
+            }
+            if offset == on_disk.len() {
+                let missing = later[kept..].to_vec();
+                if !missing.is_empty() {
+                    tracing::warn!(
+                        missing = missing.len(),
+                        "native projection rebased: appending items the chat file lacks"
+                    );
+                }
+                let mut conversation = pending.stage.durable_after.clone();
+                conversation.extend_from_slice(later);
+                for item in &missing {
+                    self.persistence.persist_message(item);
+                }
+                tracing::info!(later = later.len(), "native projection rebased onto later items");
+                return self.adopt_native_projection(&pending, conversation);
+            }
+        }
+        let history = strict_history_jsonl(&read.chat)?;
+        let disk = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.persistence.read_native_history(),
+        )
+        .await
+        .map_err(|_| NativeUnavailable::Indeterminate)?
+        .map_err(|_| NativeUnavailable::Indeterminate)??;
+        let checkpoint = disk.checkpoint.ok_or(NativeUnavailable::StaleHistory)?;
+        checkpoint.matches_history(&history)?;
+        tracing::warn!(
+            classification = "operator_repair_required",
+            "native projection landed under a divergent chat file: memory re-derived from disk"
+        );
         self.snapshot_turn_slice();
-        self.state.conversation = pending.stage.durable_after;
+        self.state.conversation = history;
         self.rebase_turn_capture_offset();
         self.state.native.history_revision = self
             .state
@@ -1361,7 +1477,32 @@ impl ChatStateActor {
             .history_revision
             .checked_add(1)
             .ok_or(NativeUnavailable::Capacity)?;
-        self.state.native.checkpoint = Some(expected.checkpoint.clone());
+        if checkpoint.bytes == pending.stage.write.checkpoint.bytes {
+            self.state.native.loaded = pending.stage.send_core.loaded.clone();
+        }
+        self.state.native.lineage = Some(disk.lineage);
+        self.state.native.checkpoint = Some(checkpoint);
+        self.state.native.pending_projection = None;
+        Ok(())
+    }
+
+    fn adopt_native_projection(
+        &mut self,
+        pending: &crate::persistence::native::NativePendingProjection,
+        conversation: Vec<xai_grok_sampling_types::ConversationItem>,
+    ) -> Result<(), xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>
+    {
+        use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+        self.snapshot_turn_slice();
+        self.state.conversation = conversation;
+        self.rebase_turn_capture_offset();
+        self.state.native.history_revision = self
+            .state
+            .native
+            .history_revision
+            .checked_add(1)
+            .ok_or(NativeUnavailable::Capacity)?;
+        self.state.native.checkpoint = Some(pending.stage.write.checkpoint.clone());
         self.state.native.loaded = pending.stage.send_core.loaded.clone();
         self.state.native.pending_projection = None;
         Ok(())
