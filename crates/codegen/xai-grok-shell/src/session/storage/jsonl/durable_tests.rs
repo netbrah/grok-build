@@ -2906,3 +2906,38 @@ async fn native_wedge_guarded_plain_replace_refuses_a_resumed_legacy_file() {
     );
     assert_eq!(std::fs::read(&chat).unwrap(), legacy, "the chat file changed");
 }
+
+/// kp-wedge item 1 (c_raw), compound arm: the chat file under a legacy head holds bytes the load
+/// normalizes (each line indented). The first anchored compound binds the raw bytes the load read;
+/// the storage parses them with the normalizing loader, derives the same commit from those bytes,
+/// commits, and the chat file becomes the compacted history.
+#[tokio::test(flavor = "current_thread")]
+async fn native_wedge_first_compound_over_a_normalized_chat_file_binds_the_raw_bytes() {
+    use xai_chat_state::persistence::native::{NativeHistoryRewrite, digest, history_jsonl};
+    tokio::task::LocalSet::new().run_until(async {
+        let (fixture, history, _head, _) = native_wedge_legacy().await;
+        let chat = fixture.directory.path().join("chat_history.jsonl");
+        let canonical = std::fs::read(&chat).unwrap();
+        assert_eq!(canonical, history_jsonl(&history).unwrap(), "setup: the fixture's chat file is memory's encoding");
+        let raw: Vec<u8> = canonical
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .flat_map(|line| [b" ".as_slice(), line, b"\n".as_slice()].concat())
+            .collect();
+        std::fs::write(&chat, &raw).unwrap();
+        let reader = JsonlStorageAdapter::with_explicit_session_dir(fixture.directory.path().to_path_buf());
+        let checkpoint = reader.read_native_history(&fixture.info).await.unwrap().checkpoint.unwrap();
+        let full = reader.load_session(&fixture.info).await.unwrap();
+        assert_eq!(history_jsonl(&full.chat_history).unwrap(), canonical, "setup: the load normalizes the indented lines");
+        let pin = full.chat_pin.expect("a newline-terminated chat file is pinned");
+        let before = pin.before(&full.chat_history).unwrap();
+        assert_eq!((before.byte_len, before.raw_digest.clone()), (raw.len() as u64, digest(&raw)));
+        let compacted = native_wedge_compacted();
+        let write = checkpoint.prepare_rewrite_from(before.clone(), &full.chat_history, &compacted).unwrap();
+        assert!(write.commit.previous_authority_digest.is_some(), "setup: an anchored compound");
+        let rewrite = NativeHistoryRewrite::with_before(before, &compacted, Some(write)).unwrap();
+        let adapter = JsonlStorageAdapter::with_explicit_session_dir(fixture.directory.path().to_path_buf());
+        assert_eq!(adapter.persist_native_rewrite_and_ack(&fixture.info, rewrite).await, Ok(()));
+        assert_eq!(std::fs::read(&chat).unwrap(), history_jsonl(&compacted).unwrap(), "the compound did not land");
+    }).await;
+}
