@@ -151,7 +151,7 @@ impl ChatStateActor {
     }
     pub(super) async fn bootstrap_native_history(&mut self) {
         use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
-        let limit = self.native_timeouts.bootstrap_read;
+        let limit = self.native_timeouts().bootstrap_read;
         let started = tokio::time::Instant::now();
         let result = tokio::time::timeout(limit, self.persistence.read_native_history()).await;
         if result.is_err() {
@@ -381,6 +381,7 @@ impl ChatStateActor {
     > {
         use crate::persistence::native::{NativeAppendAck, NativeCheckpoint, NativeWrite, digest};
         use xai_grok_sampling_types::conversation::native_search_history::*;
+        let native_timeouts = self.native_timeouts();
         let owner = self
             .state
             .native
@@ -500,7 +501,7 @@ impl ChatStateActor {
             ),
             checkpoint: candidate.clone(),
         };
-        let limit = self.native_timeouts.capture_write;
+        let limit = native_timeouts.capture_write;
         let started = tokio::time::Instant::now();
         let result = tokio::time::timeout(
             limit,
@@ -618,7 +619,7 @@ impl ChatStateActor {
             ),
             checkpoint: candidate.clone(),
         };
-        let limit = self.native_timeouts.primary_write;
+        let limit = self.native_timeouts().primary_write;
         let started = tokio::time::Instant::now();
         let result = tokio::time::timeout(
             limit,
@@ -868,7 +869,7 @@ impl ChatStateActor {
         use crate::persistence::native::NativeAppendAck;
         use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
         let acks = std::mem::take(&mut self.state.native.cancel_ack);
-        let limit = self.native_timeouts.cancel_settle;
+        let limit = self.native_timeouts().cancel_settle;
         let started = tokio::time::Instant::now();
         let deadline = started + limit;
         let mut warned = false;
