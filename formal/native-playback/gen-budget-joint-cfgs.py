@@ -67,3 +67,8 @@ for w in ["W_Sampled", "W_Refused", "W_RegRefused"]:
     cfg(f"BJ_cbb_over__{w}", {}, inv=w)
 open("budget-joint-cfgs.txt", "w").write("\n".join(rows) + "\n")
 print(len(rows))
+# _kinds with every invariant in one run (the per-invariant _kinds rows exceed the 900 s lane
+# timeout); run alone with more workers: kinds-all-cfgs.txt
+rows.clear()
+cfg("BJ_cbb_over_kinds__ALL", {"RWKINDS": '{"compact", "prune", "pop", "integ"}'}, inv=" ".join(BUD + SAFE))
+open("kinds-all-cfgs.txt", "w").write("\n".join(rows) + "\n")
