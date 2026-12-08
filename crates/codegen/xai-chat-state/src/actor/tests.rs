@@ -10066,6 +10066,7 @@ async fn native_history_lost_reply_reclaims_in_actor_step() {
         cancellation_token: tokio_util::sync::CancellationToken::new(),
         native_build_sequence: 0,
         actor_nonce: 1,
+        native_timeouts: crate::actor::NativeTimeouts::PRODUCTION,
     };
     actor.bootstrap_native_history().await;
     let mut begin = Box::pin(handle.begin_native_capture("mock".into(), "unreceived".into(), 1));
@@ -11830,6 +11831,7 @@ async fn native_history_actor_missing_entry_refuses_before_integrity_effects() {
         cancellation_token: tokio_util::sync::CancellationToken::new(),
         native_build_sequence: 0,
         actor_nonce: 1,
+        native_timeouts: crate::actor::NativeTimeouts::PRODUCTION,
     };
     actor.state.conversation = vec![ConversationItem::assistant_tool_calls(vec![
         xai_grok_sampling_types::ToolCall {
@@ -13671,13 +13673,39 @@ struct KpbDisk {
             )>,
         >,
     >,
-    held_reads: std::sync::Arc<
+    /// Hold the native read unanswered (a read that never returns).
+    hold_read: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Reconcile reads held unanswered by `hold_rewrite` (n15 split, LATE).
+    held_reconcile_reads: std::sync::Arc<
         std::sync::Mutex<
             Vec<
                 tokio::sync::oneshot::Sender<
                     Result<crate::persistence::native::NativeReconcileRead, S3lUnavailable>,
                 >,
             >,
+        >,
+    >,
+    held_reads: std::sync::Arc<
+        std::sync::Mutex<
+            Vec<
+                tokio::sync::oneshot::Sender<
+                    Result<crate::persistence::native::NativeRead, S3lUnavailable>,
+                >,
+            >,
+        >,
+    >,
+    /// Apply native writes to the disk but hold their acknowledgements (written, never acked).
+    apply_then_hold: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Hold native writes before they reach the disk until `release_deferred` applies them.
+    defer_native: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    deferred: std::sync::Arc<
+        std::sync::Mutex<
+            Vec<(
+                crate::persistence::native::NativeWrite,
+                tokio::sync::oneshot::Sender<
+                    Result<crate::persistence::native::NativeAppendAck, S3lUnavailable>,
+                >,
+            )>,
         >,
     >,
     held: std::sync::Arc<
@@ -13770,7 +13798,7 @@ impl crate::ChatPersistence for KpbPersistence {
     > {
         let (tx, rx) = tokio::sync::oneshot::channel();
         if self.0.hold_rewrite.load(std::sync::atomic::Ordering::SeqCst) {
-            self.0.held_reads.lock().unwrap().push(tx);
+            self.0.held_reconcile_reads.lock().unwrap().push(tx);
             return rx;
         }
         let chat = crate::persistence::native::history_jsonl(&self.0.history.lock().unwrap())
@@ -13796,6 +13824,10 @@ impl crate::ChatPersistence for KpbPersistence {
         Result<crate::persistence::native::NativeRead, S3lUnavailable>,
     > {
         let (tx, rx) = tokio::sync::oneshot::channel();
+        if self.0.hold_read.load(std::sync::atomic::Ordering::SeqCst) {
+            self.0.held_reads.lock().unwrap().push(tx);
+            return rx;
+        }
         if self.0.fail_read.load(std::sync::atomic::Ordering::SeqCst) {
             let _ = tx.send(Err(S3lUnavailable::Persistence));
             return rx;
@@ -13828,6 +13860,28 @@ impl crate::ChatPersistence for KpbPersistence {
 }
 
 impl KpbDisk {
+    /// Let the deferred writes reach the disk now, as a slow disk finally finishes them. Their
+    /// requesters may be gone; the acknowledgements go nowhere then.
+    fn release_deferred(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.defer_native.store(false, SeqCst);
+        for (write, tx) in std::mem::take(&mut *self.deferred.lock().unwrap()) {
+            let mut stored = self.checkpoint.lock().unwrap();
+            let result = if stored.as_ref().map_or(0, |c| c.record.generation)
+                != write.previous_generation
+            {
+                Err(S3lUnavailable::StaleHistory)
+            } else {
+                let ack = crate::persistence::native::NativeAppendAck::Applied {
+                    generation: write.checkpoint.record.generation,
+                    digest: crate::persistence::native::digest(&write.checkpoint.bytes),
+                };
+                *stored = Some(write.checkpoint);
+                Ok(ack)
+            };
+            let _ = tx.send(result);
+        }
+    }
     fn native_write(
         &self,
         write: crate::persistence::native::NativeWrite,
@@ -13838,6 +13892,10 @@ impl KpbDisk {
         let (tx, rx) = tokio::sync::oneshot::channel();
         if self.hold_native.load(SeqCst) {
             self.held.lock().unwrap().push(tx);
+            return rx;
+        }
+        if self.defer_native.load(SeqCst) {
+            self.deferred.lock().unwrap().push((write, tx));
             return rx;
         }
         if self.fail_native.load(SeqCst) {
@@ -13855,6 +13913,10 @@ impl KpbDisk {
             *stored = Some(write.checkpoint);
             Ok(ack)
         };
+        if self.apply_then_hold.load(SeqCst) {
+            self.held.lock().unwrap().push(tx);
+            return rx;
+        }
         let _ = tx.send(result);
         rx
     }
@@ -13882,6 +13944,7 @@ async fn kpb_actor_with(
         cancellation_token: tokio_util::sync::CancellationToken::new(),
         native_build_sequence: 0,
         actor_nonce: 1,
+        native_timeouts: crate::actor::NativeTimeouts::PRODUCTION,
     };
     actor.bootstrap_native_history().await;
     actor
@@ -13907,6 +13970,7 @@ async fn kpb_actor_held(
         cancellation_token: tokio_util::sync::CancellationToken::new(),
         native_build_sequence: 0,
         actor_nonce: 1,
+        native_timeouts: crate::actor::NativeTimeouts::PRODUCTION,
     };
     actor.state.native.cancel_writes_in_inactive_override = Some(false);
     actor.bootstrap_native_history().await;
@@ -15696,4 +15760,1117 @@ async fn n15_split_plain_rewrite_installs_only_on_the_ack() {
     actor.settle_native_rewrite().await;
     assert_eq!(jsonl(&actor.state.conversation), jsonl(&n15_compacted()), "the next compaction installs");
     assert_eq!(jsonl(&disk.history.lock().unwrap()), jsonl(&n15_compacted()), "and reaches disk");
+}
+
+// ============================================================================
+// kp-ih: a capture write that outlives the shell's evidence acknowledgement wait
+// ============================================================================
+
+/// Mock persistence whose native generation writes, once `armed`, wait for a `release`
+/// permit before acknowledging; `entered` reports each held write. This is the delay a busy
+/// disk puts between the actor building a capture candidate and the write's acknowledgement.
+struct KpihGatedPersistence {
+    inner: MockChatPersistence,
+    armed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    entered: mpsc::UnboundedSender<()>,
+    release: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+impl KpihGatedPersistence {
+    fn gate(
+        &self,
+        acked: tokio::sync::oneshot::Receiver<
+            Result<crate::persistence::native::NativeAppendAck, S3lUnavailable>,
+        >,
+    ) -> tokio::sync::oneshot::Receiver<
+        Result<crate::persistence::native::NativeAppendAck, S3lUnavailable>,
+    > {
+        if !self.armed.load(std::sync::atomic::Ordering::SeqCst) {
+            return acked;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = self.entered.send(());
+        let release = self.release.clone();
+        tokio::spawn(async move {
+            release.acquire().await.unwrap().forget();
+            let _ = tx.send(acked.await.unwrap_or(Err(S3lUnavailable::Persistence)));
+        });
+        rx
+    }
+}
+
+impl crate::ChatPersistence for KpihGatedPersistence {
+    fn persist_message(&mut self, item: &ConversationItem) {
+        self.inner.persist_message(item);
+    }
+    fn persist_working_directory_switch_and_ack(
+        &mut self,
+        item: &ConversationItem,
+    ) -> tokio::sync::oneshot::Receiver<Result<crate::StrictAppendAck, crate::StrictAppendError>>
+    {
+        self.inner.persist_working_directory_switch_and_ack(item)
+    }
+    fn replace_history(&mut self, items: &[ConversationItem]) {
+        self.inner.replace_history(items);
+    }
+    fn replace_history_for_strip_and_ack(
+        &mut self,
+        items: &[ConversationItem],
+    ) -> tokio::sync::oneshot::Receiver<std::io::Result<()>> {
+        self.inner.replace_history_for_strip_and_ack(items)
+    }
+    fn flush(&mut self) {
+        self.inner.flush();
+    }
+    fn read_native_history(
+        &mut self,
+    ) -> tokio::sync::oneshot::Receiver<
+        Result<crate::persistence::native::NativeRead, S3lUnavailable>,
+    > {
+        self.inner.read_native_history()
+    }
+    fn persist_native_generation_and_ack(
+        &mut self,
+        write: crate::persistence::native::NativeWrite,
+    ) -> tokio::sync::oneshot::Receiver<
+        Result<crate::persistence::native::NativeAppendAck, S3lUnavailable>,
+    > {
+        let acked = self.inner.persist_native_generation_and_ack(write);
+        self.gate(acked)
+    }
+    fn persist_native_projection_and_ack(
+        &mut self,
+        write: crate::persistence::native::NativeProjectionWrite,
+    ) -> tokio::sync::oneshot::Receiver<
+        Result<
+            xai_grok_sampling_types::conversation::native_search_history::NativeCompoundAck,
+            S3lUnavailable,
+        >,
+    > {
+        self.inner.persist_native_projection_and_ack(write)
+    }
+    fn persist_native_checkpoint_and_ack(
+        &mut self,
+        write: crate::persistence::native::NativeWrite,
+        pending: crate::persistence::native::NativePendingProtection,
+    ) -> tokio::sync::oneshot::Receiver<
+        Result<crate::persistence::native::NativeAppendAck, S3lUnavailable>,
+    > {
+        let acked = self.inner.persist_native_checkpoint_and_ack(write, pending);
+        self.gate(acked)
+    }
+}
+
+/// A two-member discovery attempt with its view roles and digests, and the model output items
+/// the turn would push for it.
+fn kpih_attempt_and_items() -> (
+    xai_grok_sampling_types::conversation::native_search_history::NativeAttemptEvidence,
+    Vec<ConversationItem>,
+) {
+    let mut attempt = u3_reference_attempt(&["alpha__lookup", "zeta__fetch"]);
+    let items: Vec<_> = attempt
+        .blocks
+        .iter()
+        .map(
+            |block| xai_grok_sampling_types::ConversationItem::Discovery {
+                item: xai_grok_sampling_types::tool_search::ToolSearchItem::from_wire(
+                    serde_json::from_str(&block.raw).unwrap(),
+                )
+                .unwrap(),
+            },
+        )
+        .collect();
+    attempt.view_roles = vec![Some((0, "Discovery".into())), Some((1, "Discovery".into()))];
+    attempt.view_digests = items
+        .iter()
+        .map(|item| {
+            crate::persistence::native::history_boundary(std::slice::from_ref(item))
+                .unwrap()
+                .digest
+        })
+        .collect();
+    (attempt, items)
+}
+
+/// The shell waits 6 s for an evidence acknowledgement and then handles the request's next
+/// events. Once `Completed` released the request, its `End` evidence arrives unowned and
+/// revokes the lease's view (`sampling_events.rs`, `NativeAttemptEvidence` arm). On a busy
+/// disk that happens while the actor is still waiting on the accepted attempt's capture
+/// write. The attempt was delivered while the turn owned the request, so it stays
+/// view-authorized: the capture must install with its pending primary, and the turn's
+/// `Committed` resolution must publish the response's view links. Before kp-ih the actor
+/// re-read the live lease after the write, refused its own record (`InvalidReference`), left
+/// the written generation uninstalled, and the resolution failed `StaleHistory`; the next
+/// Selected plan then found output members without a view item (`InvalidHistory`).
+#[tokio::test]
+async fn kpih_end_revocation_during_capture_write_keeps_attempt_authorized() {
+    use crate::persistence::native::{NativeAppendAck, NativePrimaryDecision};
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let (inner, _persistence_rx) = MockChatPersistence::new();
+    let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (entered_tx, mut entered) = mpsc::unbounded_channel();
+    let release = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let token = tokio_util::sync::CancellationToken::new();
+    let handle = ChatStateActor::spawn(
+        Vec::new(),
+        test_config(),
+        Box::new(KpihGatedPersistence {
+            inner,
+            armed: armed.clone(),
+            entered: entered_tx,
+            release: release.clone(),
+        }),
+        event_tx,
+        token.clone(),
+    );
+    let request = "kpih-commit";
+    let lease = handle
+        .begin_native_primary_capture("mock".into(), request.into(), 1, None)
+        .await
+        .unwrap();
+    let (attempt, items) = kpih_attempt_and_items();
+    assert!(
+        lease.view_authorized(),
+        "the turn owns the request when the attempt is delivered"
+    );
+
+    armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let attempt_ack = tokio::spawn({
+        let handle = handle.clone();
+        let lease = lease.clone();
+        async move {
+            handle
+                .append_native_evidence(
+                    request.into(),
+                    lease,
+                    NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt)),
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered.recv())
+        .await
+        .expect("the capture write reaches persistence")
+        .unwrap();
+    // The shell's acknowledgement wait expired (it marks the lease `Indeterminate`);
+    // `Completed` released the request, so the unowned `End` revokes the view and queues
+    // behind the held write.
+    lease.unavailable(NativeUnavailable::Indeterminate);
+    lease.revoke_view();
+    let end_ack = tokio::spawn({
+        let handle = handle.clone();
+        let lease = lease.clone();
+        async move {
+            handle
+                .append_native_evidence(request.into(), lease, NativeEvidenceEvent::End)
+                .await
+        }
+    });
+    tokio::task::yield_now().await;
+    armed.store(false, std::sync::atomic::Ordering::SeqCst);
+    release.add_permits(1);
+
+    let attempt_ack = attempt_ack.await.unwrap();
+    assert!(
+        matches!(attempt_ack, Ok(NativeAppendAck::Applied { .. })),
+        "the attempt delivered while owned installs after the late write: {attempt_ack:?}"
+    );
+    end_ack.await.unwrap().unwrap();
+    for item in &items {
+        handle.push_model_output(item.clone());
+    }
+    handle.get_conversation().await;
+    let resolved = handle
+        .resolve_native_primary(lease.clone(), NativePrimaryDecision::Committed)
+        .await;
+    assert!(
+        matches!(resolved, Ok(NativeAppendAck::Applied { .. })),
+        "the Committed resolution publishes the attempt: {resolved:?}"
+    );
+    let checkpoint = handle
+        .read_native_history()
+        .await
+        .unwrap()
+        .checkpoint
+        .unwrap();
+    let viewed = checkpoint
+        .ledger
+        .accounting
+        .iter()
+        .filter(|link| link.source.producing_binding == request && link.view_item.is_some())
+        .count();
+    assert_eq!(
+        viewed,
+        items.len(),
+        "every output member of the committed response has its view item"
+    );
+    token.cancel();
+}
+
+// ============================================================================
+// kp-ih: every native-history wait that expires logs a warning and fails closed
+// ============================================================================
+
+/// Collects the `WARN`/`ERROR` events of the thread that installed it, one line per event
+/// (`LEVEL field=value ...`).
+#[derive(Clone, Default)]
+struct KpihWarnLog(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+struct KpihFields(String);
+
+impl tracing::field::Visit for KpihFields {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        use std::fmt::Write;
+        let _ = write!(self.0, " {}={value:?}", field.name());
+    }
+}
+
+impl tracing::Subscriber for KpihWarnLog {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() <= tracing::Level::WARN
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut fields = KpihFields(String::new());
+        event.record(&mut fields);
+        self.0
+            .lock()
+            .unwrap()
+            .push(format!("{}{}", event.metadata().level(), fields.0));
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+impl KpihWarnLog {
+    /// The warnings naming `site`.
+    fn site(&self, site: &str) -> Vec<String> {
+        let needle = format!("site=\"{site}\"");
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.contains(&needle))
+            .cloned()
+            .collect()
+    }
+    fn all(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+/// `field=<number>` out of one warning line.
+fn kpih_field_ms(line: &str, field: &str) -> u64 {
+    let rest = line.split(&format!(" {field}=")).nth(1).unwrap();
+    rest.split(' ').next().unwrap().parse().unwrap()
+}
+
+const KPIH_SHORT_LIMIT: Duration = Duration::from_millis(300);
+
+fn kpih_stored_generation(disk: &KpbDisk) -> Option<u64> {
+    disk.checkpoint
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|checkpoint| checkpoint.record.generation)
+}
+
+fn kpih_spawn(
+    disk: &KpbDisk,
+    timeouts: crate::actor::NativeTimeouts,
+) -> (
+    crate::handle::ChatStateHandle,
+    tokio_util::sync::CancellationToken,
+) {
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let token = tokio_util::sync::CancellationToken::new();
+    let handle = ChatStateActor::spawn_with_native_timeouts(
+        Vec::new(),
+        test_config(),
+        Default::default(),
+        Box::new(KpbPersistence(disk.clone())),
+        event_tx,
+        token.clone(),
+        timeouts,
+    );
+    (handle, token)
+}
+
+/// Stall the accepted attempt's capture write past the capture limit (shortened from 30 s to
+/// 300 ms by the test hook) and check what the user sees and what the disk holds.
+/// `written` selects the disk's side of the stall: the write never reached the disk, or it
+/// reached the disk and only its acknowledgement is late.
+async fn kpih_capture_write_stall_leg(written: bool) {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let log = KpihWarnLog::default();
+    let _subscriber = tracing::subscriber::set_default(log.clone());
+    let disk = KpbDisk::default();
+    let (handle, token) = kpih_spawn(
+        &disk,
+        crate::actor::NativeTimeouts {
+            capture_write: KPIH_SHORT_LIMIT,
+            ..crate::actor::NativeTimeouts::PRODUCTION
+        },
+    );
+    let request = "kpih-stall";
+    let lease = handle
+        .begin_native_primary_capture("mock".into(), request.into(), 1, None)
+        .await
+        .unwrap();
+    let (attempt, _items) = kpih_attempt_and_items();
+    let before = kpih_stored_generation(&disk);
+    let stall = if written {
+        &disk.apply_then_hold
+    } else {
+        &disk.hold_native
+    };
+    stall.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let started = std::time::Instant::now();
+    let refused = handle
+        .append_native_evidence(
+            request.into(),
+            lease.clone(),
+            NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt)),
+        )
+        .await;
+    let waited = started.elapsed();
+    assert_eq!(
+        refused.err(),
+        Some(NativeUnavailable::Indeterminate),
+        "written={written}: the stalled capture write refuses Indeterminate"
+    );
+    assert!(
+        waited >= KPIH_SHORT_LIMIT && waited < Duration::from_secs(5),
+        "written={written}: the refusal comes at the configured limit, waited={waited:?}"
+    );
+
+    // The warning names the site and carries the configured limit and the time spent.
+    let warned = log.site("capture_write");
+    assert_eq!(
+        warned.len(),
+        1,
+        "written={written}: warnings: {:?}",
+        log.all()
+    );
+    assert!(warned[0].starts_with("WARN "), "{}", warned[0]);
+    assert_eq!(kpih_field_ms(&warned[0], "limit_ms"), 300, "{}", warned[0]);
+    assert!(
+        kpih_field_ms(&warned[0], "elapsed_ms") >= 300,
+        "{}",
+        warned[0]
+    );
+    assert_eq!(
+        log.all().len(),
+        1,
+        "written={written}: no other warning: {:?}",
+        log.all()
+    );
+
+    // Disk: nothing written, or written and holding a generation past the old one.
+    let after = kpih_stored_generation(&disk);
+    if written {
+        assert!(
+            after > before,
+            "written={written}: the write is on disk: before={before:?} after={after:?}"
+        );
+    } else {
+        assert_eq!(after, before, "written={written}: nothing reached the disk");
+    }
+
+    // The next prompt: history still takes it; native history refuses visibly.
+    handle.push_user_message(ConversationItem::user("next prompt"));
+    let conversation = handle.get_conversation().await;
+    assert!(
+        conversation.iter().any(|item| matches!(
+            item,
+            ConversationItem::User(user) if user.content.iter().any(|part| matches!(
+                part,
+                xai_grok_sampling_types::ContentPart::Text { text } if &**text == "next prompt"
+            ))
+        )),
+        "written={written}: the next prompt is accepted: {conversation:?}"
+    );
+    assert_eq!(
+        handle.read_native_history().await.err(),
+        Some(NativeUnavailable::Indeterminate),
+        "written={written}: a Selected read refuses visibly"
+    );
+    assert_eq!(
+        handle
+            .begin_native_primary_capture("mock".into(), "kpih-next".into(), 2, None)
+            .await
+            .err(),
+        Some(NativeUnavailable::Indeterminate),
+        "written={written}: the next Selected capture refuses visibly"
+    );
+    token.cancel();
+
+    // Reopen from the disk as it stands.
+    stall.store(false, std::sync::atomic::Ordering::SeqCst);
+    let history = disk.history.lock().unwrap().clone();
+    let reopened = kpb_actor_with(history, &disk, test_config()).await;
+    assert_eq!(
+        reopened.state.native.lineage.as_deref(),
+        Some("mock"),
+        "written={written}: the reopened session reads its lineage"
+    );
+    assert_eq!(
+        reopened
+            .state
+            .native
+            .checkpoint
+            .as_ref()
+            .map(|c| c.record.generation),
+        after,
+        "written={written}: the reopened session loads exactly what is on disk"
+    );
+    assert_eq!(
+        reopened.state.native.unavailable, None,
+        "written={written}: the reopen loads cleanly"
+    );
+}
+
+#[tokio::test]
+async fn kpih_capture_write_stall_refuses_indeterminate_and_logs_when_nothing_was_written() {
+    kpih_capture_write_stall_leg(false).await;
+}
+
+#[tokio::test]
+async fn kpih_capture_write_stall_refuses_indeterminate_and_logs_when_written_but_unacked() {
+    kpih_capture_write_stall_leg(true).await;
+}
+
+/// The primary-decision write is the second 5 s site: a stalled `Committed` resolution
+/// refuses Indeterminate, logs, and leaves the disk on the attempt's generation.
+#[tokio::test]
+async fn kpih_primary_write_stall_refuses_indeterminate_and_logs() {
+    use crate::persistence::native::NativePrimaryDecision;
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let log = KpihWarnLog::default();
+    let _subscriber = tracing::subscriber::set_default(log.clone());
+    let disk = KpbDisk::default();
+    let (handle, token) = kpih_spawn(
+        &disk,
+        crate::actor::NativeTimeouts {
+            primary_write: KPIH_SHORT_LIMIT,
+            ..crate::actor::NativeTimeouts::PRODUCTION
+        },
+    );
+    let request = "kpih-primary";
+    let lease = handle
+        .begin_native_primary_capture("mock".into(), request.into(), 1, None)
+        .await
+        .unwrap();
+    let (attempt, items) = kpih_attempt_and_items();
+    handle
+        .append_native_evidence(
+            request.into(),
+            lease.clone(),
+            NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt)),
+        )
+        .await
+        .unwrap();
+    for item in &items {
+        handle.push_model_output(item.clone());
+    }
+    handle.get_conversation().await;
+    let attempt_generation = kpih_stored_generation(&disk);
+    assert!(attempt_generation.is_some());
+    assert!(log.all().is_empty(), "{:?}", log.all());
+
+    disk.hold_native
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let refused = handle
+        .resolve_native_primary(lease, NativePrimaryDecision::Committed)
+        .await;
+    assert_eq!(refused.err(), Some(NativeUnavailable::Indeterminate));
+    let warned = log.site("primary_write");
+    assert_eq!(warned.len(), 1, "{:?}", log.all());
+    assert_eq!(kpih_field_ms(&warned[0], "limit_ms"), 300, "{}", warned[0]);
+    assert!(
+        kpih_field_ms(&warned[0], "elapsed_ms") >= 300,
+        "{}",
+        warned[0]
+    );
+    assert_eq!(kpih_stored_generation(&disk), attempt_generation);
+    assert_eq!(
+        handle.read_native_history().await.err(),
+        Some(NativeUnavailable::Indeterminate)
+    );
+    token.cancel();
+}
+
+/// The bootstrap read is the third 5 s site: a read that never returns leaves native history
+/// unavailable (Indeterminate) and logs; the actor still starts.
+#[tokio::test]
+async fn kpih_bootstrap_read_stall_marks_indeterminate_and_logs() {
+    let log = KpihWarnLog::default();
+    let _subscriber = tracing::subscriber::set_default(log.clone());
+    let disk = KpbDisk::default();
+    disk.hold_read
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (_tx, rx) = mpsc::unbounded_channel();
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let mut actor = ChatStateActor {
+        state: super::state::ChatState::new(Vec::new(), test_config()),
+        pruning_config: Default::default(),
+        persistence: Box::new(KpbPersistence(disk.clone())),
+        cmd_rx: rx,
+        event_tx,
+        cancellation_token: tokio_util::sync::CancellationToken::new(),
+        native_build_sequence: 0,
+        actor_nonce: 1,
+        native_timeouts: crate::actor::NativeTimeouts {
+            bootstrap_read: KPIH_SHORT_LIMIT,
+            ..crate::actor::NativeTimeouts::PRODUCTION
+        },
+    };
+    actor.bootstrap_native_history().await;
+    assert_eq!(
+        actor.state.native.unavailable,
+        Some(S3lUnavailable::Indeterminate)
+    );
+    let warned = log.site("bootstrap_read");
+    assert_eq!(warned.len(), 1, "{:?}", log.all());
+    assert_eq!(kpih_field_ms(&warned[0], "limit_ms"), 300, "{}", warned[0]);
+    assert!(
+        kpih_field_ms(&warned[0], "elapsed_ms") >= 300,
+        "{}",
+        warned[0]
+    );
+}
+
+/// The cancel-acknowledgement settle is the fourth 5 s site: two held acknowledgements share
+/// one deadline and log one warning.
+#[tokio::test]
+async fn kpih_cancel_ack_settle_stall_marks_indeterminate_and_logs_once() {
+    use crate::persistence::native::NativeCancelAck;
+    let log = KpihWarnLog::default();
+    let _subscriber = tracing::subscriber::set_default(log.clone());
+    let (base, items, _) = kpb_live();
+    let disk = KpbDisk::with(&base);
+    let mut actor = kpb_session(&items, &disk).await;
+    actor.native_timeouts.cancel_settle = KPIH_SHORT_LIMIT;
+    kpb_selected(&mut actor);
+    disk.hold_native
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    actor.push_user_message(ConversationItem::user("next prompt"));
+    let (_held, receiver) = tokio::sync::oneshot::channel();
+    actor.state.native.cancel_ack.push(NativeCancelAck {
+        receiver,
+        generation: 99,
+        digest: "held".into(),
+    });
+    assert_eq!(actor.state.native.cancel_ack.len(), 2);
+    actor.settle_native_cancel_ack().await;
+    assert_eq!(
+        actor.state.native.unavailable,
+        Some(S3lUnavailable::Indeterminate)
+    );
+    let warned = log.site("cancel_ack_settle");
+    assert_eq!(warned.len(), 1, "{:?}", log.all());
+    assert_eq!(kpih_field_ms(&warned[0], "limit_ms"), 300, "{}", warned[0]);
+    assert!(
+        kpih_field_ms(&warned[0], "elapsed_ms") >= 300,
+        "{}",
+        warned[0]
+    );
+}
+
+// ============================================================================
+// kp-ih: the six projection and read waits log their own site, and a dropped reply says so
+// ============================================================================
+
+#[derive(Clone, Default)]
+struct KpihHolds {
+    /// Hold `read_native_history` replies unanswered.
+    read: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Hold `persist_native_projection_and_ack` replies unanswered.
+    projection: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    held_reads: std::sync::Arc<
+        std::sync::Mutex<
+            Vec<
+                tokio::sync::oneshot::Sender<
+                    Result<crate::persistence::native::NativeRead, S3lUnavailable>,
+                >,
+            >,
+        >,
+    >,
+    held_acks: std::sync::Arc<
+        std::sync::Mutex<
+            Vec<
+                tokio::sync::oneshot::Sender<
+                    Result<
+                        xai_grok_sampling_types::conversation::native_search_history::NativeCompoundAck,
+                        S3lUnavailable,
+                    >,
+                >,
+            >,
+        >,
+    >,
+}
+
+/// Mock persistence whose native reads and projection acknowledgements can be held.
+struct KpihHeldPersistence {
+    inner: MockChatPersistence,
+    holds: KpihHolds,
+}
+
+impl crate::ChatPersistence for KpihHeldPersistence {
+    fn persist_message(&mut self, item: &ConversationItem) {
+        self.inner.persist_message(item);
+    }
+    fn persist_working_directory_switch_and_ack(
+        &mut self,
+        item: &ConversationItem,
+    ) -> tokio::sync::oneshot::Receiver<Result<crate::StrictAppendAck, crate::StrictAppendError>>
+    {
+        self.inner.persist_working_directory_switch_and_ack(item)
+    }
+    fn replace_history(&mut self, items: &[ConversationItem]) {
+        self.inner.replace_history(items);
+    }
+    fn replace_history_for_strip_and_ack(
+        &mut self,
+        items: &[ConversationItem],
+    ) -> tokio::sync::oneshot::Receiver<std::io::Result<()>> {
+        self.inner.replace_history_for_strip_and_ack(items)
+    }
+    fn flush(&mut self) {
+        self.inner.flush();
+    }
+    fn read_native_history(
+        &mut self,
+    ) -> tokio::sync::oneshot::Receiver<
+        Result<crate::persistence::native::NativeRead, S3lUnavailable>,
+    > {
+        if self.holds.read.load(std::sync::atomic::Ordering::SeqCst) {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.holds.held_reads.lock().unwrap().push(tx);
+            return rx;
+        }
+        self.inner.read_native_history()
+    }
+    fn persist_native_generation_and_ack(
+        &mut self,
+        write: crate::persistence::native::NativeWrite,
+    ) -> tokio::sync::oneshot::Receiver<
+        Result<crate::persistence::native::NativeAppendAck, S3lUnavailable>,
+    > {
+        self.inner.persist_native_generation_and_ack(write)
+    }
+    fn persist_native_projection_and_ack(
+        &mut self,
+        write: crate::persistence::native::NativeProjectionWrite,
+    ) -> tokio::sync::oneshot::Receiver<
+        Result<
+            xai_grok_sampling_types::conversation::native_search_history::NativeCompoundAck,
+            S3lUnavailable,
+        >,
+    > {
+        if self
+            .holds
+            .projection
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.holds.held_acks.lock().unwrap().push(tx);
+            return rx;
+        }
+        self.inner.persist_native_projection_and_ack(write)
+    }
+    fn persist_native_checkpoint_and_ack(
+        &mut self,
+        write: crate::persistence::native::NativeWrite,
+        pending: crate::persistence::native::NativePendingProtection,
+    ) -> tokio::sync::oneshot::Receiver<
+        Result<crate::persistence::native::NativeAppendAck, S3lUnavailable>,
+    > {
+        self.inner.persist_native_checkpoint_and_ack(write, pending)
+    }
+}
+
+fn kpih_all_timeouts(limit: Duration) -> crate::actor::NativeTimeouts {
+    crate::actor::NativeTimeouts {
+        bootstrap_read: limit,
+        capture_write: limit,
+        primary_write: limit,
+        cancel_settle: limit,
+        reload_read: limit,
+        register_read: limit,
+        reconcile_ack: limit,
+        reconcile_moved_read: limit,
+        reconcile_moved_disk_read: limit,
+        prepare_read: limit,
+        projection_ack: limit,
+        projection_retry_ack: limit,
+    }
+}
+
+fn kpih_messages_config() -> SamplingConfig {
+    let mut config = test_config();
+    config.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+    config
+}
+
+fn kpih_owner_domain(
+    config: &SamplingConfig,
+) -> xai_grok_sampling_types::conversation::native_search_history::NativeReplayDomain {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    NativeReplayDomain {
+        backend: config.api_backend.clone(),
+        dialect: NativeReplayDialect::Messages,
+        model: config.model.clone(),
+        row: config.model.clone(),
+        provider: "offline".into(),
+        deployment: "unit".into(),
+        deployment_revision: "1".into(),
+        endpoint: format!("{}/messages", config.base_url),
+        principal: "nonsecret-unit".into(),
+    }
+}
+
+/// A Selected owner with an issued bound request, ready for `commit_native_history_projection`.
+struct KpihProjection {
+    handle: crate::handle::ChatStateHandle,
+    holds: KpihHolds,
+    token: tokio_util::sync::CancellationToken,
+    _guard: crate::NativeHistoryOwnerGuard,
+    _persistence_rx: MockPersistenceReceiver,
+    preparation:
+        xai_grok_sampling_types::conversation::native_search_history::NativeBoundPreparation,
+    request: xai_grok_sampling_types::ConversationRequest,
+    route: TargetRoute,
+}
+
+async fn kpih_projection_fixture(limit: Duration) -> KpihProjection {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let config = kpih_messages_config();
+    let holds = KpihHolds::default();
+    let (mock, persistence_rx) = MockChatPersistence::new();
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let token = tokio_util::sync::CancellationToken::new();
+    let handle = ChatStateActor::spawn_with_native_timeouts(
+        bound_build_items(),
+        config.clone(),
+        Default::default(),
+        Box::new(KpihHeldPersistence {
+            inner: mock,
+            holds: holds.clone(),
+        }),
+        event_tx,
+        token.clone(),
+        kpih_all_timeouts(limit),
+    );
+    let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let guard = handle
+        .register_native_history_owner(
+            "mock".into(),
+            "owner-run".into(),
+            kpih_owner_domain(&config),
+            NativeProjectionOwner::OwningPrimary,
+            active,
+        )
+        .await
+        .unwrap();
+    let candidates = crate::NativeToolCandidates::builtins_only(bound_build_specs())
+        .with_history_entry(crate::NativeHistoryEntry::captured(
+            NativeHistoryRequirement::Selected,
+            crate::NativeHistoryEntryIntent::OwningPrimary(guard.token()),
+        ))
+        .unwrap();
+    let (request, binding) = handle
+        .build_request_with_binding(
+            candidates,
+            Some("owning reminder".into()),
+            true,
+            None,
+            "mock".into(),
+            "kpih-bound".into(),
+        )
+        .await
+        .unwrap();
+    let preparation = request.native_bound_preparation.clone().unwrap();
+    let route = TargetRoute::new(
+        binding.config.api_backend.clone(),
+        Boundary::Vertex,
+        request.search_admission.unwrap(),
+    );
+    KpihProjection {
+        handle,
+        holds,
+        token,
+        _guard: guard,
+        _persistence_rx: persistence_rx,
+        preparation,
+        request,
+        route,
+    }
+}
+
+/// Each warning in `log` for `site`: one, with the 300 ms limit and at least that elapsed.
+fn kpih_assert_site_warned(log: &KpihWarnLog, site: &str) {
+    let warned = log.site(site);
+    assert_eq!(warned.len(), 1, "{site}: {:?}", log.all());
+    assert!(warned[0].starts_with("WARN "), "{}", warned[0]);
+    assert_eq!(kpih_field_ms(&warned[0], "limit_ms"), 300, "{}", warned[0]);
+    assert!(
+        kpih_field_ms(&warned[0], "elapsed_ms") >= 300,
+        "{}",
+        warned[0]
+    );
+}
+
+/// A projection write that never acknowledges: the first wait and its one retry each log their
+/// own site, the commit refuses Indeterminate, and the pending projection it leaves behind makes
+/// the next reconcile wait (and log) on its own site.
+#[tokio::test]
+async fn kpih_projection_ack_retry_and_reconcile_stalls_log_their_sites() {
+    use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+    let log = KpihWarnLog::default();
+    let _subscriber = tracing::subscriber::set_default(log.clone());
+    let fixture = kpih_projection_fixture(KPIH_SHORT_LIMIT).await;
+    fixture
+        .holds
+        .projection
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let started = std::time::Instant::now();
+    let refused = fixture
+        .handle
+        .commit_native_history_projection(
+            fixture.preparation.clone(),
+            fixture.request.clone(),
+            fixture.route.clone(),
+        )
+        .await;
+    assert_eq!(refused.err(), Some(NativeUnavailable::Indeterminate));
+    assert!(
+        started.elapsed() >= KPIH_SHORT_LIMIT * 2 && started.elapsed() < Duration::from_secs(5),
+        "the write and its retry each wait one limit: {:?}",
+        started.elapsed()
+    );
+    kpih_assert_site_warned(&log, "projection_ack");
+    kpih_assert_site_warned(&log, "projection_ack_retry");
+    assert_eq!(log.all().len(), 2, "{:?}", log.all());
+
+    let reconciled = fixture.handle.reconcile_native_history_projection().await;
+    assert_eq!(reconciled.err(), Some(NativeUnavailable::Indeterminate));
+    kpih_assert_site_warned(&log, "reconcile_ack");
+    assert_eq!(log.all().len(), 3, "{:?}", log.all());
+    fixture.token.cancel();
+}
+
+/// The divergence read before a projection commit (only when a checkpoint generation exists).
+#[tokio::test]
+async fn kpih_prepare_read_stall_logs_its_site() {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let log = KpihWarnLog::default();
+    let _subscriber = tracing::subscriber::set_default(log.clone());
+    let fixture = kpih_projection_fixture(KPIH_SHORT_LIMIT).await;
+    // A capture installs a checkpoint with a generation, so the commit has to re-read the disk.
+    let lease = fixture
+        .handle
+        .begin_native_primary_capture("mock".into(), "kpih-prep".into(), 1, None)
+        .await
+        .unwrap();
+    let (attempt, _items) = kpih_attempt_and_items();
+    fixture
+        .handle
+        .append_native_evidence(
+            "kpih-prep".into(),
+            lease,
+            NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt)),
+        )
+        .await
+        .unwrap();
+    fixture
+        .holds
+        .read
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let refused = fixture
+        .handle
+        .commit_native_history_projection(
+            fixture.preparation.clone(),
+            fixture.request.clone(),
+            fixture.route.clone(),
+        )
+        .await;
+    assert_eq!(refused.err(), Some(NativeUnavailable::Indeterminate));
+    kpih_assert_site_warned(&log, "prepare_read");
+    assert_eq!(log.all().len(), 1, "{:?}", log.all());
+    fixture.token.cancel();
+}
+
+/// The reload read and the owner registration read each log their own site.
+#[tokio::test]
+async fn kpih_reload_and_register_read_stalls_log_their_sites() {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let log = KpihWarnLog::default();
+    let _subscriber = tracing::subscriber::set_default(log.clone());
+    let config = kpih_messages_config();
+    let holds = KpihHolds::default();
+    let (mock, _persistence_rx) = MockChatPersistence::new();
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let token = tokio_util::sync::CancellationToken::new();
+    let handle = ChatStateActor::spawn_with_native_timeouts(
+        Vec::new(),
+        config.clone(),
+        Default::default(),
+        Box::new(KpihHeldPersistence {
+            inner: mock,
+            holds: holds.clone(),
+        }),
+        event_tx,
+        token.clone(),
+        kpih_all_timeouts(KPIH_SHORT_LIMIT),
+    );
+    handle.get_conversation().await;
+    holds.read.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    assert_eq!(
+        handle.reload_native_history_from_disk().await.err(),
+        Some(NativeUnavailable::Indeterminate)
+    );
+    kpih_assert_site_warned(&log, "reload_read");
+
+    let registered = handle
+        .register_native_history_owner(
+            "mock".into(),
+            "owner-run".into(),
+            kpih_owner_domain(&config),
+            NativeProjectionOwner::OwningPrimary,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        )
+        .await;
+    assert_eq!(registered.err(), Some(NativeUnavailable::Indeterminate));
+    kpih_assert_site_warned(&log, "register_read");
+    assert_eq!(log.all().len(), 2, "{:?}", log.all());
+    token.cancel();
+}
+
+/// A persistence reply channel dropped without an answer maps to Indeterminate as before, and
+/// now says so with `source="reply_dropped"` instead of a timeout.
+#[tokio::test]
+async fn kpih_dropped_persistence_reply_logs_reply_dropped() {
+    use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+    let log = KpihWarnLog::default();
+    let _subscriber = tracing::subscriber::set_default(log.clone());
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), NativeUnavailable>>();
+    drop(tx);
+    let result = crate::actor::await_native_reply("kpih_site", Duration::from_secs(30), rx).await;
+    assert_eq!(result, Err(NativeUnavailable::Indeterminate));
+    let warned = log.site("kpih_site");
+    assert_eq!(warned.len(), 1, "{:?}", log.all());
+    assert!(
+        warned[0].contains("source=\"reply_dropped\""),
+        "{}",
+        warned[0]
+    );
+    assert!(!warned[0].contains("limit_ms"), "{}", warned[0]);
+}
+
+/// The capture write times out and is then released: the disk ends up at the new generation
+/// while the actor stays unavailable. A reopen loads that generation, and a fresh actor's first
+/// append compare-and-swaps on it.
+#[tokio::test]
+async fn kpih_released_capture_write_leaves_disk_ahead_of_an_unavailable_actor() {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let log = KpihWarnLog::default();
+    let _subscriber = tracing::subscriber::set_default(log.clone());
+    let disk = KpbDisk::default();
+    let (handle, token) = kpih_spawn(
+        &disk,
+        crate::actor::NativeTimeouts {
+            capture_write: KPIH_SHORT_LIMIT,
+            ..crate::actor::NativeTimeouts::PRODUCTION
+        },
+    );
+    let lease = handle
+        .begin_native_primary_capture("mock".into(), "kpih-held".into(), 1, None)
+        .await
+        .unwrap();
+    let (attempt, _items) = kpih_attempt_and_items();
+    let before = kpih_stored_generation(&disk);
+    disk.defer_native
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let refused = handle
+        .append_native_evidence(
+            "kpih-held".into(),
+            lease,
+            NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt)),
+        )
+        .await;
+    assert_eq!(refused.err(), Some(NativeUnavailable::Indeterminate));
+    kpih_assert_site_warned(&log, "capture_write");
+    assert_eq!(
+        kpih_stored_generation(&disk),
+        before,
+        "the held write has not reached the disk when the limit expires"
+    );
+
+    // The slow write finishes after the actor gave up.
+    disk.release_deferred();
+    let landed = kpih_stored_generation(&disk);
+    assert!(landed > before, "before={before:?} landed={landed:?}");
+    assert_eq!(
+        handle.read_native_history().await.err(),
+        Some(NativeUnavailable::Indeterminate),
+        "the actor stays unavailable; it never learned the write landed"
+    );
+    assert_eq!(
+        handle
+            .begin_native_primary_capture("mock".into(), "kpih-later".into(), 2, None)
+            .await
+            .err(),
+        Some(NativeUnavailable::Indeterminate)
+    );
+    token.cancel();
+
+    // Reopen: the generation on disk loads, and the session is available.
+    let history = disk.history.lock().unwrap().clone();
+    let reopened = kpb_actor_with(history, &disk, test_config()).await;
+    assert_eq!(
+        reopened
+            .state
+            .native
+            .checkpoint
+            .as_ref()
+            .map(|c| c.record.generation),
+        landed
+    );
+    assert_eq!(reopened.state.native.unavailable, None);
+
+    // A fresh actor's first append writes the next generation against the landed one.
+    let (fresh, fresh_token) = kpih_spawn(&disk, crate::actor::NativeTimeouts::PRODUCTION);
+    let lease = fresh
+        .begin_native_primary_capture("mock".into(), "kpih-fresh".into(), 1, None)
+        .await
+        .unwrap();
+    let (attempt, _items) = kpih_attempt_and_items();
+    let applied = fresh
+        .append_native_evidence(
+            "kpih-fresh".into(),
+            lease,
+            NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt)),
+        )
+        .await;
+    assert!(
+        matches!(
+            applied,
+            Ok(crate::persistence::native::NativeAppendAck::Applied { .. })
+        ),
+        "the fresh actor's first append succeeds against generation {landed:?}: {applied:?}"
+    );
+    assert!(
+        kpih_stored_generation(&disk) > landed,
+        "the fresh append advanced the disk past {landed:?}"
+    );
+    fresh_token.cancel();
 }

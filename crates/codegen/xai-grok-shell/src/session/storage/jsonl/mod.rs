@@ -38,7 +38,11 @@ pub struct JsonlStorageAdapter {
     #[cfg(test)]
     native_projection_probe:
         Option<std::sync::Arc<dyn Fn(&'static str) -> io::Result<()> + Send + Sync>>,
+    #[cfg(test)]
+    native_durability_log: Option<std::sync::Arc<NativeDurabilityLog>>,
 }
+#[cfg(test)]
+type NativeDurabilityLog = dyn Fn(&'static str, &Path) + Send + Sync;
 #[cfg(test)]
 type AppendProbe = dyn Fn(AppendDurability) -> io::Result<()> + Send + Sync;
 #[cfg(test)]
@@ -165,6 +169,17 @@ impl JsonlStorageAdapter {
         self.native_projection_probe = Some(std::sync::Arc::new(probe));
         self
     }
+    /// Records each completed barrier of a native dependency file: `file_synced` after its bytes
+    /// and `parent_synced` after its directory entry. Crash tests replay this log to decide which
+    /// files a power loss could have dropped.
+    #[cfg(test)]
+    pub(crate) fn with_native_durability_log(
+        mut self,
+        log: impl Fn(&'static str, &Path) + Send + Sync + 'static,
+    ) -> Self {
+        self.native_durability_log = Some(std::sync::Arc::new(log));
+        self
+    }
     pub fn new() -> Self {
         Self {
             dir_mode: SessionDirMode::FromRoot(crate::util::grok_home::grok_home()),
@@ -178,6 +193,8 @@ impl JsonlStorageAdapter {
             parent_sync_probe: None,
             #[cfg(test)]
             native_projection_probe: None,
+            #[cfg(test)]
+            native_durability_log: None,
         }
     }
     pub fn with_root(root_dir: PathBuf) -> Self {
@@ -193,6 +210,8 @@ impl JsonlStorageAdapter {
             parent_sync_probe: None,
             #[cfg(test)]
             native_projection_probe: None,
+            #[cfg(test)]
+            native_durability_log: None,
         }
     }
     /// Create an adapter that writes directly to `session_dir`, bypassing the `{root}/sessions/{cwd}/{id}/` path computation.
@@ -210,6 +229,8 @@ impl JsonlStorageAdapter {
             parent_sync_probe: None,
             #[cfg(test)]
             native_projection_probe: None,
+            #[cfg(test)]
+            native_durability_log: None,
         }
     }
     #[cfg(test)]
@@ -225,6 +246,8 @@ impl JsonlStorageAdapter {
             parent_sync_probe: None,
             #[cfg(test)]
             native_projection_probe: None,
+            #[cfg(test)]
+            native_durability_log: None,
         }
     }
     /// [`Self::with_update_append_probe`] plus a probe observing (and able to fail) every [`StorageAdapter::sync_session_files_selected`] barrier.
@@ -243,6 +266,8 @@ impl JsonlStorageAdapter {
             parent_sync_probe: None,
             #[cfg(test)]
             native_projection_probe: None,
+            #[cfg(test)]
+            native_durability_log: None,
         }
     }
     /// Fail (or observe) the per-append file barrier after `write_all`.
@@ -280,6 +305,39 @@ impl JsonlStorageAdapter {
     ) -> std::io::Result<Vec<ConversationItem>> {
         let chat_file = dir.join(super::CHAT_HISTORY_FILE);
         self.read_chat_history_sync_bounded(chat_file, CHAT_FORMAT_VERSION, max_bytes, max_items)
+    }
+    /// Call when a session is opened: no file under it counts as synced by this process until this
+    /// process syncs it again, because another writer may have changed it while it was closed.
+    pub(crate) fn forget_native_durable_on_open(&self, info: &Info) {
+        native_durable::forget_under(&self.session_dir(info));
+    }
+
+    /// Open-time durability gate. Forgets every flag under the session (rule 2), then re-earns
+    /// them for the dependencies the visible authority names: each one is read back and compared,
+    /// gets its file barrier, then each of their directories gets one barrier, and only then is
+    /// each file flagged with the stamp of the fd that was synced. The open waits for this, so the
+    /// first commit after a resume finds the retained dependencies durable and syncs only its new
+    /// ones inside its acknowledgement window. The step stops at [`NATIVE_REOPEN_BUDGET`]; what it
+    /// has not re-established by then stays unflagged and the commit syncs it as before. Any
+    /// error leaves the files it had not finished unflagged.
+    pub(crate) async fn reopen_native_durable(&self, info: &Info) {
+        self.reopen_native_durable_with(info, NATIVE_REOPEN_BUDGET).await;
+    }
+
+    /// `budget` is a hard bound on how long the open waits: the wait itself is cut at the
+    /// deadline, so a read or fsync stuck on a stalled disk cannot hold the open. A blocking call
+    /// cannot be cancelled, so the task is detached and left to finish that one call; it checks
+    /// the same deadline before every further read, barrier and flag and so does nothing else.
+    /// It cannot race the first commit either: it holds the native disk locks until it returns,
+    /// so the commit waits for them (or is refused `native_lock_busy` and fails closed), and by
+    /// then the task has flagged nothing and has stopped.
+    async fn reopen_native_durable_with(&self, info: &Info, budget: std::time::Duration) {
+        self.forget_native_durable_on_open(info);
+        let deadline = std::time::Instant::now() + budget;
+        let adapter = self.clone();
+        let info = info.clone();
+        let task = tokio::task::spawn_blocking(move || adapter.s3_reestablish_until(&info, deadline));
+        let _ = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), task).await;
     }
     fn session_dir(&self, info: &Info) -> PathBuf {
         match &self.dir_mode {
@@ -1825,6 +1883,7 @@ impl StorageAdapter for JsonlStorageAdapter {
     }
     async fn delete_session(&self, info: &Info) -> io::Result<()> {
         let dir = self.session_dir(info);
+        native_durable::forget_under(&dir);
         match tokio::fs::remove_dir_all(&dir).await {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -1942,7 +2001,7 @@ impl StorageAdapter for JsonlStorageAdapter {
             }
         })
         .await
-        .map_err(|_| NativeUnavailable::Indeterminate)?
+        .map_err(native_storage_join("read_native_history"))?
     }
 
     async fn persist_native_projection_and_ack(
@@ -1981,21 +2040,23 @@ impl StorageAdapter for JsonlStorageAdapter {
                         if bytes.as_slice() != write.authority_bytes.as_ref() {
                             return Err(NativeUnavailable::InvalidReference);
                         }
+                        let mut barriers = NativeParentBarriers::default();
                         for (hash, bytes) in write.checkpoint.blobs.iter().chain(std::iter::once((
                             &write.commit.checkpoint.digest,
                             &write.checkpoint.bytes,
                         ))) {
                             adapter
-                                .s3_write_file(
+                                .s3_write_file_deferred(
                                     &native.join("blobs").join(format!("{hash}.json")),
                                     bytes,
                                     "checkpoint",
                                     true,
+                                    &mut barriers,
                                 )
                                 .map_err(native_io_error)?;
                         }
                         adapter
-                            .s3_write_file(
+                            .s3_write_file_deferred(
                                 &native.join("blobs").join(format!(
                                     "{}.json",
                                     write
@@ -2008,10 +2069,11 @@ impl StorageAdapter for JsonlStorageAdapter {
                                 &write.metadata_bytes,
                                 "metadata",
                                 true,
+                                &mut barriers,
                             )
                             .map_err(native_io_error)?;
                         adapter
-                            .s3_write_file(
+                            .s3_write_file_deferred(
                                 &native.join("history").join(format!(
                                     "{}.jsonl",
                                     write
@@ -2025,18 +2087,21 @@ impl StorageAdapter for JsonlStorageAdapter {
                                 &write.image_bytes,
                                 "image",
                                 true,
+                                &mut barriers,
                             )
                             .map_err(native_io_error)?;
                         adapter
-                            .s3_write_file(
+                            .s3_write_file_deferred(
                                 &native
                                     .join("blobs")
                                     .join(format!("{}.json", digest(&write.authority_bytes))),
                                 &write.authority_bytes,
                                 "commit",
                                 true,
+                                &mut barriers,
                             )
                             .map_err(native_io_error)?;
+                        adapter.s3_sync_parents(barriers).map_err(native_io_error)?;
                         super::sync_dir_durable(&native).map_err(native_io_error)?;
                         adapter.s3_recover_selected(&native, &chat)?;
                         return NativeCompoundAck::from_commit(&commit, bytes);
@@ -2104,6 +2169,7 @@ impl StorageAdapter for JsonlStorageAdapter {
                     )
                     .map_err(native_io_error)?;
             }
+            let mut barriers = NativeParentBarriers::default();
             for (hash, bytes) in &write.checkpoint.blobs {
                 let kind = match write.checkpoint.blob_kinds.get(hash).map(String::as_str) {
                     Some(
@@ -2117,26 +2183,28 @@ impl StorageAdapter for JsonlStorageAdapter {
                     _ => return Err(NativeUnavailable::InvalidReference),
                 };
                 adapter
-                    .s3_write_file(
+                    .s3_write_file_deferred(
                         &native.join("blobs").join(format!("{hash}.json")),
                         bytes,
                         kind,
                         true,
+                        &mut barriers,
                     )
                     .map_err(native_io_error)?;
             }
             adapter
-                .s3_write_file(
+                .s3_write_file_deferred(
                     &native
                         .join("blobs")
                         .join(format!("{}.json", write.commit.checkpoint.digest)),
                     &write.checkpoint.bytes,
                     "checkpoint",
                     true,
+                    &mut barriers,
                 )
                 .map_err(native_io_error)?;
             adapter
-                .s3_write_file(
+                .s3_write_file_deferred(
                     &native.join("blobs").join(format!(
                         "{}.json",
                         write
@@ -2149,10 +2217,11 @@ impl StorageAdapter for JsonlStorageAdapter {
                     &write.metadata_bytes,
                     "metadata",
                     true,
+                    &mut barriers,
                 )
                 .map_err(native_io_error)?;
             adapter
-                .s3_write_file(
+                .s3_write_file_deferred(
                     &native.join("history").join(format!(
                         "{}.jsonl",
                         write
@@ -2166,18 +2235,21 @@ impl StorageAdapter for JsonlStorageAdapter {
                     &write.image_bytes,
                     "image",
                     true,
+                    &mut barriers,
                 )
                 .map_err(native_io_error)?;
             adapter
-                .s3_write_file(
+                .s3_write_file_deferred(
                     &native
                         .join("blobs")
                         .join(format!("{}.json", digest(&write.authority_bytes))),
                     &write.authority_bytes,
                     "commit",
                     true,
+                    &mut barriers,
                 )
                 .map_err(native_io_error)?;
+            adapter.s3_sync_parents(barriers).map_err(native_io_error)?;
             adapter.native_phase("staging").map_err(native_io_error)?;
             adapter
                 .s3_write_file(
@@ -2208,19 +2280,20 @@ impl StorageAdapter for JsonlStorageAdapter {
                 .map_err(native_io_error)?;
             adapter
                 .s3_authority_rename(&native, &write.authority_bytes)
-                .map_err(|_| NativeUnavailable::Indeterminate)?;
+                .map_err(native_storage_io("projection_authority_rename"))?;
             adapter
                 .native_phase("head_parent_sync")
-                .map_err(|_| NativeUnavailable::Indeterminate)?;
-            super::sync_dir_durable(&native).map_err(|_| NativeUnavailable::Indeterminate)?;
+                .map_err(native_storage_io("projection_head_parent_sync"))?;
+            super::sync_dir_durable(&native)
+                .map_err(native_storage_io("projection_native_dir_sync"))?;
             adapter.s3_recover_selected(&native, &chat)?;
             adapter
                 .native_phase("acknowledgement")
-                .map_err(|_| NativeUnavailable::Indeterminate)?;
+                .map_err(native_storage_io("projection_acknowledgement_phase"))?;
             NativeCompoundAck::from_commit(&write.commit, &write.authority_bytes)
         })
         .await
-        .map_err(|_| NativeUnavailable::Indeterminate)?
+        .map_err(native_storage_join("persist_native_projection"))?
     }
 
     async fn read_native_reconcile(
@@ -2522,7 +2595,7 @@ impl StorageAdapter for JsonlStorageAdapter {
             adapter.s3_cleanup(&native, Some(&pending))
         })
         .await
-        .map_err(|_| NativeUnavailable::Indeterminate)?
+        .map_err(native_storage_join("retire_native_projection_recovery"))?
     }
 
     async fn persist_native_checkpoint_and_ack(
@@ -2581,36 +2654,41 @@ impl StorageAdapter for JsonlStorageAdapter {
                 && current.checkpoint.digest == candidate_digest;
             if matching_current_checkpoint_retry {
                 Self::s3_generation_sync(&native, &authority_bytes)?;
+                let mut barriers = NativeParentBarriers::default();
                 for (hash, bytes) in &write.checkpoint.blobs {
                     adapter
-                        .s3_write_file(
+                        .s3_write_file_deferred(
                             &native.join("blobs").join(format!("{hash}.json")),
                             bytes,
                             "source",
                             true,
+                            &mut barriers,
                         )
                         .map_err(native_io_error)?;
                 }
                 adapter
-                    .s3_write_file(
+                    .s3_write_file_deferred(
                         &native
                             .join("blobs")
                             .join(format!("{candidate_digest}.json")),
                         &write.checkpoint.bytes,
                         "checkpoint",
                         true,
+                        &mut barriers,
                     )
                     .map_err(native_io_error)?;
                 adapter
-                    .s3_write_file(
+                    .s3_write_file_deferred(
                         &native
                             .join("blobs")
                             .join(format!("{}.json", digest(&authority_bytes))),
                         &authority_bytes,
                         "commit",
                         true,
+                        &mut barriers,
                     )
                     .map_err(native_io_error)?;
+                adapter.s3_sync_parents(barriers).map_err(native_io_error)?;
                 super::sync_dir_durable(&native).map_err(native_io_error)?;
                 adapter.s3_recover_selected(&native, &chat)?;
                 return Ok(NativeAppendAck::Applied {
@@ -2684,24 +2762,27 @@ impl StorageAdapter for JsonlStorageAdapter {
                     false,
                 )
                 .map_err(native_io_error)?;
+            let mut barriers = NativeParentBarriers::default();
             for (hash, bytes) in &write.checkpoint.blobs {
                 adapter
-                    .s3_write_file(
+                    .s3_write_file_deferred(
                         &native.join("blobs").join(format!("{hash}.json")),
                         bytes,
                         "source",
                         true,
+                        &mut barriers,
                     )
                     .map_err(native_io_error)?;
             }
             adapter
-                .s3_write_file(
+                .s3_write_file_deferred(
                     &native
                         .join("blobs")
                         .join(format!("{candidate_digest}.json")),
                     &write.checkpoint.bytes,
                     "checkpoint",
                     true,
+                    &mut barriers,
                 )
                 .map_err(native_io_error)?;
             adapter
@@ -2713,19 +2794,22 @@ impl StorageAdapter for JsonlStorageAdapter {
                 )
                 .map_err(native_io_error)?;
             adapter
-                .s3_write_file(
+                .s3_write_file_deferred(
                     &native
                         .join("blobs")
                         .join(format!("{}.json", digest(&bytes))),
                     &bytes,
                     "commit",
                     true,
+                    &mut barriers,
                 )
                 .map_err(native_io_error)?;
+            adapter.s3_sync_parents(barriers).map_err(native_io_error)?;
             adapter
                 .s3_authority_rename(&native, &bytes)
-                .map_err(|_| NativeUnavailable::Indeterminate)?;
-            super::sync_dir_durable(&native).map_err(|_| NativeUnavailable::Indeterminate)?;
+                .map_err(native_storage_io("checkpoint_authority_rename"))?;
+            super::sync_dir_durable(&native)
+                .map_err(native_storage_io("checkpoint_native_dir_sync"))?;
             adapter.s3_recover_selected(&native, &chat)?;
             Ok(NativeAppendAck::Applied {
                 generation: commit.high_water,
@@ -2733,7 +2817,7 @@ impl StorageAdapter for JsonlStorageAdapter {
             })
         })
         .await
-        .map_err(|_| NativeUnavailable::Indeterminate)?
+        .map_err(native_storage_join("persist_native_checkpoint"))?
     }
 
     async fn persist_native_generation_and_ack(
@@ -2789,10 +2873,10 @@ impl StorageAdapter for JsonlStorageAdapter {
                     && authority.checkpoint.digest == candidate_digest
                 {
                     let file = std::fs::File::open(&authority_path)
-                        .map_err(|_| NativeUnavailable::Indeterminate)?;
+                        .map_err(native_storage_io("generation_authority_reopen"))?;
                     super::sync_file_durable(&file)
                         .and_then(|()| super::sync_dir_durable(&directory))
-                        .map_err(|_| NativeUnavailable::Indeterminate)?;
+                        .map_err(native_storage_io("generation_authority_resync"))?;
                     Self::reserve_native_disk(
                         &directory,
                         checkpoint,
@@ -2800,7 +2884,7 @@ impl StorageAdapter for JsonlStorageAdapter {
                     )?;
                     Self::ensure_native_authority_marker(&directory)?;
                     super::write_bytes_atomic(&directory.join("current.json"), &checkpoint.bytes)
-                        .map_err(|_| NativeUnavailable::Indeterminate)?;
+                        .map_err(native_storage_io("generation_current_mirror_rewrite"))?;
                     return Ok(NativeAppendAck::Applied {
                         generation: authority.high_water,
                         digest: candidate_digest,
@@ -2919,17 +3003,17 @@ impl StorageAdapter for JsonlStorageAdapter {
             validate_history()?;
             // Only the authority publishes a generation; current and backup are recoverable mirrors.
             write_durable(&authority_path, &authority_bytes)
-                .map_err(|_| NativeUnavailable::Indeterminate)?;
+                .map_err(native_storage_io("generation_authority_write"))?;
             Self::ensure_native_authority_marker(&directory)?;
             write_durable(&directory.join("current.json"), &checkpoint.bytes)
-                .map_err(|_| NativeUnavailable::Indeterminate)?;
+                .map_err(native_storage_io("generation_current_write"))?;
             Ok(NativeAppendAck::Applied {
                 generation: checkpoint.record.generation,
                 digest: candidate_digest,
             })
         })
         .await
-        .map_err(|_| NativeUnavailable::Indeterminate)?
+        .map_err(native_storage_join("persist_native_generation"))?
     }
     async fn guarded_legacy_replace(
         &self,
@@ -3346,15 +3430,15 @@ impl JsonlStorageAdapter {
                 }
                 let file = options
                     .open(&marker)
-                    .map_err(|_| NativeUnavailable::Indeterminate)?;
+                    .map_err(native_storage_io("authority_marker_open"))?;
                 super::sync_file_durable(&file)
                     .and_then(|()| super::sync_parent_dir_durable(&marker))
-                    .map_err(|_| NativeUnavailable::Indeterminate)
+                    .map_err(native_storage_io("authority_marker_resync"))
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 // Written only after authority publication; interrupted first writes stay ordinary-loadable.
                 super::write_bytes_atomic(&marker, b"1")
-                    .map_err(|_| NativeUnavailable::Indeterminate)
+                    .map_err(native_storage_io("authority_marker_write"))
             }
             _ => Err(NativeUnavailable::InvalidReference),
         }
@@ -3774,14 +3858,221 @@ impl NativeDiskLocks {
     }
 }
 
+/// Content-addressed native dependency files that this process has already made durable.
+///
+/// Every native commit names all of the dependency files its checkpoint retains: source blocks,
+/// ledger and snapshot parts, and one eligible schema per catalog tool. Those files are immutable
+/// and named by the digest of their bytes. Once one has passed its file barrier and its parent
+/// directory barrier it is on stable media. Re-syncing it on every later commit repeats barriers
+/// that already completed, and with a large tool catalog that repetition alone can outlast the
+/// chat-state acknowledgement deadline.
+///
+/// Reuse skips only the two barriers. Every commit still reads each existing dependency back and
+/// compares its bytes, so a foreign rewrite is refused at commit time on every platform and
+/// timestamp grain, instead of being acknowledged and then refused by the next load.
+///
+/// An entry is trusted only while the path is still the same regular file, with the same identity,
+/// length and timestamps it had when this process synced it. Any other file (one left by an earlier
+/// process, copied in, replaced or rewritten) takes the full sync path again, and so does every
+/// file after the table is cleared. Opening a session forgets every entry under it, so a writer
+/// that ran while the session was closed is never trusted.
+///
+/// Assumption: while this process has the session open, no other writer replaces a dependency
+/// with the same bytes without syncing them. The byte compare catches different bytes; a stamp
+/// cannot tell an unsynced same-bytes replacement inside one timestamp tick (a coarse kernel clock,
+/// or the 1-2 s granularity of HFS+, FAT and some NFS mounts) from the file this process synced.
+///
+/// Without unix file identity (device, inode, ctime) the stamp would be only length and mtime,
+/// which `utimes` can forge, so reuse is off there and every commit takes the full path.
+pub(crate) mod native_durable {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+
+    /// Clearing the table only costs one re-sync per file, so the bound just caps memory.
+    const MAX_ENTRIES: usize = 1 << 16;
+
+    #[cfg(unix)]
+    type Stamp = (u64, u64, u64, i64, i64, i64, i64);
+    #[cfg(not(unix))]
+    type Stamp = ();
+
+    static DURABLE: LazyLock<Mutex<HashMap<PathBuf, Stamp>>> = LazyLock::new(Default::default);
+
+    fn table() -> MutexGuard<'static, HashMap<PathBuf, Stamp>> {
+        DURABLE.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn stamp(metadata: &std::fs::Metadata) -> Option<Stamp> {
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some((
+                metadata.dev(),
+                metadata.ino(),
+                metadata.size(),
+                metadata.mtime(),
+                metadata.mtime_nsec(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ))
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
+    /// True only if `path` was synced by this process and is still that same file.
+    pub(super) fn is_durable(path: &Path) -> bool {
+        let Some(expected) = table().get(path).copied() else {
+            return false;
+        };
+        let current = std::fs::symlink_metadata(path).ok();
+        if current.as_ref().and_then(stamp) == Some(expected) {
+            return true;
+        }
+        table().remove(path);
+        false
+    }
+
+    /// Call only after both the file barrier and the parent directory barrier succeeded.
+    pub(super) fn remember(path: &Path, metadata: &std::fs::Metadata) {
+        let Some(stamp) = stamp(metadata) else {
+            return;
+        };
+        let mut table = table();
+        if table.len() >= MAX_ENTRIES && !table.contains_key(path) {
+            table.clear();
+        }
+        table.insert(path.to_path_buf(), stamp);
+    }
+
+    pub(super) fn forget(path: &Path) {
+        table().remove(path);
+    }
+
+    /// Call before deleting a directory tree, so no entry outlives the files it describes.
+    pub(crate) fn forget_under(directory: &Path) {
+        table().retain(|path, _| !path.starts_with(directory));
+    }
+
+    /// Raw table membership, without the identity check that `is_durable` adds.
+    #[cfg(test)]
+    pub(crate) fn remembered(path: &Path) -> bool {
+        table().contains_key(path)
+    }
+
+    /// Records `path` as if this process had just synced it and its parent directory.
+    #[cfg(test)]
+    pub(crate) fn remember_for_test(path: &Path) {
+        remember(path, &std::fs::symlink_metadata(path).unwrap());
+    }
+}
+
+/// A dependency path whose file stem is the digest of the bytes written there.
+fn native_content_addressed(destination: &Path, bytes: &[u8]) -> bool {
+    destination
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| stem == xai_chat_state::persistence::native::digest(bytes))
+}
+
 fn native_io_error(
     error: io::Error,
 ) -> xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable {
     use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
     if error.kind() == io::ErrorKind::TimedOut {
+        tracing::warn!(
+            source = "storage",
+            kind = "io_timed_out",
+            "native storage operation timed out; native history fails closed as Indeterminate"
+        );
         NativeUnavailable::Indeterminate
     } else {
         NativeUnavailable::Persistence
+    }
+}
+
+/// Maps a failed storage I/O step to `Indeterminate` (the outcome on disk is unknown) and says
+/// why. `source="storage"` marks warnings that come from the store, as opposed to the chat
+/// state actor's `site=` waits.
+fn native_storage_io(
+    op: &'static str,
+) -> impl FnOnce(
+    io::Error,
+) -> xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable {
+    move |error| {
+        tracing::warn!(
+            source = "storage",
+            kind = "io_error",
+            op,
+            io_kind = ?error.kind(),
+            "native storage operation failed; native history fails closed as Indeterminate"
+        );
+        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Indeterminate
+    }
+}
+
+/// Maps a storage task that panicked or was cancelled to `Indeterminate`, with a warning.
+fn native_storage_join(
+    op: &'static str,
+) -> impl FnOnce(
+    tokio::task::JoinError,
+) -> xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable {
+    move |error| {
+        tracing::warn!(
+            source = "storage",
+            kind = "join_error",
+            op,
+            panicked = error.is_panic(),
+            cancelled = error.is_cancelled(),
+            "native storage task did not finish; native history fails closed as Indeterminate"
+        );
+        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Indeterminate
+    }
+}
+
+/// Bound on the open-time durability gate. It is the capture deadline, the limit a cold commit
+/// already runs under when a session's first commit has no retained dependencies.
+pub(crate) const NATIVE_REOPEN_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Files one commit has written or re-synced whose parent directory barrier is still owed, each
+/// with the stamp to remember once that barrier is taken.
+#[derive(Default)]
+struct NativeParentBarriers {
+    files: Vec<(PathBuf, Option<std::fs::Metadata>)>,
+    /// Set by the open-time gate: no read, barrier or flag starts after this instant.
+    deadline: Option<std::time::Instant>,
+}
+
+/// The open-time gate ran out of budget; it stops without flagging anything it had not finished.
+#[derive(Debug)]
+struct NativeReopenExpired;
+
+impl std::fmt::Display for NativeReopenExpired {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("native_reopen_budget_spent")
+    }
+}
+
+impl std::error::Error for NativeReopenExpired {}
+
+fn native_reopen_expired(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<NativeReopenExpired>())
+}
+
+impl NativeParentBarriers {
+    fn check_deadline(&self) -> io::Result<()> {
+        match self.deadline {
+            Some(deadline) if std::time::Instant::now() >= deadline => {
+                Err(io::Error::new(io::ErrorKind::TimedOut, NativeReopenExpired))
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -3795,6 +4086,14 @@ impl JsonlStorageAdapter {
         Ok(())
     }
 
+    fn native_durable_event(&self, event: &'static str, path: &Path) {
+        #[cfg(test)]
+        if let Some(log) = &self.native_durability_log {
+            log(event, path);
+        }
+        let _ = (event, path);
+    }
+
     fn s3_write_file(
         &self,
         destination: &Path,
@@ -3802,9 +4101,60 @@ impl JsonlStorageAdapter {
         kind: &str,
         immutable: bool,
     ) -> io::Result<()> {
+        let mut barriers = NativeParentBarriers::default();
+        self.s3_write_file_deferred(destination, bytes, kind, immutable, &mut barriers)?;
+        self.s3_sync_parents(barriers)
+    }
+
+    /// Sync each distinct parent directory of the files in `barriers` once, then mark those
+    /// files durable. A commit calls this after its last dependency file barrier and before its
+    /// authority rename, so the rename still follows every dependency's directory barrier while
+    /// the commit pays one directory barrier per directory instead of one per file.
+    fn s3_sync_parents(&self, barriers: NativeParentBarriers) -> io::Result<()> {
+        let mut synced: Vec<&Path> = Vec::new();
+        for (destination, _) in &barriers.files {
+            let parent = destination.parent().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "native destination has no parent",
+                )
+            })?;
+            if !synced.contains(&parent) {
+                barriers.check_deadline()?;
+                self.native_phase("dependency_directory_sync")?;
+                super::sync_parent_dir_durable(destination)?;
+                synced.push(parent);
+            }
+        }
+        barriers.check_deadline()?;
+        for (destination, metadata) in &barriers.files {
+            self.native_durable_event("parent_synced", destination);
+            if let Some(metadata) = metadata {
+                native_durable::remember(destination, metadata);
+            }
+        }
+        Ok(())
+    }
+
+    /// `s3_write_file` without the parent directory barrier: a file this writes or re-syncs is
+    /// added to `barriers` (with the stamp of the synced file when it is content addressed), and
+    /// is durable only once `s3_sync_parents` has run on them.
+    fn s3_write_file_deferred(
+        &self,
+        destination: &Path,
+        bytes: &[u8],
+        kind: &str,
+        immutable: bool,
+        barriers: &mut NativeParentBarriers,
+    ) -> io::Result<()> {
         use xai_chat_state::persistence::native::digest;
+        barriers.check_deadline()?;
+        let addressed = immutable && native_content_addressed(destination, bytes);
         if immutable && destination.exists() {
-            let actual = crate::session::workflow::store::read_bounded_nofollow(
+            self.native_phase("dependency_verify_read")?;
+            // One open serves the byte compare, the file barrier and the stamp, so all three
+            // describe the same file.
+            let (actual, file) = crate::session::workflow::store::read_bounded_nofollow_file(
                 destination,
                 bytes.len() as u64,
             )?;
@@ -3814,18 +4164,18 @@ impl JsonlStorageAdapter {
                     "native dependency bytes changed",
                 ));
             }
-            let mut options = OpenOptions::new();
-            options.read(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.custom_flags(libc::O_NOFOLLOW);
+            if addressed && native_durable::is_durable(destination) {
+                return self.native_phase("dependency_durable_reuse");
             }
-            let file = options.open(destination)?;
+            barriers.check_deadline()?;
             self.native_phase("dependency_file_sync")?;
             super::sync_file_durable(&file)?;
-            self.native_phase("dependency_directory_sync")?;
-            return super::sync_parent_dir_durable(destination);
+            self.native_durable_event("file_synced", destination);
+            barriers.files.push((
+                destination.to_path_buf(),
+                addressed.then(|| file.metadata().ok()).flatten(),
+            ));
+            return Ok(());
         }
         let parent = destination.parent().ok_or_else(|| {
             io::Error::new(
@@ -3849,12 +4199,22 @@ impl JsonlStorageAdapter {
         }
         let mut file = options.open(&temporary)?;
         file.write_all(bytes)?;
+        barriers.check_deadline()?;
         self.native_phase("dependency_file_sync")?;
         super::sync_file_durable(&file)?;
+        self.native_durable_event("file_synced", destination);
+        // Unix keeps the synced handle open across the rename so the stamp below describes the
+        // file this process synced, not whatever the path names by then. Its stamp is read after
+        // the rename because rename can change ctime (ext4 does).
+        #[cfg(not(unix))]
         drop(file);
         std::fs::rename(&temporary, destination)?;
-        self.native_phase("dependency_directory_sync")?;
-        super::sync_parent_dir_durable(destination)
+        #[cfg(unix)]
+        let stamp = addressed.then(|| file.metadata().ok()).flatten();
+        #[cfg(not(unix))]
+        let stamp = None;
+        barriers.files.push((destination.to_path_buf(), stamp));
+        Ok(())
     }
 
     fn s3_authority_rename(&self, native: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -3878,24 +4238,79 @@ impl JsonlStorageAdapter {
         std::fs::rename(temporary, native.join("authority.json"))
     }
 
-    fn s3_read_reference(
+    /// The dependencies the visible authority names, re-established as described on
+    /// [`Self::reopen_native_durable`]. Returns how many files were flagged.
+    fn s3_reestablish(&self, info: &Info, budget: std::time::Duration) -> io::Result<usize> {
+        self.s3_reestablish_until(info, std::time::Instant::now() + budget)
+    }
+
+    /// Same, stopping at `deadline`: every blob read, file read, file barrier, directory barrier
+    /// and flag is preceded by a deadline check, and past it nothing is flagged (flags are set
+    /// only after the last directory barrier), so a spent budget returns 0.
+    fn s3_reestablish_until(&self, info: &Info, deadline: std::time::Instant) -> io::Result<usize> {
+        let expired = || std::time::Instant::now() >= deadline;
+        if expired() {
+            return Ok(0);
+        }
+        let native = self.session_dir(info).join("native_history");
+        if !native.join("authority.json").exists() {
+            return Ok(0);
+        }
+        let chat = self.chat_file(info);
+        let _locks = NativeDiskLocks::acquire(
+            &native,
+            &chat,
+            "reopen",
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(1000)),
+        )?;
+        let authority = crate::session::workflow::store::read_bounded_nofollow(
+            &native.join("authority.json"),
+            xai_grok_sampling_types::native_search_history::NATIVE_CONTROL_BYTES,
+        )?;
+        let named = std::cell::RefCell::new(Vec::new());
+        let spent = std::cell::Cell::new(false);
+        let walked = Self::s3_generation_sync_with(&authority, &|reference| {
+            if expired() {
+                spent.set(true);
+                return Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence);
+            }
+            self.native_phase("reopen_blob_read").map_err(|_| {
+                xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Persistence
+            })?;
+            let bytes = Self::s3_read_reference(&native, reference)?;
+            named
+                .borrow_mut()
+                .push((Self::s3_reference_path(&native, reference)?, bytes.clone()));
+            Ok(bytes)
+        });
+        if spent.get() {
+            return Ok(0);
+        }
+        walked.map_err(|reason| io::Error::new(io::ErrorKind::InvalidData, format!("{reason:?}")))?;
+        let mut barriers = NativeParentBarriers { deadline: Some(deadline), ..Default::default() };
+        let mut seen = std::collections::HashSet::new();
+        for (path, bytes) in named.into_inner() {
+            if seen.insert(path.clone()) && path.exists() {
+                match self.s3_write_file_deferred(&path, &bytes, "reopen", true, &mut barriers) {
+                    Err(error) if native_reopen_expired(&error) => return Ok(0),
+                    result => result?,
+                }
+            }
+        }
+        let flagged = barriers.files.len();
+        match self.s3_sync_parents(barriers) {
+            Err(error) if native_reopen_expired(&error) => Ok(0),
+            result => result.map(|()| flagged),
+        }
+    }
+
+    fn s3_reference_path(
         native: &Path,
         reference: &xai_grok_sampling_types::conversation::native_search_history::NativeBlobRef,
-    ) -> Result<
-        Vec<u8>,
-        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-    > {
-        use xai_chat_state::persistence::native::digest;
+    ) -> Result<PathBuf, xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>
+    {
         use xai_grok_sampling_types::conversation::native_search_history::*;
-        if reference.digest.len() != 64
-            || !reference
-                .digest
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        {
-            return Err(NativeUnavailable::InvalidReference);
-        }
-        let path = match reference.kind.as_str() {
+        Ok(match reference.kind.as_str() {
             "ordinary_history_jsonl" => native
                 .join("history")
                 .join(format!("{}.jsonl", reference.digest)),
@@ -3915,7 +4330,27 @@ impl JsonlStorageAdapter {
                 .join("blobs")
                 .join(format!("{}.json", reference.digest)),
             _ => return Err(NativeUnavailable::InvalidReference),
-        };
+        })
+    }
+
+    fn s3_read_reference(
+        native: &Path,
+        reference: &xai_grok_sampling_types::conversation::native_search_history::NativeBlobRef,
+    ) -> Result<
+        Vec<u8>,
+        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+    > {
+        use xai_chat_state::persistence::native::digest;
+        use xai_grok_sampling_types::conversation::native_search_history::*;
+        if reference.digest.len() != 64
+            || !reference
+                .digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(NativeUnavailable::InvalidReference);
+        }
+        let path = Self::s3_reference_path(native, reference)?;
         let bytes =
             match crate::session::workflow::store::read_bounded_nofollow(&path, reference.byte_len)
             {
@@ -3943,6 +4378,27 @@ impl JsonlStorageAdapter {
         ),
         xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
     > {
+        Self::s3_generation_sync_with(authority_bytes, &|reference| {
+            Self::s3_read_reference(native, reference)
+        })
+    }
+
+    /// `s3_generation_sync` that reads every reference through `read`.
+    fn s3_generation_sync_with(
+        authority_bytes: &[u8],
+        read: &dyn Fn(
+            &xai_grok_sampling_types::conversation::native_search_history::NativeBlobRef,
+        ) -> Result<
+            Vec<u8>,
+            xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+        >,
+    ) -> Result<
+        (
+            xai_grok_sampling_types::conversation::native_search_history::NativeGenerationAuthority,
+            xai_chat_state::persistence::native::NativeCheckpoint,
+        ),
+        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+    > {
         use xai_chat_state::persistence::native::{NativeCheckpoint, NativeCompoundProofInput, digest};
         use xai_grok_sampling_types::conversation::native_search_history::*;
         let commit: NativeCompoundCommit = serde_json::from_slice(authority_bytes)
@@ -3953,20 +4409,18 @@ impl JsonlStorageAdapter {
             byte_len: authority_bytes.len() as u64,
             digest: digest(authority_bytes),
         };
-        if Self::s3_read_reference(native, &reference)? != authority_bytes {
+        if read(&reference)? != authority_bytes {
             return Err(NativeUnavailable::InvalidReference);
         }
-        let checkpoint_bytes = Self::s3_read_reference(native, &commit.checkpoint)?;
+        let checkpoint_bytes = read(&commit.checkpoint)?;
         let mut checkpoint = if commit.operation == NativeCompoundOperation::Projection {
-            let metadata = Self::s3_read_reference(
-                native,
+            let metadata = read(
                 commit
                     .projection
                     .as_ref()
                     .ok_or(NativeUnavailable::InvalidReference)?,
             )?;
-            let image = Self::s3_read_reference(
-                native,
+            let image = read(
                 &commit
                     .after_image
                     .as_ref()
@@ -3981,11 +4435,10 @@ impl JsonlStorageAdapter {
                     metadata_bytes: metadata.into(),
                     image_bytes: image.into(),
                 },
-                |reference| Self::s3_read_reference(native, reference),
+                |reference| read(reference),
             )?
         } else if commit.operation == NativeCompoundOperation::Rewrite {
-            let image = Self::s3_read_reference(
-                native,
+            let image = read(
                 &commit
                     .after_image
                     .as_ref()
@@ -3996,12 +4449,10 @@ impl JsonlStorageAdapter {
                 checkpoint_bytes,
                 authority_bytes,
                 &image,
-                |reference| Self::s3_read_reference(native, reference),
+                |reference| read(reference),
             )?
         } else {
-            NativeCheckpoint::decode(checkpoint_bytes, |reference| {
-                Self::s3_read_reference(native, reference)
-            })?
+            NativeCheckpoint::decode(checkpoint_bytes, |reference| read(reference))?
         };
         if checkpoint.record.lineage.id != commit.lineage
             || checkpoint.record.generation != commit.high_water
@@ -4106,6 +4557,8 @@ impl JsonlStorageAdapter {
                     .map_err(native_io_error)?;
             } else if mirror_digest != base_digest || mirror.len() as u64 != base_len {
                 tracing::warn!(
+                    source = "storage",
+                    kind = "divergent_mirror",
                     classification = "operator_repair_required",
                     "selected native history has a divergent ordinary mirror"
                 );
@@ -4113,6 +4566,8 @@ impl JsonlStorageAdapter {
             }
         } else if mirror_digest != base_digest || mirror.len() as u64 != base_len {
             tracing::warn!(
+                source = "storage",
+                kind = "divergent_mirror",
                 classification = "operator_repair_required",
                 "native checkpoint requires its exact ordinary mirror"
             );
@@ -4277,6 +4732,7 @@ impl JsonlStorageAdapter {
                             continue;
                         }
                     }
+                    native_durable::forget(&entry.path());
                     std::fs::remove_file(entry.path())
                         .map_err(|_| NativeUnavailable::Persistence)?;
                     removed = true;
