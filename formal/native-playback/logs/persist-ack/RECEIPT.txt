@@ -1,0 +1,9 @@
+host: Darwin arm64 Apple M4 Max
+java: openjdk version "25.0.1" 2025-10-21
+tla2tools sha256: fdffef247f563ef6edbfd44958d2a82db79e7564e07cb673262d896353fa6713
+tlc: TLC2 2026.11.19 rev bc1b506
+model sha: 76321707 (formal/k5s6-verify)
+prod sha: 6927f506 (feat/native-playback tip at run)
+cmd: JAVA=/opt/homebrew/opt/openjdk/bin/java TLA2TOOLS=~/Projects/harness-lab/tools/tla2tools.jar ./run-persist-ack.sh  (sequential, -workers 4; per cfg: cd spec && java -Xmx4g -XX:+UseParallelGC -XX:ParallelGCThreads=2 -XX:CICompilerCount=2 -cp tla2tools.jar tlc2.TLC -deadlock -workers 4 -noGenerateSpecTE -metadir /tmp/tlc-pa-<name> -config ../cfg/<name>.cfg <Module>.tla)
+logs with 'Finished in': 71 of 71
+run ended: 2026-12-07 20:27 EST

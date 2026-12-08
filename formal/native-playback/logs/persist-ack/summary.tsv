@@ -1,0 +1,72 @@
+name	module	exit	result	generated	distinct	depth	finished
+PA_off_u1a_admitted_lateack__MB_C1	PersistAck	0	No error has been found	713	436	15	1
+PA_off_u1a_big__MB_C1	PersistAck	0	No error has been found	20346	10490	23	1
+PA_off_u1a_admitted_native__MB_C2	PersistAck	12	Invariant MB_C2 is violated	695	448	11	1
+PA_off_u1a_big__MB_C2	PersistAck	12	Invariant MB_C2 is violated	2089	1230	10	1
+PA_off_u1a_unadmitted_skew__MB_R22	PersistAck	12	Invariant MB_R22 is violated	63	50	6	1
+PA_off_u2a_admitted_lateack__MB_C1	PersistAck	0	No error has been found	743	446	15	1
+PA_off_u2a_big__MB_C1	PersistAck	0	No error has been found	23564	11820	25	1
+PA_off_u2a_admitted_native__MB_C2	PersistAck	0	No error has been found	887	532	15	1
+PA_off_u2a_big__MB_C2	PersistAck	0	No error has been found	23564	11820	25	1
+PA_off_u2a_unadmitted_skew__MB_R22	PersistAck	12	Invariant MB_R22 is violated	67	54	7	1
+PA_off_u3a_admitted_lateack__MB_C1	PersistAck	0	No error has been found	743	446	15	1
+PA_off_u3a_big__MB_C1	PersistAck	0	No error has been found	23564	11820	25	1
+PA_off_u3a_admitted_native__MB_C2	PersistAck	0	No error has been found	887	532	15	1
+PA_off_u3a_big__MB_C2	PersistAck	0	No error has been found	23564	11820	25	1
+PA_off_u3a_unadmitted_skew__MB_R22	PersistAck	0	No error has been found	186	144	13	1
+PA_prod_u2a_load__SAFE	PersistAck	0	No error has been found	10159	4848	21	1
+PA_prod_u2a_load_skew__MB_R22	PersistAck	12	Invariant MB_R22 is violated	152	100	5	1
+PA_prod_u2a_load_nocrash__MB_C1	PersistAck	12	Invariant MB_C1 is violated	509	314	7	1
+PA_prod_u2a_load__W_NoIndet	PersistAck	12	Invariant W_NoIndet is violated	123	74	4	1
+PA_prod_u2a_load__W_LandedLate	PersistAck	12	Invariant W_LandedLate is violated	242	150	5	1
+PA_prod_u2a_load__W_NeverLanded	PersistAck	12	Invariant W_NeverLanded is violated	246	154	5	1
+PA_prod_u2a_load__W_Reconciled	PersistAck	12	Invariant W_Reconciled is violated	369	243	6	1
+PA_mretry_u2a_load__NoIndetRetry	PersistAck	12	Invariant NoIndetRetry is violated	123	74	4	1
+PA_mearly_u2a_load__NoLostAck	PersistAck	12	Invariant NoLostAck is violated	254	162	5	1
+PA_prod_u2a_repro__W_Repro12	PersistAck	12	Invariant W_Repro12 is violated	36	28	9	1
+PA_prod_u2a_repro__Repro12	PersistAck	0	No error has been found	42	30	8	1
+PA_prod_u2a_repro__AllDone	PersistAck	13	Temporal property AllDone was violated	42	30	8	1
+PA_fix_u2a_repro__AllDone	PersistAck	0	No error has been found	32	26	10	1
+PA_fix_u2a_load__SAFE	PersistAck	0	No error has been found	17632	8596	25	1
+PA_prod_u3a_load__SAFE	PersistAck	0	No error has been found	10159	4848	21	1
+PA_prod_u3a_load_skew__MB_R22	PersistAck	0	No error has been found	7901	4168	21	1
+PA_prod_u3a_load_nocrash__MB_C1	PersistAck	12	Invariant MB_C1 is violated	495	306	7	1
+PA_prod_u3a_load__W_NoIndet	PersistAck	12	Invariant W_NoIndet is violated	123	74	4	1
+PA_prod_u3a_load__W_LandedLate	PersistAck	12	Invariant W_LandedLate is violated	242	150	5	1
+PA_prod_u3a_load__W_NeverLanded	PersistAck	12	Invariant W_NeverLanded is violated	246	154	5	1
+PA_prod_u3a_load__W_Reconciled	PersistAck	12	Invariant W_Reconciled is violated	380	248	6	1
+PA_mretry_u3a_load__NoIndetRetry	PersistAck	12	Invariant NoIndetRetry is violated	123	74	4	1
+PA_mearly_u3a_load__NoLostAck	PersistAck	12	Invariant NoLostAck is violated	225	141	5	1
+PA_prod_u3a_repro__W_Repro12	PersistAck	12	Invariant W_Repro12 is violated	33	26	9	1
+PA_prod_u3a_repro__Repro12	PersistAck	0	No error has been found	42	30	8	1
+PA_prod_u3a_repro__AllDone	PersistAck	13	Temporal property AllDone was violated	42	30	8	1
+PA_fix_u3a_repro__AllDone	PersistAck	0	No error has been found	32	26	10	1
+PA_fix_u3a_load__SAFE	PersistAck	0	No error has been found	17632	8596	25	1
+BD_resync__SAFE	BlobDurable	0	No error has been found	160765	61701	39	1
+BD_resync__W_NoSkip	BlobDurable	0	No error has been found	160765	61701	39	1
+BD_resync__W_NoCrashAfterAck	BlobDurable	12	Invariant W_NoCrashAfterAck is violated	1835	520	6	1
+BD_safe__SAFE	BlobDurable	0	No error has been found	250962	127222	31	1
+BD_safe__W_NoSkip	BlobDurable	12	Invariant W_NoSkip is violated	2945	864	7	1
+BD_safe__W_NoCrashAfterAck	BlobDurable	12	Invariant W_NoCrashAfterAck is violated	1554	429	6	1
+BD_safe_c2__SAFE	BlobDurable	0	No error has been found	3611917	1226754	43	1
+BD_mearly__AckedDurable	BlobDurable	12	Invariant AckedDurable is violated	2024	578	6	1
+BD_mcache__AckedDurable	BlobDurable	12	Invariant AckedDurable is violated	3801	1092	7	1
+BD_mhash__AckedDurable	BlobDurable	12	Invariant AckedDurable is violated	686	201	5	1
+BD_mearly_notrigger__AckedDurable	BlobDurable	0	No error has been found	73273	40008	27	1
+BD_mcache_notrigger__AckedDurable	BlobDurable	0	No error has been found	18502	10972	24	1
+BD_mhash_notrigger__AckedDurable	BlobDurable	0	No error has been found	31286	14952	26	1
+SHR_u1a_admitted_lateack__MB_C1	StaleHistoryRetry	0	No error has been found	713	436	15	1
+SHR_u1a_big__MB_C1	StaleHistoryRetry	0	No error has been found	20346	10490	23	1
+SHR_u1a_admitted_native__MB_C2	StaleHistoryRetry	12	Invariant MB_C2 is violated	750	473	12	1
+SHR_u1a_big__MB_C2	StaleHistoryRetry	12	Invariant MB_C2 is violated	2109	1241	10	1
+SHR_u1a_unadmitted_skew__MB_R22	StaleHistoryRetry	12	Invariant MB_R22 is violated	64	51	7	1
+SHR_u2a_admitted_lateack__MB_C1	StaleHistoryRetry	0	No error has been found	743	446	15	1
+SHR_u2a_big__MB_C1	StaleHistoryRetry	0	No error has been found	23564	11820	25	1
+SHR_u2a_admitted_native__MB_C2	StaleHistoryRetry	0	No error has been found	887	532	15	1
+SHR_u2a_big__MB_C2	StaleHistoryRetry	0	No error has been found	23564	11820	25	1
+SHR_u2a_unadmitted_skew__MB_R22	StaleHistoryRetry	12	Invariant MB_R22 is violated	70	56	7	1
+SHR_u3a_admitted_lateack__MB_C1	StaleHistoryRetry	0	No error has been found	743	446	15	1
+SHR_u3a_big__MB_C1	StaleHistoryRetry	0	No error has been found	23564	11820	25	1
+SHR_u3a_admitted_native__MB_C2	StaleHistoryRetry	0	No error has been found	887	532	15	1
+SHR_u3a_big__MB_C2	StaleHistoryRetry	0	No error has been found	23564	11820	25	1
+SHR_u3a_unadmitted_skew__MB_R22	StaleHistoryRetry	0	No error has been found	186	144	13	1
