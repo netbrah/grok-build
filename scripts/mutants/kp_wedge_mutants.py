@@ -154,6 +154,11 @@ MUTANTS = [
          old="guard_non_native_history_target(&self.chat_file(info)).map(drop)",
          new="Ok(())",
          pkg="xai-grok-shell", tests=["extensions::repair::tests::disk_repair_refuses"]),
+    dict(id="M26", rule="the anchored route needs a checkpoint that still matches memory's history (the 11 stale-checkpoint compaction legs)",
+         file=f"{CS}/actor/mutations.rs",
+         old="&& checkpoint.matches_history(&self.state.conversation).is_ok())",
+         new="&& true)",
+         pkg="xai-grok-shell", tests=["native_history_policy_tests::c1_accepted_5_5_retained_allows_compaction"]),
 ]
 
 
