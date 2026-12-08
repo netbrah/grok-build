@@ -2799,3 +2799,55 @@ async fn native_wedge_newer_head_during_staging_is_refused_at_the_re_cas() {
         assert_eq!(std::fs::read(fixture.directory.path().join("chat_history.jsonl")).unwrap(), chat_before);
     }).await;
 }
+
+// ---- kp-wedge (a): materialized.json joins the native control file existence set ----
+// (harness-lead / formal, lab@e86dbd3: a stale marker plus a restored byte-identical authority.json
+// would skip the chat check, so a marker left behind by a partial retire must not read as "no
+// native authority". The four checks: native_generation_sync, the plain rewrite guard,
+// guarded_legacy_replace and guard_non_native_history_target.)
+
+/// A session directory whose native_history holds only `materialized.json`, as a partial retire
+/// leaves it: the chat file, the adapter, the info and the native directory.
+async fn native_marker_only() -> (tempfile::TempDir, JsonlStorageAdapter, Info, std::path::PathBuf, Vec<u8>) {
+    let dir = tempfile::tempdir().unwrap();
+    let info = info();
+    let adapter = JsonlStorageAdapter::with_explicit_session_dir(dir.path().to_path_buf());
+    adapter.init_session(&info, default_model_id()).await.unwrap();
+    adapter
+        .replace_chat_history(&info, &[ConversationItem::user("marker only original")])
+        .await
+        .unwrap();
+    let native = adapter.session_dir(&info).join("native_history");
+    std::fs::create_dir_all(&native).unwrap();
+    std::fs::write(native.join("materialized.json"), b"{\"format_version\":1}").unwrap();
+    let chat = std::fs::read(adapter.chat_file(&info)).unwrap();
+    (dir, adapter, info, native, chat)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_marker_alone_is_not_a_session_without_native_authority() {
+    let (_dir, _adapter, _info, native, _chat) = native_marker_only().await;
+    let result = JsonlStorageAdapter::native_generation_sync(&native);
+    assert!(result.is_err(), "a lone materialized.json read as no native authority: {:?}", result.map(|r| r.is_some()));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_marker_alone_refuses_the_non_native_history_guard() {
+    let (_dir, adapter, info, _native, _chat) = native_marker_only().await;
+    let guard = guard_non_native_history_target(&adapter.chat_file(&info));
+    assert!(guard.is_err(), "a lone materialized.json let a legacy copy or rebuild through");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_marker_alone_refuses_the_guarded_legacy_replace() {
+    let (_dir, adapter, info, _native, chat) = native_marker_only().await;
+    adapter
+        .guarded_legacy_replace(&info, &[ConversationItem::user("marker only replacement")])
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read(adapter.chat_file(&info)).unwrap(),
+        chat,
+        "a lone materialized.json let the legacy replace overwrite the chat file"
+    );
+}

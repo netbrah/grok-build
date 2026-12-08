@@ -1648,3 +1648,23 @@ fn n15w_legacy_head_compaction_commits_an_anchored_rewrite_and_registers() {
         n15_assert_no_defect();
     });
 }
+
+/// kp-wedge (a): a partial retire that leaves only materialized.json behind is not a session with
+/// no native authority; the plain replace refuses it (the marker is in the existence set).
+#[test]
+fn n15w_marker_only_partial_retire_refuses_the_plain_replace() {
+    n15_local(async {
+        let (fixture, on_disk, compacted) = n15_h1_landed_compound().await;
+        let native = n15_native_history_dir(fixture.directory.path());
+        if !native.join("materialized.json").exists() {
+            std::fs::write(native.join("materialized.json"), b"{\"format_version\":1}").unwrap();
+        }
+        for name in ["authority.json", "authority.required", "current.json", "backup.json"] {
+            let _ = std::fs::remove_file(native.join(name));
+        }
+        assert!(native.join("materialized.json").exists(), "setup: only the marker is left");
+        let result = n15_plain_rewrite(&fixture, &on_disk, &compacted).await;
+        assert!(result.is_err(), "a lone materialized.json was trusted as plain: {result:?}");
+        assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&on_disk), "the chat file was rewritten");
+    });
+}
