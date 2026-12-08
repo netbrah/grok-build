@@ -1166,3 +1166,23 @@ fn n15_split_failed_rewrite_write_leaves_memory_on_the_disk_authority() {
     });
 }
 
+
+/// Deferral gap (formal HANDOFF-formal-n15-split-impl.md@ece3eff): a landed projection stays
+/// pending and no Selected registration follows (a non-Selected turn). The compaction must not
+/// defer for as long as the session lives: it reconciles the stale pending record first, then
+/// commits, so memory and the chat file take the compaction and nothing stays pending.
+#[test]
+fn n15_split_stale_pending_compaction_reconciles_without_a_selected_registration() {
+    n15_local(async {
+        let (fixture, _) = n15_refused_fixture().await;
+        n15_land_late(&fixture).await;
+        let prompt = ConversationItem::user(N15_PROMPT);
+        n15_append(&fixture, vec![prompt.clone()]).await;
+        let compacted = vec![ConversationItem::user("n15 compacted summary"), prompt];
+        n15_compact(&fixture, compacted.clone()).await;
+        assert!(!n15_pending(&fixture).await, "the stale projection is still pending");
+        assert_eq!(n15_jsonl(&n15_memory(&fixture).await), n15_jsonl(&compacted), "memory did not compact");
+        assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&compacted), "the chat file did not compact");
+        n15_assert_no_defect();
+    });
+}
