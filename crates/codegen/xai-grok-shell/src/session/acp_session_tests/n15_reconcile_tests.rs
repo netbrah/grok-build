@@ -1194,7 +1194,8 @@ const KP_BUD_PROMPT: &str = "kp-bud prompt over the window";
 const KP_BUD_FILLER: &str = "kp-bud filler ";
 
 /// The n15 refused fixture with a system message first (compaction needs one), landed late,
-/// plus an assistant filler that only a compaction removes.
+/// plus a user filler that only a compaction removes (a user item, so the token estimate
+/// counts it).
 async fn kp_bud_fixture() -> NativeProjectionDiskFixture {
     let fixture = native_projection_disk_fixture_with_prefix(vec![ConversationItem::system(
         "kp-bud system",
@@ -1206,9 +1207,17 @@ async fn kp_bud_fixture() -> NativeProjectionDiskFixture {
         .session
         .actor
         .chat_state_handle
-        .push_assistant_response(ConversationItem::assistant(KP_BUD_FILLER.repeat(2000)));
+        .push_user_message_and_ack(ConversationItem::user(KP_BUD_FILLER.repeat(600)))
+        .await;
     fixture.fifo_flush().await;
     fixture
+}
+
+/// A summary long enough not to count as degenerate (500 characters at least).
+fn kp_bud_summary() -> ScriptedResponse {
+    super::length_salvage_tests::messages_stop_sse(
+        &"kp-bud compacted summary: the session looked a row up in the catalog. ".repeat(10),
+    )
 }
 
 /// Set the context window one token under the current estimate. Returns the window.
@@ -1236,7 +1245,7 @@ struct KpBudTurn {
 }
 
 impl KpBudTurn {
-    /// Requests that sample the turn (their last message is the prompt); the rest summarize.
+    /// Requests that sample the turn; the rest carry the summarizer's instruction.
     fn samples(&self) -> Vec<&Value> {
         self.requests.iter().filter(|body| kp_bud_is_sample(body)).collect()
     }
@@ -1254,17 +1263,17 @@ impl KpBudTurn {
 }
 
 fn kp_bud_is_sample(body: &Value) -> bool {
-    body["messages"]
-        .as_array()
-        .and_then(|messages| messages.last())
-        .is_some_and(|last| last.to_string().contains(KP_BUD_PROMPT))
+    !body
+        .to_string()
+        .contains("produce a faithful, concise summary of the conversation")
 }
 
 /// Push the prompt, put the window under the estimate, and run one turn; replies are queued
 /// for a summary and the sample.
 async fn kp_bud_turn(fixture: &NativeProjectionDiskFixture) -> KpBudTurn {
     let actor = &fixture.session.actor;
-    for reply in ["kp-bud compacted summary", "kp-bud turn finished", "kp-bud spare"] {
+    fixture.server.enqueue_response("/v1/messages", kp_bud_summary());
+    for reply in ["kp-bud turn finished", "kp-bud spare"] {
         fixture.server.enqueue_response(
             "/v1/messages",
             super::length_salvage_tests::messages_stop_sse(reply),
@@ -1323,6 +1332,7 @@ fn kp_bud_pending_projection_deferred_compaction_does_not_sample_over_the_window
         let turn = kp_bud_turn(&fixture).await;
         assert_eq!(turn.over_window_samples(), 0, "the turn sampled the history over the window");
         assert!(turn.summaries() > 0, "setup: the turn compacted");
+        assert_eq!(turn.samples().len(), 1, "the turn did not sample once");
         assert!(
             turn.outcome.is_ok(),
             "the turn was refused although the compaction could land: {:?}",
@@ -1344,10 +1354,7 @@ fn kp_bud_unacknowledged_compaction_is_reported_failed() {
             .session
             .fail_native_rewrites
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        fixture.server.enqueue_response(
-            "/v1/messages",
-            super::length_salvage_tests::messages_stop_sse("kp-bud compacted summary"),
-        );
+        fixture.server.enqueue_response("/v1/messages", kp_bud_summary());
         let seen = fixture.server.request_bodies().len();
         let result = actor
             .run_compact_only(
