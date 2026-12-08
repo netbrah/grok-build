@@ -285,7 +285,9 @@ impl ChatStateActor {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let actor_nonce = ACTOR_NONCE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-        let actor = ChatStateActor {
+        let mut persistence = persistence;
+        let loaded_pin = persistence.take_loaded_history_pin();
+        let mut actor = ChatStateActor {
             state: ChatState::new(initial_conversation, sampling_config),
             pruning_config,
             persistence,
@@ -296,6 +298,12 @@ impl ChatStateActor {
             actor_nonce,
         };
 
+        // kp-wedge item 1 (c_raw): keep the pin only if memory is exactly what the load read
+        // (ChatState::new may repair items in place).
+        actor.state.native.loaded_pin = loaded_pin.filter(|pin| {
+            pin.items == actor.state.conversation.len()
+                && pin.before(&actor.state.conversation).is_some()
+        });
         let registration_key = actor.state.native.issuer.registration_key();
         tokio::spawn(actor.run());
 
@@ -830,6 +838,7 @@ impl ChatStateActor {
                 }
             }
             ChatStateCommand::RewriteHistoryAcked { reply } => {
+                self.state.native.loaded_pin = None; // kp-wedge item 1: a whole-file write
                 let ack_rx = self
                     .persistence
                     .replace_history_for_strip_and_ack(&self.state.conversation);
@@ -1367,6 +1376,7 @@ impl ChatStateActor {
         if !intact || self.state.conversation.len() != count {
             return self.reconcile_moved_native_projection(pending, count, intact).await;
         }
+        self.state.native.loaded_pin = None; // kp-wedge item 1: a whole-file write
         let acknowledgement = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             self.persistence
@@ -1679,6 +1689,7 @@ impl ChatStateActor {
                 preparation: preparation.clone(),
                 stage: stage.clone(),
             });
+        self.state.native.loaded_pin = None; // kp-wedge item 1: a whole-file write
         let first = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             self.persistence
