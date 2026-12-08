@@ -2001,7 +2001,7 @@ impl StorageAdapter for JsonlStorageAdapter {
             }
         })
         .await
-        .map_err(|_| NativeUnavailable::Indeterminate)?
+        .map_err(native_storage_join("read_native_history"))?
     }
 
     async fn persist_native_projection_and_ack(
@@ -2280,19 +2280,20 @@ impl StorageAdapter for JsonlStorageAdapter {
                 .map_err(native_io_error)?;
             adapter
                 .s3_authority_rename(&native, &write.authority_bytes)
-                .map_err(|_| NativeUnavailable::Indeterminate)?;
+                .map_err(native_storage_io("projection_authority_rename"))?;
             adapter
                 .native_phase("head_parent_sync")
-                .map_err(|_| NativeUnavailable::Indeterminate)?;
-            super::sync_dir_durable(&native).map_err(|_| NativeUnavailable::Indeterminate)?;
+                .map_err(native_storage_io("projection_head_parent_sync"))?;
+            super::sync_dir_durable(&native)
+                .map_err(native_storage_io("projection_native_dir_sync"))?;
             adapter.s3_recover_selected(&native, &chat)?;
             adapter
                 .native_phase("acknowledgement")
-                .map_err(|_| NativeUnavailable::Indeterminate)?;
+                .map_err(native_storage_io("projection_acknowledgement_phase"))?;
             NativeCompoundAck::from_commit(&write.commit, &write.authority_bytes)
         })
         .await
-        .map_err(|_| NativeUnavailable::Indeterminate)?
+        .map_err(native_storage_join("persist_native_projection"))?
     }
 
     async fn retire_native_projection_recovery(
@@ -2319,7 +2320,7 @@ impl StorageAdapter for JsonlStorageAdapter {
             adapter.s3_cleanup(&native, Some(&pending))
         })
         .await
-        .map_err(|_| NativeUnavailable::Indeterminate)?
+        .map_err(native_storage_join("retire_native_projection_recovery"))?
     }
 
     async fn persist_native_checkpoint_and_ack(
@@ -2531,8 +2532,9 @@ impl StorageAdapter for JsonlStorageAdapter {
             adapter.s3_sync_parents(barriers).map_err(native_io_error)?;
             adapter
                 .s3_authority_rename(&native, &bytes)
-                .map_err(|_| NativeUnavailable::Indeterminate)?;
-            super::sync_dir_durable(&native).map_err(|_| NativeUnavailable::Indeterminate)?;
+                .map_err(native_storage_io("checkpoint_authority_rename"))?;
+            super::sync_dir_durable(&native)
+                .map_err(native_storage_io("checkpoint_native_dir_sync"))?;
             adapter.s3_recover_selected(&native, &chat)?;
             Ok(NativeAppendAck::Applied {
                 generation: commit.high_water,
@@ -2540,7 +2542,7 @@ impl StorageAdapter for JsonlStorageAdapter {
             })
         })
         .await
-        .map_err(|_| NativeUnavailable::Indeterminate)?
+        .map_err(native_storage_join("persist_native_checkpoint"))?
     }
 
     async fn persist_native_generation_and_ack(
@@ -2596,10 +2598,10 @@ impl StorageAdapter for JsonlStorageAdapter {
                     && authority.checkpoint.digest == candidate_digest
                 {
                     let file = std::fs::File::open(&authority_path)
-                        .map_err(|_| NativeUnavailable::Indeterminate)?;
+                        .map_err(native_storage_io("generation_authority_reopen"))?;
                     super::sync_file_durable(&file)
                         .and_then(|()| super::sync_dir_durable(&directory))
-                        .map_err(|_| NativeUnavailable::Indeterminate)?;
+                        .map_err(native_storage_io("generation_authority_resync"))?;
                     Self::reserve_native_disk(
                         &directory,
                         checkpoint,
@@ -2607,7 +2609,7 @@ impl StorageAdapter for JsonlStorageAdapter {
                     )?;
                     Self::ensure_native_authority_marker(&directory)?;
                     super::write_bytes_atomic(&directory.join("current.json"), &checkpoint.bytes)
-                        .map_err(|_| NativeUnavailable::Indeterminate)?;
+                        .map_err(native_storage_io("generation_current_mirror_rewrite"))?;
                     return Ok(NativeAppendAck::Applied {
                         generation: authority.high_water,
                         digest: candidate_digest,
@@ -2726,17 +2728,17 @@ impl StorageAdapter for JsonlStorageAdapter {
             validate_history()?;
             // Only the authority publishes a generation; current and backup are recoverable mirrors.
             write_durable(&authority_path, &authority_bytes)
-                .map_err(|_| NativeUnavailable::Indeterminate)?;
+                .map_err(native_storage_io("generation_authority_write"))?;
             Self::ensure_native_authority_marker(&directory)?;
             write_durable(&directory.join("current.json"), &checkpoint.bytes)
-                .map_err(|_| NativeUnavailable::Indeterminate)?;
+                .map_err(native_storage_io("generation_current_write"))?;
             Ok(NativeAppendAck::Applied {
                 generation: checkpoint.record.generation,
                 digest: candidate_digest,
             })
         })
         .await
-        .map_err(|_| NativeUnavailable::Indeterminate)?
+        .map_err(native_storage_join("persist_native_generation"))?
     }
     async fn guarded_legacy_replace(
         &self,
@@ -3153,15 +3155,15 @@ impl JsonlStorageAdapter {
                 }
                 let file = options
                     .open(&marker)
-                    .map_err(|_| NativeUnavailable::Indeterminate)?;
+                    .map_err(native_storage_io("authority_marker_open"))?;
                 super::sync_file_durable(&file)
                     .and_then(|()| super::sync_parent_dir_durable(&marker))
-                    .map_err(|_| NativeUnavailable::Indeterminate)
+                    .map_err(native_storage_io("authority_marker_resync"))
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 // Written only after authority publication; interrupted first writes stay ordinary-loadable.
                 super::write_bytes_atomic(&marker, b"1")
-                    .map_err(|_| NativeUnavailable::Indeterminate)
+                    .map_err(native_storage_io("authority_marker_write"))
             }
             _ => Err(NativeUnavailable::InvalidReference),
         }
@@ -3709,9 +3711,53 @@ fn native_io_error(
 ) -> xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable {
     use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
     if error.kind() == io::ErrorKind::TimedOut {
+        tracing::warn!(
+            source = "storage",
+            kind = "io_timed_out",
+            "native storage operation timed out; native history fails closed as Indeterminate"
+        );
         NativeUnavailable::Indeterminate
     } else {
         NativeUnavailable::Persistence
+    }
+}
+
+/// Maps a failed storage I/O step to `Indeterminate` (the outcome on disk is unknown) and says
+/// why. `source="storage"` marks warnings that come from the store, as opposed to the chat
+/// state actor's `site=` waits.
+fn native_storage_io(
+    op: &'static str,
+) -> impl FnOnce(
+    io::Error,
+) -> xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable {
+    move |error| {
+        tracing::warn!(
+            source = "storage",
+            kind = "io_error",
+            op,
+            io_kind = ?error.kind(),
+            "native storage operation failed; native history fails closed as Indeterminate"
+        );
+        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Indeterminate
+    }
+}
+
+/// Maps a storage task that panicked or was cancelled to `Indeterminate`, with a warning.
+fn native_storage_join(
+    op: &'static str,
+) -> impl FnOnce(
+    tokio::task::JoinError,
+) -> xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable {
+    move |error| {
+        tracing::warn!(
+            source = "storage",
+            kind = "join_error",
+            op,
+            panicked = error.is_panic(),
+            cancelled = error.is_cancelled(),
+            "native storage task did not finish; native history fails closed as Indeterminate"
+        );
+        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::Indeterminate
     }
 }
 
@@ -4219,6 +4265,8 @@ impl JsonlStorageAdapter {
                     .map_err(native_io_error)?;
             } else if mirror_digest != base_digest || mirror.len() as u64 != base_len {
                 tracing::warn!(
+                    source = "storage",
+                    kind = "divergent_mirror",
                     classification = "operator_repair_required",
                     "selected native history has a divergent ordinary mirror"
                 );
@@ -4226,6 +4274,8 @@ impl JsonlStorageAdapter {
             }
         } else if mirror_digest != base_digest || mirror.len() as u64 != base_len {
             tracing::warn!(
+                source = "storage",
+                kind = "divergent_mirror",
                 classification = "operator_repair_required",
                 "native checkpoint requires its exact ordinary mirror"
             );
