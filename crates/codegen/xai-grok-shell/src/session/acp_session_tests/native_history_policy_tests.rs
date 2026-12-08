@@ -9775,6 +9775,17 @@ pub(crate) async fn native_projection_disk_fixture_with(
     prefix: Vec<ConversationItem>,
     tail: Vec<ConversationItem>,
 ) -> NativeProjectionDiskFixture {
+    native_projection_disk_fixture_with_owner_model(prefix, tail, "u5a").await
+}
+
+/// `native_projection_disk_fixture_with`, with the owning turn's replay domain on `owner_model`.
+/// A model other than the source turn's `u5a` makes the owning projection demote the source
+/// turn's native items, so the after image differs from `before`.
+pub(crate) async fn native_projection_disk_fixture_with_owner_model(
+    prefix: Vec<ConversationItem>,
+    tail: Vec<ConversationItem>,
+    owner_model: &str,
+) -> NativeProjectionDiskFixture {
     use xai_grok_sampling_types::conversation::native_search_history::*;
     let server = MockInferenceServer::start().await.unwrap();
     server.enqueue_response(
@@ -9836,6 +9847,28 @@ pub(crate) async fn native_projection_disk_fixture_with(
             .unwrap()
             .is_empty()
     );
+    if owner_model != "u5a" {
+        session
+            .actor
+            .models_manager
+            .set_current_model_id(acp::ModelId::new(owner_model.to_string()));
+        session
+            .actor
+            .handle_set_session_model(crate::session::SessionModelSwitch {
+                skip_prompt_rewrite: true,
+                ..test_model_switch(xai_grok_sampler::SamplerConfig {
+                    model: owner_model.into(),
+                    base_url: server.url(),
+                    api_key: Some("u5a-loopback".into()),
+                    api_backend: xai_grok_sampler::ApiBackend::Messages,
+                    context_window: 256_000,
+                    max_retries: Some(0),
+                    ..Default::default()
+                })
+            })
+            .await
+            .unwrap();
+    }
     session
         .capture_projection
         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -9859,8 +9892,8 @@ pub(crate) async fn native_projection_disk_fixture_with(
     let domain = NativeReplayDomain {
         backend: xai_grok_sampling_types::ApiBackend::Messages,
         dialect: NativeReplayDialect::Messages,
-        model: "u5a".into(),
-        row: "u5a".into(),
+        model: owner_model.into(),
+        row: owner_model.into(),
         provider: "offline".into(),
         deployment: "loopback".into(),
         deployment_revision: "1".into(),
