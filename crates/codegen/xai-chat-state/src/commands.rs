@@ -210,8 +210,6 @@ pub enum ChatStateCommand {
     /// Replace conversation history outside compaction through the guarded settle (formal's N1):
     /// a native compound or the guarded plain replace; memory takes it on the ack.
     ReplaceConversationGuarded { items: Vec<ConversationItem> },
-    /// Memory-only install of a history the caller has already persisted (the spawn path).
-    InstallConversationUnpersisted { items: Vec<ConversationItem> },
 
     /// Replace history for compaction and reply once the rewrite settled: `true` only when
     /// memory took the compacted history (kp-bud: an acked compaction).

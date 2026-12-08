@@ -17854,27 +17854,36 @@ fn kpn9_mode_parity_plain_is_selected_at_every_site() {
 include!("accepted_evidence_tests.rs");
 include!("n15_reconcile_tests.rs");
 
-/// kp-wedge (c), the spawn path (spawn.rs, before the native bootstrap). Memory holds the loaded
-/// history and has no checkpoint; the spawn path installs the reconciled history. Returns the
-/// session, the loaded history, the reconciled one, and the chat file bytes before the install.
-async fn n15w_spawn_install() -> (U5aPrimarySession, Vec<ConversationItem>, Vec<ConversationItem>, Vec<u8>) {
+/// kp-wedge (c), formal's ruling (SpawnInstall.tla, lab@d72dc75): the spawn path's history
+/// install is `replace_conversation_guarded(R)` only. Memory holds the loaded history (no
+/// checkpoint yet) and the chat file is the loaded file. `on_disk` (None: the file as the session
+/// wrote it) replaces the chat file before the install, to model a resumed file whose bytes are
+/// not memory's encoding of it. Returns the session, the loaded history, R and the chat bytes
+/// before the install.
+async fn n15w_spawn_install(
+    on_disk: Option<Vec<u8>>,
+) -> (U5aPrimarySession, Vec<ConversationItem>, Vec<ConversationItem>, Vec<u8>) {
     let server = MockInferenceServer::start().await.unwrap();
     let session = U5aPrimarySession::new(&server).await;
     let handle = session.actor.chat_state_handle.clone();
     let loaded = handle.get_conversation().await;
     let chat_file = session.directory.path().join("chat_history.jsonl");
-    let on_disk = xai_chat_state::persistence::native::history_jsonl(&[ConversationItem::user(
-        "disk history a compound authority describes",
-    )])
-    .unwrap();
-    std::fs::write(&chat_file, &on_disk).unwrap();
+    if let Some(ref bytes) = on_disk {
+        std::fs::write(&chat_file, bytes).unwrap();
+    }
+    if on_disk.is_none() && !chat_file.exists() {
+        // A fresh session has no chat file yet; a resumed one has the loaded history in it.
+        std::fs::write(&chat_file, n15w_bytes(&loaded)).unwrap();
+    }
+    let before = std::fs::read(&chat_file).unwrap_or_default();
     let mut reconciled = loaded.clone();
     reconciled.push(ConversationItem::user("spawn reconciled prefix"));
-    super::spawn::install_spawned_conversation(&session.actor.session_info, &handle, reconciled.clone());
+    super::spawn::install_spawned_conversation(&handle, reconciled.clone());
+    let _ = handle.get_conversation().await;
     let (respond_to, flushed) = tokio::sync::oneshot::channel();
     session.chat_proxy.send(PersistenceMsg::FlushAndAck { respond_to }).unwrap();
     flushed.await.unwrap().unwrap();
-    (session, loaded, reconciled, on_disk)
+    (session, loaded, reconciled, before)
 }
 
 fn n15w_spawn_local<F: std::future::Future<Output = ()>>(test: F) {
@@ -17885,16 +17894,20 @@ fn n15w_spawn_local<F: std::future::Future<Output = ()>>(test: F) {
         .block_on(tokio::task::LocalSet::new().run_until(test));
 }
 
-/// No native authority: the spawn install writes the reconciled history to the chat file and
-/// memory takes it (what the plain install did).
+fn n15w_bytes(items: &[ConversationItem]) -> Vec<u8> {
+    xai_chat_state::persistence::native::history_jsonl(items).unwrap()
+}
+
+/// No native authority, the file is memory's encoding of the loaded history: the guarded plain
+/// replace writes R to the chat file and memory takes it on the ack.
 #[test]
 fn n15w_spawn_install_writes_the_reconciled_history_without_native_authority() {
     n15w_spawn_local(async {
-        let (session, _loaded, reconciled, _on_disk) = n15w_spawn_install().await;
-        let file = std::fs::read(session.directory.path().join("chat_history.jsonl")).unwrap();
+        let (session, loaded, reconciled, before) = n15w_spawn_install(None).await;
+        assert_eq!(before, n15w_bytes(&loaded), "setup: the chat file is memory's encoding of the loaded history");
+        let file = std::fs::read(session.directory.path().join("chat_history.jsonl")).unwrap_or_default();
         let memory = session.actor.chat_state_handle.get_conversation().await;
-        let bytes = |items: &[ConversationItem]| xai_chat_state::persistence::native::history_jsonl(items).unwrap();
-        assert_eq!(bytes(&memory), bytes(&reconciled), "memory did not take the reconciled history");
-        assert_eq!(file, bytes(&reconciled), "the chat file is not the reconciled history");
+        assert_eq!(n15w_bytes(&memory), n15w_bytes(&reconciled), "memory did not take the reconciled history");
+        assert_eq!(file, n15w_bytes(&reconciled), "the chat file is not the reconciled history");
     });
 }
