@@ -32,6 +32,46 @@ use xai_grok_sampling_types::{ConversationItem, SamplingConfig, TraceContext};
 /// instance can never be replayed against a live one.
 static ACTOR_NONCE_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// The limits on the actor's native-history persistence waits. Each expiry fails native
+/// history closed as `Indeterminate` and logs a `warn!` naming the site (see
+/// `warn_native_timeout`). Production always uses [`Self::PRODUCTION`]; tests shorten them
+/// to reach an expiry without waiting.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NativeTimeouts {
+    /// `bootstrap_native_history`: the native-history read at actor start.
+    pub bootstrap_read: std::time::Duration,
+    /// `append_native_evidence`: the capture write for an attempt.
+    pub capture_write: std::time::Duration,
+    /// `resolve_native_primary`: the primary-decision write.
+    pub primary_write: std::time::Duration,
+    /// `settle_native_cancel_ack`: one shared deadline for every queued cancel acknowledgement.
+    pub cancel_settle: std::time::Duration,
+}
+
+impl NativeTimeouts {
+    pub(crate) const PRODUCTION: Self = Self {
+        bootstrap_read: std::time::Duration::from_secs(5),
+        capture_write: std::time::Duration::from_secs(30),
+        primary_write: std::time::Duration::from_secs(5),
+        cancel_settle: std::time::Duration::from_secs(5),
+    };
+}
+
+/// Log one expired native-history wait: the site, its configured limit and the time actually
+/// spent. The caller fails native history closed (`Indeterminate`) right after.
+pub(crate) fn warn_native_timeout(
+    site: &'static str,
+    limit: std::time::Duration,
+    started: tokio::time::Instant,
+) {
+    tracing::warn!(
+        site,
+        limit_ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX),
+        elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        "native history wait timed out; native history fails closed as Indeterminate"
+    );
+}
+
 pub struct ChatStateActor {
     /// Internal state — conversation, tokens, config, etc.
     state: ChatState,
@@ -49,6 +89,8 @@ pub struct ChatStateActor {
     native_build_sequence: u64,
     /// Per-actor-instance nonce, minted once at spawn.
     actor_nonce: u64,
+    /// Limits on native-history persistence waits; `NativeTimeouts::PRODUCTION` outside tests.
+    native_timeouts: NativeTimeouts,
 }
 
 impl ChatStateActor {
@@ -282,6 +324,26 @@ impl ChatStateActor {
         event_tx: mpsc::UnboundedSender<ChatStateEvent>,
         cancellation_token: tokio_util::sync::CancellationToken,
     ) -> ChatStateHandle {
+        Self::spawn_with_native_timeouts(
+            initial_conversation,
+            sampling_config,
+            pruning_config,
+            persistence,
+            event_tx,
+            cancellation_token,
+            NativeTimeouts::PRODUCTION,
+        )
+    }
+
+    fn spawn_with_native_timeouts(
+        initial_conversation: Vec<ConversationItem>,
+        sampling_config: SamplingConfig,
+        pruning_config: PruningConfig,
+        persistence: Box<dyn ChatPersistence>,
+        event_tx: mpsc::UnboundedSender<ChatStateEvent>,
+        cancellation_token: tokio_util::sync::CancellationToken,
+        native_timeouts: NativeTimeouts,
+    ) -> ChatStateHandle {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let actor_nonce = ACTOR_NONCE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
@@ -294,6 +356,7 @@ impl ChatStateActor {
             cancellation_token,
             native_build_sequence: 0,
             actor_nonce,
+            native_timeouts,
         };
 
         let registration_key = actor.state.native.issuer.registration_key();
