@@ -1809,3 +1809,60 @@ fn kp_bud_reconcile_growth_keeps_the_provider_overhead_in_the_estimate() {
 fn state_estimate(items: &[ConversationItem]) -> u64 {
     xai_chat_state::estimate_conversation_tokens(items)
 }
+
+// ---- kp-wedge item 2 (formal ruling, lab 677c222; spec/AnchorRoute.tla): the plain guard under a
+// legacy head is decided by the storage, from the disk, not by an actor flag. ----
+
+/// AR_el_el_bf0_st0_nw0_ua1_ro0_cr0__safety (the cancel-ack window): memory holds a candidate
+/// checkpoint that is not stale and not yet anchored (write_native_cancel, mutations.rs:1146-1155;
+/// the repair settles before settle_native_cancel_ack anchors it), so it routes a plain rewrite
+/// while believing it knows the checkpoint. The legacy head still describes the chat file, so
+/// writing R beside it is a new wedge: the storage must refuse it, whatever memory believes.
+#[test]
+fn n15w_plain_rewrite_beside_a_head_that_still_describes_the_chat_is_refused() {
+    n15_local(async {
+        let (fixture, legacy) = n15w_legacy_fixture().await;
+        let on_disk = n15_memory(&fixture).await;
+        let compacted = vec![ConversationItem::user("n15w cancel-window compacted")];
+        let chat_before = n15_chat_bytes(&fixture);
+        let rewrite = xai_chat_state::persistence::native::NativeHistoryRewrite::new(&on_disk, &compacted, None)
+            .unwrap()
+            .over_known_checkpoint();
+        let (respond_to, reply) = tokio::sync::oneshot::channel();
+        fixture.fifo_sender().send(PersistenceMsg::PersistNativeRewriteAndAck { rewrite, respond_to }).unwrap();
+        let result = reply.await.unwrap();
+        assert!(result.is_err(), "a plain rewrite was written beside a head that still describes the chat file: {result:?}");
+        assert_eq!(n15_chat_bytes(&fixture), chat_before, "the chat file was rewritten beside the legacy head");
+        let authority = std::fs::read(n15_native_history_dir(fixture.directory.path()).join("authority.json")).unwrap();
+        assert_eq!(authority, legacy, "the authority changed");
+    });
+}
+
+/// AR_el_el_bf0_st1_nw0_ua0_ro1_cr0__RewriteLandsUnlessIndet (a reopened stale head): an earlier
+/// plain write already moved the chat file away from what the legacy head describes, so a reopen
+/// reads StaleHistory and memory holds no checkpoint. The head no longer describes the chat file,
+/// so a plain rewrite cannot wedge it and must land; refusing it refuses the session for good.
+#[test]
+fn n15w_plain_rewrite_beside_a_stale_legacy_head_lands_after_a_reopen() {
+    n15_local(async {
+        use crate::session::storage::StorageAdapter;
+        let (fixture, legacy) = n15w_legacy_fixture().await;
+        let stale = vec![ConversationItem::user("n15w unguarded plain write")];
+        std::fs::write(n15_chat_file(&fixture), n15_jsonl(&stale)).unwrap();
+        let info = fixture.session.actor.session_info.clone();
+        let reopened = crate::session::storage::JsonlStorageAdapter::with_explicit_session_dir(fixture.directory.path().to_path_buf());
+        assert!(
+            matches!(
+                reopened.read_native_history(&info).await,
+                Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::StaleHistory)
+            ),
+            "setup: the reopen reads a stale head"
+        );
+        let compacted = vec![ConversationItem::user("n15w compacted after the reopen")];
+        let result = n15_plain_rewrite(&fixture, &stale, &compacted).await;
+        assert_eq!(result, Ok(()), "a plain rewrite beside a stale legacy head was refused (refused for good)");
+        assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&compacted), "the chat file is not the rewrite");
+        let authority = std::fs::read(n15_native_history_dir(fixture.directory.path()).join("authority.json")).unwrap();
+        assert_eq!(authority, legacy, "the plain rewrite touched the authority");
+    });
+}
