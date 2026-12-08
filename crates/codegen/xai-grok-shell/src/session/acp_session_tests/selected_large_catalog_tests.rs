@@ -791,8 +791,15 @@ fn selected_catalog_resumed_turn(tool_count: usize) -> ResumedCatalogTurn {
     });
     let turn = receiver.recv().unwrap();
     let first = turn.resumed.commits.first().cloned().unwrap_or_default();
+    let fresh_capture = turn.fresh.commits.first().cloned().unwrap_or_default();
+    let fresh_continuation = turn.fresh.commits.get(1).cloned().unwrap_or_default();
     eprintln!(
-        "SELECTED_CATALOG_RESUME tools={tool_count} fresh_completed={} fresh_code={} fresh_commits={} open={:?} resumed_completed={} resumed_code={} resumed_message={:?} resumed_commits={} first_ms={} first_syncs={} first_dir_syncs={} first_reads={} first_reuses={}",
+        "SELECTED_CATALOG_RESUME tools={tool_count} fresh_capture_ms={} fresh_capture_syncs={} fresh_continuation_ms={} fresh_continuation_syncs={} fresh_continuation_reads={} fresh_completed={} fresh_code={} fresh_commits={} open={:?} resumed_completed={} resumed_code={} resumed_message={:?} resumed_commits={} first_ms={} first_syncs={} first_dir_syncs={} first_reads={} first_reuses={}",
+        fresh_capture.elapsed.as_millis(),
+        fresh_capture.dependency_syncs,
+        fresh_continuation.elapsed.as_millis(),
+        fresh_continuation.dependency_syncs,
+        fresh_continuation.dependency_reads,
         turn.fresh.completed,
         turn.fresh.code,
         turn.fresh.commits.len(),
@@ -818,9 +825,11 @@ const RESUMED_COMMIT_DIRECTORY_SYNC_CEILING: usize = 8;
 /// The chat-state acknowledgement deadline for a projection commit.
 const PROJECTION_ACK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// A resumed 300-tool Selected session's first commit does its cold durability work under the
-/// 5 s projection deadline, not the capture deadline, so its barrier count has to stay bounded:
-/// one barrier per dependency file plus a few directory barriers, not two per file.
+/// A resumed 300-tool Selected session's first commit runs under the 5 s projection deadline, not
+/// the capture deadline, so the cold durability work for the retained catalog must not be in it.
+/// The open re-establishes the dependencies the visible authority names (verify read, file
+/// barrier, one directory barrier per directory, fd stamp) before the session is used, and the
+/// first commit then syncs only its new dependencies: no per-retained-dependency term.
 #[test]
 fn selected_catalog_resumed_session_first_commit_bounds_its_barriers_with_300_tools() {
     let turn = selected_catalog_resumed_turn(300);
@@ -838,9 +847,18 @@ fn selected_catalog_resumed_session_first_commit_bounds_its_barriers_with_300_to
         "the resumed session's first commit took {:?}: {turn:?}",
         first.elapsed
     );
+    let open_syncs = turn.open_phases.get("dependency_file_sync").copied().unwrap_or(0);
     assert!(
-        first.dependency_syncs >= 299,
-        "a new process has no durable flags, so the catalog is re-synced once: {first:?}"
+        open_syncs >= 299,
+        "the open re-establishes the retained catalog once, outside the window: {turn:?}"
+    );
+    assert!(
+        first.dependency_syncs <= CATALOG_COMMIT_SYNC_CEILING,
+        "the first commit after a resume re-synced retained dependencies: {first:?}"
+    );
+    assert!(
+        first.dependency_reads >= 299,
+        "the first commit still reads back every reused dependency: {first:?}"
     );
     assert!(
         first.directory_syncs <= RESUMED_COMMIT_DIRECTORY_SYNC_CEILING,
