@@ -279,7 +279,16 @@ impl SessionActor {
             binding.config.supports_search_tool,
             &request.tools,
         ));
-        self.project_bound_bridge_declarations(&mut request, binding, &projection)
+        // Same post-strip vote and history demote as the primary turn (n9).
+        // The request carries no items, so the demote reads the actor's history.
+        let vote = super::switch_projection::vote_native_history(
+            &binding.config.api_backend,
+            binding.config.supports_search_tool,
+            &request.tools,
+            |spec| spec.name.as_str(),
+        );
+        let stored = self.settle_native_mode(vote).await;
+        self.project_bound_bridge_declarations_stored(&mut request, binding, &projection, stored)
             .map_err(|error| {
                 acp::Error::internal_error().data(format!(
                     "native compaction tool preparation failed: {error}",

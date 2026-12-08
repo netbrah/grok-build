@@ -181,6 +181,15 @@ impl SessionActor {
         ));
         let tools = bundle.specs.clone();
         let native_eligible_inputs = bundle.native_inputs.clone();
+        // Same post-strip vote and history demote as the primary turn (n9),
+        // over the parent history this call replays.
+        let stored = super::switch_projection::vote_native_history(
+            &call.backend,
+            call.supports_search_tool,
+            &bundle.specs,
+            |spec| spec.name.as_str(),
+        )
+        .settle(&call.items);
         let projection = BridgeDeclarationProjection::prepared(bundle, Default::default());
         // Request-local only. Armed marker required; the store and the marker stay as they are.
         let items = match call.pending_switch.as_ref() {
@@ -212,13 +221,6 @@ impl SessionActor {
         };
         #[cfg(test)]
         tests::record_auxiliary_build(&request);
-        let stored = super::switch_projection::select_native_history(
-            call.backend.clone(),
-            call.supports_search_tool,
-            request
-                .search_admission
-                .is_some_and(|admission| admission.has_searchable_tools),
-        );
         if let Err(error) =
             self.project_bridge_declarations(
                 &mut request,
