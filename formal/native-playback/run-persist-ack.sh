@@ -3,7 +3,7 @@
 # usage: JAVA=/path/to/java TLA2TOOLS=/path/to/tla2tools.jar ./run-persist-ack.sh
 set -u
 cd "$(dirname "$0")"
-JAVA=${JAVA:-java}; JAR=${TLA2TOOLS:-/workspace/harness-lab/tools/tla2tools.jar}
+JAVA=${JAVA:-java}; JAR=${TLA2TOOLS:?set TLA2TOOLS to tla2tools.jar}
 OUT=logs/persist-ack; mkdir -p "$OUT"
 SUM=$OUT/summary.tsv; printf 'name\tmodule\texit\tresult\tgenerated\tdistinct\tdepth\tfinished\n' > "$SUM"
 list() {
