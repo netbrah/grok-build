@@ -286,3 +286,35 @@ fn symlinked_session_dir_is_skipped() {
     assert!(target.join("summary.json").is_file());
     assert!(cwd.join("link").symlink_metadata().is_ok());
 }
+
+/// The TTL sweep deletes a whole idle session without going through the storage adapter, so it
+/// must drop the durable flags of the native files inside it itself; a kept session keeps its own.
+#[cfg(unix)]
+#[test]
+fn idle_session_removal_drops_its_native_durable_flags() {
+    use crate::session::storage::jsonl::native_durable;
+    let tmp = TempDir::new().unwrap();
+    let idle = write_session(tmp.path(), "cwd", "idle", days_ago(40));
+    let fresh = write_session(tmp.path(), "cwd", "fresh", days_ago(0));
+    let idle_blob = idle.join("native_history/blobs/idle.json");
+    let fresh_blob = fresh.join("native_history/blobs/fresh.json");
+    for blob in [&idle_blob, &fresh_blob] {
+        write(blob, days_ago(40));
+        native_durable::remember_for_test(blob);
+        assert!(native_durable::remembered(blob));
+    }
+
+    let stats = sweep(tmp.path(), &no_live());
+
+    assert_eq!(1, stats.sessions_removed);
+    assert!(!idle.exists());
+    assert!(
+        !native_durable::remembered(&idle_blob),
+        "a session the sweep deleted keeps no durable flag"
+    );
+    assert!(fresh_blob.is_file());
+    assert!(
+        native_durable::remembered(&fresh_blob),
+        "the sweep forgets only what it deletes"
+    );
+}

@@ -3331,6 +3331,7 @@ pub mod native {
     impl NativeCheckpoint {
         fn primary_intent(
             lease: &NativeCaptureLease,
+            authorized_at_evidence: bool,
             attempt: &NativeAttemptEvidence,
             items: &[ConversationItem],
             occurrence: u64,
@@ -3380,7 +3381,7 @@ pub mod native {
                 lease: lease.ordinal(),
                 attempt: attempt.attempt,
                 occurrence,
-                authorized_at_evidence: lease.view_authorized(),
+                authorized_at_evidence,
                 intended_digest: digest(&encode_native(&intended, NATIVE_LEDGER_BYTES)?),
                 ordinary_digest: digest(&encode_native(
                     &attempt.view_digests,
@@ -3424,8 +3425,13 @@ pub mod native {
                 .iter()
                 .find(|attempt| attempt.attempt == record.attempt)
                 .ok_or(NativeUnavailable::InvalidReference)?;
+            // The record already holds the authorization read when the evidence was appended.
+            // This runs after the capture write is acknowledged; a slow write lets the shell
+            // give up waiting and revoke the lease's view for the request's later `End`, so
+            // re-reading the lease here would refuse the record that was just written.
             let mut pending = Self::primary_intent(
                 lease,
+                record.authorized_at_evidence,
                 attempt,
                 items,
                 record.occurrence,
@@ -4237,6 +4243,7 @@ pub mod native {
                     }
                     let pending = Self::primary_intent(
                         lease,
+                        lease.view_authorized(),
                         attempt,
                         items,
                         response_occurrence.ok_or(NativeUnavailable::Fidelity)?,
