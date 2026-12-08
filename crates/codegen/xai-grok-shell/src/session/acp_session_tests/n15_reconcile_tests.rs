@@ -1233,5 +1233,19 @@ fn n15_h1_plain_replace_does_not_overwrite_a_compound_authority() {
             n15_jsonl(&on_disk),
             "the plain replace rewrote the chat file under a compound authority"
         );
+        // A record that is not a compound commit does not refuse: the guard keys on the record
+        // kind, not on the presence of native files.
+        let native = n15_native_history_dir(fixture.directory.path());
+        let record = native.join("authority.json");
+        let mut header: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+        header["record_kind"] = "native_projection_metadata".into();
+        std::fs::write(&record, serde_json::to_vec(&header).unwrap()).unwrap();
+        let result = n15_plain_rewrite(&fixture, &on_disk, &compacted).await;
+        assert_ne!(
+            result,
+            Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::StaleHistory),
+            "a non-compound authority record refused the plain replace"
+        );
     });
 }
