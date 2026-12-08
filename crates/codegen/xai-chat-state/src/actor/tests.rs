@@ -13845,8 +13845,12 @@ impl crate::ChatPersistence for KpbPersistence {
     }
     fn replace_history_for_strip_and_ack(
         &mut self,
-        _: &[ConversationItem],
+        items: &[ConversationItem],
     ) -> tokio::sync::oneshot::Receiver<std::io::Result<()>> {
+        // The strip-flavor bypass as the storage runs it today (kp-wedge item 6): the history
+        // lock, then the chat file, with no authority, `before` or pin check.
+        self.0.log.lock().unwrap().push("s");
+        *self.0.history.lock().unwrap() = items.to_vec();
         let (tx, rx) = tokio::sync::oneshot::channel();
         let _ = tx.send(Ok(()));
         rx
@@ -16224,4 +16228,122 @@ fn c_raw_pin_before_is_the_raw_bytes_plus_appended_canonical_lines() {
     assert!(pin.before(&loaded[..1]).is_none(), "a truncation below the pin kept it");
     assert_eq!(canonical_before(&loaded).unwrap().raw_digest, digest(&history_jsonl(&loaded).unwrap()));
     assert!(LoadedHistoryPin::new(b"{\"type\":\"user\"}", &loaded).is_none(), "a file without a final newline was pinned");
+}
+
+// ---- kp-wedge item 6 (harness-lead; formal addendum lab 76b4b59, spec/StripRoute.tla): the
+// strip-flavor writers become rewrite intents through the settle. Over an anchored legacy head
+// each one commits as the first compound, memory takes the image only on the ack, and nothing
+// runs the strip bypass (`replace_history_for_strip_and_ack`, log "s"). ----
+
+/// A legacy-head session (n15w_session) whose history gained `tail`, on disk and in memory.
+async fn kpw6_session(tail: Vec<ConversationItem>) -> (KpbDisk, ChatStateActor, String) {
+    let (disk, mut actor, _, _) = n15w_session().await;
+    for item in tail {
+        actor.state.conversation.push(item.clone());
+        disk.history.lock().unwrap().push(item);
+    }
+    let head = disk.authority.lock().unwrap().clone().expect("setup: a legacy head");
+    disk.log.lock().unwrap().clear();
+    (disk, actor, head)
+}
+
+fn kpw6_web_search() -> ConversationItem {
+    let web_search: xai_grok_sampling_types::rs::WebSearchToolCall = serde_json::from_value(serde_json::json!({
+        "action": {"type": "search", "query": "kpw6"},
+        "id": "fc_kpw6",
+        "status": "completed"
+    }))
+    .unwrap();
+    ConversationItem::BackendToolCall(xai_grok_sampling_types::BackendToolCallItem {
+        kind: xai_grok_sampling_types::BackendToolKind::WebSearch(web_search),
+    })
+}
+
+fn kpw6_assert_first_compound(disk: &KpbDisk, actor: &ChatStateActor, head: &str, outcome: crate::StripOutcome, leg: &str) {
+    let log = disk.log();
+    assert!(!log.contains(&"s"), "{leg}: the strip bypass ran (no authority, before or pin check), log={log:?}");
+    assert!(matches!(outcome, crate::StripOutcome::Applied { .. }), "{leg}: {outcome:?}");
+    n15w_assert_anchored_rewrite(disk, head, leg);
+    assert_eq!(
+        n15w_jsonl(&disk.history.lock().unwrap()),
+        n15w_jsonl(&actor.state.conversation),
+        "{leg}: memory and the chat file are apart"
+    );
+}
+
+#[tokio::test]
+async fn kpw6_model_bound_strip_commits_the_first_compound_over_an_anchored_head() {
+    let (disk, mut actor, head) = kpw6_session(vec![kpw6_web_search(), ConversationItem::assistant("kpw6 a")]).await;
+    let (reply, outcome) = tokio::sync::oneshot::channel();
+    actor.handle_command(crate::commands::ChatStateCommand::StripModelBoundHistory { reply }).await;
+    let outcome = outcome.await.unwrap();
+    kpw6_assert_first_compound(&disk, &actor, &head, outcome, "ModelBoundStrip");
+    assert!(!actor.state.conversation.iter().any(|item| matches!(item, ConversationItem::BackendToolCall(_))));
+}
+
+#[tokio::test]
+async fn kpw6_image_strip_commits_the_first_compound_over_an_anchored_head() {
+    let mut user = match ConversationItem::user("kpw6 look") {
+        ConversationItem::User(user) => user,
+        _ => unreachable!(),
+    };
+    user.add_image("data:image/png;base64,KPW6");
+    let (disk, mut actor, head) = kpw6_session(vec![ConversationItem::User(user)]).await;
+    let (reply, outcome) = tokio::sync::oneshot::channel();
+    actor
+        .handle_command(crate::commands::ChatStateCommand::StripConversationImages { urls: vec!["data:image/png;base64,KPW6".into()], reply })
+        .await;
+    let outcome = outcome.await.unwrap();
+    kpw6_assert_first_compound(&disk, &actor, &head, outcome, "ImageStrip");
+}
+
+#[tokio::test]
+async fn kpw6_switch_projection_commits_the_first_compound_over_an_anchored_head() {
+    let (disk, mut actor, head) = kpw6_session(vec![kpw6_web_search(), ConversationItem::assistant("kpw6 a")]).await;
+    let route = TargetRoute::new(
+        xai_grok_sampling_types::ApiBackend::Responses,
+        Boundary::Vertex,
+        xai_grok_sampling_types::SearchAdmission { supports_search_tool: true, has_searchable_tools: true },
+    );
+    let (reply, outcome) = tokio::sync::oneshot::channel();
+    actor
+        .handle_command(crate::commands::ChatStateCommand::ProjectSwitchHistory {
+            target_model: "glm-5.2".into(),
+            target_pin: None,
+            route,
+            reply,
+        })
+        .await;
+    let outcome = outcome.await.unwrap();
+    kpw6_assert_first_compound(&disk, &actor, &head, outcome, "SwitchProjection");
+}
+
+/// RewriteHistoryAcked (switch_projection.rs:337): the acked rewrite of memory's history goes
+/// through the settle too; memory equals the chat file, so it lands, and the bypass never runs.
+#[tokio::test]
+async fn kpw6_rewrite_history_acked_goes_through_the_settle() {
+    let (disk, mut actor, _head) = kpw6_session(vec![ConversationItem::assistant("kpw6 a")]).await;
+    let (reply, outcome) = tokio::sync::oneshot::channel();
+    actor.handle_command(crate::commands::ChatStateCommand::RewriteHistoryAcked { reply }).await;
+    let outcome = outcome.await.unwrap();
+    let log = disk.log();
+    assert!(!log.contains(&"s"), "RewriteHistoryAcked ran the strip bypass, log={log:?}");
+    assert!(log.contains(&"rw"), "RewriteHistoryAcked did not go through the settle, log={log:?}");
+    assert_eq!(outcome, crate::StripOutcome::Applied { stripped: 0 });
+    assert_eq!(n15w_jsonl(&disk.history.lock().unwrap()), n15w_jsonl(&actor.state.conversation));
+}
+
+/// A refused strip leaves memory and the pin alone (memory installs only on the ack): the
+/// outcome is WriteFailed and memory still holds the unstripped history the chat file holds.
+#[tokio::test]
+async fn kpw6_refused_strip_leaves_memory_unstripped() {
+    let (disk, mut actor, _head) = kpw6_session(vec![kpw6_web_search(), ConversationItem::assistant("kpw6 a")]).await;
+    disk.fail_replace.store(true, std::sync::atomic::Ordering::SeqCst);
+    let before = actor.state.conversation.clone();
+    let (reply, outcome) = tokio::sync::oneshot::channel();
+    actor.handle_command(crate::commands::ChatStateCommand::StripModelBoundHistory { reply }).await;
+    let outcome = outcome.await.unwrap();
+    assert!(matches!(outcome, crate::StripOutcome::WriteFailed { .. }), "{outcome:?}");
+    assert_eq!(n15w_jsonl(&actor.state.conversation), n15w_jsonl(&before), "memory took a strip the disk refused");
+    assert_eq!(n15w_jsonl(&disk.history.lock().unwrap()), n15w_jsonl(&before), "the chat file changed");
 }
