@@ -1112,3 +1112,57 @@ fn n15_split_failed_append_is_reappended_by_the_rebase() {
         n15_assert_no_defect();
     });
 }
+
+/// A compound rewrite whose write fails before its commit point (kills M1, memory and its
+/// checkpoint installed before the rewrite lands): with nothing pending, a compaction's image
+/// write fails. Memory keeps the uncompacted history, which is what the chat file and the disk
+/// checkpoint still hold, and the next registration is not refused. The next compaction, with
+/// the fault gone, commits and memory takes it.
+#[test]
+fn n15_split_failed_rewrite_write_leaves_memory_on_the_disk_authority() {
+    n15_local(async {
+        let (fixture, _) = n15_refused_fixture().await;
+        fixture
+            .session
+            .capture_projection
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            fixture
+                .session
+                .actor
+                .chat_state_handle
+                .reconcile_native_history_projection()
+                .await,
+            Ok(()),
+            "setup: the projection was adopted"
+        );
+        assert!(!n15_pending(&fixture).await, "setup: nothing pending");
+        let uncompacted = n15_memory(&fixture).await;
+        let compacted = vec![
+            ConversationItem::user("n15 compacted summary"),
+            ConversationItem::user(N15_PROMPT),
+        ];
+        // The image write meets an immutable file with other bytes and fails before the
+        // authority rename.
+        let image = n15_native_history_dir(fixture.directory.path()).join("history").join(format!(
+            "{}.jsonl",
+            xai_chat_state::persistence::native::digest(&n15_jsonl(&compacted))
+        ));
+        std::fs::write(&image, b"n15 not the image").unwrap();
+        n15_compact(&fixture, compacted.clone()).await;
+        std::fs::remove_file(&image).unwrap();
+        assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&uncompacted), "setup: the compound write failed");
+        assert_eq!(
+            n15_jsonl(&n15_memory(&fixture).await),
+            n15_jsonl(&uncompacted),
+            "memory took a rewrite that never committed"
+        );
+        assert_eq!(n15_register(&fixture, "n15-failed-rewrite").await, Ok(()), "registration refused");
+        n15_compact(&fixture, compacted.clone()).await;
+        assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&compacted), "the retried compaction did not commit");
+        assert_eq!(n15_jsonl(&n15_memory(&fixture).await), n15_jsonl(&compacted), "memory lost the retried compaction");
+        assert_eq!(n15_register(&fixture, "n15-failed-rewrite-2").await, Ok(()), "registration refused after the retry");
+        n15_assert_no_defect();
+    });
+}
+
