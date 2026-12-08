@@ -28,7 +28,10 @@ for d in DESIGNS:
         for gr in ["fine", "coarse"]:
             row(f"{p}_{gr}_open__SAFE", d, dio, gr, "unix", "open", "both", SAFE)
         # ack-window cost and progress
-        row(f"{p}_noext__NoRetainedSyncInWindow", d, dio, "fine", "unix", "none", "both", "NoRetainedSyncInWindow")
+        # normal path (no barrier failure, no open timeout)
+        row(f"{p}_noext__NoRetainedSyncInWindow", d, dio, "fine", "unix", "none", "both", "NoRetainedSyncInWindow", MaxFail=0)
+        if d in ("open", "lazy_gate"):   # an open timeout, then the fallback commit
+            row(f"{p}_noext_fail__NoRetainedSyncInWindow", d, dio, "fine", "unix", "none", "both", "NoRetainedSyncInWindow")
         row(f"{p}_noext__W_AckAfterReopen", d, dio, "fine", "unix", "none", "both", "W_AckAfterReopen")
 # open re-establish that refuses instead of falling back
 for d in ["open", "lazy_gate"]:

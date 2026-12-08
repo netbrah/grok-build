@@ -11,7 +11,8 @@
      through settle_native_rewrite with the no-authority guarded replace (storage
      jsonl/mod.rs:2308-2333): persist first, install in memory only on the ack; failure
      changes nothing; an unknown landed answer is handled as above.
-   LIVEREOPEN TRUE: a reopen is eventually taken while Indeterminate (weak fairness). *)
+   LIVEREOPEN TRUE: a reopen is eventually taken while Indeterminate (weak fairness); it is
+     then the only reload (no crash), so MaxCrashA = 1 is the reopen's budget. *)
 EXTENDS SplitImpl
 
 CONSTANTS LATEFIX, PLAINFIX, LIVEREOPEN
@@ -71,8 +72,8 @@ I_RwUnknown ==
   /\ ind' = TRUE /\ UNCHANGED <<sv, rwg>>
 
 \* a reload clears Indeterminate: restart or reopen rebuilds memory from disk
-I_Crash == CrashR2 /\ ind' = FALSE /\ UNCHANGED <<sv, xv, rwg>>
-I_CrashLand == CrashLandR2 /\ ind' = FALSE /\ UNCHANGED <<sv, xv, rwg>>
+I_Crash == ~LIVEREOPEN /\ CrashR2 /\ ind' = FALSE /\ UNCHANGED <<sv, xv, rwg>>
+I_CrashLand == ~LIVEREOPEN /\ CrashLandR2 /\ ind' = FALSE /\ UNCHANGED <<sv, xv, rwg>>
 I_Reopen == LIVEREOPEN /\ ind /\ CrashR2 /\ ind' = FALSE /\ UNCHANGED <<sv, xv, rwg>>
 
 K(A) == A /\ UNCHANGED <<sv, xv, iv>>
