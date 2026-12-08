@@ -1649,6 +1649,27 @@ fn n15w_legacy_head_compaction_commits_an_anchored_rewrite_and_registers() {
     });
 }
 
+/// kp-wedge item 2 (formal, HANDOFF-formal-kpwedge-normalize.md, `SI_gonly_head_ok_env__NoWedge`):
+/// a bootstrap timeout leaves memory without a checkpoint, so it routes the rewrite plain while
+/// the disk holds a legacy head that describes the history being replaced. The storage's plain
+/// guard refused only a compound authority, so R was written beside a head describing L and native
+/// was unavailable at the next open. A plain rewrite that memory routed without a checkpoint
+/// refuses under any authority.json.
+#[test]
+fn n15w_bootstrap_timeout_plain_replace_refuses_a_legacy_head() {
+    n15_local(async {
+        let (fixture, legacy) = n15w_legacy_fixture().await;
+        let on_disk = n15_memory(&fixture).await;
+        let compacted = vec![ConversationItem::user("n15w timeout compacted")];
+        let chat_before = n15_chat_bytes(&fixture);
+        let result = n15_plain_rewrite(&fixture, &on_disk, &compacted).await;
+        assert!(result.is_err(), "a plain rewrite memory routed without a checkpoint was written beside a legacy head: {result:?}");
+        assert_eq!(n15_chat_bytes(&fixture), chat_before, "the chat file was rewritten beside the legacy head");
+        let authority = std::fs::read(n15_native_history_dir(fixture.directory.path()).join("authority.json")).unwrap();
+        assert_eq!(authority, legacy, "the authority changed");
+    });
+}
+
 /// kp-wedge (a): a partial retire that leaves only materialized.json behind is not a session with
 /// no native authority; the plain replace refuses it (the marker is in the existence set).
 #[test]
