@@ -370,11 +370,6 @@ pub mod native {
         pub before: NativeHistoryBefore,
         pub image_bytes: Arc<[u8]>,
         pub write: Option<NativeRewriteWrite>,
-        /// kp-wedge (item 2): memory knows a native checkpoint, a stale one, so it routed the
-        /// rewrite plain on purpose and the plain guard may write beside a legacy head. Without
-        /// it (a bootstrap timeout left memory without a checkpoint) the plain guard refuses under
-        /// any `authority.json`.
-        pub over_known_checkpoint: bool,
     }
 
     impl NativeHistoryRewrite {
@@ -392,14 +387,7 @@ pub mod native {
                 },
                 image_bytes: history_jsonl(after)?.into(),
                 write,
-                over_known_checkpoint: false,
             })
-        }
-
-        /// Mark a plain rewrite as routed by memory that knows a (stale) checkpoint.
-        pub fn over_known_checkpoint(mut self) -> Self {
-            self.over_known_checkpoint = true;
-            self
         }
     }
 
@@ -416,7 +404,6 @@ pub mod native {
                 before,
                 image_bytes: history_jsonl(after)?.into(),
                 write,
-                over_known_checkpoint: false,
             })
         }
     }

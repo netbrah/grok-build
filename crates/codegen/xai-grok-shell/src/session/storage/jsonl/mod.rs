@@ -2342,23 +2342,28 @@ impl StorageAdapter for JsonlStorageAdapter {
                 // (`record_kind == native_compound_commit`), which memory may never have read (a
                 // failed or timed-out bootstrap leaves it with no checkpoint, so it routes the
                 // rewrite as plain). `authority.required` is not a compound marker: every v3
-                // authority publication writes it, compound or not. Native files of a
-                // non-compound lineage are left as the ordinary replace leaves them.
+                // authority publication writes it, compound or not.
+                //
+                // kp-wedge item 2 (formal ruling lab 677c222, AnchorRoute `stalehead`): under a
+                // legacy head the storage decides, from the disk and under the history lock: R
+                // beside a head that still describes the chat file wedges native at the next
+                // open, so it is refused; beside a head that already does not describe it (an
+                // earlier plain write, or a session an older binary wedged) the plain write is
+                // safe and must land. An undecodable or indeterminate head refuses.
                 let compound = match crate::session::workflow::store::read_bounded_nofollow(
                     &native.join("authority.json"),
                     NATIVE_CONTROL_BYTES,
                 ) {
-                    Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes).map_or(
-                        true,
-                        |header| {
-                            // A legacy head is refused too unless memory knows a (stale)
-                            // checkpoint: without one memory could not anchor a compound, and R
-                            // beside a head describing L wedges native at the next open.
-                            header.get("record_kind").and_then(serde_json::Value::as_str)
-                                == Some("native_compound_commit")
-                                || !rewrite.over_known_checkpoint
-                        },
-                    ),
+                    Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                        Err(_) => true,
+                        Ok(header)
+                            if header.get("record_kind").and_then(serde_json::Value::as_str)
+                                == Some("native_compound_commit") =>
+                        {
+                            true
+                        }
+                        Ok(_) => legacy_head_describes_chat(&adapter, &info, &native, &chat),
+                    },
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {
                         // A missing authority.json beside other native control files is a partial
                         // retire, not a session without native authority (as
@@ -3741,6 +3746,30 @@ fn durable_quarantine(path: &std::path::Path, contents: &[u8]) -> io::Result<()>
     };
     super::sync_file_durable(&file)?;
     super::sync_parent_dir_durable(&quarantine)
+}
+
+/// kp-wedge item 2 (formal's `stalehead`): whether the legacy head's checkpoint still describes
+/// the chat file, as `read_native_history` checks it. Call under the history lock. Anything the
+/// check cannot decide (an unreadable head or chat file, another lineage) counts as describing
+/// it, so the plain write is refused.
+fn legacy_head_describes_chat(
+    adapter: &JsonlStorageAdapter,
+    info: &Info,
+    native: &std::path::Path,
+    chat: &std::path::Path,
+) -> bool {
+    let Ok(Some((_, checkpoint))) = JsonlStorageAdapter::native_generation_sync(native) else {
+        return true;
+    };
+    if checkpoint.record.lineage.id != info.id.to_string() {
+        return true;
+    }
+    let Ok(bytes) = std::fs::read(chat) else {
+        return true;
+    };
+    checkpoint
+        .matches_history(&normalized_history(adapter, info, &bytes))
+        .is_ok()
 }
 
 /// The history a load would make of `bytes` (kp-wedge item 1, c_raw): the normalizing loader,

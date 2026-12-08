@@ -411,12 +411,11 @@ impl ChatStateActor {
             } else {
                 None
             };
-            let Ok(mut rewrite) = NativeHistoryRewrite::with_before(before_file, &after, write.clone()) else {
+            // kp-wedge item 2: the storage decides a plain rewrite under a legacy head from the
+            // disk (formal's `stalehead`); memory sends no flag.
+            let Ok(rewrite) = NativeHistoryRewrite::with_before(before_file, &after, write.clone()) else {
                 return false;
             };
-            if write.is_none() && self.state.native.checkpoint.is_some() {
-                rewrite = rewrite.over_known_checkpoint();
-            }
             let acknowledged = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 self.persistence.persist_native_rewrite_and_ack(rewrite.clone()),
