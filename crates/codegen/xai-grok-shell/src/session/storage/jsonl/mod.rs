@@ -2450,7 +2450,10 @@ impl StorageAdapter for JsonlStorageAdapter {
                 if compound {
                     return Err(NativeUnavailable::StaleHistory);
                 }
-                read_before()?;
+                let before = read_before()?;
+                if rewrite.pre_strip_backup {
+                    durable_pre_strip_backup(&chat, &before).map_err(native_io_error)?;
+                }
                 super::write_bytes_atomic(&chat, &rewrite.image_bytes).map_err(native_io_error)?;
                 let cwd_switch_bookkeeping_generation = image
                     .iter()
@@ -2510,6 +2513,11 @@ impl StorageAdapter for JsonlStorageAdapter {
                 || derived.checkpoint.bytes != write.checkpoint.bytes
             {
                 return Err(NativeUnavailable::InvalidReference);
+            }
+            if rewrite.pre_strip_backup {
+                // Ruling A: before any native file, the durable pre-strip copy of the verified
+                // pre-strip bytes; a copy that cannot be made durable refuses the rewrite.
+                durable_pre_strip_backup(&chat, &before).map_err(native_io_error)?;
             }
             adapter
                 .native_phase("before_history_file_sync")
@@ -3961,6 +3969,24 @@ impl NativeDiskLocks {
         }
         Ok(Self { transaction, chat })
     }
+}
+
+/// kp-wedge item 6 (ruling A): the pre-strip copy of the chat file, made durable the way the
+/// `*.jsonl.corrupt` quarantine is (staging file, file fsync, rename, directory fsync). The first
+/// copy wins, as for the ordinary strip's `*.jsonl.pre-strip`: an existing copy is the older
+/// original and is kept. Called under the history lock with the bytes the `before` check read.
+fn durable_pre_strip_backup(chat: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let backup = chat.with_extension("jsonl.pre-strip");
+    if std::fs::symlink_metadata(&backup).is_ok() {
+        return Ok(());
+    }
+    let staging = chat.with_extension("jsonl.pre-strip.tmp");
+    let mut file = OpenOptions::new().write(true).create(true).truncate(true).open(&staging)?;
+    file.write_all(bytes)?;
+    super::sync_file_durable(&file)?;
+    std::fs::rename(&staging, &backup)?;
+    super::sync_parent_dir_durable(&backup)
 }
 
 /// The native control files that exist beside authority.json. A partial retire can leave any of

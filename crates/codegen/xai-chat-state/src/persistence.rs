@@ -265,6 +265,9 @@ pub mod native {
         pub compaction: bool,
         /// Re-base token totals on install (a compaction or a full replace).
         pub reseed: bool,
+        /// A strip-flavor intent: the settle asks the storage for the durable pre-strip copy
+        /// of the chat file (`NativeHistoryRewrite::pre_strip_backup`).
+        pub strip_backup: bool,
     }
 
     #[derive(Debug, Clone)]

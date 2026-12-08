@@ -244,6 +244,7 @@ impl ChatStateActor {
                     image: items,
                     compaction: false,
                     reseed: true,
+                    strip_backup: false,
                 });
             return;
         }
@@ -300,6 +301,7 @@ impl ChatStateActor {
                 image,
                 compaction: false,
                 reseed: false,
+                strip_backup: false,
             });
         0
     }
@@ -336,6 +338,7 @@ impl ChatStateActor {
                 image,
                 compaction: false,
                 reseed: false,
+                strip_backup: true,
             });
         changed
     }
@@ -400,6 +403,7 @@ impl ChatStateActor {
                 image: self.state.conversation.clone(),
                 compaction: false,
                 reseed: false,
+                strip_backup: true,
             });
         self.settle_native_rewrite().await
     }
@@ -538,6 +542,8 @@ impl ChatStateActor {
             let Ok(rewrite) = NativeHistoryRewrite::with_before(before_file, &after, write.clone()) else {
                 return false;
             };
+            // Ruling A: a strip intent has the storage write the durable pre-strip copy first.
+            let rewrite = rewrite.with_pre_strip_backup(intent.strip_backup);
             let acknowledged = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 self.persistence.persist_native_rewrite_and_ack(rewrite.clone()),
@@ -1956,6 +1962,7 @@ impl ChatStateActor {
                     image: items,
                     compaction: true,
                     reseed: true,
+                    strip_backup: false,
                 });
             return;
         }
