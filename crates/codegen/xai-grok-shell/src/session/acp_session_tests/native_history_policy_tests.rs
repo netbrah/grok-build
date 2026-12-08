@@ -18281,9 +18281,10 @@ fn kpw_item_digest(item: &ConversationItem) -> String {
 
 /// A rewrite over a fresh anchored checkpoint landed as the first compound: generation + 1, a
 /// compound authority record, the new checkpoint describes `actual` and the old one does not,
-/// every active link points at an unchanged item with that item's digest, and every old link
-/// whose item changed is now SourceOnly. The invalidated links are derived from the two
-/// histories, not pinned.
+/// every active link points at an item of `actual` with that item's digest, and every old link
+/// whose item is gone from `actual` (rewritten or stripped; a strip shifts the indices after it,
+/// so items are matched by digest) is now SourceOnly. The invalidated links are derived from the
+/// two histories, not pinned.
 fn kpw_assert_first_compound(
     label: &str,
     native_dir: &std::path::Path,
@@ -18297,17 +18298,20 @@ fn kpw_assert_first_compound(
     assert_eq!(head["record_kind"], "native_compound_commit", "{label}: the head is not a compound record");
     assert!(live.matches_history(actual).is_ok(), "{label}: the new checkpoint does not describe the history");
     assert!(old.matches_history(actual).is_err(), "{label}: the old checkpoint still describes the history");
-    let changed = |index: usize| before.get(index).map(kpw_item_digest) != actual.get(index).map(kpw_item_digest);
+    let kept: std::collections::HashSet<String> = actual.iter().map(kpw_item_digest).collect();
     for link in &live.active.view_links {
         let index = link.view_item.unwrap() as usize;
-        assert!(!changed(index), "{label}: an active link on changed index {index}");
         assert_eq!(link.view_digest, actual.get(index).map(kpw_item_digest), "{label}: a stale link digest at {index}");
     }
     let gone = old
         .active
         .view_links
         .iter()
-        .filter(|link| changed(link.view_item.unwrap() as usize))
+        .filter(|link| {
+            let digest = before.get(link.view_item.unwrap() as usize).map(kpw_item_digest);
+            assert_eq!(link.view_digest, digest, "{label}: setup: an old link does not describe `before`");
+            !digest.is_some_and(|digest| kept.contains(&digest))
+        })
         .count();
     assert!(gone > 0, "{label}: setup: the rewrite changed no linked item");
     let source_only = |checkpoint: &xai_chat_state::persistence::native::NativeCheckpoint| {

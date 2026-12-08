@@ -259,6 +259,28 @@ MUTANTS = [
          new="checkpoint.compound_lineage",
          pkg="xai-grok-shell", tests=["native_history_response_rewrite_invalidates_item_digest",
                                        "native_history_compaction_reopens_ordinary_history"]),
+    # item 6 (formal's strip addendum, lab 76b4b59): the strip-flavor writers settle as intents.
+    dict(id="M44", rule="item 6: strips skip the settle and take the strip bypass",
+         file=f"{CS}/actor/mutations.rs",
+         old=("            let changed = self.queue_strip_rewrite(kind, mutate);\n"
+              "            return (changed, (changed > 0).then_some(StripAck::Settle));\n"),
+         new="",
+         pkg="xai-chat-state", tests=["kpw6_"]),
+    dict(id="M45", rule="item 6: memory takes the strip before the ack",
+         file=f"{CS}/actor/mutations.rs",
+         old="        let changed = mutate(&mut image);\n        if changed == 0 {\n",
+         new="        let changed = mutate(&mut image);\n        self.state.conversation = image.clone();\n        if changed == 0 {\n",
+         pkg="xai-chat-state", tests=["kpw6_refused_strip_leaves_memory_unstripped"]),
+    dict(id="M46", rule="item 6: RewriteHistoryAcked keeps the strip bypass",
+         file=f"{CS}/actor/mod.rs",
+         old="                if self.rewrites_settle() {\n",
+         new="                if false {\n",
+         pkg="xai-chat-state", tests=["kpw6_rewrite_history_acked_goes_through_the_settle"]),
+    dict(id="M47", rule="item 6: a settled strip replies Applied whatever the settle did",
+         file=f"{CS}/actor/mutations.rs",
+         old="                let outcome = if self.settle_native_rewrite().await {\n",
+         new="                let outcome = if { self.settle_native_rewrite().await; true } {\n",
+         pkg="xai-chat-state", tests=["kpw6_refused_strip_leaves_memory_unstripped"]),
 ]
 
 

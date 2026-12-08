@@ -774,44 +774,18 @@ impl ChatStateActor {
                 };
                 let _ = reply.send(result);
             }
+            // kp-wedge item 6 (formal's strip addendum, lab 76b4b59): with a settling storage
+            // each strip-flavor writer is a rewrite intent and the reply waits for its settle
+            // in-actor, like ReplaceConversationForCompactionAcked above.
             ChatStateCommand::StripConversationImages { urls, reply } => {
-                match self.strip_conversation_images(&urls) {
-                    None => {
-                        let _ = reply.send(crate::StripOutcome::NoMatch);
-                    }
-                    Some((stripped, ack_rx)) => {
-                        // Await the disk ack off-actor: the persistence channel already
-                        // orders the write, and blocking here would stall reads behind an fsync.
-                        tokio::spawn(async move {
-                            let outcome = match ack_rx.await {
-                                Ok(Ok(())) => crate::StripOutcome::Applied { stripped },
-                                Ok(Err(_)) | Err(_) => {
-                                    crate::StripOutcome::WriteFailed { stripped }
-                                }
-                            };
-                            let _ = reply.send(outcome);
-                        });
-                    }
-                }
+                self.settle_waiting_rewrite().await;
+                let strip = self.strip_conversation_images(&urls);
+                self.reply_strip(strip, reply).await;
             }
             ChatStateCommand::StripModelBoundHistory { reply } => {
-                match self.strip_model_bound_history() {
-                    None => {
-                        let _ = reply.send(crate::StripOutcome::NoMatch);
-                    }
-                    Some((stripped, ack_rx)) => {
-                        // Same off-actor ack discipline as StripConversationImages.
-                        tokio::spawn(async move {
-                            let outcome = match ack_rx.await {
-                                Ok(Ok(())) => crate::StripOutcome::Applied { stripped },
-                                Ok(Err(_)) | Err(_) => {
-                                    crate::StripOutcome::WriteFailed { stripped }
-                                }
-                            };
-                            let _ = reply.send(outcome);
-                        });
-                    }
-                }
+                self.settle_waiting_rewrite().await;
+                let strip = self.strip_model_bound_history();
+                self.reply_strip(strip, reply).await;
             }
             ChatStateCommand::ProjectSwitchHistory {
                 target_model,
@@ -819,37 +793,27 @@ impl ChatStateActor {
                 route,
                 reply,
             } => {
-                match self.project_switch_history(&target_model, target_pin.as_deref(), &route) {
-                    None => {
-                        let _ = reply.send(crate::StripOutcome::NoMatch);
-                    }
-                    Some((changed, ack_rx)) => {
-                        // Same off-actor ack discipline as StripModelBoundHistory.
-                        tokio::spawn(async move {
-                            let outcome = match ack_rx.await {
-                                Ok(Ok(())) => crate::StripOutcome::Applied { stripped: changed },
-                                Ok(Err(_)) | Err(_) => {
-                                    crate::StripOutcome::WriteFailed { stripped: changed }
-                                }
-                            };
-                            let _ = reply.send(outcome);
-                        });
-                    }
-                }
+                self.settle_waiting_rewrite().await;
+                let strip =
+                    self.project_switch_history(&target_model, target_pin.as_deref(), &route);
+                self.reply_strip(strip, reply).await;
             }
             ChatStateCommand::RewriteHistoryAcked { reply } => {
-                self.state.native.loaded_pin = None; // kp-wedge item 1: a whole-file write
-                let ack_rx = self
-                    .persistence
-                    .replace_history_for_strip_and_ack(&self.state.conversation);
-                // Same off-actor ack discipline as ProjectSwitchHistory.
-                tokio::spawn(async move {
-                    let outcome = match ack_rx.await {
-                        Ok(Ok(())) => crate::StripOutcome::Applied { stripped: 0 },
-                        Ok(Err(_)) | Err(_) => crate::StripOutcome::WriteFailed { stripped: 0 },
+                if self.rewrites_settle() {
+                    let outcome = if self.settle_history_rewrite_acked().await {
+                        crate::StripOutcome::Applied { stripped: 0 }
+                    } else {
+                        crate::StripOutcome::WriteFailed { stripped: 0 }
                     };
                     let _ = reply.send(outcome);
-                });
+                } else {
+                    self.state.native.loaded_pin = None; // kp-wedge item 1: a whole-file write
+                    let ack_rx = self
+                        .persistence
+                        .replace_history_for_strip_and_ack(&self.state.conversation);
+                    self.reply_strip(Some((0, mutations::StripAck::Disk(ack_rx))), reply)
+                        .await;
+                }
             }
             ChatStateCommand::ReplaceSystemHead { prompt, reply } => {
                 let changed = self.replace_system_head(&prompt);
