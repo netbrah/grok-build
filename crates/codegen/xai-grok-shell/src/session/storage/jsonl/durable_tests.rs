@@ -3603,3 +3603,137 @@ async fn native_durable_flag_is_dropped_when_cleanup_deletes_the_file() {
         })
         .await;
 }
+
+/// A tree whose visible authority names a committed projection, as a new process finds it: the
+/// commit ran in `fixture.directory`'s copy and the durable table knows nothing about the copy.
+async fn native_reopen_tree(
+    fixture: &crate::session::acp_session::native_history_policy_tests::NativeProjectionDiskFixture,
+) -> tempfile::TempDir {
+    let committed = native_rule_tree(fixture.directory.path());
+    JsonlStorageAdapter::with_explicit_session_dir(committed.path().to_path_buf())
+        .persist_native_projection_and_ack(&fixture.info, fixture.write.clone())
+        .await
+        .unwrap();
+    native_rule_tree(committed.path())
+}
+
+/// Open-time gate: opening a session waits until every dependency its visible authority names
+/// has been read back, file-synced, had its directory synced once, and been flagged. A slow file
+/// barrier holds the open; it does not let the open return with the work still in flight.
+#[tokio::test(flavor = "current_thread")]
+async fn native_reopen_reestablishes_the_authority_dependencies_before_it_returns() {
+    use crate::session::acp_session::native_history_policy_tests::native_projection_disk_fixture;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let fixture = native_projection_disk_fixture().await;
+            let tree = native_reopen_tree(&fixture).await;
+            let trace = NativeRuleTrace::default();
+            let phases = trace.clone();
+            let events = trace.clone();
+            let adapter = JsonlStorageAdapter::with_explicit_session_dir(tree.path().to_path_buf())
+                .with_native_durability_log(move |event, path| {
+                    events.lock().unwrap().push((event, Some(path.to_path_buf())));
+                })
+                .with_native_projection_probe(move |phase| {
+                    if phase == "dependency_file_sync" {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    phases.lock().unwrap().push((phase, None));
+                    Ok(())
+                });
+            adapter.reopen_native_durable(&fixture.info).await;
+            let trace = trace.lock().unwrap().clone();
+            let synced: Vec<std::path::PathBuf> = trace
+                .iter()
+                .filter(|(name, _)| *name == "file_synced")
+                .filter_map(|(_, path)| path.clone())
+                .collect();
+            let native = tree.path().join("native_history");
+            assert!(
+                synced.iter().filter(|path| path.starts_with(native.join("blobs"))).count() >= 2
+                    && synced.iter().any(|path| path.starts_with(native.join("history"))),
+                "the open re-syncs the dependencies the authority names: {trace:?}"
+            );
+            let reads = trace.iter().filter(|(name, _)| *name == "dependency_verify_read").count();
+            assert_eq!(reads, synced.len(), "each one is read back first: {trace:?}");
+            let directories: std::collections::BTreeSet<&std::path::Path> =
+                synced.iter().filter_map(|path| path.parent()).collect();
+            assert_eq!(
+                trace.iter().filter(|(name, _)| *name == "dependency_directory_sync").count(),
+                directories.len(),
+                "one directory barrier per directory: {trace:?}"
+            );
+            for path in &synced {
+                let synced_at = trace
+                    .iter()
+                    .position(|(name, logged)| *name == "file_synced" && logged.as_ref() == Some(path))
+                    .unwrap();
+                assert!(
+                    trace[synced_at..]
+                        .iter()
+                        .any(|(name, logged)| *name == "parent_synced" && logged.as_ref() == Some(path)),
+                    "{path:?} gets its directory barrier"
+                );
+                assert!(
+                    super::native_durable::is_durable(path),
+                    "{path:?} is flagged before the open returns"
+                );
+            }
+        })
+        .await;
+}
+
+/// The open-time gate records the stamp of the fd it synced. A file replaced at the same path
+/// right after its file barrier (same bytes, never synced) is not the file that was synced, so
+/// it must not be trusted.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn native_reopen_stamps_the_synced_fd_not_the_path() {
+    use crate::session::acp_session::native_history_policy_tests::native_projection_disk_fixture;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let fixture = native_projection_disk_fixture().await;
+            let tree = native_reopen_tree(&fixture).await;
+            let replaced = std::sync::Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
+            let first = replaced.clone();
+            let adapter = JsonlStorageAdapter::with_explicit_session_dir(tree.path().to_path_buf())
+                .with_native_durability_log(move |event, path| {
+                    let mut first = first.lock().unwrap();
+                    if event == "file_synced" && first.is_none() {
+                        let bytes = std::fs::read(path).unwrap();
+                        let temporary = path.with_extension("swap");
+                        std::fs::write(&temporary, bytes).unwrap();
+                        std::fs::rename(&temporary, path).unwrap();
+                        *first = Some(path.to_path_buf());
+                    }
+                });
+            adapter.reopen_native_durable(&fixture.info).await;
+            let target = replaced.lock().unwrap().clone().expect("the open synced a dependency");
+            assert!(
+                !super::native_durable::is_durable(&target),
+                "the replacement after the barrier is not the synced file: {target:?}"
+            );
+        })
+        .await;
+}
+
+/// The gate is bounded and fails closed: with no budget left it flags nothing, and the commit
+/// that follows syncs the retained dependencies itself.
+#[tokio::test(flavor = "current_thread")]
+async fn native_reopen_past_its_budget_flags_nothing() {
+    use crate::session::acp_session::native_history_policy_tests::native_projection_disk_fixture;
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let fixture = native_projection_disk_fixture().await;
+            let tree = native_reopen_tree(&fixture).await;
+            let adapter = JsonlStorageAdapter::with_explicit_session_dir(tree.path().to_path_buf());
+            assert_eq!(adapter.s3_reestablish(&fixture.info, std::time::Duration::ZERO).unwrap(), 0);
+            for path in native_dependency_files(tree.path()) {
+                assert!(
+                    !super::native_durable::remembered(&tree.path().join(&path)),
+                    "{path:?} is flagged without its barriers"
+                );
+            }
+        })
+        .await;
+}

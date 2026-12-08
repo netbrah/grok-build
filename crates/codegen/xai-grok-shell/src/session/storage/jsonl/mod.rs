@@ -311,6 +311,24 @@ impl JsonlStorageAdapter {
     pub(crate) fn forget_native_durable_on_open(&self, info: &Info) {
         native_durable::forget_under(&self.session_dir(info));
     }
+
+    /// Open-time durability gate. Forgets every flag under the session (rule 2), then re-earns
+    /// them for the dependencies the visible authority names: each one is read back and compared,
+    /// gets its file barrier, then each of their directories gets one barrier, and only then is
+    /// each file flagged with the stamp of the fd that was synced. The open waits for this, so the
+    /// first commit after a resume finds the retained dependencies durable and syncs only its new
+    /// ones inside its acknowledgement window. The step stops at [`NATIVE_REOPEN_BUDGET`]; what it
+    /// has not re-established by then stays unflagged and the commit syncs it as before. Any
+    /// error leaves the files it had not finished unflagged.
+    pub(crate) async fn reopen_native_durable(&self, info: &Info) {
+        self.forget_native_durable_on_open(info);
+        let adapter = self.clone();
+        let info = info.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            adapter.s3_reestablish(&info, NATIVE_REOPEN_BUDGET)
+        })
+        .await;
+    }
     fn session_dir(&self, info: &Info) -> PathBuf {
         match &self.dir_mode {
             SessionDirMode::FromRoot(root) => {
@@ -3687,6 +3705,10 @@ fn native_io_error(
     }
 }
 
+/// Bound on the open-time durability gate. It is the capture deadline, the limit a cold commit
+/// already runs under when a session's first commit has no retained dependencies.
+pub(crate) const NATIVE_REOPEN_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Files one commit has written or re-synced whose parent directory barrier is still owed, each
 /// with the stamp to remember once that barrier is taken.
 #[derive(Default)]
@@ -3857,24 +3879,56 @@ impl JsonlStorageAdapter {
         std::fs::rename(temporary, native.join("authority.json"))
     }
 
-    fn s3_read_reference(
+    /// The dependencies the visible authority names, re-established as described on
+    /// [`Self::reopen_native_durable`]. Returns how many files were flagged.
+    fn s3_reestablish(&self, info: &Info, budget: std::time::Duration) -> io::Result<usize> {
+        let deadline = std::time::Instant::now() + budget;
+        let native = self.session_dir(info).join("native_history");
+        if !native.join("authority.json").exists() {
+            return Ok(0);
+        }
+        let chat = self.chat_file(info);
+        let _locks = NativeDiskLocks::acquire(
+            &native,
+            &chat,
+            "reopen",
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(1000)),
+        )?;
+        let authority = crate::session::workflow::store::read_bounded_nofollow(
+            &native.join("authority.json"),
+            xai_grok_sampling_types::native_search_history::NATIVE_CONTROL_BYTES,
+        )?;
+        let named = std::cell::RefCell::new(Vec::new());
+        Self::s3_generation_sync_with(&authority, &|reference| {
+            let bytes = Self::s3_read_reference(&native, reference)?;
+            named
+                .borrow_mut()
+                .push((Self::s3_reference_path(&native, reference)?, bytes.clone()));
+            Ok(bytes)
+        })
+        .map_err(|reason| io::Error::new(io::ErrorKind::InvalidData, format!("{reason:?}")))?;
+        let mut barriers = NativeParentBarriers::default();
+        let mut seen = std::collections::HashSet::new();
+        for (path, bytes) in named.into_inner() {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            if seen.insert(path.clone()) && path.exists() {
+                self.s3_write_file_deferred(&path, &bytes, "reopen", true, &mut barriers)?;
+            }
+        }
+        let flagged = barriers.files.len();
+        self.s3_sync_parents(barriers)?;
+        Ok(flagged)
+    }
+
+    fn s3_reference_path(
         native: &Path,
         reference: &xai_grok_sampling_types::conversation::native_search_history::NativeBlobRef,
-    ) -> Result<
-        Vec<u8>,
-        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
-    > {
-        use xai_chat_state::persistence::native::digest;
+    ) -> Result<PathBuf, xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>
+    {
         use xai_grok_sampling_types::conversation::native_search_history::*;
-        if reference.digest.len() != 64
-            || !reference
-                .digest
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        {
-            return Err(NativeUnavailable::InvalidReference);
-        }
-        let path = match reference.kind.as_str() {
+        Ok(match reference.kind.as_str() {
             "ordinary_history_jsonl" => native
                 .join("history")
                 .join(format!("{}.jsonl", reference.digest)),
@@ -3894,7 +3948,27 @@ impl JsonlStorageAdapter {
                 .join("blobs")
                 .join(format!("{}.json", reference.digest)),
             _ => return Err(NativeUnavailable::InvalidReference),
-        };
+        })
+    }
+
+    fn s3_read_reference(
+        native: &Path,
+        reference: &xai_grok_sampling_types::conversation::native_search_history::NativeBlobRef,
+    ) -> Result<
+        Vec<u8>,
+        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+    > {
+        use xai_chat_state::persistence::native::digest;
+        use xai_grok_sampling_types::conversation::native_search_history::*;
+        if reference.digest.len() != 64
+            || !reference
+                .digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(NativeUnavailable::InvalidReference);
+        }
+        let path = Self::s3_reference_path(native, reference)?;
         let bytes =
             match crate::session::workflow::store::read_bounded_nofollow(&path, reference.byte_len)
             {
@@ -3922,6 +3996,27 @@ impl JsonlStorageAdapter {
         ),
         xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
     > {
+        Self::s3_generation_sync_with(authority_bytes, &|reference| {
+            Self::s3_read_reference(native, reference)
+        })
+    }
+
+    /// `s3_generation_sync` that reads every reference through `read`.
+    fn s3_generation_sync_with(
+        authority_bytes: &[u8],
+        read: &dyn Fn(
+            &xai_grok_sampling_types::conversation::native_search_history::NativeBlobRef,
+        ) -> Result<
+            Vec<u8>,
+            xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+        >,
+    ) -> Result<
+        (
+            xai_grok_sampling_types::conversation::native_search_history::NativeGenerationAuthority,
+            xai_chat_state::persistence::native::NativeCheckpoint,
+        ),
+        xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable,
+    > {
         use xai_chat_state::persistence::native::{NativeCheckpoint, NativeCompoundProofInput, digest};
         use xai_grok_sampling_types::conversation::native_search_history::*;
         let commit: NativeCompoundCommit = serde_json::from_slice(authority_bytes)
@@ -3932,20 +4027,18 @@ impl JsonlStorageAdapter {
             byte_len: authority_bytes.len() as u64,
             digest: digest(authority_bytes),
         };
-        if Self::s3_read_reference(native, &reference)? != authority_bytes {
+        if read(&reference)? != authority_bytes {
             return Err(NativeUnavailable::InvalidReference);
         }
-        let checkpoint_bytes = Self::s3_read_reference(native, &commit.checkpoint)?;
+        let checkpoint_bytes = read(&commit.checkpoint)?;
         let mut checkpoint = if commit.operation == NativeCompoundOperation::Projection {
-            let metadata = Self::s3_read_reference(
-                native,
+            let metadata = read(
                 commit
                     .projection
                     .as_ref()
                     .ok_or(NativeUnavailable::InvalidReference)?,
             )?;
-            let image = Self::s3_read_reference(
-                native,
+            let image = read(
                 &commit
                     .after_image
                     .as_ref()
@@ -3960,12 +4053,10 @@ impl JsonlStorageAdapter {
                     metadata_bytes: metadata.into(),
                     image_bytes: image.into(),
                 },
-                |reference| Self::s3_read_reference(native, reference),
+                |reference| read(reference),
             )?
         } else {
-            NativeCheckpoint::decode(checkpoint_bytes, |reference| {
-                Self::s3_read_reference(native, reference)
-            })?
+            NativeCheckpoint::decode(checkpoint_bytes, |reference| read(reference))?
         };
         if checkpoint.record.lineage.id != commit.lineage
             || checkpoint.record.generation != commit.high_water
