@@ -7359,6 +7359,8 @@ struct U5aPrimarySession {
     >,
     lose_projection_reply: Arc<std::sync::atomic::AtomicBool>,
     native_notifications: Arc<std::sync::Mutex<Vec<Value>>>,
+    /// Swallow whole-history rewrites before they reach disk (a rewrite whose write was lost).
+    drop_chat_replace: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Drop for U5aPrimarySession {
@@ -7420,6 +7422,8 @@ impl U5aPrimarySession {
         let (checkpoint_tx, checkpoint_writes) = tokio::sync::mpsc::unbounded_channel();
         let capture_checkpoint = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let capture_source = capture_checkpoint.clone();
+        let drop_chat_replace = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let drop_replace = drop_chat_replace.clone();
         let real = persistence.tx.clone();
         let resolution_ack_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let ack_count = resolution_ack_count.clone();
@@ -7480,6 +7484,8 @@ impl U5aPrimarySession {
                             let _ = respond_to.send(result);
                         }
                     }
+                    PersistenceMsg::ReplaceChatHistory(_)
+                        if drop_replace.load(std::sync::atomic::Ordering::SeqCst) => {}
                     message => {
                         real.send(message).unwrap();
                     }
@@ -7625,6 +7631,7 @@ impl U5aPrimarySession {
             projection_acks,
             lose_projection_reply,
             native_notifications,
+            drop_chat_replace,
         }
     }
 }
@@ -9754,6 +9761,34 @@ impl NativeProjectionDiskFixture {
 }
 
 pub(crate) async fn native_projection_disk_fixture() -> NativeProjectionDiskFixture {
+    native_projection_disk_fixture_with(Vec::new(), Vec::new()).await
+}
+
+/// `native_projection_disk_fixture` with `prefix` in history before the source turn. Assistant
+/// and tool-result items go in as model output, everything else as user messages.
+pub(crate) async fn native_projection_disk_fixture_with_prefix(
+    prefix: Vec<ConversationItem>,
+) -> NativeProjectionDiskFixture {
+    native_projection_disk_fixture_with(prefix, Vec::new()).await
+}
+
+/// `native_projection_disk_fixture_with_prefix`, plus `tail` user items pushed after the owning
+/// prompt, so they end the refused projection's `before`.
+pub(crate) async fn native_projection_disk_fixture_with(
+    prefix: Vec<ConversationItem>,
+    tail: Vec<ConversationItem>,
+) -> NativeProjectionDiskFixture {
+    native_projection_disk_fixture_with_owner_model(prefix, tail, "u5a").await
+}
+
+/// `native_projection_disk_fixture_with`, with the owning turn's replay domain on `owner_model`.
+/// A model other than the source turn's `u5a` makes the owning projection demote the source
+/// turn's native items, so the after image differs from `before`.
+pub(crate) async fn native_projection_disk_fixture_with_owner_model(
+    prefix: Vec<ConversationItem>,
+    tail: Vec<ConversationItem>,
+    owner_model: &str,
+) -> NativeProjectionDiskFixture {
     use xai_grok_sampling_types::conversation::native_search_history::*;
     let server = MockInferenceServer::start().await.unwrap();
     server.enqueue_response(
@@ -9762,6 +9797,23 @@ pub(crate) async fn native_projection_disk_fixture() -> NativeProjectionDiskFixt
     );
     let mut session = U5aPrimarySession::new(&server).await;
     session.release_decision.add_permits(1);
+    for item in prefix {
+        match item {
+            ConversationItem::ToolResult(_) => session.actor.chat_state_handle.push_tool_result(item),
+            ConversationItem::Assistant(_) => {
+                session.actor.chat_state_handle.push_assistant_response(item)
+            }
+            item => {
+                session
+                    .actor
+                    .chat_state_handle
+                    .push_user_messages_batch_and_ack(vec![item])
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+    let _ = session.actor.chat_state_handle.get_conversation().await;
     session
         .actor
         .chat_state_handle
@@ -9798,6 +9850,28 @@ pub(crate) async fn native_projection_disk_fixture() -> NativeProjectionDiskFixt
             .unwrap()
             .is_empty()
     );
+    if owner_model != "u5a" {
+        session
+            .actor
+            .models_manager
+            .set_current_model_id(acp::ModelId::new(owner_model.to_string()));
+        session
+            .actor
+            .handle_set_session_model(crate::session::SessionModelSwitch {
+                skip_prompt_rewrite: true,
+                ..test_model_switch(xai_grok_sampler::SamplerConfig {
+                    model: owner_model.into(),
+                    base_url: server.url(),
+                    api_key: Some("u5a-loopback".into()),
+                    api_backend: xai_grok_sampler::ApiBackend::Messages,
+                    context_window: 256_000,
+                    max_retries: Some(0),
+                    ..Default::default()
+                })
+            })
+            .await
+            .unwrap();
+    }
     session
         .capture_projection
         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -9810,11 +9884,19 @@ pub(crate) async fn native_projection_disk_fixture() -> NativeProjectionDiskFixt
         .chat_state_handle
         .push_user_message_and_ack(ConversationItem::user("compound fixture owning projection"))
         .await;
+    for item in tail {
+        session
+            .actor
+            .chat_state_handle
+            .push_user_messages_batch_and_ack(vec![item])
+            .await
+            .unwrap();
+    }
     let domain = NativeReplayDomain {
         backend: xai_grok_sampling_types::ApiBackend::Messages,
         dialect: NativeReplayDialect::Messages,
-        model: "u5a".into(),
-        row: "u5a".into(),
+        model: owner_model.into(),
+        row: owner_model.into(),
         provider: "offline".into(),
         deployment: "loopback".into(),
         deployment_revision: "1".into(),
@@ -17844,6 +17926,7 @@ fn kpn9_mode_parity_plain_is_selected_at_every_site() {
 }
 
 include!("accepted_evidence_tests.rs");
+include!("n15_reconcile_tests.rs");
 include!("selected_large_catalog_tests.rs");
 
 #[path = "selected_self_reference_tests.rs"]

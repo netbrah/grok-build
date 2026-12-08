@@ -109,6 +109,14 @@ impl ChatStateHandle {
         response.await.map_err(|_| NativeUnavailable::Incomplete)?
     }
 
+    /// Whether a staged projection is still pending; `None` when the actor is gone.
+    pub async fn native_projection_pending(&self) -> Option<bool> {
+        self.query("NativeProjectionPending", |reply| {
+            ChatStateCommand::NativeProjectionPending { reply }
+        })
+        .await
+    }
+
     pub async fn register_native_history_owner(
         &self,
         lineage: String,

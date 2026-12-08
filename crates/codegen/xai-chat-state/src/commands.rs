@@ -61,6 +61,9 @@ pub enum ChatStateCommand {
 
     ReadNativeLoadedAuthority { reply: oneshot::Sender<xai_grok_sampling_types::conversation::native_search_history::NativeLoadedAuthority> },
     ReconcileNativeHistoryProjection { reply: oneshot::Sender<Result<(), xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>> },
+    /// Test observation: whether a staged projection is still pending. Production turns do not
+    /// send this.
+    NativeProjectionPending { reply: oneshot::Sender<bool> },
     RegisterNativeHistoryOwner {
         key: xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRegistrationKey,
         lineage: String,
