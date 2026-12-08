@@ -2908,7 +2908,7 @@ async fn native_wedge_guarded_plain_replace_refuses_a_resumed_legacy_file() {
 }
 
 /// kp-wedge item 1 (c_raw), compound arm: the chat file under a legacy head holds bytes the load
-/// normalizes (each line indented). The first anchored compound binds the raw bytes the load read;
+/// normalizes (each line indented, and a torn row the load drops). The first anchored compound binds the raw bytes the load read;
 /// the storage parses them with the normalizing loader, derives the same commit from those bytes,
 /// commits, and the chat file becomes the compacted history.
 #[tokio::test(flavor = "current_thread")]
@@ -2919,16 +2919,21 @@ async fn native_wedge_first_compound_over_a_normalized_chat_file_binds_the_raw_b
         let chat = fixture.directory.path().join("chat_history.jsonl");
         let canonical = std::fs::read(&chat).unwrap();
         assert_eq!(canonical, history_jsonl(&history).unwrap(), "setup: the fixture's chat file is memory's encoding");
-        let raw: Vec<u8> = canonical
-            .split(|byte| *byte == b'\n')
-            .filter(|line| !line.is_empty())
-            .flat_map(|line| [b" ".as_slice(), line, b"\n".as_slice()].concat())
-            .collect();
+        // Indented lines, plus a torn discovery row after the first line: the load skips it
+        // (and quarantines the file), a strict parse refuses it.
+        let mut raw = Vec::new();
+        for (index, line) in canonical.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()).enumerate() {
+            raw.extend_from_slice(&[b" ".as_slice(), line, b"\n".as_slice()].concat());
+            if index == 0 {
+                raw.extend_from_slice(b"{\"type\":\"discovery\",\"content\":\"torn\n");
+            }
+        }
         std::fs::write(&chat, &raw).unwrap();
         let reader = JsonlStorageAdapter::with_explicit_session_dir(fixture.directory.path().to_path_buf());
         let checkpoint = reader.read_native_history(&fixture.info).await.unwrap().checkpoint.unwrap();
         let full = reader.load_session(&fixture.info).await.unwrap();
-        assert_eq!(history_jsonl(&full.chat_history).unwrap(), canonical, "setup: the load normalizes the indented lines");
+        assert_eq!(history_jsonl(&full.chat_history).unwrap(), canonical, "setup: the load normalizes the indented lines and drops the torn row");
+        assert_eq!(std::fs::read(chat.with_extension("jsonl.corrupt")).unwrap(), raw, "setup: the lossy load quarantined its bytes");
         let pin = full.chat_pin.expect("a newline-terminated chat file is pinned");
         let before = pin.before(&full.chat_history).unwrap();
         assert_eq!((before.byte_len, before.raw_digest.clone()), (raw.len() as u64, digest(&raw)));
