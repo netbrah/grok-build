@@ -489,6 +489,24 @@ impl ChatStateHandle {
         self.send_replace(items, true);
     }
 
+    /// Replace conversation history for compaction and wait for the outcome: `true` only when
+    /// memory took `items` (on the native and the guarded-replace paths, after the storage ack).
+    /// A gone actor is `false`.
+    pub async fn replace_conversation_for_compaction_acked(
+        &self,
+        items: Vec<ConversationItem>,
+    ) -> bool {
+        let (reply, response) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(ChatStateCommand::ReplaceConversationForCompactionAcked { items, reply })
+            .is_err()
+        {
+            return false;
+        }
+        response.await.unwrap_or(false)
+    }
+
     fn send_replace(&self, items: Vec<ConversationItem>, is_compaction: bool) {
         let _ = self.cmd_tx.send(ChatStateCommand::ReplaceConversation {
             items,

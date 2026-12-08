@@ -1501,8 +1501,13 @@ impl SessionActor {
             tracing::Span::current().record("compaction_prefix_released", true);
         }
         let new_len = replacement.len();
-        self.chat_state_handle
-            .replace_conversation_for_compaction(replacement);
+        if !self
+            .chat_state_handle
+            .replace_conversation_for_compaction_acked(replacement)
+            .await
+        {
+            return Err(Self::unacked_compaction_error());
+        }
         self.compaction
             .auto_compact_suppressed
             .store(SUPPRESS_NONE, std::sync::atomic::Ordering::Relaxed);
@@ -1583,6 +1588,98 @@ impl SessionActor {
     // fix-pass 2 R5; the compaction summarization call at :1404 is the
     // precedent) so R8 thinking suppression and the head system block's
     // ttl field project identically (fix-pass 1 m1/m2).
+    /// kp-bud (a): a landed native projection that is still pending would leave this
+    /// compaction's rewrite stale. Reconcile it first, on any turn (Selected or not), with a
+    /// bounded wait; a failure leaves the rewrite to defer and the budget gate to decide.
+    async fn reconcile_pending_projection_before_compaction(&self) {
+        if self.chat_state_handle.native_projection_pending().await != Some(true) {
+            return;
+        }
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.chat_state_handle.reconcile_native_history_projection(),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(reason)) => {
+                tracing::warn!(?reason, "compaction: the pending native projection did not reconcile");
+            }
+            Err(_) => tracing::warn!("compaction: reconciling the pending native projection timed out"),
+        }
+    }
+
+    /// kp-bud (c), (d): no sample runs over the context window. Over it, compact once when the
+    /// caller may (a compaction reconciles a pending projection first and installs only on its
+    /// ack); if the history is still over the window, refuse the sample with a visible error
+    /// instead of sending an oversize request.
+    pub(crate) async fn budget_gate_before_sample(
+        self: &Arc<Self>,
+        may_compact: bool,
+    ) -> Result<(), acp::Error> {
+        let Some((tokens, window)) = self.over_context_budget().await else {
+            return Ok(());
+        };
+        if !may_compact || self.compaction.is_suppressed() {
+            return Err(Self::over_budget_refusal(tokens, window));
+        }
+        let trigger = AutoCompactTriggerInfo {
+            tokens_used: tokens,
+            context_window: window,
+            percentage: xai_token_estimation::usage_percentage_u8(tokens, window),
+            reason_override: None,
+        };
+        if let Err(e) = self.run_compact_only(trigger, false).await {
+            tracing::error!(error = %e, "Budget-gate compaction failed");
+            if Self::is_auth_compact_error(&e) {
+                return Err(self.surface_compact_auth_failure(e).await);
+            }
+        }
+        match self.over_context_budget().await {
+            None => Ok(()),
+            Some((tokens, window)) => Err(Self::over_budget_refusal(tokens, window)),
+        }
+    }
+
+    /// `(estimated tokens, context window)` when the history is over the window.
+    async fn over_context_budget(&self) -> Option<(u64, u64)> {
+        let estimated = self.chat_state_handle.get_estimated_total_tokens().await;
+        let window = self
+            .chat_state_handle
+            .get_sampling_config()
+            .await?
+            .context_window
+            .get();
+        (estimated > window).then_some((estimated, window))
+    }
+
+    /// kp-bud (d): the visible refuse.
+    fn over_budget_refusal(tokens: u64, window: u64) -> acp::Error {
+        tracing::warn!(
+            estimated_total = tokens,
+            context_window = window,
+            "CONTEXT_BUDGET_REFUSED: the history is over the context window and was not compacted"
+        );
+        crate::sampling::error::local_error(
+            "context_budget_exceeded",
+            format!(
+                "the conversation is over the model's context window ({tokens} estimated tokens, \
+                 window {window}) and could not be compacted, so the request was not sent; run \
+                 /compact or rewind"
+            ),
+        )
+    }
+
+    /// kp-bud (b): memory did not take the compacted history (the storage did not acknowledge
+    /// it, or its native authority moved). The session is not compacted; the caller's budget
+    /// gate decides whether the next sample may run.
+    fn unacked_compaction_error() -> acp::Error {
+        crate::sampling::error::local_error(
+            "compaction_not_committed",
+            "compaction did not commit to the session history; the session was not compacted",
+        )
+    }
+
     async fn projected_caps_ok(
         &self,
         history: &[ConversationItem],
@@ -1680,6 +1777,7 @@ impl SessionActor {
         lossy_input: bool,
     ) -> Result<(), acp::Error> {
         let (cancel, _cancel_scope) = self.compaction.cancel.enter();
+        self.reconcile_pending_projection_before_compaction().await;
         let tokens_before = self.chat_state_handle.get_total_tokens().await;
         tracing::Span::current().record("compaction_tokens_before", tokens_before as i64);
         self.signals_handle().record_compaction(tokens_before);
@@ -2883,8 +2981,13 @@ impl SessionActor {
             return Err(self.reject_over_cap_install(&e, auto_trigger).await);
         }
         let new_len = compacted_history.len();
-        self.chat_state_handle
-            .replace_conversation_for_compaction(compacted_history);
+        if !self
+            .chat_state_handle
+            .replace_conversation_for_compaction_acked(compacted_history)
+            .await
+        {
+            return Err(Self::unacked_compaction_error());
+        }
         self.reseed_active_goal_after_compaction().await;
         let new_len = self.chat_state_handle.get_conversation_len().await;
         if self.startup_hints.inherited_prefix_len.is_some() {
