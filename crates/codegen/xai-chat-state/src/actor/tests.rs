@@ -10066,6 +10066,7 @@ async fn native_history_lost_reply_reclaims_in_actor_step() {
         cancellation_token: tokio_util::sync::CancellationToken::new(),
         native_build_sequence: 0,
         actor_nonce: 1,
+        native_timeouts: crate::actor::NativeTimeouts::PRODUCTION,
     };
     actor.bootstrap_native_history().await;
     let mut begin = Box::pin(handle.begin_native_capture("mock".into(), "unreceived".into(), 1));
@@ -11830,6 +11831,7 @@ async fn native_history_actor_missing_entry_refuses_before_integrity_effects() {
         cancellation_token: tokio_util::sync::CancellationToken::new(),
         native_build_sequence: 0,
         actor_nonce: 1,
+        native_timeouts: crate::actor::NativeTimeouts::PRODUCTION,
     };
     actor.state.conversation = vec![ConversationItem::assistant_tool_calls(vec![
         xai_grok_sampling_types::ToolCall {
@@ -13802,6 +13804,7 @@ async fn kpb_actor_with(
         cancellation_token: tokio_util::sync::CancellationToken::new(),
         native_build_sequence: 0,
         actor_nonce: 1,
+        native_timeouts: crate::actor::NativeTimeouts::PRODUCTION,
     };
     actor.bootstrap_native_history().await;
     actor
@@ -13827,6 +13830,7 @@ async fn kpb_actor_held(
         cancellation_token: tokio_util::sync::CancellationToken::new(),
         native_build_sequence: 0,
         actor_nonce: 1,
+        native_timeouts: crate::actor::NativeTimeouts::PRODUCTION,
     };
     actor.state.native.cancel_writes_in_inactive_override = Some(false);
     actor.bootstrap_native_history().await;

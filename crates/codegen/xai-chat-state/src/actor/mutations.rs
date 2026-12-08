@@ -151,11 +151,12 @@ impl ChatStateActor {
     }
     pub(super) async fn bootstrap_native_history(&mut self) {
         use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            self.persistence.read_native_history(),
-        )
-        .await;
+        let limit = self.native_timeouts.bootstrap_read;
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(limit, self.persistence.read_native_history()).await;
+        if result.is_err() {
+            super::warn_native_timeout("bootstrap_read", limit, started);
+        }
         match result {
             Ok(Ok(Ok(read))) => {
                 if let Some(checkpoint) = &read.checkpoint
@@ -499,8 +500,10 @@ impl ChatStateActor {
             ),
             checkpoint: candidate.clone(),
         };
+        let limit = self.native_timeouts.capture_write;
+        let started = tokio::time::Instant::now();
         let result = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
+            limit,
             if self
                 .state
                 .native
@@ -517,6 +520,9 @@ impl ChatStateActor {
             },
         )
         .await;
+        if result.is_err() {
+            super::warn_native_timeout("capture_write", limit, started);
+        }
         match result {
             Ok(Ok(Ok(NativeAppendAck::Applied { generation, digest })))
                 if generation == candidate.record.generation && digest == expected_digest =>
@@ -612,8 +618,10 @@ impl ChatStateActor {
             ),
             checkpoint: candidate.clone(),
         };
+        let limit = self.native_timeouts.primary_write;
+        let started = tokio::time::Instant::now();
         let result = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+            limit,
             if self
                 .state
                 .native
@@ -630,6 +638,9 @@ impl ChatStateActor {
             },
         )
         .await;
+        if result.is_err() {
+            super::warn_native_timeout("primary_write", limit, started);
+        }
         match result {
             Ok(Ok(Ok(NativeAppendAck::Applied { generation, digest })))
                 if generation == candidate.record.generation && digest == expected_digest =>
@@ -851,15 +862,22 @@ impl ChatStateActor {
     }
 
     /// Await every queued cancel-transition acknowledgement, under one shared
-    /// 5 s deadline; the first failed or mismatched write fails native history
-    /// closed and never fails the caller.
+    /// deadline (`NativeTimeouts::cancel_settle`, 5 s; one warning when it expires); the
+    /// first failed or mismatched write fails native history closed and never fails the caller.
     pub(super) async fn settle_native_cancel_ack(&mut self) {
         use crate::persistence::native::NativeAppendAck;
         use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
         let acks = std::mem::take(&mut self.state.native.cancel_ack);
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let limit = self.native_timeouts.cancel_settle;
+        let started = tokio::time::Instant::now();
+        let deadline = started + limit;
+        let mut warned = false;
         for ack in acks {
-            let failure = match tokio::time::timeout_at(deadline, ack.receiver).await {
+            let received = tokio::time::timeout_at(deadline, ack.receiver).await;
+            if received.is_err() && !std::mem::replace(&mut warned, true) {
+                super::warn_native_timeout("cancel_ack_settle", limit, started);
+            }
+            let failure = match received {
                 Ok(Ok(Ok(NativeAppendAck::Applied { generation, digest })))
                     if generation == ack.generation && digest == ack.digest =>
                 {
