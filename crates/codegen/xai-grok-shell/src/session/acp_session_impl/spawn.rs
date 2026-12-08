@@ -321,6 +321,17 @@ mod session_thread_stack_size_tests {
     }
 }
 
+/// The spawn path's history install (the last N1 caller, before the native bootstrap): the
+/// guarded legacy snapshot reaches the chat file, then memory takes the reconciled conversation.
+pub(super) fn install_spawned_conversation(
+    session_info: &SessionInfo,
+    chat_state_handle: &xai_chat_state::ChatStateHandle,
+    conversation: Vec<ConversationItem>,
+) {
+    persist_chat_history_jsonl_sync(session_info, &conversation);
+    chat_state_handle.replace_conversation(conversation);
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn spawn_session_actor(
     session_info: SessionInfo,
@@ -1565,9 +1576,8 @@ pub(crate) async fn spawn_session_actor(
     {
         let _persist_step =
             spawn_step!("history_persist", history_items = conversation.len() as i64);
-        persist_chat_history_jsonl_sync(&session_info, &conversation);
+        install_spawned_conversation(&session_info, &chat_state_handle, conversation);
     }
-    chat_state_handle.replace_conversation(conversation);
     let feedback_client = feedback_proxy_url.map(|base_url| {
         let mut client =
             crate::agent::feedback_client::FeedbackClient::new(base_url, feedback_user_token)

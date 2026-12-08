@@ -1726,3 +1726,29 @@ fn n15w_ensure_prefix_ready_commits_an_anchored_rewrite_and_registers() {
         n15w_assert_anchored_after(&fixture, &legacy, "ensure_prefix_ready").await;
     });
 }
+
+/// kp-wedge (c), N1: the spawn path's history install (spawn.rs, before the native bootstrap)
+/// persists the reconciled history through the guarded legacy replace, then replaces memory's
+/// conversation. That second step used to send the unguarded ReplaceChatHistory too, which
+/// rewrote the chat file under a landed compound authority. The install must leave the chat
+/// file alone under a compound authority, and memory still takes the reconciled history.
+#[test]
+fn n15w_spawn_install_does_not_overwrite_the_chat_file_under_a_compound_authority() {
+    n15_local(async {
+        let (fixture, on_disk, _compacted) = n15_h1_landed_compound().await;
+        let mut reconciled = on_disk.clone();
+        reconciled.push(ConversationItem::user("n15w spawn reconciled prefix"));
+        crate::session::acp_session::spawn::install_spawned_conversation(
+            &fixture.session.actor.session_info,
+            &fixture.session.actor.chat_state_handle,
+            reconciled.clone(),
+        );
+        assert_eq!(n15_jsonl(&n15_memory(&fixture).await), n15_jsonl(&reconciled), "memory did not take the history");
+        fixture.fifo_flush().await;
+        assert_eq!(
+            n15_chat_bytes(&fixture),
+            n15_jsonl(&on_disk),
+            "the spawn install rewrote the chat file under a landed compound authority"
+        );
+    });
+}
