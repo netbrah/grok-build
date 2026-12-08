@@ -13717,6 +13717,10 @@ struct KpbDisk {
             >,
         >,
     >,
+    /// The pre-strip copy of the chat file the mock storage keeps (kp-wedge item 6, ruling A).
+    backup: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+    /// Fail the durable pre-strip copy (a strip-flavor rewrite is then refused).
+    fail_backup: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Model authority.json the way the jsonl storage keeps it (kp-wedge): an ordinary write
     /// publishes a legacy head (`NativeGenerationAuthority`), a read of a non-compound
     /// checkpoint carries that head's digest (jsonl `native_generation_sync`), and a compound
@@ -13840,6 +13844,19 @@ impl crate::ChatPersistence for KpbPersistence {
         if self.0.fail_replace.load(SeqCst) {
             let _ = tx.send(Err(S3lUnavailable::Persistence));
             return rx;
+        }
+        if rewrite.pre_strip_backup {
+            if self.0.fail_backup.load(SeqCst) {
+                let _ = tx.send(Err(S3lUnavailable::Persistence));
+                return rx;
+            }
+            let mut backup = self.0.backup.lock().unwrap();
+            if backup.is_none() {
+                *backup = Some(
+                    crate::persistence::native::history_jsonl(&self.0.history.lock().unwrap())
+                        .unwrap(),
+                );
+            }
         }
         if let Some(write) = &rewrite.write
             && self.0.legacy_heads.load(SeqCst)
@@ -17611,4 +17628,39 @@ async fn kpih_released_capture_write_leaves_disk_ahead_of_an_unavailable_actor()
         "the fresh append advanced the disk past {landed:?}"
     );
     fresh_token.cancel();
+}
+
+// ---- kp-wedge item 6, harness-lead ruling A: a strip intent writes the durable pre-strip copy
+// of the chat file inside the settle, before the rewrite; a copy that cannot be made durable
+// refuses the strip. ----
+
+/// (i) A strip lands over an anchored head: the pre-strip copy exists and holds the chat file's
+/// bytes from before the strip.
+#[tokio::test]
+async fn kpw6b_a_landed_strip_has_its_pre_strip_backup() {
+    let (disk, mut actor, _head) = kpw6_session(vec![kpw6_web_search(), ConversationItem::assistant("kpw6b a")]).await;
+    let pre = n15w_jsonl(&disk.history.lock().unwrap());
+    let (reply, outcome) = tokio::sync::oneshot::channel();
+    actor.handle_command(crate::commands::ChatStateCommand::StripModelBoundHistory { reply }).await;
+    assert!(matches!(outcome.await.unwrap(), crate::StripOutcome::Applied { .. }));
+    assert_ne!(n15w_jsonl(&disk.history.lock().unwrap()), pre, "setup: the strip changed the chat file");
+    assert_eq!(disk.backup.lock().unwrap().clone(), Some(pre), "the pre-strip backup is missing or is not the pre-strip bytes");
+}
+
+/// (ii) The backup cannot be made durable: the strip refuses and leaves memory and disk as they
+/// were (no rewrite, no authority change, no backup).
+#[tokio::test]
+async fn kpw6b_a_backup_that_cannot_be_made_durable_refuses_the_strip() {
+    let (disk, mut actor, head) = kpw6_session(vec![kpw6_web_search(), ConversationItem::assistant("kpw6b a")]).await;
+    disk.fail_backup.store(true, std::sync::atomic::Ordering::SeqCst);
+    let before = actor.state.conversation.clone();
+    let chat = n15w_jsonl(&disk.history.lock().unwrap());
+    let (reply, outcome) = tokio::sync::oneshot::channel();
+    actor.handle_command(crate::commands::ChatStateCommand::StripModelBoundHistory { reply }).await;
+    let outcome = outcome.await.unwrap();
+    assert!(matches!(outcome, crate::StripOutcome::WriteFailed { .. }), "{outcome:?}");
+    assert_eq!(n15w_jsonl(&actor.state.conversation), n15w_jsonl(&before), "memory took a strip whose backup failed");
+    assert_eq!(n15w_jsonl(&disk.history.lock().unwrap()), chat, "the chat file changed");
+    assert_eq!(disk.authority.lock().unwrap().clone(), Some(head), "the authority changed");
+    assert_eq!(disk.backup.lock().unwrap().clone(), None);
 }

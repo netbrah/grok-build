@@ -370,6 +370,11 @@ pub mod native {
         pub before: NativeHistoryBefore,
         pub image_bytes: Arc<[u8]>,
         pub write: Option<NativeRewriteWrite>,
+        /// A strip-flavor rewrite (kp-wedge item 6, harness-lead ruling A): the storage writes the
+        /// pre-strip copy of the chat file durably, under the history lock and after the `before`
+        /// check, before it writes anything else; a copy it cannot make durable refuses the
+        /// rewrite. Set by the settle for a strip intent; it is not a belief about the disk.
+        pub pre_strip_backup: bool,
     }
 
     impl NativeHistoryRewrite {
@@ -387,7 +392,14 @@ pub mod native {
                 },
                 image_bytes: history_jsonl(after)?.into(),
                 write,
+                pre_strip_backup: false,
             })
+        }
+
+        /// Ask the storage for the durable pre-strip copy of the chat file.
+        pub fn with_pre_strip_backup(mut self, backup: bool) -> Self {
+            self.pre_strip_backup = backup;
+            self
         }
     }
 
@@ -404,6 +416,7 @@ pub mod native {
                 before,
                 image_bytes: history_jsonl(after)?.into(),
                 write,
+                pre_strip_backup: false,
             })
         }
     }
