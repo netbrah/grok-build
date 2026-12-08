@@ -1510,7 +1510,18 @@ impl ChatStateActor {
         let before = state::estimate_conversation_tokens(&self.state.conversation);
         self.state.conversation = conversation;
         let after = state::estimate_conversation_tokens(&self.state.conversation);
-        self.state.estimated_tokens_since_model += after.saturating_sub(before);
+        // kp-bud N-me2 (formal HANDOFF-formal-kpbud-estimate-delta.md): the delta alone inherits a
+        // base that already lags the history (a resumed session whose persisted total predates
+        // appended items, or growth that bypassed this helper). Take the larger of the delta and
+        // the gap from the current estimate to the new history, so the estimate ends at
+        // max(estimate + delta, after) and never above it by more than the delta.
+        let delta = after.saturating_sub(before);
+        let estimate = self
+            .state
+            .total_tokens
+            .saturating_add(self.state.estimated_tokens_since_model);
+        let floor_gap = after.saturating_sub(estimate);
+        self.state.estimated_tokens_since_model += delta.max(floor_gap);
     }
 
     fn adopt_native_projection(
