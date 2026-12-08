@@ -2331,7 +2331,7 @@ impl StorageAdapter for JsonlStorageAdapter {
                         // A missing authority.json beside other native control files is a partial
                         // retire, not a session without native authority (as
                         // native_generation_sync treats it).
-                        ["authority.required", "current.json", "backup.json"]
+                        NATIVE_PUBLISHED_FILES
                             .into_iter()
                             .any(|name| native_control_file_present(&native.join(name)))
                     }
@@ -2947,13 +2947,8 @@ impl StorageAdapter for JsonlStorageAdapter {
             let chat = adapter.chat_file(&info);
             let _locks = HistoryIoLocks::acquire(&chat, "ordinary", None)?;
             let native = session.join("native_history");
-            for name in [
-                "authority.json",
-                "authority.required",
-                "current.json",
-                "backup.json",
-            ] {
-                if std::fs::symlink_metadata(native.join(name)).is_ok() {
+            for name in std::iter::once("authority.json").chain(NATIVE_PUBLISHED_FILES) {
+                if native_control_file_present(&native.join(name)) {
                     return Ok(());
                 }
             }
@@ -3378,7 +3373,7 @@ impl JsonlStorageAdapter {
         ) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                for published in ["authority.required", "current.json", "backup.json"] {
+                for published in NATIVE_PUBLISHED_FILES {
                     match std::fs::symlink_metadata(directory.join(published)) {
                         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                         _ => return Err(NativeUnavailable::InvalidReference),
@@ -3771,6 +3766,14 @@ impl NativeDiskLocks {
         Ok(Self { transaction, chat })
     }
 }
+
+/// The native control files that exist beside authority.json. A partial retire can leave any of
+/// them behind with authority.json gone, so none of them may read as "no native authority".
+/// materialized.json is written after the authority and consumed by the chat check
+/// (`s3_recover_selected`), so a stale one plus a restored byte-identical authority.json would
+/// skip that check (kp-wedge a, formal lab@e86dbd3).
+const NATIVE_PUBLISHED_FILES: [&str; 4] =
+    ["authority.required", "current.json", "backup.json", "materialized.json"];
 
 /// Whether a native control file is there, failing closed: anything but NotFound (a permission
 /// or other I/O error included) counts as present, as `native_generation_sync` treats it.
@@ -4819,13 +4822,8 @@ pub(super) struct NonNativeHistoryGuard {
 
 pub(super) fn guard_non_native_history_target(chat: &Path) -> io::Result<NonNativeHistoryGuard> {
     fn reject(native: &Path) -> io::Result<()> {
-        for name in [
-            "authority.json",
-            "authority.required",
-            "current.json",
-            "backup.json",
-        ] {
-            if std::fs::symlink_metadata(native.join(name)).is_ok() {
+        for name in std::iter::once("authority.json").chain(NATIVE_PUBLISHED_FILES) {
+            if native_control_file_present(&native.join(name)) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "native history authority forbids legacy copy/rebuild",
