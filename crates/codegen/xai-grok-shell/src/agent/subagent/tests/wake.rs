@@ -1446,3 +1446,524 @@ async fn aborted_wake_after_a_rejected_commit_keeps_summary_and_chat_file_in_ste
     aborted_wake_summary_agrees_with_the_chat_file(|harness| harness.reject_deferred_start_commit())
         .await;
 }
+
+/// M61 (formal SpawnWake v2, option 3): a wake's spawn history is installed only once WakeStart is
+/// durable. Since 13253394 a fresh ordinary spawn persists its own spawn prefix, so the prior chat
+/// file of `unacked_wake_start_and_abort_fail_closed_without_parking_runner` already equals what an
+/// install at spawn would write, and that test can no longer see the mutant. This variant makes the
+/// child a legacy one (its chat file has no system prompt line, as in the Ruling A legacy fixture),
+/// holds both wake flush acks, and pins that the aborted wake leaves the chat file byte-identical,
+/// so an install at spawn (before WakeStart) shows up as a rewritten chat file.
+#[tokio::test(flavor = "current_thread")]
+async fn unacked_wake_of_a_legacy_child_without_a_system_line_leaves_the_chat_file_unpublished() {
+    use xai_grok_tools::implementations::grok_build::task::backend::{
+        ChannelBackend, SubagentBackend,
+    };
+    use xai_grok_tools::implementations::grok_build::task::coordinator::{
+        CoordinatorConfig, SubagentCoordinator,
+    };
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let meta_dir = tempfile::tempdir().expect("meta dir");
+            let server = xai_grok_test_support::MockInferenceServer::start()
+                .await
+                .expect("mock server");
+            server.set_response("completed output");
+            let id = uuid::Uuid::now_v7().to_string();
+            let mut ordinary_ctx = ctx_with_toggle(HashMap::new());
+            configure_completion_harness(
+                &mut ordinary_ctx,
+                &server,
+                RunShellChildHarnessConfig::new(
+                    meta_dir.path().to_path_buf(),
+                    InitialAttemptBehavior::Normal,
+                ),
+            );
+            let (parent_cmd_tx, parent_cmd_rx) = mpsc::unbounded_channel();
+            ordinary_ctx.parent_cmd_tx = Some(parent_cmd_tx.clone());
+            let usage_ack = tokio::task::spawn_local(acknowledge_parent_usage(parent_cmd_rx));
+            let mut wake_ctx = ctx_with_toggle(HashMap::new());
+            configure_completion_harness(
+                &mut wake_ctx,
+                &server,
+                RunShellChildHarnessConfig::new(
+                    meta_dir.path().to_path_buf(),
+                    InitialAttemptBehavior::Normal,
+                )
+                .hold_wake_flush_acks(),
+            );
+            wake_ctx.parent_cmd_tx = Some(parent_cmd_tx);
+            let child_cwd = ordinary_ctx.parent_cwd.to_string_lossy().into_owned();
+            let (gateway, mut gateway_rx) = test_gateway_with_receiver();
+            let (command_tx, command_rx) =
+                SubagentCoordinator::<RunShellChildTestRunner>::channel();
+            let coordinator = tokio::task::spawn_local(
+                SubagentCoordinator::from_channel(
+                    command_rx,
+                    RunShellChildTestRunner::new([ordinary_ctx, wake_ctx], false, gateway),
+                    CoordinatorConfig::default(),
+                )
+                .run(),
+            );
+            let backend = ChannelBackend::for_coordinator_session(command_tx, "setup-parent");
+            let ordinary = backend
+                .spawn(auto_wake_test_request(&id), None)
+                .await
+                .expect("ordinary spawn");
+            assert!(
+                ordinary.success,
+                "ordinary spawn failed: {:?}",
+                ordinary.error
+            );
+            let child_info = SessionInfo {
+                id: acp::SessionId::new(id.clone()),
+                cwd: child_cwd,
+            };
+            let child_session_dir = crate::session::persistence::session_dir(&child_info);
+            // Legacy child: drop the persisted system prompt line (same fixture as the
+            // aborted-wake summary/chat agreement test below).
+            let chat_path = child_session_dir.join("chat_history.jsonl");
+            let kept: Vec<String> = std::fs::read_to_string(&chat_path)
+                .expect("chat file")
+                .lines()
+                .skip(1)
+                .map(str::to_owned)
+                .collect();
+            std::fs::write(&chat_path, format!("{}\n", kept.join("\n"))).expect("drop the system line");
+            let prior_transcript = std::fs::read(child_session_dir.join("chat_history.jsonl"))
+                .expect("prior transcript");
+            let prior_summary: crate::session::persistence::Summary = serde_json::from_slice(
+                &std::fs::read(child_session_dir.join("summary.json")).expect("prior summary"),
+            )
+            .expect("parse prior summary");
+            let prior_meta =
+                std::fs::read(meta_dir.path().join("meta.json")).expect("prior metadata");
+            while gateway_rx.try_recv().is_ok() {}
+
+            let wake = backend
+                .send_active_message(
+                    ActiveAgentMessageRequest::try_new(&id, "continue").expect("wake request"),
+                )
+                .await;
+            assert_eq!(wake, ActiveAgentMessageOutcome::NotActiveOrFinalizing);
+            let restored = backend
+                .query(&id, true, Some(5_000))
+                .await
+                .expect("restored prior snapshot");
+            assert!(matches!(
+                restored.status,
+                SubagentSnapshotStatus::Completed { ref output, .. }
+                    if output == "completed output"
+            ));
+            assert_eq!(
+                std::fs::read(child_session_dir.join("chat_history.jsonl"))
+                    .expect("transcript after timeout"),
+                prior_transcript
+            );
+            assert_eq!(
+                std::fs::read(meta_dir.path().join("meta.json")).expect("metadata after timeout"),
+                prior_meta
+            );
+            let restored_summary: crate::session::persistence::Summary = serde_json::from_slice(
+                &std::fs::read(child_session_dir.join("summary.json"))
+                    .expect("summary after timeout"),
+            )
+            .expect("parse summary after timeout");
+            assert_eq!(restored_summary.attempt_id, prior_summary.attempt_id);
+            assert_eq!(
+                restored_summary.next_trace_turn,
+                prior_summary.next_trace_turn
+            );
+            assert!(
+                std::iter::from_fn(|| gateway_rx.try_recv().ok()).all(|message| {
+                    !matches!(
+                        message,
+                        xai_acp_lib::AcpClientMessage::ExtNotification(args)
+                            if args.request.params.get().contains("subagent_spawned")
+                    )
+                }),
+                "timed-out wake must not publish a new lifecycle"
+            );
+
+            drop(backend);
+            coordinator.await.expect("coordinator");
+            usage_ack.abort();
+        })
+        .await;
+}
+
+/// NoUnpublishedPrefix (harness-lead): an aborted legacy child whose chat file gained the
+/// subagent system prompt from the wake's install, loaded by id through `session/load` by an
+/// interactive client. The reloaded session must not keep the subagent's prompt.
+/// Caveat: the in-process `session/load` is sent with `_meta.noReplay: true` because a replay
+/// without a client draining it hung the load for more than 60 s. The spawn prefix build that
+/// decides the system prompt runs before replay, so the assertion is expected not to depend on
+/// replay, but that is not proven here. This is a passing regression test that pins the observed
+/// reload behavior (the reloaded head does not keep the subagent prompt); it passed at base
+/// d65fb1fd and at head.
+#[tokio::test(flavor = "current_thread")]
+async fn interactive_session_load_of_an_aborted_legacy_child_does_not_keep_the_subagent_prompt() {
+    use crate::session::storage::StorageAdapter;
+    use xai_grok_sampling_types::conversation::ConversationItem;
+    use xai_grok_tools::implementations::grok_build::task::backend::{
+        ChannelBackend, SubagentBackend,
+    };
+    use xai_grok_tools::implementations::grok_build::task::coordinator::{
+        CoordinatorConfig, SubagentCoordinator,
+    };
+    const SUBAGENT_PROMPT_MARK: &str = "focused worker delegated a specific task";
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let meta_dir = tempfile::tempdir().expect("meta dir");
+            let server = xai_grok_test_support::MockInferenceServer::start()
+                .await
+                .expect("mock server");
+            server.set_response("completed output");
+            let id = uuid::Uuid::now_v7().to_string();
+            let mut ordinary_ctx = ctx_with_toggle(HashMap::new());
+            configure_completion_harness(
+                &mut ordinary_ctx,
+                &server,
+                RunShellChildHarnessConfig::new(
+                    meta_dir.path().to_path_buf(),
+                    InitialAttemptBehavior::Normal,
+                ),
+            );
+            let (parent_cmd_tx, parent_cmd_rx) = mpsc::unbounded_channel();
+            ordinary_ctx.parent_cmd_tx = Some(parent_cmd_tx.clone());
+            let usage_ack = tokio::task::spawn_local(acknowledge_parent_usage(parent_cmd_rx));
+            let mut wake_ctx = ctx_with_toggle(HashMap::new());
+            configure_completion_harness(
+                &mut wake_ctx,
+                &server,
+                RunShellChildHarnessConfig::new(
+                    meta_dir.path().to_path_buf(),
+                    InitialAttemptBehavior::Normal,
+                )
+                .reject_deferred_start_commit(),
+            );
+            wake_ctx.parent_cmd_tx = Some(parent_cmd_tx);
+            let child_cwd = ordinary_ctx.parent_cwd.to_string_lossy().into_owned();
+            let (gateway, mut gateway_rx) = test_gateway_with_receiver();
+            let (command_tx, command_rx) =
+                SubagentCoordinator::<RunShellChildTestRunner>::channel();
+            let coordinator = tokio::task::spawn_local(
+                SubagentCoordinator::from_channel(
+                    command_rx,
+                    RunShellChildTestRunner::new([ordinary_ctx, wake_ctx], false, gateway),
+                    CoordinatorConfig::default(),
+                )
+                .run(),
+            );
+            let backend = ChannelBackend::for_coordinator_session(command_tx, "setup-parent");
+            let ordinary = backend
+                .spawn(auto_wake_test_request(&id), None)
+                .await
+                .expect("ordinary spawn");
+            assert!(ordinary.success, "ordinary spawn failed: {:?}", ordinary.error);
+            let child_info = SessionInfo {
+                id: acp::SessionId::new(id.clone()),
+                cwd: child_cwd.clone(),
+            };
+            let child_session_dir = crate::session::persistence::session_dir(&child_info);
+            let chat_path = child_session_dir.join("chat_history.jsonl");
+            let kept: Vec<String> = std::fs::read_to_string(&chat_path)
+                .expect("chat file")
+                .lines()
+                .skip(1)
+                .map(str::to_owned)
+                .collect();
+            std::fs::write(&chat_path, format!("{}\n", kept.join("\n"))).expect("drop the system line");
+            let summary_path = child_session_dir.join("summary.json");
+            let mut summary_json: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&summary_path).expect("summary"))
+                    .expect("summary json");
+            summary_json["num_chat_messages"] = kept.len().into();
+            std::fs::write(&summary_path, serde_json::to_vec_pretty(&summary_json).expect("encode"))
+                .expect("legacy summary");
+            while gateway_rx.try_recv().is_ok() {}
+
+            assert_eq!(
+                backend
+                    .send_active_message(
+                        ActiveAgentMessageRequest::try_new(&id, "continue").expect("wake request")
+                    )
+                    .await,
+                ActiveAgentMessageOutcome::NotActiveOrFinalizing
+            );
+            backend
+                .query(&id, true, Some(5_000))
+                .await
+                .expect("restored prior snapshot");
+            drop(backend);
+            coordinator.await.expect("coordinator");
+            usage_ack.abort();
+
+            let aborted_chat = std::fs::read_to_string(&chat_path).expect("chat after the abort");
+
+            // Interactive `session/load` by id.
+            use acp::Agent as _;
+            use crate::agent::config::Config as AgentConfig;
+            use xai_grok_login::{AuthManager, GrokComConfig};
+            let auth_dir = tempfile::tempdir().expect("auth dir");
+            let auth_manager = std::sync::Arc::new(AuthManager::new(
+                auth_dir.path(),
+                GrokComConfig::default(),
+            ));
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let agent = crate::agent::mvp_agent::MvpAgent::new(
+                GatewaySender::new(tx),
+                &AgentConfig::default(),
+                auth_manager,
+                None,
+                None,
+            )
+            .expect("valid test config");
+            agent
+                .initialize(acp::InitializeRequest::new(acp::ProtocolVersion::V1))
+                .await
+                .expect("initialize");
+            let loaded = agent
+                .load_session(
+                    acp::LoadSessionRequest::new(
+                        acp::SessionId::new(id.clone()),
+                        std::path::PathBuf::from(&child_cwd),
+                    )
+                    .meta(
+                        serde_json::json!({ "noReplay": true })
+                            .as_object()
+                            .cloned(),
+                    ),
+                )
+                .await;
+            let loaded = loaded.expect("session/load by id");
+            let _ = loaded;
+            let handle = agent
+                .resident_handle(&acp::SessionId::new(id.clone()))
+                .expect("loaded session is resident");
+            let conversation = handle.chat_state_handle.get_conversation().await;
+            let head = match conversation.first() {
+                Some(ConversationItem::System(sys)) => sys.content.to_string(),
+                other => format!("{other:?}"),
+            };
+            assert!(
+                aborted_chat.contains(SUBAGENT_PROMPT_MARK),
+                "fixture: the aborted legacy child's chat file holds the wake-installed subagent prompt"
+            );
+            assert!(
+                !head.contains(SUBAGENT_PROMPT_MARK),
+                "the interactive reload kept the wake-installed subagent system prompt"
+            );
+        })
+        .await;
+}
+
+/// Drift reopen (harness-lead): the aborted legacy child's chat file carries a stale
+/// "Current Date" in the wake-installed subagent prompt (builder.rs:1342-1372 renders it
+/// from the clock); a reopen must not keep that stale date (spawn.rs:1552-1562 never refreshes
+/// the reminder). The stored date is rewritten to 2001-02-03 before the interactive session/load.
+/// NoUnpublishedPrefix (harness-lead): an aborted legacy child whose chat file gained the
+/// subagent system prompt from the wake's install, loaded by id through `session/load` by an
+/// interactive client. The reloaded session must not keep the subagent's prompt.
+/// Caveat: the in-process `session/load` is sent with `_meta.noReplay: true` because a replay
+/// without a client draining it hung the load for more than 60 s. The spawn prefix build that
+/// decides the system prompt runs before replay, so the assertion is expected not to depend on
+/// replay, but that is not proven here. This is a passing regression test that pins the observed
+/// reload behavior (the reloaded head does not keep the subagent prompt); it passed at base
+/// d65fb1fd and at head.
+#[tokio::test(flavor = "current_thread")]
+async fn interactive_session_load_of_an_aborted_legacy_child_does_not_keep_a_stale_current_date() {
+    use crate::session::storage::StorageAdapter;
+    use xai_grok_sampling_types::conversation::ConversationItem;
+    use xai_grok_tools::implementations::grok_build::task::backend::{
+        ChannelBackend, SubagentBackend,
+    };
+    use xai_grok_tools::implementations::grok_build::task::coordinator::{
+        CoordinatorConfig, SubagentCoordinator,
+    };
+    const SUBAGENT_PROMPT_MARK: &str = "focused worker delegated a specific task";
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let meta_dir = tempfile::tempdir().expect("meta dir");
+            let server = xai_grok_test_support::MockInferenceServer::start()
+                .await
+                .expect("mock server");
+            server.set_response("completed output");
+            let id = uuid::Uuid::now_v7().to_string();
+            let mut ordinary_ctx = ctx_with_toggle(HashMap::new());
+            configure_completion_harness(
+                &mut ordinary_ctx,
+                &server,
+                RunShellChildHarnessConfig::new(
+                    meta_dir.path().to_path_buf(),
+                    InitialAttemptBehavior::Normal,
+                ),
+            );
+            let (parent_cmd_tx, parent_cmd_rx) = mpsc::unbounded_channel();
+            ordinary_ctx.parent_cmd_tx = Some(parent_cmd_tx.clone());
+            let usage_ack = tokio::task::spawn_local(acknowledge_parent_usage(parent_cmd_rx));
+            let mut wake_ctx = ctx_with_toggle(HashMap::new());
+            configure_completion_harness(
+                &mut wake_ctx,
+                &server,
+                RunShellChildHarnessConfig::new(
+                    meta_dir.path().to_path_buf(),
+                    InitialAttemptBehavior::Normal,
+                )
+                .reject_deferred_start_commit(),
+            );
+            wake_ctx.parent_cmd_tx = Some(parent_cmd_tx);
+            let child_cwd = ordinary_ctx.parent_cwd.to_string_lossy().into_owned();
+            let (gateway, mut gateway_rx) = test_gateway_with_receiver();
+            let (command_tx, command_rx) =
+                SubagentCoordinator::<RunShellChildTestRunner>::channel();
+            let coordinator = tokio::task::spawn_local(
+                SubagentCoordinator::from_channel(
+                    command_rx,
+                    RunShellChildTestRunner::new([ordinary_ctx, wake_ctx], false, gateway),
+                    CoordinatorConfig::default(),
+                )
+                .run(),
+            );
+            let backend = ChannelBackend::for_coordinator_session(command_tx, "setup-parent");
+            let ordinary = backend
+                .spawn(auto_wake_test_request(&id), None)
+                .await
+                .expect("ordinary spawn");
+            assert!(ordinary.success, "ordinary spawn failed: {:?}", ordinary.error);
+            let child_info = SessionInfo {
+                id: acp::SessionId::new(id.clone()),
+                cwd: child_cwd.clone(),
+            };
+            let child_session_dir = crate::session::persistence::session_dir(&child_info);
+            let chat_path = child_session_dir.join("chat_history.jsonl");
+            let kept: Vec<String> = std::fs::read_to_string(&chat_path)
+                .expect("chat file")
+                .lines()
+                .skip(1)
+                .map(str::to_owned)
+                .collect();
+            std::fs::write(&chat_path, format!("{}\n", kept.join("\n"))).expect("drop the system line");
+            let summary_path = child_session_dir.join("summary.json");
+            let mut summary_json: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&summary_path).expect("summary"))
+                    .expect("summary json");
+            summary_json["num_chat_messages"] = kept.len().into();
+            std::fs::write(&summary_path, serde_json::to_vec_pretty(&summary_json).expect("encode"))
+                .expect("legacy summary");
+            while gateway_rx.try_recv().is_ok() {}
+
+            assert_eq!(
+                backend
+                    .send_active_message(
+                        ActiveAgentMessageRequest::try_new(&id, "continue").expect("wake request")
+                    )
+                    .await,
+                ActiveAgentMessageOutcome::NotActiveOrFinalizing
+            );
+            backend
+                .query(&id, true, Some(5_000))
+                .await
+                .expect("restored prior snapshot");
+            drop(backend);
+            coordinator.await.expect("coordinator");
+            usage_ack.abort();
+
+            let aborted_chat = std::fs::read_to_string(&chat_path).expect("chat after the abort");
+
+            // Make the stored Current Date stale.
+            let stale_chat = regex_replace_current_date(&aborted_chat);
+            assert_ne!(stale_chat, aborted_chat, "fixture: the stored prompt has a Current Date");
+            std::fs::write(&chat_path, &stale_chat).expect("stale date");
+
+            // Interactive `session/load` by id.
+            use acp::Agent as _;
+            use crate::agent::config::Config as AgentConfig;
+            use xai_grok_login::{AuthManager, GrokComConfig};
+            let auth_dir = tempfile::tempdir().expect("auth dir");
+            let auth_manager = std::sync::Arc::new(AuthManager::new(
+                auth_dir.path(),
+                GrokComConfig::default(),
+            ));
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let agent = crate::agent::mvp_agent::MvpAgent::new(
+                GatewaySender::new(tx),
+                &AgentConfig::default(),
+                auth_manager,
+                None,
+                None,
+            )
+            .expect("valid test config");
+            agent
+                .initialize(acp::InitializeRequest::new(acp::ProtocolVersion::V1))
+                .await
+                .expect("initialize");
+            let loaded = agent
+                .load_session(
+                    acp::LoadSessionRequest::new(
+                        acp::SessionId::new(id.clone()),
+                        std::path::PathBuf::from(&child_cwd),
+                    )
+                    .meta(
+                        serde_json::json!({ "noReplay": true })
+                            .as_object()
+                            .cloned(),
+                    ),
+                )
+                .await;
+            let loaded = loaded.expect("session/load by id");
+            let _ = loaded;
+            let handle = agent
+                .resident_handle(&acp::SessionId::new(id.clone()))
+                .expect("loaded session is resident");
+            let conversation = handle.chat_state_handle.get_conversation().await;
+            let head = match conversation.first() {
+                Some(ConversationItem::System(sys)) => sys.content.to_string(),
+                other => format!("{other:?}"),
+            };
+            assert!(
+                aborted_chat.contains(SUBAGENT_PROMPT_MARK),
+                "fixture: the aborted legacy child's chat file holds the wake-installed subagent prompt"
+            );
+            assert!(
+                !head.contains(SUBAGENT_PROMPT_MARK),
+                "the interactive reload kept the wake-installed subagent system prompt"
+            );
+            assert!(
+                !head.contains("Current Date: 2001-02-03") && !stale_in_conversation(&conversation),
+                "the interactive reload kept a stale Current Date"
+            );
+        })
+        .await;
+}
+
+fn regex_replace_current_date(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.split_inclusive('\n') {
+        if let Some(pos) = line.find("Current Date: ") {
+            let start = pos + "Current Date: ".len();
+            let end = line[start..]
+                .find(|c: char| !(c.is_ascii_digit() || c == '-'))
+                .map(|i| start + i)
+                .unwrap_or(line.len());
+            out.push_str(&line[..start]);
+            out.push_str("2001-02-03");
+            out.push_str(&line[end..]);
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+fn stale_in_conversation(
+    conversation: &[xai_grok_sampling_types::conversation::ConversationItem],
+) -> bool {
+    conversation.iter().any(|item| format!("{item:?}").contains("2001-02-03"))
+}
