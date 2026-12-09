@@ -1067,3 +1067,139 @@ async fn started_wake_with_failed_metadata_write_preserves_prior_durable_artifac
 }
 
 mod mod_adapter_tests;
+
+/// formal SpawnWake v2, option 3 (lab f19e570): the wake installs its spawn history only after
+/// WakeStart is durable, before the gated turn is released. When that install fails, the wake
+/// aborts the way a start-flush miss does: the prior completion, summary, metadata and chat file
+/// stay as they were and no new lifecycle is published.
+#[tokio::test(flavor = "current_thread")]
+async fn failed_deferred_history_install_aborts_the_wake_like_a_flush_miss() {
+    use xai_grok_tools::implementations::grok_build::task::backend::{
+        ChannelBackend, SubagentBackend,
+    };
+    use xai_grok_tools::implementations::grok_build::task::coordinator::{
+        CoordinatorConfig, SubagentCoordinator,
+    };
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let meta_dir = tempfile::tempdir().expect("meta dir");
+            let server = xai_grok_test_support::MockInferenceServer::start()
+                .await
+                .expect("mock server");
+            server.set_response("completed output");
+            let id = uuid::Uuid::now_v7().to_string();
+            let mut ordinary_ctx = ctx_with_toggle(HashMap::new());
+            configure_completion_harness(
+                &mut ordinary_ctx,
+                &server,
+                RunShellChildHarnessConfig::new(
+                    meta_dir.path().to_path_buf(),
+                    InitialAttemptBehavior::Normal,
+                ),
+            );
+            let (parent_cmd_tx, parent_cmd_rx) = mpsc::unbounded_channel();
+            ordinary_ctx.parent_cmd_tx = Some(parent_cmd_tx.clone());
+            let usage_ack = tokio::task::spawn_local(acknowledge_parent_usage(parent_cmd_rx));
+            let mut wake_ctx = ctx_with_toggle(HashMap::new());
+            configure_completion_harness(
+                &mut wake_ctx,
+                &server,
+                RunShellChildHarnessConfig::new(
+                    meta_dir.path().to_path_buf(),
+                    InitialAttemptBehavior::Normal,
+                )
+                .fail_deferred_history_install(),
+            );
+            wake_ctx.parent_cmd_tx = Some(parent_cmd_tx);
+            let child_cwd = ordinary_ctx.parent_cwd.to_string_lossy().into_owned();
+            let (gateway, mut gateway_rx) = test_gateway_with_receiver();
+            let (command_tx, command_rx) =
+                SubagentCoordinator::<RunShellChildTestRunner>::channel();
+            let coordinator = tokio::task::spawn_local(
+                SubagentCoordinator::from_channel(
+                    command_rx,
+                    RunShellChildTestRunner::new([ordinary_ctx, wake_ctx], false, gateway),
+                    CoordinatorConfig::default(),
+                )
+                .run(),
+            );
+            let backend = ChannelBackend::for_coordinator_session(command_tx, "setup-parent");
+            let ordinary = backend
+                .spawn(auto_wake_test_request(&id), None)
+                .await
+                .expect("ordinary spawn");
+            assert!(ordinary.success, "ordinary spawn failed: {:?}", ordinary.error);
+            let child_info = SessionInfo {
+                id: acp::SessionId::new(id.clone()),
+                cwd: child_cwd,
+            };
+            let child_session_dir = crate::session::persistence::session_dir(&child_info);
+            let prior_transcript = std::fs::read(child_session_dir.join("chat_history.jsonl"))
+                .expect("prior transcript");
+            let prior_summary: crate::session::persistence::Summary = serde_json::from_slice(
+                &std::fs::read(child_session_dir.join("summary.json")).expect("prior summary"),
+            )
+            .expect("parse prior summary");
+            let prior_meta =
+                std::fs::read(meta_dir.path().join("meta.json")).expect("prior metadata");
+            while gateway_rx.try_recv().is_ok() {}
+
+            let wake = backend
+                .send_active_message(
+                    ActiveAgentMessageRequest::try_new(&id, "continue").expect("wake request"),
+                )
+                .await;
+            assert_eq!(wake, ActiveAgentMessageOutcome::NotActiveOrFinalizing);
+            let restored = backend
+                .query(&id, true, Some(5_000))
+                .await
+                .expect("restored prior snapshot");
+            assert!(
+                matches!(
+                    restored.status,
+                    SubagentSnapshotStatus::Completed { ref output, .. }
+                        if output == "completed output"
+                ),
+                "expected the restored completion, got {:?}",
+                restored.status
+            );
+            assert_eq!(
+                std::fs::read(child_session_dir.join("chat_history.jsonl"))
+                    .expect("transcript after the failed install"),
+                prior_transcript,
+                "the failed install changed the chat file"
+            );
+            assert_eq!(
+                std::fs::read(meta_dir.path().join("meta.json"))
+                    .expect("metadata after the failed install"),
+                prior_meta
+            );
+            let restored_summary: crate::session::persistence::Summary = serde_json::from_slice(
+                &std::fs::read(child_session_dir.join("summary.json"))
+                    .expect("summary after the failed install"),
+            )
+            .expect("parse summary after the failed install");
+            assert_eq!(restored_summary.attempt_id, prior_summary.attempt_id);
+            assert_eq!(
+                restored_summary.next_trace_turn,
+                prior_summary.next_trace_turn
+            );
+            assert!(
+                std::iter::from_fn(|| gateway_rx.try_recv().ok()).all(|message| {
+                    !matches!(
+                        message,
+                        xai_acp_lib::AcpClientMessage::ExtNotification(args)
+                            if args.request.params.get().contains("subagent_spawned")
+                    )
+                }),
+                "a wake whose install failed must not publish a new lifecycle"
+            );
+
+            drop(backend);
+            coordinator.await.expect("coordinator");
+            usage_ack.abort();
+        })
+        .await;
+}
