@@ -292,15 +292,21 @@ MUTANTS = [
          new=("            adapter\n"
               "                .native_phase(\"authority_rename\")\n"),
          pkg="xai-grok-shell", tests=["native_wedge_compound_rewrite_after_a_foreign_write_is_refused"]),
-    dict(id="M50", rule="item 4: the compound rewrite checks `before` before it writes any native file",
+    dict(id="M50a", rule="item 4: the compound rewrite checks `before` (nofollow, exact bytes) before it writes any native file",
          file=f"{SH}/session/storage/jsonl/mod.rs",
-         # Compound arm only: the plain arm gained its own `let before = read_before()?;` (ruling A,
-         # d65fb1fd) at 16 spaces, which contains the 12-space form; anchoring on the newline keeps
-         # the match to the 12-space compound line.
+         # Compound arm only: the plain arm's `let before = read_before()?;` is at 16 spaces, which
+         # contains the 12-space form; anchoring on the newline keeps the match to the compound line.
          old="\n            let before = read_before()?;\n",
          new="\n            let before = std::fs::read(&chat).map_err(|_| NativeUnavailable::StaleHistory)?;\n",
-         pkg="xai-grok-shell", tests=["native_wedge_compound_rewrite_after_a_foreign_write_is_refused"],
-         equivalent=True, why="the boundary check and the re-derived commit (it binds raw_digest of the same bytes, jsonl/mod.rs:2422-2440) refuse a foreign change before any native file is written"),
+         pkg="xai-grok-shell", tests=["native_wedge_compound_rewrite_over_a_reserialized_chat_refuses_as_stale",
+                                      "native_wedge_compound_rewrite_over_a_symlinked_chat_writes_no_native_file",
+                                      "native_wedge_compound_rewrite_after_a_foreign_write_is_refused"]),
+    dict(id="M50b", rule="item 4 / ruling A: the plain arm checks `before` (nofollow, exact bytes) before the backup and the write",
+         file=f"{SH}/session/storage/jsonl/mod.rs",
+         old="\n                let before = read_before()?;\n",
+         new="\n                let before = std::fs::read(&chat).map_err(|_| NativeUnavailable::StaleHistory)?;\n",
+         pkg="xai-grok-shell", tests=["native_wedge_guarded_plain_replace_refuses_a_resumed_legacy_file",
+                                      "native_wedge_plain_rewrite_after_a_foreign_write_is_refused"]),
     dict(id="M49", rule="item 4: a restart reuses the quarantine copy of the same bytes",
          file=f"{SH}/session/storage/jsonl/mod.rs",
          old="        let same = std::fs::read(&quarantine).is_ok_and(|existing| existing == contents);\n",
@@ -314,12 +320,12 @@ MUTANTS = [
          pkg="xai-chat-state", tests=["kpw6b_a_landed_strip_has_its_pre_strip_backup"]),
     dict(id="M52", rule="ruling A: the plain arm ignores a failed backup",
          file=f"{SH}/session/storage/jsonl/mod.rs",
-         old="                    durable_pre_strip_backup(&chat, &before).map_err(native_io_error)?;\n",
+         old="                    durable_pre_strip_backup(&chat, &before).map_err(pre_strip_backup_error)?;\n",
          new="                    let _ = durable_pre_strip_backup(&chat, &before);\n",
          pkg="xai-grok-shell", tests=["native_wedge_strip_rewrite_refuses_when_the_backup_cannot_be_made_durable"]),
     dict(id="M53", rule="ruling A: the compound arm ignores a failed backup",
          file=f"{SH}/session/storage/jsonl/mod.rs",
-         old="                durable_pre_strip_backup(&chat, &before).map_err(native_io_error)?;\n            }\n",
+         old="                durable_pre_strip_backup(&chat, &before).map_err(pre_strip_backup_error)?;\n            }\n",
          new="                let _ = durable_pre_strip_backup(&chat, &before);\n            }\n",
          pkg="xai-grok-shell", tests=["native_wedge_strip_rewrite_refuses_when_the_backup_cannot_be_made_durable"]),
     dict(id="M54", rule="ruling A: the backup is not made durable (no file fsync)",
@@ -333,6 +339,70 @@ MUTANTS = [
          old="    file.write_all(bytes)?;\n    super::sync_file_durable(&file)?;\n",
          new="    file.write_all(&bytes[..bytes.len() / 2])?;\n    super::sync_file_durable(&file)?;\n",
          pkg="xai-grok-shell", tests=["native_wedge_strip_rewrite_writes_the_pre_strip_backup"]),
+    # formal kp-wedge verdict (lab f19e570): the torn quarantine copy (LoadNormalizeQ).
+    dict(id="M56", rule="quarantine: the copy is written in place (no staging + rename), so a crash can tear it",
+         file=f"{SH}/session/storage/jsonl/mod.rs",
+         old=("    let mut file = OpenOptions::new()\n"
+              "        .write(true)\n"
+              "        .create(true)\n"
+              "        .truncate(true)\n"
+              "        .open(&staging)?;\n"),
+         new=("    let staging = quarantine.clone();\n"
+              "    let mut file = OpenOptions::new()\n"
+              "        .write(true)\n"
+              "        .create_new(true)\n"
+              "        .open(&staging)?;\n"),
+         pkg="xai-grok-shell", tests=["native_wedge_lossy_load_after_a_torn_quarantine_copy_recovers_and_rewrites"]),
+    dict(id="M57", rule="quarantine: a non-regular quarantine name (a symlink) is replaced instead of refused",
+         file=f"{SH}/session/storage/jsonl/mod.rs",
+         old="        Ok(meta) if !meta.file_type().is_file() => {\n",
+         new="        Ok(meta) if meta.file_type().is_dir() => {\n",
+         pkg="xai-grok-shell", tests=["n15x_lossy_load_without_a_durable_quarantine_refuses_every_rewrite"]),
+    dict(id="M58", rule="quarantine: a differing digest-named copy is kept (a torn copy is trusted)",
+         file=f"{SH}/session/storage/jsonl/mod.rs",
+         old="        Ok(_) if std::fs::read(&quarantine)? == contents => {\n",
+         new="        Ok(_) => {\n",
+         pkg="xai-grok-shell", tests=["native_wedge_lossy_load_after_a_torn_quarantine_copy_recovers_and_rewrites"]),
+    # formal b2: a backup failure replies WriteFailed directly.
+    dict(id="M59", rule="b2: a backup failure goes through the landed read (Indeterminate when it cannot answer)",
+         file=f"{CS}/actor/mutations.rs",
+         old="                Ok(Ok(Err(NativeUnavailable::StaleHistory | NativeUnavailable::BackupNotDurable))) => {\n",
+         new="                Ok(Ok(Err(NativeUnavailable::StaleHistory))) => {\n",
+         pkg="xai-chat-state", tests=["kpw6b_a_backup_failure_replies_write_failed_without_the_landed_read"]),
+    dict(id="M60", rule="b2: the storage reports a backup failure as an unknown I/O outcome",
+         file=f"{SH}/session/storage/jsonl/mod.rs",
+         old="durable_pre_strip_backup(&chat, &before).map_err(pre_strip_backup_error)?;",
+         new="durable_pre_strip_backup(&chat, &before).map_err(native_io_error)?;",
+         count=2,
+         pkg="xai-grok-shell", tests=["native_wedge_strip_rewrite_refuses_when_the_backup_cannot_be_made_durable"]),
+    # formal SpawnWake v2 option 3: the wake's install is deferred until WakeStart is durable.
+    dict(id="M61", rule="wake: the spawn installs at spawn (not deferred)",
+         file=f"{SH}/session/acp_session_impl/spawn.rs",
+         old="        if startup_hints.defer_history_install {\n",
+         new="        if false {\n",
+         pkg="xai-grok-shell", tests=["unacked_wake_start_and_abort_fail_closed_without_parking_runner"]),
+    dict(id="M62", rule="wake: a failed deferred install is ignored (the wake goes on)",
+         file=f"{SH}/agent/subagent/handle_request.rs",
+         old="                            installed\n                        }\n                    };\n",
+         new="                            true\n                        }\n                    };\n",
+         pkg="xai-grok-shell", tests=["failed_deferred_history_install_aborts_the_wake_like_a_flush_miss"]),
+    dict(id="M63", rule="wake: the deferred install is dropped (never installed, reported as landed)",
+         file=f"{SH}/session/acp_session_impl/spawn.rs",
+         old=("    chat_state_handle\n"
+              "        .replace_conversation_guarded_acked(conversation)\n"
+              "        .await\n"),
+         new=("    let _ = (chat_state_handle, conversation);\n"
+              "    true\n"),
+         pkg="xai-grok-shell", tests=["agent::subagent::tests::wake::", "--skip", "mod_adapter_tests"]),
+    dict(id="M64", rule="wake: the acked guarded replace replies before its settle",
+         file=f"{CS}/actor/mod.rs",
+         old=("            ChatStateCommand::ReplaceConversationGuardedAcked { items, reply } => {\n"
+              "                self.replace_conversation_guarded(items);\n"
+              "                let installed = if self.state.native.pending_rewrite.is_some() {\n"),
+         new=("            ChatStateCommand::ReplaceConversationGuardedAcked { items, reply } => {\n"
+              "                self.replace_conversation_guarded(items);\n"
+              "                let installed = if false {\n"),
+         pkg="xai-grok-shell", tests=["agent::subagent::tests::wake::", "--skip", "mod_adapter_tests"]),
 ]
 
 
