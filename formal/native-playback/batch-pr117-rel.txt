@@ -1,0 +1,8 @@
+FormLatchRelease FL_rel__NoFlipExceptAfterCompaction
+FormLatchRelease FL_rel__LatchClearsOnlyAtCompaction
+FormLatchRelease FL_rel__NoRawReplayWhileLatched
+FormLatchRelease FL_rel__F2Safe
+FormLatchRelease FL_rel__ResumeRestoresLatch
+FormLatchRelease FL_rel__F6Test
+FormLatchRelease FL_rel__W_f6
+FormLatchRelease FL_rel__W_f1

@@ -1,0 +1,11 @@
+--- a/SiteAgreementU3.tla	2026-12-09 14:08:11.196155402 -0500
++++ b/SiteAgreementU3.tla	2026-12-09 14:08:11.196155402 -0500
+@@ -79,7 +79,7 @@
+               s3  == CASE SITE3 = "own"  -> Sel(r, xa)         \* sampler_turn.rs:503-508
+                        [] SITE3 = "apex" -> (r.b = "msgs" /\ adm) \* reads request.search_admission
+                        [] OTHER -> s1
+-              enforce == SITE3 \in {"apex", "storedPost"} /\ s1 /\ ~adm   \* step 3: typed, not retried
++              enforce == FALSE   \* step 3: typed, not retried
+               keep == adm /\ r.b \in {"msgs", "resp"}
+               rw  == ~enforce /\ s3 /\ ~keep /\ hist
+           IN /\ stored' = Md(s1) /\ m2' = Md(s2) /\ m3' = Md(s3) /\ reqAdm' = adm
