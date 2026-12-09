@@ -112,3 +112,13 @@ new-model violations (all expected; none in a shipped-shape safety row):
 - LoadNormalizeQF: every safety row P (540). RewritesLand/QuarantineSettles V under QFIX=FALSE (old torn-copy shape, control) and, under QFIX=TRUE, only QINIT=nonreg_b with a lossy start (Xr): a non-regular digest-named quarantine (a foreign act) refuses every rewrite (fail closed, TRACES.txt). QFIX=TRUE torn_a/torn_b/other/none: RewritesLand P.
 - SpawnMissing: shipped MISS="empty": all P. V only under MISS="stale" (pre-13253394 / mutant M65: FreshLands) and MISS="any" (mutant M66: NoBypass, NoResurrect).
 - SpawnWakeD (ABORT=defer): V only with ILATE=TRUE (deferred install Indeterminate, write lands after the abort decision): SummaryAgree V iff WFIELDS=FALSE (whole-summary WakeAbort restore, as shipped); NoUnpublishedPrefix V with RAW regardless of WFIELDS. AbortHistoryEquivalent, NoLostUpdate, NoWedge, NoResurrect, NoTranscriptLoss, WakeSettles P in all 48 combos.
+
+SpawnWakeD rerun with CREJ (registry commit rejected after the deferred install landed,
+handle_request.rs:2162-2171 -> teardown abort :2211-2217); supersedes the 384 SWD rows above
+(spec/SpawnWakeD.tla at this commit). logs/r5b-swd/summary.tsv, 768 rows, 0 without "Finished in".
+command: JAVA=<java> TLA2TOOLS=<jar> JOBS=14 ./run-mac-5b.sh batch-5b-swd.txt logs/r5b-swd (M4 Max)
+totals: generated 11488, distinct 6560, max depth 7
+  AbortHistoryEquivalent, NoLostUpdate, NoResurrect, NoTranscriptLoss, NoWedge, WakeSettles: P 96/96 each
+  SummaryAgree V 24/96: exactly WFIELDS=FALSE with (ILATE or CREJ), AUTH in {none, cmp}
+  NoUnpublishedPrefix V 24/96: exactly RAW with (ILATE or CREJ), AUTH in {none, cmp}
+  WFIELDS=TRUE: SummaryAgree P in every row.
