@@ -903,6 +903,15 @@ impl ChatStateActor {
             ChatStateCommand::ReplaceConversationGuarded { items } => {
                 self.replace_conversation_guarded(items);
             }
+            ChatStateCommand::ReplaceConversationGuardedAcked { items, reply } => {
+                self.replace_conversation_guarded(items);
+                let installed = if self.state.native.pending_rewrite.is_some() {
+                    self.settle_native_rewrite().await
+                } else {
+                    true
+                };
+                let _ = reply.send(installed);
+            }
             ChatStateCommand::ReplaceConversationForCompactionAcked { items, reply } => {
                 self.replace_conversation(items, true);
                 let installed = if self.state.native.pending_rewrite.is_some() {
