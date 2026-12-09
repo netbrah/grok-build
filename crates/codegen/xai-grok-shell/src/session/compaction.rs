@@ -208,8 +208,9 @@ impl From<PrefireOutcome> for PrefirePass1Run {
 /// replace is sent, so a test can land a chat-state command inside that window deterministically.
 #[cfg(test)]
 thread_local! {
-    pub(crate) static AFTER_RETENTION_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-        const { std::cell::RefCell::new(None) };
+    pub(crate) static AFTER_RETENTION_READ: std::cell::RefCell<
+        Option<Box<dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>>>,
+    > = const { std::cell::RefCell::new(None) };
 }
 #[cfg(test)]
 #[path = "compaction_codex_remote_v2_tests.rs"]
@@ -1666,7 +1667,7 @@ impl SessionActor {
         let snapshot_len = snapshot.conversation_len;
         #[cfg(test)]
         if let Some(hook) = AFTER_RETENTION_READ.with(|slot| slot.borrow_mut().take()) {
-            hook();
+            hook().await;
         }
         if pending.is_empty() {
             return snapshot_len;
