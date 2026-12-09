@@ -1403,6 +1403,16 @@ async fn aborted_wake_summary_agrees_with_the_chat_file(
             assert_eq!(after.attempt_id, prior_summary.attempt_id);
             assert_eq!(after.next_trace_turn, prior_summary.next_trace_turn);
             assert_eq!(after.current_model_id, prior_summary.current_model_id);
+            // Ruling A (formal SummaryAgree): the summary's update counter follows updates.jsonl.
+            let updates_lines = std::fs::read_to_string(child_session_dir.join("updates.jsonl"))
+                .expect("updates file")
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .count();
+            assert_eq!(
+                after.num_messages, updates_lines,
+                "the aborted wake left summary num_messages out of step with updates.jsonl"
+            );
         })
         .await;
 }
