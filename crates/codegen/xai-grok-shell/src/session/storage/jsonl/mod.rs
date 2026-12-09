@@ -2450,7 +2450,16 @@ impl StorageAdapter for JsonlStorageAdapter {
                 if compound {
                     return Err(NativeUnavailable::StaleHistory);
                 }
-                let before = read_before()?;
+                // A fresh session has no chat file yet (the spawn install,
+                // spawn.rs `install_spawned_conversation`): with an empty `before` a missing
+                // file is the empty history. Anything else still goes through `read_before`.
+                let missing_and_empty = rewrite.before.byte_len == 0
+                    && rewrite.before.raw_digest == digest(b"")
+                    && matches!(
+                        std::fs::symlink_metadata(&chat),
+                        Err(error) if error.kind() == io::ErrorKind::NotFound
+                    );
+                let before = if missing_and_empty { Vec::new() } else { read_before()? };
                 if rewrite.pre_strip_backup {
                     durable_pre_strip_backup(&chat, &before).map_err(pre_strip_backup_error)?;
                 }
