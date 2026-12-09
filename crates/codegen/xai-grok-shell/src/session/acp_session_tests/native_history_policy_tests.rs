@@ -83,7 +83,7 @@ impl NativeHistorySession {
             max_retries: Some(max_attempts),
             ..Default::default()
         };
-        let info = resumed_info.unwrap_or_else(|| crate::session::info::Info {
+        let mut info = resumed_info.unwrap_or_else(|| crate::session::info::Info {
             id: acp::SessionId::new(format!(
                 "native-history-{}",
                 directory.path().file_name().unwrap().to_string_lossy()
@@ -102,6 +102,9 @@ impl NativeHistorySession {
         } else {
             Vec::new()
         };
+        if let Some(fixture_info) = selected_self_reference_tests::fixture_info() {
+            info = fixture_info;
+        }
         let persistence = crate::session::persistence::new_with_explicit_dir(
             &info,
             directory.path().to_path_buf(),
@@ -10708,6 +10711,7 @@ async fn native_responses_finalization_matrix(
             let mut core = prepare_native_history_core(
                 &history,
                 &xai_grok_sampling_types::conversation::projection::NativeProjectionInputs {
+                    messages_replay_declarations: &xai_grok_sampling_types::conversation::native_search_history::NativeMessagesReplayDeclarations::default(),
                     target_model_id: "hb-responses",
                     target: &route,
                     tools: &[],
@@ -11634,7 +11638,8 @@ async fn abandoned_native_call_never_rearms_after_reload() {
         let domain = NativeReplayDomain {backend:xai_grok_sampling_types::ApiBackend::Messages,dialect:NativeReplayDialect::Messages,
             model:"test".into(),row:"test".into(),provider:"offline".into(),deployment:"loopback".into(),deployment_revision:"1".into(),endpoint:server.url(),principal:"nonsecret-fixture".into()};
         let history = NativePureHistory {record:&checkpoint.record,source:&checkpoint.source,ledger:&checkpoint.ledger,identity:&checkpoint.identity,blobs:&checkpoint.blobs,authorship:&authorship};
-        let core = prepare_native_history_core(&history,&NativeProjectionInputs {target_model_id:"test",target:&route,tools:&[],current:None,selected:&selected,
+        let core = prepare_native_history_core(&history,&NativeProjectionInputs {
+            messages_replay_declarations: &xai_grok_sampling_types::conversation::native_search_history::NativeMessagesReplayDeclarations::default(),target_model_id:"test",target:&route,tools:&[],current:None,selected:&selected,
             origin_domains:&Default::default(),pending:&Default::default(),prior_f:None},|group| (DiscoveryOrigin {boundary:Boundary::Vertex,owner_model_id:None},NativeQualification {
                 source:None,target:Some(domain.clone()),request:Some(domain.clone()),original_admission:admission,
                 shape:NativeReplayShape {family:NativeReplayFamily::MessagesServer,keyless_server:group.keyless_server_fifo,output_id_present:false,
@@ -12586,6 +12591,7 @@ fn mss_u3_policy_core(
     prepare_native_history_core(
         &history,
         &NativeProjectionInputs {
+            messages_replay_declarations: &xai_grok_sampling_types::conversation::native_search_history::NativeMessagesReplayDeclarations::for_request(request, &route),
             target_model_id: &domain.model,
             target: &route,
             tools: &request.tools,
@@ -13798,7 +13804,8 @@ async fn split_server_result_after_results_continuation_completes_live_group() {
             principal: "nonsecret-fixture".into() };
         let core = prepare_native_history_core(&NativePureHistory { record: &disk.record, source: &disk.source,
             ledger: &disk.ledger, identity: &disk.identity, blobs: &disk.blobs, authorship: &authorship },
-            &NativeProjectionInputs { target_model_id: "u5a", target: &route, tools: &[], current: None,
+            &NativeProjectionInputs {
+                messages_replay_declarations: &xai_grok_sampling_types::conversation::native_search_history::NativeMessagesReplayDeclarations::default(), target_model_id: "u5a", target: &route, tools: &[], current: None,
                 selected: &selected, origin_domains: &Default::default(), pending: &Default::default(), prior_f: None },
             |group| (DiscoveryOrigin { boundary: Boundary::Vertex, owner_model_id: None }, NativeQualification {
                 source: None, target: Some(domain.clone()), request: Some(domain.clone()), original_admission: admission,
@@ -18448,3 +18455,6 @@ fn kpw_assert_first_compound(
 }
 
 include!("selected_large_catalog_tests.rs");
+
+#[path = "selected_self_reference_tests.rs"]
+pub(super) mod selected_self_reference_tests;

@@ -1420,6 +1420,46 @@ pub(super) async fn observe_outer_bound_build(
     request: &xai_grok_sampling_types::ConversationRequest,
     binding: &xai_chat_state::RequestTransportBinding,
 ) {
+    use crate::session::acp_session::native_history_policy_tests::selected_self_reference_tests::{
+        SELECTED_BOUND_DECLARATIONS, SELECTED_CLEAR_REGEX_AFTER_FIRST_BUILD,
+    };
+    let first = SELECTED_BOUND_DECLARATIONS
+        .try_with(|trace| {
+            let mut trace = trace.borrow_mut();
+            let first = trace.is_empty();
+            assert!(trace.len() < 4);
+            let body =
+                serde_json::to_value(xai_grok_sampling_types::build_messages_request(request))
+                    .unwrap();
+            trace.push(
+                body["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|tool| {
+                        let name = tool["name"].as_str()?;
+                        matches!(
+                            name,
+                            "tool_search_tool_bm25"
+                                | "tool_search_tool_regex"
+                                | "DeferredToolPlaceholder"
+                        )
+                        .then(|| name.to_owned())
+                    })
+                    .collect(),
+            );
+            first
+        })
+        .unwrap_or(false);
+    if first
+        && SELECTED_CLEAR_REGEX_AFTER_FIRST_BUILD
+            .try_with(|clear| *clear)
+            .unwrap_or(false)
+    {
+        let mut sampling = actor.chat_state_handle.get_sampling_config().await.unwrap();
+        sampling.server_tools = None;
+        actor.chat_state_handle.update_sampling_config(sampling);
+    }
     let next = OUTER_BOUND_TRACE.with(|trace| {
         trace.borrow_mut().as_mut().and_then(|trace| {
             assert!(trace.builds.len() < 4);
@@ -9392,6 +9432,7 @@ fn u7_core_for_domain(
     prepare_native_history_core(
         &history,
         &NativeProjectionInputs {
+            messages_replay_declarations: &xai_grok_sampling_types::conversation::native_search_history::NativeMessagesReplayDeclarations::for_request(request, &target),
             target_model_id: "u3-identity",
             target: &target,
             tools: &request.tools,

@@ -1,0 +1,1 @@
+{"type":"tool_search_tool_result","tool_use_id":"srvtoolu_fixture_0","content":{"type":"tool_search_tool_search_result","tool_references":[{"type":"tool_reference","tool_name":"ordinary_client"},{"type":"tool_reference","tool_name":"DeferredToolPlaceholder"}]}}

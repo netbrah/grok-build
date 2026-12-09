@@ -1199,6 +1199,7 @@ fn native_policy_backing(
     raw: &Value,
     tools: &[super::ToolSpec],
     current: Option<&super::native_search_history::NativeEligibleInputs>,
+    messages_replay_declarations: &super::native_search_history::NativeMessagesReplayDeclarations,
 ) -> Result<bool, super::native_search_history::NativeUnavailable> {
     use super::native_search_history::*;
     let leaves = native_candidate_references(raw)?;
@@ -1244,9 +1245,21 @@ fn native_policy_backing(
         {
             return Err(NativeUnavailable::InvalidReference);
         }
-        let NativeEligibleMemberIdentity::Backed { eligible_ref } = &link.identity else {
-            backed = false;
-            continue;
+        let declaration_only = messages_replay_declarations.is_declaration_only(raw, leaf, tools);
+        let eligible_ref = match &link.identity {
+            NativeEligibleMemberIdentity::Backed { eligible_ref } => eligible_ref,
+            NativeEligibleMemberIdentity::Unavailable {
+                reason: NativeUnavailable::UnknownIdentity,
+            } => {
+                if declaration_only {
+                    continue;
+                }
+                backed = false;
+                continue;
+            }
+            NativeEligibleMemberIdentity::Unavailable { .. } => {
+                return Err(NativeUnavailable::InvalidReference);
+            }
         };
         if !history.source.eligible_snapshots.contains(eligible_ref) {
             return Err(NativeUnavailable::InvalidReference);
@@ -1298,6 +1311,9 @@ fn native_policy_backing(
             })
         {
             return Err(NativeUnavailable::InvalidReference);
+        }
+        if declaration_only {
+            continue;
         }
         let matches = current
             .filter(|inputs| inputs.matches_specs(tools))
@@ -1374,6 +1390,8 @@ pub struct NativeProjectionInputs<'a> {
     pub target: &'a TargetRoute,
     pub tools: &'a [super::ToolSpec],
     pub current: Option<&'a super::native_search_history::NativeEligibleInputs>,
+    pub messages_replay_declarations:
+        &'a super::native_search_history::NativeMessagesReplayDeclarations,
     pub selected: &'a [super::native_search_history::NativeSourceCoordinate],
     pub origin_domains: &'a std::collections::BTreeMap<String, NativeReplayDomain>,
     pub pending: &'a super::native_search_history::NativePendingContext,
@@ -1585,6 +1603,7 @@ pub(super) fn prepare_native_history_selected(
     prepare_native_history_reproject(
         history,
         &NativeProjectionInputs {
+            messages_replay_declarations: &crate::conversation::native_search_history::NativeMessagesReplayDeclarations::default(),
             target_model_id,
             target,
             tools,
@@ -1610,6 +1629,7 @@ pub(super) fn prepare_native_history_reproject(
     native_policy_history(history)?;
     native_validate_f_provenance(history, input.prior_f)?;
     let NativeProjectionInputs {
+        messages_replay_declarations,
         target_model_id,
         target,
         tools,
@@ -1700,6 +1720,7 @@ pub(super) fn prepare_native_history_reproject(
                     raw[&coordinate.occurrence].raw(),
                     tools,
                     current,
+                    messages_replay_declarations,
                 )?;
             }
             qualified.shape = NativeReplayShape {
@@ -3475,9 +3496,15 @@ mod tests {
         let mut faithful = true;
         for block in &fixture.source.ordered_blocks {
             let raw: Value = serde_json::from_slice(&fixture.blobs[&block.block.digest]).unwrap();
-            backing &=
-                native_policy_backing(&history, block, &raw, &fixture.tools, Some(&fixture.inputs))
-                    .unwrap();
+            backing &= native_policy_backing(
+                &history,
+                block,
+                &raw,
+                &fixture.tools,
+                Some(&fixture.inputs),
+                &NativeMessagesReplayDeclarations::default(),
+            )
+            .unwrap();
             let item = crate::conversation::tool_search::ToolSearchItem::from_wire(raw).unwrap();
             faithful &= native_item_shape(&item, fixture.authorship[&block.coordinates.occurrence])
                 .unwrap()
@@ -5333,6 +5360,7 @@ mod tests {
         prepare_native_history_reproject(
             &fixture.history(),
             &NativeProjectionInputs {
+                messages_replay_declarations: &crate::conversation::native_search_history::NativeMessagesReplayDeclarations::default(),
                 target_model_id: "u6-offline",
                 target: &target,
                 tools: &fixture.tools,
@@ -5377,6 +5405,7 @@ mod tests {
         let core = prepare_native_history_core(
             &fixture.history(),
             &NativeProjectionInputs {
+                messages_replay_declarations: &crate::conversation::native_search_history::NativeMessagesReplayDeclarations::default(),
                 target_model_id: "u6-offline",
                 target: &target,
                 tools: &fixture.tools,
@@ -5691,5 +5720,136 @@ mod tests {
             DiscoveryTier::Demote,
             "owner_model_id must match source.model at projection.rs:931"
         );
+    }
+
+    fn selected_assert_no_declaration_backing(kind: &str, name: &str) {
+        use crate::conversation::native_search_history::*;
+        let name = if kind == "web_result" {
+            "web_search"
+        } else {
+            name
+        };
+        let mut fixture = U4Fixture::produced();
+        let mut decision = u6_project(&fixture, None);
+        for group in &mut decision.groups {
+            group.action = NativeHistoryAction::Keep;
+        }
+        let raw = match kind {
+            "tool_use" => {
+                serde_json::json!({"type":kind,"id":"ordinary-call","name":name,"input":{}})
+            }
+            "function_call" => {
+                serde_json::json!({"type":kind,"call_id":"ordinary-call","name":name,"arguments":"{}"})
+            }
+            "tool_search_tool_result" | "web_result" => {
+                serde_json::json!({"type":"tool_search_tool_result","tool_use_id":"ordinary-call","content":{"type":"tool_search_tool_search_result","tool_references":[{"type":"tool_reference","tool_name":name}]}})
+            }
+            _ => {
+                serde_json::json!({"type":kind,"id":"response-output","call_id":"ordinary-call","execution":"server","status":"completed","tools":[{"type":"function","name":name,"parameters":{"type":"object"}}]})
+            }
+        };
+        fixture.source.ordered_blocks[1].block = fixture.put("raw_block", &raw);
+        let NativeIdentityExtension::Revision2 {
+            eligible_member_links,
+            eligible_member_accounting,
+        } = &mut fixture.identity
+        else {
+            unreachable!()
+        };
+        eligible_member_links.truncate(1);
+        eligible_member_accounting.truncate(1);
+        eligible_member_links[0].identity = NativeEligibleMemberIdentity::Unavailable {
+            reason: NativeUnavailable::UnknownIdentity,
+        };
+        fixture.reseal_shape();
+        let request = crate::ConversationRequest {
+            tools: fixture.tools.clone(),
+            search_admission: Some(if kind == "tool_search_tool_result" {
+                SearchAdmission::for_row(false, &fixture.tools)
+            } else {
+                ADMITTED
+            }),
+            server_tools: if kind == "tool_search_tool_result" {
+                Some(vec!["tool_search_tool_regex_20251119".into()])
+            } else if kind == "web_result" {
+                Some(vec!["web_search_20250305".into()])
+            } else {
+                None
+            },
+            ..Default::default()
+        };
+        let target = route(
+            ApiBackend::Messages,
+            Boundary::Vertex,
+            request.search_admission.unwrap(),
+        );
+        let declarations = NativeMessagesReplayDeclarations::for_request(&request, &target);
+        let backing = native_policy_backing(
+            &fixture.history(),
+            &fixture.source.ordered_blocks[1],
+            &raw,
+            &request.tools,
+            Some(&fixture.inputs),
+            &declarations,
+        )
+        .unwrap();
+        let selected: Vec<_> = fixture
+            .source
+            .ordered_blocks
+            .iter()
+            .map(|block| block.coordinates.clone())
+            .collect();
+        let input = NativeProjectionInputs {
+            messages_replay_declarations: &declarations,
+            target_model_id: "u6-offline",
+            target: &target,
+            tools: &request.tools,
+            current: Some(&fixture.inputs),
+            selected: &selected,
+            origin_domains: &Default::default(),
+            pending: &Default::default(),
+            prior_f: None,
+        };
+        let loaded = crate::conversation::tool_search::native_loaded_authority(
+            &fixture.history(),
+            &input,
+            &decision,
+        );
+        assert!(
+            !backing,
+            "ordinary or undeclared leaf must not gain replay backing: {kind} {name}"
+        );
+        assert!(
+            matches!(loaded, Err(NativeUnavailable::UnknownIdentity)),
+            "controlled KEEP must not skip ordinary identity: {kind} {name}"
+        );
+    }
+
+    #[test]
+    fn selected_ordinary_calls_and_responses_outputs_never_gain_declaration_backing() {
+        for kind in [
+            "tool_use",
+            "function_call",
+            "tool_search_output",
+            "tool_search_tool_result",
+            "web_result",
+        ] {
+            for name in ["tool_search_tool_bm25", "DeferredToolPlaceholder"] {
+                selected_assert_no_declaration_backing(kind, name);
+            }
+        }
+    }
+
+    #[test]
+    fn selected_unemitted_placeholder_refused_by_both_consumers() {
+        selected_assert_no_declaration_backing(
+            "tool_search_tool_result",
+            "DeferredToolPlaceholder",
+        );
+    }
+
+    #[test]
+    fn selected_nonsearch_server_refused_by_both_consumers() {
+        selected_assert_no_declaration_backing("web_result", "web_search");
     }
 }
