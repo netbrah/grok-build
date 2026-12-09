@@ -308,8 +308,9 @@ impl ChatStateActor {
 
     /// kp-wedge item 6: queue a strip-flavor rewrite (or, with `mutate` a no-op that reports
     /// zero, `RewriteHistoryAcked`'s rewrite of memory's own history) as the waiting intent
-    /// without touching memory. Returns the change count the intent carries. The caller has
-    /// settled any earlier intent first, so none is waiting here.
+    /// without touching memory. Returns the change count the intent carries.
+    /// `handle_command`'s prelude has settled any earlier intent (the settle takes it whatever the
+    /// outcome), so none is waiting here and a strip never finds the slot taken.
     pub(super) fn queue_strip_rewrite(
         &mut self,
         kind: HistoryRewrite,
@@ -341,14 +342,6 @@ impl ChatStateActor {
                 strip_backup: true,
             });
         changed
-    }
-
-    /// kp-wedge item 6: a strip-flavor command settles any intent still waiting before it
-    /// queues its own, so a strip never finds the slot taken (and never reports NoMatch for it).
-    pub(super) async fn settle_waiting_rewrite(&mut self) {
-        if self.state.native.pending_rewrite.is_some() {
-            self.settle_native_rewrite().await;
-        }
     }
 
     /// kp-wedge item 6: answer a strip-flavor command. A settled intent replies after the settle
@@ -389,7 +382,8 @@ impl ChatStateActor {
     /// own history is an intent through the settle like the strips (no strip bypass, no pin
     /// clear before the ack). Returns whether it landed.
     pub(super) async fn settle_history_rewrite_acked(&mut self) -> bool {
-        self.settle_waiting_rewrite().await;
+        // handle_command's prelude settled any earlier intent.
+        debug_assert!(self.state.native.pending_rewrite.is_none());
         let Ok(base_boundary) =
             crate::persistence::native::history_boundary(&self.state.conversation)
         else {
