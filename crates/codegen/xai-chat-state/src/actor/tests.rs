@@ -17691,3 +17691,43 @@ async fn kpw6b_a_backup_failure_replies_write_failed_without_the_landed_read() {
     assert_eq!(n15w_jsonl(&disk.history.lock().unwrap()), chat, "the chat file changed");
     assert_eq!(disk.authority.lock().unwrap().clone(), Some(head), "the authority changed");
 }
+
+// ---- kp-wedge wake defer (formal SpawnWake v2 option 3): `ReplaceConversationGuardedAcked` replies
+// only after its rewrite settled, so the wake's install is durable when it answers. ----
+
+/// The reply arrives after the settle: when it says `true`, the rewrite is already on disk and no
+/// intent is waiting. Read straight after the reply, with no further command to the actor.
+#[tokio::test]
+async fn kpw6c_guarded_acked_replace_replies_after_its_rewrite_settled() {
+    let (disk, mut actor, _head) = kpw6_session(vec![ConversationItem::assistant("kpw6c a")]).await;
+    let mut image = actor.state.conversation.clone();
+    image.push(ConversationItem::user("kpw6c spawn prefix"));
+    let (reply, outcome) = tokio::sync::oneshot::channel();
+    actor
+        .handle_command(crate::commands::ChatStateCommand::ReplaceConversationGuardedAcked { items: image.clone(), reply })
+        .await;
+    assert!(outcome.await.unwrap(), "the acked replace did not land");
+    assert!(actor.state.native.pending_rewrite.is_none(), "the reply came with the rewrite still waiting");
+    assert_eq!(
+        n15w_jsonl(&disk.history.lock().unwrap()),
+        n15w_jsonl(&image),
+        "the reply came before the rewrite reached the disk"
+    );
+    assert_eq!(n15w_jsonl(&actor.state.conversation), n15w_jsonl(&image), "memory did not take the image");
+}
+
+/// A rewrite the storage refuses replies `false` and leaves memory as it was.
+#[tokio::test]
+async fn kpw6c_guarded_acked_replace_replies_false_when_the_rewrite_fails() {
+    let (disk, mut actor, _head) = kpw6_session(vec![ConversationItem::assistant("kpw6c b")]).await;
+    disk.fail_replace.store(true, std::sync::atomic::Ordering::SeqCst);
+    let before = actor.state.conversation.clone();
+    let mut image = before.clone();
+    image.push(ConversationItem::user("kpw6c refused prefix"));
+    let (reply, outcome) = tokio::sync::oneshot::channel();
+    actor
+        .handle_command(crate::commands::ChatStateCommand::ReplaceConversationGuardedAcked { items: image, reply })
+        .await;
+    assert!(!outcome.await.unwrap(), "a refused rewrite was reported as landed");
+    assert_eq!(n15w_jsonl(&actor.state.conversation), n15w_jsonl(&before), "memory took a refused image");
+}
