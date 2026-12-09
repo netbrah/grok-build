@@ -2832,3 +2832,65 @@ fn kp_compact_race_memory_shortened_after_the_retention_read_refuses_the_compact
         );
     });
 }
+
+/// kp-compact-window: the turn starts a new tool call in the window between the retention read and
+/// the replace, and its result lands there too, next to the second result of the retained
+/// parallel set. All of it must survive the compaction, and a later result for a second new call
+/// must find its call instead of becoming an orphan on the next Selected send.
+#[test]
+fn kp_compact_window_new_tool_call_in_the_window_survives_and_its_later_result_pairs() {
+    n15_local(async {
+        let fixture = kp_disc_parallel_pending_fixture(1).await;
+        let handle = fixture.session.actor.chat_state_handle.clone();
+        let new_call = |id: &str| xai_grok_sampling_types::ToolCall {
+            namespace: None,
+            id: id.into(),
+            name: "alpha__lookup".into(),
+            arguments: "{}".into(),
+        };
+        let window = handle.clone();
+        super::compaction::AFTER_RETENTION_READ.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                Box::pin(async move {
+                    window.push_assistant_response(ConversationItem::assistant_tool_calls(vec![
+                        new_call("toolu_kp_win_a"),
+                        new_call("toolu_kp_win_b"),
+                    ]));
+                    window.push_tool_result(ConversationItem::tool_result("toolu_kp_win_a", "kp-win result a"));
+                    window.push_tool_result(ConversationItem::tool_result(
+                        KP_DISC_PAR_CALLS[1],
+                        format!("kp-disc result {}", KP_DISC_PAR_CALLS[1]),
+                    ));
+                })
+            }));
+        });
+        let mem = kp_disc_compact(&fixture).await;
+        assert_eq!(
+            kp_disc_result_ids(&mem),
+            [KP_DISC_PAR_CALLS[0], KP_DISC_PAR_CALLS[1], "toolu_kp_win_a"],
+            "the window's call or result was dropped: {}",
+            kp_disc_kinds(&mem)
+        );
+        handle.push_tool_result(ConversationItem::tool_result("toolu_kp_win_b", "kp-win result b"));
+        fixture.fifo_flush().await;
+        let turn = kp_bud_run(&fixture, 1_000_000, true).await;
+        assert!(
+            !turn.samples().is_empty(),
+            "the next Selected turn did not sample: {:?}",
+            n15_error_field(&turn.outcome, "message")
+        );
+        for body in turn.samples() {
+            let (calls, results) = kp_disc_wire_pairs(body);
+            assert_eq!(
+                calls,
+                [KP_DISC_PAR_CALLS[0], KP_DISC_PAR_CALLS[1], "toolu_kp_win_a", "toolu_kp_win_b"],
+                "the wire lost a call"
+            );
+            let mut sorted_calls = calls.clone();
+            let mut sorted_results = results.clone();
+            sorted_calls.sort();
+            sorted_results.sort();
+            assert_eq!(sorted_results, sorted_calls, "a call is unanswered or a result is an orphan on the wire");
+        }
+    });
+}
