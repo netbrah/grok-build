@@ -151,8 +151,12 @@ MUTANTS = [
          file=f"{SH}/session/storage/jsonl/mod.rs",
          # ruling A (d65fb1fd) binds the plain arm's read to `before` for the pre-strip backup, so
          # the before check is dropped by reading the chat file without the length/digest compare.
-         old="                let before = read_before()?;\n",
-         new="                let before = std::fs::read(&chat).map_err(native_io_error)?;\n",
+         old="                let before = if missing_and_empty { Vec::new() } else { read_before()? };\n",
+         new=("                let before = if missing_and_empty {\n"
+              "                    Vec::new()\n"
+              "                } else {\n"
+              "                    std::fs::read(&chat).map_err(native_io_error)?\n"
+              "                };\n"),
          pkg="xai-grok-shell", tests=["native_wedge_guarded_plain", "native_wedge_plain_rewrite_after_a_foreign_write_is_refused"]),
     dict(id="M25", rule="(d) the on-disk session repair refuses under native authority",
          file=f"{SH}/session/storage/jsonl/mod.rs",
@@ -304,8 +308,12 @@ MUTANTS = [
                                       "native_wedge_compound_rewrite_after_a_foreign_write_is_refused"]),
     dict(id="M50b", rule="item 4 / ruling A: the plain arm checks `before` (nofollow, exact bytes) before the backup and the write",
          file=f"{SH}/session/storage/jsonl/mod.rs",
-         old="\n                let before = read_before()?;\n",
-         new="\n                let before = std::fs::read(&chat).map_err(|_| NativeUnavailable::StaleHistory)?;\n",
+         old="                let before = if missing_and_empty { Vec::new() } else { read_before()? };\n",
+         new=("                let before = if missing_and_empty {\n"
+              "                    Vec::new()\n"
+              "                } else {\n"
+              "                    std::fs::read(&chat).map_err(|_| NativeUnavailable::StaleHistory)?\n"
+              "                };\n"),
          pkg="xai-grok-shell", tests=["native_wedge_guarded_plain_replace_refuses_a_resumed_legacy_file",
                                       "native_wedge_plain_rewrite_after_a_foreign_write_is_refused"]),
     dict(id="M49", rule="item 4: a restart reuses the quarantine copy of the same bytes",
@@ -395,7 +403,7 @@ MUTANTS = [
               "        .await\n"),
          new=("    let _ = (chat_state_handle, conversation);\n"
               "    true\n"),
-         pkg="xai-grok-shell", tests=["agent::subagent::tests::wake::", "--skip", "mod_adapter_tests"]),
+         pkg="xai-grok-shell", tests=["kpw_deferred_wake_install_"]),
     dict(id="M64", rule="wake: the acked guarded replace replies before its settle",
          file=f"{CS}/actor/mod.rs",
          old=("            ChatStateCommand::ReplaceConversationGuardedAcked { items, reply } => {\n"
@@ -404,7 +412,7 @@ MUTANTS = [
          new=("            ChatStateCommand::ReplaceConversationGuardedAcked { items, reply } => {\n"
               "                self.replace_conversation_guarded(items);\n"
               "                let installed = if false {\n"),
-         pkg="xai-grok-shell", tests=["agent::subagent::tests::wake::", "--skip", "mod_adapter_tests"]),
+         pkg="xai-chat-state", tests=["kpw6c_"]),
     # Fresh spawn: a missing chat file with an empty `before` is the empty history.
     dict(id="M65", rule="fresh spawn: a missing chat file is stale even for an empty `before`",
          file=f"{SH}/session/storage/jsonl/mod.rs",
@@ -443,24 +451,43 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--only")
     parser.add_argument("--list", action="store_true")
+    parser.add_argument("--check-anchors", action="store_true", help="verify every anchor matches `count` times; run no tests")
     args = parser.parse_args()
     chosen = [m for m in MUTANTS if not args.only or m["id"] in args.only.split(",")]
     if args.list:
         for m in chosen:
             print(m["id"], m["rule"], "->", " ".join(m["tests"]))
         return 0
+    if args.check_anchors:
+        bad_anchors = 0
+        for m in chosen:
+            found = pathlib.Path(m["file"]).read_text().count(m["old"])
+            want = m.get("count", 1)
+            if found == 0 or (want and found != want):
+                bad_anchors += 1
+                print(f"{m['id']}\tanchor matches {found}x, want {want or '>=1'}")
+        print(f"{len(chosen) - bad_anchors}/{len(chosen)} anchors ok")
+        return 1 if bad_anchors else 0
     dirty = subprocess.run(["git", "diff", "--quiet", "--", *{m["file"] for m in chosen}])
     if dirty.returncode != 0:
         print("refusing: the mutated files have uncommitted changes", file=sys.stderr)
         return 2
     bad = 0
+    harness = 0
     for m in chosen:
         status, detail = run(m)
+        if status == "NO-MATCH":
+            harness += 1
+            print(f"{m['id']}\tNO-MATCH\tHARNESS-FAILURE\t{m['rule']}\t{detail}", flush=True)
+            continue
         expect = "SURVIVED" if m.get("equivalent") else "KILLED"
         ok = status == expect
         bad += not ok
         note = f" (equivalent: {m['why']})" if m.get("equivalent") else ""
         print(f"{m['id']}\t{status}\t{'ok' if ok else 'UNEXPECTED'}\t{m['rule']}\t{detail}{note}", flush=True)
+    if harness:
+        print(f"{harness} mutant anchor(s) did not match: harness failure, not a survivor", file=sys.stderr)
+        return 3
     return 1 if bad else 0
 
 

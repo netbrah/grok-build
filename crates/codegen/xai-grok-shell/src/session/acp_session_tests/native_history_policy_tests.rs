@@ -18063,6 +18063,44 @@ fn n15w_spawn_install_writes_the_reconciled_history_without_native_authority() {
     });
 }
 
+/// The wake's deferred install (formal SpawnWake v2 option 3): with no native authority it lands
+/// in memory and on disk, and says so (the wake goes on only on `true`).
+#[test]
+fn kpw_deferred_wake_install_lands_in_memory_and_on_disk_and_says_so() {
+    n15w_spawn_local(async {
+        let server = MockInferenceServer::start().await.unwrap();
+        let session = U5aPrimarySession::new(&server).await;
+        let handle = session.actor.chat_state_handle.clone();
+        let loaded = handle.get_conversation().await;
+        let chat_file = session.directory.path().join("chat_history.jsonl");
+        std::fs::write(&chat_file, n15w_bytes(&loaded)).unwrap();
+        let mut reconciled = loaded.clone();
+        reconciled.push(ConversationItem::user("wake deferred prefix"));
+        assert!(super::spawn::install_deferred_spawned_conversation(&handle, reconciled.clone()).await);
+        assert_eq!(n15w_bytes(&handle.get_conversation().await), n15w_bytes(&reconciled), "memory did not take the deferred install");
+        assert_eq!(std::fs::read(&chat_file).unwrap(), n15w_bytes(&reconciled), "the chat file is not the installed history");
+    });
+}
+
+/// Under a landed compound authority the guarded plain replace refuses, so the deferred install
+/// reports `false` (the wake aborts) and memory and disk stay equal and unchanged.
+#[test]
+fn kpw_deferred_wake_install_refused_under_a_compound_authority_reports_false() {
+    n15_local(async {
+        let (fixture, on_disk, _compacted) = n15_h1_landed_compound().await;
+        let mut reconciled = on_disk.clone();
+        reconciled.push(ConversationItem::user("wake deferred prefix"));
+        let installed = crate::session::acp_session::spawn::install_deferred_spawned_conversation(
+            &fixture.session.actor.chat_state_handle,
+            reconciled,
+        )
+        .await;
+        assert!(!installed, "a refused deferred install was reported as landed");
+        assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&on_disk), "the refused install rewrote the chat file");
+        assert_eq!(n15_jsonl(&n15_memory(&fixture).await), n15_chat_bytes(&fixture), "memory and the chat file differ");
+    });
+}
+
 // ---- kp-wedge item 1 (formal, HANDOFF-formal-kpwedge-normalize.md, ruling c_raw): resumed files
 // that load normalizes. Memory holds the normalized history, the chat file holds the raw bytes
 // the load read, so the guarded replace's byte compare of `before` refuses forever. Each file
