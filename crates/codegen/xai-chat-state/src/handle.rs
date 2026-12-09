@@ -504,8 +504,8 @@ impl ChatStateHandle {
     /// Replace conversation history for compaction and wait for the outcome: `true` only when
     /// memory took `items` (on the native and the guarded-replace paths, after the storage ack).
     /// A gone actor is `false`. `snapshot_len` is the length the image was built at (the
-    /// retention read's `conversation_len`, or the length of the history it was cloned from); a
-    /// tool result processed after it and answering a call in `items` is kept after the image.
+    /// retention read's `conversation_len`, or the length of the history it was cloned from); the
+    /// items processed after it are carried into the image.
     pub async fn replace_conversation_for_compaction_acked(
         &self,
         items: Vec<ConversationItem>,
