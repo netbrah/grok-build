@@ -10394,6 +10394,13 @@ mod tests {
                 .all(|m| m.raw.is_none() && m.neutral.is_none()),
             "all-SourceOnly Strip must emit neither raw nor neutral output"
         );
+        assert_eq!(
+            fixed_core.accounting.reasons.get(&NativeHistoryReason::MissingView),
+            Some(&1),
+            "an all-SourceOnly group is accounted as MissingView, not as an F-budget strip: {:?}",
+            fixed_core.accounting.reasons
+        );
+        assert_eq!(fixed_core.accounting.reasons.len(), 1);
         assert!(
             fixed_plan.is_ok(),
             "Responses validate_output_mapping refused all-SourceOnly Strip: {:?}",
@@ -10433,6 +10440,12 @@ mod tests {
         assert_eq!(partial_core.decision.groups[0].action, NativeHistoryAction::F);
         assert!(partial_core.decision.members[0].neutral.is_none());
         assert!(partial_core.decision.members[1].neutral.is_some());
+        assert_eq!(
+            partial_core.accounting.reasons.get(&NativeHistoryReason::MissingView),
+            Some(&1),
+            "a partially dropped group is accounted as MissingView: {:?}",
+            partial_core.accounting.reasons
+        );
         assert!(
             partial_plan.is_ok(),
             "Responses validate_output_mapping refused partially-dropped F group: {:?}",
