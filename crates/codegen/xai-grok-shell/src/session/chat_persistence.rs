@@ -9,15 +9,39 @@ use super::persistence::PersistenceMsg;
 /// Production `ChatPersistence` that sends to the existing session persistence channel.
 pub(crate) struct ChannelChatPersistence {
     tx: mpsc::UnboundedSender<PersistenceMsg>,
+    loaded_pin: Option<xai_chat_state::persistence::native::LoadedHistoryPin>,
 }
 
 impl ChannelChatPersistence {
     pub(crate) fn new(tx: mpsc::UnboundedSender<PersistenceMsg>) -> Self {
-        Self { tx }
+        Self { tx, loaded_pin: None }
+    }
+
+    /// The session's persistence, carrying the pin of the load that made it (kp-wedge item 1).
+    pub(crate) fn from_handle(handle: &super::persistence::PersistenceHandle) -> Self {
+        Self {
+            tx: handle.tx.clone(),
+            loaded_pin: handle.take_loaded_history_pin(),
+        }
+    }
+
+    /// Carry the pin of a load (the caller loaded the history this actor starts from).
+    pub(crate) fn with_loaded_history_pin(
+        mut self,
+        pin: Option<xai_chat_state::persistence::native::LoadedHistoryPin>,
+    ) -> Self {
+        self.loaded_pin = pin;
+        self
     }
 }
 
 impl ChatPersistence for ChannelChatPersistence {
+    fn take_loaded_history_pin(
+        &mut self,
+    ) -> Option<xai_chat_state::persistence::native::LoadedHistoryPin> {
+        self.loaded_pin.take()
+    }
+
     fn persist_native_checkpoint_and_ack(
         &mut self,
         write: xai_chat_state::persistence::native::NativeWrite,
