@@ -3817,6 +3817,12 @@ fn parse_chat_history_lines(contents: &[u8], chat_format_version: u8) -> ChatHis
 /// kp-wedge item 1 (c_raw): copy `contents` (the bytes a lossy load read from `path`) to its
 /// quarantine and sync the copy and the directory. An existing `*.jsonl.corrupt` with other bytes
 /// is kept and the copy goes beside it under a digest suffix.
+///
+/// The copy is written the way `durable_pre_strip_backup` writes its copy: a staging file (created
+/// or truncated, so a torn staging file left by a crash is simply reused), file fsync, rename, then
+/// the directory fsync. A crash can therefore never leave a torn copy under the quarantine name. A
+/// digest-named copy whose bytes differ can only be a torn copy from before this shape (its name is
+/// the digest of the bytes it must hold), so it is replaced (formal lab f19e570, LoadNormalizeQ).
 fn durable_quarantine(path: &std::path::Path, contents: &[u8]) -> io::Result<()> {
     let mut quarantine = path.with_extension("jsonl.corrupt");
     if std::fs::symlink_metadata(&quarantine).is_ok() {
@@ -3826,17 +3832,30 @@ fn durable_quarantine(path: &std::path::Path, contents: &[u8]) -> io::Result<()>
             quarantine = path.with_extension(format!("jsonl.corrupt.{}", &digest[..16]));
         }
     }
-    let file = if std::fs::symlink_metadata(&quarantine).is_ok() {
-        if std::fs::read(&quarantine)? != contents {
-            return Err(io::Error::other("quarantine copy differs from the loaded bytes"));
+    match std::fs::symlink_metadata(&quarantine) {
+        // Only a regular file is ever reused or replaced; anything else (a symlink, a directory)
+        // under the quarantine name refuses, so no pin is handed out.
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(io::Error::other("quarantine name is not a regular file"));
         }
-        std::fs::File::open(&quarantine)?
-    } else {
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&quarantine)?;
-        std::io::Write::write_all(&mut file, contents)?;
-        file
-    };
+        Ok(_) if std::fs::read(&quarantine)? == contents => {
+            super::sync_file_durable(&std::fs::File::open(&quarantine)?)?;
+            return super::sync_parent_dir_durable(&quarantine);
+        }
+        _ => {}
+    }
+    let mut staging = quarantine.clone().into_os_string();
+    staging.push(".tmp");
+    let staging = std::path::PathBuf::from(staging);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&staging)?;
+    std::io::Write::write_all(&mut file, contents)?;
     super::sync_file_durable(&file)?;
+    drop(file);
+    std::fs::rename(&staging, &quarantine)?;
     super::sync_parent_dir_durable(&quarantine)
 }
 
