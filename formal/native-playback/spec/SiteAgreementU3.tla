@@ -1,5 +1,7 @@
 ---------------------------- MODULE SiteAgreementU3 ----------------------------
 (* kp-u3 6927f506 variant of SiteAgreement.tla (separate module, SiteAgreement is unchanged).   *)
+(* Adds SITE3 = "storedNoStep3" (storedPost with step 3 removed: the shape without the typed refusal; the *)
+(* arm in which a post-seal rewrite is reachable, used by the NoRewriteAfterSeal vacuity check). *)
 (* Adds SITE3 = "storedPost": the shape the code has at 6927f506 (apex ruling 4): the stored mode  *)
 (* is selected from the POST-strip tool list (turn.rs strip before selector), site 3 branches on   *)
 (* the STORED mode (sampler_turn.rs project_bound_bridge_declarations_stored; keep still comes from *)
@@ -42,7 +44,7 @@
 EXTENDS Naturals
 
 CONSTANTS SITE3, R22, MIDSWITCH, FILTER, MaxTurns
-ASSUME SITE3 \in {"own", "stored", "poststrip", "apex", "storedPost"} /\ FILTER \in BOOLEAN /\ R22 \in {"race", "defect"}
+ASSUME SITE3 \in {"own", "stored", "poststrip", "apex", "storedPost", "storedNoStep3"} /\ FILTER \in BOOLEAN /\ R22 \in {"race", "defect"}
 
 Backends == {"msgs", "resp", "cc"}
 Rows == [b : Backends, sst : BOOLEAN]
@@ -72,7 +74,7 @@ Turn ==
        /\ ~FILTER => (xa = x3)
        /\ row' = r /\ cfgSel' = c /\ e1' = x1 /\ h2' = x2 /\ h3' = x3 /\ ha' = xa
        /\ LET adm == r.sst /\ xa                     \* request_builder.rs:123-126 over request.tools
-              s1  == IF SITE3 \in {"poststrip", "apex", "storedPost"} THEN Sel(r, x3) ELSE Sel(r, x1)
+              s1  == IF SITE3 \in {"poststrip", "apex", "storedPost", "storedNoStep3"} THEN Sel(r, x3) ELSE Sel(r, x1)
               s2  == IF MIDSWITCH THEN c ELSE Sel(r, x2)
               s3  == CASE SITE3 = "own"  -> Sel(r, xa)         \* sampler_turn.rs:503-508
                        [] SITE3 = "apex" -> (r.b = "msgs" /\ adm) \* reads request.search_admission
