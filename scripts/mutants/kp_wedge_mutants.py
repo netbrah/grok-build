@@ -413,6 +413,18 @@ MUTANTS = [
               "                self.replace_conversation_guarded(items);\n"
               "                let installed = if false {\n"),
          pkg="xai-chat-state", tests=["kpw6c_"]),
+    # formal SummaryAgree: an aborted wake restores only the wake-owned summary fields.
+    dict(id="M67", rule="wake abort: restores the whole prior summary.json again (ILATE/CREJ summary vs chat file)",
+         file=f"{SH}/session/storage/summary_write.rs",
+         old="        Some(bytes) => bytes?,\n",
+         new="        Some(_) => prior.summary_bytes.clone(),\n",
+         pkg="xai-grok-shell", tests=["aborted_wake_after_"]),
+    dict(id="M68", rule="wake abort: a wake-owned field (next_trace_turn) is not restored",
+         file=f"{SH}/session/storage/summary_write.rs",
+         old="        current.next_trace_turn = before.next_trace_turn;\n",
+         new="",
+         pkg="xai-grok-shell", tests=["rejected_deferred_start_restores_prior_without_publication",
+                                      "failed_deferred_history_install_aborts_the_wake_like_a_flush_miss"]),
     # Fresh spawn: a missing chat file with an empty `before` is the empty history.
     dict(id="M65", rule="fresh spawn: a missing chat file is stale even for an empty `before`",
          file=f"{SH}/session/storage/jsonl/mod.rs",
