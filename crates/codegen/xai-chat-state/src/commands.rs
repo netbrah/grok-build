@@ -211,6 +211,13 @@ pub enum ChatStateCommand {
     /// a native compound or the guarded plain replace; memory takes it on the ack.
     ReplaceConversationGuarded { items: Vec<ConversationItem> },
 
+    /// `ReplaceConversationGuarded` that replies once the rewrite settled: `true` only when
+    /// memory took `items` (a wake's deferred spawn install, formal SpawnWake v2 option 3).
+    ReplaceConversationGuardedAcked {
+        items: Vec<ConversationItem>,
+        reply: oneshot::Sender<bool>,
+    },
+
     /// Replace history for compaction and reply once the rewrite settled: `true` only when
     /// memory took the compacted history (kp-bud: an acked compaction).
     ReplaceConversationForCompactionAcked {
