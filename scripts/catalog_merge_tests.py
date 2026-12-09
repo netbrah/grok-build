@@ -414,16 +414,17 @@ def test_c_role_pins():
 
 
 def test_d_committed_artifacts():
-    """Committed inputs produce the complete eleven-row catalogue flip."""
+    """Committed inputs produce the complete thirteen-row fleet catalogue."""
     print("d) committed artifacts")
     gen = json.load(open(os.path.join(MODELS_DIR, "catalog_generated.json")))
     ov = json.load(open(os.path.join(MODELS_DIR, "catalog_overlay.json")))
     merged = json.load(open(os.path.join(MODELS_DIR, "default_models.json")))
     _check_catalogue_flip_artifact()
-    check("generated: 85 models", gen["model_count"] == 85 and len(gen["models"]) == 85)
+    check("generated: 85 qualified models plus two verified additions",
+          gen["model_count"] == 87 and len(gen["models"]) == 87)
     rows = merged["models"]
     by_id = {row["id"]: row for row in rows}
-    check("eleven current rows replace the retired twin identities", len(rows) == 11)
+    check("thirteen current rows replace the retired twin identities", len(rows) == 13)
     check("row set = curated and explicitly bake-listed rows",
           set(by_id) == gate.bake_row_ids(gen["models"], ov["models"], ov.get("bake", [])))
     check("rows sorted by id", [row["id"] for row in rows] == sorted(by_id))
@@ -454,8 +455,8 @@ def test_d_committed_artifacts():
         check("in-place re-bake exits zero", proc.returncode == 0, proc.stderr)
         last = proc.stderr.splitlines()[-1] if proc.stderr else ""
         check("exact catalogue baseline OK line",
-              last.startswith("OK merged=11 overlay_entries=11 schema_errors=0 warns=0 "
-                              "drift=curated:7/skipped:73/unlisted:5/removed:0/skip_stale:0 out="), last)
+              last.startswith("OK merged=13 overlay_entries=13 schema_errors=0 warns=0 "
+                              "drift=curated:9/skipped:73/unlisted:5/removed:0/skip_stale:0 out="), last)
         check("fresh bake is byte-identical to committed artifact",
               open(output, "rb").read() == open(os.path.join(MODELS_DIR, "default_models.json"), "rb").read())
     report = json.load(open(os.path.join(MODELS_DIR, "catalog_drift_report.json")))
@@ -752,7 +753,8 @@ def test_i_menu_effort_consistency():
 def test_j_wire_cross_check():
     """(j) kb6 071 ruling: the curated api_backend must equal the
     EFFECTIVE wire per slug inference (the gate's Python mirror of
-    catalog_wire.rs): grok* -> responses; openai slugs follow
+    catalog_wire.rs): grok* -> responses, with the operator-verified
+    Chat Completions transport also permitted for grok-4.7; openai slugs follow
     openai_responses_slug (o-series + gpt-4o + gpt-4.1* + gpt-5+ ->
     responses; legacy gpt-3.x/4.x -> chat_completions); claude* must be
     curated explicitly (chat_completions or the messages pin); Other
@@ -775,6 +777,14 @@ def test_j_wire_cross_check():
         check("wire mismatch names the model", "gpt-5.1" in proc.stderr, proc.stderr)
         proc = run_case("grok-4.6", "chat_completions", "xai")
         check("grok-4.6 chat_completions exits 2 (grok* slug -> responses)",
+              proc.returncode == 2, f"rc={proc.returncode} err={proc.stderr}")
+        proc = run_case("grok-4.7", "chat_completions", "xai")
+        check("grok-4.7 verified Chat Completions transport passes",
+              proc.returncode == 0, proc.stderr)
+        check("grok-4.7 Chat Completions survives the actual bake",
+              json.load(open(outp))["models"][0]["api_backend"] == "chat_completions")
+        proc = run_case("grok-4.7", "messages", "xai")
+        check("grok-4.7 Messages remains invalid",
               proc.returncode == 2, f"rc={proc.returncode} err={proc.stderr}")
         proc = run_case("gpt-4", "responses", "codex")
         check("gpt-4 responses exits 2 (legacy 4.x slug -> chat_completions)",
@@ -1597,6 +1607,17 @@ def _catalogue_flip_expected_rows():
         elif model == "gpt-6.1-terra":
             row["description"] = "OpenAI Terra 6.1; strict-input Codex Responses; proxy input cap 922K."
         rows[model] = row
+    sol62_menu = _row_swap_menu("low medium high xhigh max ultra", "low")
+    sol62_menu[3]["label"] = "Extra High Effort"
+    rows["gpt-6.2-sol"] = full_entry(
+        "gpt-6.2-sol", "responses", "codex", sol62_menu,
+        id="gpt-6.2-sol", model="gpt-6.2-sol", name="GPT-6.2 Sol",
+        system_prompt_label="GPT-6.2 Sol",
+        description="OpenAI GPT-6.2 Sol frontier agentic coding model",
+        context_window=922000, context_windows=[262144, 500000, 922000],
+        max_completion_tokens=128000, multi_agent_v2=True,
+        strict_responses_input=True, use_responses_lite=True,
+        supports_search_tool=True)
     for model, label, values, description in (
         ("gemini-3.1-pro-preview", "Gemini 3.1 Pro Preview", "high ultra medium low", None),
         ("gemini-3.8-flash", "Gemini 3.8 Flash", "low medium high ultra", None),
@@ -1606,6 +1627,8 @@ def _catalogue_flip_expected_rows():
          "Google Gemini 4 Argon; native generateContent; 1M context, 65K output."),
         ("gemini-4-carbon", "Gemini 4 Carbon", "low medium high ultra",
          "Google Gemini 4 Carbon; native generateContent; 1M context, 65K output."),
+        ("gemini-4-neon", "Gemini 4 Neon", "low medium high xhigh",
+         "Google Gemini 4 Neon; native generateContent; 1M context, 65K output."),
     ):
         row = full_entry(
             model, "generate_content", "google", _row_swap_menu(values, "medium"),
@@ -1616,6 +1639,8 @@ def _catalogue_flip_expected_rows():
             base_url="https://llm-proxy-api.ai.eng.netapp.com/v1beta", server_tools="code_execution")
         if description is not None:
             row["description"] = description
+        if model == "gemini-4-neon":
+            row["reasoning_efforts"][3]["label"] = "Extra High Effort"
         rows[model] = row
     rows["grok-4.7"] = _grok_47_expected_row()
     return rows
@@ -1628,7 +1653,7 @@ def _check_catalogue_flip_artifact(candidate_path=None):
     expected = _catalogue_flip_expected_rows()
     rows = candidate.get("models")
     check("catalogue flip: models array", isinstance(rows, list))
-    check("catalogue flip: exact eleven-row identities",
+    check("catalogue flip: exact thirteen-row identities",
           [row.get("id") for row in rows] == sorted(expected), repr([row.get("id") for row in rows]))
     by_id = {row["id"]: row for row in rows}
     for mid, row in expected.items():
@@ -1651,8 +1676,8 @@ def test_s_catalogue_flip_artifact_contract(candidate_path=None):
 _GROK_47_CAPS = (524288, 524288)
 _GROK_47_IDS = (
     "claude-opus-5.5", "claude-sonnet-5.5", "gemini-3.1-pro-preview", "gemini-3.8-flash",
-    "gemini-3.8-flash-cyber", "gemini-4-argon", "gemini-4-carbon", "gpt-6-luna",
-    "gpt-6.1-sol", "gpt-6.1-terra", "grok-4.7",
+    "gemini-3.8-flash-cyber", "gemini-4-argon", "gemini-4-carbon", "gemini-4-neon",
+    "gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-sol", "grok-4.7",
 )
 
 
@@ -1669,7 +1694,7 @@ def _grok_47_expected_row():
         if effort["value"] in descriptions:
             effort["description"] = descriptions[effort["value"]]
     return full_entry(
-        "grok-4.7", "responses", "xai", menu,
+        "grok-4.7", "chat_completions", "xai", menu,
         id="grok-4.7", model="grok-4.7", name="Grok 4.7",
         system_prompt_label="Grok 4.7", description="SpaceXAI's latest frontier model",
         context_window=_GROK_47_CAPS[0], max_completion_tokens=_GROK_47_CAPS[1],
@@ -1711,8 +1736,8 @@ def test_t_grok_47_artifact_contract(candidate_path=None, overlay_path=None,
               grok == _grok_47_expected_row())
         other_rows = {key: row for key, row in _catalogue_flip_expected_rows().items()
                       if key not in ("grok-4.6", "grok-4.7")}
-        check("grok 4.7: other ten approved current rows unchanged",
-              len(other_rows) == 10
+        check("grok 4.7: other twelve approved current rows",
+              len(other_rows) == 12
               and {key: row for key, row in by_id.items() if key != "grok-4.7"} == other_rows)
         check("grok 4.7: current auxiliary and default role pins",
               {key: value for key, value in candidate.items() if key != "models"}

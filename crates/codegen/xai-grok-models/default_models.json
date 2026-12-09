@@ -409,6 +409,62 @@
    "system_prompt_label": "Gemini 3.8 Flash"
   },
   {
+   "id": "gemini-4-neon",
+   "model": "gemini-4-neon",
+   "context_window": 1048576,
+   "max_completion_tokens": 65536,
+   "api_backend": "generate_content",
+   "auth_scheme": "x_goog_api_key",
+   "auto_compact_threshold_percent": 80,
+   "base_url": "https://llm-proxy-api.ai.eng.netapp.com/v1beta",
+   "cache_ttl": null,
+   "compaction_at_tokens": true,
+   "compactions_remaining": 1,
+   "context_windows": [
+    262144,
+    500000,
+    1048576
+   ],
+   "description": "Google Gemini 4 Neon; native generateContent; 1M context, 65K output.",
+   "extra_headers": {},
+   "model_family": "google",
+   "multi_agent_v2": false,
+   "name": "Gemini 4 Neon",
+   "reasoning_effort": "medium",
+   "reasoning_efforts": [
+    {
+     "id": "low",
+     "value": "low",
+     "label": "Low Effort",
+     "default": false
+    },
+    {
+     "id": "medium",
+     "value": "medium",
+     "label": "Medium Effort",
+     "default": true
+    },
+    {
+     "id": "high",
+     "value": "high",
+     "label": "High Effort",
+     "default": false
+    },
+    {
+     "id": "xhigh",
+     "value": "xhigh",
+     "label": "Extra High Effort",
+     "default": false
+    }
+   ],
+   "server_tools": "code_execution",
+   "strict_responses_input": false,
+   "supports_backend_search": false,
+   "supports_reasoning_effort": true,
+   "supports_search_tool": false,
+   "system_prompt_label": "Gemini 3.8 Flash"
+  },
+  {
    "id": "gpt-6-luna",
    "model": "gpt-6-luna",
    "context_window": 922000,
@@ -588,11 +644,77 @@
    "use_responses_lite": true
   },
   {
+   "id": "gpt-6.2-sol",
+   "model": "gpt-6.2-sol",
+   "context_window": 922000,
+   "max_completion_tokens": 128000,
+   "api_backend": "responses",
+   "auto_compact_threshold_percent": 80,
+   "cache_ttl": null,
+   "compaction_at_tokens": true,
+   "compactions_remaining": 1,
+   "context_windows": [
+    262144,
+    500000,
+    922000
+   ],
+   "description": "OpenAI GPT-6.2 Sol frontier agentic coding model",
+   "extra_headers": {},
+   "model_family": "codex",
+   "multi_agent_v2": true,
+   "name": "GPT-6.2 Sol",
+   "reasoning_effort": "low",
+   "reasoning_efforts": [
+    {
+     "id": "low",
+     "value": "low",
+     "label": "Low Effort",
+     "default": true
+    },
+    {
+     "id": "medium",
+     "value": "medium",
+     "label": "Medium Effort",
+     "default": false
+    },
+    {
+     "id": "high",
+     "value": "high",
+     "label": "High Effort",
+     "default": false
+    },
+    {
+     "id": "xhigh",
+     "value": "xhigh",
+     "label": "Extra High Effort",
+     "default": false
+    },
+    {
+     "id": "max",
+     "value": "max",
+     "label": "Max Effort",
+     "default": false
+    },
+    {
+     "id": "ultra",
+     "value": "ultra",
+     "label": "Ultra Effort",
+     "default": false
+    }
+   ],
+   "strict_responses_input": true,
+   "supports_backend_search": false,
+   "supports_reasoning_effort": true,
+   "supports_search_tool": true,
+   "system_prompt_label": "GPT-6.2 Sol",
+   "use_responses_lite": true
+  },
+  {
    "id": "grok-4.7",
    "model": "grok-4.7",
    "context_window": 524288,
    "max_completion_tokens": 524288,
-   "api_backend": "responses",
+   "api_backend": "chat_completions",
    "auto_compact_threshold_percent": 80,
    "cache_ttl": null,
    "compaction_at_tokens": true,

@@ -1,20 +1,20 @@
 {
  "schema_version": 1,
- "generated_at": "2026-12-01T21:30:51Z",
+ "generated_at": "2026-12-09T04:30:18Z",
  "gate": "scripts/catalog_gate.py (apex-ayl.128 ZC-SUBSET-DRIFT-1)",
  "inputs": {
   "generated": {
-   "path": "/x/eng/apex/build/apexai-src-1f23dac8/crates/codegen/xai-grok-models/catalog_generated.json",
+   "path": "/x/eng/apex/build/apexai-linux-fleet-20261209-src-rdjz820f/crates/codegen/xai-grok-models/catalog_generated.json",
    "generated_at": "2026-10-19T21:00:21.116268+00:00"
   },
-  "overlay": "/x/eng/apex/build/apexai-src-1f23dac8/crates/codegen/xai-grok-models/catalog_overlay.json",
-  "schema": "/x/eng/apex/build/apexai-src-1f23dac8/crates/codegen/xai-grok-shell/config.schema.json",
+  "overlay": "/x/eng/apex/build/apexai-linux-fleet-20261209-src-rdjz820f/crates/codegen/xai-grok-models/catalog_overlay.json",
+  "schema": "/x/eng/apex/build/apexai-linux-fleet-20261209-src-rdjz820f/crates/codegen/xai-grok-shell/config.schema.json",
   "digest": null
  },
  "counts": {
-  "on_proxy": 85,
-  "overlay_rows": 11,
-  "curated": 7,
+  "on_proxy": 87,
+  "overlay_rows": 13,
+  "curated": 9,
   "skipped": 73,
   "new_unlisted": 5,
   "removed_but_curated": 0,
@@ -27,8 +27,10 @@
    "claude-sonnet-5.5",
    "gemini-3.1-pro-preview",
    "gemini-3.8-flash",
+   "gemini-4-neon",
    "gpt-6-luna",
    "gpt-6.1-sol",
+   "gpt-6.2-sol",
    "grok-4.7"
   ],
   "skipped": [
@@ -346,8 +348,9 @@
   "source": null,
   "skip_reason": "catalog-digest.json not found (searched the documented candidate paths) \u2014 effort advisory skipped; the bake proceeds without it",
   "searched": [
-   "/x/eng/apex/build/apexai-src-1f23dac8/grok/plans/model/data/catalog-digest.json",
-   "/x/eng/apex/build/grok/plans/model/data/catalog-digest.json",
+   "/x/eng/apex/build/apexai-linux-fleet-20261209-src-rdjz820f/grok/plans/model/data/catalog-digest.json",
+   "/x/eng/ai_engineering/APEX/grok-build/grok/plans/model/data/catalog-digest.json",
+   "/x/eng/ai_engineering/APEX/grok/plans/model/data/catalog-digest.json",
    "/u/palanisd/.grok/catalog-digest.json"
   ],
   "advisories": []

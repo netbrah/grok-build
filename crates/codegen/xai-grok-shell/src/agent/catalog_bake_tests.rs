@@ -40,8 +40,8 @@ use crate::agent::config::{
 use crate::models::DefaultModelEntry;
 use crate::sampling::ApiBackend;
 
-/// Two Claude, five Gemini, three OpenAI and one Grok row.
-const BUNDLED_ROW_COUNT: usize = 11;
+/// Two Claude, six Gemini, four OpenAI and one Grok row.
+const BUNDLED_ROW_COUNT: usize = 13;
 
 /// A synthetic prefetched (live) row: the proxy omitted `context_window`
 /// (the fetch hydration placeholder — seam-eligible for donor inheritance)
@@ -188,6 +188,7 @@ fn bundled_catalog_parses_rich_rows() {
     // grok-4.7: the overlay cures what the old seed did not own —
     // supports_backend_search flips true -> false (config.toml rule).
     let grok = &entries["grok-4.7"].info;
+    assert_eq!(grok.api_backend, ApiBackend::ChatCompletions);
     assert!(
         !grok.supports_backend_search,
         "grok-4.7: overlay backend_search=false"
@@ -272,7 +273,10 @@ fn pre_bake_seed_rows_keep_the_head_donor_contract() {
         assert_eq!(donor_fields("grok-4.6"), (ApiBackend::Responses, 524_288));
     } else {
         assert!(!PRE_BAKE_SEED_KEYS.contains(&"grok-4.7"));
-        assert_eq!(donor_fields("grok-4.7"), (ApiBackend::Responses, 524_288));
+        assert_eq!(
+            donor_fields("grok-4.7"),
+            (ApiBackend::ChatCompletions, 524_288)
+        );
     }
 }
 
@@ -307,7 +311,12 @@ fn same_key_bundled_rows_donate_only_missing_live_fields() {
         );
     }
     for key in ["grok-4.6", "grok-4.7"] {
-        assert_eq!(resolved[key].info.api_backend, ApiBackend::Responses);
+        let backend = if key == "grok-4.7" && !historical {
+            ApiBackend::ChatCompletions
+        } else {
+            ApiBackend::Responses
+        };
+        assert_eq!(resolved[key].info.api_backend, backend);
         assert_eq!(resolved[key].info.model_family.as_deref(), Some("xai"));
     }
     assert_eq!(
@@ -574,6 +583,35 @@ fn role_pins_come_from_the_baked_file() {
     );
 }
 
+#[test]
+fn explicit_baked_default_backend_survives_endpoint_defaults_and_donation() {
+    let mut cfg = Config::default();
+    cfg.endpoints.default_api_backend = Some(ApiBackend::Responses);
+    for prefetched in [
+        None,
+        Some(IndexMap::from([("grok-4.7".to_owned(), live_row("grok-4.7"))])),
+    ] {
+        let view = crate::agent::config::bind_messages_wire_model(
+            &cfg,
+            prefetched.clone(),
+            "grok-4.7",
+        )
+        .expect("explicit baked ChatCompletions survives generic endpoint defaults");
+        assert_eq!(view.api_backend.value, ApiBackend::ChatCompletions);
+        assert_eq!(
+            view.api_backend.source,
+            if prefetched.is_some() {
+                crate::agent::config::FieldSource::Donor
+            } else {
+                crate::agent::config::FieldSource::BundledRow
+            }
+        );
+        let resolved = resolve_model_list(&cfg, prefetched);
+        assert_eq!(resolved["grok-4.7"].info.api_backend, ApiBackend::ChatCompletions);
+        assert_eq!(resolved["grok-4.7"].info.feed_api_backend, None);
+    }
+}
+
 fn grok_bake_is_historical() -> bool {
     let entries = default_model_entries(&EndpointsConfig::default());
     let active: Vec<_> = PRE_BAKE_SEED_KEYS
@@ -593,16 +631,18 @@ fn grok_bake_is_historical() -> bool {
         "gemini-3.8-flash-cyber",
         "gemini-4-argon",
         "gemini-4-carbon",
+        "gemini-4-neon",
         "gpt-6-luna",
         "gpt-6.1-sol",
         "gpt-6.1-terra",
+        "gpt-6.2-sol",
         if historical { "grok-4.6" } else { "grok-4.7" },
     ];
     expected.sort_unstable();
     assert_eq!(
         entries.keys().map(String::as_str).collect::<Vec<_>>(),
         expected,
-        "the folded eleven-row catalogue retains the Grok donor contract"
+        "the folded thirteen-row catalogue retains the Grok donor contract"
     );
     historical
 }

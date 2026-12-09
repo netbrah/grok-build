@@ -3333,7 +3333,7 @@ fn drop_model_tables_under_external_auth(config: &mut Config) {
 /// provider-family string that gates the Codex Responses wire dialect in
 /// `xai-grok-sampler::provider` and matches the live gpt rows; a deliberate
 /// convention, not a generic "openai" label.
-fn fill_from_catalog_inference(entry: &mut ModelEntry) {
+fn fill_from_catalog_inference(entry: &mut ModelEntry, api_backend_present: bool) {
     let info = &mut entry.info;
     // Row-aware: the row's explicit `model_family` is consulted before any
     // slug inference; `None` or an unmappable string defers to the slug.
@@ -3357,6 +3357,7 @@ fn fill_from_catalog_inference(entry: &mut ModelEntry) {
         }
     }
     if info.api_backend == ApiBackend::default()
+        && !api_backend_present
         && info.feed_api_backend.is_none()
         && family != CatalogFamily::Other
     {
@@ -3400,9 +3401,14 @@ fn fill_from_catalog_inference(entry: &mut ModelEntry) {
 /// effective priority is: config > donor > endpoint defaults > built-in defaults.
 /// Never touches a field that moved off its built-in default, so with no endpoint
 /// defaults configured every entry comes out byte-identical to stock.
-fn fill_from_endpoint_defaults(entry: &mut ModelEntry, endpoints: &EndpointsConfig) {
+fn fill_from_endpoint_defaults(
+    entry: &mut ModelEntry,
+    endpoints: &EndpointsConfig,
+    api_backend_present: bool,
+) {
     let info = &mut entry.info;
     if info.api_backend == ApiBackend::default()
+        && !api_backend_present
         && info.feed_api_backend.is_none()
         && let Some(backend) = &endpoints.default_api_backend
     {
@@ -3519,6 +3525,7 @@ pub(crate) fn resolve_model_list(
 ) -> IndexMap<String, ModelEntry> {
     let mut resolved: IndexMap<String, ModelEntry> = IndexMap::new();
     let mut bundled_extra: IndexMap<String, IndexMap<String, String>> = IndexMap::new();
+    let mut bundled_backend_presence = std::collections::HashSet::new();
     if cfg.endpoints.has_custom_endpoint() {
         tracing::info!(
             models_base_url = ?cfg.endpoints.models_base_url,
@@ -3527,6 +3534,7 @@ pub(crate) fn resolve_model_list(
         );
     } else {
         let defaults = default_model_entries(&cfg.endpoints);
+        bundled_backend_presence = bundled_backend_keys();
         tracing::debug!(count = defaults.len(), "loaded default models");
         for (key, entry) in defaults.iter() {
             if !entry.info.extra_headers.is_empty() {
@@ -3535,12 +3543,14 @@ pub(crate) fn resolve_model_list(
         }
         resolved.extend(defaults);
         // merge: bundled rows still run the row-aware fills before they donate.
-        for entry in resolved.values_mut() {
-            fill_from_catalog_inference(entry);
-            fill_from_endpoint_defaults(entry, &cfg.endpoints);
+        for (key, entry) in resolved.iter_mut() {
+            let backend_present = bundled_backend_presence.contains(key);
+            fill_from_catalog_inference(entry, backend_present);
+            fill_from_endpoint_defaults(entry, &cfg.endpoints, backend_present);
         }
     }
     if let Some(mut prefetched) = prefetched {
+        let mut donated_backend_presence = std::collections::HashSet::new();
         tracing::debug!(count = prefetched.len(), "loaded prefetched models");
         let default_cw = DEFAULT_CONTEXT_WINDOW;
         for (key, entry) in prefetched.iter_mut() {
@@ -3574,6 +3584,9 @@ pub(crate) fn resolve_model_list(
                             == resolve_family(donor.info.model_family.as_deref(), &donor.info.model))
                 {
                     entry.info.api_backend.clone_from(&donor.info.api_backend);
+                    if bundled_backend_presence.contains(key) {
+                        donated_backend_presence.insert(key.clone());
+                    }
                 }
             }
             if let Some(bundled) = bundled_extra.get(key) {
@@ -3596,10 +3609,12 @@ pub(crate) fn resolve_model_list(
             }
         }
         resolved = prefetched;
+        bundled_backend_presence = donated_backend_presence;
     }
-    for entry in resolved.values_mut() {
-        fill_from_catalog_inference(entry);
-        fill_from_endpoint_defaults(entry, &cfg.endpoints);
+    for (key, entry) in resolved.iter_mut() {
+        let backend_present = bundled_backend_presence.contains(key);
+        fill_from_catalog_inference(entry, backend_present);
+        fill_from_endpoint_defaults(entry, &cfg.endpoints, backend_present);
     }
     let mut explicit_api_backend_keys = std::collections::HashSet::new();
     let mut explicit_supports_effort_false_keys = std::collections::HashSet::new();
@@ -3880,6 +3895,16 @@ fn apply_global_scalar_defaults(
         }
     }
 }
+/// Explicit baked backends include ChatCompletions, even though it equals
+/// the enum default. Keep this presence separate from live feed observations.
+fn bundled_backend_keys() -> std::collections::HashSet<String> {
+    crate::models::default_model_rows()
+        .iter()
+        .filter(|row| row.api_backend.is_some())
+        .map(|row| row.id.as_deref().unwrap_or(&row.model).to_owned())
+        .collect()
+}
+
 /// Built-in default models. Prefer `resolve_model_list()`.
 pub(crate) fn default_model_entries(endpoints: &EndpointsConfig) -> IndexMap<String, ModelEntry> {
     default_models(endpoints)
@@ -4021,6 +4046,9 @@ fn model_authority_view(
     // for EVERY key (ZC-PREBAKE-SEAM-1 / apex-b0f: the pre-bake seam
     // exemption is retired — mirrors the resolver's bundled path).
     let bundled_entry = bundled.as_ref().and_then(|entries| entries.get(key));
+    let bundled_backend_present =
+        bundled_entry.is_some() && bundled_backend_keys().contains(key);
+    let donor_backend_present = backend_donor.is_some() && bundled_backend_present;
     let is_prefetched = row.is_some();
     let info = &resolved.info;
 
@@ -4043,7 +4071,8 @@ fn model_authority_view(
             .unwrap_or_default()
     };
     let mut api_backend_source = if !is_prefetched
-        && bundled_entry.is_some_and(|b| b.info.api_backend != ApiBackend::default())
+        && (bundled_backend_present
+            || bundled_entry.is_some_and(|b| b.info.api_backend != ApiBackend::default()))
     {
         FieldSource::BundledRow
     } else {
@@ -4061,6 +4090,7 @@ fn model_authority_view(
             }
             let family = resolve_family(row.info.model_family.as_deref(), &row.info.model);
             if api_backend == ApiBackend::default()
+                && !donor_backend_present
                 && row.info.feed_api_backend.is_none()
                 && family != CatalogFamily::Other
             {
@@ -4077,6 +4107,7 @@ fn model_authority_view(
                 }
             }
             if api_backend == ApiBackend::default()
+                && !donor_backend_present
                 && row.info.feed_api_backend.is_none()
                 && let Some(backend) = &endpoints.default_api_backend
             {
@@ -4097,6 +4128,7 @@ fn model_authority_view(
     if !is_prefetched && let Some(b) = bundled_entry {
         let family = resolve_family(b.info.model_family.as_deref(), &b.info.model);
         if api_backend == ApiBackend::default()
+            && !bundled_backend_present
             && b.info.feed_api_backend.is_none()
             && family != CatalogFamily::Other
         {
@@ -4113,6 +4145,7 @@ fn model_authority_view(
             }
         }
         if api_backend == ApiBackend::default()
+            && !bundled_backend_present
             && b.info.feed_api_backend.is_none()
             && let Some(backend) = &endpoints.default_api_backend
         {
@@ -6056,7 +6089,7 @@ impl ModelEntry {
             auth_provider: None,
             api_base_url: None,
         };
-        fill_from_endpoint_defaults(&mut entry, endpoints);
+        fill_from_endpoint_defaults(&mut entry, endpoints, false);
         entry
     }
     pub fn info(&self) -> &ModelInfo {

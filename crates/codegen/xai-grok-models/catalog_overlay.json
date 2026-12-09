@@ -9,7 +9,8 @@
   "gemini-4-argon",
   "gemini-4-carbon",
   "gemini-3.8-flash-cyber",
-  "gpt-6.1-terra"
+  "gpt-6.1-terra",
+  "gpt-6.2-sol"
  ],
  "skip": [
   {
@@ -644,7 +645,7 @@
    ]
   },
   "grok-4.7": {
-   "api_backend": "responses",
+   "api_backend": "chat_completions",
    "model_family": "xai",
    "name": "Grok 4.7",
    "description": "SpaceXAI's latest frontier model",
@@ -696,6 +697,71 @@
    ],
    "supports_reasoning_effort": true,
    "reasoning_effort": "high"
+  },
+  "gpt-6.2-sol": {
+   "id": "gpt-6.2-sol",
+   "model": "gpt-6.2-sol",
+   "api_backend": "responses",
+   "model_family": "codex",
+   "context_window": 922000,
+   "name": "GPT-6.2 Sol",
+   "description": "OpenAI GPT-6.2 Sol frontier agentic coding model",
+   "system_prompt_label": "GPT-6.2 Sol",
+   "cache_ttl": null,
+   "multi_agent_v2": true,
+   "supports_backend_search": false,
+   "strict_responses_input": true,
+   "supports_search_tool": true,
+   "use_responses_lite": true,
+   "extra_headers": {},
+   "auto_compact_threshold_percent": 80,
+   "compaction_at_tokens": true,
+   "compactions_remaining": 1,
+   "reasoning_efforts": [
+    {
+     "id": "low",
+     "label": "Low Effort",
+     "value": "low",
+     "default": true
+    },
+    {
+     "id": "medium",
+     "label": "Medium Effort",
+     "value": "medium",
+     "default": false
+    },
+    {
+     "id": "high",
+     "label": "High Effort",
+     "value": "high",
+     "default": false
+    },
+    {
+     "id": "xhigh",
+     "label": "Extra High Effort",
+     "value": "xhigh",
+     "default": false
+    },
+    {
+     "id": "max",
+     "label": "Max Effort",
+     "value": "max",
+     "default": false
+    },
+    {
+     "id": "ultra",
+     "label": "Ultra Effort",
+     "value": "ultra",
+     "default": false
+    }
+   ],
+   "supports_reasoning_effort": true,
+   "reasoning_effort": "low",
+   "context_windows": [
+    262144,
+    500000,
+    922000
+   ]
   },
   "gpt-6.1-terra": {
    "api_backend": "responses",
@@ -910,6 +976,60 @@
    "description": "Google Gemini 3.8 Flash cyber variant; native generateContent; 1M context, 65K output.",
    "model": "gemini-3.8-flash-cyber",
    "max_completion_tokens": 65536,
+   "auth_scheme": "x_goog_api_key",
+   "base_url": "https://llm-proxy-api.ai.eng.netapp.com/v1beta",
+   "server_tools": "code_execution",
+   "supports_search_tool": false,
+   "context_window": 1048576,
+   "context_windows": [
+    262144,
+    500000,
+    1048576
+   ]
+  },
+  "gemini-4-neon": {
+   "api_backend": "generate_content",
+   "model_family": "google",
+   "name": "Gemini 4 Neon",
+   "system_prompt_label": "Gemini 3.8 Flash",
+   "cache_ttl": null,
+   "multi_agent_v2": false,
+   "supports_backend_search": false,
+   "strict_responses_input": false,
+   "extra_headers": {},
+   "auto_compact_threshold_percent": 80,
+   "compaction_at_tokens": true,
+   "compactions_remaining": 1,
+   "reasoning_efforts": [
+    {
+     "id": "low",
+     "label": "Low Effort",
+     "value": "low",
+     "default": false
+    },
+    {
+     "id": "medium",
+     "label": "Medium Effort",
+     "value": "medium",
+     "default": true
+    },
+    {
+     "id": "high",
+     "label": "High Effort",
+     "value": "high",
+     "default": false
+    },
+    {
+     "id": "xhigh",
+     "label": "Extra High Effort",
+     "value": "xhigh",
+     "default": false
+    }
+   ],
+   "supports_reasoning_effort": true,
+   "reasoning_effort": "medium",
+   "description": "Google Gemini 4 Neon; native generateContent; 1M context, 65K output.",
+   "model": "gemini-4-neon",
    "auth_scheme": "x_goog_api_key",
    "base_url": "https://llm-proxy-api.ai.eng.netapp.com/v1beta",
    "server_tools": "code_execution",

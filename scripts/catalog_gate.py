@@ -589,14 +589,17 @@ def _wire_problems(mid, entry):
     catalog_wire.rs). Entries with an absent / unknown api_backend are
     skipped — the schema enum catches those. 'Other' slugs (qwen/glm/
     google) are exempt: their curation is evidence-based operator
-    judgment (the 46/17/15 census), never left to inference."""
+    judgment (the 46/17/15 census), never left to inference. Grok 4.7
+    also permits its operator-verified Chat Completions transport."""
     backend = entry.get("api_backend")
     if not isinstance(backend, str) or backend not in API_BACKENDS:
         return []
     family = _slug_family(mid)
     if family == "xai":
-        if backend != "responses":
-            return [f"api_backend must be 'responses' for a grok* slug "
+        allowed = ("responses", "chat_completions") if mid == "grok-4.7" else ("responses",)
+        if backend not in allowed:
+            choices = " or ".join(repr(value) for value in allowed)
+            return [f"api_backend must be {choices} for a grok* slug "
                     f"(got '{backend}')"]
         return []
     if family == "openai":

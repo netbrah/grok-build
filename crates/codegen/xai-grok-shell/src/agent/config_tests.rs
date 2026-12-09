@@ -9091,9 +9091,9 @@ fn external_auth_with_a_models_endpoint_ignores_model_tables_and_allowed_models(
 
 // ==================== P1: provider-default seam — route matrix ====================
 // Priority (highest wins): `[model.<id>]` config > donor (baked keys) > `[endpoints]`
-// provider defaults > built-in defaults. The endpoint fill fires strictly for fields
-// still at their built-in defaults, so stock behavior is byte-identical when no
-// defaults are configured.
+// provider defaults > built-in defaults. Endpoint fills preserve explicit baked
+// backends, including Chat Completions when it equals the built-in default, so
+// stock behavior is unchanged when no defaults are configured.
 
 /// Route matrix #1: baked routing is unchanged without custom endpoint defaults.
 /// Stock xAI uses ambient XAI credentials; APEX requires its own fleet key at
@@ -9113,10 +9113,10 @@ fn p1_route_matrix_baked_model_unchanged_without_endpoint_defaults() {
     // Operator ruling 2026-09-22 (mid apex-ayl.129): the default role
     // pin moved grok-4.6 -> gpt-5.6-terra. This matrix item is about
     // the baked xAI row (family xai + ambient XAI key last resort), so
-    // it pins Grok 4.7 explicitly with the qualified U0 caps.
+    // it pins Grok 4.7 explicitly with Chat Completions and the qualified U0 caps.
     let dm = "grok-4.7";
     let entry = resolved.get(dm).expect("baked model must exist");
-    assert_eq!(entry.info.api_backend, ApiBackend::Responses);
+    assert_eq!(entry.info.api_backend, ApiBackend::ChatCompletions);
     assert_eq!(entry.info.context_window.get(), 524_288);
     assert_eq!(entry.info.model_family.as_deref(), Some("xai"));
     let creds = resolve_credentials(entry, None);
@@ -9420,7 +9420,7 @@ fn endpoint_default_model_family_non_codex_still_fills() {
     );
 }
 /// Route matrix #4: donor (baked) inheritance still wins over endpoint defaults for
-/// the fields the donor covers; defaults fill only what the donor left at built-in.
+/// the fields the donor covers; defaults fill only fields with no donor value.
 /// P2.0 inserted the inference rung between donor and endpoint defaults (spec §7):
 /// the grok slug now infers family "xai" before the "openai" endpoint default
 /// can apply — the pre-P2.0 expectation (endpoint default fills family) is gone.
@@ -9452,9 +9452,15 @@ fn p1_route_matrix_donor_wins_over_endpoint_defaults() {
                 524_288,
                 "donor (baked) context_window wins over the endpoint default"
             );
+            // Current Grok 4.7 donates Chat Completions; a historical Grok 4.6
+            // donor still supplies Responses.
             assert_eq!(
                 entry.info.api_backend,
-                ApiBackend::Responses,
+                if dm == "grok-4.7" {
+                    ApiBackend::ChatCompletions
+                } else {
+                    ApiBackend::Responses
+                },
                 "donor (baked) api_backend wins over the endpoint default (messages)"
             );
         } else {
@@ -11356,7 +11362,7 @@ fn q36i_selected_alias_and_exact_key_resolution() {
             .iter()
             .map(|row| row.id.as_deref().unwrap_or(&row.model))
             .collect::<Vec<_>>(),
-        ["gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra"]
+        ["gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-sol"]
     );
     for row in admitting {
         let key = row.id.as_deref().unwrap_or(&row.model);
@@ -11516,7 +11522,7 @@ fn b5ixm_explicit_feed_backends_survive_donor_catalog_and_endpoint_fills() {
     let donor_id = "grok-4.7";
     let seed = default_model_entries(&b5ixm_config().endpoints);
     assert!(seed.contains_key(donor_id), "same-key donor fixture exists");
-    assert_eq!(seed[donor_id].info.api_backend, ApiBackend::Responses);
+    assert_eq!(seed[donor_id].info.api_backend, ApiBackend::ChatCompletions);
     assert!(
         PRE_BAKE_SEED_KEYS
             .into_iter()
@@ -12030,9 +12036,11 @@ fn row_swap_replacement_rows() -> Vec<&'static crate::models::DefaultModelEntry>
         "gemini-3.8-flash-cyber",
         "gemini-4-argon",
         "gemini-4-carbon",
+        "gemini-4-neon",
         "gpt-6-luna",
         "gpt-6.1-sol",
         "gpt-6.1-terra",
+        "gpt-6.2-sol",
         "grok-4.7",
     ];
     let rows: Vec<_> = crate::models::default_model_rows()
@@ -12044,7 +12052,7 @@ fn row_swap_replacement_rows() -> Vec<&'static crate::models::DefaultModelEntry>
             .map(|row| row.id.as_deref().unwrap_or(&row.model))
             .collect::<Vec<_>>(),
         required,
-        "the matrix must cover every row in the approved eleven-row catalogue"
+        "the matrix must cover every row in the approved thirteen-row catalogue"
     );
     rows
 }
@@ -12522,7 +12530,7 @@ fn grok_47_baked_and_live_paths_keep_class_policy() {
         );
         assert_eq!(
             (info.api_backend.clone(), info.model_family.as_deref()),
-            (ApiBackend::Responses, Some("xai"))
+            (ApiBackend::ChatCompletions, Some("xai"))
         );
         assert_eq!(info.reasoning_efforts, expected_efforts);
         assert_eq!(
@@ -12569,7 +12577,7 @@ fn grok_47_baked_and_live_paths_keep_class_policy() {
             entry.info.api_backend.clone(),
             entry.info.model_family.as_deref()
         ),
-        (ApiBackend::Responses, Some("xai"))
+        (ApiBackend::ChatCompletions, Some("xai"))
     );
     assert!(!entry.info.supports_search_tool);
     assert_eq!(
@@ -12654,6 +12662,11 @@ fn grok_47_rename_retires_all_baked_donors() {
                 )
             );
             // Upstream 2bdd1d6a config.rs:2844,2863-2864 preserves donor backend authority.
+            let expected_backend = if key == "grok-4.7" {
+                ApiBackend::ChatCompletions
+            } else {
+                ApiBackend::Responses
+            };
             assert_eq!(
                 (
                     entry.info.api_backend.clone(),
@@ -12661,8 +12674,8 @@ fn grok_47_rename_retires_all_baked_donors() {
                     view.api_backend.source
                 ),
                 (
-                    ApiBackend::Responses,
-                    ApiBackend::Responses,
+                    expected_backend.clone(),
+                    expected_backend,
                     if donor.is_some() {
                         FieldSource::Donor
                     } else {
@@ -12870,7 +12883,7 @@ fn assert_final_catalogue_inventory() {
         active.is_empty(),
         "historical seed keys are retired: {active:?}"
     );
-    // Independent declared inventory from immutable incoming e5a5ce0f JSON.
+    // Independent approved fleet inventory, including Sol 6.2 and Gemini Neon.
     let mut expected = vec![
         "claude-opus-5.5",
         "claude-sonnet-5.5",
@@ -12879,16 +12892,18 @@ fn assert_final_catalogue_inventory() {
         "gemini-3.8-flash-cyber",
         "gemini-4-argon",
         "gemini-4-carbon",
+        "gemini-4-neon",
         "gpt-6-luna",
         "gpt-6.1-sol",
         "gpt-6.1-terra",
+        "gpt-6.2-sol",
         "grok-4.7",
     ];
     expected.sort_unstable();
     assert_eq!(
         entries.keys().map(String::as_str).collect::<Vec<_>>(),
         expected,
-        "only the approved eleven-row catalogue is accepted"
+        "only the approved thirteen-row catalogue is accepted"
     );
 }
 fn test_model_entry(
