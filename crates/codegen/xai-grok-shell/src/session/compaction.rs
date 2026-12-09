@@ -1500,6 +1500,8 @@ impl SessionActor {
                 .store(true, std::sync::atomic::Ordering::Relaxed);
             tracing::Span::current().record("compaction_prefix_released", true);
         }
+        let mut replacement = replacement;
+        self.retain_live_pending_discovery_items(&mut replacement).await;
         let new_len = replacement.len();
         if !self
             .chat_state_handle
@@ -1591,7 +1593,7 @@ impl SessionActor {
     /// kp-bud (a): a landed native projection that is still pending would leave this
     /// compaction's rewrite stale. Reconcile it first, on any turn (Selected or not), with a
     /// bounded wait; a failure leaves the rewrite to defer and the budget gate to decide.
-    async fn reconcile_pending_projection_before_compaction(&self) {
+    pub(crate) async fn reconcile_pending_projection_before_compaction(&self) {
         if self.chat_state_handle.native_projection_pending().await != Some(true) {
             return;
         }
@@ -1638,6 +1640,37 @@ impl SessionActor {
         match self.over_context_budget().await {
             None => Ok(()),
             Some((tokens, window)) => Err(Self::over_budget_refusal(tokens, window)),
+        }
+    }
+
+    /// kp-disc (formal hybrid): compaction must never drop live pending Discovery groups
+    /// (`AwaitResults` / `ContinueOriginal`). Append any protected items missing from the
+    /// compacted candidate (matched by item digest in order) so the rewrite preserves them.
+    async fn retain_live_pending_discovery_items(&self, history: &mut Vec<ConversationItem>) {
+        let pending = self.chat_state_handle.live_pending_discovery_items().await;
+        if pending.is_empty() {
+            return;
+        }
+        let item_digest = |item: &ConversationItem| {
+            xai_chat_state::persistence::native::history_boundary(std::slice::from_ref(item))
+                .ok()
+                .map(|b| b.digest)
+        };
+        let mut cursor = 0usize;
+        for item in pending {
+            let Some(want) = item_digest(&item) else {
+                history.push(item);
+                continue;
+            };
+            if let Some(pos) = history[cursor..]
+                .iter()
+                .position(|existing| item_digest(existing).as_deref() == Some(want.as_str()))
+            {
+                cursor += pos + 1;
+            } else {
+                history.push(item);
+                cursor = history.len();
+            }
         }
     }
 
@@ -2883,7 +2916,7 @@ impl SessionActor {
             sanitize_result.items
         };
         let remaining_violations = validate_compacted_history(&compacted_history);
-        let compacted_history = if remaining_violations.is_empty() {
+        let mut compacted_history = if remaining_violations.is_empty() {
             compacted_history
         } else {
             tracing::error!(
@@ -2905,6 +2938,10 @@ impl SessionActor {
                 summary_count,
             })
         };
+        // kp-disc (formal hybrid): never drop live pending Discovery groups
+        // (AwaitResults / ContinueOriginal) during compaction.
+        self.retain_live_pending_discovery_items(&mut compacted_history)
+            .await;
         // apex-ayl.89 (C1-lite, Site A): validate the final-form
         // projection of the candidate history BEFORE any persistence or
         // replace — an over-cap install bricks every subsequent turn with

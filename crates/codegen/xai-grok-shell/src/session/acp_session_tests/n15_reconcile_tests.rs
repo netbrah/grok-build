@@ -1719,8 +1719,9 @@ fn n15_h1_missing_authority_with_native_control_files_refuses_the_plain_replace(
 
 /// The kp-bud "grow" shape (formal BudgetJoint, `grow`: the landed after image is larger than
 /// memory). A landed projection is pending, memory is `before ++ prompt` and well under the
-/// window, and the chat file is `after ++ prompt ++ filler` (c32: the disk has an item memory
-/// lacks), so the registration's reconcile re-derives a memory that is over the window
+/// window, and the chat file is `after ++ filler ++ prompt` (c32: the disk has an item memory
+/// lacks; `filler` precedes `prompt` so compaction retains `prompt` as `last_user_query` and
+/// drops `filler`), so the reconcile re-derives a memory that is over the window
 /// (`actor/mod.rs` `reconcile_moved_native_projection`, divergent branch). Returns the fixture
 /// and the window (`window`, or one hundred tokens over the estimate memory has now).
 async fn kp_bud_grow_fixture(window: Option<u64>) -> (NativeProjectionDiskFixture, u64) {
@@ -1734,8 +1735,8 @@ async fn kp_bud_grow_fixture(window: Option<u64>) -> (NativeProjectionDiskFixtur
     n15_append(&fixture, vec![prompt.clone()]).await;
     let small = fixture.session.actor.chat_state_handle.get_estimated_total_tokens().await;
     let mut disk = fixture.write.image_bytes.to_vec();
-    disk.extend(n15_jsonl(&[prompt]));
     disk.extend(n15_jsonl(&[ConversationItem::user(KP_BUD_FILLER.repeat(600))]));
+    disk.extend(n15_jsonl(&[prompt]));
     std::fs::write(n15_chat_file(&fixture), &disk).unwrap();
     assert!(n15_pending(&fixture).await, "setup: the landed projection is still pending");
     let window = window.unwrap_or(small + 100);
@@ -1752,11 +1753,19 @@ async fn kp_bud_grow_fixture(window: Option<u64>) -> (NativeProjectionDiskFixtur
 /// starts under the window; the registration's reconcile re-derives a history that is over it.
 /// The refuse-only gate right before the request is built (`turn.rs`, after the registration)
 /// is the only thing between that history and an oversize sample: the turn is refused visibly
-/// with `context_budget_exceeded` and nothing over the window goes out.
+/// with `context_budget_exceeded` and nothing over the window goes out. The disk is slow once, so
+/// the turn-start reconcile (D1) times out and does not grow memory first.
 #[test]
 fn kp_bud_registration_reconcile_that_grows_memory_refuses_the_over_window_sample() {
     n15_local(async {
         let (fixture, window) = kp_bud_grow_fixture(None).await;
+        // The turn-start reconcile (D1) would grow memory before the top gate and take the
+        // compaction path. A slow disk makes it time out, so that growth happens only at the
+        // registration, after the top gate: the case the gate after the registration guards.
+        fixture
+            .session
+            .stall_next_reconcile_read
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let turn = kp_bud_run(&fixture, window, true).await;
         assert_eq!(turn.over_window_samples(), 0, "the turn sampled the grown history over the window");
         assert_eq!(
@@ -1776,7 +1785,6 @@ fn kp_bud_registration_reconcile_that_grows_memory_refuses_the_over_window_sampl
 /// reconciles a landed projection first (`reconcile_pending_projection_before_compaction`), so
 /// the top gate sees the history the registration would adopt and compacts it once.
 #[test]
-#[ignore = "D1 is RED-only: with the turn-start reconcile the compaction runs, then a Selected turn's native plan refuses InvalidHistory (xai-grok-sampling-types native_search_history.rs:4096: the checkpoint still keeps 2 Discovery members, the compacted request has none); the D1 fix is saved as a patch until that is ruled on"]
 fn kp_bud_turn_start_reconcile_lets_one_compaction_fix_a_grown_history() {
     n15_local(async {
         let (fixture, window) = kp_bud_grow_fixture(Some(1000)).await;
@@ -2048,5 +2056,561 @@ fn n15w_plain_rewrite_beside_a_stale_legacy_head_lands_after_a_reopen() {
         assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&compacted), "the chat file is not the rewrite");
         let authority = std::fs::read(n15_native_history_dir(fixture.directory.path()).join("authority.json")).unwrap();
         assert_eq!(authority, legacy, "the plain rewrite touched the authority");
+    });
+}
+
+fn kp_disc_kinds(items: &[ConversationItem]) -> String {
+    items
+        .iter()
+        .map(|item| match item {
+            ConversationItem::Discovery { .. } => "disc",
+            ConversationItem::System(_) => "sys",
+            ConversationItem::User(_) => "user",
+            ConversationItem::Assistant(_) => "asst",
+            _ => "other",
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The native ledger and active dispositions on disk.
+fn kp_disc_ledger(fixture: &NativeProjectionDiskFixture) -> (Value, Value) {
+    let dir = fixture.directory.path();
+    let record: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("native_history/current.json")).unwrap())
+            .unwrap();
+    (native_blob(dir, &record["ledger"]), native_blob(dir, &record["active"]))
+}
+
+fn kp_disc_roles(ledger: &Value) -> Vec<String> {
+    ledger["accounting"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .map(|row| format!("{}@{}", row["role"].as_str().unwrap_or("?"), row["view_item"]))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// kp-disc: a compaction of a
+/// Selected native history drops its Discovery members. `prepare_rewrite` marks the dropped
+/// accounting links SourceOnly, while the ledger groups and the active dispositions stay.
+/// With the hybrid fix, the next Selected turn treats an all-SourceOnly Discovery group as not
+/// Keep (Strip, no raw or neutral output) and is not refused `InvalidHistory`.
+#[test]
+fn kp_disc_selected_compaction_drops_discovery_then_next_selected_turn() {
+    n15_local(async {
+        let fixture = native_projection_disk_fixture_with_prefix(vec![ConversationItem::system(
+            "kp-disc system",
+        )])
+        .await;
+        n15_land_late(&fixture).await;
+        let h = &fixture.session.actor.chat_state_handle;
+        h.reconcile_native_history_projection().await.unwrap();
+        assert!(!n15_pending(&fixture).await, "setup: the landed projection is reconciled");
+        let before_kinds = kp_disc_kinds(&n15_memory(&fixture).await);
+        assert_eq!(before_kinds.matches("disc").count(), 2, "setup: two Discovery members in memory: {before_kinds}");
+        let (ledger_before, active_before) = kp_disc_ledger(&fixture);
+
+        let actor = &fixture.session.actor;
+        fixture.server.enqueue_response("/v1/messages", kp_bud_summary());
+        let compacted = actor
+            .run_compact_only(
+                super::compaction::AutoCompactTriggerInfo {
+                    tokens_used: 10_000,
+                    context_window: 1,
+                    percentage: 100,
+                    reason_override: None,
+                },
+                false,
+            )
+            .await;
+        assert!(compacted.is_ok(), "setup: the compaction failed: {compacted:?}");
+        let mem = n15_memory(&fixture).await;
+        assert_eq!(kp_disc_kinds(&mem).matches("disc").count(), 0, "setup: the compaction kept Discovery members");
+        assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&mem), "setup: the chat file is not the compacted memory");
+        let (ledger_after, active_after) = kp_disc_ledger(&fixture);
+        assert!(
+            kp_disc_roles(&ledger_after).iter().all(|role| role.starts_with("SourceOnly@null")),
+            "the dropped links are not all SourceOnly: {:?}",
+            kp_disc_roles(&ledger_after)
+        );
+        assert_eq!(ledger_after["groups"], ledger_before["groups"], "the ledger groups changed");
+        assert_eq!(active_after["dispositions"], active_before["dispositions"], "the active dispositions changed");
+
+        let first = kp_bud_run(&fixture, 1_000_000, true).await;
+        eprintln!(
+            "KP_DISC first next turn ok={} code={:?} requests={}",
+            first.outcome.is_ok(),
+            n15_error_field(&first.outcome, "code"),
+            first.requests.len()
+        );
+        let turn = kp_bud_run(&fixture, 1_000_000, true).await;
+        eprintln!(
+            "KP_DISC second next turn ok={} code={:?} requests={}",
+            turn.outcome.is_ok(),
+            n15_error_field(&turn.outcome, "code"),
+            turn.requests.len()
+        );
+        eprintln!(
+            "KP_DISC next turn ok={} code={:?} message={:?} requests={}",
+            turn.outcome.is_ok(),
+            n15_error_field(&turn.outcome, "code"),
+            n15_error_field(&turn.outcome, "message"),
+            turn.requests.len()
+        );
+        assert_eq!(
+            n15_error_field(&turn.outcome, "code"),
+            "",
+            "the next Selected turn after the compaction was refused: {}",
+            n15_error_field(&turn.outcome, "message")
+        );
+        assert_eq!(turn.samples().len(), 1, "the next Selected turn did not sample once");
+        let after = n15_memory(&fixture).await;
+        assert!(
+            mem.iter().all(|item| {
+                let line = n15_jsonl(std::slice::from_ref(item));
+                after.iter().any(|a| n15_jsonl(std::slice::from_ref(a)) == line)
+            }),
+            "the refused turn lost compacted items"
+        );
+        assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&after), "memory and the chat file disagree");
+    });
+}
+
+/// kp-disc (formal hybrid, `PendingKept` in `CompactDiscovery.tla`): compaction drops Completed
+/// Discovery members (whose links become `SourceOnly`), while never dropping a `LivePending`
+/// Discovery group (`AwaitResults` / `ContinueOriginal`). Both `compaction.rs` (retains the
+/// pending item) and `prepare_rewrite_from` (refuses any rewrite that drops a `LivePending`
+/// member) uphold the invariant.
+#[test]
+fn kp_disc_compaction_keeps_live_pending_discovery_group() {
+    n15_local(async {
+        use xai_grok_sampling_types::conversation::native_search_history::*;
+        let fixture = native_projection_disk_fixture_with_prefix(vec![ConversationItem::system(
+            "kp-disc pending system",
+        )])
+        .await;
+        n15_land_late(&fixture).await;
+        let h = &fixture.session.actor.chat_state_handle;
+        h.reconcile_native_history_projection().await.unwrap();
+        assert!(!n15_pending(&fixture).await, "setup: the landed projection is reconciled");
+
+        // Append a LivePending Messages server_tool_use (stop_reason = "tool_use", no result yet).
+        let pending_raw = json!({
+            "type": "server_tool_use",
+            "id": "srvtoolu_kp_disc_pending",
+            "name": "tool_search_tool_regex",
+            "input": {"query": "pending"}
+        });
+        let pending_item = ConversationItem::Discovery {
+            item: xai_grok_sampling_types::tool_search::ToolSearchItem::from_wire(
+                pending_raw.clone(),
+            )
+            .unwrap(),
+        };
+        let pending_digest = xai_chat_state::persistence::native::history_boundary(
+            std::slice::from_ref(&pending_item),
+        )
+        .unwrap()
+        .digest;
+        let lineage = h
+            .read_native_history()
+            .await
+            .unwrap()
+            .checkpoint
+            .unwrap()
+            .record
+            .lineage
+            .id
+            .clone();
+        let lease = h
+            .begin_native_capture(lineage, "kp-disc-pending-req".into(), 1)
+            .await
+            .unwrap();
+        let attempt = NativeAttemptEvidence {
+            attempt: 1,
+            admitted: true,
+            response_started: true,
+            provider_response_id: Some(json!("msg_kp_disc_pending")),
+            source_stop_reason: Some("tool_use".into()),
+            stream_complete: true,
+            status: NativeResponseStatus::Accepted,
+            blocks: vec![NativeCapturedBlock {
+                wire_index: 0,
+                arrival_ordinal: 0,
+                raw: pending_raw.to_string(),
+                partial_json: None,
+                state: NativeBlockState::ClosedFaithful,
+            }],
+            usage: std::collections::BTreeMap::from([("input_tokens".into(), json!(10))]),
+            messages_metadata: NativeMessagesCapture::CompatibilityUnrecorded,
+            latency_ms: Some(1),
+            http_dispatches: 1,
+            observed_bytes: 120,
+            failed_block: None,
+            view_roles: vec![Some((0, "Discovery".into()))],
+            view_digests: vec![pending_digest.clone()],
+        };
+        h.append_native_evidence(
+            "kp-disc-pending-req".into(),
+            lease,
+            NativeEvidenceEvent::Attempt(Arc::new(attempt)),
+        )
+        .await
+        .unwrap();
+        h.push_model_output(pending_item.clone());
+        let with_pending = n15_memory(&fixture).await;
+        fixture.fifo_flush().await;
+        assert_eq!(
+            kp_disc_kinds(&with_pending).matches("disc").count(),
+            3,
+            "setup: 2 Completed + 1 LivePending Discovery members"
+        );
+        let checkpoint = h.read_native_history().await.unwrap().checkpoint.unwrap();
+        assert!(
+            checkpoint.ledger.groups.iter().any(|g| g.state == "Completed")
+                && checkpoint.ledger.groups.iter().any(|g| g.state == "LivePending"),
+            "setup: checkpoint must hold both Completed and LivePending groups"
+        );
+        // Read the disk checkpoint (with its compound authority_digest) before compaction so we
+        // can verify prepare_rewrite directly after the compaction check too.
+        let disk_checkpoint = {
+            use crate::session::storage::StorageAdapter;
+            crate::session::storage::JsonlStorageAdapter::with_explicit_session_dir(
+                fixture.directory.path().to_path_buf(),
+            )
+            .read_native_history(&fixture.session.actor.session_info)
+            .await
+            .unwrap()
+            .checkpoint
+            .unwrap()
+        };
+
+        // Real compaction: drops the 2 Completed Discovery members while keeping the LivePending one.
+        let actor = &fixture.session.actor;
+        fixture.server.enqueue_response("/v1/messages", kp_bud_summary());
+        let compacted = actor
+            .run_compact_only(
+                super::compaction::AutoCompactTriggerInfo {
+                    tokens_used: 10_000,
+                    context_window: 1,
+                    percentage: 100,
+                    reason_override: None,
+                },
+                false,
+            )
+            .await;
+        assert!(compacted.is_ok(), "compaction with a LivePending group failed: {compacted:?}");
+        let mem = n15_memory(&fixture).await;
+        assert_eq!(
+            kp_disc_kinds(&mem).matches("disc").count(),
+            1,
+            "compaction must drop Completed Discovery members and keep the LivePending one: {}",
+            kp_disc_kinds(&mem)
+        );
+        assert!(
+            mem.iter().any(|item| n15_jsonl(std::slice::from_ref(item))
+                == n15_jsonl(std::slice::from_ref(&pending_item))),
+            "the LivePending Discovery item was dropped from compacted memory"
+        );
+        assert!(
+            kp_disc_kinds(&mem).starts_with("sys,user") && kp_disc_kinds(&mem).ends_with(",user,disc"),
+            "the retained pending group must be last and after the summary: {}",
+            kp_disc_kinds(&mem)
+        );
+        assert_eq!(
+            n15_chat_bytes(&fixture),
+            n15_jsonl(&mem),
+            "memory and chat file disagree after compaction with a LivePending group"
+        );
+        let (ledger_after, _) = kp_disc_ledger(&fixture);
+        let roles = kp_disc_roles(&ledger_after);
+        let groups = ledger_after["groups"].as_array().unwrap();
+        let accounting = ledger_after["accounting"].as_array().unwrap();
+        let completed_members = groups
+            .iter()
+            .find(|g| g["state"] == "Completed")
+            .unwrap()["members"]
+            .as_array()
+            .unwrap();
+        let pending_members = groups
+            .iter()
+            .find(|g| g["state"] == "LivePending")
+            .unwrap()["members"]
+            .as_array()
+            .unwrap();
+        assert_eq!(completed_members.len(), 2, "setup: Completed group has 2 members");
+        assert_eq!(pending_members.len(), 1, "setup: LivePending group has 1 member");
+        for member in completed_members {
+            let row = accounting.iter().find(|r| &r["source"] == member).unwrap();
+            assert_eq!(row["role"], "SourceOnly", "Completed member must be SourceOnly: {roles:?}");
+            assert!(row["view_item"].is_null(), "Completed member must have null view_item: {roles:?}");
+        }
+        for member in pending_members {
+            let row = accounting.iter().find(|r| &r["source"] == member).unwrap();
+            assert_ne!(row["role"], "SourceOnly", "LivePending member became SourceOnly: {roles:?}");
+            assert!(
+                row["view_item"].as_u64().is_some(),
+                "LivePending member lost its view_item: {roles:?}"
+            );
+        }
+
+        // Storage-level invariant: prepare_rewrite accepts keeping the LivePending item and
+        // refuses dropping it.
+        let kept_pending = vec![
+            ConversationItem::system("kp-disc pending system"),
+            ConversationItem::user("summary with pending discovery"),
+            pending_item.clone(),
+        ];
+        assert!(
+            disk_checkpoint.prepare_rewrite(&with_pending, &kept_pending).is_ok(),
+            "prepare_rewrite must allow dropping Completed groups when LivePending is kept"
+        );
+        let dropped_pending = vec![
+            ConversationItem::system("kp-disc pending system"),
+            ConversationItem::user("summary without pending discovery"),
+        ];
+        assert_eq!(
+            disk_checkpoint.prepare_rewrite(&with_pending, &dropped_pending).err(),
+            Some(NativeUnavailable::Incomplete),
+            "prepare_rewrite must refuse dropping a LivePending Discovery group"
+        );
+    });
+}
+
+const KP_DISC_PAR_CALLS: [&str; 2] = ["toolu_kp_par_a", "toolu_kp_par_b"];
+
+/// A LivePending Messages response with a Discovery `server_tool_use` and two parallel client
+/// `tool_use` calls (both waiting in the ledger), pushed after a reconciled Selected history.
+/// `delivered` of the two client results are pushed (in call order) before the caller compacts.
+async fn kp_disc_parallel_pending_fixture(delivered: usize) -> NativeProjectionDiskFixture {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let fixture = native_projection_disk_fixture_with_prefix(vec![ConversationItem::system(
+        "kp-disc parallel system",
+    )])
+    .await;
+    n15_land_late(&fixture).await;
+    let h = &fixture.session.actor.chat_state_handle;
+    h.reconcile_native_history_projection().await.unwrap();
+    assert!(!n15_pending(&fixture).await, "setup: the landed projection is reconciled");
+
+    let discovery_raw = json!({
+        "type": "server_tool_use",
+        "id": "srvtoolu_kp_par",
+        "name": "tool_search_tool_regex",
+        "input": {"query": "parallel"}
+    });
+    let discovery_item = ConversationItem::Discovery {
+        item: xai_grok_sampling_types::tool_search::ToolSearchItem::from_wire(discovery_raw.clone())
+            .unwrap(),
+    };
+    let assistant_item = ConversationItem::assistant_tool_calls(
+        KP_DISC_PAR_CALLS
+            .iter()
+            .map(|id| xai_grok_sampling_types::ToolCall {
+                namespace: None,
+                id: (*id).into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            })
+            .collect(),
+    );
+    let digest = |item: &ConversationItem| {
+        xai_chat_state::persistence::native::history_boundary(std::slice::from_ref(item))
+            .unwrap()
+            .digest
+    };
+    let mut raws = vec![discovery_raw];
+    raws.extend(KP_DISC_PAR_CALLS.iter().map(|id| {
+        json!({"type": "tool_use", "id": id, "name": "read_file", "input": {}})
+    }));
+    let lineage = h
+        .read_native_history()
+        .await
+        .unwrap()
+        .checkpoint
+        .unwrap()
+        .record
+        .lineage
+        .id
+        .clone();
+    let lease = h
+        .begin_native_capture(lineage, "kp-disc-parallel-req".into(), 1)
+        .await
+        .unwrap();
+    let attempt = NativeAttemptEvidence {
+        attempt: 1,
+        admitted: true,
+        response_started: true,
+        provider_response_id: Some(json!("msg_kp_disc_parallel")),
+        source_stop_reason: Some("tool_use".into()),
+        stream_complete: true,
+        status: NativeResponseStatus::Accepted,
+        blocks: raws
+            .iter()
+            .enumerate()
+            .map(|(index, raw)| NativeCapturedBlock {
+                wire_index: index as u32,
+                arrival_ordinal: index as u64,
+                raw: raw.to_string(),
+                partial_json: None,
+                state: NativeBlockState::ClosedFaithful,
+            })
+            .collect(),
+        usage: std::collections::BTreeMap::from([("input_tokens".into(), json!(10))]),
+        messages_metadata: NativeMessagesCapture::CompatibilityUnrecorded,
+        latency_ms: Some(1),
+        http_dispatches: 1,
+        observed_bytes: 240,
+        failed_block: None,
+        view_roles: vec![
+            Some((0, "Discovery".into())),
+            Some((1, "Client".into())),
+            Some((1, "Client".into())),
+        ],
+        view_digests: vec![digest(&discovery_item), digest(&assistant_item)],
+    };
+    h.append_native_evidence(
+        "kp-disc-parallel-req".into(),
+        lease,
+        NativeEvidenceEvent::Attempt(Arc::new(attempt)),
+    )
+    .await
+    .unwrap();
+    h.push_model_output(discovery_item);
+    h.push_model_output(assistant_item);
+    for id in KP_DISC_PAR_CALLS.iter().take(delivered) {
+        h.push_tool_result(ConversationItem::tool_result(*id, format!("kp-disc result {id}")));
+    }
+    fixture.fifo_flush().await;
+    let checkpoint = h.read_native_history().await.unwrap().checkpoint.unwrap();
+    let waiting: Vec<_> = checkpoint
+        .ledger
+        .lifecycle
+        .waiting_clients
+        .iter()
+        .filter(|client| client.delivery == "Waiting")
+        .map(|client| client.client_id.as_str())
+        .collect();
+    assert_eq!(waiting, KP_DISC_PAR_CALLS, "setup: both parallel calls wait in the ledger");
+    assert!(
+        checkpoint.ledger.groups.iter().any(|g| g.state == "LivePending"),
+        "setup: the Discovery group is LivePending"
+    );
+    fixture
+}
+
+async fn kp_disc_compact(fixture: &NativeProjectionDiskFixture) -> Vec<ConversationItem> {
+    fixture.server.enqueue_response("/v1/messages", kp_bud_summary());
+    let compacted = fixture
+        .session
+        .actor
+        .run_compact_only(
+            super::compaction::AutoCompactTriggerInfo {
+                tokens_used: 10_000,
+                context_window: 1,
+                percentage: 100,
+                reason_override: None,
+            },
+            false,
+        )
+        .await;
+    assert!(compacted.is_ok(), "setup: the compaction failed: {compacted:?}");
+    let mem = n15_memory(fixture).await;
+    assert_eq!(n15_chat_bytes(fixture), n15_jsonl(&mem), "memory and chat file disagree");
+    mem
+}
+
+fn kp_disc_result_ids(items: &[ConversationItem]) -> Vec<String> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::ToolResult(result) => Some(result.tool_call_id.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Client `tool_use` ids and `tool_result` ids on a Messages request body, in wire order.
+fn kp_disc_wire_pairs(body: &Value) -> (Vec<String>, Vec<String>) {
+    let (mut calls, mut results) = (Vec::new(), Vec::new());
+    for message in body["messages"].as_array().into_iter().flatten() {
+        for block in message["content"].as_array().into_iter().flatten() {
+            match block["type"].as_str() {
+                Some("tool_use") => calls.push(block["id"].as_str().unwrap_or("").to_owned()),
+                Some("tool_result") => {
+                    results.push(block["tool_use_id"].as_str().unwrap_or("").to_owned())
+                }
+                _ => {}
+            }
+        }
+    }
+    (calls, results)
+}
+
+/// kp-disc review follow-up: a compaction between the delivery of the parallel client results
+/// and the continuation request keeps the whole Assistant item, so it must also keep every
+/// result of that item. After it, the next sample's wire pairs each client call with a result.
+#[test]
+fn kp_disc_compaction_keeps_every_result_of_a_parallel_pending_call_set() {
+    n15_local(async {
+        let fixture = kp_disc_parallel_pending_fixture(2).await;
+        let mem = kp_disc_compact(&fixture).await;
+        assert!(
+            mem.iter().any(|item| matches!(item, ConversationItem::Assistant(a)
+                if a.tool_calls.len() == 2)),
+            "the pending Assistant item was dropped: {}",
+            kp_disc_kinds(&mem)
+        );
+        let kinds = kp_disc_kinds(&mem);
+        assert!(
+            kinds.starts_with("sys,user") && kinds.ends_with(",user,disc,asst,other,other"),
+            "the retained pending group must be last, contiguous and after the summary: {kinds}"
+        );
+        assert_eq!(
+            kp_disc_result_ids(&mem),
+            KP_DISC_PAR_CALLS,
+            "compaction dropped a delivered result of the retained parallel call set: {}",
+            kp_disc_kinds(&mem)
+        );
+        // The Selected send guard refuses a server search that is not in flight, so the wire is
+        // taken from an Inactive send of the same compacted history.
+        let turn = kp_bud_run(&fixture, 1_000_000, false).await;
+        assert!(!turn.samples().is_empty(), "the next turn did not sample: {:?}", n15_error_field(&turn.outcome, "message"));
+        for body in turn.samples() {
+            let (calls, results) = kp_disc_wire_pairs(body);
+            assert_eq!(calls, KP_DISC_PAR_CALLS, "the wire lost a parallel call");
+            assert_eq!(results, calls, "the wire leaves a parallel call unanswered");
+        }
+    });
+}
+
+/// The same set with only the first result delivered when the compaction runs: the delivered
+/// sibling's result stays with the retained Assistant item, and the waiting call is the only
+/// one left unanswered, as it was before the compaction.
+#[test]
+fn kp_disc_compaction_keeps_the_delivered_sibling_of_a_waiting_call() {
+    n15_local(async {
+        let fixture = kp_disc_parallel_pending_fixture(1).await;
+        let mem = kp_disc_compact(&fixture).await;
+        assert!(
+            mem.iter().any(|item| matches!(item, ConversationItem::Assistant(a)
+                if a.tool_calls.len() == 2)),
+            "the pending Assistant item was dropped: {}",
+            kp_disc_kinds(&mem)
+        );
+        let kinds = kp_disc_kinds(&mem);
+        assert!(
+            kinds.starts_with("sys,user") && kinds.ends_with(",user,disc,asst,other"),
+            "the retained pending group must be last, contiguous and after the summary: {kinds}"
+        );
+        assert_eq!(
+            kp_disc_result_ids(&mem),
+            &KP_DISC_PAR_CALLS[..1],
+            "compaction dropped the delivered sibling result: {}",
+            kp_disc_kinds(&mem)
+        );
     });
 }

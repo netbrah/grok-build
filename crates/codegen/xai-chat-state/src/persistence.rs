@@ -710,6 +710,95 @@ pub mod native {
             ))
         }
 
+        /// Source coordinates whose ledger accounting links still point into the ordinary history
+        /// view (not `SourceOnly`). Per-request derivation uses this so a Discovery group dropped
+        /// by compaction is not derived as `Keep` (kp-disc, formal hybrid).
+        fn selected_view_coordinates(&self) -> Vec<NativeSourceCoordinate> {
+            self.source
+                .ordered_blocks
+                .iter()
+                .filter(|block| {
+                    self.ledger.accounting.iter().any(|link| {
+                        link.source == block.coordinates
+                            && link.view_item.is_some()
+                            && link.role != "SourceOnly"
+                    })
+                })
+                .map(|block| block.coordinates.clone())
+                .collect()
+        }
+
+        /// Whether `group` is a live pending Discovery group (`AwaitResults` / `ContinueOriginal`
+        /// / `AwaitClient`) whose response has not reached a terminal/cancelled state.
+        fn group_is_live_pending(&self, group: &NativeGroupRecord) -> bool {
+            if group.state != "LivePending" {
+                return false;
+            }
+            let Some(call) = group.members.first() else {
+                return false;
+            };
+            let Some(response) = self
+                .source
+                .responses
+                .iter()
+                .find(|response| response.occurrence == call.response)
+            else {
+                return true;
+            };
+            !self
+                .ledger
+                .lifecycle
+                .terminal
+                .contains_key(&format!("{}:{}", response.request, response.attempt))
+        }
+
+        /// Whether `source` belongs to any live pending Discovery group.
+        fn is_live_pending_member(&self, source: &NativeSourceCoordinate) -> bool {
+            self.ledger
+                .groups
+                .iter()
+                .any(|group| self.group_is_live_pending(group) && group.members.contains(source))
+        }
+
+        /// Sorted view indices of live pending Discovery group items, plus any waiting client
+        /// tool call IDs bound to those groups' exchanges (kp-disc, formal hybrid).
+        pub fn live_pending_view_protection(&self) -> (Vec<usize>, Vec<String>) {
+            let mut indices = Vec::new();
+            let mut bindings = std::collections::BTreeSet::new();
+            for group in &self.ledger.groups {
+                if !self.group_is_live_pending(group) {
+                    continue;
+                }
+                for member in &group.members {
+                    bindings.insert(member.producing_binding.as_str());
+                    if let Some(link) = self
+                        .ledger
+                        .accounting
+                        .iter()
+                        .find(|link| &link.source == member)
+                        && let Some(index) = link.view_item
+                        && let Ok(index) = usize::try_from(index)
+                    {
+                        indices.push(index);
+                    }
+                }
+            }
+            indices.sort_unstable();
+            indices.dedup();
+            let waiting_clients = self
+                .ledger
+                .lifecycle
+                .waiting_clients
+                .iter()
+                .filter(|client| {
+                    client.delivery == "Waiting"
+                        && bindings.contains(client.source.producing_binding.as_str())
+                })
+                .map(|client| client.client_id.clone())
+                .collect();
+            (indices, waiting_clients)
+        }
+
         fn core_for_request(
             &self,
             request: &xai_grok_sampling_types::ConversationRequest,
@@ -717,12 +806,7 @@ pub mod native {
             domain: &NativeReplayDomain,
             pending: &NativePendingContext,
         ) -> Result<NativeHistoryCore, NativeUnavailable> {
-            let selected: Vec<_> = self
-                .source
-                .ordered_blocks
-                .iter()
-                .map(|block| block.coordinates.clone())
-                .collect();
+            let selected = self.selected_view_coordinates();
             let authorship = self
                 .source
                 .ordered_blocks
@@ -991,6 +1075,9 @@ pub mod native {
                     || (new.role != old.role
                         && !(new.view_item.is_none() && new.role == "SourceOnly"))
                     || (old.view_item.is_none() && new.view_item.is_some())
+                    || (old.view_item.is_some()
+                        && new.view_item.is_none()
+                        && previous.is_live_pending_member(&old.source))
                 {
                     return Err(NativeUnavailable::InvalidReference);
                 }
@@ -1042,12 +1129,7 @@ pub mod native {
             use xai_grok_sampling_types::conversation::projection::{TargetRoute, model_boundary_class};
             let mut record = previous.record.clone();
             record.history_boundary = metadata.input_history.clone();
-            let selected: Vec<_> = previous
-                .source
-                .ordered_blocks
-                .iter()
-                .map(|block| block.coordinates.clone())
-                .collect();
+            let selected = previous.selected_view_coordinates();
             let authorship = previous
                 .source
                 .ordered_blocks
@@ -1999,6 +2081,11 @@ pub mod native {
                 };
                 let old = usize::try_from(old).map_err(|_| NativeUnavailable::InvalidReference)?;
                 let new = *positions.get(old).ok_or(NativeUnavailable::StaleHistory)?;
+                if new.is_none() && self.is_live_pending_member(&link.source) {
+                    // kp-disc (formal hybrid): compaction / rewrite must never drop a live
+                    // pending Discovery group (AwaitResults / ContinueOriginal).
+                    return Err(NativeUnavailable::Incomplete);
+                }
                 link.view_item = new;
                 link.view_digest = new
                     .map(|index| item_digest(&after[index as usize]))
