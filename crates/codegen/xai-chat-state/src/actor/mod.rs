@@ -935,12 +935,10 @@ impl ChatStateActor {
             // each strip-flavor writer is a rewrite intent and the reply waits for its settle
             // in-actor, like ReplaceConversationForCompactionAcked above.
             ChatStateCommand::StripConversationImages { urls, reply } => {
-                self.settle_waiting_rewrite().await;
                 let strip = self.strip_conversation_images(&urls);
                 self.reply_strip(strip, reply).await;
             }
             ChatStateCommand::StripModelBoundHistory { reply } => {
-                self.settle_waiting_rewrite().await;
                 let strip = self.strip_model_bound_history();
                 self.reply_strip(strip, reply).await;
             }
@@ -950,7 +948,6 @@ impl ChatStateActor {
                 route,
                 reply,
             } => {
-                self.settle_waiting_rewrite().await;
                 let strip =
                     self.project_switch_history(&target_model, target_pin.as_deref(), &route);
                 self.reply_strip(strip, reply).await;
