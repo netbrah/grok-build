@@ -1203,3 +1203,68 @@ async fn failed_deferred_history_install_aborts_the_wake_like_a_flush_miss() {
         })
         .await;
 }
+
+/// A fresh subagent has no chat file when its spawn history is installed. The install must
+/// still land, so the child's first request carries the system prompt the spawn built (base
+/// 94e53f7f installed it unconditionally; the guarded install refused a missing file as stale).
+#[tokio::test(flavor = "current_thread")]
+async fn fresh_subagent_spawn_sends_its_system_prompt() {
+    use xai_grok_tools::implementations::grok_build::task::backend::{
+        ChannelBackend, SubagentBackend,
+    };
+    use xai_grok_tools::implementations::grok_build::task::coordinator::{
+        CoordinatorConfig, SubagentCoordinator,
+    };
+
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let meta_dir = tempfile::tempdir().expect("meta dir");
+            let server = xai_grok_test_support::MockInferenceServer::start()
+                .await
+                .expect("mock server");
+            server.set_response("completed output");
+            let id = uuid::Uuid::now_v7().to_string();
+            let mut ctx = ctx_with_toggle(HashMap::new());
+            configure_completion_harness(
+                &mut ctx,
+                &server,
+                RunShellChildHarnessConfig::new(
+                    meta_dir.path().to_path_buf(),
+                    InitialAttemptBehavior::Normal,
+                ),
+            );
+            let (parent_cmd_tx, parent_cmd_rx) = mpsc::unbounded_channel();
+            ctx.parent_cmd_tx = Some(parent_cmd_tx);
+            let usage_ack = tokio::task::spawn_local(acknowledge_parent_usage(parent_cmd_rx));
+            let (gateway, _gateway_rx) = test_gateway_with_receiver();
+            let (command_tx, command_rx) =
+                SubagentCoordinator::<RunShellChildTestRunner>::channel();
+            let coordinator = tokio::task::spawn_local(
+                SubagentCoordinator::from_channel(
+                    command_rx,
+                    RunShellChildTestRunner::new([ctx], false, gateway),
+                    CoordinatorConfig::default(),
+                )
+                .run(),
+            );
+            let backend = ChannelBackend::for_coordinator_session(command_tx, "setup-parent");
+            let spawned = backend
+                .spawn(auto_wake_test_request(&id), None)
+                .await
+                .expect("spawn");
+            assert!(spawned.success, "spawn failed: {:?}", spawned.error);
+            let conversations = server.conversations();
+            assert!(!conversations.is_empty(), "the child sent no request");
+            assert!(
+                conversations
+                    .iter()
+                    .all(|conversation| conversation.first_system_prompt().is_some()),
+                "a fresh child's request carries no system prompt"
+            );
+
+            drop(backend);
+            coordinator.await.expect("coordinator");
+            usage_ack.abort();
+        })
+        .await;
+}
