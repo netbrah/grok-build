@@ -551,7 +551,11 @@ impl ChatStateActor {
             .await;
             let landed = match acknowledged {
                 Ok(Ok(Ok(()))) => Some(true),
-                Ok(Ok(Err(NativeUnavailable::StaleHistory))) => Some(false),
+                // Refused before any write: the CAS on the authority, or a pre-strip copy that
+                // could not be made durable (formal kp-wedge b2: failed directly, no read).
+                Ok(Ok(Err(NativeUnavailable::StaleHistory | NativeUnavailable::BackupNotDurable))) => {
+                    Some(false)
+                }
                 _ => self.native_rewrite_landed(&rewrite).await,
             };
             match landed {
