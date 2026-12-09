@@ -3424,12 +3424,20 @@ fn native_returned_accounting(
                         old.key == group.key && old.disposition == NativeFDisposition::Strip
                     })
                 });
-            if group.action == NativeHistoryAction::Strip && !prior_strip {
+            if prior_strip {
+                NativeHistoryReason::PriorDisposition
+            } else if group
+                .members
+                .iter()
+                .all(|source| !input.selected.contains(source))
+            {
+                NativeHistoryReason::MissingView
+            } else if group.action == NativeHistoryAction::Strip {
                 NativeHistoryReason::FBudget
             } else if active
                 .dispositions
                 .get(&group.key)
-                .is_some_and(|old| old == "F" || old == "strip")
+                .is_some_and(|old| old == "F")
                 || input
                     .prior_f
                     .is_some_and(|prior| prior.groups.iter().any(|old| old.key == group.key))
@@ -9945,6 +9953,503 @@ mod tests {
         assert_eq!(
             observed, expected,
             "T-1 (1-8) exactly one result for each distinct waiting client and nothing else"
+        );
+    }
+
+    /// kp-disc Responses path: `validate_output_mapping` (`:4622-4625`) refuses `InvalidHistory`
+    /// whenever a `SourceOnly` (`view_item: None`) link still has `output.is_some()`. With the
+    /// hybrid per-request derivation:
+    /// (1) an all-SourceOnly Completed group (`selected = []`) derives `Strip` with `raw: None`
+    ///     and `neutral: None`, so `NativeHistoryPlan::checked` passes on Responses (whereas
+    ///     passing all source coordinates in `selected` keeps `raw: Some` and trips `:4624`);
+    /// (2) a partially-dropped Completed group (1 SourceOnly, 1 in view) derives `F` with
+    ///     `neutral: None` on the SourceOnly member and `neutral: Some` on the surviving member,
+    ///     so `validate_output_mapping` passes too.
+    #[test]
+    fn kp_disc_responses_validate_output_mapping_allows_all_source_only_and_partial_drop() {
+        use super::super::projection::{
+            Boundary, DiscoveryOrigin, NativeHistoryAction, NativeProjectionInputs,
+            NativePureHistory, NativeQualification, NativeShapeReceipt, TargetRoute,
+            native_content_digest,
+        };
+        use super::super::tool_search::ToolSearchItem;
+
+        let call_raw = serde_json::json!({
+            "type": "tool_search_call",
+            "id": "tsc_kp_disc_resp",
+            "call_id": "call_kp_disc_resp",
+            "execution": "server",
+            "status": "completed",
+            "arguments": {"query": "lookup"}
+        });
+        let output_raw = serde_json::json!({
+            "type": "tool_search_output",
+            "id": "tso_kp_disc_resp",
+            "call_id": "call_kp_disc_resp",
+            "execution": "server",
+            "status": "completed",
+            "tools": []
+        });
+        let coordinates = |index: u64| NativeSourceCoordinate {
+            lineage: "kp-disc-resp".into(),
+            producing_binding: "kp-disc-resp-req".into(),
+            turn: 1,
+            item: 0,
+            response: 0,
+            block: index,
+            submember: None,
+            occurrence: index,
+        };
+        let mut blobs = BTreeMap::new();
+        let mut put = |kind: &str, value: Value| {
+            let bytes: Arc<[u8]> = serde_json::to_vec(&value).unwrap().into();
+            let digest = native_content_digest(&bytes);
+            let reference = NativeBlobRef {
+                kind: kind.into(),
+                byte_len: bytes.len() as u64,
+                digest: digest.clone(),
+            };
+            blobs.insert(digest, bytes);
+            reference
+        };
+        let origin = put(
+            "producing_binding",
+            serde_json::json!({"request": "kp-disc-resp-req", "generation": 1, "origin": {"status": "Known"}}),
+        );
+        let blocks = vec![
+            NativeRawBlock {
+                coordinates: coordinates(0),
+                wire_index: 0,
+                arrival_ordinal: 0,
+                block: put("raw_block", call_raw.clone()),
+                partial: None,
+                state: NativeBlockState::ClosedFaithful,
+                eligible_ref: None,
+                eligible_unavailable: None,
+            },
+            NativeRawBlock {
+                coordinates: coordinates(1),
+                wire_index: 1,
+                arrival_ordinal: 1,
+                block: put("raw_block", output_raw.clone()),
+                partial: None,
+                state: NativeBlockState::ClosedFaithful,
+                eligible_ref: None,
+                eligible_unavailable: None,
+            },
+        ];
+        let source = NativeSource {
+            schema_version: 2,
+            lineage: "kp-disc-resp".into(),
+            source_revision: 1,
+            producing_bindings: vec![NativeProducingBinding {
+                request: "kp-disc-resp-req".into(),
+                generation: Some(1),
+                origin: serde_json::json!({"status": "Known"}),
+                origin_ref: origin.clone(),
+                receipt: Some("offline-approved".into()),
+            }],
+            responses: vec![NativeResponseBoundary {
+                occurrence: 0,
+                request: "kp-disc-resp-req".into(),
+                lease: 1,
+                attempt: 1,
+                continuation: 0,
+                provider_response_id: Some(serde_json::json!("resp_kp_disc")),
+                source_stop_reason: Some("end_turn".into()),
+                block_start: 0,
+                block_end: 2,
+                stream_complete: true,
+                status: NativeResponseStatus::Accepted,
+            }],
+            ordered_blocks: blocks,
+            eligible_snapshots: Vec::new(),
+            older_sources: Vec::new(),
+        };
+        let source_ref = put(
+            "source",
+            serde_json::to_value(NativeSourceV2::from_parts(source.clone(), Vec::new())).unwrap(),
+        );
+        let active = NativeActive::default();
+        let active_ref = put("active", serde_json::to_value(&active).unwrap());
+        let domain = NativeReplayDomain {
+            backend: crate::ApiBackend::Responses,
+            dialect: NativeReplayDialect::Responses(crate::ResponsesReplayDialect::Codex),
+            model: "kp-disc-resp-model".into(),
+            row: "kp-disc-resp-model".into(),
+            provider: "offline".into(),
+            deployment: "offline".into(),
+            deployment_revision: "1".into(),
+            endpoint: "https://offline.invalid/v1".into(),
+            principal: "fixture".into(),
+        };
+        let admission = crate::SearchAdmission {
+            supports_search_tool: true,
+            has_searchable_tools: true,
+        };
+        let target = TargetRoute::new(crate::ApiBackend::Responses, Boundary::AzStrict, admission);
+        let shape = NativeReplayShape {
+            family: NativeReplayFamily::ResponsesServer,
+            keyless_server: false,
+            output_id_present: true,
+            completed: true,
+            result_error: false,
+            referenced_members: 0,
+        };
+        let identity = NativeIdentityExtension::Revision2 {
+            eligible_member_links: Vec::new(),
+            eligible_member_accounting: Vec::new(),
+        };
+        let authorship = BTreeMap::from([
+            (0, NativeIdAuthorship::Provider),
+            (1, NativeIdAuthorship::Provider),
+        ]);
+
+        let build_case = |input_items: Vec<ConversationItem>,
+                          links: Vec<NativeViewLink>,
+                          selected: Vec<NativeSourceCoordinate>| {
+            let mut blobs = blobs.clone();
+            let mut ledger = NativeLedger {
+                source_digest: source_ref.digest.clone(),
+                active_digest: active_ref.digest.clone(),
+                groups: vec![NativeGroupRecord {
+                    key: "kp-disc-resp-group".into(),
+                    family: "Responses".into(),
+                    execution: "server".into(),
+                    origin_ref: origin.clone(),
+                    validated_join: Some("call_kp_disc_resp".into()),
+                    keyless_server_fifo: false,
+                    members: vec![coordinates(0), coordinates(1)],
+                    duplicate_observations: Vec::new(),
+                    state: "Completed".into(),
+                }],
+                accounting: links,
+                ..Default::default()
+            };
+            ledger
+                .lifecycle
+                .exchanges
+                .insert("kp-disc-resp-req".into(), "Terminal".into());
+            ledger
+                .lifecycle
+                .groups
+                .insert("kp-disc-resp-group".into(), "Completed".into());
+            let ledger_bytes: Arc<[u8]> = serde_json::to_vec(&NativeLedgerV2::from_parts(
+                ledger.clone(),
+                Vec::new(),
+            ))
+            .unwrap()
+            .into();
+            let ledger_digest = native_content_digest(&ledger_bytes);
+            let ledger_ref = NativeBlobRef {
+                kind: "ledger".into(),
+                byte_len: ledger_bytes.len() as u64,
+                digest: ledger_digest.clone(),
+            };
+            blobs.insert(ledger_digest, ledger_bytes.clone());
+
+            let input_bytes: Arc<[u8]> = serde_json::to_vec(&input_items).unwrap().into();
+            let history_boundary = NativeHistoryBoundary {
+                items: input_items.len() as u64,
+                digest: native_content_digest(&input_bytes),
+            };
+            let record = NativeSearchHistoryV1 {
+                schema_version: 2,
+                policy_revision: 1,
+                reader_floor: 2,
+                limits_revision: 1,
+                lineage: NativeLineage {
+                    id: "kp-disc-resp".into(),
+                    source_revision: 1,
+                    source_digest: source_ref.digest.clone(),
+                },
+                generation: 2,
+                high_water: 2,
+                source: source_ref.clone(),
+                active: active_ref.clone(),
+                ledger: ledger_ref,
+                history_boundary: history_boundary.clone(),
+                exchange_snapshot: None,
+                previous_checkpoint: None,
+                capacity: BTreeMap::new(),
+            };
+            let core = prepare_native_history_core(
+                &NativePureHistory {
+                    record: &record,
+                    source: &source,
+                    ledger: &ledger,
+                    identity: &identity,
+                    blobs: &blobs,
+                    authorship: &authorship,
+                },
+                &NativeProjectionInputs {
+                    target_model_id: "kp-disc-resp-model",
+                    target: &target,
+                    tools: &[],
+                    current: None,
+                    selected: &selected,
+                    origin_domains: &Default::default(),
+                    pending: &Default::default(),
+                    prior_f: None,
+                    messages_replay_declarations: &crate::conversation::native_search_history::NativeMessagesReplayDeclarations::default(),
+                },
+                |_| {
+                    (
+                        DiscoveryOrigin {
+                            boundary: Boundary::AzStrict,
+                            owner_model_id: Some(domain.model.clone()),
+                        },
+                        NativeQualification {
+                            source: Some(domain.clone()),
+                            target: Some(domain.clone()),
+                            request: Some(domain.clone()),
+                            original_admission: admission,
+                            shape: shape.clone(),
+                            receipt: Some(NativeShapeReceipt {
+                                target: domain.clone(),
+                                shape: shape.clone(),
+                                receipt_id: "offline-approved".into(),
+                            }),
+                            intact_membership: true,
+                            current_backing: false,
+                            faithful_identity: true,
+                        },
+                    )
+                },
+            )
+            .unwrap();
+            let mut post = Vec::new();
+            for (idx, item) in input_items.iter().enumerate() {
+                if let Some(member) = ledger
+                    .accounting
+                    .iter()
+                    .find(|l| l.view_item == Some(idx as u64))
+                    .and_then(|l| core.decision.members.iter().find(|m| m.source == l.source))
+                {
+                    if let Some(neutral) = &member.neutral {
+                        post.push(ConversationItem::assistant(neutral.text.clone()));
+                    } else if let Some(raw) = &member.raw {
+                        post.push(ConversationItem::Discovery {
+                            item: ToolSearchItem::from_wire(raw.clone()).unwrap(),
+                        });
+                    }
+                } else {
+                    post.push(item.clone());
+                }
+            }
+            let post_bytes: Arc<[u8]> = serde_json::to_vec(&post).unwrap().into();
+            let request = crate::ConversationRequest {
+                items: post,
+                model: Some(domain.model.clone()),
+                search_admission: Some(admission),
+                max_output_tokens: Some(4096),
+                ..Default::default()
+            };
+            let carrier_body = if core
+                .decision
+                .groups
+                .iter()
+                .any(|g| g.action == NativeHistoryAction::Keep)
+            {
+                let mut expected = serde_json::to_value(
+                    async_openai::types::responses::CreateResponse::from(&request),
+                )
+                .unwrap();
+                expected["store"] = serde_json::json!(false);
+                let extras = crate::extra_tool_entries_for_route(
+                    &request.hosted_tools,
+                    request.search_admission,
+                );
+                if !extras.is_empty() {
+                    let tools = expected
+                        .as_object_mut()
+                        .unwrap()
+                        .entry("tools")
+                        .or_insert_with(|| Value::Array(Vec::new()))
+                        .as_array_mut()
+                        .unwrap();
+                    tools.splice(0..0, extras);
+                }
+                let input = expected
+                    .get_mut("input")
+                    .and_then(Value::as_array_mut)
+                    .unwrap();
+                input.insert(
+                    0,
+                    serde_json::json!({"type":"message","role":"developer","content":[{
+                        "type":"input_text","text":"<multi_agent_mode>explicit_request_only</multi_agent_mode>",
+                    }]}),
+                );
+                expected
+            } else {
+                passive_lower(&request, crate::ApiBackend::Responses)
+            };
+            let carrier = NativeFinalCarrier::capture(
+                serde_json::to_vec(&carrier_body).unwrap().into(),
+            )
+            .unwrap();
+            let context = NativeHistoryRequestContext::captured(
+                NativeHistoryRequirement::Selected,
+                NativeHistoryCapture {
+                    history: history_boundary,
+                    history_revision: 1,
+                    lineage: record.lineage.clone(),
+                    native_generation: 2,
+                    high_water: 2,
+                    projection_revision: 0,
+                    strict_append_sequence: 0,
+                    binding_generation: 1,
+                    install_generation: 1,
+                    issued_request: "kp-disc-resp-next".into(),
+                    target: domain.clone(),
+                    execution: NativeHistoryExecution::Server,
+                    original_admission: admission,
+                    versions: NativeHistoryVersions {
+                        schema: 2,
+                        policy: 1,
+                        projection: 1,
+                        reader: 2,
+                        limits: 1,
+                    },
+                },
+                NativeHistoryWriteAuthority::SendOnly,
+            );
+            let plan_input = NativeHistoryPlanInput {
+                record,
+                input_history_bytes: input_bytes,
+                ledger_bytes,
+                lowering_request: &request,
+                post_history_bytes: post_bytes,
+                carrier: carrier.clone(),
+                identities: Vec::new(),
+                qualification: core.accounting.qualification.clone(),
+                core: core.clone(),
+            };
+            let plan = if core
+                .decision
+                .groups
+                .iter()
+                .any(|g| g.action == NativeHistoryAction::Keep)
+            {
+                let evidence = NativeFinalizationEvidence::checked_responses(
+                    &request,
+                    crate::ResponsesReplayDialect::Codex,
+                    NativeResponsesInputProjection::Preserve,
+                    carrier,
+                )
+                .unwrap();
+                NativeHistoryPlan::checked_finalized(context, plan_input, evidence)
+            } else {
+                NativeHistoryPlan::checked(context, plan_input)
+            };
+            (core, plan)
+        };
+
+        let source_only_links = vec![
+            NativeViewLink {
+                source: coordinates(0),
+                source_digest: source_ref.digest.clone(),
+                view_item: None,
+                view_digest: None,
+                role: "SourceOnly".into(),
+                source_subrange: None,
+            },
+            NativeViewLink {
+                source: coordinates(1),
+                source_digest: source_ref.digest.clone(),
+                view_item: None,
+                view_digest: None,
+                role: "SourceOnly".into(),
+                source_subrange: None,
+            },
+        ];
+
+        // Pre-fix bug reproduction on Responses: if selected still includes SourceOnly blocks,
+        // core keeps raw outputs and validate_output_mapping (:4624) refuses InvalidHistory.
+        let (stale_core, stale_plan) = build_case(
+            vec![ConversationItem::user("compacted summary")],
+            source_only_links.clone(),
+            vec![coordinates(0), coordinates(1)],
+        );
+        assert_eq!(stale_core.decision.groups[0].action, NativeHistoryAction::Keep);
+        assert_eq!(
+            stale_plan.err(),
+            Some(NativePlanRefusal::InvalidHistory),
+            "stale Keep on Responses with SourceOnly links must trip validate_output_mapping"
+        );
+
+        // (1) Hybrid fix on Responses: all-SourceOnly group excluded from selected derives Strip
+        // with no raw/neutral output, and validate_output_mapping accepts the plan.
+        let (fixed_core, fixed_plan) = build_case(
+            vec![ConversationItem::user("compacted summary")],
+            source_only_links,
+            Vec::new(),
+        );
+        assert_eq!(fixed_core.decision.groups[0].action, NativeHistoryAction::Strip);
+        assert!(
+            fixed_core
+                .decision
+                .members
+                .iter()
+                .all(|m| m.raw.is_none() && m.neutral.is_none()),
+            "all-SourceOnly Strip must emit neither raw nor neutral output"
+        );
+        assert_eq!(
+            fixed_core.accounting.reasons.get(&NativeHistoryReason::MissingView),
+            Some(&1),
+            "an all-SourceOnly group is accounted as MissingView, not as an F-budget strip: {:?}",
+            fixed_core.accounting.reasons
+        );
+        assert_eq!(fixed_core.accounting.reasons.len(), 1);
+        assert!(
+            fixed_plan.is_ok(),
+            "Responses validate_output_mapping refused all-SourceOnly Strip: {:?}",
+            fixed_plan.err()
+        );
+
+        // (2) Partial drop on Responses: 1 member SourceOnly, 1 member still in view -> action F
+        // with neutral emitted only for the surviving view member; validate_output_mapping passes.
+        let surviving_output = ConversationItem::Discovery {
+            item: ToolSearchItem::from_wire(output_raw).unwrap(),
+        };
+        let surviving_digest =
+            native_content_digest(&serde_json::to_vec(&surviving_output).unwrap());
+        let partial_links = vec![
+            NativeViewLink {
+                source: coordinates(0),
+                source_digest: source_ref.digest.clone(),
+                view_item: None,
+                view_digest: None,
+                role: "SourceOnly".into(),
+                source_subrange: None,
+            },
+            NativeViewLink {
+                source: coordinates(1),
+                source_digest: source_ref.digest.clone(),
+                view_item: Some(0),
+                view_digest: Some(surviving_digest),
+                role: "Discovery".into(),
+                source_subrange: None,
+            },
+        ];
+        let (partial_core, partial_plan) = build_case(
+            vec![surviving_output],
+            partial_links,
+            vec![coordinates(1)],
+        );
+        assert_eq!(partial_core.decision.groups[0].action, NativeHistoryAction::F);
+        assert!(partial_core.decision.members[0].neutral.is_none());
+        assert!(partial_core.decision.members[1].neutral.is_some());
+        assert_eq!(
+            partial_core.accounting.reasons.get(&NativeHistoryReason::MissingView),
+            Some(&1),
+            "a partially dropped group is accounted as MissingView: {:?}",
+            partial_core.accounting.reasons
+        );
+        assert!(
+            partial_plan.is_ok(),
+            "Responses validate_output_mapping refused partially-dropped F group: {:?}",
+            partial_plan.err()
         );
     }
 }

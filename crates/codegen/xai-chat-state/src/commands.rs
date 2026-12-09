@@ -64,6 +64,10 @@ pub enum ChatStateCommand {
     /// Test observation: whether a staged projection is still pending. Production turns do not
     /// send this.
     NativeProjectionPending { reply: oneshot::Sender<bool> },
+    /// Conversation items belonging to any live pending Discovery group (and any waiting client
+    /// tool call / tool result tail for those exchanges), in conversation order, so compaction
+    /// never drops pending groups (kp-disc, formal hybrid).
+    LivePendingDiscoveryItems { reply: oneshot::Sender<Vec<ConversationItem>> },
     RegisterNativeHistoryOwner {
         key: xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRegistrationKey,
         lineage: String,
