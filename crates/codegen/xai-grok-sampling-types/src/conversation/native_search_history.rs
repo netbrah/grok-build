@@ -10191,6 +10191,7 @@ mod tests {
                     origin_domains: &Default::default(),
                     pending: &Default::default(),
                     prior_f: None,
+                    messages_replay_declarations: &crate::conversation::native_search_history::NativeMessagesReplayDeclarations::default(),
                 },
                 |_| {
                     (
