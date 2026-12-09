@@ -226,6 +226,38 @@ impl ChatStateActor {
         }
     }
 
+    /// kp-compact-race: append to `image` every tool result memory took after the first
+    /// `snapshot_len` items that answers a call `image` holds and has no result there yet, in
+    /// conversation order. The compaction's image is built from a read at `snapshot_len`, and its
+    /// replace takes the whole conversation as its base, so such a result would otherwise be
+    /// dropped and leave its call unanswered. A result for a call the image does not hold has
+    /// nothing to answer (the compaction summarised that call) and is left out as before.
+    /// `false` when memory is shorter than the snapshot: the history was rewritten under the
+    /// compaction and its image is stale.
+    pub(super) fn carry_results_after_snapshot(
+        &self,
+        image: &mut Vec<ConversationItem>,
+        snapshot_len: usize,
+    ) -> bool {
+        let Some(late) = self.state.conversation.get(snapshot_len..) else {
+            return false;
+        };
+        for item in late {
+            let ConversationItem::ToolResult(result) = item else {
+                continue;
+            };
+            let id = result.tool_call_id.as_str();
+            let call_in_image = image.iter().any(|kept| {
+                matches!(kept, ConversationItem::Assistant(assistant)
+                    if assistant.tool_calls.iter().any(|call| call.id.as_ref() == id))
+            });
+            if call_in_image && !xai_grok_sampling_types::tool_call_has_result(image, id) {
+                image.push(item.clone());
+            }
+        }
+        true
+    }
+
     /// A full replace outside compaction (formal's N1: the system-head swap, goal pruning, model
     /// switch, rewind, session mode and repair_history) takes the same guarded settle as a
     /// compaction: a compound (the first one, anchored, on a non-compound checkpoint) or the

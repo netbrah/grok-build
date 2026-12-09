@@ -16154,9 +16154,10 @@ async fn kp_bud_compaction_reseed_cap_keeps_the_delta_since_the_model_response()
     let before = h.handle.get_estimated_total_tokens().await;
     assert_eq!(before, 5, "setup: model-reported 2 plus a delta of 3");
     let history = h.handle.get_conversation().await;
+    let snapshot_len = history.len();
     let installed = h
         .handle
-        .replace_conversation_for_compaction_acked(history)
+        .replace_conversation_for_compaction_acked(history, snapshot_len)
         .await;
     assert!(installed, "setup: the compaction installed");
     let after = h.handle.get_estimated_total_tokens().await;
@@ -16182,9 +16183,10 @@ async fn kp_bud_compaction_reseed_cap_bounds_a_scaled_estimate_above_the_pre_rep
     let before = h.handle.get_estimated_total_tokens().await;
     assert_eq!(before, 36_000, "setup: model-reported 11k plus a 25k delta");
     let history = h.handle.get_conversation().await;
+    let snapshot_len = history.len();
     let installed = h
         .handle
-        .replace_conversation_for_compaction_acked(history)
+        .replace_conversation_for_compaction_acked(history, snapshot_len)
         .await;
     assert!(installed, "setup: the compaction installed");
     let after = h.handle.get_estimated_total_tokens().await;
@@ -17858,4 +17860,163 @@ fn kp_disc_selected_view_coordinates_leave_source_only_links_out_of_the_derivati
         vec![NativeHistoryAction::Strip; before.len()],
         "an all-SourceOnly Completed group derives Strip"
     );
+}
+
+// ---------------------------------------------------------------------------
+// kp-compact-race: a tool result processed between the compaction's retention read and its
+// replace must survive. The replace takes the whole conversation as its base, so without the
+// snapshot length a result that landed in the window is inside the base and the image drops it.
+// ---------------------------------------------------------------------------
+
+/// The compaction's retention read: the live pending items and the conversation length at the read.
+async fn kp_race_retention_read(actor: &mut ChatStateActor) -> (Vec<ConversationItem>, usize) {
+    let (reply, read) = tokio::sync::oneshot::channel();
+    actor
+        .handle_command(crate::commands::ChatStateCommand::LivePendingDiscoveryItems { reply })
+        .await;
+    let read = read.await.unwrap();
+    (read.items, read.conversation_len)
+}
+
+/// The compaction's replace, as the acked command the shell sends.
+async fn kp_race_replace(
+    actor: &mut ChatStateActor,
+    image: Vec<ConversationItem>,
+    snapshot_len: usize,
+) -> bool {
+    let (reply, outcome) = tokio::sync::oneshot::channel();
+    actor
+        .handle_command(crate::commands::ChatStateCommand::ReplaceConversationForCompactionAcked {
+            items: image,
+            snapshot_len,
+            reply,
+        })
+        .await;
+    outcome.await.unwrap()
+}
+
+fn kp_race_result_ids(items: &[ConversationItem]) -> Vec<String> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::ToolResult(result) => Some(result.tool_call_id.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The settling path (a compound authority): c1's result is pushed after the retention read and
+/// before the replace. The retained group answers c1 at the end of the compacted history and
+/// the checkpoint still matches memory.
+#[tokio::test]
+async fn kp_race_result_between_retention_read_and_compound_replace_survives() {
+    let (base, items) = kp_disc_live_parallel();
+    let disk = KpbDisk::with(&base);
+    let mut actor = kpb_session(&items, &disk).await;
+    assert!(actor.rewrites_settle(), "setup: the settling path");
+    let (retained, snapshot_len) = kp_race_retention_read(&mut actor).await;
+    assert!(!retained.is_empty(), "setup: the group is live pending");
+    let mut image = vec![ConversationItem::user("kp-race summary")];
+    image.extend(retained);
+    actor.push_tool_result(ConversationItem::tool_result("c1", "kp-race late result"));
+    assert!(kp_race_replace(&mut actor, image, snapshot_len).await, "the compaction did not install");
+    assert_eq!(
+        kp_race_result_ids(&actor.state.conversation),
+        vec!["c1".to_string()],
+        "the result that landed after the retention read was dropped by the replace"
+    );
+    assert_eq!(
+        actor.state.native.checkpoint.as_ref().unwrap().matches_history(&actor.state.conversation),
+        Ok(()),
+        "the checkpoint no longer describes memory"
+    );
+}
+
+/// The plain path (no settling storage, `!rewrites_settle`): the replace installs at once, so
+/// a result that landed after the retention read is dropped the same way.
+#[tokio::test]
+async fn kp_race_result_between_retention_read_and_plain_replace_survives() {
+    let call = |id: &str| xai_grok_sampling_types::ToolCall {
+        namespace: None,
+        id: id.into(),
+        name: "alpha__lookup".to_string(),
+        arguments: "{}".into(),
+    };
+    let assistant = ConversationItem::assistant_tool_calls(vec![call("c1"), call("c2")]);
+    let h = TestHarness::new();
+    h.handle.push_assistant_response(assistant.clone());
+    h.handle.push_tool_result(ConversationItem::tool_result("c1", "first"));
+    let snapshot_len = h.handle.get_conversation_len().await;
+    let image = vec![
+        ConversationItem::user("kp-race summary"),
+        assistant,
+        ConversationItem::tool_result("c1", "first"),
+    ];
+    h.handle.push_tool_result(ConversationItem::tool_result("c2", "kp-race late result"));
+    assert!(h.handle.replace_conversation_for_compaction_acked(image, snapshot_len).await, "the compaction did not install");
+    assert_eq!(
+        kp_race_result_ids(&h.handle.get_conversation().await),
+        vec!["c1".to_string(), "c2".to_string()],
+        "the result that landed after the retention read was dropped by the replace"
+    );
+}
+
+/// A result for a call the compacted image does not hold has nothing to answer (the compaction
+/// summarised the call), so the replace leaves it out instead of installing an orphan result.
+#[tokio::test]
+async fn kp_race_result_for_a_summarised_call_is_not_carried() {
+    let h = TestHarness::new();
+    h.handle.push_assistant_response(ConversationItem::assistant_tool_calls(vec![
+        xai_grok_sampling_types::ToolCall {
+            namespace: None,
+            id: "c1".into(),
+            name: "alpha__lookup".to_string(),
+            arguments: "{}".into(),
+        },
+    ]));
+    let snapshot_len = h.handle.get_conversation_len().await;
+    h.handle.push_tool_result(ConversationItem::tool_result("c1", "kp-race orphan"));
+    let image = vec![ConversationItem::user("kp-race summary")];
+    assert!(h.handle.replace_conversation_for_compaction_acked(image, snapshot_len).await);
+    assert_eq!(
+        kp_race_result_ids(&h.handle.get_conversation().await),
+        Vec::<String>::new(),
+        "an orphan result was installed"
+    );
+}
+
+/// A snapshot longer than memory means the history was rewritten under the compaction; its
+/// image is stale, so the replace is refused and memory is unchanged.
+#[tokio::test]
+async fn kp_race_replace_with_a_snapshot_longer_than_memory_is_refused() {
+    let h = TestHarness::new();
+    h.handle.push_assistant_response(ConversationItem::assistant("kp-race one"));
+    let before = h.handle.get_conversation().await;
+    let installed = h
+        .handle
+        .replace_conversation_for_compaction_acked(vec![ConversationItem::user("kp-race summary")], before.len() + 1)
+        .await;
+    assert!(!installed, "a stale image was installed");
+    assert_eq!(h.handle.get_conversation().await.len(), before.len(), "memory changed");
+}
+
+/// A result the image already holds (a retained delivered sibling) is not carried twice.
+#[tokio::test]
+async fn kp_race_result_the_image_already_holds_is_not_duplicated() {
+    let h = TestHarness::new();
+    h.handle.push_assistant_response(ConversationItem::assistant_tool_calls(vec![
+        xai_grok_sampling_types::ToolCall {
+            namespace: None,
+            id: "c1".into(),
+            name: "alpha__lookup".to_string(),
+            arguments: "{}".into(),
+        },
+    ]));
+    let snapshot_len = h.handle.get_conversation_len().await;
+    let image = h.handle.get_conversation().await;
+    let mut image = image;
+    image.push(ConversationItem::tool_result("c1", "kp-race held"));
+    h.handle.push_tool_result(ConversationItem::tool_result("c1", "kp-race held"));
+    assert!(h.handle.replace_conversation_for_compaction_acked(image, snapshot_len).await);
+    assert_eq!(kp_race_result_ids(&h.handle.get_conversation().await), vec!["c1".to_string()]);
 }
