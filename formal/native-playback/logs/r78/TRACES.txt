@@ -1,0 +1,10 @@
+SPZ_legT_inter_drF_ldT_mxF__SysObsEquiv (V, 3/3/3)
+  1 Init      ch = [sys none, rem none]   (legacy child, no System line)
+  2 Wake      ch = [sys <<sub,0>>, rem <<r,0>>]   (deferred install landed, then the wake aborted: ILATE or CREJ)
+  3 Reopen    seen = [sys <<sub,0>>, rem <<r,0>>]   interactive init keeps the head (prompt_build.rs:322-325), memory sections agree (spawn.rs:1547 no-op)
+              Build(P, 0, inter).sys = <<int,0>>  -> the child keeps the subagent prompt
+SPZ_legT_inter_drT_ldT_mxT__RemObsEquiv (V, 7/7/4)
+  1 Init  2 Wake ch = [<<sub,0>>, <<r,0>>]  3 Tick e = 1
+  4 Reopen seen = [sys <<int,1>>, rem <<r,0>>]   system head replaced fresh (memory mismatch), reminder kept stale (spawn.rs:1552-1562)
+SWN_cmp_if0_il0_wf1_raw0_cr1_rc0__CountAgree (V, 7/6/3)
+  1 Init pc admit, nm P, ul P   2 Admit pc flush   3 FlushMiss pc aborted, ul W, nm P (prior restored)
