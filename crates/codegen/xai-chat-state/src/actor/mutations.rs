@@ -347,6 +347,13 @@ impl ChatStateActor {
     /// kp-wedge item 6: answer a strip-flavor command. A settled intent replies after the settle
     /// (in-actor): `Applied` when memory took the image on the ack, else `WriteFailed` with memory
     /// unchanged. The no-settle path keeps its off-actor disk ack.
+    ///
+    /// The in-actor wait needs no parking (formal SettleWait, lab f19e570): every wait on the
+    /// settle path has its own 5 s deadline (`NativeTimeouts`), so a strip reply waits at most 4 of
+    /// them (20 s: the cancel-ack settle, the authority read, the persist, the landed read) and a
+    /// compaction-acked reply at most 7 (35 s: the reconcile reads and one retry read add 3).
+    /// Commands and reads queued behind it wait for it; each command is bounded, the queue is
+    /// not.
     pub(super) async fn reply_strip(
         &mut self,
         strip: Option<(usize, StripAck)>,
