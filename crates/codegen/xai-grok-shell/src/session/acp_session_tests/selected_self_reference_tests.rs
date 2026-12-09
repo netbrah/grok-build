@@ -22,6 +22,7 @@ enum ReplayScenario {
     CollisionPlaceholder,
     OldFNew,
     N15Rewrite,
+    N15PlaceholderRewrite,
 }
 
 pub(super) fn fixture_info() -> Option<crate::session::info::Info> {
@@ -99,6 +100,49 @@ fn response(blocks: &[Value]) -> ScriptedResponse {
     native_history_script(frames)
 }
 
+async fn selected_install_fixture_tools(
+    actor: &Arc<SessionActor>,
+) -> Arc<std::sync::atomic::AtomicUsize> {
+    let immediate = FIXTURE["request_tools"]["immediate_names"]
+        .as_array()
+        .unwrap();
+    actor.agent.replace(
+        super::super::support::test_agent_with_tools(vec![
+            xai_grok_tools::registry::types::ToolConfig::for_tool::<
+                xai_grok_tools::implementations::grok_build::read_file::ReadFileTool,
+            >()
+            .with_name(immediate[0].as_str().unwrap()),
+            xai_grok_tools::registry::types::ToolConfig::for_tool::<
+                xai_grok_tools::implementations::grok_build::list_dir::ListDirTool,
+            >()
+            .with_name(immediate[1].as_str().unwrap()),
+        ])
+        .await,
+    );
+    let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    for name in FIXTURE["request_tools"]["deferred_fixture_names"]
+        .as_array()
+        .unwrap()
+    {
+        let name = name.as_str().unwrap();
+        actor
+            .agent
+            .borrow()
+            .tool_bridge()
+            .register_mcp_tools(
+                name.into(),
+                U5aClientTool {
+                    name,
+                    kind: xai_grok_tools::types::tool::ToolKind::Other,
+                    executions: executions.clone(),
+                },
+                Some(json!({"type":"object","properties":{},"additionalProperties":false})),
+            )
+            .unwrap();
+    }
+    executions
+}
+
 async fn replay(control: bool, placeholder: bool) -> Vec<u8> {
     let server = MockInferenceServer::start().await.unwrap();
     server.set_capture_request_bytes(true);
@@ -148,40 +192,7 @@ async fn replay(control: bool, placeholder: bool) -> Vec<u8> {
     let immediate = FIXTURE["request_tools"]["immediate_names"]
         .as_array()
         .unwrap();
-    actor.agent.replace(
-        super::super::support::test_agent_with_tools(vec![
-            xai_grok_tools::registry::types::ToolConfig::for_tool::<
-                xai_grok_tools::implementations::grok_build::read_file::ReadFileTool,
-            >()
-            .with_name(immediate[0].as_str().unwrap()),
-            xai_grok_tools::registry::types::ToolConfig::for_tool::<
-                xai_grok_tools::implementations::grok_build::list_dir::ListDirTool,
-            >()
-            .with_name(immediate[1].as_str().unwrap()),
-        ])
-        .await,
-    );
-    let executions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    for name in FIXTURE["request_tools"]["deferred_fixture_names"]
-        .as_array()
-        .unwrap()
-    {
-        let name = name.as_str().unwrap();
-        actor
-            .agent
-            .borrow()
-            .tool_bridge()
-            .register_mcp_tools(
-                name.into(),
-                U5aClientTool {
-                    name,
-                    kind: xai_grok_tools::types::tool::ToolKind::Other,
-                    executions: executions.clone(),
-                },
-                Some(json!({"type":"object","properties":{},"additionalProperties":false})),
-            )
-            .unwrap();
-    }
+    let executions = selected_install_fixture_tools(actor).await;
     let collision = match scenario {
         ReplayScenario::CollisionBm25 => Some("tool_search_tool_bm25"),
         ReplayScenario::CollisionPlaceholder => Some("DeferredToolPlaceholder"),
@@ -430,8 +441,11 @@ async fn replay(control: bool, placeholder: bool) -> Vec<u8> {
     if scenario == ReplayScenario::OldFNew {
         selected_old_f_and_new_group(&session, &server, &expected).await;
     }
-    if scenario == ReplayScenario::N15Rewrite {
-        selected_n15_rewrite_and_reload(&session, &server, &expected).await;
+    if matches!(
+        scenario,
+        ReplayScenario::N15Rewrite | ReplayScenario::N15PlaceholderRewrite
+    ) {
+        selected_n15_rewrite_and_reload(session, &server, &expected, expected_bytes).await;
     }
     raw.as_bytes().to_vec()
 }
@@ -712,7 +726,7 @@ fn run_scenario(scenario: ReplayScenario) {
             super::super::length_salvage_tests::current_thread_local(SYNTHETIC_SESSION.scope(
                 (),
                 REPLAY_SCENARIO.scope(scenario, async move {
-                    replay(false, false).await;
+                    replay(false, scenario == ReplayScenario::N15PlaceholderRewrite).await;
                 }),
             ));
         });
@@ -1363,15 +1377,16 @@ fn selected_persisted_f_never_revives_while_new_eligible_group_replays() {
 }
 
 async fn selected_n15_rewrite_and_reload(
-    session: &NativeHistorySession,
+    session: NativeHistorySession,
     server: &MockInferenceServer,
     expected: &[Value],
+    expected_bytes: &[u8],
 ) {
     use xai_grok_sampling_types::conversation::native_search_history::{
         NativeEligibleMemberIdentity, NativeIdentityExtension, NativeUnavailable,
     };
     let actor = &session.actor;
-    let kept = selected_flush_and_reload(session).await;
+    let kept = selected_flush_and_reload(&session).await;
     assert!(
         kept.active
             .dispositions
@@ -1421,7 +1436,7 @@ async fn selected_n15_rewrite_and_reload(
         .chat_state_handle
         .replace_conversation_for_compaction(compacted.clone());
     let _ = actor.chat_state_handle.get_conversation().await;
-    let rewritten = selected_flush_and_reload(session).await;
+    let rewritten = selected_flush_and_reload(&session).await;
     assert!(rewritten.rewrite_proof.is_some());
     assert!(rewritten.compound_proof.is_none());
     assert!(rewritten.record.generation > kept.record.generation);
@@ -1441,6 +1456,29 @@ async fn selected_n15_rewrite_and_reload(
             kept.blobs[&block.block.digest]
         );
     }
+    let session = NativeHistorySession::resume(server, session).await;
+    let actor = &session.actor;
+    let executions = selected_install_fixture_tools(actor).await;
+    let mut sampling = actor.chat_state_handle.get_sampling_config().await.unwrap();
+    sampling.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+    sampling.supports_search_tool = true;
+    actor.chat_state_handle.update_sampling_config(sampling);
+    let mut entry = super::super::support::entry_with_search_flag("test", true);
+    entry.info.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+    entry.api_base_url = Some(server.url());
+    entry.api_key = Some("test-key".into());
+    actor.models_manager.insert_test_entry("test", entry);
+    assert_eq!(
+        xai_chat_state::persistence::native::history_jsonl(
+            &actor.chat_state_handle.get_conversation().await
+        )
+        .unwrap(),
+        xai_chat_state::persistence::native::history_jsonl(&compacted).unwrap()
+    );
+    assert_eq!(
+        actor.current_row_native_history().await,
+        xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected
+    );
     server.enqueue_response(
         "/v1/messages",
         super::super::length_salvage_tests::messages_stop_sse("rewritten replay complete"),
@@ -1461,19 +1499,26 @@ async fn selected_n15_rewrite_and_reload(
         .unwrap();
     assert_eq!(
         framed_native_bytes(request.raw_body.as_ref().unwrap().as_bytes()),
-        include_bytes!("selected_sonnet_native_base.bytes")
+        expected_bytes
     );
-    let prepared = selected_flush_and_reload(session).await;
+    let prepared = selected_flush_and_reload(&session).await;
     assert!(prepared.rewrite_proof.is_none());
     assert!(prepared.compound_proof.is_some());
     assert_eq!(prepared.identity, kept.identity);
     assert_eq!(prepared.active.dispositions, kept.active.dispositions);
+    selected_handoff_authority(actor, &executions, None).await;
 }
 
 #[test]
 #[serial_test::serial(selected_self_reference)]
 fn selected_kept_self_reference_survives_n15_rewrite_and_reload() {
     run_scenario(ReplayScenario::N15Rewrite);
+}
+
+#[test]
+#[serial_test::serial(selected_self_reference)]
+fn selected_placeholder_survives_n15_session_resume_without_authority() {
+    run_scenario(ReplayScenario::N15PlaceholderRewrite);
 }
 
 fn selected_wire_control_bodies() -> std::collections::BTreeMap<String, String> {
