@@ -2106,12 +2106,22 @@ pub(crate) async fn run_shell_child(
                                 .is_some_and(|harness| harness.fail_deferred_history_install);
                             #[cfg(not(test))]
                             let fail_install = false;
+                            // formal's LATE: the acked install's reply is lost (the 5 s wait ran
+                            // out) but the rewrite lands; the install ran, the wake still aborts.
+                            #[cfg(test)]
+                            let reply_lost = ctx
+                                .run_shell_child_harness
+                                .as_ref()
+                                .is_some_and(|harness| harness.late_deferred_history_install);
+                            #[cfg(not(test))]
+                            let reply_lost = false;
                             let installed = !fail_install
                                 && crate::session::acp_session::install_deferred_spawned_conversation(
                                     &child_handle.chat_state_handle,
                                     conversation,
                                 )
-                                .await;
+                                .await
+                                && !reply_lost;
                             if !installed {
                                 tracing::warn!(
                                     subagent_id = %request.id,
