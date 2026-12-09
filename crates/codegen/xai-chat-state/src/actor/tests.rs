@@ -18088,6 +18088,57 @@ async fn kp_race_carried_result_follows_the_delivered_sibling_before_the_summary
     );
 }
 
+/// Two Assistant groups in the image, each getting one late result. Each result goes right after
+/// its own call's group, not after the first Assistant item with calls.
+#[tokio::test]
+async fn kp_race_late_results_of_two_assistant_groups_each_follow_their_own_group() {
+    let first = ConversationItem::assistant_tool_calls(vec![kp_race_call("a1")]);
+    let second = ConversationItem::assistant_tool_calls(vec![kp_race_call("b1")]);
+    let h = TestHarness::new();
+    h.handle.push_assistant_response(first.clone());
+    h.handle.push_assistant_response(second.clone());
+    let snapshot_len = h.handle.get_conversation_len().await;
+    let image = vec![first, second, ConversationItem::user("kp-race summary")];
+    h.handle.push_tool_result(ConversationItem::tool_result("b1", "late b1"));
+    h.handle.push_tool_result(ConversationItem::tool_result("a1", "late a1"));
+    assert!(h.handle.replace_conversation_for_compaction_acked(image, snapshot_len).await);
+    assert_eq!(
+        kp_race_shape(&h.handle.get_conversation().await),
+        vec!["asst", "res:a1", "asst", "res:b1", "user"],
+        "each late result must sit right after its own call's group"
+    );
+}
+
+/// The settling path (a compound authority) with the retained group in place and the summary
+/// after it: the carried result goes right after its call's group, before the summary, and the
+/// checkpoint still matches memory. The other placement tests run on the plain path.
+#[tokio::test]
+async fn kp_race_carried_result_goes_after_its_group_before_the_summary_on_the_compound_path() {
+    let (base, items) = kp_disc_live_parallel();
+    let disk = KpbDisk::with(&base);
+    let mut actor = kpb_session(&items, &disk).await;
+    assert!(actor.rewrites_settle(), "setup: the settling path");
+    let (retained, snapshot_len) = kp_race_retention_read(&mut actor).await;
+    assert!(!retained.is_empty(), "setup: the group is live pending");
+    let mut image = retained;
+    image.push(ConversationItem::user("kp-race summary"));
+    actor.push_tool_result(ConversationItem::tool_result("c1", "kp-race late c1"));
+    assert!(kp_race_replace(&mut actor, image, snapshot_len).await, "the compaction did not install");
+    let shape = kp_race_shape(&actor.state.conversation);
+    let result_at = shape.iter().position(|kind| kind == "res:c1").expect("the late result was dropped by the replace");
+    assert_eq!(shape.last().map(String::as_str), Some("user"), "the summary stays last: {shape:?}");
+    assert!(result_at + 1 < shape.len(), "the result landed after the summary: {shape:?}");
+    assert!(
+        matches!(&actor.state.conversation[result_at - 1], ConversationItem::Assistant(a) if a.tool_calls.iter().any(|c| c.id.as_ref() == "c1")),
+        "the result is not right after the call that holds c1: {shape:?}"
+    );
+    assert_eq!(
+        actor.state.native.checkpoint.as_ref().unwrap().matches_history(&actor.state.conversation),
+        Ok(()),
+        "the checkpoint no longer describes memory"
+    );
+}
+
 /// An item that is not a tool result lands in the window (an assistant note). It is chronologically
 /// after everything the image holds, so it is carried at the end of the image, in order.
 #[tokio::test]
