@@ -417,9 +417,60 @@ pub(crate) fn restore_wake_summary_locked(
 ) -> io::Result<()> {
     let lock = open_lock_file(lock_path)?;
     lock.lock_exclusive()?;
-    let result = super::write_bytes_atomic(summary_path, &prior.summary_bytes);
+    let result = restore_wake_fields(summary_path, &prior);
     let _ = lock.unlock();
     result
+}
+
+/// formal SummaryAgree: the wake's deferred history install rewrites the chat file and patches
+/// the summary's chat bookkeeping (`num_chat_messages`, format version, cwd-switch generation)
+/// in step with it, so an abort restores only the wake-owned fields (what `update_wake_start_locked`
+/// sets, plus the update counter and activity time the wake's own prompt moves) and leaves
+/// everything the install (or anything else) wrote since. When nothing else changed the
+/// result is the prior bytes exactly. A summary that cannot be read or parsed falls back to the
+/// prior bytes.
+/// Non-empty lines of the sibling `updates.jsonl`; `None` when it cannot be read.
+fn count_updates_lines(summary_path: &Path) -> Option<usize> {
+    let updates = summary_path.parent()?.join("updates.jsonl");
+    let text = std::fs::read_to_string(updates).ok()?;
+    Some(text.lines().filter(|line| !line.trim().is_empty()).count())
+}
+
+fn restore_wake_fields(
+    summary_path: &Path,
+    prior: &crate::session::persistence::WakeSummaryState,
+) -> io::Result<()> {
+    let restored = read_summary(summary_path).ok().and_then(|mut current| {
+        let before = serde_json::from_slice::<Summary>(&prior.summary_bytes).ok()?;
+        current.attempt_id = before.attempt_id.clone();
+        current.next_trace_turn = before.next_trace_turn;
+        current.current_model_id = before.current_model_id.clone();
+        current.agent = before.agent.clone();
+        current.reasoning_effort = before.reasoning_effort;
+        current.updated_at = before.updated_at;
+        // The wake's own prompt update bumps last_active_at; the wake test pins the restored bytes.
+        current.last_active_at = before.last_active_at;
+        // Ruling A (formal SummaryAgree): num_messages counts updates.jsonl, recounted here under
+        // the sidecar lock the caller holds. Restoring the prior value (the old unconditional
+        // restore) left it behind the wake's own prompt update that is on disk.
+        current.num_messages = match count_updates_lines(summary_path) {
+            Some(lines) => lines,
+            None => before.num_messages,
+        };
+        current.last_active_at = before.last_active_at;
+        let unchanged = serde_json::to_value(&current).ok()? == serde_json::to_value(&before).ok()?;
+        Some(if unchanged {
+            Ok(prior.summary_bytes.clone())
+        } else {
+            serde_json::to_vec_pretty(&current)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+        })
+    });
+    let bytes = match restored {
+        Some(bytes) => bytes?,
+        None => prior.summary_bytes.clone(),
+    };
+    super::write_bytes_atomic(summary_path, &bytes)
 }
 
 pub(crate) fn apply_patch_locked(

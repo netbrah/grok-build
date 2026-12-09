@@ -1179,7 +1179,7 @@ impl SessionActor {
             .into_iter()
             .filter(|item| !is_goal_continuation_directive(item))
             .collect();
-        self.chat_state_handle.replace_conversation(kept);
+        self.chat_state_handle.replace_conversation_guarded(kept);
     }
 
     pub(super) async fn enforce_goal_token_budget(&self, current_tokens: i64) -> bool {

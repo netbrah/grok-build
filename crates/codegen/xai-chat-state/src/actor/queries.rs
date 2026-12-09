@@ -73,6 +73,7 @@ impl ChatStateActor {
         self.state.estimated_tokens_since_model = 0;
         self.state.estimate_at_last_response = base_estimate;
 
+        self.state.native.loaded_pin = None; // kp-wedge item 1: a whole-file write
         self.persistence.replace_history(&self.state.conversation);
 
         self.send_event(ChatStateEvent::ConversationReset {

@@ -896,6 +896,8 @@ impl SessionUpdateEnvelope {
 pub struct PersistedData {
     pub summary: Summary,
     pub chat_history: Vec<ConversationItem>,
+    /// kp-wedge item 1 (c_raw): the pin of the raw chat bytes this load read.
+    pub chat_pin: Option<xai_chat_state::persistence::native::LoadedHistoryPin>,
     /// All session updates (ACP updates and xAI extension updates) in chronological order
     pub updates: Vec<SessionUpdate>,
     pub plan_state: Option<TodoState>,
@@ -916,6 +918,8 @@ pub struct PersistedData {
 pub struct PersistedDataLight {
     pub summary: Summary,
     pub chat_history: Vec<ConversationItem>,
+    /// kp-wedge item 1 (c_raw): the pin of the raw chat bytes this load read.
+    pub chat_pin: Option<xai_chat_state::persistence::native::LoadedHistoryPin>,
     pub plan_state: Option<TodoState>,
     pub plan_mode_state: Option<crate::session::plan_mode::PlanModeSnapshot>,
     // No `rewind_points` field: the resume path defers them (loaded lazily by `FileStateTracker`)

@@ -123,6 +123,15 @@ async fn repair_on_disk(grok_root: &std::path::Path, session_id: &str, dry_run: 
     let report = xai_chat_state::compaction_utils::repair_history(&mut chat_history);
 
     if report.changed() && !dry_run {
+        // A plain rewrite under native authority leaves the native files describing the old
+        // history (formal's N1), so it is refused, not retried another way.
+        storage
+            .refuse_plain_rewrite_under_native_authority(&info)
+            .map_err(|e| {
+                acp::Error::internal_error().data(format!(
+                    "repair refused: the session has native history authority ({e})"
+                ))
+            })?;
         storage
             .replace_chat_history(&info, &chat_history)
             .await
@@ -237,6 +246,64 @@ mod tests {
                 .expect("second repair ok"),
         );
         assert_eq!(v2.get("repaired"), Some(&serde_json::json!(false)));
+    }
+
+    fn find_chat_file(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+        for entry in std::fs::read_dir(dir).ok()?.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(found) = find_chat_file(&path) {
+                    return Some(found);
+                }
+            } else if path.file_name().and_then(|name| name.to_str()) == Some("chat_history.jsonl") {
+                return Some(path);
+            }
+        }
+        None
+    }
+
+    fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap().flatten() {
+            let target = to.join(entry.file_name());
+            if entry.path().is_dir() {
+                copy_dir(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), &target).unwrap();
+            }
+        }
+    }
+
+    /// kp-wedge (d), N1: a plain rewrite of a session that has native authority would leave the
+    /// native files describing the old history, so the on-disk repair refuses it and writes
+    /// nothing. The session is a real landed native session (the shell's disk fixture) copied
+    /// under a root, with a torn line's orphaned tool result appended to its chat file.
+    #[test]
+    fn disk_repair_refuses_a_session_with_native_authority() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(tokio::task::LocalSet::new().run_until(Box::pin(async {
+                use crate::session::acp_session::native_history_policy_tests::native_projection_disk_fixture;
+                let fixture = Box::pin(native_projection_disk_fixture()).await;
+                let tmp = TempDir::new().unwrap();
+                let (_adapter, _info) = seed_session(tmp.path(), &[ConversationItem::user("seed")]).await;
+                let chat = find_chat_file(tmp.path()).expect("chat file");
+                let session = chat.parent().unwrap().to_path_buf();
+                copy_dir(&fixture.directory.path().join("native_history"), &session.join("native_history"));
+                let mut bytes = std::fs::read(fixture.directory.path().join("chat_history.jsonl")).unwrap();
+                std::fs::write(&chat, &bytes).unwrap();
+                let clean = repair_on_disk(tmp.path(), SESSION_ID, false).await.expect("a clean native session loads");
+                assert_eq!(parse(&clean).get("repaired"), Some(&serde_json::json!(false)), "setup: nothing to repair");
+                bytes.extend(
+                    xai_chat_state::persistence::native::history_jsonl(&[ConversationItem::tool_result("call_LOST", "orphaned result")]).unwrap(),
+                );
+                std::fs::write(&chat, &bytes).unwrap();
+                let result = repair_on_disk(tmp.path(), SESSION_ID, false).await;
+                assert!(result.is_err(), "repair rewrote a session with native authority: {result:?}");
+                assert_eq!(std::fs::read(&chat).unwrap(), bytes, "the chat file changed under native authority");
+            })));
     }
 
     #[tokio::test]

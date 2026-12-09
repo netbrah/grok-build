@@ -169,6 +169,10 @@ pub(crate) struct RunShellChildHarnessConfig {
     hold_wake_start_flush_ack: bool,
     hold_wake_abort_flush_ack: bool,
     reject_deferred_start_commit: bool,
+    /// The wake's deferred history install reports failure (formal SpawnWake v2, option 3).
+    fail_deferred_history_install: bool,
+    /// The deferred install lands but its reply is lost, so the wake aborts after the file changed.
+    late_deferred_history_install: bool,
 }
 #[cfg(test)]
 impl RunShellChildHarnessConfig {
@@ -179,6 +183,8 @@ impl RunShellChildHarnessConfig {
             hold_wake_start_flush_ack: false,
             hold_wake_abort_flush_ack: false,
             reject_deferred_start_commit: false,
+            fail_deferred_history_install: false,
+            late_deferred_history_install: false,
         }
     }
     fn hold_wake_flush_acks(mut self) -> Self {
@@ -188,6 +194,14 @@ impl RunShellChildHarnessConfig {
     }
     fn reject_deferred_start_commit(mut self) -> Self {
         self.reject_deferred_start_commit = true;
+        self
+    }
+    fn fail_deferred_history_install(mut self) -> Self {
+        self.fail_deferred_history_install = true;
+        self
+    }
+    fn late_deferred_history_install(mut self) -> Self {
+        self.late_deferred_history_install = true;
         self
     }
 }
