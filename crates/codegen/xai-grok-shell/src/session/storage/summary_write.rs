@@ -429,6 +429,13 @@ pub(crate) fn restore_wake_summary_locked(
 /// everything the install (or anything else) wrote since. When nothing else changed the
 /// result is the prior bytes exactly. A summary that cannot be read or parsed falls back to the
 /// prior bytes.
+/// Non-empty lines of the sibling `updates.jsonl`; `None` when it cannot be read.
+fn count_updates_lines(summary_path: &Path) -> Option<usize> {
+    let updates = summary_path.parent()?.join("updates.jsonl");
+    let text = std::fs::read_to_string(updates).ok()?;
+    Some(text.lines().filter(|line| !line.trim().is_empty()).count())
+}
+
 fn restore_wake_fields(
     summary_path: &Path,
     prior: &crate::session::persistence::WakeSummaryState,
@@ -441,8 +448,15 @@ fn restore_wake_fields(
         current.agent = before.agent.clone();
         current.reasoning_effort = before.reasoning_effort;
         current.updated_at = before.updated_at;
-        // The wake's own prompt update bumps these two; the wake test pins the restored bytes.
-        current.num_messages = before.num_messages;
+        // The wake's own prompt update bumps last_active_at; the wake test pins the restored bytes.
+        current.last_active_at = before.last_active_at;
+        // Ruling A (formal SummaryAgree): num_messages counts updates.jsonl, recounted here under
+        // the sidecar lock the caller holds. Restoring the prior value (the old unconditional
+        // restore) left it behind the wake's own prompt update that is on disk.
+        current.num_messages = match count_updates_lines(summary_path) {
+            Some(lines) => lines,
+            None => before.num_messages,
+        };
         current.last_active_at = before.last_active_at;
         let unchanged = serde_json::to_value(&current).ok()? == serde_json::to_value(&before).ok()?;
         Some(if unchanged {
