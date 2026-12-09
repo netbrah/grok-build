@@ -1268,3 +1268,155 @@ async fn fresh_subagent_spawn_sends_its_system_prompt() {
         })
         .await;
 }
+
+/// formal SummaryAgree: after an aborted wake the child's `summary.json` describes the chat file
+/// that is on disk. The wake's deferred install rewrites the chat file (and the summary's
+/// message count, format and cwd-switch bookkeeping with it); the abort must then restore only
+/// the wake-owned summary fields, not the whole prior summary.
+async fn aborted_wake_summary_agrees_with_the_chat_file(
+    wake_harness: impl FnOnce(RunShellChildHarnessConfig) -> RunShellChildHarnessConfig,
+) {
+    use xai_grok_tools::implementations::grok_build::task::backend::{
+        ChannelBackend, SubagentBackend,
+    };
+    use xai_grok_tools::implementations::grok_build::task::coordinator::{
+        CoordinatorConfig, SubagentCoordinator,
+    };
+
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let meta_dir = tempfile::tempdir().expect("meta dir");
+            let server = xai_grok_test_support::MockInferenceServer::start()
+                .await
+                .expect("mock server");
+            server.set_response("completed output");
+            let id = uuid::Uuid::now_v7().to_string();
+            let mut ordinary_ctx = ctx_with_toggle(HashMap::new());
+            configure_completion_harness(
+                &mut ordinary_ctx,
+                &server,
+                RunShellChildHarnessConfig::new(
+                    meta_dir.path().to_path_buf(),
+                    InitialAttemptBehavior::Normal,
+                ),
+            );
+            let (parent_cmd_tx, parent_cmd_rx) = mpsc::unbounded_channel();
+            ordinary_ctx.parent_cmd_tx = Some(parent_cmd_tx.clone());
+            let usage_ack = tokio::task::spawn_local(acknowledge_parent_usage(parent_cmd_rx));
+            let mut wake_ctx = ctx_with_toggle(HashMap::new());
+            configure_completion_harness(
+                &mut wake_ctx,
+                &server,
+                wake_harness(RunShellChildHarnessConfig::new(
+                    meta_dir.path().to_path_buf(),
+                    InitialAttemptBehavior::Normal,
+                )),
+            );
+            wake_ctx.parent_cmd_tx = Some(parent_cmd_tx);
+            let child_cwd = ordinary_ctx.parent_cwd.to_string_lossy().into_owned();
+            let (gateway, mut gateway_rx) = test_gateway_with_receiver();
+            let (command_tx, command_rx) =
+                SubagentCoordinator::<RunShellChildTestRunner>::channel();
+            let coordinator = tokio::task::spawn_local(
+                SubagentCoordinator::from_channel(
+                    command_rx,
+                    RunShellChildTestRunner::new([ordinary_ctx, wake_ctx], false, gateway),
+                    CoordinatorConfig::default(),
+                )
+                .run(),
+            );
+            let backend = ChannelBackend::for_coordinator_session(command_tx, "setup-parent");
+            let ordinary = backend
+                .spawn(auto_wake_test_request(&id), None)
+                .await
+                .expect("ordinary spawn");
+            assert!(ordinary.success, "ordinary spawn failed: {:?}", ordinary.error);
+            let child_info = SessionInfo {
+                id: acp::SessionId::new(id.clone()),
+                cwd: child_cwd,
+            };
+            // A legacy child whose chat file has no system prompt line (written before the
+            // spawn persisted one). The wake's spawn history installs the prompt, so the
+            // install rewrites the chat file and the summary's message count with it.
+            let child_session_dir = crate::session::persistence::session_dir(&child_info);
+            let chat_path = child_session_dir.join("chat_history.jsonl");
+            let kept: Vec<String> = std::fs::read_to_string(&chat_path)
+                .expect("chat file")
+                .lines()
+                .skip(1)
+                .map(str::to_owned)
+                .collect();
+            std::fs::write(&chat_path, format!("{}\n", kept.join("\n"))).expect("drop the system line");
+            let summary_path = child_session_dir.join("summary.json");
+            let mut summary_json: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&summary_path).expect("summary"))
+                    .expect("summary json");
+            summary_json["num_chat_messages"] = kept.len().into();
+            std::fs::write(&summary_path, serde_json::to_vec_pretty(&summary_json).expect("encode"))
+                .expect("legacy summary");
+            let chat_lines = |dir: &std::path::Path| {
+                std::fs::read_to_string(dir.join("chat_history.jsonl"))
+                    .expect("chat file")
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .count()
+            };
+            let read_summary = |dir: &std::path::Path| -> crate::session::persistence::Summary {
+                serde_json::from_slice(&std::fs::read(dir.join("summary.json")).expect("summary"))
+                    .expect("parse summary")
+            };
+            let prior_summary = read_summary(&child_session_dir);
+            let prior_lines = chat_lines(&child_session_dir);
+            assert_eq!(
+                prior_summary.num_chat_messages, prior_lines,
+                "precondition: the prior summary counts the prior chat file"
+            );
+            while gateway_rx.try_recv().is_ok() {}
+
+            assert_eq!(
+                backend
+                    .send_active_message(
+                        ActiveAgentMessageRequest::try_new(&id, "continue").expect("wake request")
+                    )
+                    .await,
+                ActiveAgentMessageOutcome::NotActiveOrFinalizing
+            );
+            backend
+                .query(&id, true, Some(5_000))
+                .await
+                .expect("restored prior snapshot");
+            drop(backend);
+            coordinator.await.expect("coordinator");
+            usage_ack.abort();
+
+            let after = read_summary(&child_session_dir);
+            let lines = chat_lines(&child_session_dir);
+            assert_ne!(
+                lines, prior_lines,
+                "fixture: the deferred install must have rewritten the chat file"
+            );
+            assert_eq!(
+                after.num_chat_messages, lines,
+                "the aborted wake left summary.json out of step with the chat file"
+            );
+            assert_eq!(after.attempt_id, prior_summary.attempt_id);
+            assert_eq!(after.next_trace_turn, prior_summary.next_trace_turn);
+            assert_eq!(after.current_model_id, prior_summary.current_model_id);
+        })
+        .await;
+}
+
+/// ILATE: the install's reply is lost but the rewrite lands, then the wake aborts.
+#[tokio::test(flavor = "current_thread")]
+async fn aborted_wake_after_a_late_install_keeps_summary_and_chat_file_in_step() {
+    aborted_wake_summary_agrees_with_the_chat_file(|harness| harness.late_deferred_history_install())
+        .await;
+}
+
+/// CREJ: the install landed and WakeStart is durable, then the commit is rejected.
+#[tokio::test(flavor = "current_thread")]
+async fn aborted_wake_after_a_rejected_commit_keeps_summary_and_chat_file_in_step() {
+    aborted_wake_summary_agrees_with_the_chat_file(|harness| harness.reject_deferred_start_commit())
+        .await;
+}
