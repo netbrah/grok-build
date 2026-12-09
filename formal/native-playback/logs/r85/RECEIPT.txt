@@ -1,0 +1,78 @@
+kp-wedge #51 85afa10b8 formal receipt
+runner: box Linux x86_64 8 cores, openjdk 21.0.13; the Mac was offline
+command: JAVA=java TLA2TOOLS=<jar> JOBS=7 ./run-mac-5b.sh batch-85.txt logs/r85   (SWD 768 + SPX 48)
+command: per row, java -cp <jar> tlc2.TLC -noGenerateSpecTE -workers 1 -config ../cfg/<row>.cfg SpawnPrefix.tla   (SPY 80, logs/r85-spy)
+rows without 'Finished in': 0
+  SpawnPrefix	NoForeignPrefix	P	12
+  SpawnPrefix	NoForeignPrefix	V	4
+  SpawnPrefix	NoUnpublishedPrefix	P	10
+  SpawnPrefix	NoUnpublishedPrefix	V	6
+  SpawnPrefix	ObsEquiv	P	12
+  SpawnPrefix	ObsEquiv	V	4
+  SpawnWakeD	AbortHistoryEquivalent	P	96
+  SpawnWakeD	NoLostUpdate	P	96
+  SpawnWakeD	NoResurrect	P	96
+  SpawnWakeD	NoTranscriptLoss	P	96
+  SpawnWakeD	NoUnpublishedPrefix	P	72
+  SpawnWakeD	NoUnpublishedPrefix	V	24
+  SpawnWakeD	NoWedge	P	96
+  SpawnWakeD	SummaryAgree	P	72
+  SpawnWakeD	SummaryAgree	V	24
+  SpawnWakeD	WakeSettles	P	96
+  TOTAL	SpawnWakeD	gen	11488	distinct	6560	maxdepth	7
+  TOTAL	SpawnPrefix	gen	292	distinct	226	maxdepth	4
+SPY (SpawnPrefix, 5 checks):
+  SpawnPrefix	AnyInitNow	P	14
+  SpawnPrefix	AnyInitNow	V	2
+  SpawnPrefix	NoForeignPrefix	P	12
+  SpawnPrefix	NoForeignPrefix	V	4
+  SpawnPrefix	NoForeignPrefixAny	P	15
+  SpawnPrefix	NoForeignPrefixAny	V	1
+  SpawnPrefix	NoUnpublishedPrefix	P	10
+  SpawnPrefix	NoUnpublishedPrefix	V	6
+  SpawnPrefix	ObsEquiv	P	12
+  SpawnPrefix	ObsEquiv	V	4
+  TOTAL	SpawnPrefix	gen	504	distinct	383	maxdepth	4
+SpawnWakeD: identical results to logs/r5b-swd (5b3d0d73b round); SummaryAgree V only WFIELDS=FALSE with ILATE|CREJ; shipped = WFIELDS=TRUE -> SummaryAgree P
+
+SpawnPrefix rows, landed wake (ldT), result:
+  legF_inter_drF_ldT__AnyInitNow P 4 states generated, 3 distinct states found, 0 states left on queue./3
+  legF_inter_drF_ldT__NoForeignPrefix P 4 states generated, 3 distinct states found, 0 states left on queue./3
+  legF_inter_drF_ldT__NoForeignPrefixAny P 4 states generated, 3 distinct states found, 0 states left on queue./3
+  legF_inter_drF_ldT__NoUnpublishedPrefix P 4 states generated, 3 distinct states found, 0 states left on queue./3
+  legF_inter_drF_ldT__ObsEquiv P 4 states generated, 3 distinct states found, 0 states left on queue./3
+  legF_inter_drT_ldT__AnyInitNow P 11 states generated, 8 distinct states found, 0 states left on queue./4
+  legF_inter_drT_ldT__NoForeignPrefix V 9 states generated, 8 distinct states found, 1 states left on queue./4
+  legF_inter_drT_ldT__NoForeignPrefixAny P 11 states generated, 8 distinct states found, 0 states left on queue./4
+  legF_inter_drT_ldT__NoUnpublishedPrefix V 9 states generated, 8 distinct states found, 1 states left on queue./4
+  legF_inter_drT_ldT__ObsEquiv V 9 states generated, 8 distinct states found, 1 states left on queue./4
+  legF_sub_drF_ldT__AnyInitNow P 4 states generated, 3 distinct states found, 0 states left on queue./3
+  legF_sub_drF_ldT__NoForeignPrefix P 4 states generated, 3 distinct states found, 0 states left on queue./3
+  legF_sub_drF_ldT__NoForeignPrefixAny P 4 states generated, 3 distinct states found, 0 states left on queue./3
+  legF_sub_drF_ldT__NoUnpublishedPrefix P 4 states generated, 3 distinct states found, 0 states left on queue./3
+  legF_sub_drF_ldT__ObsEquiv P 4 states generated, 3 distinct states found, 0 states left on queue./3
+  legF_sub_drT_ldT__AnyInitNow P 11 states generated, 8 distinct states found, 0 states left on queue./4
+  legF_sub_drT_ldT__NoForeignPrefix P 11 states generated, 8 distinct states found, 0 states left on queue./4
+  legF_sub_drT_ldT__NoForeignPrefixAny P 11 states generated, 8 distinct states found, 0 states left on queue./4
+  legF_sub_drT_ldT__NoUnpublishedPrefix V 9 states generated, 8 distinct states found, 1 states left on queue./4
+  legF_sub_drT_ldT__ObsEquiv P 11 states generated, 8 distinct states found, 0 states left on queue./4
+  legT_inter_drF_ldT__AnyInitNow P 4 states generated, 3 distinct states found, 0 states left on queue./3
+  legT_inter_drF_ldT__NoForeignPrefix V 3 states generated, 3 distinct states found, 0 states left on queue./3
+  legT_inter_drF_ldT__NoForeignPrefixAny P 4 states generated, 3 distinct states found, 0 states left on queue./3
+  legT_inter_drF_ldT__NoUnpublishedPrefix V 3 states generated, 3 distinct states found, 0 states left on queue./3
+  legT_inter_drF_ldT__ObsEquiv V 3 states generated, 3 distinct states found, 0 states left on queue./3
+  legT_inter_drT_ldT__AnyInitNow V 7 states generated, 7 distinct states found, 2 states left on queue./4
+  legT_inter_drT_ldT__NoForeignPrefix V 5 states generated, 5 distinct states found, 2 states left on queue./3
+  legT_inter_drT_ldT__NoForeignPrefixAny P 11 states generated, 8 distinct states found, 0 states left on queue./4
+  legT_inter_drT_ldT__NoUnpublishedPrefix V 5 states generated, 5 distinct states found, 2 states left on queue./3
+  legT_inter_drT_ldT__ObsEquiv V 5 states generated, 5 distinct states found, 2 states left on queue./3
+  legT_sub_drF_ldT__AnyInitNow P 4 states generated, 3 distinct states found, 0 states left on queue./3
+  legT_sub_drF_ldT__NoForeignPrefix P 4 states generated, 3 distinct states found, 0 states left on queue./3
+  legT_sub_drF_ldT__NoForeignPrefixAny P 4 states generated, 3 distinct states found, 0 states left on queue./3
+  legT_sub_drF_ldT__NoUnpublishedPrefix V 3 states generated, 3 distinct states found, 0 states left on queue./3
+  legT_sub_drF_ldT__ObsEquiv P 4 states generated, 3 distinct states found, 0 states left on queue./3
+  legT_sub_drT_ldT__AnyInitNow V 7 states generated, 7 distinct states found, 2 states left on queue./4
+  legT_sub_drT_ldT__NoForeignPrefix V 7 states generated, 7 distinct states found, 2 states left on queue./4
+  legT_sub_drT_ldT__NoForeignPrefixAny V 7 states generated, 7 distinct states found, 2 states left on queue./4
+  legT_sub_drT_ldT__NoUnpublishedPrefix V 5 states generated, 5 distinct states found, 2 states left on queue./3
+  legT_sub_drT_ldT__ObsEquiv V 7 states generated, 7 distinct states found, 2 states left on queue./4
