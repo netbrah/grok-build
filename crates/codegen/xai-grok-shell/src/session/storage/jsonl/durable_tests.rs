@@ -3112,6 +3112,43 @@ async fn native_wedge_compound_rewrite_over_a_symlinked_chat_writes_no_native_fi
     }).await;
 }
 
+/// A fresh session has no chat file yet; memory is empty, so the guarded plain replace's `before`
+/// is the empty history. The spawn install (spawn.rs `install_spawned_conversation`) must land
+/// there: a missing file is the empty history, not a stale one.
+#[tokio::test(flavor = "current_thread")]
+async fn native_wedge_guarded_plain_replace_over_a_missing_chat_file_lands() {
+    use xai_chat_state::persistence::native::{NativeHistoryRewrite, history_jsonl};
+    let dir = tempfile::tempdir().unwrap();
+    let info = info();
+    let adapter = JsonlStorageAdapter::with_explicit_session_dir(dir.path().to_path_buf());
+    adapter.init_session(&info, default_model_id()).await.unwrap();
+    let chat = adapter.chat_file(&info);
+    assert!(std::fs::symlink_metadata(&chat).is_err(), "setup: a fresh session has no chat file");
+    let installed = vec![
+        ConversationItem::system("fresh spawn system prompt"),
+        ConversationItem::user("fresh spawn first prompt"),
+    ];
+    let rewrite = NativeHistoryRewrite::new(&[], &installed, None).unwrap();
+    assert_eq!(adapter.persist_native_rewrite_and_ack(&info, rewrite).await, Ok(()));
+    assert_eq!(std::fs::read(&chat).unwrap(), history_jsonl(&installed).unwrap());
+}
+
+/// The missing-file case is only the empty history: memory that expects bytes still refuses.
+#[tokio::test(flavor = "current_thread")]
+async fn native_wedge_guarded_plain_replace_over_a_missing_chat_file_expecting_bytes_refuses() {
+    use xai_chat_state::persistence::native::NativeHistoryRewrite;
+    use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+    let dir = tempfile::tempdir().unwrap();
+    let info = info();
+    let adapter = JsonlStorageAdapter::with_explicit_session_dir(dir.path().to_path_buf());
+    adapter.init_session(&info, default_model_id()).await.unwrap();
+    let chat = adapter.chat_file(&info);
+    let before = vec![ConversationItem::user("memory thinks this is on disk")];
+    let rewrite = NativeHistoryRewrite::new(&before, &[ConversationItem::user("replaced")], None).unwrap();
+    assert_eq!(adapter.persist_native_rewrite_and_ack(&info, rewrite).await, Err(NativeUnavailable::StaleHistory));
+    assert!(std::fs::symlink_metadata(&chat).is_err(), "a refused replace created the chat file");
+}
+
 /// NoClobber, plain arm: the legacy head is already stale (an earlier plain write), so stalehead
 /// lets a plain rewrite through; a foreign write after memory's load makes its `before` stale,
 /// and the `before` check alone refuses it.
