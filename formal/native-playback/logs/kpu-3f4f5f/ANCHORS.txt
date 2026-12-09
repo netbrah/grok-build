@@ -1,0 +1,18 @@
+anchor review: code each check abstracts, base = sha the models were derived at (5b1fcd2d), then each landing sha.
+paths relative to crates/codegen. "same" = body or region compared with git diff / fndiff.py and found unchanged apart from line shift.
+
+check  model             abstracts                                              5b1fcd2d   e8f7c6ad(u1)  1fd3c10d(u2)  6927f506(u3)
+3f/4f  StaleHistoryRetry commit fn commit_native_history_projection             actor/mod.rs:1279  :1367  same  same
+                         disk-divergence read gate (Durable)                    :1334 gen!=0 && authority_digest.is_none()   :1426 gen!=0 (u1a change)  same  same
+                         Race returns                                            :1316,1322,1402   :1404,1410,1494  same  same
+                         Durable returns                                         :1346,1354,1372   :1438,1446,1464  same  same
+                         post-seal rewrite arm                                   persistence.rs:1201 Race   :1264 Race   :1264 Race   :1257-1272 plain StaleHistory (u3a change)
+                         error-code map (race/durable/other)                     xai-grok-shell turn.rs:5062-5065  :5344-5347  :5347-5350  :5406-5409   same arms
+                         retry counters                                          turn.rs single stale_history_retries   same   :2931-2932 split race/durable (u2a change)  same
+jsonl CAS region (StaleHistory returns, storage/jsonl/mod.rs)                   :1870-2492   :1928-2550 shifted by +58, no hunk inside   same  same
+4f     StaleHistoryRetry NATIVE_HISTORY_BEFORE_FINALIZE slot take -> pop_front  turn.rs:3424-3426 (u2 test seam, not production)
+5f     StaleHistoryRetry strip before selector, selector, demote (stored mode)   turn.rs:3225-3262 at 6927f506 (new at u3; absent at u1/u2)
+5f     SiteAgreement/R23Turn typed refusal native_history_selected_unadmitted   turn.rs:3335-3365 at 6927f506, not matched by the race/durable arms
+5f     R23Turn           site 3 reads the STORED mode (storedPost) + DEMOTE      switch_projection.rs:654 row_native_history_eligible, :728 row_selector_opted_in (test-only opt-in: production selector Inactive until kp-u4)
+model change: SiteAgreementU3.tla (separate module) = SiteAgreement with SITE3="storedPost"; the existing SA_kpu3 cfgs model the apex arm.
+not modelled: write_native_cancel (optimistic memory adoption), Messages-variant carrier native_tool_candidates.rs, reload I/O failure, Site2/MIDSWITCH.
