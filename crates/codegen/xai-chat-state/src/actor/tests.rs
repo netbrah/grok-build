@@ -13721,6 +13721,8 @@ struct KpbDisk {
     backup: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>,
     /// Fail the durable pre-strip copy (a strip-flavor rewrite is then refused).
     fail_backup: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Fail every reconcile read (the read after an unacknowledged rewrite cannot answer).
+    fail_reconcile_read: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Model authority.json the way the jsonl storage keeps it (kp-wedge): an ordinary write
     /// publishes a legacy head (`NativeGenerationAuthority`), a read of a non-compound
     /// checkpoint carries that head's digest (jsonl `native_generation_sync`), and a compound
@@ -13847,7 +13849,8 @@ impl crate::ChatPersistence for KpbPersistence {
         }
         if rewrite.pre_strip_backup {
             if self.0.fail_backup.load(SeqCst) {
-                let _ = tx.send(Err(S3lUnavailable::Persistence));
+                // jsonl durable_pre_strip_backup: refused before any write.
+                let _ = tx.send(Err(S3lUnavailable::BackupNotDurable));
                 return rx;
             }
             let mut backup = self.0.backup.lock().unwrap();
@@ -13878,6 +13881,10 @@ impl crate::ChatPersistence for KpbPersistence {
         let (tx, rx) = tokio::sync::oneshot::channel();
         if self.0.hold_rewrite.load(std::sync::atomic::Ordering::SeqCst) {
             self.0.held_reconcile_reads.lock().unwrap().push(tx);
+            return rx;
+        }
+        if self.0.fail_reconcile_read.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = tx.send(Err(S3lUnavailable::Persistence));
             return rx;
         }
         let chat = crate::persistence::native::history_jsonl(&self.0.history.lock().unwrap())
@@ -17663,4 +17670,24 @@ async fn kpw6b_a_backup_that_cannot_be_made_durable_refuses_the_strip() {
     assert_eq!(n15w_jsonl(&disk.history.lock().unwrap()), chat, "the chat file changed");
     assert_eq!(disk.authority.lock().unwrap().clone(), Some(head), "the authority changed");
     assert_eq!(disk.backup.lock().unwrap().clone(), None);
+}
+
+/// (iii) formal kp-wedge b2: a backup failure is a known outcome (nothing was written), so the
+/// strip replies WriteFailed straight away. It does not go through the read that settles an
+/// unacknowledged rewrite: when that read cannot answer, native history must not fail closed.
+#[tokio::test]
+async fn kpw6b_a_backup_failure_replies_write_failed_without_the_landed_read() {
+    let (disk, mut actor, head) = kpw6_session(vec![kpw6_web_search(), ConversationItem::assistant("kpw6b a")]).await;
+    disk.fail_backup.store(true, std::sync::atomic::Ordering::SeqCst);
+    disk.fail_reconcile_read.store(true, std::sync::atomic::Ordering::SeqCst);
+    let before = actor.state.conversation.clone();
+    let chat = n15w_jsonl(&disk.history.lock().unwrap());
+    let (reply, outcome) = tokio::sync::oneshot::channel();
+    actor.handle_command(crate::commands::ChatStateCommand::StripModelBoundHistory { reply }).await;
+    let outcome = outcome.await.unwrap();
+    assert!(matches!(outcome, crate::StripOutcome::WriteFailed { .. }), "{outcome:?}");
+    assert_eq!(actor.state.native.unavailable, None, "a backup failure failed native history closed (it went through the landed read)");
+    assert_eq!(n15w_jsonl(&actor.state.conversation), n15w_jsonl(&before), "memory took a strip whose backup failed");
+    assert_eq!(n15w_jsonl(&disk.history.lock().unwrap()), chat, "the chat file changed");
+    assert_eq!(disk.authority.lock().unwrap().clone(), Some(head), "the authority changed");
 }

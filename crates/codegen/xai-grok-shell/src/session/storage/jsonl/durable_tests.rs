@@ -4774,7 +4774,11 @@ async fn native_wedge_strip_rewrite_refuses_when_the_backup_cannot_be_made_durab
             let adapter = JsonlStorageAdapter::with_explicit_session_dir(fixture.directory.path().to_path_buf());
             let result = adapter.persist_native_rewrite_and_ack(&fixture.info, rewrite).await;
             let arm = if compound { "compound" } else { "plain" };
-            assert!(result.is_err(), "{arm}: the rewrite landed without its backup: {result:?}");
+            assert_eq!(
+                result,
+                Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::BackupNotDurable),
+                "{arm}: a backup failure must say nothing was written"
+            );
             assert_eq!(std::fs::read(&chat).unwrap(), chat_bytes, "{arm}: the chat file changed");
             assert_eq!(std::fs::read(native.join("authority.json")).unwrap(), head, "{arm}: the authority changed");
             assert_eq!(snapshot(&native), untouched, "{arm}: native files changed");
