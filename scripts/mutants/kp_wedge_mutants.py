@@ -143,8 +143,9 @@ MUTANTS = [
          pkg="xai-grok-shell", tests=["n15w_ensure_prefix"]),
     dict(id="M23", rule="(c) the spawn install is replace_conversation_guarded(R) only (formal SpawnInstall.tla)",
          file=f"{SH}/session/acp_session_impl/spawn.rs",
-         old="    chat_state_handle.replace_conversation_guarded(conversation);\n}\n\n#[allow(clippy::too_many_arguments)]\npub(crate) async fn spawn_session_actor(",
-         new="    chat_state_handle.replace_conversation(conversation);\n}\n\n#[allow(clippy::too_many_arguments)]\npub(crate) async fn spawn_session_actor(",
+         # 46632f99 put install_deferred_spawned_conversation after it; anchor on the body line.
+         old="    chat_state_handle.replace_conversation_guarded(conversation);\n}\n",
+         new="    chat_state_handle.replace_conversation(conversation);\n}\n",
          pkg="xai-grok-shell", tests=["n15w_spawn_install"]),
     dict(id="M24", rule="(c) the guarded plain replace checks the chat bytes against memory's `before`",
          file=f"{SH}/session/storage/jsonl/mod.rs",
