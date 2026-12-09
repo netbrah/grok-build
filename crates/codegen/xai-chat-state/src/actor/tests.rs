@@ -17824,3 +17824,38 @@ fn kp_disc_rewrite_extends_refuses_a_live_pending_member_dropped_from_the_view()
         "a live pending member must not leave the view through a rewrite"
     );
 }
+
+/// kp-disc (formal hybrid): after a rewrite drops every member of a Completed group from the
+/// view, the request-time derivation must not count those SourceOnly links as selected. The
+/// group derives `Strip`; counting every source block as selected (the pre-fix `selected`)
+/// derives it as `Keep` or `F` again, whose raw or neutral output has no view item.
+#[test]
+fn kp_disc_selected_view_coordinates_leave_source_only_links_out_of_the_derivation() {
+    use xai_grok_sampling_types::conversation::projection::NativeHistoryAction;
+    let (route, domain) = keep_route();
+    let request = xai_grok_sampling_types::ConversationRequest::default();
+    let (mut base, items, _) = kpb_completed();
+    base.authority_digest = None;
+    base.legacy_anchor = Some(kpb_legacy_head_digest(&base, "kpb-legacy"));
+    let before = base
+        .qualified_group_actions(&request, &route, &domain)
+        .expect("the Completed group derives before the rewrite");
+    assert!(
+        !before.is_empty() && before.iter().all(|action| *action != NativeHistoryAction::Strip),
+        "control: the group is not stripped while its members are in the view, actions={before:?}"
+    );
+    let write = base.prepare_rewrite(&items, &n15_compacted()).expect("the anchored first compound");
+    let next = &write.checkpoint;
+    assert!(
+        next.ledger.accounting.iter().all(|link| link.view_item.is_none() && link.role == "SourceOnly"),
+        "setup: the rewrite left every link source-only"
+    );
+    let after = next
+        .qualified_group_actions(&request, &route, &domain)
+        .expect("the all-SourceOnly group derives after the rewrite");
+    assert_eq!(
+        after,
+        vec![NativeHistoryAction::Strip; before.len()],
+        "an all-SourceOnly Completed group derives Strip"
+    );
+}
