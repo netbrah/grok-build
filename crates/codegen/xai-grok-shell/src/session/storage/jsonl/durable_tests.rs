@@ -2656,6 +2656,669 @@ async fn native_projection_serializes_ordinary_append_and_rewrite() {
         .await;
 }
 
+/// harness-lead review 6241131452 (1): the plain replace's existence check on the native control
+/// files fails closed. A permission or other I/O error is not "absent"; only NotFound is, as
+/// `native_generation_sync` treats it. Errors are injected for real: a path under a regular file
+/// (ENOTDIR) and a path under a directory with no search permission (EACCES).
+#[test]
+fn native_control_file_present_fails_closed_on_io_errors() {
+    let directory = tempfile::tempdir().unwrap();
+    let current = directory.path().join("current.json");
+    assert!(!native_control_file_present(&current), "NotFound is absent");
+    std::fs::write(&current, b"{}").unwrap();
+    assert!(native_control_file_present(&current), "an existing file is present");
+    let file = directory.path().join("not-a-directory");
+    std::fs::write(&file, b"x").unwrap();
+    let under_file = file.join("backup.json");
+    let error = std::fs::symlink_metadata(&under_file).unwrap_err();
+    assert_ne!(error.kind(), io::ErrorKind::NotFound, "setup: an I/O error, not NotFound");
+    assert!(native_control_file_present(&under_file), "an I/O error ({error}) counted as absent");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let locked = directory.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let denied = locked.join("authority.required");
+        let result = std::fs::symlink_metadata(&denied);
+        let present = native_control_file_present(&denied);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "setup: a permission error");
+        assert!(present, "a permission error counted as absent");
+    }
+}
+
+// ---- kp-wedge: B_anchor step 3 on the real storage (formal, HANDOFF-formal-kpbud-joint.md@7528f15) ----
+
+/// The fixture's disk (a legacy head, the refused projection never landed), its chat history, the
+/// legacy head bytes, and the legacy checkpoint as a load reads it.
+async fn native_wedge_legacy() -> (
+    crate::session::acp_session::native_history_policy_tests::NativeProjectionDiskFixture,
+    Vec<ConversationItem>,
+    Vec<u8>,
+    xai_chat_state::persistence::native::NativeCheckpoint,
+) {
+    use crate::session::acp_session::native_history_policy_tests::native_projection_disk_fixture;
+    use xai_chat_state::persistence::native::digest;
+    let fixture = native_projection_disk_fixture().await;
+    let native = fixture.directory.path().join("native_history");
+    let head = std::fs::read(native.join("authority.json")).unwrap();
+    let header: serde_json::Value = serde_json::from_slice(&head).unwrap();
+    assert!(header.get("record_kind").is_none(), "setup: a legacy head, got {header}");
+    let reader = JsonlStorageAdapter::with_explicit_session_dir(fixture.directory.path().to_path_buf());
+    let checkpoint = reader.read_native_history(&fixture.info).await.unwrap().checkpoint.unwrap();
+    assert!(!checkpoint.compound_lineage, "setup: a non-compound checkpoint");
+    // B_anchor step 1 at load: the legacy head's digest is the anchor.
+    assert_eq!(checkpoint.legacy_anchor.as_deref(), Some(digest(&head).as_str()), "the load did not record the anchor");
+    let history = reader.load_session(&fixture.info).await.unwrap().chat_history;
+    (fixture, history, head, (*checkpoint).clone())
+}
+
+fn native_wedge_compacted() -> Vec<ConversationItem> {
+    vec![ConversationItem::user("native wedge compacted summary")]
+}
+
+/// The first compound over the legacy head commits (backup.json keeps the legacy checkpoint) and a
+/// reopen reads a compound checkpoint that describes the chat file.
+#[tokio::test(flavor = "current_thread")]
+async fn native_wedge_first_compound_anchored_on_the_legacy_head_commits_and_reopens() {
+    use xai_chat_state::persistence::native::{NativeHistoryRewrite, digest};
+    tokio::task::LocalSet::new().run_until(async {
+        let (fixture, history, head, checkpoint) = native_wedge_legacy().await;
+        let native = fixture.directory.path().join("native_history");
+        let write = checkpoint.prepare_rewrite(&history, &native_wedge_compacted()).unwrap();
+        assert_eq!(write.commit.previous_authority_digest.as_deref(), Some(digest(&head).as_str()));
+        let rewrite = NativeHistoryRewrite::new(&history, &native_wedge_compacted(), Some(write.clone())).unwrap();
+        let adapter = JsonlStorageAdapter::with_explicit_session_dir(fixture.directory.path().to_path_buf());
+        assert_eq!(adapter.persist_native_rewrite_and_ack(&fixture.info, rewrite).await, Ok(()));
+        assert_eq!(std::fs::read(native.join("authority.json")).unwrap(), write.authority_bytes.to_vec());
+        assert_eq!(std::fs::read(native.join("backup.json")).unwrap(), checkpoint.bytes.to_vec(), "backup.json is not the legacy checkpoint");
+        let reader = JsonlStorageAdapter::with_explicit_session_dir(fixture.directory.path().to_path_buf());
+        let reopened = reader.read_native_history(&fixture.info).await.unwrap().checkpoint.unwrap();
+        let chat = reader.load_session(&fixture.info).await.unwrap().chat_history;
+        assert!(reopened.compound_lineage, "the reopen did not read the compound");
+        assert_eq!(reopened.legacy_anchor, None, "a compound carries no legacy anchor");
+        assert_eq!(reopened.matches_history(&chat), Ok(()), "the reopened checkpoint does not describe the chat file");
+    }).await;
+}
+
+/// The first CAS: a first compound anchored on any head but the one on disk is refused StaleHistory
+/// before anything is written (B_naive_nocas, a foreign or stale anchor).
+#[tokio::test(flavor = "current_thread")]
+async fn native_wedge_first_compound_with_a_foreign_anchor_is_refused() {
+    use xai_chat_state::persistence::native::NativeHistoryRewrite;
+    use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+    tokio::task::LocalSet::new().run_until(async {
+        let (fixture, history, head, mut checkpoint) = native_wedge_legacy().await;
+        let native = fixture.directory.path().join("native_history");
+        let chat_before = std::fs::read(fixture.directory.path().join("chat_history.jsonl")).unwrap();
+        checkpoint.authority_digest = None;
+        checkpoint.legacy_anchor = Some("f".repeat(64));
+        let write = checkpoint.prepare_rewrite(&history, &native_wedge_compacted()).unwrap();
+        let rewrite = NativeHistoryRewrite::new(&history, &native_wedge_compacted(), Some(write)).unwrap();
+        let adapter = JsonlStorageAdapter::with_explicit_session_dir(fixture.directory.path().to_path_buf());
+        assert_eq!(adapter.persist_native_rewrite_and_ack(&fixture.info, rewrite).await, Err(NativeUnavailable::StaleHistory));
+        assert_eq!(std::fs::read(native.join("authority.json")).unwrap(), head, "the legacy head was replaced");
+        assert_eq!(std::fs::read(fixture.directory.path().join("chat_history.jsonl")).unwrap(), chat_before);
+    }).await;
+}
+
+/// The re-CAS: another writer publishes a newer legacy head while the first compound stages; the
+/// authority rename (the commit point) is refused and the newer head stays.
+#[tokio::test(flavor = "current_thread")]
+async fn native_wedge_newer_head_during_staging_is_refused_at_the_re_cas() {
+    use xai_chat_state::persistence::native::NativeHistoryRewrite;
+    use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+    tokio::task::LocalSet::new().run_until(async {
+        let (fixture, history, head, checkpoint) = native_wedge_legacy().await;
+        let native = fixture.directory.path().join("native_history");
+        let chat_before = std::fs::read(fixture.directory.path().join("chat_history.jsonl")).unwrap();
+        let mut newer: serde_json::Value = serde_json::from_slice(&head).unwrap();
+        newer["transaction"] = serde_json::Value::String("native-wedge-newer-writer".into());
+        let newer = serde_json::to_vec(&newer).unwrap();
+        let write = checkpoint.prepare_rewrite(&history, &native_wedge_compacted()).unwrap();
+        let rewrite = NativeHistoryRewrite::new(&history, &native_wedge_compacted(), Some(write)).unwrap();
+        let authority = native.join("authority.json");
+        let swapped = newer.clone();
+        let adapter = JsonlStorageAdapter::with_explicit_session_dir(fixture.directory.path().to_path_buf())
+            .with_native_projection_probe(move |phase| {
+                if phase == "staging" {
+                    std::fs::write(&authority, &swapped)?;
+                }
+                Ok(())
+            });
+        assert_eq!(adapter.persist_native_rewrite_and_ack(&fixture.info, rewrite).await, Err(NativeUnavailable::StaleHistory));
+        assert_eq!(std::fs::read(native.join("authority.json")).unwrap(), newer, "the newer head was replaced");
+        assert_eq!(std::fs::read(fixture.directory.path().join("chat_history.jsonl")).unwrap(), chat_before);
+    }).await;
+}
+
+// ---- kp-wedge (a): materialized.json joins the native control file existence set ----
+// (harness-lead / formal, lab@e86dbd3: a stale marker plus a restored byte-identical authority.json
+// would skip the chat check, so a marker left behind by a partial retire must not read as "no
+// native authority". The four checks: native_generation_sync, the plain rewrite guard,
+// guarded_legacy_replace and guard_non_native_history_target.)
+
+/// A session directory whose native_history holds only `materialized.json`, as a partial retire
+/// leaves it: the chat file, the adapter, the info and the native directory.
+async fn native_marker_only() -> (tempfile::TempDir, JsonlStorageAdapter, Info, std::path::PathBuf, Vec<u8>) {
+    let dir = tempfile::tempdir().unwrap();
+    let info = info();
+    let adapter = JsonlStorageAdapter::with_explicit_session_dir(dir.path().to_path_buf());
+    adapter.init_session(&info, default_model_id()).await.unwrap();
+    adapter
+        .replace_chat_history(&info, &[ConversationItem::user("marker only original")])
+        .await
+        .unwrap();
+    let native = adapter.session_dir(&info).join("native_history");
+    std::fs::create_dir_all(&native).unwrap();
+    std::fs::write(native.join("materialized.json"), b"{\"format_version\":1}").unwrap();
+    let chat = std::fs::read(adapter.chat_file(&info)).unwrap();
+    (dir, adapter, info, native, chat)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_marker_alone_is_not_a_session_without_native_authority() {
+    let (_dir, _adapter, _info, native, _chat) = native_marker_only().await;
+    let result = JsonlStorageAdapter::native_generation_sync(&native);
+    assert!(result.is_err(), "a lone materialized.json read as no native authority: {:?}", result.map(|r| r.is_some()));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_marker_alone_refuses_the_non_native_history_guard() {
+    let (_dir, adapter, info, _native, _chat) = native_marker_only().await;
+    let guard = guard_non_native_history_target(&adapter.chat_file(&info));
+    assert!(guard.is_err(), "a lone materialized.json let a legacy copy or rebuild through");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_marker_alone_refuses_the_guarded_legacy_replace() {
+    let (_dir, adapter, info, _native, chat) = native_marker_only().await;
+    adapter
+        .guarded_legacy_replace(&info, &[ConversationItem::user("marker only replacement")])
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read(adapter.chat_file(&info)).unwrap(),
+        chat,
+        "a lone materialized.json let the legacy replace overwrite the chat file"
+    );
+}
+
+// ---- kp-wedge (c): a resumed legacy file that load normalizes ----
+// Formal's ruling (SpawnInstall.tla, lab@d72dc75): the spawn install is replace_conversation_guarded(R)
+// only, and the guarded plain replace compares the chat bytes with memory's encoding of `before`.
+// Load upgrades legacy inline `reasoning` in memory to a sibling item and does not rewrite disk
+// (read_chat_history_sync), so the file is not memory's encoding of the loaded history.
+
+const NATIVE_WEDGE_LEGACY_LINES: [&str; 3] = [
+    r#"{"type":"system","content":"You are helpful."}"#,
+    r#"{"type":"user","content":[{"type":"text","text":"cats and dogs"}]}"#,
+    r#"{"type":"assistant","content":"results...","reasoning":{"text":"the results are about cats","encrypted":"enc-blob","id":"rs_legacy"},"model_id":"grok-build"}"#,
+];
+
+async fn native_wedge_legacy_file(
+    dir: &tempfile::TempDir,
+) -> (JsonlStorageAdapter, Info, std::path::PathBuf, Vec<u8>, Vec<ConversationItem>) {
+    let info = info();
+    let adapter = JsonlStorageAdapter::with_explicit_session_dir(dir.path().to_path_buf());
+    adapter.init_session(&info, default_model_id()).await.unwrap();
+    let chat = adapter.session_dir(&info).join("chat_history.jsonl");
+    let legacy = (NATIVE_WEDGE_LEGACY_LINES.join("\n") + "\n").into_bytes();
+    std::fs::write(&chat, &legacy).unwrap();
+    let loaded = adapter.read_chat_history_sync(chat.clone(), crate::session::persistence::CHAT_FORMAT_VERSION).unwrap();
+    (adapter, info, chat, legacy, loaded)
+}
+
+/// The premise: load normalizes the legacy file, so memory's encoding of what it loaded differs
+/// from the bytes on disk.
+#[tokio::test(flavor = "current_thread")]
+async fn native_wedge_load_normalizes_a_resumed_legacy_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_adapter, _info, _chat, legacy, loaded) = native_wedge_legacy_file(&dir).await;
+    let encoded = xai_chat_state::persistence::native::history_jsonl(&loaded).unwrap();
+    assert_eq!(loaded.len(), 4, "setup: system + user + reconstructed reasoning + assistant");
+    assert_ne!(encoded, legacy, "load did not normalize the legacy file");
+}
+
+/// The guarded plain replace of R over that file: `before` is the loaded (normalized) history,
+/// the file holds the legacy bytes, so the replace is refused and nothing changes. R can never
+/// land through this path on such a file (resumed-session compaction has the same `before` check).
+#[tokio::test(flavor = "current_thread")]
+async fn native_wedge_guarded_plain_replace_refuses_a_resumed_legacy_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (adapter, info, chat, legacy, loaded) = native_wedge_legacy_file(&dir).await;
+    let mut reconciled = loaded.clone();
+    reconciled.push(ConversationItem::user("spawn reconciled prefix"));
+    let rewrite = xai_chat_state::persistence::native::NativeHistoryRewrite::new(&loaded, &reconciled, None).unwrap();
+    let result = adapter.persist_native_rewrite_and_ack(&info, rewrite).await;
+    assert_eq!(
+        result,
+        Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::StaleHistory),
+        "the guarded plain replace did not refuse the normalized legacy file: {result:?}"
+    );
+    assert_eq!(std::fs::read(&chat).unwrap(), legacy, "the chat file changed");
+}
+
+/// kp-wedge item 1 (c_raw), compound arm: the chat file under a legacy head holds bytes the load
+/// normalizes (each line indented, and a torn row the load drops). The first anchored compound binds the raw bytes the load read;
+/// the storage parses them with the normalizing loader, derives the same commit from those bytes,
+/// commits, and the chat file becomes the compacted history.
+#[tokio::test(flavor = "current_thread")]
+async fn native_wedge_first_compound_over_a_normalized_chat_file_binds_the_raw_bytes() {
+    use xai_chat_state::persistence::native::{NativeHistoryRewrite, digest, history_jsonl};
+    tokio::task::LocalSet::new().run_until(async {
+        let (fixture, history, _head, _) = native_wedge_legacy().await;
+        let chat = fixture.directory.path().join("chat_history.jsonl");
+        let canonical = std::fs::read(&chat).unwrap();
+        assert_eq!(canonical, history_jsonl(&history).unwrap(), "setup: the fixture's chat file is memory's encoding");
+        // Indented lines, plus a torn discovery row after the first line: the load skips it
+        // (and quarantines the file), a strict parse refuses it.
+        let mut raw = Vec::new();
+        for (index, line) in canonical.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()).enumerate() {
+            raw.extend_from_slice(&[b" ".as_slice(), line, b"\n".as_slice()].concat());
+            if index == 0 {
+                raw.extend_from_slice(b"{\"type\":\"discovery\",\"content\":\"torn\n");
+            }
+        }
+        std::fs::write(&chat, &raw).unwrap();
+        let reader = JsonlStorageAdapter::with_explicit_session_dir(fixture.directory.path().to_path_buf());
+        let checkpoint = reader.read_native_history(&fixture.info).await.unwrap().checkpoint.unwrap();
+        let full = reader.load_session(&fixture.info).await.unwrap();
+        assert_eq!(history_jsonl(&full.chat_history).unwrap(), canonical, "setup: the load normalizes the indented lines and drops the torn row");
+        assert_eq!(std::fs::read(chat.with_extension("jsonl.corrupt")).unwrap(), raw, "setup: the lossy load quarantined its bytes");
+        let pin = full.chat_pin.expect("a newline-terminated chat file is pinned");
+        let before = pin.before(&full.chat_history).unwrap();
+        assert_eq!((before.byte_len, before.raw_digest.clone()), (raw.len() as u64, digest(&raw)));
+        let compacted = native_wedge_compacted();
+        let write = checkpoint.prepare_rewrite_from(before.clone(), &full.chat_history, &compacted).unwrap();
+        assert!(write.commit.previous_authority_digest.is_some(), "setup: an anchored compound");
+        let rewrite = NativeHistoryRewrite::with_before(before, &compacted, Some(write)).unwrap();
+        let adapter = JsonlStorageAdapter::with_explicit_session_dir(fixture.directory.path().to_path_buf());
+        assert_eq!(adapter.persist_native_rewrite_and_ack(&fixture.info, rewrite).await, Ok(()));
+        assert_eq!(std::fs::read(&chat).unwrap(), history_jsonl(&compacted).unwrap(), "the compound did not land");
+    }).await;
+}
+
+/// kp-wedge item 2 + item 1 (stalehead over a normalized file): the legacy head still describes
+/// a chat file that the load normalizes (indented lines). A plain rewrite that binds exactly
+/// those raw bytes passes the `before` check, so only the head check stands between R and a
+/// wedge. That check must parse the file as the load does, see that the head describes it, and
+/// refuse.
+#[tokio::test(flavor = "current_thread")]
+async fn native_wedge_plain_rewrite_beside_a_head_describing_a_normalized_file_is_refused() {
+    use xai_chat_state::persistence::native::{NativeHistoryRewrite, history_jsonl};
+    tokio::task::LocalSet::new().run_until(async {
+        let (fixture, _history, head, _) = native_wedge_legacy().await;
+        let chat = fixture.directory.path().join("chat_history.jsonl");
+        let canonical = std::fs::read(&chat).unwrap();
+        // Indented lines plus a torn row: the normalizing loader reads the head's history out of
+        // it, a strict parse refuses it (kills M43; indentation alone is valid strict JSONL).
+        let mut raw = Vec::new();
+        for (index, line) in canonical.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()).enumerate() {
+            raw.extend_from_slice(&[b" ".as_slice(), line, b"\n".as_slice()].concat());
+            if index == 0 {
+                raw.extend_from_slice(b"{\"type\":\"discovery\",\"content\":\"torn\n");
+            }
+        }
+        std::fs::write(&chat, &raw).unwrap();
+        let reader = JsonlStorageAdapter::with_explicit_session_dir(fixture.directory.path().to_path_buf());
+        assert!(reader.read_native_history(&fixture.info).await.is_ok(), "setup: the head still describes the normalized file");
+        let full = reader.load_session(&fixture.info).await.unwrap();
+        let before = full.chat_pin.expect("pinned").before(&full.chat_history).unwrap();
+        let rewrite = NativeHistoryRewrite::with_before(before, &native_wedge_compacted(), None).unwrap();
+        let result = reader.persist_native_rewrite_and_ack(&fixture.info, rewrite).await;
+        assert!(result.is_err(), "a plain rewrite was written beside a head that still describes the file: {result:?}");
+        assert_eq!(std::fs::read(&chat).unwrap(), raw, "the chat file changed");
+        assert_eq!(std::fs::read(fixture.directory.path().join("native_history/authority.json")).unwrap(), head);
+        let _ = history_jsonl(&native_wedge_compacted());
+    }).await;
+}
+
+// ---- kp-wedge item 4 (c_raw map): NoClobber after a foreign write on both arms, and a crash
+// between the lossy load's quarantine and the rewrite. ----
+
+/// NoClobber, compound arm: the first compound binds the chat file memory loaded; a foreign line
+/// appended afterwards (another writer) makes `before` stale, so the compound is refused and the
+/// foreign bytes and the legacy head stay.
+#[tokio::test(flavor = "current_thread")]
+async fn native_wedge_compound_rewrite_after_a_foreign_write_is_refused() {
+    use xai_chat_state::persistence::native::{NativeHistoryRewrite, history_jsonl};
+    tokio::task::LocalSet::new().run_until(async {
+        let (fixture, history, head, checkpoint) = native_wedge_legacy().await;
+        let chat = fixture.directory.path().join("chat_history.jsonl");
+        let write = checkpoint.prepare_rewrite(&history, &native_wedge_compacted()).unwrap();
+        let rewrite = NativeHistoryRewrite::new(&history, &native_wedge_compacted(), Some(write)).unwrap();
+        let loaded = std::fs::read(&chat).unwrap();
+        let adapter = JsonlStorageAdapter::with_explicit_session_dir(fixture.directory.path().to_path_buf());
+        // A foreign append, and a foreign same-length edit (only the raw digest tells it apart).
+        let mut appended = loaded.clone();
+        appended.extend_from_slice(&history_jsonl(&[ConversationItem::user("foreign writer")]).unwrap());
+        let mut edited = loaded.clone();
+        let at = edited.windows(8).position(|window| window == b"\"text\":\"").expect("setup: a text field") + 8;
+        assert!(edited[at].is_ascii_alphabetic(), "setup: a letter to flip");
+        edited[at] ^= 0x20;
+        let native_files = || {
+            let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(fixture.directory.path().join("native_history"))
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| entry.path().is_file())
+                .map(|entry| (entry.file_name().to_string_lossy().into_owned(), std::fs::read(entry.path()).unwrap()))
+                .collect();
+            files.sort();
+            files
+        };
+        let untouched = native_files();
+        for (what, foreign) in [("append", appended), ("same-length edit", edited)] {
+            std::fs::write(&chat, &foreign).unwrap();
+            let result = adapter.persist_native_rewrite_and_ack(&fixture.info, rewrite.clone()).await;
+            assert!(result.is_err(), "{what}: the compound clobbered a foreign write: {result:?}");
+            assert_eq!(std::fs::read(&chat).unwrap(), foreign, "{what}: the foreign write was lost");
+            assert_eq!(std::fs::read(fixture.directory.path().join("native_history/authority.json")).unwrap(), head, "{what}: the head moved");
+            // The first `before` check refuses before any backup or staging is written.
+            assert_eq!(native_files(), untouched, "{what}: a refused compound wrote native files");
+        }
+        // A foreign write that lands while the compound stages: only the re-check before the
+        // authority rename sees it.
+        std::fs::write(&chat, &loaded).unwrap();
+        let racing = {
+            let chat = chat.clone();
+            let foreign = edited_for_race(&loaded);
+            JsonlStorageAdapter::with_explicit_session_dir(fixture.directory.path().to_path_buf())
+                .with_native_projection_probe(move |phase| {
+                    if phase == "staging" {
+                        std::fs::write(&chat, &foreign)?;
+                    }
+                    Ok(())
+                })
+        };
+        let result = racing.persist_native_rewrite_and_ack(&fixture.info, rewrite.clone()).await;
+        assert!(result.is_err(), "staging race: the compound clobbered a foreign write: {result:?}");
+        assert_eq!(std::fs::read(&chat).unwrap(), edited_for_race(&loaded), "staging race: the foreign write was lost");
+        assert_eq!(std::fs::read(fixture.directory.path().join("native_history/authority.json")).unwrap(), head, "staging race: the head moved");
+        // Control: over the bytes memory loaded the same compound lands.
+        std::fs::write(&chat, &loaded).unwrap();
+        assert_eq!(adapter.persist_native_rewrite_and_ack(&fixture.info, rewrite).await, Ok(()));
+    }).await;
+}
+
+/// M50 (compound arm), formal's probe (formal/k5s6-verify 3357197e3): a foreign re-serialization
+/// that loads as the same items. The first `before` check refuses it as stale; the re-derived
+/// commit alone would refuse it as InvalidReference, which the actor cannot tell from a landed
+/// write without one more read.
+#[tokio::test(flavor = "current_thread")]
+async fn native_wedge_compound_rewrite_over_a_reserialized_chat_refuses_as_stale() {
+    use xai_chat_state::persistence::native::{NativeHistoryRewrite, history_jsonl};
+    use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+    tokio::task::LocalSet::new().run_until(async {
+        let (fixture, history, head, checkpoint) = native_wedge_legacy().await;
+        let chat = fixture.directory.path().join("chat_history.jsonl");
+        let write = checkpoint.prepare_rewrite(&history, &native_wedge_compacted()).unwrap();
+        let rewrite = NativeHistoryRewrite::new(&history, &native_wedge_compacted(), Some(write)).unwrap();
+        let loaded = std::fs::read(&chat).unwrap();
+        let mut raw = Vec::new();
+        for line in loaded.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()) {
+            raw.extend_from_slice(&[b" ".as_slice(), line, b"\n".as_slice()].concat());
+        }
+        std::fs::write(&chat, &raw).unwrap();
+        let reader = JsonlStorageAdapter::with_explicit_session_dir(fixture.directory.path().to_path_buf());
+        let full = reader.load_session(&fixture.info).await.unwrap();
+        assert_eq!(history_jsonl(&full.chat_history).unwrap(), loaded, "setup: the re-serialized file loads as the same items");
+        let result = reader.persist_native_rewrite_and_ack(&fixture.info, rewrite).await;
+        assert_eq!(result, Err(NativeUnavailable::StaleHistory));
+        assert_eq!(std::fs::read(&chat).unwrap(), raw);
+        assert_eq!(std::fs::read(fixture.directory.path().join("native_history/authority.json")).unwrap(), head);
+    }).await;
+}
+
+/// M50 (compound arm), formal's probe: the chat file replaced by a symlink to the bytes memory
+/// loaded. The nofollow `before` check refuses before any native file or pre-strip copy is
+/// written.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn native_wedge_compound_rewrite_over_a_symlinked_chat_writes_no_native_file() {
+    use xai_chat_state::persistence::native::NativeHistoryRewrite;
+    tokio::task::LocalSet::new().run_until(async {
+        let (fixture, history, head, checkpoint) = native_wedge_legacy().await;
+        let chat = fixture.directory.path().join("chat_history.jsonl");
+        let write = checkpoint.prepare_rewrite(&history, &native_wedge_compacted()).unwrap();
+        let rewrite = NativeHistoryRewrite::new(&history, &native_wedge_compacted(), Some(write))
+            .unwrap()
+            .with_pre_strip_backup(true);
+        let loaded = std::fs::read(&chat).unwrap();
+        let native_files = || {
+            let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(fixture.directory.path().join("native_history"))
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| entry.path().is_file())
+                .map(|entry| (entry.file_name().to_string_lossy().into_owned(), std::fs::read(entry.path()).unwrap()))
+                .collect();
+            files.sort();
+            files
+        };
+        let untouched = native_files();
+        let copy = fixture.directory.path().join("symlink_target_chat_copy.jsonl");
+        std::fs::write(&copy, &loaded).unwrap();
+        std::fs::remove_file(&chat).unwrap();
+        std::os::unix::fs::symlink(&copy, &chat).unwrap();
+        let adapter = JsonlStorageAdapter::with_explicit_session_dir(fixture.directory.path().to_path_buf());
+        let result = adapter.persist_native_rewrite_and_ack(&fixture.info, rewrite).await;
+        assert!(result.is_err(), "a compound over a symlinked chat file: {result:?}");
+        assert_eq!(std::fs::read(fixture.directory.path().join("native_history/authority.json")).unwrap(), head);
+        assert_eq!(native_files(), untouched, "a refused compound wrote native files");
+        assert!(std::fs::symlink_metadata(pre_strip_path(&chat)).is_err(), "a refused compound wrote a pre-strip copy");
+        assert_eq!(std::fs::read(&copy).unwrap(), loaded, "the symlink target changed");
+    }).await;
+}
+
+/// A fresh session has no chat file yet; memory is empty, so the guarded plain replace's `before`
+/// is the empty history. The spawn install (spawn.rs `install_spawned_conversation`) must land
+/// there: a missing file is the empty history, not a stale one.
+#[tokio::test(flavor = "current_thread")]
+async fn native_wedge_guarded_plain_replace_over_a_missing_chat_file_lands() {
+    use xai_chat_state::persistence::native::{NativeHistoryRewrite, history_jsonl};
+    let dir = tempfile::tempdir().unwrap();
+    let info = info();
+    let adapter = JsonlStorageAdapter::with_explicit_session_dir(dir.path().to_path_buf());
+    adapter.init_session(&info, default_model_id()).await.unwrap();
+    let chat = adapter.chat_file(&info);
+    assert!(std::fs::symlink_metadata(&chat).is_err(), "setup: a fresh session has no chat file");
+    let installed = vec![
+        ConversationItem::system("fresh spawn system prompt"),
+        ConversationItem::user("fresh spawn first prompt"),
+    ];
+    let rewrite = NativeHistoryRewrite::new(&[], &installed, None).unwrap();
+    assert_eq!(adapter.persist_native_rewrite_and_ack(&info, rewrite).await, Ok(()));
+    assert_eq!(std::fs::read(&chat).unwrap(), history_jsonl(&installed).unwrap());
+}
+
+/// The missing-file case is only the empty history: memory that expects bytes still refuses.
+#[tokio::test(flavor = "current_thread")]
+async fn native_wedge_guarded_plain_replace_over_a_missing_chat_file_expecting_bytes_refuses() {
+    use xai_chat_state::persistence::native::NativeHistoryRewrite;
+    use xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable;
+    let dir = tempfile::tempdir().unwrap();
+    let info = info();
+    let adapter = JsonlStorageAdapter::with_explicit_session_dir(dir.path().to_path_buf());
+    adapter.init_session(&info, default_model_id()).await.unwrap();
+    let chat = adapter.chat_file(&info);
+    let before = vec![ConversationItem::user("memory thinks this is on disk")];
+    let rewrite = NativeHistoryRewrite::new(&before, &[ConversationItem::user("replaced")], None).unwrap();
+    assert_eq!(adapter.persist_native_rewrite_and_ack(&info, rewrite).await, Err(NativeUnavailable::StaleHistory));
+    assert!(std::fs::symlink_metadata(&chat).is_err(), "a refused replace created the chat file");
+}
+
+/// M57: the digest-named quarantine name is a symlink to a copy holding the loaded bytes. Only a
+/// regular file under the quarantine name is a durable copy, so the load must refuse to hand out
+/// a pin (and leave the symlink alone); every rewrite stays refused.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn native_wedge_lossy_load_with_a_symlinked_digest_quarantine_hands_out_no_pin() {
+    use xai_chat_state::persistence::native::digest;
+    tokio::task::LocalSet::new().run_until(async {
+        let (fixture, _history, _head, _) = native_wedge_legacy().await;
+        let chat = fixture.directory.path().join("chat_history.jsonl");
+        let canonical = std::fs::read(&chat).unwrap();
+        let mut raw = Vec::new();
+        for (index, line) in canonical.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()).enumerate() {
+            raw.extend_from_slice(&[line, b"\n".as_slice()].concat());
+            if index == 0 {
+                raw.extend_from_slice(b"{\"type\":\"discovery\",\"content\":\"torn\n");
+            }
+        }
+        std::fs::write(&chat, &raw).unwrap();
+        // An older quarantine with other bytes, so the copy goes to the digest-named path.
+        std::fs::write(chat.with_extension("jsonl.corrupt"), b"older quarantine bytes\n").unwrap();
+        let target = fixture.directory.path().join("symlinked_quarantine_target.jsonl");
+        std::fs::write(&target, &raw).unwrap();
+        let digest = digest(&raw);
+        let named = chat.with_extension(format!("jsonl.corrupt.{}", &digest[..16]));
+        std::os::unix::fs::symlink(&target, &named).unwrap();
+        let adapter = JsonlStorageAdapter::with_explicit_session_dir(fixture.directory.path().to_path_buf());
+        let full = adapter.load_session(&fixture.info).await.unwrap();
+        assert!(full.chat_pin.is_none(), "a symlink under the digest-named quarantine name was trusted as the durable copy");
+        assert!(std::fs::symlink_metadata(&named).unwrap().file_type().is_symlink(), "the symlink was replaced");
+        assert_eq!(std::fs::read(&target).unwrap(), raw);
+        assert_eq!(std::fs::read(&chat).unwrap(), raw, "the load changed the chat file");
+    }).await;
+}
+
+/// NoClobber, plain arm: the legacy head is already stale (an earlier plain write), so stalehead
+/// lets a plain rewrite through; a foreign write after memory's load makes its `before` stale,
+/// and the `before` check alone refuses it.
+#[tokio::test(flavor = "current_thread")]
+async fn native_wedge_plain_rewrite_after_a_foreign_write_is_refused() {
+    use xai_chat_state::persistence::native::{NativeHistoryRewrite, history_jsonl};
+    tokio::task::LocalSet::new().run_until(async {
+        let (fixture, _history, head, _) = native_wedge_legacy().await;
+        let chat = fixture.directory.path().join("chat_history.jsonl");
+        let stale = vec![ConversationItem::user("an earlier plain write")];
+        std::fs::write(&chat, history_jsonl(&stale).unwrap()).unwrap();
+        let reader = JsonlStorageAdapter::with_explicit_session_dir(fixture.directory.path().to_path_buf());
+        assert!(reader.read_native_history(&fixture.info).await.is_err(), "setup: the head no longer describes the chat file");
+        let rewrite = NativeHistoryRewrite::new(&stale, &native_wedge_compacted(), None).unwrap();
+        let foreign = history_jsonl(&[ConversationItem::user("an earlier plain write"), ConversationItem::user("foreign writer")]).unwrap();
+        std::fs::write(&chat, &foreign).unwrap();
+        let result = reader.persist_native_rewrite_and_ack(&fixture.info, rewrite.clone()).await;
+        assert!(result.is_err(), "the plain rewrite clobbered a foreign write: {result:?}");
+        assert_eq!(std::fs::read(&chat).unwrap(), foreign, "the foreign write was lost");
+        assert_eq!(std::fs::read(fixture.directory.path().join("native_history/authority.json")).unwrap(), head);
+        // Control: without the foreign write the same rewrite lands (stalehead let it through).
+        std::fs::write(&chat, history_jsonl(&stale).unwrap()).unwrap();
+        assert_eq!(reader.persist_native_rewrite_and_ack(&fixture.info, rewrite).await, Ok(()));
+        assert_eq!(std::fs::read(&chat).unwrap(), history_jsonl(&native_wedge_compacted()).unwrap());
+    }).await;
+}
+
+/// Crash recovery: a lossy load quarantined the raw bytes, then the process died before any
+/// rewrite. The restart's load reuses the same quarantine copy (no second copy), pins the same
+/// raw bytes, and its first compound lands; the quarantine keeps the original bytes.
+#[tokio::test(flavor = "current_thread")]
+async fn native_wedge_lossy_load_after_a_crash_reuses_the_quarantine_and_rewrites() {
+    use xai_chat_state::persistence::native::{NativeHistoryRewrite, digest, history_jsonl};
+    tokio::task::LocalSet::new().run_until(async {
+        let (fixture, _history, _head, _) = native_wedge_legacy().await;
+        let chat = fixture.directory.path().join("chat_history.jsonl");
+        let canonical = std::fs::read(&chat).unwrap();
+        let mut raw = Vec::new();
+        for (index, line) in canonical.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()).enumerate() {
+            raw.extend_from_slice(&[line, b"\n".as_slice()].concat());
+            if index == 0 {
+                raw.extend_from_slice(b"{\"type\":\"discovery\",\"content\":\"torn\n");
+            }
+        }
+        std::fs::write(&chat, &raw).unwrap();
+        {
+            // The first process: load (quarantine), then crash before any rewrite.
+            let first = JsonlStorageAdapter::with_explicit_session_dir(fixture.directory.path().to_path_buf());
+            let full = first.load_session(&fixture.info).await.unwrap();
+            assert!(full.chat_pin.is_some(), "setup: the first load pinned the raw bytes");
+            assert_eq!(std::fs::read(chat.with_extension("jsonl.corrupt")).unwrap(), raw, "setup: quarantined");
+        }
+        let copies = || {
+            std::fs::read_dir(fixture.directory.path())
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with("chat_history.jsonl.corrupt"))
+                .count()
+        };
+        assert_eq!(copies(), 1);
+        let restarted = JsonlStorageAdapter::with_explicit_session_dir(fixture.directory.path().to_path_buf());
+        let checkpoint = restarted.read_native_history(&fixture.info).await.unwrap().checkpoint.unwrap();
+        let full = restarted.load_session(&fixture.info).await.unwrap();
+        assert_eq!(copies(), 1, "the restart made a second quarantine copy");
+        assert_eq!(std::fs::read(&chat).unwrap(), raw, "the crash or the restart changed the chat file");
+        let before = full.chat_pin.expect("the restart pinned the raw bytes").before(&full.chat_history).unwrap();
+        assert_eq!(before.raw_digest, digest(&raw));
+        let compacted = native_wedge_compacted();
+        let write = checkpoint.prepare_rewrite_from(before.clone(), &full.chat_history, &compacted).unwrap();
+        let rewrite = NativeHistoryRewrite::with_before(before, &compacted, Some(write)).unwrap();
+        assert_eq!(restarted.persist_native_rewrite_and_ack(&fixture.info, rewrite).await, Ok(()));
+        assert_eq!(std::fs::read(&chat).unwrap(), history_jsonl(&compacted).unwrap());
+        assert_eq!(std::fs::read(chat.with_extension("jsonl.corrupt")).unwrap(), raw, "the quarantine lost the original bytes");
+    }).await;
+}
+
+/// formal (lab f19e570, LoadNormalizeQ RewritesLand 24/22/10): an older `.jsonl.corrupt` with other
+/// bytes exists, so the lossy load's copy goes to the digest-suffixed name; the process died while
+/// that copy was being written, leaving a torn copy (and a torn staging file). The restart must not
+/// stay without a pin for good: it replaces the torn copy with the full loaded bytes, pins them,
+/// and its first compound lands. The older quarantine keeps its bytes.
+#[tokio::test(flavor = "current_thread")]
+async fn native_wedge_lossy_load_after_a_torn_quarantine_copy_recovers_and_rewrites() {
+    use xai_chat_state::persistence::native::{NativeHistoryRewrite, digest, history_jsonl};
+    tokio::task::LocalSet::new().run_until(async {
+        let (fixture, _history, _head, _) = native_wedge_legacy().await;
+        let chat = fixture.directory.path().join("chat_history.jsonl");
+        let canonical = std::fs::read(&chat).unwrap();
+        let mut raw = Vec::new();
+        for (index, line) in canonical.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()).enumerate() {
+            raw.extend_from_slice(&[line, b"\n".as_slice()].concat());
+            if index == 0 {
+                raw.extend_from_slice(b"{\"type\":\"discovery\",\"content\":\"torn\n");
+            }
+        }
+        std::fs::write(&chat, &raw).unwrap();
+        let older = b"an older quarantine with other bytes\n".to_vec();
+        std::fs::write(chat.with_extension("jsonl.corrupt"), &older).unwrap();
+        let named = chat.with_extension(format!("jsonl.corrupt.{}", &digest(&raw)[..16]));
+        // The crash: the digest-named copy holds only a prefix of the loaded bytes, and a staging
+        // file beside it is torn too.
+        std::fs::write(&named, &raw[..raw.len() / 2]).unwrap();
+        let mut staging = named.clone().into_os_string();
+        staging.push(".tmp");
+        std::fs::write(&staging, &raw[..raw.len() / 3]).unwrap();
+
+        let restarted = JsonlStorageAdapter::with_explicit_session_dir(fixture.directory.path().to_path_buf());
+        let checkpoint = restarted.read_native_history(&fixture.info).await.unwrap().checkpoint.unwrap();
+        let full = restarted.load_session(&fixture.info).await.unwrap();
+        assert_eq!(std::fs::read(&named).unwrap(), raw, "the torn quarantine copy was not replaced by the loaded bytes");
+        assert_eq!(std::fs::read(chat.with_extension("jsonl.corrupt")).unwrap(), older, "the older quarantine lost its bytes");
+        assert_eq!(std::fs::read(&chat).unwrap(), raw, "the restart changed the chat file");
+        let before = full
+            .chat_pin
+            .expect("a torn quarantine copy left no pin: every later rewrite is refused")
+            .before(&full.chat_history)
+            .unwrap();
+        assert_eq!(before.raw_digest, digest(&raw));
+        let compacted = native_wedge_compacted();
+        let write = checkpoint.prepare_rewrite_from(before.clone(), &full.chat_history, &compacted).unwrap();
+        let rewrite = NativeHistoryRewrite::with_before(before, &compacted, Some(write)).unwrap();
+        assert_eq!(restarted.persist_native_rewrite_and_ack(&fixture.info, rewrite).await, Ok(()));
+        assert_eq!(std::fs::read(&chat).unwrap(), history_jsonl(&compacted).unwrap());
+        assert_eq!(std::fs::read(&named).unwrap(), raw);
+    }).await;
+}
+
+/// The chat file with the first letter of its first text field case-flipped (same length).
+fn edited_for_race(loaded: &[u8]) -> Vec<u8> {
+    let mut edited = loaded.to_vec();
+    let at = edited.windows(8).position(|window| window == b"\"text\":\"").expect("setup: a text field") + 8;
+    edited[at] ^= 0x20;
+    edited
+}
+
 /// Dependency files of a native tree, relative to `root`.
 fn native_dependency_files(root: &std::path::Path) -> std::collections::BTreeSet<std::path::PathBuf> {
     let mut files = std::collections::BTreeSet::new();
@@ -4166,4 +4829,101 @@ fn kpih_storage_divergent_mirror_logs_source_storage() {
         assert_eq!(seen[0]["kind"], "divergent_mirror");
         assert_eq!(seen[0]["classification"], "operator_repair_required");
     }));
+}
+
+// ---- kp-wedge item 6, harness-lead ruling A: the storage writes the pre-strip copy of the chat
+// file, durably, under the history lock and after the `before` check, for a strip-flavor rewrite. ----
+
+fn pre_strip_path(chat: &std::path::Path) -> std::path::PathBuf {
+    chat.with_extension("jsonl.pre-strip")
+}
+
+/// (i) Both arms: a strip-flavor rewrite lands and the copy holds exactly the bytes the chat file
+/// had before it; a rewrite refused by the `before` check writes no copy.
+#[tokio::test(flavor = "current_thread")]
+async fn native_wedge_strip_rewrite_writes_the_pre_strip_backup() {
+    use xai_chat_state::persistence::native::{NativeHistoryRewrite, history_jsonl};
+    tokio::task::LocalSet::new().run_until(async {
+        // Compound arm.
+        let (fixture, history, _head, checkpoint) = native_wedge_legacy().await;
+        let chat = fixture.directory.path().join("chat_history.jsonl");
+        let loaded = std::fs::read(&chat).unwrap();
+        let write = checkpoint.prepare_rewrite(&history, &native_wedge_compacted()).unwrap();
+        let rewrite = NativeHistoryRewrite::new(&history, &native_wedge_compacted(), Some(write)).unwrap().with_pre_strip_backup(true);
+        let adapter = JsonlStorageAdapter::with_explicit_session_dir(fixture.directory.path().to_path_buf());
+        let mut foreign = loaded.clone();
+        foreign.extend_from_slice(&history_jsonl(&[ConversationItem::user("foreign writer")]).unwrap());
+        std::fs::write(&chat, &foreign).unwrap();
+        assert!(adapter.persist_native_rewrite_and_ack(&fixture.info, rewrite.clone()).await.is_err(), "setup: the before check refuses");
+        assert!(!pre_strip_path(&chat).exists(), "compound: a refused rewrite wrote a backup");
+        std::fs::write(&chat, &loaded).unwrap();
+        assert_eq!(adapter.persist_native_rewrite_and_ack(&fixture.info, rewrite).await, Ok(()));
+        assert_eq!(std::fs::read(pre_strip_path(&chat)).unwrap(), loaded, "compound: the backup is not the pre-strip bytes");
+        assert_eq!(std::fs::read(&chat).unwrap(), history_jsonl(&native_wedge_compacted()).unwrap());
+        // Plain arm (a stale head lets the plain write through).
+        let (fixture, _history, _head, _) = native_wedge_legacy().await;
+        let chat = fixture.directory.path().join("chat_history.jsonl");
+        let stale = vec![ConversationItem::user("an earlier plain write")];
+        std::fs::write(&chat, history_jsonl(&stale).unwrap()).unwrap();
+        let adapter = JsonlStorageAdapter::with_explicit_session_dir(fixture.directory.path().to_path_buf());
+        let rewrite = NativeHistoryRewrite::new(&stale, &native_wedge_compacted(), None).unwrap().with_pre_strip_backup(true);
+        assert_eq!(adapter.persist_native_rewrite_and_ack(&fixture.info, rewrite).await, Ok(()));
+        assert_eq!(std::fs::read(pre_strip_path(&chat)).unwrap(), history_jsonl(&stale).unwrap(), "plain: the backup is not the pre-strip bytes");
+        // No flag, no copy.
+        let (fixture, history, _head, _) = native_wedge_legacy().await;
+        let chat = fixture.directory.path().join("chat_history.jsonl");
+        std::fs::write(&chat, history_jsonl(&stale).unwrap()).unwrap();
+        let adapter = JsonlStorageAdapter::with_explicit_session_dir(fixture.directory.path().to_path_buf());
+        let rewrite = NativeHistoryRewrite::new(&stale, &native_wedge_compacted(), None).unwrap();
+        assert_eq!(adapter.persist_native_rewrite_and_ack(&fixture.info, rewrite).await, Ok(()));
+        assert!(!pre_strip_path(&chat).exists(), "an ordinary rewrite wrote a strip backup");
+        let _ = history;
+    }).await;
+}
+
+/// (ii) Both arms: the copy cannot be made durable (its staging path is a directory), so the
+/// rewrite is refused and the chat file, the authority and the native files are unchanged.
+#[tokio::test(flavor = "current_thread")]
+async fn native_wedge_strip_rewrite_refuses_when_the_backup_cannot_be_made_durable() {
+    use xai_chat_state::persistence::native::{NativeHistoryRewrite, history_jsonl};
+    tokio::task::LocalSet::new().run_until(async {
+        let snapshot = |dir: &std::path::Path| {
+            let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(dir)
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| entry.path().is_file())
+                .map(|entry| (entry.file_name().to_string_lossy().into_owned(), std::fs::read(entry.path()).unwrap()))
+                .collect();
+            files.sort();
+            files
+        };
+        for compound in [true, false] {
+            let (fixture, history, head, checkpoint) = native_wedge_legacy().await;
+            let chat = fixture.directory.path().join("chat_history.jsonl");
+            let (before_items, write) = if compound {
+                (history.clone(), Some(checkpoint.prepare_rewrite(&history, &native_wedge_compacted()).unwrap()))
+            } else {
+                let stale = vec![ConversationItem::user("an earlier plain write")];
+                std::fs::write(&chat, history_jsonl(&stale).unwrap()).unwrap();
+                (stale, None)
+            };
+            let rewrite = NativeHistoryRewrite::new(&before_items, &native_wedge_compacted(), write).unwrap().with_pre_strip_backup(true);
+            std::fs::create_dir(chat.with_extension("jsonl.pre-strip.tmp")).unwrap();
+            let chat_bytes = std::fs::read(&chat).unwrap();
+            let native = fixture.directory.path().join("native_history");
+            let untouched = snapshot(&native);
+            let adapter = JsonlStorageAdapter::with_explicit_session_dir(fixture.directory.path().to_path_buf());
+            let result = adapter.persist_native_rewrite_and_ack(&fixture.info, rewrite).await;
+            let arm = if compound { "compound" } else { "plain" };
+            assert_eq!(
+                result,
+                Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::BackupNotDurable),
+                "{arm}: a backup failure must say nothing was written"
+            );
+            assert_eq!(std::fs::read(&chat).unwrap(), chat_bytes, "{arm}: the chat file changed");
+            assert_eq!(std::fs::read(native.join("authority.json")).unwrap(), head, "{arm}: the authority changed");
+            assert_eq!(snapshot(&native), untouched, "{arm}: native files changed");
+            assert!(!pre_strip_path(&chat).exists(), "{arm}: a backup appeared");
+        }
+    }).await;
 }

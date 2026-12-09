@@ -5026,6 +5026,7 @@ impl MvpAgent {
             permission_events_rx,
             system_prompt: agent_system_prompt,
             toolset,
+            deferred_history_install: _,
         } = init;
         #[cfg(test)]
         super::test_hooks::pause_at(super::test_hooks::AttachPause::AfterSpawn).await;

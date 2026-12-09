@@ -44,6 +44,16 @@ pub(super) enum NativeCancelQueued {
 /// Derived-state matrix for in-place history rewrites: each kind picks turn-capture
 /// handling and persistence flavor here. Item-count-changing rewrites use
 /// [`ChatStateActor::replace_conversation`], which also reseeds token totals.
+/// How a strip-flavor rewrite reaches disk (kp-wedge item 6).
+pub(super) enum StripAck {
+    /// No settling storage: memory already took the strip and the strip-flavor replace was
+    /// sent; this is its disk ack.
+    Disk(tokio::sync::oneshot::Receiver<std::io::Result<()>>),
+    /// A settling storage: the strip waits as the rewrite intent; memory takes it only when
+    /// `settle_native_rewrite` reports it landed.
+    Settle,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) enum HistoryRewrite {
     /// Dedup / dangling-tool-call repair: may add or remove items ahead of
@@ -113,10 +123,7 @@ impl ChatStateActor {
         &mut self,
         kind: HistoryRewrite,
         mutate: impl FnOnce(&mut Vec<ConversationItem>) -> usize,
-    ) -> (
-        usize,
-        Option<tokio::sync::oneshot::Receiver<std::io::Result<()>>>,
-    ) {
+    ) -> (usize, Option<StripAck>) {
         let snapshots_capture = matches!(
             kind,
             HistoryRewrite::IntegrityRepair
@@ -130,12 +137,28 @@ impl ChatStateActor {
         {
             return (self.queue_native_rewrite(kind, mutate), None);
         }
+        // kp-wedge item 6 (formal's strip addendum, lab 76b4b59, spec/StripRoute.tla): with a
+        // settling storage the strip-flavor writers are rewrite intents too. Memory is not
+        // touched here; the caller settles the intent and memory takes the image, and the pin
+        // clears, only on the ack (`install_rewritten_conversation`). The write is the first
+        // compound over an anchored head, else the guarded plain write (`before`, stalehead).
+        if matches!(
+            kind,
+            HistoryRewrite::ImageStrip
+                | HistoryRewrite::ModelBoundStrip
+                | HistoryRewrite::SwitchProjection
+        ) && self.rewrites_settle()
+        {
+            let changed = self.queue_strip_rewrite(kind, mutate);
+            return (changed, (changed > 0).then_some(StripAck::Settle));
+        }
         if snapshots_capture {
             self.snapshot_turn_slice();
         }
         let changed = mutate(&mut self.state.conversation);
         let mut disk_ack = None;
         if changed > 0 {
+            self.state.native.loaded_pin = None; // kp-wedge item 1: a whole-file write
             self.note_native_history_change();
             match kind {
                 HistoryRewrite::IntegrityRepair | HistoryRewrite::RetainedPrune => {
@@ -144,10 +167,10 @@ impl ChatStateActor {
                 HistoryRewrite::ImageStrip
                 | HistoryRewrite::ModelBoundStrip
                 | HistoryRewrite::SwitchProjection => {
-                    disk_ack = Some(
+                    disk_ack = Some(StripAck::Disk(
                         self.persistence
                             .replace_history_for_strip_and_ack(&self.state.conversation),
-                    );
+                    ));
                 }
             }
         }
@@ -156,12 +179,20 @@ impl ChatStateActor {
         }
         (changed, disk_ack)
     }
-    /// Prefix rewrites are native compounds once memory knows a compound checkpoint or holds a
-    /// pending projection (n15, RECON=split). Otherwise the ordinary replace runs as before.
+    /// Prefix rewrites are native compounds once memory knows a compound checkpoint, an anchored
+    /// non-compound one, or holds a pending projection (n15, RECON=split). Otherwise the ordinary
+    /// replace runs as before.
     pub(super) fn rewrites_settle(&self) -> bool {
         self.native_rewrites_are_compound() || self.persistence.acked_history_rewrites()
     }
 
+    /// kp-wedge (formal's B_anchor step 4): a non-compound checkpoint with a legacy head anchor
+    /// routes its rewrites as compounds too, so they commit as the first compound instead of a
+    /// plain replace that leaves the checkpoint describing the old history (the wedge). Only a
+    /// checkpoint that still describes memory's history can be extended: the settle reads the
+    /// disk authority with `matches_history`, so over an already stale checkpoint (an earlier
+    /// plain replace changed the history) the compound could never commit and compaction would
+    /// fail with `compaction_not_committed`. That case keeps the plain path.
     pub(super) fn native_rewrites_are_compound(&self) -> bool {
         self.state.native.pending_projection.is_some()
             || self
@@ -169,7 +200,55 @@ impl ChatStateActor {
                 .native
                 .checkpoint
                 .as_ref()
-                .is_some_and(|checkpoint| checkpoint.compound_lineage)
+                .is_some_and(|checkpoint| {
+                    checkpoint.compound_lineage
+                        || (checkpoint.rewrite_anchor().is_some()
+                            && checkpoint.matches_history(&self.state.conversation).is_ok())
+                })
+    }
+
+    /// kp-wedge (B_anchor step 1): a checkpoint an ordinary (non-compound) commit publishes
+    /// carries that commit's legacy head digest, the anchor of its first compound.
+    fn anchor_on_legacy_head(
+        candidate: std::sync::Arc<crate::persistence::native::NativeCheckpoint>,
+        transaction: &str,
+    ) -> std::sync::Arc<crate::persistence::native::NativeCheckpoint> {
+        if candidate.compound_lineage {
+            return candidate;
+        }
+        match candidate.legacy_head_digest(transaction) {
+            Ok(anchor) => {
+                let mut anchored = (*candidate).clone();
+                anchored.legacy_anchor = Some(anchor);
+                std::sync::Arc::new(anchored)
+            }
+            Err(_) => candidate,
+        }
+    }
+
+    /// A full replace outside compaction (formal's N1: the system-head swap, goal pruning, model
+    /// switch, rewind, session mode and repair_history) takes the same guarded settle as a
+    /// compaction: a compound (the first one, anchored, on a non-compound checkpoint) or the
+    /// guarded plain replace, and memory installs it only on the ack. Without a settling storage
+    /// it is the ordinary replace.
+    pub(super) fn replace_conversation_guarded(&mut self, items: Vec<ConversationItem>) {
+        if self.rewrites_settle()
+            && let Ok(base_boundary) =
+                crate::persistence::native::history_boundary(&self.state.conversation)
+        {
+            self.state.native.pending_rewrite =
+                Some(crate::persistence::native::NativeRewriteIntent {
+                    kind: "replace",
+                    base_len: self.state.conversation.len(),
+                    base_boundary,
+                    image: items,
+                    compaction: false,
+                    reseed: true,
+                    strip_backup: false,
+                });
+            return;
+        }
+        self.replace_conversation(items, false);
     }
 
     /// Compute a retained prune, stranded-reminder pop or integrity repair without touching
@@ -221,8 +300,113 @@ impl ChatStateActor {
                 base_boundary,
                 image,
                 compaction: false,
+                reseed: false,
+                strip_backup: false,
             });
         0
+    }
+
+    /// kp-wedge item 6: queue a strip-flavor rewrite (or, with `mutate` a no-op that reports
+    /// zero, `RewriteHistoryAcked`'s rewrite of memory's own history) as the waiting intent
+    /// without touching memory. Returns the change count the intent carries.
+    /// `handle_command`'s prelude has settled any earlier intent (the settle takes it whatever the
+    /// outcome), so none is waiting here and a strip never finds the slot taken.
+    pub(super) fn queue_strip_rewrite(
+        &mut self,
+        kind: HistoryRewrite,
+        mutate: impl FnOnce(&mut Vec<ConversationItem>) -> usize,
+    ) -> usize {
+        debug_assert!(self.state.native.pending_rewrite.is_none());
+        let mut image = self.state.conversation.clone();
+        let changed = mutate(&mut image);
+        if changed == 0 {
+            return 0;
+        }
+        let Ok(base_boundary) =
+            crate::persistence::native::history_boundary(&self.state.conversation)
+        else {
+            return 0;
+        };
+        self.state.native.pending_rewrite =
+            Some(crate::persistence::native::NativeRewriteIntent {
+                kind: match kind {
+                    HistoryRewrite::ImageStrip => "image_strip",
+                    HistoryRewrite::ModelBoundStrip => "model_bound_strip",
+                    _ => "switch_projection",
+                },
+                base_len: self.state.conversation.len(),
+                base_boundary,
+                image,
+                compaction: false,
+                reseed: false,
+                strip_backup: true,
+            });
+        changed
+    }
+
+    /// kp-wedge item 6: answer a strip-flavor command. A settled intent replies after the settle
+    /// (in-actor): `Applied` when memory took the image on the ack, else `WriteFailed` with memory
+    /// unchanged. The no-settle path keeps its off-actor disk ack.
+    ///
+    /// The in-actor wait needs no parking (formal SettleWait, lab f19e570): every wait on the
+    /// settle path has its own 5 s deadline (`NativeTimeouts`), so a strip reply waits at most 4 of
+    /// them (20 s: the cancel-ack settle, the authority read, the persist, the landed read) and a
+    /// compaction-acked reply at most 7 (35 s: the reconcile reads and one retry read add 3).
+    /// Commands and reads queued behind it wait for it; each command is bounded, the queue is
+    /// not.
+    pub(super) async fn reply_strip(
+        &mut self,
+        strip: Option<(usize, StripAck)>,
+        reply: tokio::sync::oneshot::Sender<crate::StripOutcome>,
+    ) {
+        match strip {
+            None => {
+                let _ = reply.send(crate::StripOutcome::NoMatch);
+            }
+            Some((stripped, StripAck::Settle)) => {
+                let outcome = if self.settle_native_rewrite().await {
+                    crate::StripOutcome::Applied { stripped }
+                } else {
+                    crate::StripOutcome::WriteFailed { stripped }
+                };
+                let _ = reply.send(outcome);
+            }
+            Some((stripped, StripAck::Disk(ack_rx))) => {
+                // Await the disk ack off-actor: the persistence channel already orders the write,
+                // and blocking here would stall reads behind an fsync.
+                tokio::spawn(async move {
+                    let outcome = match ack_rx.await {
+                        Ok(Ok(())) => crate::StripOutcome::Applied { stripped },
+                        Ok(Err(_)) | Err(_) => crate::StripOutcome::WriteFailed { stripped },
+                    };
+                    let _ = reply.send(outcome);
+                });
+            }
+        }
+    }
+
+    /// kp-wedge item 6: `RewriteHistoryAcked` with a settling storage. The rewrite of memory's
+    /// own history is an intent through the settle like the strips (no strip bypass, no pin
+    /// clear before the ack). Returns whether it landed.
+    pub(super) async fn settle_history_rewrite_acked(&mut self) -> bool {
+        // handle_command's prelude settled any earlier intent.
+        debug_assert!(self.state.native.pending_rewrite.is_none());
+        let Ok(base_boundary) =
+            crate::persistence::native::history_boundary(&self.state.conversation)
+        else {
+            return false;
+        };
+        self.state.native.pending_rewrite =
+            Some(crate::persistence::native::NativeRewriteIntent {
+                kind: "rewrite_history_acked",
+                base_len: self.state.conversation.len(),
+                base_boundary,
+                image: self.state.conversation.clone(),
+                compaction: false,
+                reseed: false,
+                strip_backup: true,
+            });
+        self.settle_native_rewrite().await
     }
 
     /// Commit the waiting rewrite as one native compound (n15, RECON=split): CAS on the
@@ -250,6 +434,18 @@ impl ChatStateActor {
             let before = conversation.clone();
             let mut after = intent.image.clone();
             after.extend_from_slice(&before[intent.base_len..]);
+            // kp-wedge item 1 (c_raw): the chat file memory expects is the raw bytes its load read
+            // (plus the lines appended since) while memory still starts with that load.
+            let Ok(before_file) = self
+                .state
+                .native
+                .loaded_pin
+                .as_ref()
+                .and_then(|pin| pin.before(&before))
+                .map_or_else(|| crate::persistence::native::canonical_before(&before), Ok)
+            else {
+                return false;
+            };
             // The plain path (no pending projection, no compound lineage) is the guarded replace:
             // the storage refuses it under a compound authority and checks `before`.
             let write = if self.native_rewrites_are_compound() {
@@ -309,8 +505,28 @@ impl ChatStateActor {
                     );
                     return false;
                 }
+                // kp-wedge (B_anchor): the first compound CASes on the legacy head memory knows,
+                // not on whichever head the read found (formal's WedgeFix CasOK: Disk = mak).
+                if let Some(anchor) = self
+                    .state
+                    .native
+                    .checkpoint
+                    .as_ref()
+                    .and_then(|checkpoint| checkpoint.rewrite_anchor())
+                    && read
+                        .checkpoint
+                        .as_ref()
+                        .and_then(|checkpoint| checkpoint.rewrite_anchor())
+                        != Some(anchor)
+                {
+                    tracing::info!(
+                        kind = intent.kind,
+                        "native rewrite deferred: the disk's legacy head is not the one memory knows"
+                    );
+                    return false;
+                }
                 match &read.checkpoint {
-                    Some(checkpoint) => match checkpoint.prepare_rewrite(&before, &after) {
+                    Some(checkpoint) => match checkpoint.prepare_rewrite_from(before_file.clone(), &before, &after) {
                         Ok(write) => Some(write),
                         Err(reason) => {
                             tracing::warn!(kind = intent.kind, ?reason, "native rewrite deferred: compound refused");
@@ -322,9 +538,13 @@ impl ChatStateActor {
             } else {
                 None
             };
-            let Ok(rewrite) = NativeHistoryRewrite::new(&before, &after, write.clone()) else {
+            // kp-wedge item 2: the storage decides a plain rewrite under a legacy head from the
+            // disk (formal's `stalehead`); memory sends no flag.
+            let Ok(rewrite) = NativeHistoryRewrite::with_before(before_file, &after, write.clone()) else {
                 return false;
             };
+            // Ruling A: a strip intent has the storage write the durable pre-strip copy first.
+            let rewrite = rewrite.with_pre_strip_backup(intent.strip_backup);
             let acknowledged = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 self.persistence.persist_native_rewrite_and_ack(rewrite.clone()),
@@ -332,7 +552,11 @@ impl ChatStateActor {
             .await;
             let landed = match acknowledged {
                 Ok(Ok(Ok(()))) => Some(true),
-                Ok(Ok(Err(NativeUnavailable::StaleHistory))) => Some(false),
+                // Refused before any write: the CAS on the authority, or a pre-strip copy that
+                // could not be made durable (formal kp-wedge b2: failed directly, no read).
+                Ok(Ok(Err(NativeUnavailable::StaleHistory | NativeUnavailable::BackupNotDurable))) => {
+                    Some(false)
+                }
                 _ => self.native_rewrite_landed(&rewrite).await,
             };
             match landed {
@@ -355,7 +579,7 @@ impl ChatStateActor {
             if let Some(write) = write {
                 self.state.native.checkpoint = Some(write.checkpoint);
             }
-            self.install_rewritten_conversation(after, intent.compaction);
+            self.install_rewritten_conversation(after, intent.compaction, intent.reseed);
             return true;
         }
     }
@@ -379,15 +603,22 @@ impl ChatStateActor {
         })
     }
 
-    /// Memory takes a committed rewrite; a compaction also reseeds token totals.
-    fn install_rewritten_conversation(&mut self, items: Vec<ConversationItem>, compaction: bool) {
+    /// Memory takes a committed rewrite; a compaction or a full replace also reseeds token totals.
+    fn install_rewritten_conversation(
+        &mut self,
+        items: Vec<ConversationItem>,
+        compaction: bool,
+        reseed: bool,
+    ) {
         self.snapshot_turn_slice();
         if compaction && let Some(cap) = &mut self.state.turn_capture {
             cap.compaction_occurred = true;
         }
         let base_estimate = super::state::estimate_conversation_tokens(&items);
-        let estimated_tokens = compaction.then(|| self.reseed_total_tokens(base_estimate));
+        let estimated_tokens = reseed.then(|| self.reseed_total_tokens(base_estimate));
         self.state.conversation = items;
+        // The chat file now holds the canonical image (kp-wedge item 1).
+        self.state.native.loaded_pin = None;
         self.note_native_history_change();
         if let Some(estimated_tokens) = estimated_tokens {
             self.state.estimated_tokens_since_model = 0;
@@ -745,14 +976,15 @@ impl ChatStateActor {
             }
         };
         let expected_digest = digest(&candidate.bytes);
+        let transaction = format!(
+            "{}:{}:{}",
+            lease.request(),
+            lease.ordinal(),
+            candidate.record.generation
+        );
         let write = NativeWrite {
             previous_generation,
-            transaction: format!(
-                "{}:{}:{}",
-                lease.request(),
-                lease.ordinal(),
-                candidate.record.generation
-            ),
+            transaction: transaction.clone(),
             checkpoint: candidate.clone(),
         };
         let limit = native_timeouts.capture_write;
@@ -793,7 +1025,8 @@ impl ChatStateActor {
                     .limit_generations(candidate.available_capture_bytes().unwrap_or(0), copies)?;
                 owner.primary_pending =
                     candidate.pending_primary(&lease, &attempts, &self.state.conversation)?;
-                self.state.native.checkpoint = Some(candidate);
+                self.state.native.checkpoint =
+                    Some(Self::anchor_on_legacy_head(candidate, &transaction));
                 Ok(NativeAppendAck::Applied { generation, digest })
             }
             Ok(Ok(Err(reason))) => {
@@ -862,15 +1095,16 @@ impl ChatStateActor {
             Err(reason) => return Err(reason),
         };
         let expected_digest = digest(&candidate.bytes);
+        let transaction = format!(
+            "primary:{}:{}:{}:{}",
+            lease.request(),
+            lease.ordinal(),
+            pending.attempt(),
+            pending.occurrence()
+        );
         let write = NativeWrite {
             previous_generation: previous.record.generation,
-            transaction: format!(
-                "primary:{}:{}:{}:{}",
-                lease.request(),
-                lease.ordinal(),
-                pending.attempt(),
-                pending.occurrence()
-            ),
+            transaction: transaction.clone(),
             checkpoint: candidate.clone(),
         };
         let limit = self.native_timeouts().primary_write;
@@ -900,7 +1134,8 @@ impl ChatStateActor {
             Ok(Ok(Ok(NativeAppendAck::Applied { generation, digest })))
                 if generation == candidate.record.generation && digest == expected_digest =>
             {
-                self.state.native.checkpoint = Some(candidate);
+                self.state.native.checkpoint =
+                    Some(Self::anchor_on_legacy_head(candidate, &transaction));
                 let owner = self
                     .state
                     .native
@@ -1049,13 +1284,14 @@ impl ChatStateActor {
             })
             .cloned()
             .collect();
+        let transaction = format!(
+            "cancel:{}:{}",
+            resolution.as_str(),
+            candidate.record.generation
+        );
         let write = NativeWrite {
             previous_generation: previous.record.generation,
-            transaction: format!(
-                "cancel:{}:{}",
-                resolution.as_str(),
-                candidate.record.generation
-            ),
+            transaction: transaction.clone(),
             checkpoint: candidate.clone(),
         };
         let receiver = if previous.compound_lineage {
@@ -1070,6 +1306,7 @@ impl ChatStateActor {
             receiver,
             generation: candidate.record.generation,
             digest: digest(&candidate.bytes),
+            legacy_transaction: (!previous.compound_lineage).then_some(transaction),
         });
         self.state.native.checkpoint = Some(candidate);
         NativeCancelQueued::Queued(cancelled)
@@ -1136,6 +1373,16 @@ impl ChatStateActor {
                 Ok(Ok(Ok(NativeAppendAck::Applied { generation, digest })))
                     if generation == ack.generation && digest == ack.digest =>
                 {
+                    // kp-wedge (B_anchor step 1): once the ordinary cancel write is acknowledged,
+                    // memory's checkpoint (still that write's) is anchored on its legacy head.
+                    if let Some(transaction) = &ack.legacy_transaction
+                        && let Some(checkpoint) = self.state.native.checkpoint.clone()
+                        && crate::persistence::native::digest(&checkpoint.bytes) == ack.digest
+                        && checkpoint.legacy_anchor.is_none()
+                    {
+                        self.state.native.checkpoint =
+                            Some(Self::anchor_on_legacy_head(checkpoint, transaction));
+                    }
                     continue;
                 }
                 Ok(Ok(Err(reason))) => reason,
@@ -1198,7 +1445,7 @@ impl ChatStateActor {
             let mut copy = self.state.conversation.clone();
             return crate::compaction_utils::repair_history(&mut copy);
         }
-        let mut items = std::mem::take(&mut self.state.conversation);
+        let mut items = self.state.conversation.clone();
         let report = crate::compaction_utils::repair_history(&mut items);
         if report.changed() {
             tracing::warn!(
@@ -1207,11 +1454,9 @@ impl ChatStateActor {
                 synthetic_results_inserted = report.synthetic_results_inserted,
                 "History repair modified the conversation"
             );
-            // Full replace: persists atomically and re-bases token estimates.
-            self.replace_conversation(items, false);
-        } else {
-            // Nothing changed — put the conversation back untouched.
-            self.state.conversation = items;
+            // Full replace through the guarded settle (formal's N1): memory takes it on the
+            // ack, and it re-bases token estimates.
+            self.replace_conversation_guarded(items);
         }
         report
     }
@@ -1221,7 +1466,7 @@ impl ChatStateActor {
     pub(super) fn strip_conversation_images(
         &mut self,
         urls: &[std::sync::Arc<str>],
-    ) -> Option<(usize, tokio::sync::oneshot::Receiver<std::io::Result<()>>)> {
+    ) -> Option<(usize, StripAck)> {
         let (stripped, disk_ack) =
             self.rewrite_history(HistoryRewrite::ImageStrip, |conversation| {
                 let stripped = xai_grok_sampling_types::strip_images_by_url(conversation, urls);
@@ -1243,7 +1488,7 @@ impl ChatStateActor {
     /// `None` when nothing matched, else dropped count + disk ack.
     pub(super) fn strip_model_bound_history(
         &mut self,
-    ) -> Option<(usize, tokio::sync::oneshot::Receiver<std::io::Result<()>>)> {
+    ) -> Option<(usize, StripAck)> {
         let (stripped, disk_ack) =
             self.rewrite_history(HistoryRewrite::ModelBoundStrip, |conversation| {
                 let stripped = xai_grok_sampling_types::drop_model_bound_items(conversation);
@@ -1282,7 +1527,7 @@ impl ChatStateActor {
         target_model: &str,
         target_pin: Option<&str>,
         route: &xai_grok_sampling_types::conversation::projection::TargetRoute,
-    ) -> Option<(usize, tokio::sync::oneshot::Receiver<std::io::Result<()>>)> {
+    ) -> Option<(usize, StripAck)> {
         let boundary = route.boundary();
         // apex-waj.35 (ruling `map/RULINGS-o1o5.md` §"O3, run 5"): this pass deliberately does
         // NOT persist `route.admission()`. The row's `supports_search_tool` flag belongs to the
@@ -1721,6 +1966,8 @@ impl ChatStateActor {
                     base_boundary,
                     image: items,
                     compaction: true,
+                    reseed: true,
+                    strip_backup: false,
                 });
             return;
         }
@@ -1731,6 +1978,7 @@ impl ChatStateActor {
         // `harness_trace_buffer` / `harness_trace_turns` intentionally untouched:
         // the planner/verifier subagents ran, so their sealed trace turns survive
         // a conversation replace (same intent as the `TruncateToPromptIndex` arm).
+        self.state.native.loaded_pin = None; // kp-wedge item 1: a whole-file write
         self.persistence.replace_history(&items);
         let base_estimate = super::state::estimate_conversation_tokens(&items);
         let estimated_tokens = self.reseed_total_tokens(base_estimate);
@@ -1762,6 +2010,22 @@ impl ChatStateActor {
             crate::conversation_util::replace_or_insert_system_head(&mut conversation, prompt);
         debug_assert!(changed, "head mismatch must produce a change");
         self.replace_conversation(conversation, false);
+        changed
+    }
+
+    /// `replace_system_head` through the guarded settle (formal's N1: the model switch's
+    /// system-prompt swap). Memory takes the new head on the ack.
+    pub(super) fn replace_system_head_guarded(&mut self, prompt: &str) -> bool {
+        if let Some(ConversationItem::System(sys)) = self.state.conversation.first()
+            && crate::conversation_util::canonical_system_prompt_eq(sys.content.as_ref(), prompt)
+        {
+            return false;
+        }
+        let mut conversation = self.state.conversation.clone();
+        let changed =
+            crate::conversation_util::replace_or_insert_system_head(&mut conversation, prompt);
+        debug_assert!(changed, "head mismatch must produce a change");
+        self.replace_conversation_guarded(conversation);
         changed
     }
 

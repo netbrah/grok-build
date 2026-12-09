@@ -691,6 +691,12 @@ pub struct StartupHints {
     pub permission_mode: Option<String>,
     #[serde(skip)]
     pub startup_traceparent: std::cell::RefCell<Option<String>>,
+    /// A subagent wake: the spawn hands its history back in
+    /// [`SessionInitResult::deferred_history_install`](crate::session::SessionInitResult) instead
+    /// of installing it, and the wake installs it once WakeStart is durable (formal SpawnWake v2,
+    /// option 3). Not on the wire.
+    #[serde(skip)]
+    pub defer_history_install: bool,
 }
 
 impl StartupHints {
