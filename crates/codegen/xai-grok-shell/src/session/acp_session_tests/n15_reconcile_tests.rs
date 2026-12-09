@@ -2674,3 +2674,41 @@ fn kp_disc_manual_compact_while_a_parallel_tool_batch_runs_keeps_the_set_answera
         }
     });
 }
+
+/// kp-compact-race: a result that is processed between the compaction's retention read and its
+/// replace must survive. The hook pushes the second parallel result in that window; the replace
+/// takes the whole conversation as its base, so a result that landed there is inside the base
+/// and the compacted image has to carry it, or the next send has an unanswered call.
+#[test]
+fn kp_compact_race_result_between_retention_read_and_replace_survives() {
+    n15_local(async {
+        let fixture = kp_disc_parallel_pending_fixture(1).await;
+        let handle = fixture.session.actor.chat_state_handle.clone();
+        super::compaction::AFTER_RETENTION_READ.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                handle.push_tool_result(ConversationItem::tool_result(
+                    KP_DISC_PAR_CALLS[1],
+                    format!("kp-disc result {}", KP_DISC_PAR_CALLS[1]),
+                ));
+            }));
+        });
+        let mem = kp_disc_compact(&fixture).await;
+        assert_eq!(
+            kp_disc_result_ids(&mem),
+            KP_DISC_PAR_CALLS,
+            "the result that landed after the retention read was dropped: {}",
+            kp_disc_kinds(&mem)
+        );
+        let turn = kp_bud_run(&fixture, 1_000_000, true).await;
+        assert!(
+            !turn.samples().is_empty(),
+            "the next Selected turn did not sample: {:?}",
+            n15_error_field(&turn.outcome, "message")
+        );
+        for body in turn.samples() {
+            let (calls, results) = kp_disc_wire_pairs(body);
+            assert_eq!(calls, KP_DISC_PAR_CALLS, "the wire lost a parallel call");
+            assert_eq!(results, calls, "the wire leaves a parallel call unanswered");
+        }
+    });
+}

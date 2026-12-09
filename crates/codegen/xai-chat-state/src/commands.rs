@@ -67,7 +67,7 @@ pub enum ChatStateCommand {
     /// Conversation items belonging to any live pending Discovery group (and any waiting client
     /// tool call / tool result tail for those exchanges), in conversation order, so compaction
     /// never drops pending groups (kp-disc, formal hybrid).
-    LivePendingDiscoveryItems { reply: oneshot::Sender<Vec<ConversationItem>> },
+    LivePendingDiscoveryItems { reply: oneshot::Sender<LivePendingDiscovery> },
     RegisterNativeHistoryOwner {
         key: xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRegistrationKey,
         lineage: String,
@@ -224,8 +224,15 @@ pub enum ChatStateCommand {
 
     /// Replace history for compaction and reply once the rewrite settled: `true` only when
     /// memory took the compacted history (kp-bud: an acked compaction).
+    ///
+    /// `snapshot_len` is the conversation length of the [`LivePendingDiscovery`] read the image
+    /// was built from. A tool result that landed after that read is inside the replace's base,
+    /// so the actor carries it into the image when the image holds the call it answers
+    /// (kp-compact-race). A conversation shorter than the snapshot was rewritten under the
+    /// compaction: the reply is `false` and memory is unchanged.
     ReplaceConversationForCompactionAcked {
         items: Vec<ConversationItem>,
+        snapshot_len: usize,
         reply: oneshot::Sender<bool>,
     },
 
@@ -814,4 +821,14 @@ mod tests {
         let (tx, _rx) = oneshot::channel();
         let _ = ChatStateCommand::GetEstimatedMessagesTokens { reply: tx };
     }
+}
+
+/// The compaction's retention read: the live pending Discovery items (see
+/// [`ChatStateCommand::LivePendingDiscoveryItems`]) and the conversation length they were read
+/// at. The length goes back with the replace (`ReplaceConversationForCompactionAcked`) so a
+/// result processed in between is not lost.
+#[derive(Debug, Clone, Default)]
+pub struct LivePendingDiscovery {
+    pub items: Vec<ConversationItem>,
+    pub conversation_len: usize,
 }

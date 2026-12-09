@@ -118,8 +118,10 @@ impl ChatStateHandle {
     }
 
     /// Conversation items belonging to live pending Discovery groups (and their waiting client
-    /// tool call / result tail), in conversation order, so compaction preserves them.
-    pub async fn live_pending_discovery_items(&self) -> Vec<ConversationItem> {
+    /// tool call / result tail), in conversation order, so compaction preserves them, with the
+    /// conversation length at the read (pass it to
+    /// [`Self::replace_conversation_for_compaction_acked`]).
+    pub async fn live_pending_discovery_items(&self) -> crate::LivePendingDiscovery {
         self.query("LivePendingDiscoveryItems", |reply| {
             ChatStateCommand::LivePendingDiscoveryItems { reply }
         })
@@ -501,15 +503,22 @@ impl ChatStateHandle {
 
     /// Replace conversation history for compaction and wait for the outcome: `true` only when
     /// memory took `items` (on the native and the guarded-replace paths, after the storage ack).
-    /// A gone actor is `false`.
+    /// A gone actor is `false`. `snapshot_len` is the length the image was built at (the
+    /// retention read's `conversation_len`, or the length of the history it was cloned from); a
+    /// tool result processed after it and answering a call in `items` is kept after the image.
     pub async fn replace_conversation_for_compaction_acked(
         &self,
         items: Vec<ConversationItem>,
+        snapshot_len: usize,
     ) -> bool {
         let (reply, response) = oneshot::channel();
         if self
             .cmd_tx
-            .send(ChatStateCommand::ReplaceConversationForCompactionAcked { items, reply })
+            .send(ChatStateCommand::ReplaceConversationForCompactionAcked {
+                items,
+                snapshot_len,
+                reply,
+            })
             .is_err()
         {
             return false;
