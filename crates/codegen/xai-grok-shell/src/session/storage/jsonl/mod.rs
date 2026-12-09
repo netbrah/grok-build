@@ -2452,7 +2452,7 @@ impl StorageAdapter for JsonlStorageAdapter {
                 }
                 let before = read_before()?;
                 if rewrite.pre_strip_backup {
-                    durable_pre_strip_backup(&chat, &before).map_err(native_io_error)?;
+                    durable_pre_strip_backup(&chat, &before).map_err(pre_strip_backup_error)?;
                 }
                 super::write_bytes_atomic(&chat, &rewrite.image_bytes).map_err(native_io_error)?;
                 let cwd_switch_bookkeeping_generation = image
@@ -2517,7 +2517,7 @@ impl StorageAdapter for JsonlStorageAdapter {
             if rewrite.pre_strip_backup {
                 // Ruling A: before any native file, the durable pre-strip copy of the verified
                 // pre-strip bytes; a copy that cannot be made durable refuses the rewrite.
-                durable_pre_strip_backup(&chat, &before).map_err(native_io_error)?;
+                durable_pre_strip_backup(&chat, &before).map_err(pre_strip_backup_error)?;
             }
             adapter
                 .native_phase("before_history_file_sync")
@@ -4146,6 +4146,21 @@ fn native_content_addressed(destination: &Path, bytes: &[u8]) -> bool {
         .file_stem()
         .and_then(|stem| stem.to_str())
         .is_some_and(|stem| stem == xai_chat_state::persistence::native::digest(bytes))
+}
+
+/// A pre-strip copy that cannot be made durable refuses the strip before any write to the chat
+/// file, the authority or the native files, so the outcome is known: `BackupNotDurable`, which
+/// the actor replies as WriteFailed without a reconcile read (formal kp-wedge b2).
+fn pre_strip_backup_error(
+    error: io::Error,
+) -> xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable {
+    tracing::warn!(
+        source = "storage",
+        kind = "pre_strip_backup",
+        io_kind = ?error.kind(),
+        "pre-strip copy not durable; the strip is refused before any write"
+    );
+    xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::BackupNotDurable
 }
 
 fn native_io_error(
