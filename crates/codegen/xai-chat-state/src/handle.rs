@@ -117,6 +117,16 @@ impl ChatStateHandle {
         .await
     }
 
+    /// Conversation items belonging to live pending Discovery groups (and their waiting client
+    /// tool call / result tail), in conversation order, so compaction preserves them.
+    pub async fn live_pending_discovery_items(&self) -> Vec<ConversationItem> {
+        self.query("LivePendingDiscoveryItems", |reply| {
+            ChatStateCommand::LivePendingDiscoveryItems { reply }
+        })
+        .await
+        .unwrap_or_default()
+    }
+
     pub async fn register_native_history_owner(
         &self,
         lineage: String,

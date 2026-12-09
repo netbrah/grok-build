@@ -3110,6 +3110,11 @@ impl SessionActor {
             if self.tool_context.task_output_token_budget.is_none() && !turn_parked.is_parked() {
                 self.refresh_token_if_expired().await;
             }
+            // kp-bud D1 (formal, HANDOFF-formal-kpbud-joint.md@7528f15): reconcile a landed
+            // projection that is still pending before the pre-sampling compaction and the top
+            // budget gate, so they see the history registration would adopt and the turn is not
+            // refused later by the refuse-only gate when one compaction would fit.
+            self.reconcile_pending_projection_before_compaction().await;
             let mut compaction_ran = false;
             if self.tool_context.task_output_token_budget.is_none()
                 && !turn_parked.is_parked()
