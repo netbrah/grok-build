@@ -1031,7 +1031,7 @@ fn n15_c37_trace_rewrite_prune_on_push_is_deferred_and_keeps_the_prompt() {
             ConversationItem::assistant_tool_calls(vec![xai_grok_sampling_types::ToolCall {
                 namespace: None,
                 id: "n15_old_call".into(),
-                name: "read_file".into(),
+                name: "alpha__lookup".into(),
                 arguments: "{}".into(),
             }]),
             ConversationItem::tool_result("n15_old_call", "n15 old tool output"),
@@ -2412,7 +2412,7 @@ async fn kp_disc_parallel_pending_fixture(delivered: usize) -> NativeProjectionD
             .map(|id| xai_grok_sampling_types::ToolCall {
                 namespace: None,
                 id: (*id).into(),
-                name: "read_file".into(),
+                name: "alpha__lookup".into(),
                 arguments: "{}".into(),
             })
             .collect(),
@@ -2424,7 +2424,7 @@ async fn kp_disc_parallel_pending_fixture(delivered: usize) -> NativeProjectionD
     };
     let mut raws = vec![discovery_raw];
     raws.extend(KP_DISC_PAR_CALLS.iter().map(|id| {
-        json!({"type": "tool_use", "id": id, "name": "read_file", "input": {}})
+        json!({"type": "tool_use", "id": id, "name": "alpha__lookup", "input": {}})
     }));
     let lineage = h
         .read_native_history()
@@ -2575,9 +2575,9 @@ fn kp_disc_compaction_keeps_every_result_of_a_parallel_pending_call_set() {
             "compaction dropped a delivered result of the retained parallel call set: {}",
             kp_disc_kinds(&mem)
         );
-        // The Selected send guard refuses a server search that is not in flight, so the wire is
-        // taken from an Inactive send of the same compacted history.
-        let turn = kp_bud_run(&fixture, 1_000_000, false).await;
+        // The Selected send: the local tool search guard passes it because the fixture's calls
+        // are registered tools (`alpha__lookup`) and the server search is live pending.
+        let turn = kp_bud_run(&fixture, 1_000_000, true).await;
         assert!(!turn.samples().is_empty(), "the next turn did not sample: {:?}", n15_error_field(&turn.outcome, "message"));
         for body in turn.samples() {
             let (calls, results) = kp_disc_wire_pairs(body);
@@ -2612,5 +2612,65 @@ fn kp_disc_compaction_keeps_the_delivered_sibling_of_a_waiting_call() {
             "compaction dropped the delivered sibling result: {}",
             kp_disc_kinds(&mem)
         );
+    });
+}
+
+/// kp-disc follow-up (d): the ext `compact` command spawns `run_compact` while a turn task may
+/// still be running its tool batch (`SessionCommand::CompactSession` has no turn-active check),
+/// so a compaction can land between the first and the last result of a parallel call set. The
+/// manual path keeps the pending group and the delivered result, the late result then appends
+/// after the compacted history, and the next Selected send pairs every call with a result.
+#[test]
+fn kp_disc_manual_compact_while_a_parallel_tool_batch_runs_keeps_the_set_answerable() {
+    n15_local(async {
+        let fixture = kp_disc_parallel_pending_fixture(1).await;
+        fixture.server.enqueue_response("/v1/messages", kp_bud_summary());
+        let actor = &fixture.session.actor;
+        actor
+            .session_turn_active
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let compacted = super::switch_projection::HISTORY_S3_TEST_DOMAIN
+            .scope(
+                n15_domain(&fixture),
+                super::switch_projection::HISTORY_S3_TEST_REQUIREMENT.scope(
+                    xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected,
+                    actor.run_compact(),
+                ),
+            )
+            .await;
+        assert!(compacted.is_ok(), "the manual compaction failed: {compacted:?}");
+        let mem = n15_memory(&fixture).await;
+        let kinds = kp_disc_kinds(&mem);
+        assert!(
+            kinds.starts_with("sys,user") && kinds.ends_with(",user,disc,asst,other"),
+            "the manual compaction must keep the pending group and the delivered result, last: {kinds}"
+        );
+        assert_eq!(kp_disc_result_ids(&mem), &KP_DISC_PAR_CALLS[..1]);
+        assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&mem), "memory and chat file disagree");
+
+        let h = &fixture.session.actor.chat_state_handle;
+        h.push_tool_result(ConversationItem::tool_result(
+            KP_DISC_PAR_CALLS[1],
+            format!("kp-disc result {}", KP_DISC_PAR_CALLS[1]),
+        ));
+        fixture.fifo_flush().await;
+        let mem = n15_memory(&fixture).await;
+        assert_eq!(kp_disc_result_ids(&mem), KP_DISC_PAR_CALLS, "the late result did not append");
+        assert!(
+            kp_disc_kinds(&mem).ends_with(",user,disc,asst,other,other"),
+            "the late result must follow the retained group: {}",
+            kp_disc_kinds(&mem)
+        );
+        let turn = kp_bud_run(&fixture, 1_000_000, true).await;
+        assert!(
+            !turn.samples().is_empty(),
+            "the next Selected turn did not sample: {:?}",
+            n15_error_field(&turn.outcome, "message")
+        );
+        for body in turn.samples() {
+            let (calls, results) = kp_disc_wire_pairs(body);
+            assert_eq!(calls, KP_DISC_PAR_CALLS, "the wire lost a parallel call");
+            assert_eq!(results, calls, "the wire leaves a parallel call unanswered");
+        }
     });
 }
