@@ -3119,6 +3119,57 @@ async fn native_wedge_lossy_load_after_a_crash_reuses_the_quarantine_and_rewrite
     }).await;
 }
 
+/// formal (lab f19e570, LoadNormalizeQ RewritesLand 24/22/10): an older `.jsonl.corrupt` with other
+/// bytes exists, so the lossy load's copy goes to the digest-suffixed name; the process died while
+/// that copy was being written, leaving a torn copy (and a torn staging file). The restart must not
+/// stay without a pin for good: it replaces the torn copy with the full loaded bytes, pins them,
+/// and its first compound lands. The older quarantine keeps its bytes.
+#[tokio::test(flavor = "current_thread")]
+async fn native_wedge_lossy_load_after_a_torn_quarantine_copy_recovers_and_rewrites() {
+    use xai_chat_state::persistence::native::{NativeHistoryRewrite, digest, history_jsonl};
+    tokio::task::LocalSet::new().run_until(async {
+        let (fixture, _history, _head, _) = native_wedge_legacy().await;
+        let chat = fixture.directory.path().join("chat_history.jsonl");
+        let canonical = std::fs::read(&chat).unwrap();
+        let mut raw = Vec::new();
+        for (index, line) in canonical.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()).enumerate() {
+            raw.extend_from_slice(&[line, b"\n".as_slice()].concat());
+            if index == 0 {
+                raw.extend_from_slice(b"{\"type\":\"discovery\",\"content\":\"torn\n");
+            }
+        }
+        std::fs::write(&chat, &raw).unwrap();
+        let older = b"an older quarantine with other bytes\n".to_vec();
+        std::fs::write(chat.with_extension("jsonl.corrupt"), &older).unwrap();
+        let named = chat.with_extension(format!("jsonl.corrupt.{}", &digest(&raw)[..16]));
+        // The crash: the digest-named copy holds only a prefix of the loaded bytes, and a staging
+        // file beside it is torn too.
+        std::fs::write(&named, &raw[..raw.len() / 2]).unwrap();
+        let mut staging = named.clone().into_os_string();
+        staging.push(".tmp");
+        std::fs::write(&staging, &raw[..raw.len() / 3]).unwrap();
+
+        let restarted = JsonlStorageAdapter::with_explicit_session_dir(fixture.directory.path().to_path_buf());
+        let checkpoint = restarted.read_native_history(&fixture.info).await.unwrap().checkpoint.unwrap();
+        let full = restarted.load_session(&fixture.info).await.unwrap();
+        assert_eq!(std::fs::read(&named).unwrap(), raw, "the torn quarantine copy was not replaced by the loaded bytes");
+        assert_eq!(std::fs::read(chat.with_extension("jsonl.corrupt")).unwrap(), older, "the older quarantine lost its bytes");
+        assert_eq!(std::fs::read(&chat).unwrap(), raw, "the restart changed the chat file");
+        let before = full
+            .chat_pin
+            .expect("a torn quarantine copy left no pin: every later rewrite is refused")
+            .before(&full.chat_history)
+            .unwrap();
+        assert_eq!(before.raw_digest, digest(&raw));
+        let compacted = native_wedge_compacted();
+        let write = checkpoint.prepare_rewrite_from(before.clone(), &full.chat_history, &compacted).unwrap();
+        let rewrite = NativeHistoryRewrite::with_before(before, &compacted, Some(write)).unwrap();
+        assert_eq!(restarted.persist_native_rewrite_and_ack(&fixture.info, rewrite).await, Ok(()));
+        assert_eq!(std::fs::read(&chat).unwrap(), history_jsonl(&compacted).unwrap());
+        assert_eq!(std::fs::read(&named).unwrap(), raw);
+    }).await;
+}
+
 /// The chat file with the first letter of its first text field case-flipped (same length).
 fn edited_for_race(loaded: &[u8]) -> Vec<u8> {
     let mut edited = loaded.to_vec();
