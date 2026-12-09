@@ -41,8 +41,8 @@ use crate::agent::config::{
 use crate::models::DefaultModelEntry;
 use crate::sampling::ApiBackend;
 
-/// Two Claude, five Gemini, three OpenAI and one Grok row.
-const BUNDLED_ROW_COUNT: usize = 11;
+/// Two Claude, five Gemini, four OpenAI and one Grok row.
+const BUNDLED_ROW_COUNT: usize = 12;
 
 /// A synthetic prefetched (live) row: the proxy omitted `context_window`
 /// (the fetch hydration placeholder — seam-eligible for donor inheritance)
@@ -543,13 +543,14 @@ fn grok_bake_is_historical() -> bool {
         "gpt-6-luna",
         "gpt-6.1-sol",
         "gpt-6.1-terra",
+        "gpt-6.2-sol",
         if historical { "grok-4.6" } else { "grok-4.7" },
     ];
     expected.sort_unstable();
     assert_eq!(
         entries.keys().map(String::as_str).collect::<Vec<_>>(),
         expected,
-        "the folded eleven-row catalogue retains the Grok donor contract"
+        "the folded twelve-row catalogue retains the Grok donor contract"
     );
     historical
 }

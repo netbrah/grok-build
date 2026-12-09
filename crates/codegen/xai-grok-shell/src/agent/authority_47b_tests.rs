@@ -144,6 +144,7 @@ fn pre_bake_donor_contract_unchanged_by_bundled_row_tier() {
         "gpt-6-luna",
         "gpt-6.1-sol",
         "gpt-6.1-sol-1m",
+        "gpt-6.2-sol",
         if historical { "grok-4.6" } else { "grok-4.7" },
     ];
     expected.sort_unstable();
