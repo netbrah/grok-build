@@ -152,3 +152,10 @@ PLAIN el (f0d39687), stalehead (the ruled shape), el_tight_stale, anyauth.
 - `spec/LoadNormalizeQ.tla`: LoadNormalize plus `OPT = "c_raw_q"`, the shipped quarantine (`durable_quarantine`, jsonl/mod.rs:3728-3749), with `QPRE` (an older `.jsonl.corrupt` of other bytes) and `QTMP` (the fix: temp copy, fsync, rename). Cfgs: `python3 gen-load-normalize-q-cfgs.py` (315).
 - `spec/SpawnInstall.tla`: SHAPE `gonly_sh` (the storage-side stalehead plain guard on the spawn install).
 - Receipts: `logs/ef8-51g/` (8244 rows, Mac), `logs/load-normalize-qx-ef8/` (2 rows, box).
+
+## #51 at d65fb1fd1 / 4d1b4a6b8 (2026-12-08)
+
+- `spec/SettleWait.tla` (b1): the chat-state actor's in-actor settle waits, one 5 s persistence oneshot per wait. `Bounded` (waits per command), `ReplyAnswered`. List `settle-wait-cfgs.txt`, receipt `logs/settle-wait-d65/`.
+- `spec/SpawnWake.tla` (d, v2): a wake of a completed child whose start flush is not acked, after the guarded spawn install. ABORT keep | restore | restore_g | restore_s | quarantine | defer, plus CRASH and RAW reopen. List `spawn-wake2-cfgs.txt`, receipt `logs/spawn-wake2-d65/`. `spec/SpawnWake1.tla` is v1, kept for its APPEND rows (`spawn-wake1-cfgs.txt`, `logs/spawn-wake-d65/`).
+- runner `run-box-list.sh <Module> <list> <out> [P]`, summarizer `summarize-logs.py`.
+- cargo receipts: `logs/cargo-ef8/`, `logs/cargo-d65/`. Scripts and local-only probes: `cargo-probes/`.
