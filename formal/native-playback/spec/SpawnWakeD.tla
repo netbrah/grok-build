@@ -28,6 +28,9 @@ CONSTANTS ABORT,   \* "keep" (d65) | "restore" (unguarded write of P back) | "re
           CRASH,   \* the process may die after the install and before the wake commits or aborts
           ILATE,   \* the deferred install may be Indeterminate and land after the abort decision
           WFIELDS, \* WakeAbort restores only the wake fields
+          CREJ,    \* the deferred start's registry commit is rejected after the install landed
+                   \*  (handle_request.rs:2162-2171: settle_deferred_start(true) false ->
+                   \*  restore_wake_after_teardown, release dropped)
           RAW      \* a later reopen may load the chat file as is (no prefix rebuild) before any
                    \*  new publication (HL: a resume/reload of the aborted child)
 VARIABLES ch, aimg, sum, mem, reg, runner, pc, wline, wedge, com, used
@@ -56,6 +59,10 @@ DInst == pc = "postflush" /\ ABORT = "defer"
                   \/ /\ PlainOK /\ ch' = "R" /\ UNCHANGED aimg /\ sum' = (IF WFIELDS THEN "R" ELSE "P")
                   \/ /\ UNCHANGED <<ch, aimg>> /\ sum' = "P"
          /\ UNCHANGED <<wline, wedge, used>>
+\* the start commit is rejected after a landed deferred install: teardown restores the wake
+CommitReject == CREJ /\ ABORT = "defer" /\ pc = "running" /\ runner /\ pc' = "aborted" /\ com' = FALSE
+                /\ runner' = FALSE /\ reg' = "completed" /\ sum' = (IF WFIELDS THEN sum ELSE "P")
+                /\ UNCHANGED <<ch, aimg, mem, wline, wedge, used>>
 Admit == pc = "admit" /\ pc' = "flush" /\ wline' = APPEND
          /\ UNCHANGED <<ch, aimg, sum, mem, reg, runner, wedge, com, used>>
 \* the start commits (WakeStart durable); the publication follows it
@@ -98,7 +105,7 @@ Rewake == pc = "reloaded" /\ ~wedge /\ ch # "Q" /\ pc' = "rewoken"
                   ELSE UNCHANGED <<ch, aimg, sum, mem>>)
           /\ UNCHANGED <<reg, runner, wline, wedge, com, used>>
 Done == pc \in {"running", "rewoken"} \/ (pc = "reloaded" /\ (wedge \/ ch = "Q"))
-Next == Inst \/ DInst \/ Admit \/ FlushAck \/ FlushMiss \/ Crash \/ Reload \/ RawReopen \/ Rewake \/ (Done /\ UNCHANGED vars)
+Next == Inst \/ DInst \/ CommitReject \/ Admit \/ FlushAck \/ FlushMiss \/ Crash \/ Reload \/ RawReopen \/ Rewake \/ (Done /\ UNCHANGED vars)
 Spec == Init /\ [][Next]_vars /\ WF_vars(Inst \/ DInst \/ Admit \/ FlushAck \/ FlushMiss \/ Reload \/ Rewake)
 
 \* SpawnInstall's fail-closed properties, carried through the abort and a later resume
