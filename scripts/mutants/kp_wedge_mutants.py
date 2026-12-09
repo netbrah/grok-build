@@ -148,8 +148,10 @@ MUTANTS = [
          pkg="xai-grok-shell", tests=["n15w_spawn_install"]),
     dict(id="M24", rule="(c) the guarded plain replace checks the chat bytes against memory's `before`",
          file=f"{SH}/session/storage/jsonl/mod.rs",
-         old="                read_before()?;\n                super::write_bytes_atomic(&chat, &rewrite.image_bytes)",
-         new="                super::write_bytes_atomic(&chat, &rewrite.image_bytes)",
+         # ruling A (d65fb1fd) binds the plain arm's read to `before` for the pre-strip backup, so
+         # the before check is dropped by reading the chat file without the length/digest compare.
+         old="                let before = read_before()?;\n",
+         new="                let before = std::fs::read(&chat).map_err(native_io_error)?;\n",
          pkg="xai-grok-shell", tests=["native_wedge_guarded_plain", "native_wedge_plain_rewrite_after_a_foreign_write_is_refused"]),
     dict(id="M25", rule="(d) the on-disk session repair refuses under native authority",
          file=f"{SH}/session/storage/jsonl/mod.rs",
@@ -292,8 +294,11 @@ MUTANTS = [
          pkg="xai-grok-shell", tests=["native_wedge_compound_rewrite_after_a_foreign_write_is_refused"]),
     dict(id="M50", rule="item 4: the compound rewrite checks `before` before it writes any native file",
          file=f"{SH}/session/storage/jsonl/mod.rs",
-         old="            let before = read_before()?;\n",
-         new="            let before = std::fs::read(&chat).map_err(|_| NativeUnavailable::StaleHistory)?;\n",
+         # Compound arm only: the plain arm gained its own `let before = read_before()?;` (ruling A,
+         # d65fb1fd) at 16 spaces, which contains the 12-space form; anchoring on the newline keeps
+         # the match to the 12-space compound line.
+         old="\n            let before = read_before()?;\n",
+         new="\n            let before = std::fs::read(&chat).map_err(|_| NativeUnavailable::StaleHistory)?;\n",
          pkg="xai-grok-shell", tests=["native_wedge_compound_rewrite_after_a_foreign_write_is_refused"],
          equivalent=True, why="the boundary check and the re-derived commit (it binds raw_digest of the same bytes, jsonl/mod.rs:2422-2440) refuse a foreign change before any native file is written"),
     dict(id="M49", rule="item 4: a restart reuses the quarantine copy of the same bytes",
