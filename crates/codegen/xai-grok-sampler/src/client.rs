@@ -5735,6 +5735,7 @@ mod tests {
                 authorship: &authorship,
             },
             &NativeProjectionInputs {
+                messages_replay_declarations: &xai_grok_sampling_types::conversation::native_search_history::NativeMessagesReplayDeclarations::default(),
                 target_model_id: &model,
                 target: &route,
                 tools: &request.tools,

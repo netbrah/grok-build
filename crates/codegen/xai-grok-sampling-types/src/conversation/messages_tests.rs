@@ -8773,6 +8773,7 @@ impl K2MessagesFixture {
                 authorship: &authorship,
             },
             &NativeProjectionInputs {
+                messages_replay_declarations: &crate::conversation::native_search_history::NativeMessagesReplayDeclarations::for_request(&self.request, &target),
                 target_model_id: "k2-native",
                 target: &target,
                 tools: &self.request.tools,

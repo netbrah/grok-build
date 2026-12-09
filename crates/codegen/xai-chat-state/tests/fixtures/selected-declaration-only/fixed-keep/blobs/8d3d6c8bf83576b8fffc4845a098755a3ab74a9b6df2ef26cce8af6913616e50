@@ -1,0 +1,1 @@
+{"version":1,"namespace_kind":"mcp","qualified_namespace":"fleet","child_name":"storage_volume_list","schema":{"kind":"eligible_schema","byte_len":62,"digest":"32062bdb9024160d3b9816f12ba2f337808ee107449f8bf08d55b0026944f51e"},"binding":{"kind":"producing_binding","byte_len":150,"digest":"b8ce1fcc843bda8d71d15bf2f27389ec74a4430c80d4c99a247eaccf89c6b657"}}
