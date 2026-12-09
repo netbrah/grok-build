@@ -1793,6 +1793,182 @@ fn kp_bud_turn_start_reconcile_lets_one_compaction_fix_a_grown_history() {
     });
 }
 
+// ---- kp-wedge: B_anchor on the real storage (formal, HANDOFF-formal-kpbud-joint.md@7528f15) ----
+
+/// The refused fixture after its pending projection was cleared without landing (c30): the disk
+/// holds the legacy head of the ordinary commit, memory a non-compound checkpoint.
+async fn n15w_legacy_fixture() -> (NativeProjectionDiskFixture, Vec<u8>) {
+    let (fixture, _) = n15_refused_fixture().await;
+    n15_append(&fixture, vec![ConversationItem::user(N15_PROMPT)]).await;
+    assert_eq!(n15_register(&fixture, "n15w-clear").await, Ok(()), "setup: the pending record cleared");
+    assert!(!n15_pending(&fixture).await, "setup: nothing pending");
+    let authority = std::fs::read(n15_native_history_dir(fixture.directory.path()).join("authority.json")).unwrap();
+    let header: serde_json::Value = serde_json::from_slice(&authority).unwrap();
+    assert!(header.get("record_kind").is_none(), "setup: a legacy head, got {header}");
+    (fixture, authority)
+}
+
+/// The wedge on the real storage: a compaction on a non-compound checkpoint commits as the first
+/// compound, a Rewrite anchored on the legacy head's digest; memory, the chat file and the disk
+/// checkpoint agree, so the next Selected registration (which reads the checkpoint back from
+/// disk as a reopen does) is not refused.
+#[test]
+fn n15w_legacy_head_compaction_commits_an_anchored_rewrite_and_registers() {
+    n15_local(async {
+        let (fixture, legacy) = n15w_legacy_fixture().await;
+        let compacted = vec![
+            ConversationItem::user("n15w compacted summary"),
+            ConversationItem::user(N15_PROMPT),
+        ];
+        n15_compact(&fixture, compacted.clone()).await;
+        assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&compacted), "setup: the compaction committed");
+        assert_eq!(n15_jsonl(&n15_memory(&fixture).await), n15_jsonl(&compacted), "setup: memory took it");
+        let authority = std::fs::read(n15_native_history_dir(fixture.directory.path()).join("authority.json")).unwrap();
+        let commit: serde_json::Value = serde_json::from_slice(&authority).unwrap();
+        assert_eq!(commit["record_kind"], "native_compound_commit", "the compaction did not commit a compound: {commit}");
+        assert_eq!(commit["operation"], "rewrite", "the first compound is not a Rewrite: {commit}");
+        assert_eq!(
+            commit["previous_authority_digest"],
+            xai_chat_state::persistence::native::digest(&legacy),
+            "the first compound is not anchored on the legacy head"
+        );
+        assert_eq!(n15_register(&fixture, "n15w-after-compaction").await, Ok(()), "registration refused");
+        n15_assert_no_defect();
+    });
+}
+
+/// kp-wedge item 2 (formal, HANDOFF-formal-kpwedge-normalize.md, `SI_gonly_head_ok_env__NoWedge`):
+/// a bootstrap timeout leaves memory without a checkpoint, so it routes the rewrite plain while
+/// the disk holds a legacy head that describes the history being replaced. The storage's plain
+/// guard refused only a compound authority, so R was written beside a head describing L and native
+/// was unavailable at the next open. A plain rewrite that memory routed without a checkpoint
+/// refuses under any authority.json.
+#[test]
+fn n15w_bootstrap_timeout_plain_replace_refuses_a_legacy_head() {
+    n15_local(async {
+        let (fixture, legacy) = n15w_legacy_fixture().await;
+        let on_disk = n15_memory(&fixture).await;
+        let compacted = vec![ConversationItem::user("n15w timeout compacted")];
+        let chat_before = n15_chat_bytes(&fixture);
+        let result = n15_plain_rewrite(&fixture, &on_disk, &compacted).await;
+        assert!(result.is_err(), "a plain rewrite memory routed without a checkpoint was written beside a legacy head: {result:?}");
+        assert_eq!(n15_chat_bytes(&fixture), chat_before, "the chat file was rewritten beside the legacy head");
+        let authority = std::fs::read(n15_native_history_dir(fixture.directory.path()).join("authority.json")).unwrap();
+        assert_eq!(authority, legacy, "the authority changed");
+    });
+}
+
+/// kp-wedge (a): a partial retire that leaves only materialized.json behind is not a session with
+/// no native authority; the plain replace refuses it (the marker is in the existence set).
+#[test]
+fn n15w_marker_only_partial_retire_refuses_the_plain_replace() {
+    n15_local(async {
+        let (fixture, on_disk, compacted) = n15_h1_landed_compound().await;
+        let native = n15_native_history_dir(fixture.directory.path());
+        if !native.join("materialized.json").exists() {
+            std::fs::write(native.join("materialized.json"), b"{\"format_version\":1}").unwrap();
+        }
+        for name in ["authority.json", "authority.required", "current.json", "backup.json"] {
+            let _ = std::fs::remove_file(native.join(name));
+        }
+        assert!(native.join("materialized.json").exists(), "setup: only the marker is left");
+        let result = n15_plain_rewrite(&fixture, &on_disk, &compacted).await;
+        assert!(result.is_err(), "a lone materialized.json was trusted as plain: {result:?}");
+        assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&on_disk), "the chat file was rewritten");
+    });
+}
+
+/// kp-wedge (b): after a non-compound checkpoint's caller rewrote the history, the disk holds the
+/// first compound anchored on the legacy head, memory and the chat file agree, and the next
+/// Selected registration (which reads the checkpoint back from disk) is not refused.
+async fn n15w_assert_anchored_after(fixture: &NativeProjectionDiskFixture, legacy: &[u8], what: &str) {
+    fixture.fifo_flush().await;
+    let authority = std::fs::read(n15_native_history_dir(fixture.directory.path()).join("authority.json")).unwrap();
+    let commit: serde_json::Value = serde_json::from_slice(&authority).unwrap();
+    assert_eq!(commit["record_kind"], "native_compound_commit", "{what} did not commit a compound: {commit}");
+    assert_eq!(
+        commit["previous_authority_digest"],
+        xai_chat_state::persistence::native::digest(legacy),
+        "{what} is not anchored on the legacy head"
+    );
+    assert_eq!(n15_chat_bytes(fixture), n15_jsonl(&n15_memory(fixture).await), "{what}: memory and the chat file differ");
+    assert_eq!(n15_register(fixture, "n15w-after-caller").await, Ok(()), "registration refused after {what}");
+    n15_assert_no_defect();
+}
+
+/// N1 (b): the system prompt publish of the /memory toggle (`memory_control.rs`) swaps the
+/// system head. On a non-compound checkpoint it goes through the guarded settle.
+#[test]
+fn n15w_memory_toggle_prompt_publish_commits_an_anchored_rewrite_and_registers() {
+    n15_local(async {
+        let (fixture, legacy) = n15w_legacy_fixture().await;
+        let before = n15_memory(&fixture).await;
+        fixture.session.actor.publish_agent_prompt().await;
+        assert_ne!(
+            n15_jsonl(&n15_memory(&fixture).await),
+            n15_jsonl(&before),
+            "setup: the publish did not change the history"
+        );
+        n15w_assert_anchored_after(&fixture, &legacy, "the system prompt publish").await;
+    });
+}
+
+/// N1 (b): `ensure_prefix_ready` runs on every prompt that follows a deferred prefix, and inserts
+/// the user message prefix with a full replace. On a non-compound checkpoint it goes through the
+/// guarded settle.
+#[test]
+fn n15w_ensure_prefix_ready_commits_an_anchored_rewrite_and_registers() {
+    n15_local(async {
+        let (fixture, legacy) = n15w_legacy_fixture().await;
+        let before = n15_memory(&fixture).await;
+        fixture
+            .session
+            .actor
+            .deferred_prefix
+            .arm(tokio::spawn(async { "n15w user message prefix".to_string() }), false);
+        fixture.session.actor.ensure_prefix_ready().await;
+        assert_ne!(
+            n15_jsonl(&n15_memory(&fixture).await),
+            n15_jsonl(&before),
+            "setup: the prefix did not change the history"
+        );
+        n15w_assert_anchored_after(&fixture, &legacy, "ensure_prefix_ready").await;
+    });
+}
+
+/// kp-wedge (c), formal's ruling (SpawnInstall.tla, lab@d72dc75): the spawn path's history
+/// install is `replace_conversation_guarded(R)` only. Under a landed compound authority the
+/// guarded plain replace refuses, so R is not installed and memory and the chat file stay as
+/// they were: memory == disk (MemChatAgree). The old shape installed R in memory only and broke
+/// it.
+#[test]
+fn n15w_spawn_install_keeps_memory_equal_to_disk_under_a_compound_authority() {
+    n15_local(async {
+        let (fixture, on_disk, _compacted) = n15_h1_landed_compound().await;
+        let memory_before = n15_memory(&fixture).await;
+        let mut reconciled = on_disk.clone();
+        reconciled.push(ConversationItem::user("n15w spawn reconciled prefix"));
+        crate::session::acp_session::spawn::install_spawned_conversation(
+            &fixture.session.actor.chat_state_handle,
+            reconciled.clone(),
+        );
+        let _ = n15_memory(&fixture).await;
+        fixture.fifo_flush().await;
+        let _ = n15_memory(&fixture).await;
+        assert_eq!(
+            n15_chat_bytes(&fixture),
+            n15_jsonl(&on_disk),
+            "the spawn install rewrote the chat file under a landed compound authority"
+        );
+        assert_eq!(
+            n15_jsonl(&n15_memory(&fixture).await),
+            n15_chat_bytes(&fixture),
+            "memory and the chat file differ after the spawn install (memory before: {} items)",
+            memory_before.len()
+        );
+    });
+}
+
 /// kp-bud N-me1: the provider reported more tokens than the history's own estimate (system and
 /// tool overhead). The registration's reconcile re-derives a larger history. The estimate must
 /// grow by what the history gained, keeping the overhead, or a history over the window by that
@@ -1820,4 +1996,57 @@ fn kp_bud_reconcile_growth_keeps_the_provider_overhead_in_the_estimate() {
 
 fn state_estimate(items: &[ConversationItem]) -> u64 {
     xai_chat_state::estimate_conversation_tokens(items)
+}
+
+// ---- kp-wedge item 2 (formal ruling, lab 677c222; spec/AnchorRoute.tla): the plain guard under a
+// legacy head is decided by the storage, from the disk, not by an actor flag. ----
+
+/// AR_el_el_bf0_st0_nw0_ua1_ro0_cr0__safety (the cancel-ack window): memory holds a candidate
+/// checkpoint that is not stale and not yet anchored (write_native_cancel, mutations.rs:1146-1155;
+/// the repair settles before settle_native_cancel_ack anchors it), so it routes a plain rewrite
+/// while believing it knows the checkpoint. The legacy head still describes the chat file, so
+/// writing R beside it is a new wedge: the storage must refuse it, whatever memory believes.
+#[test]
+fn n15w_plain_rewrite_beside_a_head_that_still_describes_the_chat_is_refused() {
+    n15_local(async {
+        let (fixture, legacy) = n15w_legacy_fixture().await;
+        let on_disk = n15_memory(&fixture).await;
+        let compacted = vec![ConversationItem::user("n15w cancel-window compacted")];
+        let chat_before = n15_chat_bytes(&fixture);
+        // Memory's belief does not reach the storage (no flag); the disk decides.
+        let result = n15_plain_rewrite(&fixture, &on_disk, &compacted).await;
+        assert!(result.is_err(), "a plain rewrite was written beside a head that still describes the chat file: {result:?}");
+        assert_eq!(n15_chat_bytes(&fixture), chat_before, "the chat file was rewritten beside the legacy head");
+        let authority = std::fs::read(n15_native_history_dir(fixture.directory.path()).join("authority.json")).unwrap();
+        assert_eq!(authority, legacy, "the authority changed");
+    });
+}
+
+/// AR_el_el_bf0_st1_nw0_ua0_ro1_cr0__RewriteLandsUnlessIndet (a reopened stale head): an earlier
+/// plain write already moved the chat file away from what the legacy head describes, so a reopen
+/// reads StaleHistory and memory holds no checkpoint. The head no longer describes the chat file,
+/// so a plain rewrite cannot wedge it and must land; refusing it refuses the session for good.
+#[test]
+fn n15w_plain_rewrite_beside_a_stale_legacy_head_lands_after_a_reopen() {
+    n15_local(async {
+        use crate::session::storage::StorageAdapter;
+        let (fixture, legacy) = n15w_legacy_fixture().await;
+        let stale = vec![ConversationItem::user("n15w unguarded plain write")];
+        std::fs::write(n15_chat_file(&fixture), n15_jsonl(&stale)).unwrap();
+        let info = fixture.session.actor.session_info.clone();
+        let reopened = crate::session::storage::JsonlStorageAdapter::with_explicit_session_dir(fixture.directory.path().to_path_buf());
+        assert!(
+            matches!(
+                reopened.read_native_history(&info).await,
+                Err(xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::StaleHistory)
+            ),
+            "setup: the reopen reads a stale head"
+        );
+        let compacted = vec![ConversationItem::user("n15w compacted after the reopen")];
+        let result = n15_plain_rewrite(&fixture, &stale, &compacted).await;
+        assert_eq!(result, Ok(()), "a plain rewrite beside a stale legacy head was refused (refused for good)");
+        assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&compacted), "the chat file is not the rewrite");
+        let authority = std::fs::read(n15_native_history_dir(fixture.directory.path()).join("authority.json")).unwrap();
+        assert_eq!(authority, legacy, "the plain rewrite touched the authority");
+    });
 }

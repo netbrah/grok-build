@@ -2580,29 +2580,28 @@ async fn native_history_rewrite_survives_reload(rewrite: NativeHistoryRewrite) {
         checkpoint.matches_history(&actual),
         Err(NativeUnavailable::StaleHistory)
     );
-    let live = session.actor.chat_state_handle.read_native_history().await;
-    assert!(
-        matches!(live, Err(NativeUnavailable::StaleHistory)),
-        "R13 F1: live native read must reject stale coordinates after {rewrite:?}; error={:?}",
-        live.as_ref().err()
-    );
+    // formal ruling (lab 677c222, AnchorRoute FreshLandsCompound): over a fresh anchored
+    // checkpoint the rewrite is the first compound, the only outcome.
+    let live = session
+        .actor
+        .chat_state_handle
+        .read_native_history()
+        .await
+        .unwrap_or_else(|error| panic!("R13 F1: the {rewrite:?} must land as the first compound; live read error={error:?}"))
+        .checkpoint
+        .unwrap();
+    kpw_assert_first_compound(&format!("R13 F1 {rewrite:?}"), &directory, &checkpoint, &before, &actual, &live);
     assert_eq!(
         serde_json::to_value(session.actor.chat_state_handle.get_conversation().await).unwrap(),
         serde_json::to_value(&rewritten).unwrap(),
-        "R13 F1: native refusal must not change ordinary history"
+        "R13 F1: the compound must not change ordinary history"
     );
-    assert!(matches!(
-        session
-            .actor
-            .chat_state_handle
-            .begin_native_capture(info.id.to_string(), "live-after-rewrite".into(), 2)
-            .await,
-        Err(NativeUnavailable::StaleHistory)
-    ));
-    assert!(matches!(
-        session.actor.chat_state_handle.read_native_history().await,
-        Err(NativeUnavailable::StaleHistory)
-    ));
+    let capture = session
+        .actor
+        .chat_state_handle
+        .begin_native_capture(info.id.to_string(), "live-after-rewrite".into(), 2)
+        .await;
+    assert!(capture.is_ok(), "R13 F1: capture is allowed after the first compound: {:?}", capture.err());
     let (respond_to, ack) = tokio::sync::oneshot::channel();
     session
         .persistence
@@ -2637,10 +2636,11 @@ async fn native_history_rewrite_survives_reload(rewrite: NativeHistoryRewrite) {
         serde_json::to_value(&light.chat_history).unwrap(),
         serde_json::to_value(&rewritten).unwrap()
     );
-    assert!(matches!(
-        reopened.read_native_history(&info).await,
-        Err(NativeUnavailable::StaleHistory)
-    ));
+    assert_eq!(
+        reopened.read_native_history(&info).await.unwrap().checkpoint.unwrap().bytes,
+        live.bytes,
+        "R13 F1: the reopened reader sees the first compound"
+    );
 
     let sampling = session
         .actor
@@ -2661,30 +2661,26 @@ async fn native_history_rewrite_survives_reload(rewrite: NativeHistoryRewrite) {
         event_tx,
         cancel.clone(),
     );
-    assert!(matches!(
-        restored.read_native_history().await,
-        Err(NativeUnavailable::StaleHistory)
-    ));
+    assert_eq!(
+        restored.read_native_history().await.unwrap().checkpoint.unwrap().bytes,
+        live.bytes
+    );
     assert_eq!(
         serde_json::to_value(restored.get_conversation().await).unwrap(),
         serde_json::to_value(&rewritten).unwrap()
     );
-    assert!(matches!(
-        restored
-            .begin_native_capture(info.id.to_string(), "after-rewrite".into(), 1)
-            .await,
-        Err(NativeUnavailable::StaleHistory)
-    ));
+    let capture = restored
+        .begin_native_capture(info.id.to_string(), "after-rewrite".into(), 1)
+        .await;
+    assert!(capture.is_ok(), "R13 F1: a restored actor may capture after the first compound: {:?}", capture.err());
     cancel.cancel();
 
-    assert_eq!(
+    assert_ne!(
         std::fs::read(directory.join("authority.json")).unwrap(),
-        authority
+        authority,
+        "R13 F1: the first compound replaced the legacy head"
     );
-    assert_eq!(
-        std::fs::read(directory.join("current.json")).unwrap(),
-        current
-    );
+    let _ = (&current, NativeUnavailable::StaleHistory);
     assert_eq!(
         std::fs::read(session.directory.path().join("chat_history.jsonl")).unwrap(),
         history_bytes
@@ -2915,11 +2911,18 @@ async fn r14_response_rewrite_invalidates_views(strip: bool) {
         serde_json::to_value(&before[..count]).unwrap()
     );
     let live = session.actor.chat_state_handle.read_native_history().await;
-    assert!(
-        matches!(live, Err(NativeUnavailable::StaleHistory)),
-        "R14 A: unchanged prefix must not validate rewritten response coordinates; strip={strip}, error={:?}",
-        live.as_ref().err()
-    );
+    // formal ruling (lab 677c222) and the strip addendum (lab 76b4b59, StripRoute.tla): the strip
+    // and the rewrite are both rewrite intents through the settle; over a fresh anchored
+    // checkpoint each one is the first compound. Stale is not an accepted outcome for either leg.
+    let leg = if strip { "R14 A strip" } else { "R14 A rewrite" };
+    let compound = {
+        let live = live
+            .unwrap_or_else(|error| panic!("{leg}: must land as the first compound; error={error:?}"))
+            .checkpoint
+            .unwrap();
+        kpw_assert_first_compound(leg, &directory, &checkpoint, &before, &actual, &live);
+        Some(live)
+    };
     let full = adapter.load_session(&info).await.unwrap();
     let light = adapter.load_session_without_updates(&info).await.unwrap();
     assert_eq!(
@@ -2933,13 +2936,20 @@ async fn r14_response_rewrite_invalidates_views(strip: bool) {
     let reopened = crate::session::storage::JsonlStorageAdapter::with_explicit_session_dir(
         session.directory.path().to_path_buf(),
     );
-    assert!(
-        matches!(
-            reopened.read_native_history(&info).await,
-            Err(NativeUnavailable::StaleHistory)
+    match &compound {
+        None => assert!(
+            matches!(
+                reopened.read_native_history(&info).await,
+                Err(NativeUnavailable::StaleHistory)
+            ),
+            "R14 A: the reopened native reader must reject the same stale response view"
         ),
-        "R14 A: the reopened native reader must reject the same stale response view"
-    );
+        Some(live) => assert_eq!(
+            reopened.read_native_history(&info).await.unwrap().checkpoint.unwrap().bytes,
+            live.bytes,
+            "R14 A: the reopened native reader sees the first compound"
+        ),
+    }
     let sampling = session
         .actor
         .chat_state_handle
@@ -2959,23 +2969,37 @@ async fn r14_response_rewrite_invalidates_views(strip: bool) {
         event_tx,
         cancel.clone(),
     );
-    assert!(matches!(
-        restored.read_native_history().await,
-        Err(NativeUnavailable::StaleHistory)
-    ));
+    match &compound {
+        None => assert!(matches!(
+            restored.read_native_history().await,
+            Err(NativeUnavailable::StaleHistory)
+        )),
+        Some(live) => assert_eq!(
+            restored.read_native_history().await.unwrap().checkpoint.unwrap().bytes,
+            live.bytes
+        ),
+    }
     assert_eq!(
         serde_json::to_value(restored.get_conversation().await).unwrap(),
         serde_json::to_value(&expected).unwrap()
     );
     cancel.cancel();
-    assert_eq!(
-        std::fs::read(directory.join("authority.json")).unwrap(),
-        authority
-    );
-    assert_eq!(
-        std::fs::read(directory.join("current.json")).unwrap(),
-        current
-    );
+    if compound.is_none() {
+        assert_eq!(
+            std::fs::read(directory.join("authority.json")).unwrap(),
+            authority
+        );
+        assert_eq!(
+            std::fs::read(directory.join("current.json")).unwrap(),
+            current
+        );
+    } else {
+        assert_ne!(
+            std::fs::read(directory.join("authority.json")).unwrap(),
+            authority,
+            "R14 A: the first compound replaced the legacy head"
+        );
+    }
     for (path, bytes) in blobs {
         assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
@@ -3588,17 +3612,25 @@ async fn native_history_affinity_pin_preserves_views_until_rewrite() {
                 let actual = session.actor.chat_state_handle.get_conversation().await;
                 assert_eq!(serde_json::to_value(&actual).unwrap(), serde_json::to_value(&expected).unwrap());
                 assert_eq!(serde_json::to_value(&actual[..boundary]).unwrap(), serde_json::to_value(&before[..boundary]).unwrap());
-                assert!(matches!(session.actor.chat_state_handle.read_native_history().await, Err(NativeUnavailable::StaleHistory)),
-                    "R15 F1: a later pinned response strip or rewrite must invalidate the live view");
+                // formal ruling (lab 677c222) and the strip addendum (lab 76b4b59): strip and rewrite
+                // both settle; each is the first compound. Stale is not accepted for either leg.
                 let reloaded = crate::session::storage::JsonlStorageAdapter::with_explicit_session_dir(session.directory.path().to_path_buf());
+                {
+                    let leg = if strip { "R15 F1 strip" } else { "R15 F1 rewrite" };
+                    let live = session.actor.chat_state_handle.read_native_history().await
+                        .unwrap_or_else(|error| panic!("{leg}: must land as the first compound; error={error:?}"))
+                        .checkpoint.unwrap();
+                    kpw_assert_first_compound(leg, &directory, &checkpoint, &before, &actual, &live);
+                    assert_eq!(reloaded.read_native_history(&info).await.unwrap().checkpoint.unwrap().bytes, live.bytes,
+                        "{leg}: the reopened reader sees the first compound");
+                }
                 let full = reloaded.load_session(&info).await.unwrap();
                 let light = reloaded.load_session_without_updates(&info).await.unwrap();
                 assert_eq!(serde_json::to_value(&full.chat_history).unwrap(), serde_json::to_value(&expected).unwrap());
                 assert_eq!(serde_json::to_value(&light.chat_history).unwrap(), serde_json::to_value(&expected).unwrap());
-                assert!(matches!(reloaded.read_native_history(&info).await, Err(NativeUnavailable::StaleHistory)),
-                    "R15 F1: a later pinned response strip or rewrite must invalidate the reopened view");
-                assert_eq!(std::fs::read(directory.join("authority.json")).unwrap(), authority);
-                assert_eq!(std::fs::read(directory.join("current.json")).unwrap(), current);
+                assert_ne!(std::fs::read(directory.join("authority.json")).unwrap(), authority,
+                    "R15 F1: the first compound replaced the legacy head");
+                let _ = &current;
                 for (path, bytes) in blobs {
                     assert_eq!(std::fs::read(path).unwrap(), bytes);
                 }
@@ -4752,10 +4784,16 @@ async fn r18_rewrite_primary_cell(rewrite: NativeHistoryRewrite) {
         checkpoint.matches_history(&expected),
         Err(NativeUnavailable::StaleHistory)
     );
-    assert!(matches!(
-        session.actor.chat_state_handle.read_native_history().await,
-        Err(NativeUnavailable::StaleHistory)
-    ));
+    // formal ruling (lab 677c222): the rewrite over a fresh anchored checkpoint is the first compound.
+    let live = session
+        .actor
+        .chat_state_handle
+        .read_native_history()
+        .await
+        .unwrap_or_else(|error| panic!("R18 matrix: the {rewrite:?} must land as the first compound; error={error:?}"))
+        .checkpoint
+        .unwrap();
+    kpw_assert_first_compound(&format!("R18 matrix {rewrite:?}"), &native, &checkpoint, &before, &expected, &live);
     let adapter = crate::session::storage::JsonlStorageAdapter::with_explicit_session_dir(
         session.directory.path().to_path_buf(),
     );
@@ -4774,15 +4812,19 @@ async fn r18_rewrite_primary_cell(rewrite: NativeHistoryRewrite) {
         .unwrap(),
         serde_json::to_value(&expected).unwrap()
     );
-    assert!(matches!(
-        adapter.read_native_history(&info).await,
-        Err(NativeUnavailable::StaleHistory)
-    ));
     assert_eq!(
-        std::fs::read(native.join("authority.json")).unwrap(),
-        authority
+        adapter.read_native_history(&info).await.unwrap().checkpoint.unwrap().bytes,
+        live.bytes
     );
-    assert_eq!(std::fs::read(native.join("current.json")).unwrap(), current);
+    assert_ne!(
+        std::fs::read(native.join("authority.json")).unwrap(),
+        authority,
+        "R18 matrix: the first compound replaced the legacy head"
+    );
+    let (authority, current) = (
+        std::fs::read(native.join("authority.json")).unwrap(),
+        std::fs::read(native.join("current.json")).unwrap(),
+    );
     session.observed.lock().unwrap().clear();
     assert!(
         r18_primary_outcome(&session, "r18-after-rewrite")
@@ -4796,11 +4838,19 @@ async fn r18_rewrite_primary_cell(rewrite: NativeHistoryRewrite) {
         ordinary,
         "R18 matrix: a real rewrite must not alter the next ordinary outcome"
     );
-    assert_eq!(
-        std::fs::read(native.join("authority.json")).unwrap(),
-        authority
+    // After the first compound the session is a compound lineage: the next turn's native
+    // checkpoint commits on top of it (higher generation, still a compound record, memory ==
+    // the live checkpoint).
+    let head: Value = serde_json::from_slice(&std::fs::read(native.join("authority.json")).unwrap()).unwrap();
+    let rewrite_head: Value = serde_json::from_slice(&authority).unwrap();
+    assert_eq!(head["record_kind"], "native_compound_commit");
+    assert!(
+        head["high_water"].as_u64() > rewrite_head["high_water"].as_u64(),
+        "R18 matrix: the next turn did not commit on top of the first compound"
     );
-    assert_eq!(std::fs::read(native.join("current.json")).unwrap(), current);
+    let next = session.actor.chat_state_handle.read_native_history().await.unwrap().checkpoint.unwrap();
+    assert!(next.matches_history(&session.actor.chat_state_handle.get_conversation().await).is_ok());
+    let _ = current;
     assert_eq!(server.messages_request_count(), 2);
 }
 
@@ -8150,13 +8200,26 @@ async fn context_full_native_primary_compaction_fails_closed_without_stale_links
         assert_eq!(ordinary_assistant.content.as_ref(), ordinary_text, "the queued ordinary response was consumed and recorded");
         assert!(ordinary_assistant.tool_calls.is_empty());
         assert_ne!(serde_json::to_value(&after[..before.len().min(after.len())]).unwrap(), serde_json::to_value(&before).unwrap(), "successful compaction rewrites the retained prefix");
-        assert_eq!(u5a_disk_parts(&session).0, native_before.0, "the stale native checkpoint stays immutable historical evidence");
-        assert!(matches!(session.actor.chat_state_handle.read_native_history().await, Err(NativeUnavailable::StaleHistory)));
+        // formal ruling (lab 677c222): under B_anchor the compaction commits. The authority
+        // advanced, the old checkpoint's blobs are still present, and no link is stale.
+        assert_ne!(u5a_disk_parts(&session).0, native_before.0, "the compaction advanced the native record");
+        for part in ["source", "active", "ledger"] {
+            let _ = native_blob(session.directory.path(), &native_before.0[part]);
+        }
+        let live = session.actor.chat_state_handle.read_native_history().await
+            .unwrap_or_else(|error| panic!("the compaction must commit under B_anchor; error={error:?}"))
+            .checkpoint.unwrap();
+        assert!(live.matches_history(&after).is_ok(), "the live checkpoint describes the compacted history");
+        for link in &live.active.view_links {
+            let index = link.view_item.unwrap() as usize;
+            assert_eq!(link.view_digest, after.get(index).map(kpw_item_digest), "a stale link at {index}");
+        }
         let (respond_to, flushed) = tokio::sync::oneshot::channel();
         session.persistence.tx.send(PersistenceMsg::FlushAndAck { respond_to }).unwrap();
         tokio::time::timeout(NATIVE_TIMEOUT, flushed).await.unwrap().unwrap().unwrap();
         let adapter = crate::session::storage::JsonlStorageAdapter::with_explicit_session_dir(session.directory.path().to_path_buf());
-        assert!(matches!(adapter.read_native_history(&session.actor.session_info).await, Err(NativeUnavailable::StaleHistory)));
+        assert_eq!(adapter.read_native_history(&session.actor.session_info).await.unwrap().checkpoint.unwrap().bytes, live.bytes);
+        let _ = NativeUnavailable::StaleHistory;
         let full = adapter.load_session(&session.actor.session_info).await.unwrap();
         let light = adapter.load_session_without_updates(&session.actor.session_info).await.unwrap();
         assert_eq!(serde_json::to_value(&full.chat_history).unwrap(), serde_json::to_value(&light.chat_history).unwrap());
@@ -17948,6 +18011,449 @@ fn kpn9_mode_parity_plain_is_selected_at_every_site() {
 
 include!("accepted_evidence_tests.rs");
 include!("n15_reconcile_tests.rs");
+
+/// kp-wedge (c), formal's ruling (SpawnInstall.tla, lab@d72dc75): the spawn path's history
+/// install is `replace_conversation_guarded(R)` only. Memory holds the loaded history (no
+/// checkpoint yet) and the chat file is the loaded file. `on_disk` (None: the file as the session
+/// wrote it) replaces the chat file before the install, to model a resumed file whose bytes are
+/// not memory's encoding of it. Returns the session, the loaded history, R and the chat bytes
+/// before the install.
+async fn n15w_spawn_install(
+    on_disk: Option<Vec<u8>>,
+) -> (U5aPrimarySession, Vec<ConversationItem>, Vec<ConversationItem>, Vec<u8>) {
+    let server = MockInferenceServer::start().await.unwrap();
+    let session = U5aPrimarySession::new(&server).await;
+    let handle = session.actor.chat_state_handle.clone();
+    let loaded = handle.get_conversation().await;
+    let chat_file = session.directory.path().join("chat_history.jsonl");
+    if let Some(ref bytes) = on_disk {
+        std::fs::write(&chat_file, bytes).unwrap();
+    }
+    if on_disk.is_none() && !chat_file.exists() {
+        // A fresh session has no chat file yet; a resumed one has the loaded history in it.
+        std::fs::write(&chat_file, n15w_bytes(&loaded)).unwrap();
+    }
+    let before = std::fs::read(&chat_file).unwrap_or_default();
+    let mut reconciled = loaded.clone();
+    reconciled.push(ConversationItem::user("spawn reconciled prefix"));
+    super::spawn::install_spawned_conversation(&handle, reconciled.clone());
+    let _ = handle.get_conversation().await;
+    let (respond_to, flushed) = tokio::sync::oneshot::channel();
+    session.chat_proxy.send(PersistenceMsg::FlushAndAck { respond_to }).unwrap();
+    flushed.await.unwrap().unwrap();
+    (session, loaded, reconciled, before)
+}
+
+fn n15w_spawn_local<F: std::future::Future<Output = ()>>(test: F) {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(tokio::task::LocalSet::new().run_until(test));
+}
+
+fn n15w_bytes(items: &[ConversationItem]) -> Vec<u8> {
+    xai_chat_state::persistence::native::history_jsonl(items).unwrap()
+}
+
+/// No native authority, the file is memory's encoding of the loaded history: the guarded plain
+/// replace writes R to the chat file and memory takes it on the ack.
+#[test]
+fn n15w_spawn_install_writes_the_reconciled_history_without_native_authority() {
+    n15w_spawn_local(async {
+        let (session, loaded, reconciled, before) = n15w_spawn_install(None).await;
+        assert_eq!(before, n15w_bytes(&loaded), "setup: the chat file is memory's encoding of the loaded history");
+        let file = std::fs::read(session.directory.path().join("chat_history.jsonl")).unwrap_or_default();
+        let memory = session.actor.chat_state_handle.get_conversation().await;
+        assert_eq!(n15w_bytes(&memory), n15w_bytes(&reconciled), "memory did not take the reconciled history");
+        assert_eq!(file, n15w_bytes(&reconciled), "the chat file is not the reconciled history");
+    });
+}
+
+/// The wake's deferred install (formal SpawnWake v2 option 3): with no native authority it lands
+/// in memory and on disk, and says so (the wake goes on only on `true`).
+#[test]
+fn kpw_deferred_wake_install_lands_in_memory_and_on_disk_and_says_so() {
+    n15w_spawn_local(async {
+        let server = MockInferenceServer::start().await.unwrap();
+        let session = U5aPrimarySession::new(&server).await;
+        let handle = session.actor.chat_state_handle.clone();
+        let loaded = handle.get_conversation().await;
+        let chat_file = session.directory.path().join("chat_history.jsonl");
+        std::fs::write(&chat_file, n15w_bytes(&loaded)).unwrap();
+        let mut reconciled = loaded.clone();
+        reconciled.push(ConversationItem::user("wake deferred prefix"));
+        assert!(super::spawn::install_deferred_spawned_conversation(&handle, reconciled.clone()).await);
+        assert_eq!(n15w_bytes(&handle.get_conversation().await), n15w_bytes(&reconciled), "memory did not take the deferred install");
+        assert_eq!(std::fs::read(&chat_file).unwrap(), n15w_bytes(&reconciled), "the chat file is not the installed history");
+    });
+}
+
+/// Under a landed compound authority the guarded plain replace refuses, so the deferred install
+/// reports `false` (the wake aborts) and memory and disk stay equal and unchanged.
+#[test]
+fn kpw_deferred_wake_install_refused_under_a_compound_authority_reports_false() {
+    n15_local(async {
+        let (fixture, on_disk, _compacted) = n15_h1_landed_compound().await;
+        let mut reconciled = on_disk.clone();
+        reconciled.push(ConversationItem::user("wake deferred prefix"));
+        let installed = crate::session::acp_session::spawn::install_deferred_spawned_conversation(
+            &fixture.session.actor.chat_state_handle,
+            reconciled,
+        )
+        .await;
+        assert!(!installed, "a refused deferred install was reported as landed");
+        assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&on_disk), "the refused install rewrote the chat file");
+        assert_eq!(n15_jsonl(&n15_memory(&fixture).await), n15_chat_bytes(&fixture), "memory and the chat file differ");
+    });
+}
+
+// ---- kp-wedge item 1 (formal, HANDOFF-formal-kpwedge-normalize.md, ruling c_raw): resumed files
+// that load normalizes. Memory holds the normalized history, the chat file holds the raw bytes
+// the load read, so the guarded replace's byte compare of `before` refuses forever. Each file
+// must take the spawn install, a compaction and a guarded replace. ----
+
+#[derive(Clone, Copy, Debug)]
+enum N15xOp {
+    SpawnInstall,
+    Compaction,
+    GuardedReplace,
+    /// An ordinary append (the pin stays, the canonical line follows the raw bytes).
+    Append,
+    /// Rewind to before the first prompt (a truncation: a whole-file write).
+    RewindToFirstPrompt,
+    /// Push the loaded history's last item again (memory is the loaded history once more).
+    RepushLoadedLast,
+}
+
+/// Resume `legacy` as a session would (the real loader, then an actor over the session's
+/// persistence), run `op` with a replacement R, and return (chat file after, memory after, R).
+async fn n15x_resumed(legacy: &[u8], op: N15xOp) -> (Vec<u8>, Vec<ConversationItem>, Vec<ConversationItem>) {
+    let run = n15x_resumed_ops(legacy, |_| {}, &[op]).await;
+    (run.file, run.memory, run.last)
+}
+
+/// What a resumed run left behind.
+struct N15xRun {
+    file: Vec<u8>,
+    memory: Vec<ConversationItem>,
+    /// What the last op asked for (R, or memory plus the appended item).
+    last: Vec<ConversationItem>,
+    loaded: Vec<ConversationItem>,
+    /// `chat_history.jsonl.corrupt` after the load and the ops, if any.
+    quarantine: Option<Vec<u8>>,
+}
+
+/// Resume `legacy` (after `prepare` ran on the session directory) and run `ops` in order, each
+/// on top of what memory then holds. Append pushes one user item; the others replace with
+/// memory plus one tail item.
+async fn n15x_resumed_ops(
+    legacy: &[u8],
+    prepare: impl FnOnce(&std::path::Path),
+    ops: &[N15xOp],
+) -> N15xRun {
+    use crate::session::storage::StorageAdapter;
+    let server = MockInferenceServer::start().await.unwrap();
+    let session = U5aPrimarySession::new(&server).await;
+    let info = session.actor.session_info.clone();
+    let chat_file = session.directory.path().join("chat_history.jsonl");
+    std::fs::write(&chat_file, legacy).unwrap();
+    prepare(session.directory.path());
+    let adapter = crate::session::storage::JsonlStorageAdapter::with_explicit_session_dir(
+        session.directory.path().to_path_buf(),
+    );
+    let full = adapter.load_session(&info).await.unwrap();
+    let loaded = full.chat_history.clone();
+    let sampling = session.actor.chat_state_handle.get_sampling_config().await.unwrap();
+    let (event_tx, _events) = tokio::sync::mpsc::unbounded_channel();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let restored = xai_chat_state::ChatStateActor::spawn(
+        full.chat_history,
+        sampling,
+        Box::new(
+            crate::session::chat_persistence::ChannelChatPersistence::new(
+                session.persistence.tx.clone(),
+            )
+            .with_loaded_history_pin(full.chat_pin),
+        ),
+        event_tx,
+        cancel.clone(),
+    );
+    let mut last = loaded.clone();
+    for (step, op) in ops.iter().enumerate() {
+        #[allow(unused_assignments)]
+        let mut replacement = restored.get_conversation().await;
+        let tail = if step == 0 {
+            "n15x replacement tail".to_owned()
+        } else {
+            format!("n15x replacement tail {step}")
+        };
+        replacement.push(ConversationItem::user(tail.as_str()));
+        match op {
+            N15xOp::SpawnInstall => super::spawn::install_spawned_conversation(&restored, replacement.clone()),
+            N15xOp::Compaction => restored.replace_conversation_for_compaction(replacement.clone()),
+            N15xOp::GuardedReplace => restored.replace_conversation_guarded(replacement.clone()),
+            N15xOp::Append => {
+                restored
+                    .push_user_message_and_ack(ConversationItem::user(tail.as_str()))
+                    .await;
+            }
+            N15xOp::RewindToFirstPrompt => {
+                // The loaded user item is prompt 0 once the actor counts it as a prompt.
+                restored.increment_prompt_index();
+                restored.truncate_to_prompt_index(0).await;
+                replacement = restored.get_conversation().await;
+            }
+            N15xOp::RepushLoadedLast => {
+                restored.push_user_message_and_ack(loaded.last().unwrap().clone()).await;
+                replacement = restored.get_conversation().await;
+            }
+        }
+        last = replacement;
+        let _ = restored.get_conversation().await;
+        let (respond_to, flushed) = tokio::sync::oneshot::channel();
+        session.persistence.tx.send(PersistenceMsg::FlushAndAck { respond_to }).unwrap();
+        flushed.await.unwrap().unwrap();
+    }
+    let memory = restored.get_conversation().await;
+    let file = std::fs::read(&chat_file).unwrap();
+    let quarantine = std::fs::read(chat_file.with_extension("jsonl.corrupt")).ok();
+    cancel.cancel();
+    N15xRun { file, memory, last, loaded, quarantine }
+}
+
+async fn n15x_assert_takes_every_rewrite(label: &str, legacy: &[u8]) {
+    for op in [N15xOp::SpawnInstall, N15xOp::Compaction, N15xOp::GuardedReplace] {
+        let (file, memory, replacement) = n15x_resumed(legacy, op).await;
+        assert_eq!(
+            file,
+            n15w_bytes(&replacement),
+            "{label}: {op:?} did not land on a resumed file that load normalizes (memory {} items)",
+            memory.len()
+        );
+        assert_eq!(
+            n15w_bytes(&memory),
+            file,
+            "{label}: {op:?} left memory and the chat file apart"
+        );
+    }
+}
+
+/// A legacy inline-reasoning file: load reconstructs a sibling Reasoning item.
+#[test]
+fn n15x_resumed_legacy_inline_reasoning_file_takes_every_rewrite() {
+    n15w_spawn_local(async {
+        let legacy = [
+            r#"{"type":"system","content":"You are helpful."}"#,
+            r#"{"type":"user","content":[{"type":"text","text":"cats and dogs"}]}"#,
+            r#"{"type":"assistant","content":"results...","reasoning":{"text":"the results are about cats","encrypted":"enc-blob","id":"rs_legacy"},"model_id":"grok-build"}"#,
+        ]
+        .join("\n")
+            + "\n";
+        n15x_assert_takes_every_rewrite("inline reasoning", legacy.as_bytes()).await;
+    });
+}
+
+/// A file with a line the loader drops (an unparseable discovery row): the loaded history has one
+/// item fewer than the file has lines, and the original is quarantined.
+#[test]
+fn n15x_resumed_file_with_a_dropped_discovery_line_takes_every_rewrite() {
+    n15w_spawn_local(async {
+        let legacy = [
+            r#"{"type":"system","content":"You are helpful."}"#,
+            r#"{"type":"discovery","content":"torn"#,
+            r#"{"type":"user","content":[{"type":"text","text":"cats and dogs"}]}"#,
+        ]
+        .join("\n")
+            + "\n";
+        n15x_assert_takes_every_rewrite("dropped discovery line", legacy.as_bytes()).await;
+    });
+}
+
+/// A file an older serializer wrote: the same items with another key order and spacing. Load is
+/// lossless, memory's encoding differs from the bytes.
+#[test]
+fn n15x_resumed_old_serializer_file_takes_every_rewrite() {
+    n15w_spawn_local(async {
+        let legacy = [
+            r#"{"content": "You are helpful.", "type": "system"}"#,
+            r#"{"content": [{"text": "cats and dogs", "type": "text"}], "type": "user"}"#,
+        ]
+        .join("\n")
+            + "\n";
+        n15x_assert_takes_every_rewrite("old serializer", legacy.as_bytes()).await;
+    });
+}
+
+const N15X_OLD_SERIALIZER: &str = concat!(
+    r#"{"content": "You are helpful.", "type": "system"}"#,
+    "\n",
+    r#"{"content": [{"text": "cats and dogs", "type": "text"}], "type": "user"}"#,
+    "\n"
+);
+
+const N15X_DROPPED_LINE: &str = concat!(
+    r#"{"type":"system","content":"You are helpful."}"#,
+    "\n",
+    r#"{"type":"discovery","content":"torn"#,
+    "\n",
+    r#"{"type":"user","content":[{"type":"text","text":"cats and dogs"}]}"#,
+    "\n"
+);
+
+fn n15x_assert_landed(label: &str, run: &N15xRun) {
+    assert_eq!(run.file, n15w_bytes(&run.last), "{label}: the last op did not land (memory {} items)", run.memory.len());
+    assert_eq!(n15w_bytes(&run.memory), run.file, "{label}: memory and the chat file are apart");
+}
+
+/// c_raw arm "append keeps the pin": the file is the raw bytes plus memory's line for the
+/// appended item, and every rewrite after the append still lands.
+#[test]
+fn n15x_resumed_file_takes_a_rewrite_after_an_append() {
+    n15w_spawn_local(async {
+        for op in [N15xOp::SpawnInstall, N15xOp::Compaction, N15xOp::GuardedReplace] {
+            let run = n15x_resumed_ops(N15X_OLD_SERIALIZER.as_bytes(), |_| {}, &[N15xOp::Append, op]).await;
+            n15x_assert_landed(&format!("append then {op:?}"), &run);
+        }
+    });
+}
+
+/// c_raw arm "a whole-file write clears the pin": after the first rewrite the file is memory's
+/// encoding, so the second rewrite must bind that, not the bytes the load read.
+#[test]
+fn n15x_resumed_file_takes_a_second_rewrite_after_the_first() {
+    n15w_spawn_local(async {
+        for ops in [
+            [N15xOp::GuardedReplace, N15xOp::Compaction],
+            [N15xOp::Compaction, N15xOp::GuardedReplace],
+            [N15xOp::SpawnInstall, N15xOp::GuardedReplace],
+        ] {
+            let run = n15x_resumed_ops(N15X_OLD_SERIALIZER.as_bytes(), |_| {}, &ops).await;
+            n15x_assert_landed(&format!("{ops:?}"), &run);
+        }
+    });
+}
+
+/// c_raw arm "the quarantine is durable first": a lossy load copies exactly the bytes it read to
+/// `.jsonl.corrupt` before any rewrite replaces them.
+#[test]
+fn n15x_lossy_load_quarantines_the_raw_bytes_before_a_rewrite() {
+    n15w_spawn_local(async {
+        let run = n15x_resumed_ops(N15X_DROPPED_LINE.as_bytes(), |_| {}, &[N15xOp::Compaction]).await;
+        n15x_assert_landed("dropped line", &run);
+        assert_eq!(
+            run.quarantine.as_deref(),
+            Some(N15X_DROPPED_LINE.as_bytes()),
+            "the lossy load's bytes are not quarantined"
+        );
+    });
+}
+
+/// c_raw arm "no durable quarantine, no rewrite": when the quarantine copy cannot be written
+/// (both quarantine names are dangling symlinks), the load hands out no pin and every rewrite
+/// is refused; the file keeps the bytes the load read.
+#[test]
+fn n15x_lossy_load_without_a_durable_quarantine_refuses_every_rewrite() {
+    n15w_spawn_local(async {
+        let legacy = N15X_DROPPED_LINE.as_bytes();
+        let digest = xai_chat_state::persistence::native::digest(legacy);
+        for op in [N15xOp::SpawnInstall, N15xOp::Compaction, N15xOp::GuardedReplace] {
+            let run = n15x_resumed_ops(
+                legacy,
+                |dir| {
+                    let missing = dir.join("n15x-missing-target");
+                    std::os::unix::fs::symlink(&missing, dir.join("chat_history.jsonl.corrupt")).unwrap();
+                    std::os::unix::fs::symlink(
+                        &missing,
+                        dir.join(format!("chat_history.jsonl.corrupt.{}", &digest[..16])),
+                    )
+                    .unwrap();
+                },
+                &[op],
+            )
+            .await;
+            assert_eq!(run.file, legacy, "{op:?}: a rewrite replaced a lossy load's bytes without a durable quarantine");
+            assert_eq!(
+                n15w_bytes(&run.memory),
+                n15w_bytes(&run.loaded),
+                "{op:?}: memory took R although the chat file kept the loaded bytes"
+            );
+        }
+    });
+}
+
+/// c_raw arm "a truncation clears the pin": a rewind to before the loaded prompt rewrites the
+/// whole file in memory's encoding; pushing the loaded item back makes memory the loaded history again, so a pin kept
+/// across the rewind would still validate and bind bytes the file no longer holds.
+#[test]
+fn n15x_resumed_file_takes_a_rewrite_after_a_rewind_and_a_repush() {
+    n15w_spawn_local(async {
+        let legacy = N15X_OLD_SERIALIZER.as_bytes();
+        let setup = n15x_resumed_ops(legacy, |_| {}, &[N15xOp::RewindToFirstPrompt, N15xOp::RepushLoadedLast]).await;
+        assert_eq!(n15w_bytes(&setup.memory), n15w_bytes(&setup.loaded), "setup: memory is the loaded history again");
+        assert_eq!(setup.file, n15w_bytes(&setup.loaded), "setup: the rewind rewrote the file in memory's encoding");
+        assert_ne!(setup.file, legacy, "setup: the file no longer holds the loaded bytes");
+        for op in [N15xOp::Compaction, N15xOp::GuardedReplace] {
+            let run = n15x_resumed_ops(
+                legacy,
+                |_| {},
+                &[N15xOp::RewindToFirstPrompt, N15xOp::RepushLoadedLast, op],
+            )
+            .await;
+            n15x_assert_landed(&format!("rewind, repush, {op:?}"), &run);
+        }
+    });
+}
+
+// ---- kp-wedge class B (formal ruling, lab 677c222 HANDOFF-formal-kpwedge-bisect-ruling.md;
+// spec/AnchorRoute.tla FreshLandsCompound): one deterministic outcome per leg. ----
+
+fn kpw_item_digest(item: &ConversationItem) -> String {
+    xai_chat_state::persistence::native::history_boundary(std::slice::from_ref(item)).unwrap().digest
+}
+
+/// A rewrite over a fresh anchored checkpoint landed as the first compound: generation + 1, a
+/// compound authority record, the new checkpoint describes `actual` and the old one does not,
+/// every active link points at an item of `actual` with that item's digest, and every old link
+/// whose item is gone from `actual` (rewritten or stripped; a strip shifts the indices after it,
+/// so items are matched by digest) is now SourceOnly. The invalidated links are derived from the
+/// two histories, not pinned.
+fn kpw_assert_first_compound(
+    label: &str,
+    native_dir: &std::path::Path,
+    old: &xai_chat_state::persistence::native::NativeCheckpoint,
+    before: &[ConversationItem],
+    actual: &[ConversationItem],
+    live: &xai_chat_state::persistence::native::NativeCheckpoint,
+) {
+    assert_eq!(live.record.generation, old.record.generation + 1, "{label}: not the next generation");
+    let head: Value = serde_json::from_slice(&std::fs::read(native_dir.join("authority.json")).unwrap()).unwrap();
+    assert_eq!(head["record_kind"], "native_compound_commit", "{label}: the head is not a compound record");
+    assert!(live.matches_history(actual).is_ok(), "{label}: the new checkpoint does not describe the history");
+    assert!(old.matches_history(actual).is_err(), "{label}: the old checkpoint still describes the history");
+    let kept: std::collections::HashSet<String> = actual.iter().map(kpw_item_digest).collect();
+    for link in &live.active.view_links {
+        let index = link.view_item.unwrap() as usize;
+        assert_eq!(link.view_digest, actual.get(index).map(kpw_item_digest), "{label}: a stale link digest at {index}");
+    }
+    let gone = old
+        .active
+        .view_links
+        .iter()
+        .filter(|link| {
+            let digest = before.get(link.view_item.unwrap() as usize).map(kpw_item_digest);
+            assert_eq!(link.view_digest, digest, "{label}: setup: an old link does not describe `before`");
+            !digest.is_some_and(|digest| kept.contains(&digest))
+        })
+        .count();
+    assert!(gone > 0, "{label}: setup: the rewrite changed no linked item");
+    let source_only = |checkpoint: &xai_chat_state::persistence::native::NativeCheckpoint| {
+        checkpoint.ledger.accounting.iter().filter(|row| row.role == "SourceOnly").count()
+    };
+    assert_eq!(source_only(live), source_only(old) + gone, "{label}: the rewritten response's rows are not SourceOnly");
+    assert_eq!(live.active.view_links.len(), old.active.view_links.len() - gone, "{label}: active links");
+}
+
 include!("selected_large_catalog_tests.rs");
 
 #[path = "selected_self_reference_tests.rs"]

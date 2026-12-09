@@ -507,6 +507,28 @@ impl ChatStateHandle {
         response.await.unwrap_or(false)
     }
 
+    /// Replace conversation history outside compaction through the guarded settle (formal's N1:
+    /// goal pruning, model switch, rewind, session mode).
+    pub fn replace_conversation_guarded(&self, items: Vec<ConversationItem>) {
+        let _ = self
+            .cmd_tx
+            .send(ChatStateCommand::ReplaceConversationGuarded { items });
+    }
+
+    /// [`Self::replace_conversation_guarded`] and wait for the outcome: `true` only when memory
+    /// took `items` (after the storage ack on a settling storage). A gone actor is `false`.
+    pub async fn replace_conversation_guarded_acked(&self, items: Vec<ConversationItem>) -> bool {
+        let (reply, response) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(ChatStateCommand::ReplaceConversationGuardedAcked { items, reply })
+            .is_err()
+        {
+            return false;
+        }
+        response.await.unwrap_or(false)
+    }
+
     fn send_replace(&self, items: Vec<ConversationItem>, is_compaction: bool) {
         let _ = self.cmd_tx.send(ChatStateCommand::ReplaceConversation {
             items,
@@ -598,6 +620,16 @@ impl ChatStateHandle {
         let prompt = prompt.to_owned();
         self.query("ReplaceSystemHead", |reply| {
             ChatStateCommand::ReplaceSystemHead { prompt, reply }
+        })
+        .await
+    }
+
+    /// [`Self::replace_system_head`] through the guarded settle (formal's N1: the model switch's
+    /// system-prompt swap). `Some(changed)`, or `None` if the actor is dead.
+    pub async fn replace_system_head_guarded(&self, prompt: &str) -> Option<bool> {
+        let prompt = prompt.to_owned();
+        self.query("ReplaceSystemHeadGuarded", |reply| {
+            ChatStateCommand::ReplaceSystemHeadGuarded { prompt, reply }
         })
         .await
     }

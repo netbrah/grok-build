@@ -1771,6 +1771,7 @@ pub(crate) async fn run_shell_child(
             subagent_type: Some(request.subagent_type.clone()),
             preserve_inherited_system: verbatim_mirror_fork,
             parent_cwd: Some(ctx.parent_cwd.clone()),
+            defer_history_install: is_wake,
             ..Default::default()
         },
         xai_grok_workspace::permission::ClientType::Generic,
@@ -1947,6 +1948,7 @@ pub(crate) async fn run_shell_child(
         handle: child_handle,
         permission_events_rx: mut permission_rx,
         toolset: child_toolset,
+        deferred_history_install,
         ..
     } = child_init;
     session::bind_installed_toolset(
@@ -2090,6 +2092,46 @@ pub(crate) async fn run_shell_child(
                     (None, WakePersistenceContext::Ordinary) => true,
                     _ => false,
                 };
+                // formal SpawnWake v2, option 3: the wake's spawn history is installed only once
+                // WakeStart is durable and before the gated turn is released; a failed install
+                // aborts like the flush miss below.
+                let persisted = persisted
+                    && match deferred_history_install {
+                        None => true,
+                        Some(conversation) => {
+                            #[cfg(test)]
+                            let fail_install = ctx
+                                .run_shell_child_harness
+                                .as_ref()
+                                .is_some_and(|harness| harness.fail_deferred_history_install);
+                            #[cfg(not(test))]
+                            let fail_install = false;
+                            // formal's LATE: the acked install's reply is lost (the 5 s wait ran
+                            // out) but the rewrite lands; the install ran, the wake still aborts.
+                            #[cfg(test)]
+                            let reply_lost = ctx
+                                .run_shell_child_harness
+                                .as_ref()
+                                .is_some_and(|harness| harness.late_deferred_history_install);
+                            #[cfg(not(test))]
+                            let reply_lost = false;
+                            let installed = !fail_install
+                                && crate::session::acp_session::install_deferred_spawned_conversation(
+                                    &child_handle.chat_state_handle,
+                                    conversation,
+                                )
+                                .await
+                                && !reply_lost;
+                            if !installed {
+                                tracing::warn!(
+                                    subagent_id = %request.id,
+                                    turn_number,
+                                    "wake history install did not land; aborting the wake"
+                                );
+                            }
+                            installed
+                        }
+                    };
                 if !persisted {
                     tracing::warn!(
                         subagent_id = %request.id,

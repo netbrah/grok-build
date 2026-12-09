@@ -321,6 +321,33 @@ mod session_thread_stack_size_tests {
     }
 }
 
+/// The spawn path's history install (an N1 caller, before the native bootstrap). Formal's ruling
+/// (SpawnInstall.tla): `install_spawned_conversation = replace_conversation_guarded(R)` only.
+/// Memory still holds the loaded history (the chat-state actor was spawned with it), and the
+/// chat file is the loaded file, so the guarded rewrite's `before` is what the file holds. No
+/// legacy snapshot runs before it, memory is not installed without persisting, and there is no
+/// plain fallback: the guarded settle persists R (a compound, or the guarded plain replace,
+/// which refuses under a compound authority) and memory installs it only on the ack.
+pub(super) fn install_spawned_conversation(
+    chat_state_handle: &xai_chat_state::ChatStateHandle,
+    conversation: Vec<ConversationItem>,
+) {
+    chat_state_handle.replace_conversation_guarded(conversation);
+}
+
+/// A wake's deferred spawn install (formal SpawnWake v2, option 3, lab f19e570): the same guarded
+/// settle as [`install_spawned_conversation`], run only once WakeStart is durable and before the
+/// gated turn is released. `false` (memory did not take it) aborts the wake like a start-flush
+/// miss, so a wake that never commits leaves no spawn prefix in the chat file.
+pub(crate) async fn install_deferred_spawned_conversation(
+    chat_state_handle: &xai_chat_state::ChatStateHandle,
+    conversation: Vec<ConversationItem>,
+) -> bool {
+    chat_state_handle
+        .replace_conversation_guarded_acked(conversation)
+        .await
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn spawn_session_actor(
     session_info: SessionInfo,
@@ -725,8 +752,8 @@ pub(crate) async fn spawn_session_actor(
         conversation.clone(),
         chat_state_sampling_config,
         actor_pruning_config,
-        Box::new(super::chat_persistence::ChannelChatPersistence::new(
-            persistence.tx.clone(),
+        Box::new(super::chat_persistence::ChannelChatPersistence::from_handle(
+            &persistence,
         )),
         chat_state_event_tx,
         tokio_util::sync::CancellationToken::new(),
@@ -1562,12 +1589,16 @@ pub(crate) async fn spawn_session_actor(
         &conversation,
     );
     drop(prefix_build);
-    {
+    let deferred_history_install = {
         let _persist_step =
             spawn_step!("history_persist", history_items = conversation.len() as i64);
-        persist_chat_history_jsonl_sync(&session_info, &conversation);
-    }
-    chat_state_handle.replace_conversation(conversation);
+        if startup_hints.defer_history_install {
+            Some(conversation)
+        } else {
+            install_spawned_conversation(&chat_state_handle, conversation);
+            None
+        }
+    };
     let feedback_client = feedback_proxy_url.map(|base_url| {
         let mut client =
             crate::agent::feedback_client::FeedbackClient::new(base_url, feedback_user_token)
@@ -2596,6 +2627,7 @@ pub(crate) async fn spawn_session_actor(
             permission_events_rx,
             system_prompt,
             toolset,
+            deferred_history_install,
         },
         session_done_rx,
     ))
@@ -2622,6 +2654,9 @@ pub(crate) struct SessionInitResult {
     pub(crate) system_prompt: String,
     /// The actor's toolset, for the installer to bind with [`bind_installed_toolset`].
     pub(crate) toolset: Arc<xai_grok_tools::registry::types::FinalizedToolset>,
+    /// `Some` only for a wake (`StartupHints::defer_history_install`): the spawn history the
+    /// caller installs with [`install_deferred_spawned_conversation`] once WakeStart is durable.
+    pub(crate) deferred_history_install: Option<Vec<ConversationItem>>,
 }
 /// Bind an installed actor's toolset to its workspace session so local `call_tool` dispatches through
 /// it. The installer calls this once it owns the id, so two installs racing for one id never both

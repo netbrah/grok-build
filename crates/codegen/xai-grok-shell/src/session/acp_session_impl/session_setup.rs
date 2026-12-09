@@ -187,7 +187,7 @@ impl SessionActor {
                 ConversationItem::system_reminder(personas_reminder),
             );
         }
-        self.chat_state_handle.replace_conversation(conversation);
+        self.chat_state_handle.replace_conversation_guarded(conversation);
         tracing::info!(
             session_id = %self.session_info.id.0,
             source,
