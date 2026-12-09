@@ -18020,3 +18020,90 @@ async fn kp_race_result_the_image_already_holds_is_not_duplicated() {
     assert!(h.handle.replace_conversation_for_compaction_acked(image, snapshot_len).await);
     assert_eq!(kp_race_result_ids(&h.handle.get_conversation().await), vec!["c1".to_string()]);
 }
+
+fn kp_race_call(id: &str) -> xai_grok_sampling_types::ToolCall {
+    xai_grok_sampling_types::ToolCall {
+        namespace: None,
+        id: id.into(),
+        name: "alpha__lookup".to_string(),
+        arguments: "{}".into(),
+    }
+}
+
+/// Item kinds in order, with tool results named by the call they answer: `asst`, `res:c1`, ...
+fn kp_race_shape(items: &[ConversationItem]) -> Vec<String> {
+    items
+        .iter()
+        .map(|item| match item {
+            ConversationItem::Assistant(_) => "asst".to_string(),
+            ConversationItem::ToolResult(result) => format!("res:{}", result.tool_call_id),
+            ConversationItem::User(_) => "user".to_string(),
+            _ => "other".to_string(),
+        })
+        .collect()
+}
+
+/// (1) Two late results land inside the window. Both are carried, each right after its call's
+/// group, so a mutant that stops after the first carried result fails, and neither lands after
+/// the trailing summary.
+#[tokio::test]
+async fn kp_race_two_late_results_are_carried_each_after_its_call() {
+    let assistant = ConversationItem::assistant_tool_calls(vec![kp_race_call("c1"), kp_race_call("c2")]);
+    let h = TestHarness::new();
+    h.handle.push_assistant_response(assistant.clone());
+    let snapshot_len = h.handle.get_conversation_len().await;
+    // The compacted image keeps the call in place, and the summary follows it.
+    let image = vec![assistant, ConversationItem::user("kp-race summary")];
+    h.handle.push_tool_result(ConversationItem::tool_result("c1", "late c1"));
+    h.handle.push_tool_result(ConversationItem::tool_result("c2", "late c2"));
+    assert!(h.handle.replace_conversation_for_compaction_acked(image, snapshot_len).await);
+    let conversation = h.handle.get_conversation().await;
+    assert_eq!(
+        kp_race_shape(&conversation),
+        vec!["asst", "res:c1", "res:c2", "user"],
+        "both late results must follow their call, before the summary"
+    );
+}
+
+/// (3) The carried result of one call of a parallel set goes after the delivered sibling's
+/// result, and before the summary that follows the group.
+#[tokio::test]
+async fn kp_race_carried_result_follows_the_delivered_sibling_before_the_summary() {
+    let assistant = ConversationItem::assistant_tool_calls(vec![kp_race_call("c1"), kp_race_call("c2")]);
+    let h = TestHarness::new();
+    h.handle.push_assistant_response(assistant.clone());
+    h.handle.push_tool_result(ConversationItem::tool_result("c1", "delivered c1"));
+    let snapshot_len = h.handle.get_conversation_len().await;
+    let image = vec![
+        assistant,
+        ConversationItem::tool_result("c1", "delivered c1"),
+        ConversationItem::user("kp-race summary"),
+    ];
+    h.handle.push_tool_result(ConversationItem::tool_result("c2", "late c2"));
+    assert!(h.handle.replace_conversation_for_compaction_acked(image, snapshot_len).await);
+    assert_eq!(
+        kp_race_shape(&h.handle.get_conversation().await),
+        vec!["asst", "res:c1", "res:c2", "user"],
+        "the late sibling result must sit with its call's group, before the summary"
+    );
+}
+
+/// Tracked separately, not fixed here: an item that is not a tool result and lands in the window
+/// (an assistant note, a user message) is still dropped by the replace, because the carry only
+/// looks at tool results. Ignored because it is red by design until that is decided.
+#[tokio::test]
+#[ignore = "pre-existing drop of non-result items in the retention-to-replace window; tracked separately"]
+async fn kp_race_non_result_item_between_retention_read_and_replace_survives() {
+    let assistant = ConversationItem::assistant_tool_calls(vec![kp_race_call("c1")]);
+    let h = TestHarness::new();
+    h.handle.push_assistant_response(assistant.clone());
+    let snapshot_len = h.handle.get_conversation_len().await;
+    let image = vec![assistant, ConversationItem::user("kp-race summary")];
+    h.handle.push_assistant_response(ConversationItem::assistant("kp-race note in the window"));
+    assert!(h.handle.replace_conversation_for_compaction_acked(image, snapshot_len).await);
+    assert_eq!(
+        kp_race_shape(&h.handle.get_conversation().await),
+        vec!["asst", "asst", "user"],
+        "the user message that landed after the retention read was dropped by the replace"
+    );
+}

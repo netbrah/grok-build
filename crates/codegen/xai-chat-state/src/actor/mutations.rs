@@ -252,10 +252,37 @@ impl ChatStateActor {
                     if assistant.tool_calls.iter().any(|call| call.id.as_ref() == id))
             });
             if call_in_image && !xai_grok_sampling_types::tool_call_has_result(image, id) {
-                image.push(item.clone());
+                let at = Self::end_of_call_group(image, id);
+                image.insert(at, item.clone());
             }
         }
         true
+    }
+
+    /// The index just after the group that holds `call_id`: the Assistant item with the call,
+    /// plus the tool results that follow it and answer one of its calls. A carried result goes
+    /// there, so it sits with its call instead of after a summary or reminder that follows the
+    /// group in the compacted image. `image.len()` when the image has no such Assistant item.
+    fn end_of_call_group(image: &[ConversationItem], call_id: &str) -> usize {
+        let is_call_owner = |item: &ConversationItem| {
+            matches!(item, ConversationItem::Assistant(assistant)
+                if assistant.tool_calls.iter().any(|call| call.id.as_ref() == call_id))
+        };
+        let Some(owner) = image.iter().position(is_call_owner) else {
+            return image.len();
+        };
+        let ConversationItem::Assistant(assistant) = &image[owner] else {
+            return image.len();
+        };
+        let sibling_ids: Vec<&str> = assistant.tool_calls.iter().map(|call| call.id.as_ref()).collect();
+        let mut end = owner + 1;
+        while let Some(ConversationItem::ToolResult(result)) = image.get(end) {
+            if !sibling_ids.contains(&result.tool_call_id.as_str()) {
+                break;
+            }
+            end += 1;
+        }
+        end
     }
 
     /// A full replace outside compaction (formal's N1: the system-head swap, goal pruning, model
