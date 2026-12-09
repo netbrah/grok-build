@@ -8,7 +8,7 @@
  ],
  "generated_at": "2026-10-19T21:00:21.116268+00:00",
  "groups_missing": [],
- "model_count": 85,
+ "model_count": 87,
  "models": {
   "Qwen3-Embedding-8B": {
    "id": "Qwen3-Embedding-8B",
@@ -548,6 +548,23 @@
     "low",
     "medium",
     "high"
+   ]
+  },
+  "gemini-4-neon": {
+   "id": "gemini-4-neon",
+   "input_cost_per_token": 3e-06,
+   "max_input_tokens": 1048576,
+   "max_output_tokens": 65536,
+   "mode": "chat",
+   "output_cost_per_token": 1.5e-05,
+   "providers": [
+    "vertex_ai"
+   ],
+   "supported_reasoning_efforts": [
+    "low",
+    "medium",
+    "high",
+    "xhigh"
    ]
   },
   "glm-5.2": {
@@ -1160,6 +1177,24 @@
   },
   "gpt-6.1-sol": {
    "id": "gpt-6.1-sol",
+   "input_cost_per_token": 2e-06,
+   "max_input_tokens": 922000,
+   "max_output_tokens": 128000,
+   "mode": "chat",
+   "output_cost_per_token": 1e-05,
+   "providers": [
+    "azure"
+   ],
+   "supported_reasoning_efforts": [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+   ]
+  },
+  "gpt-6.2-sol": {
+   "id": "gpt-6.2-sol",
    "input_cost_per_token": 2e-06,
    "max_input_tokens": 922000,
    "max_output_tokens": 128000,

@@ -41,8 +41,7 @@ fn live_row(model_id: &str) -> ModelEntry {
 }
 
 /// (1) Offline bundled row, explicit api_backend: a baked curated
-/// gpt-5.x row from default_models.json (gpt-5.6-terra at the
-/// apex-ayl.129 curation cut; gpt-5-codex left the menu). No prefetched
+/// gpt-6.x row from the current default_models.json (gpt-6.1-terra). No prefetched
 /// row, no config
 /// row — the effective resolver's answer is the bundled row itself, and
 /// the 47b replay must attribute the explicit fields to BundledRow
@@ -55,15 +54,15 @@ fn offline_bundled_row_fields_are_bundled_row_authority() {
     let cfg = Config::default();
     let resolved = resolve_model_list(&cfg, None);
     let oracle = resolved
-        .get("gpt-5.6-terra")
-        .expect("gpt-5.6-terra rides the baked catalog");
-    let view = bind_messages_wire_model(&cfg, None, "gpt-5.6-terra")
+        .get("gpt-6.1-terra")
+        .expect("gpt-6.1-terra rides the baked catalog");
+    let view = bind_messages_wire_model(&cfg, None, "gpt-6.1-terra")
         .expect("offline bundled row binds (non-Messages backend passes the strict gate)");
 
-    assert_eq!(view.model, oracle.info.model, "gpt-5.6-terra model");
+    assert_eq!(view.model, oracle.info.model, "gpt-6.1-terra model");
     assert_eq!(
         view.api_backend.value, oracle.info.api_backend,
-        "gpt-5.6-terra api_backend value (STOP-4: read off the resolver output)"
+        "gpt-6.1-terra api_backend value (STOP-4: read off the resolver output)"
     );
     assert_eq!(view.api_backend.value, ApiBackend::Responses, "baked curated responses pin");
     assert!(
@@ -73,7 +72,7 @@ fn offline_bundled_row_fields_are_bundled_row_authority() {
     );
     assert_eq!(
         view.context_window.value, oracle.info.context_window,
-        "gpt-5.6-terra context_window value (STOP-4)"
+        "gpt-6.1-terra context_window value (STOP-4)"
     );
     assert!(
         matches!(view.context_window.source, FieldSource::BundledRow),
@@ -83,7 +82,7 @@ fn offline_bundled_row_fields_are_bundled_row_authority() {
     assert_eq!(
         view.model_family.value.as_deref(),
         oracle.info.model_family.as_deref(),
-        "gpt-5.6-terra model_family value (STOP-4)"
+        "gpt-6.1-terra model_family value (STOP-4)"
     );
     assert!(
         matches!(view.model_family.source, FieldSource::BundledRow),
@@ -91,14 +90,14 @@ fn offline_bundled_row_fields_are_bundled_row_authority() {
         view.model_family.source
     );
     // kb6 (CATALOG-REQUIRED-CURATION-1): the fill now curates
-    // gpt-5.6-terra's menu in the overlay, so the bundled row arrives
+    // gpt-6.1-terra's menu in the overlay, so the bundled row arrives
     // menu-FULL — the
     // explicit field carries BundledRow authority (semantics unchanged:
     // explicit bundled fields are BundledRow; the attribution now simply
     // reflects a menu-full row).
     assert_eq!(
         view.reasoning_efforts.value, oracle.info.reasoning_efforts,
-        "gpt-5.6-terra reasoning_efforts value (STOP-4)"
+        "gpt-6.1-terra reasoning_efforts value (STOP-4)"
     );
     assert!(
         matches!(view.reasoning_efforts.source, FieldSource::BundledRow),
@@ -134,16 +133,17 @@ fn pre_bake_donor_contract_unchanged_by_bundled_row_tier() {
     };
     let mut expected = vec![
         "claude-opus-5.5",
-        "claude-opus-5.5-1m",
         "claude-sonnet-5.5",
-        "claude-sonnet-5.5-1m",
         "gemini-3.1-pro-preview",
         "gemini-3.8-flash",
-        "gpt-5.6-terra",
-        "gpt-5.6-terra-1m",
+        "gemini-3.8-flash-cyber",
+        "gemini-4-argon",
+        "gemini-4-carbon",
+        "gemini-4-neon",
         "gpt-6-luna",
         "gpt-6.1-sol",
-        "gpt-6.1-sol-1m",
+        "gpt-6.1-terra",
+        "gpt-6.2-sol",
         if historical { "grok-4.6" } else { "grok-4.7" },
     ];
     expected.sort_unstable();
@@ -195,7 +195,14 @@ fn pre_bake_donor_contract_unchanged_by_bundled_row_tier() {
     let view = bind_messages_wire_model(&cfg, None, key).expect("offline Grok binds");
     assert_eq!(view.api_backend.value, offline[key].info.api_backend);
     assert_eq!(view.context_window.value, offline[key].info.context_window);
-    assert_eq!(view.api_backend.value, ApiBackend::Responses);
+    assert_eq!(
+        view.api_backend.value,
+        if historical {
+            ApiBackend::Responses
+        } else {
+            ApiBackend::ChatCompletions
+        }
+    );
     assert_eq!(
         view.api_backend.source,
         FieldSource::BundledRow,
