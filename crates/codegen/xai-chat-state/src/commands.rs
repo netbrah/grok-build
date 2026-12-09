@@ -207,6 +207,17 @@ pub enum ChatStateCommand {
         is_compaction: bool,
     },
 
+    /// Replace conversation history outside compaction through the guarded settle (formal's N1):
+    /// a native compound or the guarded plain replace; memory takes it on the ack.
+    ReplaceConversationGuarded { items: Vec<ConversationItem> },
+
+    /// `ReplaceConversationGuarded` that replies once the rewrite settled: `true` only when
+    /// memory took `items` (a wake's deferred spawn install, formal SpawnWake v2 option 3).
+    ReplaceConversationGuardedAcked {
+        items: Vec<ConversationItem>,
+        reply: oneshot::Sender<bool>,
+    },
+
     /// Replace history for compaction and reply once the rewrite settled: `true` only when
     /// memory took the compacted history (kp-bud: an acked compaction).
     ReplaceConversationForCompactionAcked {
@@ -279,6 +290,13 @@ pub enum ChatStateCommand {
     /// Serializes with turn pushes so a mid-turn reconnect cannot lose updates the way RMW would.
     /// A changed head re-bases `total_tokens`; acceptable because it invalidates the KV prefix anyway.
     ReplaceSystemHead {
+        prompt: String,
+        reply: oneshot::Sender<bool>,
+    },
+
+    /// `ReplaceSystemHead` through the guarded settle (formal's N1); replies after the settle
+    /// whether the head changed.
+    ReplaceSystemHeadGuarded {
         prompt: String,
         reply: oneshot::Sender<bool>,
     },

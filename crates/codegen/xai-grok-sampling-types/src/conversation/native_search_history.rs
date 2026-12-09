@@ -32,6 +32,9 @@ pub enum NativeUnavailable {
     Persistence,
     Indeterminate,
     UnsafeContent,
+    /// A strip rewrite was refused before any write because its pre-strip copy of the chat
+    /// file could not be made durable. Nothing was written, so the outcome is known.
+    BackupNotDurable,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

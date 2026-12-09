@@ -425,7 +425,10 @@ impl ChatStateActor {
     ) -> (Self, mpsc::UnboundedSender<ChatStateCommand>) {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let actor_nonce = ACTOR_NONCE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let actor = ChatStateActor {
+
+        let mut persistence = persistence;
+        let loaded_pin = persistence.take_loaded_history_pin();
+        let mut actor = ChatStateActor {
             state: ChatState::new(initial_conversation, sampling_config),
             pruning_config,
             persistence,
@@ -437,6 +440,12 @@ impl ChatStateActor {
             #[cfg(test)]
             native_timeouts: NativeTimeouts::PRODUCTION,
         };
+        // kp-wedge item 1 (c_raw): keep the pin only if memory is exactly what the load read
+        // (ChatState::new may repair items in place).
+        actor.state.native.loaded_pin = loaded_pin.filter(|pin| {
+            pin.items == actor.state.conversation.len()
+                && pin.before(&actor.state.conversation).is_some()
+        });
         (actor, cmd_tx)
     }
 
@@ -891,6 +900,18 @@ impl ChatStateActor {
             } => {
                 self.replace_conversation(items, is_compaction);
             }
+            ChatStateCommand::ReplaceConversationGuarded { items } => {
+                self.replace_conversation_guarded(items);
+            }
+            ChatStateCommand::ReplaceConversationGuardedAcked { items, reply } => {
+                self.replace_conversation_guarded(items);
+                let installed = if self.state.native.pending_rewrite.is_some() {
+                    self.settle_native_rewrite().await
+                } else {
+                    true
+                };
+                let _ = reply.send(installed);
+            }
             ChatStateCommand::ReplaceConversationForCompactionAcked { items, reply } => {
                 self.replace_conversation(items, true);
                 let installed = if self.state.native.pending_rewrite.is_some() {
@@ -919,44 +940,16 @@ impl ChatStateActor {
                 };
                 let _ = reply.send(result);
             }
+            // kp-wedge item 6 (formal's strip addendum, lab 76b4b59): with a settling storage
+            // each strip-flavor writer is a rewrite intent and the reply waits for its settle
+            // in-actor, like ReplaceConversationForCompactionAcked above.
             ChatStateCommand::StripConversationImages { urls, reply } => {
-                match self.strip_conversation_images(&urls) {
-                    None => {
-                        let _ = reply.send(crate::StripOutcome::NoMatch);
-                    }
-                    Some((stripped, ack_rx)) => {
-                        // Await the disk ack off-actor: the persistence channel already
-                        // orders the write, and blocking here would stall reads behind an fsync.
-                        tokio::spawn(async move {
-                            let outcome = match ack_rx.await {
-                                Ok(Ok(())) => crate::StripOutcome::Applied { stripped },
-                                Ok(Err(_)) | Err(_) => {
-                                    crate::StripOutcome::WriteFailed { stripped }
-                                }
-                            };
-                            let _ = reply.send(outcome);
-                        });
-                    }
-                }
+                let strip = self.strip_conversation_images(&urls);
+                self.reply_strip(strip, reply).await;
             }
             ChatStateCommand::StripModelBoundHistory { reply } => {
-                match self.strip_model_bound_history() {
-                    None => {
-                        let _ = reply.send(crate::StripOutcome::NoMatch);
-                    }
-                    Some((stripped, ack_rx)) => {
-                        // Same off-actor ack discipline as StripConversationImages.
-                        tokio::spawn(async move {
-                            let outcome = match ack_rx.await {
-                                Ok(Ok(())) => crate::StripOutcome::Applied { stripped },
-                                Ok(Err(_)) | Err(_) => {
-                                    crate::StripOutcome::WriteFailed { stripped }
-                                }
-                            };
-                            let _ = reply.send(outcome);
-                        });
-                    }
-                }
+                let strip = self.strip_model_bound_history();
+                self.reply_strip(strip, reply).await;
             }
             ChatStateCommand::ProjectSwitchHistory {
                 target_model,
@@ -964,39 +957,36 @@ impl ChatStateActor {
                 route,
                 reply,
             } => {
-                match self.project_switch_history(&target_model, target_pin.as_deref(), &route) {
-                    None => {
-                        let _ = reply.send(crate::StripOutcome::NoMatch);
-                    }
-                    Some((changed, ack_rx)) => {
-                        // Same off-actor ack discipline as StripModelBoundHistory.
-                        tokio::spawn(async move {
-                            let outcome = match ack_rx.await {
-                                Ok(Ok(())) => crate::StripOutcome::Applied { stripped: changed },
-                                Ok(Err(_)) | Err(_) => {
-                                    crate::StripOutcome::WriteFailed { stripped: changed }
-                                }
-                            };
-                            let _ = reply.send(outcome);
-                        });
-                    }
-                }
+                let strip =
+                    self.project_switch_history(&target_model, target_pin.as_deref(), &route);
+                self.reply_strip(strip, reply).await;
             }
             ChatStateCommand::RewriteHistoryAcked { reply } => {
-                let ack_rx = self
-                    .persistence
-                    .replace_history_for_strip_and_ack(&self.state.conversation);
-                // Same off-actor ack discipline as ProjectSwitchHistory.
-                tokio::spawn(async move {
-                    let outcome = match ack_rx.await {
-                        Ok(Ok(())) => crate::StripOutcome::Applied { stripped: 0 },
-                        Ok(Err(_)) | Err(_) => crate::StripOutcome::WriteFailed { stripped: 0 },
+                if self.rewrites_settle() {
+                    let outcome = if self.settle_history_rewrite_acked().await {
+                        crate::StripOutcome::Applied { stripped: 0 }
+                    } else {
+                        crate::StripOutcome::WriteFailed { stripped: 0 }
                     };
                     let _ = reply.send(outcome);
-                });
+                } else {
+                    self.state.native.loaded_pin = None; // kp-wedge item 1: a whole-file write
+                    let ack_rx = self
+                        .persistence
+                        .replace_history_for_strip_and_ack(&self.state.conversation);
+                    self.reply_strip(Some((0, mutations::StripAck::Disk(ack_rx))), reply)
+                        .await;
+                }
             }
             ChatStateCommand::ReplaceSystemHead { prompt, reply } => {
                 let changed = self.replace_system_head(&prompt);
+                let _ = reply.send(changed);
+            }
+            ChatStateCommand::ReplaceSystemHeadGuarded { prompt, reply } => {
+                let changed = self.replace_system_head_guarded(&prompt);
+                if self.state.native.pending_rewrite.is_some() {
+                    self.settle_native_rewrite().await;
+                }
                 let _ = reply.send(changed);
             }
             ChatStateCommand::CachePromptText { text } => {
@@ -1510,6 +1500,7 @@ impl ChatStateActor {
         if !intact || self.state.conversation.len() != count {
             return self.reconcile_moved_native_projection(pending, count, intact).await;
         }
+        self.state.native.loaded_pin = None; // kp-wedge item 1: a whole-file write
         let acknowledgement = await_native_reply(
             "reconcile_ack",
             self.native_timeouts().reconcile_ack,
@@ -1832,6 +1823,7 @@ impl ChatStateActor {
                 preparation: preparation.clone(),
                 stage: stage.clone(),
             });
+        self.state.native.loaded_pin = None; // kp-wedge item 1: a whole-file write
         let first = await_native_reply(
             "projection_ack",
             self.native_timeouts().projection_ack,

@@ -368,6 +368,12 @@ impl JsonlStorageAdapter {
     pub(super) fn updates_file(&self, info: &Info) -> PathBuf {
         self.session_dir(info).join(super::UPDATES_FILE)
     }
+    /// Refuse (an `InvalidData` error) when the session has native history authority: a plain
+    /// rewrite of its chat file would leave the native files describing the old history.
+    pub(crate) fn refuse_plain_rewrite_under_native_authority(&self, info: &Info) -> io::Result<()> {
+        guard_non_native_history_target(&self.chat_file(info)).map(drop)
+    }
+
     fn chat_file(&self, info: &Info) -> PathBuf {
         self.session_dir(info).join(super::CHAT_HISTORY_FILE)
     }
@@ -1155,6 +1161,19 @@ impl JsonlStorageAdapter {
         max_bytes: usize,
         max_items: usize,
     ) -> io::Result<Vec<ConversationItem>> {
+        self.read_chat_history_sync_pinned(path, chat_format_version, max_bytes, max_items)
+            .map(|(items, _)| items)
+    }
+    /// The load, plus the pin of the raw bytes it read under its lock (kp-wedge item 1, c_raw).
+    /// No pin when a lossy load's quarantine copy could not be made durable: a rewrite over
+    /// such a load must not run.
+    fn read_chat_history_sync_pinned(
+        &self,
+        path: PathBuf,
+        chat_format_version: u8,
+        max_bytes: usize,
+        max_items: usize,
+    ) -> io::Result<(Vec<ConversationItem>, Option<xai_chat_state::persistence::native::LoadedHistoryPin>)> {
         let _locks = HistoryIoLocks::acquire(
             &path,
             "read",
@@ -1176,7 +1195,7 @@ impl JsonlStorageAdapter {
             return if native.is_some() {
                 Err(invalid())
             } else {
-                Ok(Vec::new())
+                Ok((Vec::new(), None))
             };
         }
         // merge: size and symlink caps around the extracted parser
@@ -1230,15 +1249,16 @@ impl JsonlStorageAdapter {
             stripped,
             first_skipped,
         } = load;
+        let mut quarantine_durable = true;
         if first_skipped.is_some() || stripped > 0 {
-            let quarantine = path.with_extension("jsonl.corrupt");
-            if !quarantine.exists()
-                && let Err(e) = std::fs::copy(&path, &quarantine)
-            {
+            // kp-wedge item 1 (c_raw): a rewrite may later replace these bytes, so the copy of
+            // exactly these bytes must be durable first (file and directory synced).
+            if let Err(e) = durable_quarantine(&path, &contents) {
+                quarantine_durable = false;
                 tracing::warn!(
                     error = %e,
-                    path = %quarantine.display(),
-                    "failed to write chat history quarantine copy"
+                    path = %path.display(),
+                    "failed to write a durable chat history quarantine copy; rewrites stay refused"
                 );
             }
         }
@@ -1270,7 +1290,10 @@ impl JsonlStorageAdapter {
                 "reconstructed legacy reasoning siblings from pre-sibling-split session"
             );
         }
-        Ok(items)
+        let pin = quarantine_durable
+            .then(|| xai_chat_state::persistence::native::LoadedHistoryPin::new(&contents, &items))
+            .flatten();
+        Ok((items, pin))
     }
     /// Apply a typed [`SummaryPatch`](super::summary_write::SummaryPatch) to this session's `summary.json` under an exclusive sidecar lock.
     /// The read-modify-write thus serializes against every other writer (including a second persistence actor on reconnect, or another process).
@@ -1768,7 +1791,8 @@ impl StorageAdapter for JsonlStorageAdapter {
         let summary = self.read_summary_sync(info)?;
         let chat_file = self.chat_file(info);
         self.ensure_chat_history(info, summary.chat_format_version)?;
-        let chat_history = self.read_chat_history_sync(chat_file, summary.chat_format_version)?;
+        let (chat_history, chat_pin) =
+            self.read_chat_history_sync_pinned(chat_file, summary.chat_format_version, usize::MAX, usize::MAX)?;
         let updates = self.read_updates_jsonl(self.updates_file(info))?;
         let plan_state = self.read_optional_json_sync::<TodoState>(&self.plan_file(info))?;
         let plan_mode_state = self
@@ -1791,6 +1815,7 @@ impl StorageAdapter for JsonlStorageAdapter {
         let result = PersistedData {
             summary,
             chat_history,
+            chat_pin,
             updates,
             plan_state,
             plan_mode_state,
@@ -1823,7 +1848,8 @@ impl StorageAdapter for JsonlStorageAdapter {
         let summary = self.read_summary_sync(info)?;
         let chat_file = self.chat_file(info);
         self.ensure_chat_history(info, summary.chat_format_version)?;
-        let chat_history = self.read_chat_history_sync(chat_file, summary.chat_format_version)?;
+        let (chat_history, chat_pin) =
+            self.read_chat_history_sync_pinned(chat_file, summary.chat_format_version, usize::MAX, usize::MAX)?;
         let plan_state = self.read_optional_json_sync::<TodoState>(&self.plan_file(info))?;
         let plan_mode_state = self
             .read_optional_json_sync::<crate::session::plan_mode::PlanModeSnapshot>(
@@ -1844,6 +1870,7 @@ impl StorageAdapter for JsonlStorageAdapter {
         let result = super::PersistedDataLight {
             summary,
             chat_history,
+            chat_pin,
             plan_state,
             plan_mode_state,
             signals,
@@ -1987,7 +2014,8 @@ impl StorageAdapter for JsonlStorageAdapter {
                     return Err(NativeUnavailable::StaleHistory);
                 }
                 let bytes = std::fs::read(&chat).map_err(|_| NativeUnavailable::StaleHistory)?;
-                let history = xai_chat_state::persistence::native::strict_history_jsonl(&bytes)?;
+                // kp-wedge item 1 (c_raw): the history the load makes of these bytes.
+                let history = normalized_history(&adapter, &info, &bytes);
                 checkpoint.matches_history(&history)?;
                 Ok(xai_chat_state::persistence::native::NativeRead {
                     lineage,
@@ -2387,37 +2415,54 @@ impl StorageAdapter for JsonlStorageAdapter {
                 // (`record_kind == native_compound_commit`), which memory may never have read (a
                 // failed or timed-out bootstrap leaves it with no checkpoint, so it routes the
                 // rewrite as plain). `authority.required` is not a compound marker: every v3
-                // authority publication writes it, compound or not. Native files of a
-                // non-compound lineage are left as the ordinary replace leaves them.
+                // authority publication writes it, compound or not.
+                //
+                // kp-wedge item 2 (formal ruling lab 677c222, AnchorRoute `stalehead`): under a
+                // legacy head the storage decides, from the disk and under the history lock: R
+                // beside a head that still describes the chat file wedges native at the next
+                // open, so it is refused; beside a head that already does not describe it (an
+                // earlier plain write, or a session an older binary wedged) the plain write is
+                // safe and must land. An undecodable or indeterminate head refuses.
                 let compound = match crate::session::workflow::store::read_bounded_nofollow(
                     &native.join("authority.json"),
                     NATIVE_CONTROL_BYTES,
                 ) {
-                    Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes).map_or(
-                        true,
-                        |header| {
-                            header.get("record_kind").and_then(serde_json::Value::as_str)
-                                == Some("native_compound_commit")
-                        },
-                    ),
+                    Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                        Err(_) => true,
+                        Ok(header)
+                            if header.get("record_kind").and_then(serde_json::Value::as_str)
+                                == Some("native_compound_commit") =>
+                        {
+                            true
+                        }
+                        Ok(_) => legacy_head_describes_chat(&adapter, &info, &native, &chat),
+                    },
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {
                         // A missing authority.json beside other native control files is a partial
                         // retire, not a session without native authority (as
                         // native_generation_sync treats it).
-                        let mut published = false;
-                        for name in ["authority.required", "current.json", "backup.json"] {
-                            if std::fs::symlink_metadata(native.join(name)).is_ok() {
-                                published = true;
-                            }
-                        }
-                        published
+                        NATIVE_PUBLISHED_FILES
+                            .into_iter()
+                            .any(|name| native_control_file_present(&native.join(name)))
                     }
                     Err(_) => true,
                 };
                 if compound {
                     return Err(NativeUnavailable::StaleHistory);
                 }
-                read_before()?;
+                // A fresh session has no chat file yet (the spawn install,
+                // spawn.rs `install_spawned_conversation`): with an empty `before` a missing
+                // file is the empty history. Anything else still goes through `read_before`.
+                let missing_and_empty = rewrite.before.byte_len == 0
+                    && rewrite.before.raw_digest == digest(b"")
+                    && matches!(
+                        std::fs::symlink_metadata(&chat),
+                        Err(error) if error.kind() == io::ErrorKind::NotFound
+                    );
+                let before = if missing_and_empty { Vec::new() } else { read_before()? };
+                if rewrite.pre_strip_backup {
+                    durable_pre_strip_backup(&chat, &before).map_err(pre_strip_backup_error)?;
+                }
                 super::write_bytes_atomic(&chat, &rewrite.image_bytes).map_err(native_io_error)?;
                 let cwd_switch_bookkeeping_generation = image
                     .iter()
@@ -2457,15 +2502,31 @@ impl StorageAdapter for JsonlStorageAdapter {
                 return Err(NativeUnavailable::StaleHistory);
             }
             let before = read_before()?;
-            let before_items = strict_history_jsonl(&before)?;
-            if history_boundary(&before_items)? != write.commit.before.boundary {
+            // kp-wedge item 1 (c_raw): `before` may be the raw bytes a load normalized; parse
+            // them as the load did, and bind exactly those bytes.
+            let before_items = normalized_history(&adapter, &info, &before);
+            let before_boundary = history_boundary(&before_items)?;
+            if before_boundary != write.commit.before.boundary {
                 return Err(NativeUnavailable::StaleHistory);
             }
-            let derived = previous.prepare_rewrite(&before_items, &image)?;
+            let derived = previous.prepare_rewrite_from(
+                xai_grok_sampling_types::conversation::native_search_history::NativeHistoryBefore {
+                    boundary: before_boundary,
+                    byte_len: before.len() as u64,
+                    raw_digest: digest(&before),
+                },
+                &before_items,
+                &image,
+            )?;
             if derived.authority_bytes != write.authority_bytes
                 || derived.checkpoint.bytes != write.checkpoint.bytes
             {
                 return Err(NativeUnavailable::InvalidReference);
+            }
+            if rewrite.pre_strip_backup {
+                // Ruling A: before any native file, the durable pre-strip copy of the verified
+                // pre-strip bytes; a copy that cannot be made durable refuses the rewrite.
+                durable_pre_strip_backup(&chat, &before).map_err(pre_strip_backup_error)?;
             }
             adapter
                 .native_phase("before_history_file_sync")
@@ -3035,13 +3096,8 @@ impl StorageAdapter for JsonlStorageAdapter {
             let chat = adapter.chat_file(&info);
             let _locks = HistoryIoLocks::acquire(&chat, "ordinary", None)?;
             let native = session.join("native_history");
-            for name in [
-                "authority.json",
-                "authority.required",
-                "current.json",
-                "backup.json",
-            ] {
-                if std::fs::symlink_metadata(native.join(name)).is_ok() {
+            for name in std::iter::once("authority.json").chain(NATIVE_PUBLISHED_FILES) {
+                if native_control_file_present(&native.join(name)) {
                     return Ok(());
                 }
             }
@@ -3466,7 +3522,7 @@ impl JsonlStorageAdapter {
         ) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                for published in ["authority.required", "current.json", "backup.json"] {
+                for published in NATIVE_PUBLISHED_FILES {
                     match std::fs::symlink_metadata(directory.join(published)) {
                         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                         _ => return Err(NativeUnavailable::InvalidReference),
@@ -3531,6 +3587,8 @@ impl JsonlStorageAdapter {
         }
         let mut checkpoint = checkpoint;
         checkpoint.authority_digest = Some(digest(&authority_bytes));
+        // kp-wedge (B_anchor step 1): the legacy head is the CAS anchor of the first compound.
+        checkpoint.legacy_anchor = Some(digest(&authority_bytes));
         Ok(Some((authority, checkpoint)))
     }
 
@@ -3765,6 +3823,89 @@ fn parse_chat_history_lines(contents: &[u8], chat_format_version: u8) -> ChatHis
     }
 }
 
+/// kp-wedge item 1 (c_raw): copy `contents` (the bytes a lossy load read from `path`) to its
+/// quarantine and sync the copy and the directory. An existing `*.jsonl.corrupt` with other bytes
+/// is kept and the copy goes beside it under a digest suffix.
+///
+/// The copy is written the way `durable_pre_strip_backup` writes its copy: a staging file (created
+/// or truncated, so a torn staging file left by a crash is simply reused), file fsync, rename, then
+/// the directory fsync. A crash can therefore never leave a torn copy under the quarantine name. A
+/// digest-named copy whose bytes differ can only be a torn copy from before this shape (its name is
+/// the digest of the bytes it must hold), so it is replaced (formal lab f19e570, LoadNormalizeQ).
+fn durable_quarantine(path: &std::path::Path, contents: &[u8]) -> io::Result<()> {
+    let mut quarantine = path.with_extension("jsonl.corrupt");
+    if std::fs::symlink_metadata(&quarantine).is_ok() {
+        let same = std::fs::read(&quarantine).is_ok_and(|existing| existing == contents);
+        if !same {
+            let digest = xai_chat_state::persistence::native::digest(contents);
+            quarantine = path.with_extension(format!("jsonl.corrupt.{}", &digest[..16]));
+        }
+    }
+    match std::fs::symlink_metadata(&quarantine) {
+        // Only a regular file is ever reused or replaced; anything else (a symlink, a directory)
+        // under the quarantine name refuses, so no pin is handed out.
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(io::Error::other("quarantine name is not a regular file"));
+        }
+        Ok(_) if std::fs::read(&quarantine)? == contents => {
+            super::sync_file_durable(&std::fs::File::open(&quarantine)?)?;
+            return super::sync_parent_dir_durable(&quarantine);
+        }
+        _ => {}
+    }
+    let mut staging = quarantine.clone().into_os_string();
+    staging.push(".tmp");
+    let staging = std::path::PathBuf::from(staging);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&staging)?;
+    std::io::Write::write_all(&mut file, contents)?;
+    super::sync_file_durable(&file)?;
+    drop(file);
+    std::fs::rename(&staging, &quarantine)?;
+    super::sync_parent_dir_durable(&quarantine)
+}
+
+/// kp-wedge item 2 (formal's `stalehead`): whether the legacy head's checkpoint still describes
+/// the chat file, as `read_native_history` checks it. Call under the history lock. Anything the
+/// check cannot decide (an unreadable head or chat file, another lineage) counts as describing
+/// it, so the plain write is refused.
+fn legacy_head_describes_chat(
+    adapter: &JsonlStorageAdapter,
+    info: &Info,
+    native: &std::path::Path,
+    chat: &std::path::Path,
+) -> bool {
+    let Ok(Some((_, checkpoint))) = JsonlStorageAdapter::native_generation_sync(native) else {
+        return true;
+    };
+    if checkpoint.record.lineage.id != info.id.to_string() {
+        return true;
+    }
+    let Ok(bytes) = std::fs::read(chat) else {
+        return true;
+    };
+    checkpoint
+        .matches_history(&normalized_history(adapter, info, &bytes))
+        .is_ok()
+}
+
+/// The history a load would make of `bytes` (kp-wedge item 1, c_raw): the normalizing loader,
+/// with the session's chat format version.
+fn normalized_history(
+    adapter: &JsonlStorageAdapter,
+    info: &Info,
+    bytes: &[u8],
+) -> Vec<ConversationItem> {
+    let version = adapter
+        .read_summary_sync(info)
+        .map(|summary| summary.chat_format_version)
+        .unwrap_or(crate::session::persistence::CHAT_FORMAT_VERSION);
+    parse_chat_history_lines(bytes, version).items
+}
+
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -3856,6 +3997,41 @@ impl NativeDiskLocks {
         }
         Ok(Self { transaction, chat })
     }
+}
+
+/// kp-wedge item 6 (ruling A): the pre-strip copy of the chat file, made durable the way the
+/// `*.jsonl.corrupt` quarantine is (staging file, file fsync, rename, directory fsync). The first
+/// copy wins, as for the ordinary strip's `*.jsonl.pre-strip`: an existing copy is the older
+/// original and is kept. Called under the history lock with the bytes the `before` check read.
+fn durable_pre_strip_backup(chat: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let backup = chat.with_extension("jsonl.pre-strip");
+    if std::fs::symlink_metadata(&backup).is_ok() {
+        return Ok(());
+    }
+    let staging = chat.with_extension("jsonl.pre-strip.tmp");
+    let mut file = OpenOptions::new().write(true).create(true).truncate(true).open(&staging)?;
+    file.write_all(bytes)?;
+    super::sync_file_durable(&file)?;
+    std::fs::rename(&staging, &backup)?;
+    super::sync_parent_dir_durable(&backup)
+}
+
+/// The native control files that exist beside authority.json. A partial retire can leave any of
+/// them behind with authority.json gone, so none of them may read as "no native authority".
+/// materialized.json is written after the authority and consumed by the chat check
+/// (`s3_recover_selected`), so a stale one plus a restored byte-identical authority.json would
+/// skip that check (kp-wedge a, formal lab@e86dbd3).
+const NATIVE_PUBLISHED_FILES: [&str; 4] =
+    ["authority.required", "current.json", "backup.json", "materialized.json"];
+
+/// Whether a native control file is there, failing closed: anything but NotFound (a permission
+/// or other I/O error included) counts as present, as `native_generation_sync` treats it.
+fn native_control_file_present(path: &Path) -> bool {
+    !matches!(
+        std::fs::symlink_metadata(path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound
+    )
 }
 
 /// Content-addressed native dependency files that this process has already made durable.
@@ -3979,6 +4155,21 @@ fn native_content_addressed(destination: &Path, bytes: &[u8]) -> bool {
         .file_stem()
         .and_then(|stem| stem.to_str())
         .is_some_and(|stem| stem == xai_chat_state::persistence::native::digest(bytes))
+}
+
+/// A pre-strip copy that cannot be made durable refuses the strip before any write to the chat
+/// file, the authority or the native files, so the outcome is known: `BackupNotDurable`, which
+/// the actor replies as WriteFailed without a reconcile read (formal kp-wedge b2).
+fn pre_strip_backup_error(
+    error: io::Error,
+) -> xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable {
+    tracing::warn!(
+        source = "storage",
+        kind = "pre_strip_backup",
+        io_kind = ?error.kind(),
+        "pre-strip copy not durable; the strip is refused before any write"
+    );
+    xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable::BackupNotDurable
 }
 
 fn native_io_error(
@@ -5268,13 +5459,8 @@ pub(super) struct NonNativeHistoryGuard {
 
 pub(super) fn guard_non_native_history_target(chat: &Path) -> io::Result<NonNativeHistoryGuard> {
     fn reject(native: &Path) -> io::Result<()> {
-        for name in [
-            "authority.json",
-            "authority.required",
-            "current.json",
-            "backup.json",
-        ] {
-            if std::fs::symlink_metadata(native.join(name)).is_ok() {
+        for name in std::iter::once("authority.json").chain(NATIVE_PUBLISHED_FILES) {
+            if native_control_file_present(&native.join(name)) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "native history authority forbids legacy copy/rebuild",
