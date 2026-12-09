@@ -389,7 +389,7 @@ async fn replay(control: bool, placeholder: bool) -> Vec<u8> {
     );
     if control && scenario == ReplayScenario::Normal {
         assert!(
-            raw.as_bytes() == expected_bytes,
+            mask_metadata_user_id(raw.as_bytes()) == mask_metadata_user_id(expected_bytes),
             "whole Haiku request differs from frozen base bytes"
         );
     } else if scenario == ReplayScenario::Normal {
@@ -570,6 +570,34 @@ fn native_byte_slices(bytes: &[u8]) -> Vec<&[u8]> {
     serde_json::from_slice::<Value>(bytes).unwrap();
     let mut out = Vec::new();
     walk(bytes, &mut 0, &mut Vec::new(), &mut out);
+    out
+}
+
+/// The whole-request Haiku oracle also carries `metadata.user_id`, a hash of the OS
+/// user that built the request, so the frozen bytes only match on the generating
+/// account. Replace that one string value with a fixed placeholder and leave every
+/// other byte as captured. Bodies that are not JSON, or have no string
+/// `metadata.user_id`, are returned unchanged.
+fn mask_metadata_user_id(bytes: &[u8]) -> Vec<u8> {
+    let user_id = serde_json::from_slice::<Value>(bytes)
+        .ok()
+        .and_then(|body| Some(body.get("metadata")?.get("user_id")?.as_str()?.to_owned()));
+    let Some(user_id) = user_id else {
+        return bytes.to_vec();
+    };
+    let needle = format!(r#""metadata":{{"user_id":"{user_id}""#).into_bytes();
+    let masked = br#""metadata":{"user_id":"<masked-os-user>""#;
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut rest = bytes;
+    while let Some(at) = rest
+        .windows(needle.len())
+        .position(|window| window == needle.as_slice())
+    {
+        out.extend_from_slice(&rest[..at]);
+        out.extend_from_slice(masked);
+        rest = &rest[at + needle.len()..];
+    }
+    out.extend_from_slice(rest);
     out
 }
 
