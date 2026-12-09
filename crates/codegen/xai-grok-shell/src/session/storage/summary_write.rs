@@ -417,9 +417,46 @@ pub(crate) fn restore_wake_summary_locked(
 ) -> io::Result<()> {
     let lock = open_lock_file(lock_path)?;
     lock.lock_exclusive()?;
-    let result = super::write_bytes_atomic(summary_path, &prior.summary_bytes);
+    let result = restore_wake_fields(summary_path, &prior);
     let _ = lock.unlock();
     result
+}
+
+/// formal SummaryAgree: the wake's deferred history install rewrites the chat file and patches
+/// the summary's chat bookkeeping (`num_chat_messages`, format version, cwd-switch generation)
+/// in step with it, so an abort restores only the wake-owned fields (what `update_wake_start_locked`
+/// sets, plus the update counter and activity time the wake's own prompt moves) and leaves
+/// everything the install (or anything else) wrote since. When nothing else changed the
+/// result is the prior bytes exactly. A summary that cannot be read or parsed falls back to the
+/// prior bytes.
+fn restore_wake_fields(
+    summary_path: &Path,
+    prior: &crate::session::persistence::WakeSummaryState,
+) -> io::Result<()> {
+    let restored = read_summary(summary_path).ok().and_then(|mut current| {
+        let before = serde_json::from_slice::<Summary>(&prior.summary_bytes).ok()?;
+        current.attempt_id = before.attempt_id.clone();
+        current.next_trace_turn = before.next_trace_turn;
+        current.current_model_id = before.current_model_id.clone();
+        current.agent = before.agent.clone();
+        current.reasoning_effort = before.reasoning_effort;
+        current.updated_at = before.updated_at;
+        // The wake's own prompt update bumps these two; the wake test pins the restored bytes.
+        current.num_messages = before.num_messages;
+        current.last_active_at = before.last_active_at;
+        let unchanged = serde_json::to_value(&current).ok()? == serde_json::to_value(&before).ok()?;
+        Some(if unchanged {
+            Ok(prior.summary_bytes.clone())
+        } else {
+            serde_json::to_vec_pretty(&current)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+        })
+    });
+    let bytes = match restored {
+        Some(bytes) => bytes?,
+        None => prior.summary_bytes.clone(),
+    };
+    super::write_bytes_atomic(summary_path, &bytes)
 }
 
 pub(crate) fn apply_patch_locked(
