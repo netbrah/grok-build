@@ -403,6 +403,18 @@ MUTANTS = [
               "                self.replace_conversation_guarded(items);\n"
               "                let installed = if false {\n"),
          pkg="xai-grok-shell", tests=["agent::subagent::tests::wake::", "--skip", "mod_adapter_tests"]),
+    # Fresh spawn: a missing chat file with an empty `before` is the empty history.
+    dict(id="M65", rule="fresh spawn: a missing chat file is stale even for an empty `before`",
+         file=f"{SH}/session/storage/jsonl/mod.rs",
+         old="                let before = if missing_and_empty { Vec::new() } else { read_before()? };\n",
+         new="                let before = read_before()?;\n",
+         pkg="xai-grok-shell", tests=["native_wedge_guarded_plain_replace_over_a_missing_chat_file_lands",
+                                      "fresh_subagent_spawn_sends_its_system_prompt"]),
+    dict(id="M66", rule="fresh spawn: a missing chat file passes for any `before`",
+         file=f"{SH}/session/storage/jsonl/mod.rs",
+         old="                let missing_and_empty = rewrite.before.byte_len == 0\n                    && rewrite.before.raw_digest == digest(b\"\")\n",
+         new="                let missing_and_empty = true\n",
+         pkg="xai-grok-shell", tests=["native_wedge_guarded_plain_replace_over_a_missing_chat_file_expecting_bytes_refuses"]),
 ]
 
 
