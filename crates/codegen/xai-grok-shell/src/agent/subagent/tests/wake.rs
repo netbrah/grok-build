@@ -2012,24 +2012,17 @@ fn stale_in_conversation(
     conversation.iter().any(|item| format!("{item:?}").contains("2001-02-03"))
 }
 
-/// (a2)/(b2): same fixture with matching memory sections. In this fixture the stored subagent head
-/// and the fresh prompt both lack `"\n<memory>\n"`, so they already match and no edit is needed.
-/// NoUnpublishedPrefix (harness-lead): an aborted legacy child whose chat file gained the
-/// subagent system prompt from the wake's install, loaded by id through `session/load` by an
-/// interactive client. The reloaded session must not keep the subagent's prompt.
-/// Why this passes (probe at ad4e151b2, not the memory-section mismatch formal suggested in lab
-/// eddf098): the stored subagent head and the fresh prompt both lack the `"\n<memory>\n"` section
-/// (logged below), and the spawn prefix build keeps the stored subagent head (spawn.rs:1540-1550,
-/// prompt_build.rs:315-331 and :337-364). The head is replaced later: `load_session` restores the
-/// persisted model (session_setup.rs:1377, `restore_persisted_model`), the child is persisted as
-/// `test-model` and the restore resolves `grok-4.7`, and that model switch rewrites every System
-/// item to the interactive prompt (model_switch.rs:179-197). So this test does not cover B (the
-/// interactive reload keeping the subagent prompt when nothing replaces it).
-/// The `_meta.noReplay: true` on the in-process `session/load` is moot for this check: it is read
-/// only by replay (session_setup.rs:1500-1512), which runs after the spawn prefix build that decides
-/// the system prompt.
+
+/// (a3) NoUnpublishedPrefix / B: as (a), but the child's summary is rewritten so the persisted model
+/// is the one the interactive load restores (grok-4.7). No model switch, so the model-switch prompt
+/// rewrite (model_switch.rs:179-197) does not run (probe: skip_prompt_rewrite=true). The memory
+/// sections of the stored subagent head and the fresh prompt match (both lack `"\n<memory>\n"`).
+/// RED at base d65fb1fd and at head: the interactive reload keeps the wake-installed subagent prompt.
+/// The `_meta.noReplay: true` on the in-process `session/load` is moot: it is read only by replay
+/// (session_setup.rs:1500-1512), after the spawn prefix build.
+#[ignore = "pre-existing at d65fb1fd: legacy-child interactive reload keeps the subagent prompt (formal SpawnPrefixZ V 3/3/3, lab eddf098)"]
 #[tokio::test(flavor = "current_thread")]
-async fn interactive_session_load_of_an_aborted_legacy_child_with_matching_memory_sections_does_not_keep_the_subagent_prompt() {
+async fn interactive_session_load_of_an_aborted_legacy_child_with_the_same_model_does_not_keep_the_subagent_prompt() {
     use crate::session::storage::StorageAdapter;
     use xai_grok_sampling_types::conversation::ConversationItem;
     use xai_grok_tools::implementations::grok_build::task::backend::{
@@ -2142,6 +2135,14 @@ async fn interactive_session_load_of_an_aborted_legacy_child_with_matching_memor
                 has_memory_section_marker(&stored_system_prompt_txt)
             );
 
+            // (a3)/(b3): persist the model the interactive load restores (grok-4.7), so the load's
+            // model restore has nothing to switch and its prompt rewrite does not run.
+            {
+                let mut summary_json: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&summary_path).expect("summary")).expect("summary json");
+                summary_json["current_model_id"] = serde_json::Value::String("grok-4.7".into());
+                std::fs::write(&summary_path, serde_json::to_vec_pretty(&summary_json).expect("encode")).expect("set model");
+            }
             // Interactive `session/load` by id.
             use acp::Agent as _;
             use crate::agent::config::Config as AgentConfig;
@@ -2222,8 +2223,18 @@ async fn interactive_session_load_of_an_aborted_legacy_child_with_matching_memor
 /// The `_meta.noReplay: true` on the in-process `session/load` is moot for this check: it is read
 /// only by replay (session_setup.rs:1500-1512), which runs after the spawn prefix build that decides
 /// the system prompt.
+
+/// (b3) Drift reopen / B: as (b), but the child's summary is rewritten so the persisted model is the
+/// one the interactive load restores (grok-4.7). No model switch, so the model-switch prompt rewrite
+/// (model_switch.rs:179-197) does not run (probe: skip_prompt_rewrite=true). The stored "Current Date"
+/// is rewritten to 2001-02-03 before the interactive session/load. RED at base d65fb1fd and at head:
+/// it fails on the subagent-prompt assert, which comes before the stale-date assert, so the reload
+/// keeps the wake-installed subagent prompt (and with it the stored reminder).
+/// The `_meta.noReplay: true` on the in-process `session/load` is moot: it is read only by replay
+/// (session_setup.rs:1500-1512), after the spawn prefix build.
+#[ignore = "pre-existing at d65fb1fd: legacy-child interactive reload keeps the subagent prompt and its stale reminder (formal RemObsEquiv V 7/7/4, lab eddf098)"]
 #[tokio::test(flavor = "current_thread")]
-async fn interactive_session_load_of_an_aborted_legacy_child_with_matching_memory_sections_refreshes_the_stale_reminder() {
+async fn interactive_session_load_of_an_aborted_legacy_child_with_the_same_model_refreshes_the_stale_reminder() {
     use crate::session::storage::StorageAdapter;
     use xai_grok_sampling_types::conversation::ConversationItem;
     use xai_grok_tools::implementations::grok_build::task::backend::{
@@ -2341,6 +2352,14 @@ async fn interactive_session_load_of_an_aborted_legacy_child_with_matching_memor
             assert_ne!(stale_chat, aborted_chat, "fixture: the stored prompt has a Current Date");
             std::fs::write(&chat_path, &stale_chat).expect("stale date");
 
+            // (a3)/(b3): persist the model the interactive load restores (grok-4.7), so the load's
+            // model restore has nothing to switch and its prompt rewrite does not run.
+            {
+                let mut summary_json: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&summary_path).expect("summary")).expect("summary json");
+                summary_json["current_model_id"] = serde_json::Value::String("grok-4.7".into());
+                std::fs::write(&summary_path, serde_json::to_vec_pretty(&summary_json).expect("encode")).expect("set model");
+            }
             // Interactive `session/load` by id.
             use acp::Agent as _;
             use crate::agent::config::Config as AgentConfig;
