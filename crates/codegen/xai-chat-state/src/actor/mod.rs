@@ -522,6 +522,44 @@ impl ChatStateActor {
             ChatStateCommand::NativeProjectionPending { reply } => {
                 let _ = reply.send(self.state.native.pending_projection.is_some());
             }
+            ChatStateCommand::LivePendingDiscoveryItems { reply } => {
+                let items = match self.state.native.checkpoint.as_ref() {
+                    Some(checkpoint) => {
+                        let (indices, waiting_clients) = checkpoint.live_pending_view_protection();
+                        if let Some(&first) = indices.first() {
+                            self.state
+                                .conversation
+                                .iter()
+                                .enumerate()
+                                .skip(first)
+                                .filter(|(idx, item)| {
+                                    indices.binary_search(idx).is_ok()
+                                        || match item {
+                                            ConversationItem::Assistant(assistant) => {
+                                                assistant.tool_calls.iter().any(|tc| {
+                                                    waiting_clients
+                                                        .iter()
+                                                        .any(|id| id.as_str() == tc.id.as_ref())
+                                                })
+                                            }
+                                            ConversationItem::ToolResult(result) => {
+                                                waiting_clients.iter().any(|id| {
+                                                    id.as_str() == result.tool_call_id.as_str()
+                                                })
+                                            }
+                                            _ => false,
+                                        }
+                                })
+                                .map(|(_, item)| item.clone())
+                                .collect()
+                        } else {
+                            Vec::new()
+                        }
+                    }
+                    None => Vec::new(),
+                };
+                let _ = reply.send(items);
+            }
             ChatStateCommand::RegisterNativeHistoryOwner {
                 key,
                 lineage,

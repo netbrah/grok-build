@@ -1443,6 +1443,7 @@ fn native_validate_f_provenance(
 fn native_apply_f_budget(
     decision: &mut NativeHistoryDecision,
     prior: Option<&super::native_search_history::NativeFProvenance>,
+    selected: &[super::native_search_history::NativeSourceCoordinate],
 ) -> Result<(), super::native_search_history::NativeUnavailable> {
     use super::native_search_history::*;
     if let Some(prior) = prior {
@@ -1474,6 +1475,9 @@ fn native_apply_f_budget(
         }
         let mut bytes = 0usize;
         for member in &emitted {
+            if !selected.contains(&member.source) {
+                continue;
+            }
             let text = member
                 .neutral
                 .as_ref()
@@ -1536,7 +1540,9 @@ fn native_apply_f_budget(
         .f_provenance
         .groups
         .iter()
-        .filter(|group| group.disposition == NativeFDisposition::Strip)
+        .filter(|group| {
+            group.disposition == NativeFDisposition::Strip && selected.contains(&group.result)
+        })
         .max_by_key(|group| group.result.occurrence)
     {
         let member = decision
@@ -1758,21 +1764,33 @@ pub(super) fn prepare_native_history_reproject(
                     .primary
                     .iter()
                     .all(|member| selected.contains(&member.0));
-            let retained = native_completed_action(
-                whole_view,
-                active
-                    .dispositions
-                    .get(&group.record.key)
-                    .map(String::as_str),
-            )?;
-            (
+            let any_view = group
+                .record
+                .members
+                .iter()
+                .any(|source| selected.contains(source));
+            let action = if !any_view {
+                // kp-disc (formal hybrid): every member of this Completed group is absent
+                // from the current view (e.g. all ledger links became SourceOnly after a
+                // compaction). Strip emits neither raw Discovery nor neutral text, so no
+                // stale Keep or phantom output trips checked_native_messages or
+                // validate_output_mapping.
+                NativeHistoryAction::Strip
+            } else {
+                let retained = native_completed_action(
+                    whole_view,
+                    active
+                        .dispositions
+                        .get(&group.record.key)
+                        .map(String::as_str),
+                )?;
                 if retained == NativeHistoryAction::Keep {
                     policy
                 } else {
                     retained
-                },
-                Vec::new(),
-            )
+                }
+            };
+            (action, Vec::new())
         } else {
             if group.state == NativeGroupState::LivePending
                 && group.primary[0].2.family == NativeReplayFamily::ResponsesServer
@@ -1885,7 +1903,7 @@ pub(super) fn prepare_native_history_reproject(
                         | NativeHistoryAction::AwaitResults
                         | NativeHistoryAction::ContinueOriginal
                 );
-            let emit_neutral = duplicate_of.is_none();
+            let emit_neutral = duplicate_of.is_none() && selected.contains(coordinate);
             decision.members.push(NativePreparedMember {
                 source: coordinate.clone(),
                 action,
@@ -1910,7 +1928,7 @@ pub(super) fn prepare_native_history_reproject(
     decision
         .members
         .sort_by_key(|member| member.source.occurrence);
-    native_apply_f_budget(&mut decision, input.prior_f)?;
+    native_apply_f_budget(&mut decision, input.prior_f, selected)?;
     Ok(decision)
 }
 
