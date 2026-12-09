@@ -495,7 +495,7 @@ impl SessionActor {
     /// actor and serializes with turn pushes, so it is safe even if a turn started meanwhile.
     /// An injected manifest block on the head is kept only while memory is on; turning memory
     /// off must also take the remembered notes out of context, as resume does.
-    async fn publish_agent_prompt(&self) {
+    pub(super) async fn publish_agent_prompt(&self) {
         self.abort_and_clear_prefire().await;
         let (system_prompt, persisted_context, memory_v2_enabled) = {
             let agent = self.agent.borrow();
@@ -524,7 +524,7 @@ impl SessionActor {
             Some(block) => format!("{}\n\n{block}", system_prompt.trim_end_matches('\n')),
             None => system_prompt,
         };
-        self.chat_state_handle.replace_system_head(&head).await;
+        self.chat_state_handle.replace_system_head_guarded(&head).await;
         tracing::info!(
             session_id = %self.session_info.id.0,
             memory_v2_enabled,

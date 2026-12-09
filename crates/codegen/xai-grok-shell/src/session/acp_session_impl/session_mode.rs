@@ -157,7 +157,7 @@ impl SessionActor {
                     break;
                 }
             }
-            self.chat_state_handle.replace_conversation(conversation);
+            self.chat_state_handle.replace_conversation_guarded(conversation);
         }
     }
     /// Only a real user turn declares a mode.
