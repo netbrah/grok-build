@@ -2686,10 +2686,12 @@ fn kp_compact_race_result_between_retention_read_and_replace_survives() {
         let handle = fixture.session.actor.chat_state_handle.clone();
         super::compaction::AFTER_RETENTION_READ.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(move || {
-                handle.push_tool_result(ConversationItem::tool_result(
-                    KP_DISC_PAR_CALLS[1],
-                    format!("kp-disc result {}", KP_DISC_PAR_CALLS[1]),
-                ));
+                Box::pin(async move {
+                    handle.push_tool_result(ConversationItem::tool_result(
+                        KP_DISC_PAR_CALLS[1],
+                        format!("kp-disc result {}", KP_DISC_PAR_CALLS[1]),
+                    ));
+                })
             }));
         });
         let mem = kp_disc_compact(&fixture).await;
@@ -2710,5 +2712,123 @@ fn kp_compact_race_result_between_retention_read_and_replace_survives() {
             assert_eq!(calls, KP_DISC_PAR_CALLS, "the wire lost a parallel call");
             assert_eq!(results, calls, "the wire leaves a parallel call unanswered");
         }
+    });
+}
+
+/// Flatten a wire body into `kind:id` tokens in order: `call:<id>`, `result:<id>`, `text`.
+fn kp_race_wire_sequence(body: &Value) -> Vec<String> {
+    let mut sequence = Vec::new();
+    for message in body["messages"].as_array().into_iter().flatten() {
+        for block in message["content"].as_array().into_iter().flatten() {
+            match block["type"].as_str() {
+                Some("tool_use") => {
+                    sequence.push(format!("call:{}", block["id"].as_str().unwrap_or("")))
+                }
+                Some("tool_result") => sequence.push(format!(
+                    "result:{}",
+                    block["tool_use_id"].as_str().unwrap_or("")
+                )),
+                Some("text") => sequence.push("text".to_string()),
+                Some(other) => sequence.push(other.to_string()),
+                None => {}
+            }
+        }
+    }
+    sequence
+}
+
+/// (3) The carried result of the late sibling sits right after its call's group on the next
+/// Selected send, not after the compaction summary.
+#[test]
+fn kp_compact_race_carried_result_sits_right_after_its_call_on_the_wire() {
+    n15_local(async {
+        let fixture = kp_disc_parallel_pending_fixture(1).await;
+        let handle = fixture.session.actor.chat_state_handle.clone();
+        super::compaction::AFTER_RETENTION_READ.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                Box::pin(async move {
+                    handle.push_tool_result(ConversationItem::tool_result(
+                        KP_DISC_PAR_CALLS[1],
+                        format!("kp-disc result {}", KP_DISC_PAR_CALLS[1]),
+                    ));
+                })
+            }));
+        });
+        let mem = kp_disc_compact(&fixture).await;
+        assert_eq!(kp_disc_result_ids(&mem), KP_DISC_PAR_CALLS, "{}", kp_disc_kinds(&mem));
+        let turn = kp_bud_run(&fixture, 1_000_000, true).await;
+        assert!(!turn.samples().is_empty(), "the next Selected turn did not sample");
+        for body in turn.samples() {
+            let sequence = kp_race_wire_sequence(body);
+            let first_call = sequence
+                .iter()
+                .position(|token| token == &format!("call:{}", KP_DISC_PAR_CALLS[0]))
+                .expect("the wire has the first parallel call");
+            let group: Vec<String> = sequence[first_call..].iter().take(4).cloned().collect();
+            assert_eq!(
+                group,
+                vec![
+                    format!("call:{}", KP_DISC_PAR_CALLS[0]),
+                    format!("call:{}", KP_DISC_PAR_CALLS[1]),
+                    format!("result:{}", KP_DISC_PAR_CALLS[0]),
+                    format!("result:{}", KP_DISC_PAR_CALLS[1]),
+                ],
+                "the carried result is not right after its call's group: {sequence:?}"
+            );
+        }
+    });
+}
+
+/// (2) The hook shortens memory by one item (a guarded replace that installs) after the
+/// retention read, so the snapshot is longer than memory. The compaction must then be refused
+/// with `compaction_not_committed`, and memory stays as the shortening left it. A shell that
+/// passes `0` as the snapshot disables the stale-snapshot check for every compaction, so it
+/// installs the stale image here and fails this test.
+#[test]
+fn kp_compact_race_memory_shortened_after_the_retention_read_refuses_the_compaction() {
+    n15_local(async {
+        let fixture = kp_disc_parallel_pending_fixture(1).await;
+        let handle = fixture.session.actor.chat_state_handle.clone();
+        let shortened = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = shortened.clone();
+        super::compaction::AFTER_RETENTION_READ.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                Box::pin(async move {
+                    let mut shorter = handle.get_conversation().await;
+                    shorter.pop();
+                    assert!(
+                        handle.replace_conversation_guarded_acked(shorter).await,
+                        "setup: the shortening replace installed"
+                    );
+                    *record.lock().unwrap() = handle.get_conversation().await;
+                })
+            }));
+        });
+        fixture.server.enqueue_response("/v1/messages", kp_bud_summary());
+        let compacted = fixture
+            .session
+            .actor
+            .run_compact_only(
+                super::compaction::AutoCompactTriggerInfo {
+                    tokens_used: 10_000,
+                    context_window: 1,
+                    percentage: 100,
+                    reason_override: None,
+                },
+                false,
+            )
+            .await;
+        let error = format!("{:?}", compacted.as_ref().err());
+        assert!(
+            compacted.is_err() && error.contains("compaction_not_committed"),
+            "the compaction over a shortened history was not refused: {compacted:?}"
+        );
+        let mem = n15_memory(&fixture).await;
+        assert_eq!(
+            n15_jsonl(&mem),
+            n15_jsonl(&shortened.lock().unwrap()),
+            "memory changed after the refused compaction: {}",
+            kp_disc_kinds(&mem)
+        );
     });
 }
