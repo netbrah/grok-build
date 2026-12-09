@@ -2779,19 +2779,28 @@ fn kp_compact_race_carried_result_sits_right_after_its_call_on_the_wire() {
     });
 }
 
-/// (2) The hook rewinds memory to before its first prompt after the retention read, so the
-/// snapshot is longer than memory: the compaction must be refused with
-/// `compaction_not_committed`, and memory stays as the rewind left it.
+/// (2) The hook shortens memory by one item (a guarded replace that installs) after the
+/// retention read, so the snapshot is longer than memory. The compaction must then be refused
+/// with `compaction_not_committed`, and memory stays as the shortening left it. A shell that
+/// passes `0` as the snapshot disables the stale-snapshot check for every compaction, so it
+/// installs the stale image here and fails this test.
 #[test]
-fn kp_compact_race_memory_rewound_after_the_retention_read_refuses_the_compaction() {
+fn kp_compact_race_memory_shortened_after_the_retention_read_refuses_the_compaction() {
     n15_local(async {
         let fixture = kp_disc_parallel_pending_fixture(1).await;
         let handle = fixture.session.actor.chat_state_handle.clone();
-        handle.increment_prompt_index();
+        let shortened = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = shortened.clone();
         super::compaction::AFTER_RETENTION_READ.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(move || {
                 Box::pin(async move {
-                    handle.truncate_to_prompt_index(0).await;
+                    let mut shorter = handle.get_conversation().await;
+                    shorter.pop();
+                    assert!(
+                        handle.replace_conversation_guarded_acked(shorter).await,
+                        "setup: the shortening replace installed"
+                    );
+                    *record.lock().unwrap() = handle.get_conversation().await;
                 })
             }));
         });
@@ -2812,11 +2821,12 @@ fn kp_compact_race_memory_rewound_after_the_retention_read_refuses_the_compactio
         let error = format!("{:?}", compacted.as_ref().err());
         assert!(
             compacted.is_err() && error.contains("compaction_not_committed"),
-            "the compaction over a rewound history was not refused: {compacted:?}"
+            "the compaction over a shortened history was not refused: {compacted:?}"
         );
         let mem = n15_memory(&fixture).await;
-        assert!(
-            mem.len() <= 1,
+        assert_eq!(
+            n15_jsonl(&mem),
+            n15_jsonl(&shortened.lock().unwrap()),
             "memory changed after the refused compaction: {}",
             kp_disc_kinds(&mem)
         );
