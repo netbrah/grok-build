@@ -712,7 +712,145 @@ fn a_committed_provider_pair_seeds_cross_response_idempotence_without_spending_b
 }
 
 #[test]
-fn five_discovery_responses_allow_exactly_four_followups_and_persist_the_fifth_empty_pair() {
+fn five_client_searches_with_tool_progress_deliver_results_and_final_answer() {
+    on_session_stack(|| {
+        run_paused(|| async {
+            let server = MockInferenceServer::start_with_models(vec![MockModelEntry::new("test")])
+                .await
+                .expect("mock inference server");
+            for index in 0..5 {
+                server.enqueue_response(
+                    "/v1/responses",
+                    discovery_only_response(&[lone_client_call_item(&format!(
+                        "call_PROGRESS{index}"
+                    ))]),
+                );
+                if index < 4 {
+                    server.enqueue_response(
+                        "/v1/responses",
+                        discovery_only_response(&[ordinary_call_item(&format!(
+                            "ordinary_PROGRESS{index}"
+                        ))]),
+                    );
+                }
+            }
+            server.enqueue_response(
+                "/v1/responses",
+                discovery_only_response(&[serde_json::json!({
+                    "type": "message", "id": "msg_PROGRESS", "role": "assistant", "status": "completed",
+                    "content": [{"type": "output_text", "text": "All five searches finished.", "annotations": []}]
+                })]),
+            );
+            let mut fixture = native_answer_actor(&server).await;
+            seed_codex_family(&fixture.actor).await;
+            seed_searchable_mcp(&fixture.actor);
+            install_ordinary_tool(&fixture.actor).await;
+            let outcome = run_discovery_turn(&server, &fixture.actor, "req-search-progress").await;
+            pump_local_tasks().await;
+            assert!(matches!(outcome, Ok(TurnOutcome::Completed {
+                ref tools_called, stop: CompletedStop::EndTurn, ..
+            }) if tools_called == &["todo_write", "todo_write", "todo_write", "todo_write"]));
+            assert_eq!(server.request_count_for("/v1/responses"), 10);
+            let inputs = request_inputs(&server);
+            for index in 0..5 {
+                assert_native_pair(
+                    &inputs[index * 2 + 1],
+                    &format!("call_PROGRESS{index}"),
+                    vec![shipping_tool_definition()],
+                );
+            }
+            for index in 0..4 {
+                assert_ordinary_result(&inputs[9], &format!("ordinary_PROGRESS{index}"));
+            }
+            let mut messages = Vec::new();
+            while let Ok(event) = fixture.event_rx.try_recv() {
+                if let SessionEvent::Notification(SessionNotification::Acp(notification)) = event
+                    && let acp::SessionUpdate::AgentMessageChunk(chunk) = notification.update
+                {
+                    messages.push(serde_json::to_value(chunk).unwrap());
+                }
+            }
+            assert!(
+                messages
+                    .iter()
+                    .any(|chunk| chunk.to_string().contains("All five searches finished."))
+            );
+        });
+    });
+}
+
+#[test]
+fn search_only_turn_delivers_pause_reminder_then_stops_with_visible_notice() {
+    on_session_stack(|| {
+        run_paused(|| async {
+            let server = MockInferenceServer::start_with_models(vec![MockModelEntry::new("test")])
+                .await
+                .expect("mock inference server");
+            for index in 0..8 {
+                server.enqueue_response(
+                    "/v1/responses",
+                    discovery_only_response(&[lone_client_call_item(&format!(
+                        "call_PAUSE{index}"
+                    ))]),
+                );
+            }
+            let mut fixture = native_answer_actor(&server).await;
+            seed_codex_family(&fixture.actor).await;
+            seed_searchable_mcp(&fixture.actor);
+            let outcome = run_discovery_turn(&server, &fixture.actor, "req-search-pause").await;
+            pump_local_tasks().await;
+            assert!(matches!(
+                outcome,
+                Ok(TurnOutcome::Completed {
+                    stop: CompletedStop::EndTurn,
+                    ..
+                })
+            ));
+            let inputs = request_inputs(&server);
+            assert_eq!(
+                inputs.len(),
+                6,
+                "deliver the paused fifth answer before stopping"
+            );
+            assert_native_pair(&inputs[5], "call_PAUSE4", vec![]);
+            let reminder = "Tool search is paused after 4 searches without using a tool; use the tools already loaded or answer.";
+            assert!(
+                inputs[5]
+                    .iter()
+                    .any(|item| item.to_string().contains(reminder))
+            );
+            let mut messages = Vec::new();
+            while let Ok(event) = fixture.event_rx.try_recv() {
+                if let SessionEvent::Notification(SessionNotification::Acp(notification)) = event
+                    && let acp::SessionUpdate::AgentMessageChunk(chunk) = notification.update
+                {
+                    messages.push(serde_json::to_value(chunk).unwrap());
+                }
+            }
+            assert!(
+                messages.iter().any(|chunk| chunk.to_string().contains(
+                    "The turn stopped because the model kept searching for tools without using one."
+                )),
+                "the user must receive the stop notice"
+            );
+            let items = transcript_discovery_items(&fixture.actor).await;
+            for index in 0..6 {
+                assert_native_pair(
+                    &items,
+                    &format!("call_PAUSE{index}"),
+                    if index < 4 {
+                        vec![shipping_tool_definition()]
+                    } else {
+                        vec![]
+                    },
+                );
+            }
+        });
+    });
+}
+
+#[test]
+fn bounded_discovery_delivers_the_fifth_empty_pair_and_persists_the_sixth() {
     on_session_stack(|| {
         run_paused(|| async {
             let server = MockInferenceServer::start_with_models(vec![MockModelEntry::new("test")])
@@ -735,8 +873,8 @@ fn five_discovery_responses_allow_exactly_four_followups_and_persist_the_fifth_e
             assert!(outcome.is_ok(), "bounded discovery must complete the turn");
             assert_eq!(
                 server.request_count_for("/v1/responses"),
-                5,
-                "four discovery continuations permit five requests, never a sixth"
+                6,
+                "the final follow-up delivers the paused answer before the visible stop"
             );
             let inputs = request_inputs(&server);
             for (request_index, input) in inputs.iter().enumerate().skip(1) {
@@ -752,7 +890,11 @@ fn five_discovery_responses_allow_exactly_four_followups_and_persist_the_fifth_e
                     assert_native_pair(
                         input,
                         &format!("call_J086FOLLOWUP{call_index}"),
-                        vec![shipping_tool_definition()],
+                        if call_index < 4 {
+                            vec![shipping_tool_definition()]
+                        } else {
+                            vec![]
+                        },
                     );
                 }
             }
@@ -762,17 +904,17 @@ fn five_discovery_responses_allow_exactly_four_followups_and_persist_the_fifth_e
                     .iter()
                     .filter(|item| item["type"] == "tool_search_call")
                     .count(),
-                5
+                6
             );
             assert_eq!(
                 final_items
                     .iter()
                     .filter(|item| item["type"] == "tool_search_output")
                     .count(),
-                5,
-                "the fifth accepted discovery call must persist its empty paired output"
+                6,
+                "the notice-ending sixth call must still persist its empty paired output"
             );
-            for index in 0..5 {
+            for index in 0..6 {
                 let tools = if index < 4 {
                     vec![shipping_tool_definition()]
                 } else {
@@ -785,7 +927,7 @@ fn five_discovery_responses_allow_exactly_four_followups_and_persist_the_fifth_e
 }
 
 #[test]
-fn exhausted_discovery_budgets_still_pair_and_dispatch_a_mixed_fifth_response() {
+fn a_mixed_fifth_response_resets_discovery_budgets_and_dispatches_the_tool() {
     on_session_stack(|| {
         run_paused(|| async {
             let server = MockInferenceServer::start_with_models(vec![MockModelEntry::new("test")])
@@ -835,12 +977,11 @@ fn exhausted_discovery_budgets_still_pair_and_dispatch_a_mixed_fifth_response() 
             let final_input = &inputs[5];
             assert_ordinary_result(final_input, "ordinary_J086EXHAUST");
             for index in 0..5 {
-                let tools = if index < 4 {
-                    vec![shipping_tool_definition()]
-                } else {
-                    vec![]
-                };
-                assert_native_pair(final_input, &format!("call_J086EXHAUST{index}"), tools);
+                assert_native_pair(
+                    final_input,
+                    &format!("call_J086EXHAUST{index}"),
+                    vec![shipping_tool_definition()],
+                );
             }
         });
     });
