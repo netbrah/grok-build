@@ -1,0 +1,29 @@
+diff --git a/crates/codegen/xai-grok-shell/src/agent/subagent/tests/wake.rs b/crates/codegen/xai-grok-shell/src/agent/subagent/tests/wake.rs
+index 36fa014e4..a5123b144 100644
+--- a/crates/codegen/xai-grok-shell/src/agent/subagent/tests/wake.rs
++++ b/crates/codegen/xai-grok-shell/src/agent/subagent/tests/wake.rs
+@@ -776,10 +776,20 @@ async fn unacked_wake_start_and_abort_fail_closed_without_parking_runner() {
+                 SubagentSnapshotStatus::Completed { ref output, .. }
+                     if output == "completed output"
+             ));
+-            assert_eq!(
+-                std::fs::read(child_session_dir.join("chat_history.jsonl"))
+-                    .expect("transcript after timeout"),
+-                prior_transcript
++            // formal (b) probe, local only: the guarded spawn install left its prefix in front of
++            // the untouched prior transcript, and nothing from the aborted wake.
++            let after_timeout = std::fs::read(child_session_dir.join("chat_history.jsonl"))
++                .expect("transcript after timeout");
++            assert!(after_timeout.ends_with(&prior_transcript), "prior transcript kept as the tail");
++            let prefix_rows: Vec<serde_json::Value> = after_timeout[..after_timeout.len() - prior_transcript.len()]
++                .split(|byte| *byte == b'\n')
++                .filter(|line| !line.is_empty())
++                .map(|line| serde_json::from_slice(line).expect("prefix row"))
++                .collect();
++            assert!(
++                prefix_rows.iter().all(|row| row["type"] == "system"
++                    || row.get("synthetic_reason").and_then(serde_json::Value::as_str) == Some("project_instructions")),
++                "only the spawned prefix precedes the prior transcript: {prefix_rows:?}"
+             );
+             assert_eq!(
+                 std::fs::read(meta_dir.path().join("meta.json")).expect("metadata after timeout"),
