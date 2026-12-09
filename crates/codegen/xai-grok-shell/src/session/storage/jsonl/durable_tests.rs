@@ -3149,6 +3149,41 @@ async fn native_wedge_guarded_plain_replace_over_a_missing_chat_file_expecting_b
     assert!(std::fs::symlink_metadata(&chat).is_err(), "a refused replace created the chat file");
 }
 
+/// M57: the digest-named quarantine name is a symlink to a copy holding the loaded bytes. Only a
+/// regular file under the quarantine name is a durable copy, so the load must refuse to hand out
+/// a pin (and leave the symlink alone); every rewrite stays refused.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn native_wedge_lossy_load_with_a_symlinked_digest_quarantine_hands_out_no_pin() {
+    use xai_chat_state::persistence::native::digest;
+    tokio::task::LocalSet::new().run_until(async {
+        let (fixture, _history, _head, _) = native_wedge_legacy().await;
+        let chat = fixture.directory.path().join("chat_history.jsonl");
+        let canonical = std::fs::read(&chat).unwrap();
+        let mut raw = Vec::new();
+        for (index, line) in canonical.split(|byte| *byte == b'\n').filter(|line| !line.is_empty()).enumerate() {
+            raw.extend_from_slice(&[line, b"\n".as_slice()].concat());
+            if index == 0 {
+                raw.extend_from_slice(b"{\"type\":\"discovery\",\"content\":\"torn\n");
+            }
+        }
+        std::fs::write(&chat, &raw).unwrap();
+        // An older quarantine with other bytes, so the copy goes to the digest-named path.
+        std::fs::write(chat.with_extension("jsonl.corrupt"), b"older quarantine bytes\n").unwrap();
+        let target = fixture.directory.path().join("symlinked_quarantine_target.jsonl");
+        std::fs::write(&target, &raw).unwrap();
+        let digest = digest(&raw);
+        let named = chat.with_extension(format!("jsonl.corrupt.{}", &digest[..16]));
+        std::os::unix::fs::symlink(&target, &named).unwrap();
+        let adapter = JsonlStorageAdapter::with_explicit_session_dir(fixture.directory.path().to_path_buf());
+        let full = adapter.load_session(&fixture.info).await.unwrap();
+        assert!(full.chat_pin.is_none(), "a symlink under the digest-named quarantine name was trusted as the durable copy");
+        assert!(std::fs::symlink_metadata(&named).unwrap().file_type().is_symlink(), "the symlink was replaced");
+        assert_eq!(std::fs::read(&target).unwrap(), raw);
+        assert_eq!(std::fs::read(&chat).unwrap(), raw, "the load changed the chat file");
+    }).await;
+}
+
 /// NoClobber, plain arm: the legacy head is already stale (an earlier plain write), so stalehead
 /// lets a plain rewrite through; a foreign write after memory's load makes its `before` stale,
 /// and the `before` check alone refuses it.
