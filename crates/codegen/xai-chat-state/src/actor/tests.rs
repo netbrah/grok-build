@@ -17731,3 +17731,96 @@ async fn kpw6c_guarded_acked_replace_replies_false_when_the_rewrite_fails() {
     assert!(!outcome.await.unwrap(), "a refused rewrite was reported as landed");
     assert_eq!(n15w_jsonl(&actor.state.conversation), n15w_jsonl(&before), "memory took a refused image");
 }
+
+// ---------------------------------------------------------------------------
+// kp-disc (formal hybrid): a rewrite never drops a live pending Discovery group.
+// ---------------------------------------------------------------------------
+
+/// A LivePending Committed response: one Discovery `server_tool_use` and two parallel client
+/// calls, anchored so `prepare_rewrite` can build its first compound.
+fn kp_disc_live_parallel() -> (S3lCheckpoint, Vec<ConversationItem>) {
+    let (mut base, items, _) = kpb_committed(vec![
+        s3l_json!({"type":"server_tool_use","id":"s1","name":"tool_search_tool_regex","input":{"query":"lookup"}}),
+        s3l_json!({"type":"tool_use","id":"c1","name":"alpha__lookup","input":{}}),
+        s3l_json!({"type":"tool_use","id":"c2","name":"alpha__lookup","input":{}}),
+    ]);
+    assert!(kpb_states(&base).contains(&"LivePending".to_string()), "setup: LivePending");
+    assert!(!base.compound_lineage && base.record.generation > 0, "setup");
+    base.authority_digest = None;
+    base.legacy_anchor = Some(kpb_legacy_head_digest(&base, "kpb-legacy"));
+    (base, items)
+}
+
+/// `live_pending_view_protection` names the pending Discovery member's view item and every
+/// client call of the response, and nothing once the group is Completed.
+#[test]
+fn kp_disc_live_pending_view_protection_names_the_member_and_every_waiting_client() {
+    let (live, _) = kp_disc_live_parallel();
+    let (indices, waiting) = live.live_pending_view_protection();
+    assert_eq!(indices, vec![0], "the pending Discovery member's view item");
+    assert_eq!(waiting, vec!["c1".to_string(), "c2".to_string()], "every parallel client call");
+    let (completed, _, _) = kpb_completed();
+    assert_eq!(completed.live_pending_view_protection(), (Vec::new(), Vec::new()));
+}
+
+/// `prepare_rewrite_from` refuses a rewrite that drops the pending member (`Incomplete`),
+/// accepts one that keeps it, and still lets a Completed group go.
+#[test]
+fn kp_disc_prepare_rewrite_refuses_dropping_a_live_pending_member() {
+    let (live, items) = kp_disc_live_parallel();
+    let summary = ConversationItem::user("kp-disc summary");
+    let mut kept = vec![summary.clone()];
+    kept.extend(items.iter().cloned());
+    assert!(live.prepare_rewrite(&items, &kept).is_ok(), "keeping the pending group is a valid rewrite");
+    assert_eq!(
+        live.prepare_rewrite(&items, std::slice::from_ref(&summary)).err(),
+        Some(S3lUnavailable::Incomplete),
+        "dropping the pending Discovery member must be refused"
+    );
+    let mut without_member = vec![summary];
+    without_member.extend(items[1..].iter().cloned());
+    assert_eq!(
+        live.prepare_rewrite(&items, &without_member).err(),
+        Some(S3lUnavailable::Incomplete),
+        "dropping only the Discovery member (keeping the client calls) must be refused"
+    );
+    let (mut completed, citems, _) = kpb_completed();
+    completed.authority_digest = None;
+    completed.legacy_anchor = Some(kpb_legacy_head_digest(&completed, "kpb-legacy"));
+    assert!(completed.prepare_rewrite(&citems, &n15_compacted()).is_ok(), "a Completed group may be dropped");
+}
+
+/// `extends` (via `rewrite_extends`) refuses a rewrite checkpoint whose accounting link for a
+/// live pending member lost its view item. The rewrite is built from a Completed group, then
+/// both sides are marked LivePending so the group and lifecycle comparisons agree and only the
+/// live-pending clause can refuse.
+#[test]
+fn kp_disc_rewrite_extends_refuses_a_live_pending_member_dropped_from_the_view() {
+    let (mut base, items, _) = kpb_completed();
+    base.authority_digest = None;
+    base.legacy_anchor = Some(kpb_legacy_head_digest(&base, "kpb-legacy"));
+    let write = base.prepare_rewrite(&items, &n15_compacted()).expect("the anchored first compound");
+    let next = (*write.checkpoint).clone();
+    assert!(
+        next.ledger.accounting.iter().any(|link| link.view_item.is_none()),
+        "setup: the rewrite dropped a member from the view"
+    );
+    assert_eq!(next.extends(&base), Ok(()), "control: a Completed group may leave the view");
+    let mark_pending = |checkpoint: &mut S3lCheckpoint| {
+        for group in &mut checkpoint.ledger.groups {
+            group.state = "LivePending".into();
+        }
+    };
+    let (mut pending_base, mut pending_next) = (base.clone(), next.clone());
+    mark_pending(&mut pending_base);
+    mark_pending(&mut pending_next);
+    assert!(
+        !pending_base.live_pending_view_protection().0.is_empty(),
+        "setup: the marked group is a live pending member"
+    );
+    assert_eq!(
+        pending_next.extends(&pending_base).err(),
+        Some(S3lUnavailable::InvalidReference),
+        "a live pending member must not leave the view through a rewrite"
+    );
+}
