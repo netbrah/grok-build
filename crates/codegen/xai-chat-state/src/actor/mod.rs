@@ -958,10 +958,10 @@ impl ChatStateActor {
                 snapshot_len,
                 reply,
             } => {
-                // kp-compact-race: the replace's base is the conversation at this command, so a
-                // result processed since the retention read is inside the base. Carry it into the
-                // image here, for the settling and the plain path alike.
-                if !self.carry_results_after_snapshot(&mut items, snapshot_len) {
+                // kp-compact-race: the replace's base is the conversation at this command, so
+                // anything processed since the retention read is inside the base. Carry that
+                // window into the image here, for the settling and the plain path alike.
+                if !self.carry_window_after_snapshot(&mut items, snapshot_len) {
                     let _ = reply.send(false);
                     return;
                 }

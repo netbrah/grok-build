@@ -2873,10 +2873,13 @@ fn kp_compact_window_new_tool_call_in_the_window_survives_and_its_later_result_p
         );
         handle.push_tool_result(ConversationItem::tool_result("toolu_kp_win_b", "kp-win result b"));
         fixture.fifo_flush().await;
-        let turn = kp_bud_run(&fixture, 1_000_000, true).await;
+        // An Inactive send: the window's call is a plain assistant item pushed outside the native
+        // capture, which a Selected send refuses with or without a compaction (the new call of a
+        // real native turn goes through the capture). The pairing is what this test checks.
+        let turn = kp_bud_run(&fixture, 1_000_000, false).await;
         assert!(
             !turn.samples().is_empty(),
-            "the next Selected turn did not sample: {:?}",
+            "the next turn did not sample: {:?}",
             n15_error_field(&turn.outcome, "message")
         );
         for body in turn.samples() {
