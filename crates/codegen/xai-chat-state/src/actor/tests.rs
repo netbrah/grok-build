@@ -17859,3 +17859,102 @@ fn kp_disc_selected_view_coordinates_leave_source_only_links_out_of_the_derivati
         "an all-SourceOnly Completed group derives Strip"
     );
 }
+
+// ---------------------------------------------------------------------------
+// kp-compact-race: a tool result processed between the compaction's retention read and its
+// replace must survive. The replace takes the whole conversation as its base, so without the
+// snapshot length a result that landed in the window is inside the base and the image drops it.
+// ---------------------------------------------------------------------------
+
+/// The compaction's retention read: the live pending items, and the conversation length at the
+/// read. Memory's length is read straight from the actor, so nothing can land between the two.
+async fn kp_race_retention_read(actor: &mut ChatStateActor) -> (Vec<ConversationItem>, usize) {
+    let (reply, items) = tokio::sync::oneshot::channel();
+    actor
+        .handle_command(crate::commands::ChatStateCommand::LivePendingDiscoveryItems { reply })
+        .await;
+    (items.await.unwrap(), actor.state.conversation.len())
+}
+
+/// The compaction's replace, as the acked command the shell sends.
+async fn kp_race_replace(
+    actor: &mut ChatStateActor,
+    image: Vec<ConversationItem>,
+    _snapshot_len: usize,
+) -> bool {
+    let (reply, outcome) = tokio::sync::oneshot::channel();
+    actor
+        .handle_command(crate::commands::ChatStateCommand::ReplaceConversationForCompactionAcked {
+            items: image,
+            reply,
+        })
+        .await;
+    outcome.await.unwrap()
+}
+
+fn kp_race_result_ids(items: &[ConversationItem]) -> Vec<String> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::ToolResult(result) => Some(result.tool_call_id.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The settling path (a compound authority): c1's result is pushed after the retention read and
+/// before the replace. The retained group answers c1 at the end of the compacted history and
+/// the checkpoint still matches memory.
+#[tokio::test]
+async fn kp_race_result_between_retention_read_and_compound_replace_survives() {
+    let (base, items) = kp_disc_live_parallel();
+    let disk = KpbDisk::with(&base);
+    let mut actor = kpb_session(&items, &disk).await;
+    assert!(actor.rewrites_settle(), "setup: the settling path");
+    let (retained, snapshot_len) = kp_race_retention_read(&mut actor).await;
+    assert!(!retained.is_empty(), "setup: the group is live pending");
+    let mut image = vec![ConversationItem::user("kp-race summary")];
+    image.extend(retained);
+    actor.push_tool_result(ConversationItem::tool_result("c1", "kp-race late result"));
+    assert!(kp_race_replace(&mut actor, image, snapshot_len).await, "the compaction did not install");
+    assert_eq!(
+        kp_race_result_ids(&actor.state.conversation),
+        vec!["c1".to_string()],
+        "the result that landed after the retention read was dropped by the replace"
+    );
+    assert_eq!(
+        actor.state.native.checkpoint.as_ref().unwrap().matches_history(&actor.state.conversation),
+        Ok(()),
+        "the checkpoint no longer describes memory"
+    );
+}
+
+/// The plain path (no settling storage, `!rewrites_settle`): the replace installs at once, so
+/// a result that landed after the retention read is dropped the same way.
+#[tokio::test]
+async fn kp_race_result_between_retention_read_and_plain_replace_survives() {
+    let call = |id: &str| xai_grok_sampling_types::ToolCall {
+        namespace: None,
+        id: id.into(),
+        name: "alpha__lookup".to_string(),
+        arguments: "{}".into(),
+    };
+    let assistant = ConversationItem::assistant_tool_calls(vec![call("c1"), call("c2")]);
+    let h = TestHarness::new();
+    h.handle.push_assistant_response(assistant.clone());
+    h.handle.push_tool_result(ConversationItem::tool_result("c1", "first"));
+    let snapshot_len = h.handle.get_conversation_len().await;
+    let image = vec![
+        ConversationItem::user("kp-race summary"),
+        assistant,
+        ConversationItem::tool_result("c1", "first"),
+    ];
+    h.handle.push_tool_result(ConversationItem::tool_result("c2", "kp-race late result"));
+    let _ = snapshot_len;
+    assert!(h.handle.replace_conversation_for_compaction_acked(image).await, "the compaction did not install");
+    assert_eq!(
+        kp_race_result_ids(&h.handle.get_conversation().await),
+        vec!["c1".to_string(), "c2".to_string()],
+        "the result that landed after the retention read was dropped by the replace"
+    );
+}

@@ -204,6 +204,13 @@ impl From<PrefireOutcome> for PrefirePass1Run {
         }
     }
 }
+/// Test hook: runs once, on the compaction task, right after the retention read and before the
+/// replace is sent, so a test can land a chat-state command inside that window deterministically.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_RETENTION_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
 #[cfg(test)]
 #[path = "compaction_codex_remote_v2_tests.rs"]
 mod codex_remote_compaction_v2_tests;
@@ -1648,6 +1655,10 @@ impl SessionActor {
     /// compacted candidate (matched by item digest in order) so the rewrite preserves them.
     async fn retain_live_pending_discovery_items(&self, history: &mut Vec<ConversationItem>) {
         let pending = self.chat_state_handle.live_pending_discovery_items().await;
+        #[cfg(test)]
+        if let Some(hook) = AFTER_RETENTION_READ.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
         if pending.is_empty() {
             return;
         }
