@@ -911,10 +911,26 @@ async fn rejected_deferred_start_restores_prior_without_publication() {
                 std::fs::read(meta_dir.path().join("meta.json")).expect("restored metadata"),
                 prior_meta
             );
+            // Ruling A: the abort recounts `num_messages` from updates.jsonl, so the restored
+            // summary equals the prior bytes except for that field.
+            let restored_summary_json: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(child_session_dir.join("summary.json")).expect("restored summary"),
+            )
+            .expect("restored summary json");
+            let mut prior_summary_json: serde_json::Value =
+                serde_json::from_slice(&prior_summary).expect("prior summary json");
+            let updates_lines = std::fs::read_to_string(child_session_dir.join("updates.jsonl"))
+                .expect("updates file")
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .count();
             assert_eq!(
-                std::fs::read(child_session_dir.join("summary.json")).expect("restored summary"),
-                prior_summary
+                restored_summary_json["num_messages"].as_u64(),
+                Some(updates_lines as u64),
+                "num_messages follows updates.jsonl"
             );
+            prior_summary_json["num_messages"] = restored_summary_json["num_messages"].clone();
+            assert_eq!(restored_summary_json, prior_summary_json);
             assert_eq!(
                 read_subagent_output(meta_dir.path()).as_deref(),
                 Some("prior output sentinel")
