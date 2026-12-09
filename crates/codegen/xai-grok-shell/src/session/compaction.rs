@@ -1508,15 +1508,16 @@ impl SessionActor {
             tracing::Span::current().record("compaction_prefix_released", true);
         }
         let mut replacement = replacement;
-        self.retain_live_pending_discovery_items(&mut replacement).await;
-        let new_len = replacement.len();
+        let snapshot_len = self.retain_live_pending_discovery_items(&mut replacement).await;
         if !self
             .chat_state_handle
-            .replace_conversation_for_compaction_acked(replacement)
+            .replace_conversation_for_compaction_acked(replacement, snapshot_len)
             .await
         {
             return Err(Self::unacked_compaction_error());
         }
+        // The replace may have carried results that landed after the retention read.
+        let new_len = self.chat_state_handle.get_conversation_len().await;
         self.compaction
             .auto_compact_suppressed
             .store(SUPPRESS_NONE, std::sync::atomic::Ordering::Relaxed);
@@ -1653,14 +1654,22 @@ impl SessionActor {
     /// kp-disc (formal hybrid): compaction must never drop live pending Discovery groups
     /// (`AwaitResults` / `ContinueOriginal`). Append any protected items missing from the
     /// compacted candidate (matched by item digest in order) so the rewrite preserves them.
-    async fn retain_live_pending_discovery_items(&self, history: &mut Vec<ConversationItem>) {
-        let pending = self.chat_state_handle.live_pending_discovery_items().await;
+    ///
+    /// Returns the conversation length the retention was read at. The replace carries it, so a
+    /// result processed between this read and the replace is kept (kp-compact-race).
+    async fn retain_live_pending_discovery_items(
+        &self,
+        history: &mut Vec<ConversationItem>,
+    ) -> usize {
+        let snapshot = self.chat_state_handle.live_pending_discovery_items().await;
+        let pending = snapshot.items;
+        let snapshot_len = snapshot.conversation_len;
         #[cfg(test)]
         if let Some(hook) = AFTER_RETENTION_READ.with(|slot| slot.borrow_mut().take()) {
             hook();
         }
         if pending.is_empty() {
-            return;
+            return snapshot_len;
         }
         let item_digest = |item: &ConversationItem| {
             xai_chat_state::persistence::native::history_boundary(std::slice::from_ref(item))
@@ -1683,6 +1692,7 @@ impl SessionActor {
                 cursor = history.len();
             }
         }
+        snapshot_len
     }
 
     /// `(estimated tokens, context window)` when the history is over the window.
@@ -2951,7 +2961,8 @@ impl SessionActor {
         };
         // kp-disc (formal hybrid): never drop live pending Discovery groups
         // (AwaitResults / ContinueOriginal) during compaction.
-        self.retain_live_pending_discovery_items(&mut compacted_history)
+        let snapshot_len = self
+            .retain_live_pending_discovery_items(&mut compacted_history)
             .await;
         // apex-ayl.89 (C1-lite, Site A): validate the final-form
         // projection of the candidate history BEFORE any persistence or
@@ -3031,7 +3042,7 @@ impl SessionActor {
         let new_len = compacted_history.len();
         if !self
             .chat_state_handle
-            .replace_conversation_for_compaction_acked(compacted_history)
+            .replace_conversation_for_compaction_acked(compacted_history, snapshot_len)
             .await
         {
             return Err(Self::unacked_compaction_error());

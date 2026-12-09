@@ -558,7 +558,10 @@ impl ChatStateActor {
                     }
                     None => Vec::new(),
                 };
-                let _ = reply.send(items);
+                let _ = reply.send(crate::LivePendingDiscovery {
+                    items,
+                    conversation_len: self.state.conversation.len(),
+                });
             }
             ChatStateCommand::RegisterNativeHistoryOwner {
                 key,
@@ -950,7 +953,18 @@ impl ChatStateActor {
                 };
                 let _ = reply.send(installed);
             }
-            ChatStateCommand::ReplaceConversationForCompactionAcked { items, reply } => {
+            ChatStateCommand::ReplaceConversationForCompactionAcked {
+                mut items,
+                snapshot_len,
+                reply,
+            } => {
+                // kp-compact-race: the replace's base is the conversation at this command, so a
+                // result processed since the retention read is inside the base. Carry it into the
+                // image here, for the settling and the plain path alike.
+                if !self.carry_results_after_snapshot(&mut items, snapshot_len) {
+                    let _ = reply.send(false);
+                    return;
+                }
                 self.replace_conversation(items, true);
                 let installed = if self.state.native.pending_rewrite.is_some() {
                     self.settle_native_rewrite().await
