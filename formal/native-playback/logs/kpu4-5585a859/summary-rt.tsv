@@ -1,0 +1,234 @@
+RT_apex_defect_midturn__BoundedRefusal	0	No error has been found	319355/28677/14
+RT_apex_defect_midturn__F2Safe	0	No error has been found	319355/28677/14
+RT_apex_defect_midturn__MB_R22	0	No error has been found	319355/28677/14
+RT_apex_defect_midturn__MB_R23	0	No error has been found	319355/28677/14
+RT_apex_defect_midturn__NoNormalFlowRefusal	12	violated (new jar)	2301/989/4
+RT_apex_defect_midturn__Site3Agree	12	violated (new jar)	925/398/3
+RT_apex_defect_midturn__W_NoEvent	12	violated (new jar)	329/193/3
+RT_apex_defect_midturn__W_NoRefusal	12	violated (new jar)	2301/989/4
+RT_apex_defect_none__BoundedRefusal	0	No error has been found	63356/5140/12
+RT_apex_defect_none__F2Safe	0	No error has been found	63356/5140/12
+RT_apex_defect_none__MB_R22	0	No error has been found	63356/5140/12
+RT_apex_defect_none__MB_R23	0	No error has been found	63356/5140/12
+RT_apex_defect_none__NoNormalFlowRefusal	0	No error has been found	63356/5140/12
+RT_apex_defect_none__Site3Agree	12	violated (new jar)	775/248/3
+RT_apex_defect_static__BoundedRefusal	12	violated (new jar)	709/400/3
+RT_apex_defect_static__F2Safe	0	No error has been found	160696/17056/13
+RT_apex_defect_static__MB_R22	0	No error has been found	160696/17056/13
+RT_apex_defect_static__MB_R23	0	No error has been found	160696/17056/13
+RT_apex_defect_static__NoNormalFlowRefusal	12	violated (new jar)	709/400/3
+RT_apex_defect_static__Site3Agree	12	violated (new jar)	871/424/3
+RT_apex_race_midturn__BoundedRefusal	0	No error has been found	319355/28677/14
+RT_apex_race_midturn__F2Safe	0	No error has been found	319355/28677/14
+RT_apex_race_midturn__MB_R22	0	No error has been found	319355/28677/14
+RT_apex_race_midturn__MB_R23	0	No error has been found	319355/28677/14
+RT_apex_race_midturn__NoNormalFlowRefusal	12	violated (new jar)	2301/989/4
+RT_apex_race_midturn__Site3Agree	12	violated (new jar)	925/398/3
+RT_apex_race_none__BoundedRefusal	0	No error has been found	63356/5140/12
+RT_apex_race_none__F2Safe	0	No error has been found	63356/5140/12
+RT_apex_race_none__MB_R22	0	No error has been found	63356/5140/12
+RT_apex_race_none__MB_R23	0	No error has been found	63356/5140/12
+RT_apex_race_none__NoNormalFlowRefusal	0	No error has been found	63356/5140/12
+RT_apex_race_none__Site3Agree	12	violated (new jar)	775/248/3
+RT_apex_race_static__BoundedRefusal	12	violated (new jar)	709/400/3
+RT_apex_race_static__F2Safe	0	No error has been found	160696/17056/13
+RT_apex_race_static__MB_R22	0	No error has been found	160696/17056/13
+RT_apex_race_static__MB_R23	0	No error has been found	160696/17056/13
+RT_apex_race_static__NoNormalFlowRefusal	12	violated (new jar)	709/400/3
+RT_apex_race_static__Site3Agree	12	violated (new jar)	871/424/3
+RT_own_defect_midturn__BoundedRefusal	0	No error has been found	320557/28779/14
+RT_own_defect_midturn__F2Safe	0	No error has been found	320557/28779/14
+RT_own_defect_midturn__MB_R22	0	No error has been found	320557/28779/14
+RT_own_defect_midturn__MB_R23	12	violated (new jar)	746/343/3
+RT_own_defect_midturn__NoNormalFlowRefusal	12	violated (new jar)	2303/990/4
+RT_own_defect_midturn__Site3Agree	12	violated (new jar)	746/343/3
+RT_own_defect_none__BoundedRefusal	0	No error has been found	63684/5164/12
+RT_own_defect_none__F2Safe	0	No error has been found	63684/5164/12
+RT_own_defect_none__MB_R22	0	No error has been found	63684/5164/12
+RT_own_defect_none__MB_R23	12	violated (new jar)	635/232/3
+RT_own_defect_none__NoNormalFlowRefusal	0	No error has been found	63684/5164/12
+RT_own_defect_none__Site3Agree	12	violated (new jar)	635/232/3
+RT_own_defect_static__BoundedRefusal	0	No error has been found	121916/9940/12
+RT_own_defect_static__F2Safe	0	No error has been found	121916/9940/12
+RT_own_defect_static__MB_R22	0	No error has been found	121916/9940/12
+RT_own_defect_static__MB_R23	12	violated (new jar)	699/392/3
+RT_own_defect_static__NoNormalFlowRefusal	0	No error has been found	121916/9940/12
+RT_own_defect_static__Site3Agree	12	violated (new jar)	699/392/3
+RT_own_race_midturn__BoundedRefusal	0	No error has been found	320557/28779/14
+RT_own_race_midturn__F2Safe	0	No error has been found	320557/28779/14
+RT_own_race_midturn__MB_R22	0	No error has been found	320557/28779/14
+RT_own_race_midturn__MB_R23	12	violated (new jar)	746/343/3
+RT_own_race_midturn__NoNormalFlowRefusal	12	violated (new jar)	2303/990/4
+RT_own_race_midturn__Site3Agree	12	violated (new jar)	746/343/3
+RT_own_race_none__BoundedRefusal	0	No error has been found	63684/5164/12
+RT_own_race_none__F2Safe	0	No error has been found	63684/5164/12
+RT_own_race_none__MB_R22	0	No error has been found	63684/5164/12
+RT_own_race_none__MB_R23	12	violated (new jar)	635/232/3
+RT_own_race_none__NoNormalFlowRefusal	0	No error has been found	63684/5164/12
+RT_own_race_none__Site3Agree	12	violated (new jar)	635/232/3
+RT_own_race_static__BoundedRefusal	0	No error has been found	121916/9940/12
+RT_own_race_static__F2Safe	0	No error has been found	121916/9940/12
+RT_own_race_static__MB_R22	0	No error has been found	121916/9940/12
+RT_own_race_static__MB_R23	12	violated (new jar)	699/392/3
+RT_own_race_static__NoNormalFlowRefusal	0	No error has been found	121916/9940/12
+RT_own_race_static__Site3Agree	12	violated (new jar)	699/392/3
+RT_poststrip_defect_midturn__BoundedRefusal	0	No error has been found	319409/28695/14
+RT_poststrip_defect_midturn__F2Safe	12	violated (new jar)	2433/1087/4
+RT_poststrip_defect_midturn__MB_R22	0	No error has been found	319409/28695/14
+RT_poststrip_defect_midturn__MB_R23	12	violated (new jar)	2301/989/4
+RT_poststrip_defect_midturn__NoNormalFlowRefusal	12	violated (new jar)	2303/990/4
+RT_poststrip_defect_midturn__Site3Agree	0	No error has been found	319409/28695/14
+RT_poststrip_defect_none__BoundedRefusal	0	No error has been found	63356/5140/12
+RT_poststrip_defect_none__F2Safe	0	No error has been found	63356/5140/12
+RT_poststrip_defect_none__MB_R22	0	No error has been found	63356/5140/12
+RT_poststrip_defect_none__MB_R23	0	No error has been found	63356/5140/12
+RT_poststrip_defect_none__NoNormalFlowRefusal	0	No error has been found	63356/5140/12
+RT_poststrip_defect_none__Site3Agree	0	No error has been found	63356/5140/12
+RT_poststrip_defect_static__BoundedRefusal	12	violated (new jar)	798/416/3
+RT_poststrip_defect_static__F2Safe	12	violated (new jar)	798/416/3
+RT_poststrip_defect_static__MB_R22	0	No error has been found	138986/13086/13
+RT_poststrip_defect_static__MB_R23	12	violated (new jar)	709/400/3
+RT_poststrip_defect_static__NoNormalFlowRefusal	12	violated (new jar)	798/416/3
+RT_poststrip_defect_static__Site3Agree	0	No error has been found	138986/13086/13
+RT_poststrip_race_midturn__BoundedRefusal	0	No error has been found	319409/28695/14
+RT_poststrip_race_midturn__F2Safe	12	violated (new jar)	2433/1087/4
+RT_poststrip_race_midturn__MB_R22	12	violated (new jar)	2433/1087/4
+RT_poststrip_race_midturn__MB_R23	12	violated (new jar)	2301/989/4
+RT_poststrip_race_midturn__NoNormalFlowRefusal	12	violated (new jar)	2303/990/4
+RT_poststrip_race_midturn__Site3Agree	0	No error has been found	319409/28695/14
+RT_poststrip_race_none__BoundedRefusal	0	No error has been found	63356/5140/12
+RT_poststrip_race_none__F2Safe	0	No error has been found	63356/5140/12
+RT_poststrip_race_none__MB_R22	0	No error has been found	63356/5140/12
+RT_poststrip_race_none__MB_R23	0	No error has been found	63356/5140/12
+RT_poststrip_race_none__NoNormalFlowRefusal	0	No error has been found	63356/5140/12
+RT_poststrip_race_none__Site3Agree	0	No error has been found	63356/5140/12
+RT_poststrip_race_static__BoundedRefusal	12	violated (new jar)	798/416/3
+RT_poststrip_race_static__F2Safe	12	violated (new jar)	798/416/3
+RT_poststrip_race_static__MB_R22	12	violated (new jar)	798/416/3
+RT_poststrip_race_static__MB_R23	12	violated (new jar)	709/400/3
+RT_poststrip_race_static__NoNormalFlowRefusal	12	violated (new jar)	798/416/3
+RT_poststrip_race_static__Site3Agree	0	No error has been found	138986/13086/13
+RT_storedPost_defect_midturn__BoundedRefusal	0	No error has been found	319355/28677/14
+RT_storedPost_defect_midturn__F2Safe	0	No error has been found	319355/28677/14
+RT_storedPost_defect_midturn__MB_R22	0	No error has been found	319355/28677/14
+RT_storedPost_defect_midturn__MB_R23	0	No error has been found	319355/28677/14
+RT_storedPost_defect_midturn__NoNormalFlowRefusal	12	violated (new jar)	2301/989/4
+RT_storedPost_defect_midturn__Site3Agree	0	No error has been found	319355/28677/14
+RT_storedPost_defect_midturn__W_NoDemote	12	violated (new jar)	925/398/3
+RT_storedPost_defect_midturn__W_NoEvent	12	violated (new jar)	329/193/3
+RT_storedPost_defect_midturn__W_NoMultiIter	12	violated (new jar)	1914/722/4
+RT_storedPost_defect_midturn__W_NoRecovery	12	violated (new jar)	70553/8310/7
+RT_storedPost_defect_midturn__W_NoRefusal	12	violated (new jar)	2301/989/4
+RT_storedPost_defect_midturn__W_NoSelectedSend	12	violated (new jar)	731/328/3
+RT_storedPost_defect_midturn_nodemote__BoundedRefusal	0	No error has been found	336029/30193/14
+RT_storedPost_defect_midturn_nodemote__F2Safe	12	violated (new jar)	925/398/3
+RT_storedPost_defect_midturn_nodemote__MB_R22	0	No error has been found	336029/30193/14
+RT_storedPost_defect_midturn_nodemote__MB_R23	0	No error has been found	336029/30193/14
+RT_storedPost_defect_midturn_nodemote__NoNormalFlowRefusal	12	violated (new jar)	2301/995/4
+RT_storedPost_defect_midturn_nodemote__Site3Agree	0	No error has been found	336029/30193/14
+RT_storedPost_defect_none__BoundedRefusal	0	No error has been found	63356/5140/12
+RT_storedPost_defect_none__F2Safe	0	No error has been found	63356/5140/12
+RT_storedPost_defect_none__MB_R22	0	No error has been found	63356/5140/12
+RT_storedPost_defect_none__MB_R23	0	No error has been found	63356/5140/12
+RT_storedPost_defect_none__NoNormalFlowRefusal	0	No error has been found	63356/5140/12
+RT_storedPost_defect_none__Site3Agree	0	No error has been found	63356/5140/12
+RT_storedPost_defect_none_nodemote__BoundedRefusal	0	No error has been found	67490/5446/12
+RT_storedPost_defect_none_nodemote__F2Safe	12	violated (new jar)	775/248/3
+RT_storedPost_defect_none_nodemote__MB_R22	0	No error has been found	67490/5446/12
+RT_storedPost_defect_none_nodemote__MB_R23	0	No error has been found	67490/5446/12
+RT_storedPost_defect_none_nodemote__NoNormalFlowRefusal	0	No error has been found	67490/5446/12
+RT_storedPost_defect_none_nodemote__Site3Agree	0	No error has been found	67490/5446/12
+RT_storedPost_defect_static__BoundedRefusal	12	violated (new jar)	709/400/3
+RT_storedPost_defect_static__F2Safe	0	No error has been found	160696/17056/13
+RT_storedPost_defect_static__MB_R22	0	No error has been found	160696/17056/13
+RT_storedPost_defect_static__MB_R23	0	No error has been found	160696/17056/13
+RT_storedPost_defect_static__NoNormalFlowRefusal	12	violated (new jar)	709/400/3
+RT_storedPost_defect_static__Site3Agree	0	No error has been found	160696/17056/13
+RT_storedPost_race_midturn__BoundedRefusal	0	No error has been found	319355/28677/14
+RT_storedPost_race_midturn__F2Safe	0	No error has been found	319355/28677/14
+RT_storedPost_race_midturn__MB_R22	0	No error has been found	319355/28677/14
+RT_storedPost_race_midturn__MB_R23	0	No error has been found	319355/28677/14
+RT_storedPost_race_midturn__NoNormalFlowRefusal	12	violated (new jar)	2301/989/4
+RT_storedPost_race_midturn__Site3Agree	0	No error has been found	319355/28677/14
+RT_storedPost_race_midturn_nodemote__BoundedRefusal	0	No error has been found	336029/30193/14
+RT_storedPost_race_midturn_nodemote__F2Safe	12	violated (new jar)	925/398/3
+RT_storedPost_race_midturn_nodemote__MB_R22	0	No error has been found	336029/30193/14
+RT_storedPost_race_midturn_nodemote__MB_R23	0	No error has been found	336029/30193/14
+RT_storedPost_race_midturn_nodemote__NoNormalFlowRefusal	12	violated (new jar)	2301/995/4
+RT_storedPost_race_midturn_nodemote__Site3Agree	0	No error has been found	336029/30193/14
+RT_storedPost_race_none__BoundedRefusal	0	No error has been found	63356/5140/12
+RT_storedPost_race_none__F2Safe	0	No error has been found	63356/5140/12
+RT_storedPost_race_none__MB_R22	0	No error has been found	63356/5140/12
+RT_storedPost_race_none__MB_R23	0	No error has been found	63356/5140/12
+RT_storedPost_race_none__NoNormalFlowRefusal	0	No error has been found	63356/5140/12
+RT_storedPost_race_none__Site3Agree	0	No error has been found	63356/5140/12
+RT_storedPost_race_none_nodemote__BoundedRefusal	0	No error has been found	67490/5446/12
+RT_storedPost_race_none_nodemote__F2Safe	12	violated (new jar)	775/248/3
+RT_storedPost_race_none_nodemote__MB_R22	0	No error has been found	67490/5446/12
+RT_storedPost_race_none_nodemote__MB_R23	0	No error has been found	67490/5446/12
+RT_storedPost_race_none_nodemote__NoNormalFlowRefusal	0	No error has been found	67490/5446/12
+RT_storedPost_race_none_nodemote__Site3Agree	0	No error has been found	67490/5446/12
+RT_storedPost_race_static__BoundedRefusal	12	violated (new jar)	709/400/3
+RT_storedPost_race_static__F2Safe	0	No error has been found	160696/17056/13
+RT_storedPost_race_static__MB_R22	0	No error has been found	160696/17056/13
+RT_storedPost_race_static__MB_R23	0	No error has been found	160696/17056/13
+RT_storedPost_race_static__NoNormalFlowRefusal	12	violated (new jar)	709/400/3
+RT_storedPost_race_static__Site3Agree	0	No error has been found	160696/17056/13
+RT_storedU4RawMut_defect_midturn__F2Safe	12	violated (new jar)	1534/668/3
+RT_storedU4RawMut_defect_midturn__MB_R23	0	No error has been found	1096660/58256/14
+RT_storedU4RawMut_defect_midturn__NoRawOnInactive	12	violated (new jar)	1534/668/3
+RT_storedU4RawMut_defect_none__F2Safe	12	violated (new jar)	1282/416/3
+RT_storedU4RawMut_defect_none__MB_R23	0	No error has been found	223116/10468/12
+RT_storedU4RawMut_defect_none__NoRawOnInactive	12	violated (new jar)	1282/416/3
+RT_storedU4RawMut_race_midturn__F2Safe	12	violated (new jar)	1534/668/3
+RT_storedU4RawMut_race_midturn__MB_R23	0	No error has been found	1096660/58256/14
+RT_storedU4RawMut_race_midturn__NoRawOnInactive	12	violated (new jar)	1534/668/3
+RT_storedU4RawMut_race_none__F2Safe	12	violated (new jar)	1282/416/3
+RT_storedU4RawMut_race_none__MB_R23	0	No error has been found	223116/10468/12
+RT_storedU4RawMut_race_none__NoRawOnInactive	12	violated (new jar)	1282/416/3
+RT_storedU4_defect_midturn__BoundedRefusal	0	No error has been found	1071388/56924/14
+RT_storedU4_defect_midturn__F2Safe	0	No error has been found	1071388/56924/14
+RT_storedU4_defect_midturn__MB_R22	0	No error has been found	1071388/56924/14
+RT_storedU4_defect_midturn__MB_R23	0	No error has been found	1071388/56924/14
+RT_storedU4_defect_midturn__NoNormalFlowRefusal	12	violated (new jar)	4361/1913/4
+RT_storedU4_defect_midturn__Site3Agree	0	No error has been found	1071388/56924/14
+RT_storedU4_defect_midturn__W_NoDemote	12	violated (new jar)	1714/728/3
+RT_storedU4_defect_midturn__W_NoEvent	12	violated (new jar)	585/321/3
+RT_storedU4_defect_midturn__W_NoMultiIter	12	violated (new jar)	3578/1374/4
+RT_storedU4_defect_midturn__W_NoRecovery	12	violated (new jar)	241665/16529/7
+RT_storedU4_defect_midturn__W_NoRefusal	12	violated (new jar)	4361/1913/4
+RT_storedU4_defect_midturn__W_NoSelectedSend	12	violated (new jar)	1344/588/3
+RT_storedU4_defect_midturn__W_NoXDemote	12	violated (new jar)	1349/593/3
+RT_storedU4_defect_none__BoundedRefusal	0	No error has been found	214104/10072/12
+RT_storedU4_defect_none__F2Safe	0	No error has been found	214104/10072/12
+RT_storedU4_defect_none__MB_R22	0	No error has been found	214104/10072/12
+RT_storedU4_defect_none__MB_R23	0	No error has been found	214104/10072/12
+RT_storedU4_defect_none__NoNormalFlowRefusal	0	No error has been found	214104/10072/12
+RT_storedU4_defect_none__Site3Agree	0	No error has been found	214104/10072/12
+RT_storedU4_defect_none__W_NoXDemote	12	violated (new jar)	1145/389/3
+RT_storedU4_defect_static__BoundedRefusal	12	violated (new jar)	1303/735/3
+RT_storedU4_defect_static__F2Safe	0	No error has been found	530642/34246/13
+RT_storedU4_defect_static__MB_R22	0	No error has been found	530642/34246/13
+RT_storedU4_defect_static__MB_R23	0	No error has been found	530642/34246/13
+RT_storedU4_defect_static__NoNormalFlowRefusal	12	violated (new jar)	1303/735/3
+RT_storedU4_defect_static__Site3Agree	0	No error has been found	530642/34246/13
+RT_storedU4_race_midturn__BoundedRefusal	0	No error has been found	1071388/56924/14
+RT_storedU4_race_midturn__F2Safe	0	No error has been found	1071388/56924/14
+RT_storedU4_race_midturn__MB_R22	0	No error has been found	1071388/56924/14
+RT_storedU4_race_midturn__MB_R23	0	No error has been found	1071388/56924/14
+RT_storedU4_race_midturn__NoNormalFlowRefusal	12	violated (new jar)	4361/1913/4
+RT_storedU4_race_midturn__Site3Agree	0	No error has been found	1071388/56924/14
+RT_storedU4_race_midturn__W_NoXDemote	12	violated (new jar)	1349/593/3
+RT_storedU4_race_none__BoundedRefusal	0	No error has been found	214104/10072/12
+RT_storedU4_race_none__F2Safe	0	No error has been found	214104/10072/12
+RT_storedU4_race_none__MB_R22	0	No error has been found	214104/10072/12
+RT_storedU4_race_none__MB_R23	0	No error has been found	214104/10072/12
+RT_storedU4_race_none__NoNormalFlowRefusal	0	No error has been found	214104/10072/12
+RT_storedU4_race_none__Site3Agree	0	No error has been found	214104/10072/12
+RT_storedU4_race_none__W_NoXDemote	12	violated (new jar)	1145/389/3
+RT_storedU4_race_static__BoundedRefusal	12	violated (new jar)	1303/735/3
+RT_storedU4_race_static__F2Safe	0	No error has been found	530642/34246/13
+RT_storedU4_race_static__MB_R22	0	No error has been found	530642/34246/13
+RT_storedU4_race_static__MB_R23	0	No error has been found	530642/34246/13
+RT_storedU4_race_static__NoNormalFlowRefusal	12	violated (new jar)	1303/735/3
+RT_storedU4_race_static__Site3Agree	0	No error has been found	530642/34246/13

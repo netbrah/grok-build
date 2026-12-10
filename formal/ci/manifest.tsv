@@ -175,6 +175,8 @@ NativePlayback	cfg/NP_perRow_demote__W_NoSelectedRaw.cfg	V	deep	-
 NativePlayback	cfg/NP_perRow_demote__W_NoDemote.cfg	V	deep	-
 NativePlayback	cfg/NP_perRow_demote_side_f8live__W_NoSideWithDisc.cfg	V	deep	-
 NativePlayback	cfg/NP_perRow_demote__W_NoReentry.cfg	V	deep	-
+NativePlayback	cfg/NP_constSelected_leave__MB_NoWireStaged.cfg	V	fast	-
+NativePlayback	cfg/NP_constSelected_leave__SelectedOnlyMessages.cfg	V	fast	-
 OwnerHelper	cfg/OH_fwd_bug0937__N1.cfg	P	fast	1
 OwnerHelper	cfg/OH_fwd_bug0937__N2.cfg	P	fast	1
 OwnerHelper	cfg/OH_fwd_f8__O2.cfg	P	deep	1
@@ -208,6 +210,13 @@ R23Turn	cfg/RT_apex_defect_static__NoNormalFlowRefusal.cfg	V	deep	-
 R23Turn	cfg/RT_storedPost_defect_midturn__W_NoRecovery.cfg	V	deep	-
 R23Turn	cfg/RT_storedPost_race_none_nodemote__F2Safe.cfg	V	deep	-
 R23Turn	cfg/RT_own_defect_none__MB_R23.cfg	V	deep	-
+R23Turn	cfg/RT_storedU4_race_none__MB_R23.cfg	P	fast	10072
+R23Turn	cfg/RT_storedU4_race_none__F2Safe.cfg	P	fast	10072
+R23Turn	cfg/RT_storedU4RawMut_race_none__F2Safe.cfg	V	fast	-
+R23Turn	cfg/RT_storedU4_race_none__W_NoXDemote.cfg	V	fast	-
+R23Turn	cfg/RT_storedU4_defect_midturn__MB_R23.cfg	P	deep	56924
+R23Turn	cfg/RT_storedU4_race_midturn__Site3Agree.cfg	P	deep	56924
+R23Turn	cfg/RT_storedU4RawMut_defect_midturn__NoRawOnInactive.cfg	V	deep	-
 Reconcile	cfg/RC_none_u2a_load__SAFE.cfg	P	fast	4848
 Reconcile	cfg/RC_rebase_u2a__PendClears.cfg	P	fast	7078
 Reconcile	cfg/RW_fix_u2a_skew__MB_R22.cfg	V	fast	-
