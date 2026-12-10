@@ -1,0 +1,10 @@
+runner: Mac (Apple M4 Max), openjdk 25.0.1, 12 run-reconcile.sh shards in parallel, -workers 1 each
+tla2tools: TLC2 2026.11.19 rev bc1b506, sha256 fdffef247f563ef6edbfd44958d2a82db79e7564e07cb673262d896353fa6713
+model: spec/StripRoute.tla sha256 debe224d629b4f15160ebcc5dd496210f0eb3c49309b80a340a3a5aeb512e7ce, identical on box and Mac
+cfgs: python3 gen-strip-route-cfgs.py -> strip-route-cfgs.txt (7936 rows: 2560 knob rows x {safety, outcome} + liveness on the 1280 WFAIL = 0 rows)
+knobs: PLAIN el (f0d39687) | stalehead | el_tight_stale | anyauth; (SMODE, WMODE) in off/bypass/via_guard/settle (one writer, the other, or both in the same mode); BOOTFAIL, STALE, UNANCH, RAW (c_raw pin), WFAIL, MaxRO 0/1; MaxCrash 1, MaxTry 2, MaxW 2
+prod: netbrah/grok-build PR #51 494289bf and 43932f0a (read-only); the strip/switch path is identical at both
+cmd: cd formal/native-playback && JAVA=<openjdk> TLA2TOOLS=<tla2tools.jar> MODULE=StripRoute LIST=<shard of strip-route-cfgs.txt> OUT=logs/<shard> WORKERS=1 ./run-reconcile.sh
+logs with Finished in: 7936 of 7936; ERROR rows: 0; raw logs kept off-repo
+run: 2026-12-08 15:20-15:29 EST
+logs/strip-route-x-51f: 24 single-invariant rows (MemChatAgree, PinSound) for stalehead x {bypass, via_guard, settle} x RAW x WFAIL x MaxRO, runner box (Linux x86_64, openjdk 21.0.13.1), list strip-route-x-cfgs.txt, same command; 24 of 24 Finished in

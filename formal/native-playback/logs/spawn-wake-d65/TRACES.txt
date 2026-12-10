@@ -1,0 +1,5 @@
+SWK_restore_cmp_ap0_if0_fo0__NoWedge V 5/5/5: guarded install commits R as a compound (authority describes R) -> prompt admitted behind the gate -> start flush misses -> abort writes P back over the chat file -> reload: the compound authority no longer describes the chat file -> every later compound refuses (wedge).
+SWK_keep_none_ap0_if0_fo0__TestChatUnchanged V 4/4/4: install writes R (plain guarded replace) -> admit -> flush miss -> abort keeps R. The chat file is prefix(P), not P: this is the red test's byte-equality assert.
+SWK_keep_cmp_ap0_if0_fo0__SummaryAgree V 4/4/4: install writes R and its summary counters -> flush miss -> WakeAbort restores the prior summary bytes verbatim (summary_write.rs:413-423) -> summary.json describes P while the chat file holds R.
+SWK_quarantine_none_ap0_if0_fo0__NoTranscriptLoss V 4/4/4: install R -> flush miss -> abort moves the chat file aside -> the child's transcript is gone on the next resume.
+SWK_keep_none_ap1_if0_fo0__NoResurrect V 5/5/5 (APPEND=1, not the code): the admitted wake prompt reaches the chat file before the start ack -> abort -> reload shows the aborted wake's prompt as an unanswered turn.

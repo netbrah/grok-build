@@ -1,0 +1,16 @@
+{
+ "id": "K5S6-SMOKE-OPUS-SEARCHON",
+ "source": "grok-plans 4f9a73d:ledger.md:31136 (k5-s6 ecdf54ad live review 2026-11-25)",
+ "kind": "observed-ecdf54ad",
+ "steps": [
+  {
+   "op": "turn",
+   "b": "msgs",
+   "sst": "T",
+   "out": "refused_plan",
+   "mode": "any",
+   "raw": "any",
+   "d2": "any"
+  }
+ ]
+}

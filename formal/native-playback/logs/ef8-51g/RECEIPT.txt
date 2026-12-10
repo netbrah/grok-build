@@ -1,0 +1,18 @@
+runner: Mac (Apple M4 Max), openjdk 25.0.1, TLC2 2026.11.19 rev bc1b506 (tla2tools sha256 fdffef247f563ef6edbfd44958d2a82db79e7564e07cb673262d896353fa6713)
+prod: netbrah/grok-build PR #51 logic head ef8ae584a (engineering-lead/kp-wedge, read-only)
+models (sha256 of the files the run used):
+  spec/StripRouteAck.tla 12bed90b2121f45985aa1be0aad1190b71f809223f32b2ad743253345aca0fb2 (new; the committed file adds header cite fixes only, every non-comment line identical)
+  spec/AnchorRoute.tla   f5ffe43317e15fc6de117752cbf50a7eb61bf5de899b529fa0c8da3fdd22c900 (unchanged)
+  spec/WedgeFix.tla      b3353703dd0320e87e62d3d3ceecc0a808c171ad3d0c0657d5fda39df8092f13 (unchanged)
+  spec/SpawnInstall.tla  60b68f676d6cc1502f2f48e28c9d8c5844a9568b96116979612dcc7403c42d96 (adds SHAPE gonly_sh)
+  spec/LoadNormalizeQ.tla 5e34787cfe66301b45880da3267e3d52485e50b16af09c69e259494a0dd04e61 (new; LoadNormalize + OPT c_raw_q)
+lists (8244 rows): strip-route-ack-cfgs.txt 6400 (gen-strip-route-ack-cfgs.py), ar-stalehead-ef8-cfgs.txt 768 (the AR_*_stalehead rows of anchor-route-cfgs.txt),
+  wedge-fix-cfgs.txt 104, spawn-install-gonly_sh-cfgs.txt 324 (gen-spawn-install-cfgs.py gonly_sh) + spawn-install-gonly_el-cfgs.txt 324 + the 9 SI_gonly_head_*_env__NoWedge rows,
+  load-normalize-q-cfgs.txt 315 (gen-load-normalize-q-cfgs.py)
+cmd: 12 parallel shards, each: JAVA=<openjdk> TLA2TOOLS=<tla2tools.jar> MODULE=<module> LIST=<shard> OUT=logs/ef8/<shard> WORKERS=1 ./run-reconcile.sh
+  (StripRouteAck in 8 shards by row number mod 8; AnchorRoute, WedgeFix, SpawnInstall, LoadNormalizeQ one shard each); summary rows concatenated and sorted
+logs with Finished in: 8244 of 8244; ERROR rows: 0; raw logs kept off-repo
+regressions (result, generated, distinct, depth all equal): SRA_atomic vs logs/strip-route-51f 608 rows 0 differences; AR stalehead vs logs/anchor-route-51e 768/0;
+  WedgeFix vs logs/wedge-fix-51c 104/0; SI gonly_el + gonly_head env vs logs/spawn-install-gonly_el-51e 333/0; LNQ c_raw vs logs/load-normalize LN_c_raw 54/0
+run: 2026-12-08 17:43-17:56 EST
+logs/load-normalize-qx-ef8: 2 rows (MaxCrash 2), box (Linux x86_64, openjdk 21.0.13.1), list load-normalize-qx-cfgs.txt, same command; 2 of 2 Finished in

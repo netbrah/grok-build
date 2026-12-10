@@ -1,0 +1,27 @@
+{
+ "id": "m2-opus-v2-raw-on-inactive",
+ "mode": "perRow",
+ "cut": "demote",
+ "why": "raw server_tool_use on an Inactive send",
+ "kind": "mutant",
+ "steps": [
+  {
+   "op": "turn",
+   "b": "msgs",
+   "sst": "T",
+   "out": "ok",
+   "mode": "any",
+   "raw": "any",
+   "d2": "any"
+  },
+  {
+   "op": "turn",
+   "b": "msgs",
+   "sst": "T",
+   "out": "ok",
+   "mode": "Inactive",
+   "raw": "T",
+   "d2": "any"
+  }
+ ]
+}

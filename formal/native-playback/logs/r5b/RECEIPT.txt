@@ -1,0 +1,124 @@
+kp-wedge #51 5b3d0d73b (product final at 13253394d) formal receipt
+runner: M4 Max (arm64, 16 cores), openjdk (homebrew), tla2tools.jar from harness-lab tools/; JOBS=14, -workers 1 per row
+command: JAVA=<java> TLA2TOOLS=<jar> JOBS=14 ./run-mac-5b.sh batch-5b.txt logs/r5b
+summary: python3 summ5b.py logs/r5b batch-5b.txt (per-row cfg/result/generated/distinct/depth/finished in summary.tsv)
+every log has 'Finished in': 0 rows without
+
+module	check	result	rows
+AnchorRoute	RewriteLands	P	24
+AnchorRoute	RewriteLands	V	168
+AnchorRoute	RewriteLandsUnlessIndet	P	120
+AnchorRoute	RewriteLandsUnlessIndet	V	72
+AnchorRoute	outcome	P	192
+AnchorRoute	safety	P	192
+LoadNormalize	MemChatAgree	P	81
+LoadNormalize	NoClobber	P	67
+LoadNormalize	NoClobber	V	14
+LoadNormalize	NoDropAtLoad	P	42
+LoadNormalize	NoDropAtLoad	V	39
+LoadNormalize	NoUnguardedUnderCompound	P	78
+LoadNormalize	NoUnguardedUnderCompound	V	3
+LoadNormalize	RecoverSound	P	75
+LoadNormalize	RecoverSound	V	6
+LoadNormalize	RewritesLand	P	57
+LoadNormalize	RewritesLand	V	24
+LoadNormalizeQ	MemChatAgree	P	45
+LoadNormalizeQ	NoClobber	P	45
+LoadNormalizeQ	NoDropAtLoad	P	36
+LoadNormalizeQ	NoDropAtLoad	V	9
+LoadNormalizeQ	NoDropUnquarantined	P	36
+LoadNormalizeQ	NoDropUnquarantined	V	9
+LoadNormalizeQ	NoUnguardedUnderCompound	P	45
+LoadNormalizeQ	RecoverSound	P	45
+LoadNormalizeQ	RewritesLand	P	42
+LoadNormalizeQ	RewritesLand	V	3
+LoadNormalizeQF	MemChatAgree	P	90
+LoadNormalizeQF	NoClobber	P	90
+LoadNormalizeQF	NoDropAtLoad	P	90
+LoadNormalizeQF	NoDropUnquarantined	P	90
+LoadNormalizeQF	NoUnguardedUnderCompound	P	90
+LoadNormalizeQF	QuarantineSettles	P	72
+LoadNormalizeQF	QuarantineSettles	V	18
+LoadNormalizeQF	RecoverSound	P	90
+LoadNormalizeQF	RewritesLand	P	147
+LoadNormalizeQF	RewritesLand	V	33
+SpawnInstall	MemChatAgree	P	287
+SpawnInstall	MemChatAgree	V	37
+SpawnInstall	NativeUsable	P	296
+SpawnInstall	NativeUsable	V	28
+SpawnInstall	NoLostUpdate	P	312
+SpawnInstall	NoLostUpdate	V	12
+SpawnInstall	NoUnguardedUnderCompound	P	312
+SpawnInstall	NoUnguardedUnderCompound	V	12
+SpawnInstall	NoWedge	P	299
+SpawnInstall	NoWedge	V	25
+SpawnInstall	ReconcileApplied	P	57
+SpawnInstall	ReconcileApplied	V	105
+SpawnInstall	SpawnSettles	P	144
+SpawnInstall	SpawnSettles	V	18
+SpawnMissing	FreshLands	P	4
+SpawnMissing	FreshLands	P(vacuous)	90
+SpawnMissing	FreshLands	V	2
+SpawnMissing	NoBypass	P	91
+SpawnMissing	NoBypass	V	5
+SpawnMissing	NoLoss	P	96
+SpawnMissing	NoResurrect	P	93
+SpawnMissing	NoResurrect	V	3
+SpawnWakeD	AbortHistoryEquivalent	P	48
+SpawnWakeD	NoLostUpdate	P	48
+SpawnWakeD	NoResurrect	P	48
+SpawnWakeD	NoTranscriptLoss	P	48
+SpawnWakeD	NoUnpublishedPrefix	P	40
+SpawnWakeD	NoUnpublishedPrefix	V	8
+SpawnWakeD	NoWedge	P	48
+SpawnWakeD	SummaryAgree	P	40
+SpawnWakeD	SummaryAgree	V	8
+SpawnWakeD	WakeSettles	P	48
+StripRouteAck	ReplyAnswered	P	384
+StripRouteAck	RewriteLandsUnlessIndet	P	384
+StripRouteAck	StripLands	P	256
+StripRouteAck	SwitchLands	P	256
+StripRouteAck	WaitEnds	P	384
+StripRouteAck	outcome	P	768
+StripRouteAck	safety	P	768
+WedgeFix	FailClosedW	P	8
+WedgeFix	MemChatAgreeW	P	8
+WedgeFix	NoLostUpdate	P	7
+WedgeFix	NoLostUpdate	V	1
+WedgeFix	RegSoundW	P	8
+WedgeFix	RegistrationLiveW	P	11
+WedgeFix	RegistrationLiveW	V	13
+WedgeFix	RewriteCommits	P	19
+WedgeFix	RewriteCommits	V	5
+WedgeFix	TypeOK	P	8
+WedgeFix	W_Reg	V	8
+WedgeFix	W_Rewritten	P	1
+WedgeFix	W_Rewritten	V	7
+
+totals (sum generated / sum distinct / max depth)
+AnchorRoute	768 rows	26952	24056	8
+LoadNormalize	486 rows	26989	24169	16
+LoadNormalizeQ	315 rows	23868	21060	16
+LoadNormalizeQF	810 rows	53554	46865	16
+SpawnInstall	1944 rows	26193	19593	10
+SpawnMissing	384 rows	1432	1062	4
+SpawnWakeD	384 rows	5284	3040	6
+StripRouteAck	3200 rows	20613250	12382734	28
+WedgeFix	104 rows	102776	55130	15
+
+regression vs prior committed summaries (same row names, unchanged specs): AnchorRoute 768/768, LoadNormalize 486/486, LoadNormalizeQ 315/315, SpawnInstall 1944/1944, StripRouteAck BACKUP=settle 3200/3200, WedgeFix 104/104 identical results
+
+new-model violations (all expected; none in a shipped-shape safety row):
+- LoadNormalizeQF: every safety row P (540). RewritesLand/QuarantineSettles V under QFIX=FALSE (old torn-copy shape, control) and, under QFIX=TRUE, only QINIT=nonreg_b with a lossy start (Xr): a non-regular digest-named quarantine (a foreign act) refuses every rewrite (fail closed, TRACES.txt). QFIX=TRUE torn_a/torn_b/other/none: RewritesLand P.
+- SpawnMissing: shipped MISS="empty": all P. V only under MISS="stale" (pre-13253394 / mutant M65: FreshLands) and MISS="any" (mutant M66: NoBypass, NoResurrect).
+- SpawnWakeD (ABORT=defer): V only with ILATE=TRUE (deferred install Indeterminate, write lands after the abort decision): SummaryAgree V iff WFIELDS=FALSE (whole-summary WakeAbort restore, as shipped); NoUnpublishedPrefix V with RAW regardless of WFIELDS. AbortHistoryEquivalent, NoLostUpdate, NoWedge, NoResurrect, NoTranscriptLoss, WakeSettles P in all 48 combos.
+
+SpawnWakeD rerun with CREJ (registry commit rejected after the deferred install landed,
+handle_request.rs:2162-2171 -> teardown abort :2211-2217); supersedes the 384 SWD rows above
+(spec/SpawnWakeD.tla at this commit). logs/r5b-swd/summary.tsv, 768 rows, 0 without "Finished in".
+command: JAVA=<java> TLA2TOOLS=<jar> JOBS=14 ./run-mac-5b.sh batch-5b-swd.txt logs/r5b-swd (M4 Max)
+totals: generated 11488, distinct 6560, max depth 7
+  AbortHistoryEquivalent, NoLostUpdate, NoResurrect, NoTranscriptLoss, NoWedge, WakeSettles: P 96/96 each
+  SummaryAgree V 24/96: exactly WFIELDS=FALSE with (ILATE or CREJ), AUTH in {none, cmp}
+  NoUnpublishedPrefix V 24/96: exactly RAW with (ILATE or CREJ), AUTH in {none, cmp}
+  WFIELDS=TRUE: SummaryAgree P in every row.

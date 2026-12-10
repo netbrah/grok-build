@@ -1,0 +1,39 @@
+SplitBoot traces (PR #48 631c0580, review 6238560505 H1). Compact form: state, action, changed variables.
+
+Error: Invariant NoPlainOverCompound is violated.
+== SB_none__NoPlainOverCompound.log
+1 Initial  {}
+2 KB line 83, col 6 to line 83, col 15 {'pc': '"commit"'}
+3 KB line 83, col 20 to line 83, col 30 {'pend': 'TRUE', 'bg': '"run"', 'ap': '"wait"'}
+4 B_CrashLand line 71, col 16 to line 71, col 94 {'bf': 'TRUE', 'nbf': '1', 'crashA': '1', 'pend': 'FALSE', 'bg': '"landed"', 'mbase': '"after"', 'cbase': '"after"', 'ckb': '"after"', 'mck': '"after"', 'pc': '"failed"', 'ap': '"idle"', 'ind': 'TRUE'}
+5 B_RwMem line 41, col 3 to line 48, col 17 {'rwst': '"queued"', 'rwg': 'TRUE', 'rwn': '1'}
+6 B_RwOkG line 55, col 3 to line 61, col 34 {'pu': 'TRUE', 'mbase': '"cmp"', 'cbase': '"cmp"', 'rwst': '"ok"'}
+
+Error: Invariant MemChatAgreeQR is violated.
+== SB_none__MemChatAgreeQR.log
+1 Initial  {}
+2 KB line 83, col 6 to line 83, col 15 {'pc': '"commit"'}
+3 KB line 83, col 20 to line 83, col 30 {'pend': 'TRUE', 'bg': '"run"', 'ap': '"wait"'}
+4 B_CrashLand line 71, col 16 to line 71, col 94 {'bf': 'TRUE', 'nbf': '1', 'crashA': '1', 'pend': 'FALSE', 'bg': '"landed"', 'mbase': '"after"', 'cbase': '"after"', 'ckb': '"after"', 'mck': '"after"', 'pc': '"failed"', 'ap': '"idle"', 'ind': 'TRUE'}
+5 B_RwMem line 41, col 3 to line 48, col 17 {'rwst': '"queued"', 'rwg': 'TRUE', 'rwn': '1'}
+6 B_RwLate line 63, col 13 to line 64, col 36 {'pu': 'TRUE', 'cbase': '"cmp"', 'rwst': '"failed"'}
+7 B_RwMem line 41, col 3 to line 48, col 17 {'rwst': '"ok"', 'rwg': 'FALSE', 'rwn': '2'}
+
+Error: Temporal property RegistrationLive was violated.
+== SB_none_sm_reopen__RegistrationLive.log
+1 Initial  {}
+2 B_Reload line 74, col 13 to line 75, col 74 {'bf': 'TRUE', 'nbf': '1', 'crashA': '1', 'pc': '"failed"', 'ind': 'TRUE'}
+3 B_Reopen line 76, col 13 to line 77, col 67 {'bf': 'FALSE', 'crashA': '2', 'ind': 'FALSE'}
+4 B_RwMem line 41, col 3 to line 48, col 17 {'rwst': '"queued"', 'rwg': 'TRUE', 'rwn': '1'}
+5 B_RwLate line 63, col 13 to line 64, col 36 {'cbase': '"cmp"', 'rwst': '"failed"', 'ind': 'TRUE'}
+6 KB line 84, col 48 to line 84, col 59 {'nx': '1', 'pushed': '1'}
+7 KB line 84, col 64 to line 84, col 80 {'cx': '1'}
+8 Stuttering  {}
+
+Error: Temporal property RewriteAfterBoot was violated.
+== SB_b_sm_noreopen__RewriteAfterBoot.log
+1 Initial  {}
+2 B_Crash line 70, col 12 to line 70, col 86 {'bf': 'TRUE', 'nbf': '1', 'crashA': '1', 'pc': '"failed"', 'ind': 'TRUE'}
+3 KB line 84, col 48 to line 84, col 59 {'nx': '1', 'pushed': '1'}
+4 KB line 84, col 64 to line 84, col 80 {'cx': '1'}
+5 Stuttering  {}

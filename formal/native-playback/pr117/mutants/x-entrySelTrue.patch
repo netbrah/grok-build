@@ -1,0 +1,11 @@
+--- a/SideArm7b.tla	2026-12-09 14:05:00.408075995 -0500
++++ b/SideArm7b.tla	2026-12-09 14:05:00.408075995 -0500
+@@ -127,7 +127,7 @@
+   /\ \E kind \in {"btw", "title"} :
+      LET tools == IF kind = "btw" THEN surf ELSE NoTools
+          \* prepare_side_call's entry (ENTRY "live" = the defensive arm exercised, not code)
+-         entry == IF ENTRY = "pin" THEN Select(row, FALSE)
++         entry == IF ENTRY = "pin" THEN Select(row, TRUE)
+                   ELSE IF mainMode = "none" THEN "Inactive" ELSE mainMode
+          adm == Adm(row, tools)
+          stored == Vote(row, tools, hist)                       \* n9 site-3 vote

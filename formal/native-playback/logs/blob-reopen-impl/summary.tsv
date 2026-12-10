@@ -1,0 +1,53 @@
+name	module	exit	result	generated	distinct	depth	finished
+BRI_coarse_closed_c2__SAFE	BlobReopenImpl	0	No error has been found	21950094	8498346	36	1
+BRI_nopartial_coarse_closed_c2__SAFE	BlobReopenImpl	0	No error has been found	20350108	7922687	36	1
+BRI_dirstamp_coarse_closed_c2__SAFE	BlobReopenImpl	0	No error has been found	21950094	8498346	36	1
+BRI_coarse_closed_power__SAFE	BlobReopenImpl	0	No error has been found	4723054	2326350	35	1
+BRI_nopartial_coarse_closed_power__SAFE	BlobReopenImpl	0	No error has been found	4177486	2112144	35	1
+BRI_dirstamp_coarse_closed_power__SAFE	BlobReopenImpl	0	No error has been found	4723054	2326350	35	1
+BRI_coarse_closed_proc__SAFE	BlobReopenImpl	0	No error has been found	5157178	2477123	35	1
+BRI_nopartial_coarse_closed_proc__SAFE	BlobReopenImpl	0	No error has been found	4483481	2213009	35	1
+BRI_dirstamp_coarse_closed_proc__SAFE	BlobReopenImpl	0	No error has been found	5157178	2477123	35	1
+BRI_coarse_open__SAFE	BlobReopenImpl	12	Invariant NoAckNonDurable is violated	231316	104176	11	1
+BRI_nopartial_coarse_open__SAFE	BlobReopenImpl	12	Invariant NoAckNonDurable is violated	230898	103952	11	1
+BRI_dirstamp_coarse_open__SAFE	BlobReopenImpl	12	Invariant NoAckNonDurable is violated	232019	104459	11	1
+BRI_fine_closed_power__SAFE	BlobReopenImpl	0	No error has been found	3338801	1717368	35	1
+BRI_nopartial_fine_closed_power__SAFE	BlobReopenImpl	0	No error has been found	2984399	1572027	35	1
+BRI_dirstamp_fine_closed_power__SAFE	BlobReopenImpl	0	No error has been found	3338801	1717368	35	1
+BRI_fine_closed_proc__SAFE	BlobReopenImpl	0	No error has been found	3486338	1745350	35	1
+BRI_nopartial_fine_closed_proc__SAFE	BlobReopenImpl	0	No error has been found	3056842	1570207	35	1
+BRI_dirstamp_fine_closed_proc__SAFE	BlobReopenImpl	0	No error has been found	3486338	1745350	35	1
+BRI_fine_open__SAFE	BlobReopenImpl	0	No error has been found	7205612	3447194	36	1
+BRI_nopartial_fine_open__SAFE	BlobReopenImpl	0	No error has been found	6396804	3134339	36	1
+BRI_dirstamp_fine_open__SAFE	BlobReopenImpl	0	No error has been found	7205612	3447194	36	1
+BRI_noext__NoRetainedSyncInWindow	BlobReopenImpl	0	No error has been found	58105	35007	34	1
+BRI_nopartial_noext__NoRetainedSyncInWindow	BlobReopenImpl	0	No error has been found	58105	35007	34	1
+BRI_dirstamp_noext__NoRetainedSyncInWindow	BlobReopenImpl	0	No error has been found	58105	35007	34	1
+BRI_noext__W_AckAfterReopen	BlobReopenImpl	12	Invariant W_AckAfterReopen is violated	9698	5561	10	1
+BRI_nopartial_noext__W_AckAfterReopen	BlobReopenImpl	12	Invariant W_AckAfterReopen is violated	9744	5578	10	1
+BRI_dirstamp_noext__W_AckAfterReopen	BlobReopenImpl	12	Invariant W_AckAfterReopen is violated	10739	5992	10	1
+BRI_noext_both__SAFE	BlobReopenImpl	0	No error has been found	411082	226908	34	1
+BRI_nopartial_noext_both__SAFE	BlobReopenImpl	0	No error has been found	368715	207288	34	1
+BRI_dirstamp_noext_both__SAFE	BlobReopenImpl	0	No error has been found	411082	226908	34	1
+BRI_noext_fail__NoRetainedSyncInWindow	BlobReopenImpl	12	Invariant NoRetainedSyncInWindow is violated	13472	7569	10	1
+BRI_nopartial_noext_fail__NoRetainedSyncInWindow	BlobReopenImpl	12	Invariant NoRetainedSyncInWindow is violated	13455	7502	10	1
+BRI_dirstamp_noext_fail__NoRetainedSyncInWindow	BlobReopenImpl	12	Invariant NoRetainedSyncInWindow is violated	13425	7482	10	1
+BRI_noext_power__SAFE	BlobReopenImpl	0	No error has been found	321049	182812	34	1
+BRI_nopartial_noext_power__SAFE	BlobReopenImpl	0	No error has been found	289723	168379	34	1
+BRI_dirstamp_noext_power__SAFE	BlobReopenImpl	0	No error has been found	321049	182812	34	1
+BRI_noext_proc__SAFE	BlobReopenImpl	0	No error has been found	301275	166568	34	1
+BRI_nopartial_noext_proc__SAFE	BlobReopenImpl	0	No error has been found	265547	150347	34	1
+BRI_dirstamp_noext_proc__SAFE	BlobReopenImpl	0	No error has been found	301275	166568	34	1
+BRI_nonunix_closed__SAFE	BlobReopenImpl	0	No error has been found	6450805	3115232	35	1
+BRI_nopartial_nonunix_closed__SAFE	BlobReopenImpl	0	No error has been found	5683676	2810166	35	1
+BRI_dirstamp_nonunix_closed__SAFE	BlobReopenImpl	0	No error has been found	6450805	3115232	35	1
+BRI_nonunix_noext__SAFE	BlobReopenImpl	0	No error has been found	411082	226908	34	1
+BRI_nopartial_nonunix_noext__SAFE	BlobReopenImpl	0	No error has been found	368715	207288	34	1
+BRI_dirstamp_nonunix_noext__SAFE	BlobReopenImpl	0	No error has been found	411082	226908	34	1
+BRI_nonunix_off_closed__SAFE	BlobReopenImpl	0	No error has been found	7744900	3745976	37	1
+BRI_nopartial_nonunix_off_closed__SAFE	BlobReopenImpl	0	No error has been found	7148011	3525836	37	1
+BRI_dirstamp_nonunix_off_closed__SAFE	BlobReopenImpl	0	No error has been found	7744900	3745976	37	1
+BRI_nonunix_off_noext__SAFE	BlobReopenImpl	0	No error has been found	493505	274577	36	1
+BRI_nopartial_nonunix_off_noext__SAFE	BlobReopenImpl	0	No error has been found	463127	261686	36	1
+BRI_dirstamp_nonunix_off_noext__SAFE	BlobReopenImpl	0	No error has been found	493505	274577	36	1
+BRI_noext__W_Partial	BlobReopenImpl	12	Invariant W_Partial is violated	11608	6513	10	1

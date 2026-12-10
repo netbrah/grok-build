@@ -1,0 +1,153 @@
+BudgetJoint traces (PR #49 cbbccb60). Compact form: state, action, changed variables.
+
+Error: Invariant NoNeedlessRefuse is violated.
+== BJ_cbb_grow_clean__NoNeedlessRefuse.log
+1 Initial  {}
+2 JF line 235, col 6 to line 235, col 18 {'pc': '"commit"'}
+3 JF line 235, col 23 to line 235, col 36 {'pend': 'TRUE', 'bg': '"run"', 'ap': '"wait"'}
+4 JF line 235, col 41 to line 235, col 57 {'pc': '"failed"', 'ap': '"idle"'}
+5 JF line 236, col 24 to line 236, col 38 {'bg': '"landed"', 'cbase': '"after"', 'ckb': '"after"'}
+6 J_Start line 86, col 3 to line 91, col 65 {'tq': '"auto"', 'tsel': 'TRUE', 's0': 'TRUE', 'tn': '1'}
+7 J_Auto line 117, col 3 to line 120, col 87 {'tq': '"gate1"'}
+8 J_Gate1 line 153, col 3 to line 159, col 19 {'tq': '"reg"'}
+9 J_Reg line 165, col 3 to line 167, col 109 {'pend': 'FALSE', 'bg': '"idle"', 'mbase': '"after"', 'mck': '"after"', 'rph': '"read"'}
+10 J_Reg line 165, col 3 to line 167, col 109 {'regok': 'TRUE', 'rph': '"idle"'}
+11 J_RegEnd line 170, col 3 to line 178, col 37 {'tq': '"gate2"'}
+12 J_Gate2 line 185, col 3 to line 188, col 27 {'tq': '"idle"', 'regok': 'FALSE', 'nref': '1'}
+
+Error: Invariant NoOverBudgetSample is violated.
+== BJ_Me_grow__NoOverBudgetSample.log
+1 Initial  {}
+2 JF line 235, col 6 to line 235, col 18 {'pc': '"commit"'}
+3 JF line 235, col 23 to line 235, col 36 {'pend': 'TRUE', 'bg': '"run"', 'ap': '"wait"'}
+4 JF line 235, col 41 to line 235, col 57 {'pc': '"failed"', 'ap': '"idle"'}
+5 JF line 235, col 83 to line 235, col 98 {'bg': '"never"'}
+6 J_Start line 86, col 3 to line 91, col 65 {'tq': '"auto"', 'tsel': 'TRUE', 'tn': '1'}
+7 J_Auto line 117, col 3 to line 120, col 87 {'tq': '"gate1"'}
+8 J_Gate1 line 153, col 3 to line 159, col 19 {'tq': '"reg"'}
+9 J_Reg line 165, col 3 to line 167, col 109 {'pend': 'FALSE', 'bg': '"idle"', 'mbase': '"after"', 'cbase': '"after"', 'ckb': '"after"', 'mck': '"after"', 'rph': '"read"'}
+10 J_Reg line 165, col 3 to line 167, col 109 {'regok': 'TRUE', 'rph': '"idle"'}
+11 J_RegEnd line 170, col 3 to line 178, col 37 {'tq': '"gate2"'}
+12 J_Gate2 line 185, col 3 to line 188, col 27 {'tq': '"sample"'}
+13 J_Sample line 191, col 3 to line 194, col 75 {'tq': '"idle"', 'regok': 'FALSE'}
+
+Error: Invariant NoOverBudgetSample is violated.
+== BJ_Mc_over__NoOverBudgetSample.log
+1 Initial  {}
+2 JX line 236, col 43 to line 236, col 53 {'crashA': '1', 'pc': '"failed"'}
+3 J_Start line 86, col 3 to line 91, col 65 {'tq': '"auto"', 's0': 'TRUE', 'tn': '1'}
+4 J_Auto line 117, col 3 to line 120, col 87 {'tq': '"rec"', 'cr': 'TRUE'}
+5 J_RecTo("rec","rw") line 98, col 3 to line 106, col 71 {'tq': '"rw"'}
+6 J_RwStart line 126, col 3 to line 137, col 73 {'tq': '"wait"', 'rwst': '"queued"', 'rwg': 'TRUE', 'rwn': '1'}
+7 JE line 238, col 29 to line 238, col 40 {'rwst': '"failed"', 'ef': 'TRUE'}
+8 J_Wait line 145, col 3 to line 146, col 91 {'tq': '"gate1"'}
+9 J_Gate1 line 153, col 3 to line 159, col 19 {'tq': '"reg"'}
+10 J_RegEnd line 170, col 3 to line 178, col 37 {'tq': '"gate2"'}
+11 J_Gate2 line 185, col 3 to line 188, col 27 {'tq': '"sample"'}
+12 J_Sample line 191, col 3 to line 194, col 75 {'tq': '"idle"'}
+
+Error: Invariant NoOverBudgetSample is violated.
+== BJ_Md_over__NoOverBudgetSample.log
+1 Initial  {}
+2 JX line 236, col 43 to line 236, col 53 {'crashA': '1', 'pc': '"failed"'}
+3 J_Start line 86, col 3 to line 91, col 65 {'tq': '"auto"', 's0': 'TRUE', 'tn': '1'}
+4 J_Auto line 117, col 3 to line 120, col 87 {'tq': '"rec"', 'cr': 'TRUE'}
+5 J_RecTo("rec","rw") line 98, col 3 to line 106, col 71 {'tq': '"rw"'}
+6 J_RwStart line 126, col 3 to line 137, col 73 {'tq': '"wait"', 'rwst': '"queued"', 'rwg': 'TRUE', 'rwn': '1'}
+7 JE line 238, col 29 to line 238, col 40 {'rwst': '"failed"', 'ef': 'TRUE'}
+8 J_Wait line 145, col 3 to line 146, col 91 {'tq': '"gate1"'}
+9 J_Gate1 line 153, col 3 to line 159, col 19 {'tq': '"reg"'}
+10 J_RegEnd line 170, col 3 to line 178, col 37 {'tq': '"gate2"'}
+11 J_Gate2 line 185, col 3 to line 188, col 27 {'tq': '"sample"'}
+12 J_Sample line 191, col 3 to line 194, col 75 {'tq': '"idle"'}
+
+Error: Invariant NoNeedlessRefuse is violated.
+== BJ_Mb_over__NoNeedlessRefuse.log
+1 Initial  {}
+2 JX line 236, col 43 to line 236, col 53 {'crashA': '1', 'pc': '"failed"'}
+3 J_Start line 86, col 3 to line 91, col 65 {'tq': '"auto"', 'tsel': 'TRUE', 's0': 'TRUE', 'tn': '1'}
+4 J_Auto line 117, col 3 to line 120, col 87 {'tq': '"rec"', 'cr': 'TRUE'}
+5 J_RecTo("rec","rw") line 98, col 3 to line 106, col 71 {'tq': '"rw"'}
+6 J_RwStart line 126, col 3 to line 137, col 73 {'tq': '"gate1"', 'rwst': '"queued"', 'rwg': 'TRUE', 'rwn': '1'}
+7 J_Gate1 line 153, col 3 to line 159, col 19 {'tq': '"idle"', 'nref': '1'}
+
+Error: Invariant NoNeedlessRefuse is violated.
+== BJ_Ma_over_nosettlerec_clean__NoNeedlessRefuse.log
+1 Initial  {}
+2 JF line 235, col 6 to line 235, col 18 {'pc': '"commit"'}
+3 JF line 235, col 23 to line 235, col 36 {'pend': 'TRUE', 'bg': '"run"', 'ap': '"wait"'}
+4 JF line 235, col 41 to line 235, col 57 {'pc': '"failed"', 'ap': '"idle"'}
+5 JF line 236, col 24 to line 236, col 38 {'bg': '"landed"', 'cbase': '"after"', 'ckb': '"after"'}
+6 J_Start line 86, col 3 to line 91, col 65 {'tq': '"auto"', 's0': 'TRUE', 'tn': '1'}
+7 J_Auto line 117, col 3 to line 120, col 87 {'tq': '"rw"', 'cr': 'TRUE'}
+8 J_RwStart line 126, col 3 to line 137, col 73 {'tq': '"wait"', 'rwst': '"queued"', 'rwc': 'TRUE', 'rwn': '1'}
+9 J_RwOk line 222, col 14 to line 222, col 85 {'rwst': '"failed"'}
+10 J_Wait line 145, col 3 to line 146, col 91 {'tq': '"gate1"'}
+11 J_Gate1 line 153, col 3 to line 159, col 19 {'tq': '"idle"', 'nref': '1'}
+
+Error: Invariant NoOverBudgetSample is violated.
+== BJ_prod_over__NoOverBudgetSample.log
+1 Initial  {}
+2 JX line 236, col 43 to line 236, col 53 {'crashA': '1', 'pc': '"failed"'}
+3 J_Start line 86, col 3 to line 91, col 65 {'tq': '"auto"', 's0': 'TRUE', 'tn': '1'}
+4 J_Auto line 117, col 3 to line 120, col 87 {'tq': '"rw"', 'cr': 'TRUE'}
+5 J_RwStart line 126, col 3 to line 137, col 73 {'tq': '"gate1"', 'rwst': '"queued"', 'rwg': 'TRUE', 'rwn': '1'}
+6 J_Gate1 line 153, col 3 to line 159, col 19 {'tq': '"reg"'}
+7 J_RegEnd line 170, col 3 to line 178, col 37 {'tq': '"gate2"'}
+8 J_Gate2 line 185, col 3 to line 188, col 27 {'tq': '"sample"'}
+9 J_Sample line 191, col 3 to line 194, col 75 {'tq': '"idle"'}
+
+Error: Invariant MemChatAgreeFI is violated.
+== BJ_cbb_over_plainff__MemChatAgreeFI.log
+1 Initial  {}
+2 JX line 236, col 43 to line 236, col 53 {'crashA': '1', 'pc': '"failed"'}
+3 J_Start line 86, col 3 to line 91, col 65 {'tq': '"auto"', 's0': 'TRUE', 'tn': '1'}
+4 J_Auto line 117, col 3 to line 120, col 87 {'tq': '"rec"', 'cr': 'TRUE'}
+5 J_RecTo("rec","rw") line 98, col 3 to line 106, col 71 {'tq': '"rw"'}
+6 J_RwStart line 126, col 3 to line 137, col 73 {'tq': '"wait"', 'mbase': '"cmp"', 'rwst': '"queued"', 'rwn': '1'}
+7 JE line 238, col 29 to line 238, col 40 {'rwst': '"failed"', 'ef': 'TRUE'}
+
+Error: Temporal property SamplesEventuallyStrict was violated.
+== BJ_cbb_over_clean__SamplesEventuallyStrict.log
+1 Initial  {}
+2 JF line 235, col 6 to line 235, col 18 {}
+3 JF line 235, col 6 to line 235, col 18 {}
+4 JF line 235, col 6 to line 235, col 18 {'pc': '"commit"'}
+5 JF line 235, col 6 to line 235, col 18 {}
+6 JF line 235, col 6 to line 235, col 18 {}
+7 JF line 235, col 6 to line 235, col 18 {'pc': '"build"'}
+8 JF line 235, col 6 to line 235, col 18 {'pc': '"commit"'}
+9 JF line 235, col 6 to line 235, col 18 {'pc': '"build"'}
+10 JF line 235, col 6 to line 235, col 18 {'pc': '"commit"'}
+11 JF line 235, col 23 to line 235, col 36 {'pend': 'TRUE', 'bg': '"run"', 'ap': '"wait"'}
+12 JF line 236, col 6 to line 236, col 19 {'pend': 'FALSE', 'bg': '"idle"', 'pc': '"build"', 'ap': '"idle"'}
+13 JF line 235, col 6 to line 235, col 18 {'pc': '"commit"'}
+14 JF line 235, col 23 to line 235, col 36 {'pend': 'TRUE', 'bg': '"run"', 'ap': '"wait"'}
+15 JF line 236, col 6 to line 236, col 19 {'pend': 'FALSE', 'bg': '"idle"', 'pc': '"build"', 'ap': '"idle"'}
+16 JF line 235, col 6 to line 235, col 18 {'pc': '"commit"'}
+17 JF line 235, col 23 to line 235, col 36 {'pend': 'TRUE', 'bg': '"run"', 'ap': '"wait"'}
+18 JF line 235, col 41 to line 235, col 57 {'pc': '"failed"', 'ap': '"idle"'}
+19 JF line 235, col 83 to line 235, col 98 {'bg': '"never"'}
+20 NextJ line 237, col 7 to line 237, col 36 {'nx': '1', 'pushed': '1'}
+21 J_Start line 86, col 3 to line 91, col 65 {'tq': '"auto"', 'tsel': 'TRUE', 'tn': '1'}
+22 JF line 237, col 42 to line 237, col 61 {'cx': '1'}
+23 J_Auto line 117, col 3 to line 120, col 87 {'tq': '"rec"', 'cr': 'TRUE'}
+24 J_RecTo("rec","rw") line 98, col 3 to line 106, col 71 {'tq': '"rxrw"', 'pend': 'FALSE', 'bg': '"idle"', 'rph': '"read"'}
+25 J_RecX line 109, col 3 to line 111, col 101 {'tq': '"rw"', 'rph': '"idle"'}
+26 J_RwStart line 126, col 3 to line 137, col 73 {'tq': '"wait"', 'rwst': '"queued"', 'rwg': 'TRUE', 'rwn': '1'}
+27 J_RwOk line 222, col 14 to line 222, col 85 {'mbase': '"cmp"', 'cbase': '"cmp"', 'nx': '0', 'cx': '0', 'rwst': '"ok"', 'pushed': '0'}
+28 J_Wait line 145, col 3 to line 146, col 91 {'tq': '"gate1"'}
+29 J_Gate1 line 153, col 3 to line 159, col 19 {'tq': '"reg"'}
+30 J_Reg line 165, col 3 to line 167, col 109 {'rph': '"read"'}
+31 J_Reg line 165, col 3 to line 167, col 109 {'rph': '"idle"', 'regfail': '1', 'lref': '"read_chat"'}
+32 J_RegEnd line 170, col 3 to line 178, col 37 {'tq': '"idle"', 'rref': '1'}
+33 NextJ line 237, col 7 to line 237, col 36 {'nx': '1', 'pushed': '1'}
+34 JF line 237, col 42 to line 237, col 61 {'cx': '1'}
+35 J_Start line 86, col 3 to line 91, col 65 {'tq': '"auto"', 's0': 'TRUE', 'tn': '2', 'cr': 'FALSE'}
+36 J_Auto line 117, col 3 to line 120, col 87 {'tq': '"gate1"'}
+37 J_Gate1 line 153, col 3 to line 159, col 19 {'tq': '"reg"'}
+38 J_Reg line 165, col 3 to line 167, col 109 {'rph': '"read"'}
+39 J_Reg line 165, col 3 to line 167, col 109 {'rph': '"idle"', 'regfail': '2'}
+40 J_Reg line 165, col 3 to line 167, col 109 {'rph': '"read"'}
+41 J_RegEnd line 170, col 3 to line 178, col 37 {'tq': '"idle"', 'rph': '"idle"', 'ef': 'TRUE', 'rref': '2'}
+42 Stuttering  {}

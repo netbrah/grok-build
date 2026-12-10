@@ -1,0 +1,104 @@
+BR_barrier_dir_coarse_closed_power__SAFE	NoAckNonDurable	13 states	Initial -> Begin -> WriteNew(2) -> Rename -> Ack -> Close -> ExtRewrite(2) -> Open -> Begin -> Skip(2) -> Rename -> Ack
+BR_barrier_dir_coarse_closed_proc__SAFE	NoAckNonDurable	12 states	Initial -> Begin -> WriteNew(1) -> Rename -> ProcCrash -> ExtRewrite(1) -> Open -> Begin -> Skip(1) -> Rename -> Ack
+BR_barrier_dir_coarse_open__SAFE	NoAckNonDurable	10 states	Initial -> Begin -> WriteNew(1) -> Fail(2) -> ExtRewrite(1) -> Begin -> Skip(1) -> Rename -> Ack
+BR_barrier_dir_d1_coarse_closed_power__SAFE	NoAckNonDurable	14 states	Initial -> Begin -> WriteNew(1) -> DirOnce -> Rename -> Ack -> Close -> ExtRewrite(1) -> Open -> Begin -> Skip(1) -> Rename -> Ack
+BR_barrier_dir_d1_coarse_closed_proc__SAFE	NoAckNonDurable	13 states	Initial -> Begin -> WriteNew(1) -> DirOnce -> Rename -> ProcCrash -> ExtRewrite(1) -> Open -> Begin -> Skip(1) -> Rename -> Ack
+BR_barrier_dir_d1_coarse_open__SAFE	NoAckNonDurable	12 states	Initial -> Begin -> WriteNew(1) -> DirOnce -> Rename -> Ack -> ExtRewrite(1) -> Begin -> Skip(1) -> Rename -> Ack
+BR_barrier_dir_d1_fine_closed_power__SAFE	NoAckNonDurable	14 states	Initial -> Begin -> WriteNew(2) -> DirOnce -> Rename -> Ack -> Close -> ExtRewrite(2) -> Open -> Begin -> Skip(2) -> Rename -> Ack
+BR_barrier_dir_d1_fine_closed_proc__SAFE	NoAckNonDurable	13 states	Initial -> Begin -> WriteNew(2) -> DirOnce -> Rename -> ProcCrash -> ExtRewrite(2) -> Open -> Begin -> Skip(2) -> Rename -> Ack
+BR_barrier_dir_d1_fine_open__SAFE	NoAckNonDurable	13 states	Initial -> Begin -> WriteNew(1) -> DirOnce -> Rename -> ProcCrash -> ExtRewrite(1) -> Open -> Begin -> Skip(1) -> Rename -> Ack
+BR_barrier_dir_d1_noext__W_AckAfterReopen	W_AckAfterReopen	10 states	Initial -> Begin -> ProcCrash -> Open -> Begin -> WriteNew(1) -> DirOnce -> Rename -> Ack
+BR_barrier_dir_d1_nonunix_closed__SAFE	NoAckNonDurable	13 states	Initial -> Begin -> WriteNew(1) -> DirOnce -> Rename -> ProcCrash -> ExtRewrite(1) -> Open -> Begin -> Skip(1) -> Rename -> Ack
+BR_barrier_dir_fine_closed_power__SAFE	NoAckNonDurable	13 states	Initial -> Begin -> WriteNew(3) -> Rename -> Ack -> Close -> ExtRewrite(3) -> Open -> Begin -> Skip(3) -> Rename -> Ack
+BR_barrier_dir_fine_closed_proc__SAFE	NoAckNonDurable	12 states	Initial -> Begin -> WriteNew(1) -> Rename -> ProcCrash -> ExtRewrite(1) -> Open -> Begin -> Skip(1) -> Rename -> Ack
+BR_barrier_dir_fine_open__SAFE	NoAckNonDurable	12 states	Initial -> Begin -> WriteNew(2) -> Rename -> ProcCrash -> ExtRewrite(2) -> Open -> Begin -> Skip(2) -> Rename -> Ack
+BR_barrier_dir_noext__W_AckAfterReopen	W_AckAfterReopen	9 states	Initial -> Begin -> ProcCrash -> Open -> Begin -> WriteNew(1) -> Rename -> Ack
+BR_barrier_dir_nonunix_closed__SAFE	NoAckNonDurable	12 states	Initial -> Begin -> WriteNew(1) -> Rename -> ProcCrash -> ExtRewrite(1) -> Open -> Begin -> Skip(1) -> Rename -> Ack
+BR_barrier_fs_coarse_open__SAFE	NoAckNonDurable	10 states	Initial -> Begin -> WriteNew(1) -> Fail(2) -> ExtRewrite(1) -> Begin -> Skip(1) -> Rename -> Ack
+BR_barrier_fs_d1_coarse_open__SAFE	NoAckNonDurable	12 states	Initial -> Begin -> WriteNew(2) -> DirOnce -> Rename -> Ack -> ExtRewrite(2) -> Begin -> Skip(2) -> Rename -> Ack
+BR_barrier_fs_d1_noext__W_AckAfterReopen	W_AckAfterReopen	10 states	Initial -> Begin -> ProcCrash -> Open -> Begin -> WriteNew(1) -> DirOnce -> Rename -> Ack
+BR_barrier_fs_noext__W_AckAfterReopen	W_AckAfterReopen	9 states	Initial -> Begin -> ProcCrash -> Open -> Begin -> WriteNew(1) -> Rename -> Ack
+BR_epoch_coarse_closed_power__SAFE	NoAckNonDurable	12 states	Initial -> Begin -> WriteNew(1) -> Fail(2) -> Close -> ExtRewrite(1) -> Open -> Begin -> Skip(1) -> Rename -> Ack
+BR_epoch_coarse_closed_proc__SAFE	NoAckNonDurable	12 states	Initial -> Begin -> WriteNew(1) -> Fail(2) -> Close -> ExtRewrite(1) -> Open -> Begin -> Skip(1) -> Rename -> Ack
+BR_epoch_coarse_open__SAFE	NoAckNonDurable	10 states	Initial -> Begin -> WriteNew(1) -> Fail(2) -> ExtRewrite(1) -> Begin -> Skip(1) -> Rename -> Ack
+BR_epoch_d1_coarse_closed_power__SAFE	NoAckNonDurable	14 states	Initial -> Begin -> WriteNew(1) -> DirOnce -> Rename -> Ack -> Close -> ExtRewrite(1) -> Open -> Begin -> Skip(1) -> Rename -> Ack
+BR_epoch_d1_coarse_closed_proc__SAFE	NoAckNonDurable	14 states	Initial -> Begin -> WriteNew(1) -> DirOnce -> Rename -> Ack -> Close -> ExtRewrite(1) -> Open -> Begin -> Skip(1) -> Rename -> Ack
+BR_epoch_d1_coarse_open__SAFE	NoAckNonDurable	12 states	Initial -> Begin -> WriteNew(1) -> DirOnce -> Rename -> Ack -> ExtRewrite(1) -> Begin -> Skip(1) -> Rename -> Ack
+BR_epoch_d1_noext__NoRetainedSyncInWindow	NoRetainedSyncInWindow	10 states	Initial -> Begin -> WriteNew(1) -> DirOnce -> Rename -> ProcCrash -> Open -> Begin -> SyncEx(1)
+BR_epoch_d1_noext__W_AckAfterReopen	W_AckAfterReopen	10 states	Initial -> Begin -> ProcCrash -> Open -> Begin -> WriteNew(1) -> DirOnce -> Rename -> Ack
+BR_epoch_d1_nonunix_closed__SAFE	NoAckNonDurable	14 states	Initial -> Begin -> WriteNew(1) -> DirOnce -> Rename -> Ack -> Close -> ExtRewrite(1) -> Open -> Begin -> Skip(1) -> Rename -> Ack
+BR_epoch_noext__NoRetainedSyncInWindow	NoRetainedSyncInWindow	9 states	Initial -> Begin -> WriteNew(3) -> Rename -> ProcCrash -> Open -> Begin -> SyncEx(3)
+BR_epoch_noext__W_AckAfterReopen	W_AckAfterReopen	9 states	Initial -> Begin -> ProcCrash -> Open -> Begin -> WriteNew(1) -> Rename -> Ack
+BR_epoch_nonunix_closed__SAFE	NoAckNonDurable	12 states	Initial -> Begin -> WriteNew(1) -> Fail(2) -> Close -> ExtRewrite(1) -> Open -> Begin -> Skip(1) -> Rename -> Ack
+BR_lazy_gate_coarse_open__SAFE	NoAckNonDurable	10 states	Initial -> Begin -> WriteNew(1) -> Fail(2) -> ExtRewrite(1) -> Begin -> Skip(1) -> Rename -> Ack
+BR_lazy_gate_d1_coarse_open__SAFE	NoAckNonDurable	12 states	Initial -> Begin -> WriteNew(1) -> DirOnce -> Rename -> Ack -> ExtRewrite(1) -> Begin -> Skip(1) -> Rename -> Ack
+BR_lazy_gate_d1_fine_open__SAFE	NoAckNonDurable	16 states	Initial -> Begin -> WriteNew(1) -> DirOnce -> Rename -> ProcCrash -> Open -> OpenStep(1) -> ExtRewrite(1) -> OpenDir -> OpenDone -> Begin -> Skip(1) -> Rename -> Ack
+BR_lazy_gate_d1_noext__W_AckAfterReopen	W_AckAfterReopen	11 states	Initial -> Begin -> ProcCrash -> Open -> OpenDone -> Begin -> WriteNew(1) -> DirOnce -> Rename -> Ack
+BR_lazy_gate_d1_noext_fail__NoRetainedSyncInWindow	NoRetainedSyncInWindow	11 states	Initial -> Begin -> WriteNew(1) -> DirOnce -> Rename -> ProcCrash -> Open -> OpenTimeout -> Begin -> SyncEx(1)
+BR_lazy_gate_d1_refuse_noext__W_AckAfterReopen	W_AckAfterReopen	11 states	Initial -> Begin -> ProcCrash -> Open -> OpenDone -> Begin -> WriteNew(1) -> DirOnce -> Rename -> Ack
+BR_lazy_gate_noext__W_AckAfterReopen	W_AckAfterReopen	10 states	Initial -> Begin -> ProcCrash -> Open -> OpenDone -> Begin -> WriteNew(1) -> Rename -> Ack
+BR_lazy_gate_noext_fail__NoRetainedSyncInWindow	NoRetainedSyncInWindow	10 states	Initial -> Begin -> WriteNew(1) -> Rename -> ProcCrash -> Open -> OpenTimeout -> Begin -> SyncEx(1)
+BR_lazy_gate_refuse_noext__W_AckAfterReopen	W_AckAfterReopen	9 states	Initial -> Close -> Open -> OpenDone -> Begin -> WriteNew(1) -> Rename -> Ack
+BR_lazy_nogate_coarse_open__SAFE	NoAckNonDurable	10 states	Initial -> Begin -> WriteNew(1) -> Fail(2) -> ExtRewrite(1) -> Begin -> Skip(1) -> Rename -> Ack
+BR_lazy_nogate_d1_coarse_open__SAFE	NoAckNonDurable	12 states	Initial -> Begin -> WriteNew(1) -> DirOnce -> Rename -> Ack -> ExtRewrite(1) -> Begin -> Skip(1) -> Rename -> Ack
+BR_lazy_nogate_d1_fine_open__SAFE	NoAckNonDurable	15 states	Initial -> Begin -> WriteNew(3) -> DirOnce -> Rename -> ProcCrash -> Open -> OpenStep(3) -> ExtRewrite(3) -> Begin -> OpenDir -> Skip(3) -> Rename -> Ack
+BR_lazy_nogate_d1_noext__NoRetainedSyncInWindow	NoRetainedSyncInWindow	10 states	Initial -> Begin -> WriteNew(1) -> DirOnce -> Rename -> ProcCrash -> Open -> Begin -> SyncEx(1)
+BR_lazy_nogate_d1_noext__W_AckAfterReopen	W_AckAfterReopen	9 states	Initial -> Close -> Open -> Begin -> WriteNew(1) -> DirOnce -> Rename -> Ack
+BR_lazy_nogate_noext__NoRetainedSyncInWindow	NoRetainedSyncInWindow	9 states	Initial -> Begin -> WriteNew(1) -> Rename -> ProcCrash -> Open -> Begin -> SyncEx(1)
+BR_lazy_nogate_noext__W_AckAfterReopen	W_AckAfterReopen	9 states	Initial -> Begin -> ProcCrash -> Open -> Begin -> WriteNew(2) -> Rename -> Ack
+BR_open_coarse_open__SAFE	NoAckNonDurable	10 states	Initial -> Begin -> WriteNew(1) -> Fail(3) -> ExtRewrite(1) -> Begin -> Skip(1) -> Rename -> Ack
+BR_open_d1_coarse_open__SAFE	NoAckNonDurable	12 states	Initial -> Begin -> WriteNew(3) -> DirOnce -> Rename -> Ack -> ExtRewrite(3) -> Begin -> Skip(3) -> Rename -> Ack
+BR_open_d1_noext__W_AckAfterReopen	W_AckAfterReopen	11 states	Initial -> Begin -> ProcCrash -> Open -> OpenDone -> Begin -> WriteNew(1) -> DirOnce -> Rename -> Ack
+BR_open_d1_noext_fail__NoRetainedSyncInWindow	NoRetainedSyncInWindow	11 states	Initial -> Begin -> WriteNew(2) -> DirOnce -> Rename -> ProcCrash -> Open -> OpenTimeout -> Begin -> SyncEx(2)
+BR_open_d1_refuse_noext__W_AckAfterReopen	W_AckAfterReopen	11 states	Initial -> Begin -> ProcCrash -> Open -> OpenDone -> Begin -> WriteNew(2) -> DirOnce -> Rename -> Ack
+BR_open_noext__W_AckAfterReopen	W_AckAfterReopen	10 states	Initial -> Begin -> ProcCrash -> Open -> OpenDone -> Begin -> WriteNew(1) -> Rename -> Ack
+BR_open_noext_fail__NoRetainedSyncInWindow	NoRetainedSyncInWindow	10 states	Initial -> Begin -> WriteNew(3) -> Rename -> ProcCrash -> Open -> OpenTimeout -> Begin -> SyncEx(3)
+BR_open_refuse_noext__W_AckAfterReopen	W_AckAfterReopen	10 states	Initial -> Begin -> ProcCrash -> Open -> OpenDone -> Begin -> WriteNew(1) -> Rename -> Ack
+BR_prod_coarse_open__SAFE	NoAckNonDurable	10 states	Initial -> Begin -> WriteNew(1) -> Fail(2) -> ExtRewrite(1) -> Begin -> Skip(1) -> Rename -> Ack
+BR_prod_d1_coarse_open__SAFE	NoAckNonDurable	12 states	Initial -> Begin -> WriteNew(1) -> DirOnce -> Rename -> Ack -> ExtRewrite(1) -> Begin -> Skip(1) -> Rename -> Ack
+BR_prod_d1_noext__NoRetainedSyncInWindow	NoRetainedSyncInWindow	10 states	Initial -> Begin -> WriteNew(1) -> DirOnce -> Rename -> ProcCrash -> Open -> Begin -> SyncEx(1)
+BR_prod_d1_noext__RetainedSyncLE3	RetainedSyncLE	15 states	Initial -> Begin -> WriteNew(1) -> WriteNew(2) -> WriteNew(3) -> DirOnce -> Rename -> ProcCrash -> Open -> Begin -> SyncEx(1) -> SyncEx(2) -> SyncEx(3) -> DirOnce
+BR_prod_d1_noext__W_AckAfterReopen	W_AckAfterReopen	10 states	Initial -> Begin -> ProcCrash -> Open -> Begin -> WriteNew(1) -> DirOnce -> Rename -> Ack
+BR_prod_noext__NoRetainedSyncInWindow	NoRetainedSyncInWindow	9 states	Initial -> Begin -> WriteNew(1) -> Rename -> ProcCrash -> Open -> Begin -> SyncEx(1)
+BR_prod_noext__RetainedSyncLE5	RetainedSyncLE	13 states	Initial -> Begin -> WriteNew(1) -> WriteNew(2) -> WriteNew(3) -> Rename -> ProcCrash -> Open -> Begin -> SyncEx(1) -> SyncEx(2) -> SyncEx(3)
+BR_prod_noext__W_AckAfterReopen	W_AckAfterReopen	8 states	Initial -> Close -> Open -> Begin -> WriteNew(1) -> Rename -> Ack
+BR_seed_coarse_closed_power__SAFE	NoAckNonDurable	13 states	Initial -> Begin -> WriteNew(3) -> Rename -> Ack -> Close -> ExtRewrite(3) -> Open -> Begin -> Skip(3) -> Rename -> Ack
+BR_seed_coarse_closed_proc__SAFE	NoAckNonDurable	12 states	Initial -> Begin -> WriteNew(3) -> Rename -> ProcCrash -> ExtRewrite(3) -> Open -> Begin -> Skip(3) -> Rename -> Ack
+BR_seed_coarse_open__SAFE	NoAckNonDurable	10 states	Initial -> Begin -> WriteNew(1) -> Fail(2) -> ExtRewrite(1) -> Begin -> Skip(1) -> Rename -> Ack
+BR_seed_d1_coarse_closed_power__SAFE	NoAckNonDurable	14 states	Initial -> Begin -> WriteNew(2) -> DirOnce -> Rename -> Ack -> Close -> ExtRewrite(2) -> Open -> Begin -> Skip(2) -> Rename -> Ack
+BR_seed_d1_coarse_closed_proc__SAFE	NoAckNonDurable	13 states	Initial -> Begin -> WriteNew(1) -> DirOnce -> Rename -> ProcCrash -> ExtRewrite(1) -> Open -> Begin -> Skip(1) -> Rename -> Ack
+BR_seed_d1_coarse_open__SAFE	NoAckNonDurable	12 states	Initial -> Begin -> WriteNew(2) -> DirOnce -> Rename -> Ack -> ExtRewrite(2) -> Begin -> Skip(2) -> Rename -> Ack
+BR_seed_d1_fine_closed_power__SAFE	NoAckNonDurable	14 states	Initial -> Begin -> WriteNew(2) -> DirOnce -> Rename -> Ack -> Close -> ExtRewrite(2) -> Open -> Begin -> Skip(2) -> Rename -> Ack
+BR_seed_d1_fine_closed_proc__SAFE	NoAckNonDurable	13 states	Initial -> Begin -> WriteNew(1) -> DirOnce -> Rename -> ProcCrash -> ExtRewrite(1) -> Open -> Begin -> Skip(1) -> Rename -> Ack
+BR_seed_d1_fine_open__SAFE	NoAckNonDurable	13 states	Initial -> Begin -> WriteNew(1) -> DirOnce -> Rename -> ProcCrash -> ExtRewrite(1) -> Open -> Begin -> Skip(1) -> Rename -> Ack
+BR_seed_d1_noext__W_AckAfterReopen	W_AckAfterReopen	10 states	Initial -> Begin -> ProcCrash -> Open -> Begin -> WriteNew(1) -> DirOnce -> Rename -> Ack
+BR_seed_d1_nonunix_closed__SAFE	NoAckNonDurable	13 states	Initial -> Begin -> WriteNew(1) -> DirOnce -> Rename -> ProcCrash -> ExtRewrite(1) -> Open -> Begin -> Skip(1) -> Rename -> Ack
+BR_seed_exist_coarse_closed_power__SAFE	NoAckNonDurable	10 states	Initial -> Begin -> PowerLoss -> ExtCopy(1) -> Open -> Begin -> Skip(1) -> Rename -> Ack
+BR_seed_exist_coarse_closed_proc__SAFE	NoAckNonDurable	10 states	Initial -> Begin -> ProcCrash -> ExtCopy(1) -> Open -> Begin -> Skip(1) -> Rename -> Ack
+BR_seed_exist_coarse_open__SAFE	NoAckNonDurable	10 states	Initial -> Begin -> ProcCrash -> ExtCopy(1) -> Open -> Begin -> Skip(1) -> Rename -> Ack
+BR_seed_exist_d1_coarse_closed_power__SAFE	NoAckNonDurable	10 states	Initial -> Begin -> PowerLoss -> ExtCopy(1) -> Open -> Begin -> Skip(1) -> Rename -> Ack
+BR_seed_exist_d1_coarse_closed_proc__SAFE	NoAckNonDurable	10 states	Initial -> Begin -> ProcCrash -> ExtCopy(1) -> Open -> Begin -> Skip(1) -> Rename -> Ack
+BR_seed_exist_d1_coarse_open__SAFE	NoAckNonDurable	10 states	Initial -> Begin -> ProcCrash -> ExtCopy(1) -> Open -> Begin -> Skip(1) -> Rename -> Ack
+BR_seed_exist_d1_fine_closed_power__SAFE	NoAckNonDurable	10 states	Initial -> Begin -> PowerLoss -> ExtCopy(1) -> Open -> Begin -> Skip(1) -> Rename -> Ack
+BR_seed_exist_d1_fine_closed_proc__SAFE	NoAckNonDurable	10 states	Initial -> Begin -> ProcCrash -> ExtCopy(1) -> Open -> Begin -> Skip(1) -> Rename -> Ack
+BR_seed_exist_d1_fine_open__SAFE	NoAckNonDurable	9 states	Initial -> Close -> ExtCopy(1) -> Open -> Begin -> Skip(1) -> Rename -> Ack
+BR_seed_exist_d1_noext__W_AckAfterReopen	W_AckAfterReopen	9 states	Initial -> ProcCrash -> Open -> Begin -> WriteNew(1) -> DirOnce -> Rename -> Ack
+BR_seed_exist_d1_noext_both__SAFE	EntrySound	6 states	Initial -> Begin -> WriteNew(2) -> ProcCrash -> Open
+BR_seed_exist_d1_noext_power__SAFE	EntrySound	6 states	Initial -> Begin -> Fail(1) -> Close -> Open
+BR_seed_exist_d1_noext_proc__SAFE	EntrySound	6 states	Initial -> Begin -> WriteNew(2) -> ProcCrash -> Open
+BR_seed_exist_d1_nonunix_closed__SAFE	NoAckNonDurable	10 states	Initial -> Begin -> ProcCrash -> ExtCopy(1) -> Open -> Begin -> Skip(1) -> Rename -> Ack
+BR_seed_exist_d1_nonunix_noext__SAFE	EntrySound	6 states	Initial -> Begin -> WriteNew(1) -> ProcCrash -> Open
+BR_seed_exist_fine_closed_power__SAFE	NoAckNonDurable	10 states	Initial -> Begin -> PowerLoss -> ExtCopy(1) -> Open -> Begin -> Skip(1) -> Rename -> Ack
+BR_seed_exist_fine_closed_proc__SAFE	NoAckNonDurable	10 states	Initial -> Begin -> ProcCrash -> ExtCopy(1) -> Open -> Begin -> Skip(1) -> Rename -> Ack
+BR_seed_exist_fine_open__SAFE	NoAckNonDurable	10 states	Initial -> Begin -> ProcCrash -> ExtCopy(1) -> Open -> Begin -> Skip(1) -> Rename -> Ack
+BR_seed_exist_noext__W_AckAfterReopen	W_AckAfterReopen	9 states	Initial -> Begin -> ProcCrash -> Open -> Begin -> WriteNew(1) -> Rename -> Ack
+BR_seed_exist_noext_both__SAFE	EntrySound	6 states	Initial -> Begin -> Fail(2) -> Close -> Open
+BR_seed_exist_noext_power__SAFE	EntrySound	6 states	Initial -> Begin -> Fail(2) -> Close -> Open
+BR_seed_exist_noext_proc__SAFE	EntrySound	6 states	Initial -> Begin -> Fail(1) -> Close -> Open
+BR_seed_exist_nonunix_closed__SAFE	NoAckNonDurable	10 states	Initial -> Begin -> ProcCrash -> ExtCopy(1) -> Open -> Begin -> Skip(1) -> Rename -> Ack
+BR_seed_exist_nonunix_noext__SAFE	EntrySound	6 states	Initial -> Begin -> Fail(2) -> Close -> Open
+BR_seed_fine_closed_power__SAFE	NoAckNonDurable	13 states	Initial -> Begin -> WriteNew(2) -> Rename -> Ack -> Close -> ExtRewrite(2) -> Open -> Begin -> Skip(2) -> Rename -> Ack
+BR_seed_fine_closed_proc__SAFE	NoAckNonDurable	12 states	Initial -> Begin -> WriteNew(2) -> Rename -> ProcCrash -> ExtRewrite(2) -> Open -> Begin -> Skip(2) -> Rename -> Ack
+BR_seed_fine_open__SAFE	NoAckNonDurable	12 states	Initial -> Begin -> WriteNew(1) -> Rename -> ProcCrash -> ExtRewrite(1) -> Open -> Begin -> Skip(1) -> Rename -> Ack
+BR_seed_noext__W_AckAfterReopen	W_AckAfterReopen	9 states	Initial -> Begin -> ProcCrash -> Open -> Begin -> WriteNew(1) -> Rename -> Ack
+BR_seed_nonunix_closed__SAFE	NoAckNonDurable	12 states	Initial -> Begin -> WriteNew(1) -> Rename -> ProcCrash -> ExtRewrite(1) -> Open -> Begin -> Skip(1) -> Rename -> Ack

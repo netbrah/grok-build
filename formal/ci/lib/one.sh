@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# one gate task. usage: one.sh <out_dir> tlc <model> <cfg> <expect> <distinct>
+#                       one.sh <out_dir> kani <id> <harness> <mutant|-> <expect>
+# writes <out_dir>/r/<id>.tsv: check  verdict  detail  command
+set -u
+out=$1; kind=$2; shift 2
+ci=$(cd "$(dirname "$0")/.." && pwd); np="$ci/../native-playback"; kani="$ci/../kani"
+emit() { printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" > "$out/r/$5.tsv"; }
+if [ "$kind" = tlc ]; then
+  model=$1 cfg=$2 expect=$3 want=$4; name=$(basename "$cfg" .cfg); id="tlc.$name"
+  md=$(mktemp -d); log="$out/logs/$name.log"
+  cmd="cd formal/native-playback/spec && java -cp \$TLA2TOOLS tlc2.TLC -workers 1 -deadlock -noGenerateSpecTE -config ../$cfg $model.tla"
+  ( cd "$np/spec" && timeout "${TLC_TIMEOUT:-1800}" "$JAVA" -Xmx"${TLC_HEAP:-1500m}" -XX:+UseParallelGC -XX:ParallelGCThreads=1 \
+      -cp "$TLA2TOOLS" tlc2.TLC -workers 1 -deadlock -noGenerateSpecTE -metadir "$md" -config "../$cfg" "$model.tla" ) > "$log" 2>&1
+  rm -rf "$md"
+  if grep -q 'No error has been found' "$log"; then got=P
+  elif grep -Eq 'is violated|was violated|is equal to FALSE|properties were violated' "$log"; then got=V
+  else got=ERROR; fi
+  g=$(grep -oE '^[0-9,]+ states generated' "$log" | tail -1 | grep -oE '^[0-9,]+' | tr -d ,)
+  d=$(grep -oE '[0-9,]+ distinct states found' "$log" | tail -1 | grep -oE '^[0-9,]+' | tr -d ,)
+  dp=$(grep -oE 'depth of the complete state graph search is [0-9]+' "$log" | grep -oE '[0-9]+$')
+  [ -z "$dp" ] && dp=$(grep -oE '^[0-9]+: ' "$log" | tail -1 | tr -d ': ')
+  det="$got ${g:-?}/${d:-?}/${dp:-?}"
+  if [ "$got" != "$expect" ]; then
+    if [ "$expect" = V ] && [ "$got" = P ]; then v="FAIL vacuous gate (mutant/negative cfg survived)"
+    else v="FAIL expected $expect got $got"; fi
+  elif [ "$got" = P ] && [ "$want" != - ] && [ "${d:-}" != "$want" ]; then v="FAIL model drift (distinct ${d:-?}, manifest $want)"
+  else v=PASS; fi
+  emit "tlc $model $name (expect $expect)" "$v" "$det" "$cmd" "$id"
+else
+  id=$1 harness=$2 mutant=$3 expect=$4
+  w=$(mktemp -d); mkdir -p "$w/formal"; (cd "$kani/.." && tar --exclude=./kani/target -cf - kani) | tar -xf - -C "$w/formal"
+  cmd="cd formal/kani && cargo kani --harness $harness"
+  if [ "$mutant" != - ]; then
+    (cd "$w" && git apply "$kani/mutants/$mutant.patch") || { emit "kani $id" "FAIL mutant patch does not apply" "-" "$cmd" "kani.$id"; rm -rf "$w"; exit 0; }
+    cmd="cd formal/kani && git apply mutants/$mutant.patch && cargo kani --harness $harness"
+  fi
+  log="$out/logs/kani-$id.log"
+  ( cd "$w/formal/kani" && CARGO_TARGET_DIR="$w/target" timeout "${KANI_TIMEOUT:-900}" cargo kani --harness "$harness" ) > "$log" 2>&1
+  rm -rf "$w"
+  if grep -q 'VERIFICATION:- SUCCESSFUL' "$log"; then got=VERIFIED
+  elif grep -q 'VERIFICATION:- FAILED' "$log" && ! grep -qi "out of memory" "$log"; then got=CEX
+  else got=ERROR; fi
+  t=$(grep -oE 'Verification Time: [0-9.]+' "$log" | head -1 | grep -oE '[0-9.]+$')
+  det="$got kani ${t:+$(printf '%.1f' "$t")s}"
+  label="kani $id"; [ "$mutant" != - ] && label="kani mutant $mutant via $harness"
+  if [ "$got" = "$expect" ]; then v=PASS
+  elif [ "$mutant" != - ] && [ "$got" = VERIFIED ]; then v="FAIL vacuous gate (mutant $mutant survived)"
+  else v="FAIL expected $expect got $got"; fi
+  emit "$label" "$v" "$det" "$cmd" "kani.$id"
+fi

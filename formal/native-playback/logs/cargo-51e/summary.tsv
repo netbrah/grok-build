@@ -1,0 +1,30 @@
+sha	test	result
+494289bf	add30b_inactive_manual_compact_is_unaffected_by_unadmitted_pending	ok
+494289bf	c1_accepted_5_5_retained_allows_compaction	ok
+494289bf	c2b_pending_then_admitted_applied_clears_pending_and_allows_compaction	ok
+494289bf	c3_auto_compact_after_accepted_not_refused	ok
+494289bf	context_full_native_primary_compaction_fails_closed_without_stale_links	FAILED
+494289bf	formal_probe_r14_rewrite	ok
+494289bf	formal_probe_r14_strip	ok
+494289bf	formal_probe_stale_head_reopen_plain_rewrite	ok
+494289bf	formal_probe_stale_head_reopen_plain_rewrite_known	ok
+494289bf	n15w_bootstrap_timeout_plain_replace_refuses_a_legacy_head	ok
+494289bf	n15x_resumed_file_with_a_dropped_discovery_line_takes_every_rewrite	FAILED
+494289bf	n15x_resumed_legacy_inline_reasoning_file_takes_every_rewrite	FAILED
+494289bf	n15x_resumed_old_serializer_file_takes_every_rewrite	FAILED
+494289bf	native_history_affinity_pin_preserves_views_until_rewrite	FAILED
+494289bf	native_history_compaction_reopens_ordinary_history	FAILED
+494289bf	native_history_ordinary_turn_matrix	FAILED
+494289bf	native_history_pending_input_and_compaction_respect_lifecycle	ok
+494289bf	native_history_response_rewrite_invalidates_item_digest	FAILED
+494289bf	native_history_response_strip_invalidates_live_and_disk_views	ok
+494289bf	native_history_rewind_reopens_ordinary_history	FAILED
+494289bf	probe-output	FORMAL-R14 strip=true: live read Err Some(StaleHistory)
+494289bf	probe-output	FORMAL-R14 strip=false: gen 1->2, authority record_kind "native_compound_commit", live matches actual true, old matches actual false, active links 5->3, SourceOnly 0->2, links with a wrong digest 0, links on a changed index 0, changed indices [4], count 1
+494289bf	probe-output	FORMAL-PROBE read_native_history on the stale head: Err(StaleHistory)
+494289bf	probe-output	FORMAL-PROBE plain rewrite (no known checkpoint) over the stale head: Err(StaleHistory)
+494289bf	probe-output	FORMAL-PROBE authority unchanged: true
+494289bf	probe-output	FORMAL-PROBE chat is compacted: false
+494289bf	probe-output	FORMAL-PROBE plain rewrite (known checkpoint) over the stale head: Ok(())
+494289bf	probe-output	FORMAL-PROBE chat is compacted: true
+494289bf	test-result	test result: FAILED. 11 passed; 9 failed; 0 ignored; 0 measured; 7725 filtered out; finished in 2.92s cargo-exit=101 wall=515s

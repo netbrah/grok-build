@@ -1,0 +1,173 @@
+name	module	exit	result	generated	distinct	depth	finished
+BJ_Ma_grow__NoNeedlessRefuse	BudgetJoint	12	Invariant NoNeedlessRefuse is violated	27879	21746	12	1
+BJ_Ma_grow__NoOverBudgetSample	BudgetJoint	0	No error has been found	7023404	5422116	50	1
+BJ_Ma_grow_clean__NoNeedlessRefuse	BudgetJoint	12	Invariant NoNeedlessRefuse is violated	5216	3519	12	1
+BJ_Ma_grow_nosettlerec__NoNeedlessRefuse	BudgetJoint	12	Invariant NoNeedlessRefuse is violated	26403	20569	12	1
+BJ_Ma_grow_nosettlerec_clean__NoNeedlessRefuse	BudgetJoint	12	Invariant NoNeedlessRefuse is violated	6036	4070	13	1
+BJ_Ma_over__NoNeedlessRefuse	BudgetJoint	0	No error has been found	4950092	3546172	48	1
+BJ_Ma_over__NoOverBudgetSample	BudgetJoint	0	No error has been found	4950092	3546172	48	1
+BJ_Ma_over_clean__NoNeedlessRefuse	BudgetJoint	0	No error has been found	109106	77238	44	1
+BJ_Ma_over_nosettlerec__NoNeedlessRefuse	BudgetJoint	12	Invariant NoNeedlessRefuse is violated	17545	13810	11	1
+BJ_Ma_over_nosettlerec_clean__NoNeedlessRefuse	BudgetJoint	12	Invariant NoNeedlessRefuse is violated	3486	2361	11	1
+BJ_Ma_push__NoNeedlessRefuse	BudgetJoint	0	No error has been found	6777740	5294940	51	1
+BJ_Ma_push__NoOverBudgetSample	BudgetJoint	0	No error has been found	6777740	5294940	51	1
+BJ_Ma_push_clean__NoNeedlessRefuse	BudgetJoint	0	No error has been found	169778	125846	46	1
+BJ_Ma_push_nosettlerec__NoNeedlessRefuse	BudgetJoint	12	Invariant NoNeedlessRefuse is violated	35897	27801	13	1
+BJ_Ma_push_nosettlerec_clean__NoNeedlessRefuse	BudgetJoint	12	Invariant NoNeedlessRefuse is violated	7494	4998	13	1
+BJ_Mb_grow__NoNeedlessRefuse	BudgetJoint	12	Invariant NoNeedlessRefuse is violated	5766	4433	9	1
+BJ_Mb_grow__NoOverBudgetSample	BudgetJoint	0	No error has been found	18027988	13404396	50	1
+BJ_Mb_grow_clean__NoNeedlessRefuse	BudgetJoint	12	Invariant NoNeedlessRefuse is violated	5974	4023	13	1
+BJ_Mb_over__NoNeedlessRefuse	BudgetJoint	12	Invariant NoNeedlessRefuse is violated	2391	1837	8	1
+BJ_Mb_over__NoOverBudgetSample	BudgetJoint	0	No error has been found	17364348	11996724	49	1
+BJ_Mb_over_clean__NoNeedlessRefuse	BudgetJoint	12	Invariant NoNeedlessRefuse is violated	3842	2593	11	1
+BJ_Mb_push__NoNeedlessRefuse	BudgetJoint	12	Invariant NoNeedlessRefuse is violated	6526	4959	10	1
+BJ_Mb_push__NoOverBudgetSample	BudgetJoint	0	No error has been found	16509532	12595428	51	1
+BJ_Mb_push_clean__NoNeedlessRefuse	BudgetJoint	12	Invariant NoNeedlessRefuse is violated	7375	4913	13	1
+BJ_Mc_grow__NoNeedlessRefuse	BudgetJoint	0	No error has been found	21154604	16434980	56	1
+BJ_Mc_grow__NoOverBudgetSample	BudgetJoint	12	Invariant NoOverBudgetSample is violated	43319	33183	13	1
+BJ_Mc_grow_clean__NoNeedlessRefuse	BudgetJoint	0	No error has been found	208602	154342	47	1
+BJ_Mc_over__NoNeedlessRefuse	BudgetJoint	0	No error has been found	26257732	19440236	56	1
+BJ_Mc_over__NoOverBudgetSample	BudgetJoint	12	Invariant NoOverBudgetSample is violated	38377	29444	12	1
+BJ_Mc_over_clean__NoNeedlessRefuse	BudgetJoint	0	No error has been found	185618	136454	47	1
+BJ_Mc_push__NoNeedlessRefuse	BudgetJoint	0	No error has been found	19100612	14979644	56	1
+BJ_Mc_push__NoOverBudgetSample	BudgetJoint	12	Invariant NoOverBudgetSample is violated	72599	55025	14	1
+BJ_Mc_push_clean__NoNeedlessRefuse	BudgetJoint	0	No error has been found	203802	149782	47	1
+BJ_Md_grow__NoNeedlessRefuse	BudgetJoint	0	No error has been found	21154604	16434980	56	1
+BJ_Md_grow__NoOverBudgetSample	BudgetJoint	12	Invariant NoOverBudgetSample is violated	44072	33766	13	1
+BJ_Md_grow_clean__NoNeedlessRefuse	BudgetJoint	0	No error has been found	208602	154342	47	1
+BJ_Md_over__NoNeedlessRefuse	BudgetJoint	0	No error has been found	26257732	19440236	56	1
+BJ_Md_over__NoOverBudgetSample	BudgetJoint	12	Invariant NoOverBudgetSample is violated	42713	32719	13	1
+BJ_Md_over_clean__NoNeedlessRefuse	BudgetJoint	0	No error has been found	185618	136454	47	1
+BJ_Md_push__NoNeedlessRefuse	BudgetJoint	0	No error has been found	19100612	14979644	56	1
+BJ_Md_push__NoOverBudgetSample	BudgetJoint	12	Invariant NoOverBudgetSample is violated	76171	57787	15	1
+BJ_Md_push_clean__NoNeedlessRefuse	BudgetJoint	0	No error has been found	203802	149782	47	1
+BJ_Me_grow__NoNeedlessRefuse	BudgetJoint	0	No error has been found	14458524	10957092	51	1
+BJ_Me_grow__NoOverBudgetSample	BudgetJoint	12	Invariant NoOverBudgetSample is violated	41346	31530	13	1
+BJ_Me_grow_clean__NoNeedlessRefuse	BudgetJoint	0	No error has been found	208602	154342	47	1
+BJ_Me_over__NoNeedlessRefuse	BudgetJoint	0	No error has been found	13019980	9182428	51	1
+BJ_Me_over__NoOverBudgetSample	BudgetJoint	0	No error has been found	13019980	9182428	51	1
+BJ_Me_over_clean__NoNeedlessRefuse	BudgetJoint	0	No error has been found	185618	136454	47	1
+BJ_Me_push__NoNeedlessRefuse	BudgetJoint	0	No error has been found	13669140	10496316	52	1
+BJ_Me_push__NoOverBudgetSample	BudgetJoint	0	No error has been found	13669140	10496316	52	1
+BJ_Me_push_clean__NoNeedlessRefuse	BudgetJoint	0	No error has been found	203802	149782	47	1
+BJ_cbb_grow__FailClosedI	BudgetJoint	0	No error has been found	14680284	11132292	51	1
+BJ_cbb_grow__MemChatAgreeFI	BudgetJoint	0	No error has been found	14680284	11132292	51	1
+BJ_cbb_grow__MemChatAgreeQR	BudgetJoint	0	No error has been found	14680284	11132292	51	1
+BJ_cbb_grow__NoHiddenRewriteI	BudgetJoint	0	No error has been found	14680284	11132292	51	1
+BJ_cbb_grow__NoLostMemoryItem	BudgetJoint	0	No error has been found	14680284	11132292	51	1
+BJ_cbb_grow__NoNeedlessRefuse	BudgetJoint	12	Invariant NoNeedlessRefuse is violated	28254	21517	12	1
+BJ_cbb_grow__NoOverBudgetSample	BudgetJoint	0	No error has been found	14680284	11132292	51	1
+BJ_cbb_grow__NoSilentRevert	BudgetJoint	0	No error has been found	14680284	11132292	51	1
+BJ_cbb_grow__RegSound	BudgetJoint	0	No error has been found	14680284	11132292	51	1
+BJ_cbb_grow__ReloadAgreeI	BudgetJoint	0	No error has been found	14680284	11132292	51	1
+BJ_cbb_grow__SamplesEventually	BudgetJoint	0	No error has been found	1375186	1100622	50	1
+BJ_cbb_grow_clean__NoNeedlessRefuse	BudgetJoint	12	Invariant NoNeedlessRefuse is violated	4906	3329	12	1
+BJ_cbb_grow_clean__SamplesEventuallyStrict	BudgetJoint	13	Temporal property SamplesEventuallyStrict was violated	219162	162982	47	1
+BJ_cbb_grow_nosettlerec__NoNeedlessRefuse	BudgetJoint	12	Invariant NoNeedlessRefuse is violated	27424	20888	12	1
+BJ_cbb_grow_nosettlerec_clean__NoNeedlessRefuse	BudgetJoint	12	Invariant NoNeedlessRefuse is violated	6077	4088	13	1
+BJ_cbb_grow_reopen__SamplesEventually	BudgetJoint	0	No error has been found	2231186	1760814	50	1
+BJ_cbb_grow_wfix__FailClosedI	BudgetJoint	0	No error has been found	11664236	8946548	51	1
+BJ_cbb_grow_wfix__MemChatAgreeFI	BudgetJoint	0	No error has been found	11664236	8946548	51	1
+BJ_cbb_grow_wfix__MemChatAgreeQR	BudgetJoint	0	No error has been found	11664236	8946548	51	1
+BJ_cbb_grow_wfix__NoHiddenRewriteI	BudgetJoint	0	No error has been found	11664236	8946548	51	1
+BJ_cbb_grow_wfix__NoLostMemoryItem	BudgetJoint	0	No error has been found	11664236	8946548	51	1
+BJ_cbb_grow_wfix__NoNeedlessRefuse	BudgetJoint	12	Invariant NoNeedlessRefuse is violated	25531	19438	12	1
+BJ_cbb_grow_wfix__NoOverBudgetSample	BudgetJoint	0	No error has been found	11664236	8946548	51	1
+BJ_cbb_grow_wfix__NoSilentRevert	BudgetJoint	0	No error has been found	11664236	8946548	51	1
+BJ_cbb_grow_wfix__RegSound	BudgetJoint	0	No error has been found	11664236	8946548	51	1
+BJ_cbb_grow_wfix__SamplesEventually	BudgetJoint	0	No error has been found	1210874	978422	50	1
+BJ_cbb_grow_wfix_clean__SamplesEventuallyStrict	BudgetJoint	0	No error has been found	174794	129142	46	1
+BJ_cbb_grow_wfix_reopen__SamplesEventually	BudgetJoint	0	No error has been found	2023194	1601174	50	1
+BJ_cbb_over__FailClosedI	BudgetJoint	0	No error has been found	13019980	9182428	51	1
+BJ_cbb_over__MemChatAgreeFI	BudgetJoint	0	No error has been found	13019980	9182428	51	1
+BJ_cbb_over__MemChatAgreeQR	BudgetJoint	0	No error has been found	13019980	9182428	51	1
+BJ_cbb_over__NoHiddenRewriteI	BudgetJoint	0	No error has been found	13019980	9182428	51	1
+BJ_cbb_over__NoLostMemoryItem	BudgetJoint	0	No error has been found	13019980	9182428	51	1
+BJ_cbb_over__NoNeedlessRefuse	BudgetJoint	0	No error has been found	13019980	9182428	51	1
+BJ_cbb_over__NoOverBudgetSample	BudgetJoint	0	No error has been found	13019980	9182428	51	1
+BJ_cbb_over__NoSilentRevert	BudgetJoint	0	No error has been found	13019980	9182428	51	1
+BJ_cbb_over__RegSound	BudgetJoint	0	No error has been found	13019980	9182428	51	1
+BJ_cbb_over__ReloadAgreeI	BudgetJoint	0	No error has been found	13019980	9182428	51	1
+BJ_cbb_over__SamplesEventually	BudgetJoint	0	No error has been found	1317770	983406	49	1
+BJ_cbb_over__W_Refused	BudgetJoint	12	Invariant W_Refused is violated	7823	5958	10	1
+BJ_cbb_over__W_RegRefused	BudgetJoint	12	Invariant W_RegRefused is violated	42893	32544	13	1
+BJ_cbb_over__W_Sampled	BudgetJoint	12	Invariant W_Sampled is violated	42514	32308	13	1
+BJ_cbb_over_clean__NoNeedlessRefuse	BudgetJoint	0	No error has been found	185618	136454	47	1
+BJ_cbb_over_clean__SamplesEventuallyStrict	BudgetJoint	13	Temporal property SamplesEventuallyStrict was violated	185618	136454	47	1
+BJ_cbb_over_kinds__MemChatAgreeFI	BudgetJoint	0	No error has been found	123916764	72319228	52	1
+BJ_cbb_over_kinds__NoLostMemoryItem	BudgetJoint	0	No error has been found	123916764	72319228	52	1
+BJ_cbb_over_kinds__RegSound	BudgetJoint	0	No error has been found	123916764	72319228	52	1
+BJ_cbb_over_nosettlerec__NoNeedlessRefuse	BudgetJoint	0	No error has been found	12790076	9046156	51	1
+BJ_cbb_over_nosettlerec_clean__NoNeedlessRefuse	BudgetJoint	0	No error has been found	204370	151926	47	1
+BJ_cbb_over_plainff__FailClosedI	BudgetJoint	0	No error has been found	15830092	11408564	53	1
+BJ_cbb_over_plainff__MemChatAgreeFI	BudgetJoint	12	Invariant MemChatAgreeFI is violated	2154	1656	8	1
+BJ_cbb_over_plainff__MemChatAgreeQR	BudgetJoint	0	No error has been found	15830092	11408564	53	1
+BJ_cbb_over_plainff__NoHiddenRewriteI	BudgetJoint	0	No error has been found	15830092	11408564	53	1
+BJ_cbb_over_plainff__NoLostMemoryItem	BudgetJoint	0	No error has been found	15830092	11408564	53	1
+BJ_cbb_over_plainff__NoNeedlessRefuse	BudgetJoint	0	No error has been found	15830092	11408564	53	1
+BJ_cbb_over_plainff__NoOverBudgetSample	BudgetJoint	0	No error has been found	15830092	11408564	53	1
+BJ_cbb_over_plainff__NoSilentRevert	BudgetJoint	0	No error has been found	15830092	11408564	53	1
+BJ_cbb_over_plainff__RegSound	BudgetJoint	0	No error has been found	15830092	11408564	53	1
+BJ_cbb_over_reopen__SamplesEventually	BudgetJoint	0	No error has been found	2994946	2220078	50	1
+BJ_cbb_over_wfix__FailClosedI	BudgetJoint	0	No error has been found	10273364	7238412	51	1
+BJ_cbb_over_wfix__MemChatAgreeFI	BudgetJoint	0	No error has been found	10273364	7238412	51	1
+BJ_cbb_over_wfix__MemChatAgreeQR	BudgetJoint	0	No error has been found	10273364	7238412	51	1
+BJ_cbb_over_wfix__NoHiddenRewriteI	BudgetJoint	0	No error has been found	10273364	7238412	51	1
+BJ_cbb_over_wfix__NoLostMemoryItem	BudgetJoint	0	No error has been found	10273364	7238412	51	1
+BJ_cbb_over_wfix__NoNeedlessRefuse	BudgetJoint	0	No error has been found	10273364	7238412	51	1
+BJ_cbb_over_wfix__NoOverBudgetSample	BudgetJoint	0	No error has been found	10273364	7238412	51	1
+BJ_cbb_over_wfix__NoSilentRevert	BudgetJoint	0	No error has been found	10273364	7238412	51	1
+BJ_cbb_over_wfix__RegSound	BudgetJoint	0	No error has been found	10273364	7238412	51	1
+BJ_cbb_over_wfix__SamplesEventually	BudgetJoint	0	No error has been found	1162482	869102	50	1
+BJ_cbb_over_wfix_clean__SamplesEventuallyStrict	BudgetJoint	0	No error has been found	143882	105246	46	1
+BJ_cbb_over_wfix_reopen__SamplesEventually	BudgetJoint	0	No error has been found	2761346	2041190	50	1
+BJ_cbb_push__FailClosedI	BudgetJoint	0	No error has been found	13669140	10496316	52	1
+BJ_cbb_push__MemChatAgreeFI	BudgetJoint	0	No error has been found	13669140	10496316	52	1
+BJ_cbb_push__MemChatAgreeQR	BudgetJoint	0	No error has been found	13669140	10496316	52	1
+BJ_cbb_push__NoHiddenRewriteI	BudgetJoint	0	No error has been found	13669140	10496316	52	1
+BJ_cbb_push__NoLostMemoryItem	BudgetJoint	0	No error has been found	13669140	10496316	52	1
+BJ_cbb_push__NoNeedlessRefuse	BudgetJoint	0	No error has been found	13669140	10496316	52	1
+BJ_cbb_push__NoOverBudgetSample	BudgetJoint	0	No error has been found	13669140	10496316	52	1
+BJ_cbb_push__NoSilentRevert	BudgetJoint	0	No error has been found	13669140	10496316	52	1
+BJ_cbb_push__RegSound	BudgetJoint	0	No error has been found	13669140	10496316	52	1
+BJ_cbb_push__ReloadAgreeI	BudgetJoint	0	No error has been found	13669140	10496316	52	1
+BJ_cbb_push__SamplesEventually	BudgetJoint	0	No error has been found	1223266	980622	50	1
+BJ_cbb_push_clean__NoNeedlessRefuse	BudgetJoint	0	No error has been found	203802	149782	47	1
+BJ_cbb_push_clean__SamplesEventuallyStrict	BudgetJoint	13	Temporal property SamplesEventuallyStrict was violated	203802	149782	47	1
+BJ_cbb_push_nosettlerec__NoNeedlessRefuse	BudgetJoint	0	No error has been found	13436580	10345116	52	1
+BJ_cbb_push_nosettlerec_clean__NoNeedlessRefuse	BudgetJoint	0	No error has been found	203802	149782	47	1
+BJ_cbb_push_reopen__SamplesEventually	BudgetJoint	0	No error has been found	1946306	1552494	50	1
+BJ_cbb_push_wfix__FailClosedI	BudgetJoint	0	No error has been found	10653092	8310572	52	1
+BJ_cbb_push_wfix__MemChatAgreeFI	BudgetJoint	0	No error has been found	10653092	8310572	52	1
+BJ_cbb_push_wfix__MemChatAgreeQR	BudgetJoint	0	No error has been found	10653092	8310572	52	1
+BJ_cbb_push_wfix__NoHiddenRewriteI	BudgetJoint	0	No error has been found	10653092	8310572	52	1
+BJ_cbb_push_wfix__NoLostMemoryItem	BudgetJoint	0	No error has been found	10653092	8310572	52	1
+BJ_cbb_push_wfix__NoNeedlessRefuse	BudgetJoint	0	No error has been found	10653092	8310572	52	1
+BJ_cbb_push_wfix__NoOverBudgetSample	BudgetJoint	0	No error has been found	10653092	8310572	52	1
+BJ_cbb_push_wfix__NoSilentRevert	BudgetJoint	0	No error has been found	10653092	8310572	52	1
+BJ_cbb_push_wfix__RegSound	BudgetJoint	0	No error has been found	10653092	8310572	52	1
+BJ_cbb_push_wfix__SamplesEventually	BudgetJoint	0	No error has been found	1058954	858422	50	1
+BJ_cbb_push_wfix_clean__SamplesEventuallyStrict	BudgetJoint	0	No error has been found	159434	115942	46	1
+BJ_cbb_push_wfix_reopen__SamplesEventually	BudgetJoint	0	No error has been found	1738314	1392854	50	1
+BJ_iii_grow__NoNeedlessRefuse	BudgetJoint	0	No error has been found	23263228	16308484	53	1
+BJ_iii_grow__NoOverBudgetSample	BudgetJoint	0	No error has been found	23263228	16308484	53	1
+BJ_iii_grow_clean__SamplesEventuallyStrict	BudgetJoint	13	Temporal property SamplesEventuallyStrict was violated	246010	175046	49	1
+BJ_iii_grow_wfix_clean__SamplesEventuallyStrict	BudgetJoint	0	No error has been found	191114	136694	48	1
+BJ_iii_over__NoNeedlessRefuse	BudgetJoint	0	No error has been found	19495044	12918852	53	1
+BJ_iii_over__NoOverBudgetSample	BudgetJoint	0	No error has been found	19495044	12918852	53	1
+BJ_iii_over_clean__SamplesEventuallyStrict	BudgetJoint	13	Temporal property SamplesEventuallyStrict was violated	213706	151030	49	1
+BJ_iii_over_wfix_clean__SamplesEventuallyStrict	BudgetJoint	0	No error has been found	161442	115310	48	1
+BJ_iii_push__NoNeedlessRefuse	BudgetJoint	0	No error has been found	21935476	15730708	54	1
+BJ_iii_push__NoOverBudgetSample	BudgetJoint	0	No error has been found	21935476	15730708	54	1
+BJ_iii_push_clean__SamplesEventuallyStrict	BudgetJoint	13	Temporal property SamplesEventuallyStrict was violated	234490	164966	49	1
+BJ_iii_push_wfix_clean__SamplesEventuallyStrict	BudgetJoint	0	No error has been found	179594	126614	48	1
+BJ_prod_grow__NoNeedlessRefuse	BudgetJoint	0	No error has been found	11676964	8271748	51	1
+BJ_prod_grow__NoOverBudgetSample	BudgetJoint	12	Invariant NoOverBudgetSample is violated	16504	12756	11	1
+BJ_prod_grow_clean__NoNeedlessRefuse	BudgetJoint	0	No error has been found	222682	163286	45	1
+BJ_prod_over__NoNeedlessRefuse	BudgetJoint	0	No error has been found	12246644	8306076	51	1
+BJ_prod_over__NoOverBudgetSample	BudgetJoint	12	Invariant NoOverBudgetSample is violated	8848	6809	10	1
+BJ_prod_over_clean__NoNeedlessRefuse	BudgetJoint	0	No error has been found	169410	113022	43	1
+BJ_prod_push__NoNeedlessRefuse	BudgetJoint	0	No error has been found	10755100	7816396	51	1
+BJ_prod_push__NoOverBudgetSample	BudgetJoint	12	Invariant NoOverBudgetSample is violated	18168	14065	12	1
+BJ_prod_push_clean__NoNeedlessRefuse	BudgetJoint	0	No error has been found	217882	159446	45	1
+BJ_cbb_over_kinds__ALL	BudgetJoint	0	No error has been found	123916764	72319228	52	1
