@@ -522,7 +522,7 @@ impl ChatStateActor {
             ChatStateCommand::NativeProjectionPending { reply } => {
                 let _ = reply.send(self.state.native.pending_projection.is_some());
             }
-            ChatStateCommand::LivePendingDiscoveryItems { reply } => {
+            ChatStateCommand::LivePendingDiscoveryItems { before, reply } => {
                 let items = match self.state.native.checkpoint.as_ref() {
                     Some(checkpoint) => {
                         let (indices, waiting_clients) = checkpoint.live_pending_view_protection();
@@ -532,6 +532,7 @@ impl ChatStateActor {
                                 .iter()
                                 .enumerate()
                                 .skip(first)
+                                .take_while(|(idx, _)| *idx < before)
                                 .filter(|(idx, item)| {
                                     indices.binary_search(idx).is_ok()
                                         || match item {
@@ -558,10 +559,7 @@ impl ChatStateActor {
                     }
                     None => Vec::new(),
                 };
-                let _ = reply.send(crate::LivePendingDiscovery {
-                    items,
-                    conversation_len: self.state.conversation.len(),
-                });
+                let _ = reply.send(items);
             }
             ChatStateCommand::RegisterNativeHistoryOwner {
                 key,
