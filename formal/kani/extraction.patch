@@ -1,0 +1,83 @@
+diff --git a/crates/codegen/xai-grok-shell/src/session/storage/mod.rs b/crates/codegen/xai-grok-shell/src/session/storage/mod.rs
+index 21ad4110c..612b5d34a 100644
+--- a/crates/codegen/xai-grok-shell/src/session/storage/mod.rs
++++ b/crates/codegen/xai-grok-shell/src/session/storage/mod.rs
+@@ -21,6 +21,7 @@ mod replay_tests;
+ pub mod search;
+ mod search_content;
+ pub(crate) mod summary_write;
++mod wake_count;
+ 
+ /// The session search index moved to its own crate; re-exported here so `session::storage::search_fts::…` keeps resolving for its consumers.
+ pub use xai_grok_session_search::fts as search_fts;
+diff --git a/crates/codegen/xai-grok-shell/src/session/storage/summary_write.rs b/crates/codegen/xai-grok-shell/src/session/storage/summary_write.rs
+index e77203532..3ffd5770e 100644
+--- a/crates/codegen/xai-grok-shell/src/session/storage/summary_write.rs
++++ b/crates/codegen/xai-grok-shell/src/session/storage/summary_write.rs
+@@ -429,11 +429,10 @@ pub(crate) fn restore_wake_summary_locked(
+ /// everything the install (or anything else) wrote since. When nothing else changed the
+ /// result is the prior bytes exactly. A summary that cannot be read or parsed falls back to the
+ /// prior bytes.
+-/// Non-empty lines of the sibling `updates.jsonl`; `None` when it cannot be read.
+-fn count_updates_lines(summary_path: &Path) -> Option<usize> {
++/// Text of the sibling `updates.jsonl`; `None` when it cannot be read.
++fn read_updates_text(summary_path: &Path) -> Option<String> {
+     let updates = summary_path.parent()?.join("updates.jsonl");
+-    let text = std::fs::read_to_string(updates).ok()?;
+-    Some(text.lines().filter(|line| !line.trim().is_empty()).count())
++    std::fs::read_to_string(updates).ok()
+ }
+ 
+ fn restore_wake_fields(
+@@ -453,10 +452,10 @@ fn restore_wake_fields(
+         // Ruling A (formal SummaryAgree): num_messages counts updates.jsonl, recounted here under
+         // the sidecar lock the caller holds. Restoring the prior value (the old unconditional
+         // restore) left it behind the wake's own prompt update that is on disk.
+-        current.num_messages = match count_updates_lines(summary_path) {
+-            Some(lines) => lines,
+-            None => before.num_messages,
+-        };
++        current.num_messages = super::wake_count::recount_num_messages(
++            read_updates_text(summary_path).as_deref(),
++            before.num_messages,
++        );
+         current.last_active_at = before.last_active_at;
+         let unchanged = serde_json::to_value(&current).ok()? == serde_json::to_value(&before).ok()?;
+         Some(if unchanged {
+diff --git a/crates/codegen/xai-grok-shell/src/session/storage/wake_count.rs b/crates/codegen/xai-grok-shell/src/session/storage/wake_count.rs
+new file mode 100644
+index 000000000..ea0ca70d1
+--- /dev/null
++++ b/crates/codegen/xai-grok-shell/src/session/storage/wake_count.rs
+@@ -0,0 +1,31 @@
++//! Pure kernel of ruling A (kp-wedge): the wake-abort recount of `num_messages`.
++//!
++//! No I/O, no serde, no clock: `restore_wake_fields` reads `updates.jsonl` under the sidecar
++//! lock and hands the text here. A kani sidecar crate includes this file by path.
++
++/// Non-empty lines of an `updates.jsonl` body. A blank or whitespace-only line is not a record.
++///
++/// Same result as `text.lines().filter(|line| !line.trim().is_empty()).count()`; written as one
++/// pass over `chars()` because CBMC cannot unwind `lines()`/`trim()` (memchr, reverse char decode).
++pub(super) fn count_nonempty_lines(text: &str) -> usize {
++    let mut records = 0;
++    let mut has_content = false;
++    for c in text.chars() {
++        if c == '\n' {
++            records += has_content as usize;
++            has_content = false;
++        } else if !c.is_whitespace() {
++            has_content = true;
++        }
++    }
++    records + has_content as usize
++}
++
++/// `num_messages` after a wake abort: the record count when `updates.jsonl` was readable,
++/// the prior summary value only when it was not.
++pub(super) fn recount_num_messages(updates: Option<&str>, before: usize) -> usize {
++    match updates {
++        Some(text) => count_nonempty_lines(text),
++        None => before,
++    }
++}
