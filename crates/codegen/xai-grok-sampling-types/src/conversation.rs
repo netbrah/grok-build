@@ -20,7 +20,10 @@ pub use gemini::{
     build_generate_content_request, is_thinking_level_model, rewrite_const_as_enum,
     same_gemini_model, thinking_config,
 };
-pub use messages::build_messages_request;
+pub use messages::{
+    build_messages_request, has_non_raw_messages_discovery,
+    messages_server_discovery_raw_round_trips,
+};
 pub use responses::{
     DeclaredToolSurface, SearchAdmission, TOOL_SEARCH_DECLARATION_TYPE, extra_tool_entries,
     extra_tool_entries_for_route, patch_reasoning_empty_ids, patch_reasoning_text_types,
@@ -1246,6 +1249,16 @@ pub struct ConversationRequest {
     /// legacy one-request strip (xli S-031 parity — the true rollback).
     /// Closed value set; unknown values are refused at the config layer.
     pub thinking_replay: Option<String>,
+    /// Ruling 8 & 14 (kp-u4): positional thinking cut recorded on a raw->D2
+    /// flip at prompt start. Every `ConversationItem::Reasoning` at
+    /// `item_idx > cut` (before `thinking_cut_before_item`, when set) is
+    /// omitted on Messages egress regardless of `owner_models[item_idx]`.
+    pub thinking_cut_after_item: Option<usize>,
+    /// Optional exclusive upper bound for `thinking_cut_after_item`: set on
+    /// open tool-loop continuations (`loop_index > 0`) to the prompt-start
+    /// item count so thinking blocks produced inside the current open turn
+    /// are never dropped mid-turn (`NoDropInOpenTurn`).
+    pub thinking_cut_before_item: Option<usize>,
     /// Top-p sampling
     pub top_p: Option<f32>,
     /// Top-k sampling (docs GA L3060). DEPRECATED on models released after Opus 4.6

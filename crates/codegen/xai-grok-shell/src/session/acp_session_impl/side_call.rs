@@ -174,22 +174,32 @@ impl SessionActor {
             session_id.clone()
         };
         let bundle = call.tools.into_for_backend(&call.backend);
-        // Admission uses the captured installed flag and the selected tool surface.
+        // Admission uses the captured installed flag and the pre-strip tool surface
+        // (unlike the primary turn, which strips before `for_row`). On a bridge-only
+        // Messages+sst surface `search_admission.admitted()` stays true here while
+        // `stored` resolves Inactive; mode parity (`kpn9_mode_parity`) is parity of
+        // the settled `NativeHistoryRequirement`, not of `search_admission`.
         let search_admission = Some(xai_grok_sampling_types::SearchAdmission::for_row(
             call.supports_search_tool,
             &bundle.specs,
         ));
         let tools = bundle.specs.clone();
         let native_eligible_inputs = bundle.native_inputs.clone();
-        // Same post-strip vote and history demote as the primary turn (n9),
-        // over the parent history this call replays.
-        let stored = super::switch_projection::vote_native_history(
+        // Same post-strip vote, form-latch gate (ruling 8), and history demote
+        // as the primary turn (n9), over the parent history this call replays.
+        // Side calls read the latch for mode parity and never mutate it.
+        let latch_snapshot = *self.native_form_latch.lock();
+        let vote = super::switch_projection::vote_native_history(
             &call.backend,
             call.supports_search_tool,
             &bundle.specs,
             |spec| spec.name.as_str(),
-        )
-        .settle(&call.items);
+        );
+        let stored = if vote.needs_history() && latch_snapshot.d2_sent_since_cut {
+            xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive
+        } else {
+            vote.settle(&call.items)
+        };
         let projection = BridgeDeclarationProjection::prepared(bundle, Default::default());
         // Request-local only. Armed marker required; the store and the marker stay as they are.
         let items = match call.pending_switch.as_ref() {
@@ -217,6 +227,7 @@ impl SessionActor {
             // Side calls persist text and never execute tools (the attached tools only align the prompt-cache prefix)
             // A Length sample must fail rather than salvage
             length_policy: xai_grok_sampling_types::LengthPolicy::Fail,
+            thinking_cut_after_item: latch_snapshot.thinking_cut_after_item,
             ..Default::default()
         };
         #[cfg(test)]
@@ -251,9 +262,12 @@ impl SessionActor {
         let strip_reasoning =
             should_strip_side_call_reasoning(client.api_backend(), reasoning_effort);
         let model = binding.config.model.clone();
-        // One capture per setup, from the same single production selector the
-        // turn uses. Selected uses the send-only neutral body at the request
-        // builder. Production stays Inactive until the K5 cutover.
+        // Side calls are pinned Inactive by passing `has_searchable_tools = false`
+        // (apex-harness ruling 6: side calls never write native history, even after
+        // the K5 cutover). A `HISTORY_S3_TEST_REQUIREMENT` force can still select
+        // `Selected`, which takes the defensive send-only neutral-text arm in
+        // `parent_cached_request_with_history_entry`. Move onto `vote_native_history`
+        // at cutover (`CUTOVER.md`).
         let requirement = super::switch_projection::select_native_history(
             binding.config.api_backend.clone(),
             binding.config.supports_search_tool,

@@ -1022,6 +1022,70 @@ pub(super) fn generated_messages_declarations(
     }
 }
 
+/// Returns `true` when `item` is a server-kind Messages discovery block whose
+/// raw JSON round-trips cleanly through `ContentBlock`.
+pub fn messages_server_discovery_raw_round_trips(item: &tool_search::ToolSearchItem) -> bool {
+    if !matches!(
+        item.kind(),
+        tool_search::ToolSearchKind::ServerToolUse
+            | tool_search::ToolSearchKind::ToolSearchToolResult
+    ) {
+        return false;
+    }
+    let Ok(block) = serde_json::from_value::<crate::messages::ContentBlock>(item.raw().clone())
+    else {
+        return false;
+    };
+    serde_json::to_value(&block).ok().as_ref() == Some(item.raw())
+}
+
+/// Returns `true` when `items` contains any `ConversationItem::Discovery` that
+/// the Selected Messages encoder cannot emit raw:
+/// - any client-kind `Call` / `Output` (ruling 4),
+/// - any server-kind `ServerToolUse` / `ToolSearchToolResult` whose raw JSON
+///   fails to round-trip through `ContentBlock` (ruling 2), or
+/// - an invalid server-kind join (missing/duplicate `ServerToolUse.id`, or
+///   unpaired/duplicate `ToolSearchToolResult.call_id`).
+pub fn has_non_raw_messages_discovery(items: &[ConversationItem]) -> bool {
+    let mut native_calls = std::collections::BTreeSet::new();
+    let mut native_answers = std::collections::BTreeSet::new();
+    for retained in items {
+        let ConversationItem::Discovery { item } = retained else {
+            continue;
+        };
+        match item.kind() {
+            tool_search::ToolSearchKind::Call | tool_search::ToolSearchKind::Output => {
+                return true;
+            }
+            tool_search::ToolSearchKind::ServerToolUse => {
+                if !messages_server_discovery_raw_round_trips(item) {
+                    return true;
+                }
+                if item
+                    .id()
+                    .filter(|id| !id.is_empty())
+                    .is_none_or(|id| !native_calls.insert(id.to_owned()))
+                {
+                    return true;
+                }
+            }
+            tool_search::ToolSearchKind::ToolSearchToolResult => {
+                if !messages_server_discovery_raw_round_trips(item) {
+                    return true;
+                }
+                if item
+                    .call_id()
+                    .filter(|id| native_calls.contains(*id))
+                    .is_none_or(|id| !native_answers.insert(id.to_owned()))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::MessagesRequest {
     use crate::messages::{
         ContentBlock, Message, MessageContent, MessageRole, MessagesRequest, MessagesRequestParts,
@@ -1622,7 +1686,17 @@ pub fn build_messages_request(req: &ConversationRequest) -> crate::messages::Mes
                         }
                         None => !signature.is_empty(),
                     };
-                if !r8_suppressed && (!thinking.is_empty() || !signature.is_empty()) {
+                // Ruling 8 & 14 (kp-u4): positional thinking cut recorded on a
+                // raw -> D2 flip at prompt start. Purely positional — never
+                // consults `owner_models[item_idx]`.
+                let cut_suppressed = req.thinking_cut_after_item.is_some_and(|cut| {
+                    item_idx > cut
+                        && req.thinking_cut_before_item.is_none_or(|end| item_idx < end)
+                });
+                if !r8_suppressed
+                    && !cut_suppressed
+                    && (!thinking.is_empty() || !signature.is_empty())
+                {
                     pending_assistant.push(ContentBlock::Thinking {
                         thinking,
                         signature,

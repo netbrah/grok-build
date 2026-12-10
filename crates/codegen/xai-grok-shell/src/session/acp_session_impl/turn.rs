@@ -2933,6 +2933,7 @@ impl SessionActor {
         let mut stored_native_requirement: Option<
             xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement,
         > = None;
+        let mut prompt_start_item_len: Option<usize> = None;
         let mut identical_tool_calls = IdenticalToolCallRun::default();
         let mut todo_gate_fires: u32 = 0;
         let mut discovery_searches_without_progress: u32 = 0;
@@ -3244,6 +3245,9 @@ impl SessionActor {
                 // HISTORY_S3 force stays as forced, including Selected over an
                 // unadmitted request. The shared vote is the one every
                 // re-deriving site uses (n9).
+                // `effective_tools` was already stripped above so the bound build sees the
+                // post-strip surface; `vote_native_history` runs the same strip again so
+                // every caller shares one helper. The second pass is an idempotent no-op.
                 let vote = super::switch_projection::vote_native_history(
                     &backend,
                     supports_search_tool,
@@ -3433,6 +3437,9 @@ impl SessionActor {
                     }
                 }
             }
+            // Defense-in-depth post-projection strip: `effective_tools` was already
+            // stripped before the bound build, and this retain guarantees bridge
+            // projection cannot re-expose `search_tool`/`use_tool` on admitted Messages.
             // Admitted Messages search is the vendor tool. The old registry
             // bridge (search_tool / use_tool) stays off that offer so the
             // model cannot answer a search by calling it.
@@ -3515,6 +3522,24 @@ impl SessionActor {
                                 .items
                                 .push(ConversationItem::user("skew rewrite after seal"));
                         }
+                        NativeHistoryBeforeFinalize::AppendClientDiscovery => {
+                            let item = ConversationItem::Discovery {
+                                item: xai_grok_sampling_types::conversation::tool_search::ToolSearchItem::from_wire(
+                                    serde_json::json!({
+                                        "type": "tool_search_call",
+                                        "id": "tsc_b2_race",
+                                        "call_id": "call_b2_race",
+                                        "execution": "client",
+                                        "status": "completed",
+                                        "arguments": {"query": "b2-race"}
+                                    }),
+                                )
+                                .expect("b2 race client discovery"),
+                            };
+                            self.chat_state_handle
+                                .push_user_message_and_ack(item)
+                                .await;
+                        }
                     }
                 }
                 match self.finalize_native_history_primary(request, &mut binding).await {
@@ -3587,8 +3612,80 @@ impl SessionActor {
                     "transient_retry_attempts": transient_retry_attempts,
                 })),
             );
+            let is_first_prompt_request = prompt_start_item_len.is_none();
+            if is_first_prompt_request {
+                prompt_start_item_len = Some(request.items.len());
+            }
+            // Ruling 8 & 14 (kp-u4): on an Inactive request, apply any active
+            // positional thinking cut — and at prompt start when transitioning
+            // from unlatched raw Discovery to D2, compute the cut at the first
+            // server-kind Discovery item so post-search thinking is never sent
+            // split. Open-turn thinking on continuations (`!is_first_prompt_request`)
+            // is exempted via `thinking_cut_before_item`.
+            let inactive_effective_cut = if native_requirement
+                == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive
+            {
+                let latch = *self.native_form_latch.lock();
+                let flip_cut = if is_first_prompt_request && !latch.d2_sent_since_cut {
+                    request.items.iter().position(|item| {
+                        matches!(
+                            item,
+                            ConversationItem::Discovery { item }
+                                if matches!(
+                                    item.kind(),
+                                    xai_grok_sampling_types::conversation::tool_search::ToolSearchKind::ServerToolUse
+                                        | xai_grok_sampling_types::conversation::tool_search::ToolSearchKind::ToolSearchToolResult
+                                )
+                        )
+                    })
+                } else {
+                    None
+                };
+                let effective_cut = match (latch.thinking_cut_after_item, flip_cut) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                request.thinking_cut_after_item = effective_cut;
+                if !is_first_prompt_request {
+                    request.thinking_cut_before_item = prompt_start_item_len;
+                }
+                effective_cut
+            } else {
+                None
+            };
             if let Some(prepare) = prepare.as_mut() {
                 prepare(&mut request, &binding)?;
+            }
+            // Ruling 8 (kp-u4): once an Inactive primary request carrying any
+            // Discovery item is committed to send, latch `d2_sent_since_cut`
+            // and persist the cut index durably.
+            if native_requirement
+                == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive
+                && request
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, ConversationItem::Discovery { .. }))
+            {
+                let mut changed = false;
+                {
+                    let mut latch = self.native_form_latch.lock();
+                    if !latch.d2_sent_since_cut {
+                        latch.d2_sent_since_cut = true;
+                        changed = true;
+                    }
+                    if let Some(cut) = inactive_effective_cut {
+                        let next_cut = latch
+                            .thinking_cut_after_item
+                            .map_or(cut, |prev| prev.min(cut));
+                        if latch.thinking_cut_after_item != Some(next_cut) {
+                            latch.thinking_cut_after_item = Some(next_cut);
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    self.persist_native_form_latch();
+                }
             }
             let requested_model =
                 crate::session::telemetry::requested_model_snapshot(request.model.as_deref());

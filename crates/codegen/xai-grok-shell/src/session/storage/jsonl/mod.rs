@@ -1657,6 +1657,20 @@ impl StorageAdapter for JsonlStorageAdapter {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         super::write_bytes_atomic_async(&self.plan_mode_state_file(info), json).await
     }
+    async fn update_native_form_latch(
+        &self,
+        info: &Info,
+        latch: crate::session::persistence::NativeFormLatch,
+    ) -> io::Result<()> {
+        self.apply_summary_patch(
+            info,
+            super::summary_write::SummaryPatch {
+                native_form_latch: Some(latch),
+                ..Default::default()
+            },
+        )
+        .await
+    }
     async fn write_signals(
         &self,
         info: &Info,
