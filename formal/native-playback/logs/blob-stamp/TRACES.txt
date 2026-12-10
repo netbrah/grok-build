@@ -1,0 +1,18 @@
+BS_fd_coarse_between__NoAckForeign	NoAckForeign	10 states	Initial -> Begin -> WriteNew(2) -> Record -> Publish -> ExtRewrite(2) -> Begin -> Skip(2) -> Publish
+BS_fd_coarse_between__SAFE	NoAckNonDurable	10 states	Initial -> Begin -> WriteNew(2) -> Record -> Publish -> ExtRewrite(2) -> Begin -> Skip(2) -> Publish
+BS_fd_coarse_closed_keep__SAFE	NoAckNonDurable	12 states	Initial -> Begin -> WriteNew(2) -> Record -> Publish -> Close -> ExtRewrite(2) -> Reopen -> Begin -> Skip(2) -> Publish
+BS_fd_fine_between__W_NoSkip	W_NoSkip	7 states	Initial -> Begin -> WriteNew(1) -> Record -> WriteNewFail(2) -> Skip(1)
+BS_fd_fine_noext__W_NoCrashAfterSkipAck	W_NoCrashAfterSkipAck	9 states	Initial -> Begin -> Crash -> WriteNew(2) -> Record -> Publish -> Begin -> Skip(2)
+BS_m_early_fd_fine_noext__SAFE	EntrySound	4 states	Initial -> Begin -> WriteNewFail(1)
+BS_m_early_path_fine_noext__NoAck	NoAckNonDurable	6 states	Initial -> Begin -> WriteNewFail(1) -> Skip(1) -> Publish
+BS_m_early_path_fine_noext__SAFE	EntrySound	4 states	Initial -> Begin -> WriteNewFail(1)
+BS_m_nocheck_fd_fine_between__SAFE	NoAckNonDurable	10 states	Initial -> Begin -> WriteNew(2) -> Record -> Publish -> ExtRewrite(2) -> Begin -> Skip(2) -> Publish
+BS_nonunix_coarse_between__SAFE	NoAckNonDurable	10 states	Initial -> Begin -> WriteNew(2) -> Record -> Publish -> ExtRewrite(2) -> Begin -> Skip(2) -> Publish
+BS_nonunix_coarse_closed_keep__SAFE	NoAckNonDurable	12 states	Initial -> Begin -> WriteNew(1) -> Record -> Publish -> Close -> ExtRewrite(1) -> Reopen -> Begin -> Skip(1) -> Publish
+BS_nonunix_fine_between__NoAckForeign	NoAckForeign	10 states	Initial -> Begin -> WriteNew(1) -> Record -> Publish -> ExtRewrite(1) -> Begin -> Skip(1) -> Publish
+BS_nonunix_fine_between__SAFE	NoAckNonDurable	10 states	Initial -> Begin -> WriteNew(1) -> Record -> Publish -> ExtRewrite(1) -> Begin -> Skip(1) -> Publish
+BS_nonunix_fine_closed_keep__SAFE	NoAckNonDurable	12 states	Initial -> Begin -> WriteNew(1) -> Record -> Publish -> Close -> ExtRewrite(1) -> Reopen -> Begin -> Skip(1) -> Publish
+BS_path_coarse_between__NoAckForeign	NoAckForeign	10 states	Initial -> Begin -> WriteNew(2) -> Record -> Publish -> ExtRewrite(2) -> Begin -> Skip(2) -> Publish
+BS_path_coarse_between__SAFE	NoAckNonDurable	10 states	Initial -> Begin -> WriteNew(2) -> Record -> Publish -> ExtRewrite(2) -> Begin -> Skip(2) -> Publish
+BS_path_coarse_closed_keep__SAFE	NoAckNonDurable	12 states	Initial -> Begin -> WriteNew(1) -> Record -> Publish -> Close -> ExtRewrite(1) -> Reopen -> Begin -> Skip(1) -> Publish
+BS_path_fine_between__SAFE	NoAckNonDurable	10 states	Initial -> Begin -> WriteNew(2) -> ExtRewrite(2) -> Record -> Publish -> Begin -> Skip(2) -> Publish

@@ -1,0 +1,25 @@
+name	module	exit	result	generated	distinct	depth	finished
+SRX_stalehead_sbypass_woff_bf0_st0_ua0_raw1_wf0_ro0__MemChatAgree	StripRoute	0	No error has been found	14	14	7	1
+SRX_stalehead_sbypass_woff_bf0_st0_ua0_raw1_wf0_ro0__PinSound	StripRoute	0	No error has been found	14	14	7	1
+SRX_stalehead_sbypass_woff_bf0_st0_ua0_raw1_wf0_ro1__MemChatAgree	StripRoute	0	No error has been found	43	37	8	1
+SRX_stalehead_sbypass_woff_bf0_st0_ua0_raw1_wf0_ro1__PinSound	StripRoute	0	No error has been found	43	37	8	1
+SRX_stalehead_sbypass_woff_bf0_st0_ua0_raw1_wf1_ro0__MemChatAgree	StripRoute	12	Invariant MemChatAgree is violated	4	4	2	1
+SRX_stalehead_sbypass_woff_bf0_st0_ua0_raw1_wf1_ro0__PinSound	StripRoute	12	Invariant PinSound is violated	4	4	2	1
+SRX_stalehead_sbypass_woff_bf0_st0_ua0_raw1_wf1_ro1__MemChatAgree	StripRoute	12	Invariant MemChatAgree is violated	4	4	2	1
+SRX_stalehead_sbypass_woff_bf0_st0_ua0_raw1_wf1_ro1__PinSound	StripRoute	12	Invariant PinSound is violated	4	4	2	1
+SRX_stalehead_svia_guard_woff_bf0_st0_ua0_raw1_wf0_ro0__MemChatAgree	StripRoute	12	Invariant MemChatAgree is violated	3	3	2	1
+SRX_stalehead_svia_guard_woff_bf0_st0_ua0_raw1_wf0_ro0__PinSound	StripRoute	12	Invariant PinSound is violated	3	3	2	1
+SRX_stalehead_svia_guard_woff_bf0_st0_ua0_raw1_wf0_ro1__MemChatAgree	StripRoute	12	Invariant MemChatAgree is violated	3	3	2	1
+SRX_stalehead_svia_guard_woff_bf0_st0_ua0_raw1_wf0_ro1__PinSound	StripRoute	12	Invariant PinSound is violated	3	3	2	1
+SRX_stalehead_svia_guard_woff_bf0_st0_ua0_raw1_wf1_ro0__MemChatAgree	StripRoute	12	Invariant MemChatAgree is violated	3	3	2	1
+SRX_stalehead_svia_guard_woff_bf0_st0_ua0_raw1_wf1_ro0__PinSound	StripRoute	12	Invariant PinSound is violated	3	3	2	1
+SRX_stalehead_svia_guard_woff_bf0_st0_ua0_raw1_wf1_ro1__MemChatAgree	StripRoute	12	Invariant MemChatAgree is violated	3	3	2	1
+SRX_stalehead_svia_guard_woff_bf0_st0_ua0_raw1_wf1_ro1__PinSound	StripRoute	12	Invariant PinSound is violated	3	3	2	1
+SRX_stalehead_ssettle_woff_bf0_st0_ua0_raw1_wf0_ro0__MemChatAgree	StripRoute	0	No error has been found	19	18	8	1
+SRX_stalehead_ssettle_woff_bf0_st0_ua0_raw1_wf0_ro0__PinSound	StripRoute	0	No error has been found	19	18	8	1
+SRX_stalehead_ssettle_woff_bf0_st0_ua0_raw1_wf0_ro1__MemChatAgree	StripRoute	0	No error has been found	51	36	8	1
+SRX_stalehead_ssettle_woff_bf0_st0_ua0_raw1_wf0_ro1__PinSound	StripRoute	0	No error has been found	51	36	8	1
+SRX_stalehead_ssettle_woff_bf0_st0_ua0_raw1_wf1_ro0__MemChatAgree	StripRoute	0	No error has been found	47	41	9	1
+SRX_stalehead_ssettle_woff_bf0_st0_ua0_raw1_wf1_ro0__PinSound	StripRoute	0	No error has been found	47	41	9	1
+SRX_stalehead_ssettle_woff_bf0_st0_ua0_raw1_wf1_ro1__MemChatAgree	StripRoute	0	No error has been found	125	82	9	1
+SRX_stalehead_ssettle_woff_bf0_st0_ua0_raw1_wf1_ro1__PinSound	StripRoute	0	No error has been found	125	82	9	1

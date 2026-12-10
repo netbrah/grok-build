@@ -1,0 +1,3 @@
+name	module	exit	result	generated	distinct	depth	finished
+LNQX_c_raw_q_qp0_qt0_Xr_none_cr2__RewritesLand	LoadNormalizeQ	13	Temporal property RewritesLand was violated	58	52	14	1
+LNQX_c_raw_q_qp0_qt1_Xr_none_cr2__RewritesLand	LoadNormalizeQ	0	No error has been found	34	30	14	1

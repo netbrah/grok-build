@@ -1,0 +1,81 @@
+name	module	exit	result	generated	distinct	depth	finished
+CD_as_is__TypeOK	CompactDiscovery	0	No error has been found	583	264	13	1
+CD_as_is_big__TypeOK	CompactDiscovery	0	No error has been found	3328	1286	15	1
+CD_as_is__NoInvalidHistory	CompactDiscovery	12	Invariant NoInvalidHistory is violated	78	41	6	1
+CD_as_is_big__NoInvalidHistory	CompactDiscovery	12	Invariant NoInvalidHistory is violated	147	84	6	1
+CD_as_is__PendingKept	CompactDiscovery	12	Invariant PendingKept is violated	46	27	5	1
+CD_as_is_big__PendingKept	CompactDiscovery	12	Invariant PendingKept is violated	66	46	5	1
+CD_as_is__NoNeedlessRefuse	CompactDiscovery	0	No error has been found	583	264	13	1
+CD_as_is_big__NoNeedlessRefuse	CompactDiscovery	0	No error has been found	3328	1286	15	1
+CD_as_is_d2__NoNeedlessRefuse	CompactDiscovery	0	No error has been found	532	226	12	1
+CD_as_is_nopend__PendingKept	CompactDiscovery	0	No error has been found	361	164	12	1
+CD_as_is_nocrash__TurnCompletes	CompactDiscovery	13	Temporal property TurnCompletes was violated	226	132	12	1
+CD_as_is_crash__TurnCompletes	CompactDiscovery	13	Temporal property TurnCompletes was violated	583	264	13	1
+CD_as_is_d2__TurnCompletes	CompactDiscovery	13	Temporal property TurnCompletes was violated	210	113	11	1
+CD_as_is_nocrash__TurnSamples	CompactDiscovery	13	Temporal property TurnSamples was violated	226	132	12	1
+CD_as_is_crash__TurnSamples	CompactDiscovery	13	Temporal property TurnSamples was violated	583	264	13	1
+CD_as_is_d2__TurnSamples	CompactDiscovery	13	Temporal property TurnSamples was violated	210	113	11	1
+CD_keep__TypeOK	CompactDiscovery	0	No error has been found	323	164	12	1
+CD_keep_big__TypeOK	CompactDiscovery	0	No error has been found	1540	718	14	1
+CD_keep__NoInvalidHistory	CompactDiscovery	0	No error has been found	323	164	12	1
+CD_keep_big__NoInvalidHistory	CompactDiscovery	0	No error has been found	1540	718	14	1
+CD_keep__PendingKept	CompactDiscovery	0	No error has been found	323	164	12	1
+CD_keep_big__PendingKept	CompactDiscovery	0	No error has been found	1540	718	14	1
+CD_keep__NoNeedlessRefuse	CompactDiscovery	0	No error has been found	323	164	12	1
+CD_keep_big__NoNeedlessRefuse	CompactDiscovery	0	No error has been found	1540	718	14	1
+CD_keep_d2__NoNeedlessRefuse	CompactDiscovery	12	Invariant NoNeedlessRefuse is violated	188	107	9	1
+CD_keep_nopend__PendingKept	CompactDiscovery	0	No error has been found	241	116	11	1
+CD_keep_nocrash__TurnCompletes	CompactDiscovery	0	No error has been found	121	82	11	1
+CD_keep_crash__TurnCompletes	CompactDiscovery	0	No error has been found	323	164	12	1
+CD_keep_d2__TurnCompletes	CompactDiscovery	0	No error has been found	112	73	11	1
+CD_keep_nocrash__TurnSamples	CompactDiscovery	0	No error has been found	121	82	11	1
+CD_keep_crash__TurnSamples	CompactDiscovery	0	No error has been found	323	164	12	1
+CD_keep_d2__TurnSamples	CompactDiscovery	0	No error has been found	112	73	11	1
+CD_rederive__TypeOK	CompactDiscovery	0	No error has been found	808	338	12	1
+CD_rederive_big__TypeOK	CompactDiscovery	0	No error has been found	5756	1986	14	1
+CD_rederive__NoInvalidHistory	CompactDiscovery	0	No error has been found	808	338	12	1
+CD_rederive_big__NoInvalidHistory	CompactDiscovery	0	No error has been found	5756	1986	14	1
+CD_rederive__PendingKept	CompactDiscovery	12	Invariant PendingKept is violated	46	27	5	1
+CD_rederive_big__PendingKept	CompactDiscovery	12	Invariant PendingKept is violated	66	46	5	1
+CD_rederive__NoNeedlessRefuse	CompactDiscovery	0	No error has been found	808	338	12	1
+CD_rederive_big__NoNeedlessRefuse	CompactDiscovery	0	No error has been found	5756	1986	14	1
+CD_rederive_d2__NoNeedlessRefuse	CompactDiscovery	0	No error has been found	781	304	12	1
+CD_rederive_nopend__PendingKept	CompactDiscovery	0	No error has been found	547	240	12	1
+CD_rederive_nocrash__TurnCompletes	CompactDiscovery	0	No error has been found	320	169	11	1
+CD_rederive_crash__TurnCompletes	CompactDiscovery	0	No error has been found	808	338	12	1
+CD_rederive_d2__TurnCompletes	CompactDiscovery	0	No error has been found	315	152	11	1
+CD_rederive_nocrash__TurnSamples	CompactDiscovery	0	No error has been found	320	169	11	1
+CD_rederive_crash__TurnSamples	CompactDiscovery	0	No error has been found	808	338	12	1
+CD_rederive_d2__TurnSamples	CompactDiscovery	0	No error has been found	315	152	11	1
+CD_late__TypeOK	CompactDiscovery	0	No error has been found	995	504	15	1
+CD_late_big__TypeOK	CompactDiscovery	0	No error has been found	6915	3048	17	1
+CD_late__NoInvalidHistory	CompactDiscovery	12	Invariant NoInvalidHistory is violated	115	67	7	1
+CD_late_big__NoInvalidHistory	CompactDiscovery	12	Invariant NoInvalidHistory is violated	258	147	7	1
+CD_late__PendingKept	CompactDiscovery	12	Invariant PendingKept is violated	46	27	5	1
+CD_late_big__PendingKept	CompactDiscovery	12	Invariant PendingKept is violated	66	46	5	1
+CD_late__NoNeedlessRefuse	CompactDiscovery	0	No error has been found	995	504	15	1
+CD_late_big__NoNeedlessRefuse	CompactDiscovery	0	No error has been found	6915	3048	17	1
+CD_late_d2__NoNeedlessRefuse	CompactDiscovery	0	No error has been found	953	456	15	1
+CD_late_nopend__PendingKept	CompactDiscovery	0	No error has been found	647	328	13	1
+CD_late_nocrash__TurnCompletes	CompactDiscovery	0	No error has been found	372	221	14	1
+CD_late_crash__TurnCompletes	CompactDiscovery	13	Temporal property TurnCompletes was violated	995	504	15	1
+CD_late_d2__TurnCompletes	CompactDiscovery	0	No error has been found	363	200	14	1
+CD_late_nocrash__TurnSamples	CompactDiscovery	0	No error has been found	372	221	14	1
+CD_late_crash__TurnSamples	CompactDiscovery	13	Temporal property TurnSamples was violated	995	504	15	1
+CD_late_d2__TurnSamples	CompactDiscovery	0	No error has been found	363	200	14	1
+CD_hybrid__TypeOK	CompactDiscovery	0	No error has been found	535	256	13	1
+CD_hybrid_big__TypeOK	CompactDiscovery	0	No error has been found	3787	1532	14	1
+CD_hybrid__NoInvalidHistory	CompactDiscovery	0	No error has been found	535	256	13	1
+CD_hybrid_big__NoInvalidHistory	CompactDiscovery	0	No error has been found	3787	1532	14	1
+CD_hybrid__PendingKept	CompactDiscovery	0	No error has been found	535	256	13	1
+CD_hybrid_big__PendingKept	CompactDiscovery	0	No error has been found	3787	1532	14	1
+CD_hybrid__NoNeedlessRefuse	CompactDiscovery	0	No error has been found	535	256	13	1
+CD_hybrid_big__NoNeedlessRefuse	CompactDiscovery	0	No error has been found	3787	1532	14	1
+CD_hybrid_d2__NoNeedlessRefuse	CompactDiscovery	0	No error has been found	486	226	13	1
+CD_hybrid_nopend__PendingKept	CompactDiscovery	0	No error has been found	547	240	12	1
+CD_hybrid_nocrash__TurnCompletes	CompactDiscovery	0	No error has been found	204	128	12	1
+CD_hybrid_crash__TurnCompletes	CompactDiscovery	0	No error has been found	535	256	13	1
+CD_hybrid_d2__TurnCompletes	CompactDiscovery	0	No error has been found	187	113	12	1
+CD_hybrid_nocrash__TurnSamples	CompactDiscovery	0	No error has been found	204	128	12	1
+CD_hybrid_crash__TurnSamples	CompactDiscovery	0	No error has been found	535	256	13	1
+CD_hybrid_d2__TurnSamples	CompactDiscovery	0	No error has been found	187	113	12	1

@@ -1,0 +1,22 @@
+formal r78 (FOR-8, grok-build engineering-lead/kp-wedge head 78146120c), 2026-12-09 EST
+runner TLC: M4 Max Mac (arm64, 16 cores), openjdk (Homebrew), tla2tools.jar from harness-lab tools/, one TLC per row -workers 1, JOBS=14
+command: JAVA=<openjdk> TLA2TOOLS=<tla2tools.jar> JOBS=14 ./run-mac-5b.sh <batch> <outdir>; python3 summ5b.py <outdir> <batch>
+every log has "Finished in" (0 missing of 608)
+
+SpawnPrefixZ (ruling B recheck; adds MEMX = reconcile_resumed_memory_section, spawn.rs:1547)
+  batch-78-spz.txt, 224 rows (LEGACY x KIND x DRIFT x LANDED x MEMX x 7 checks), total generated 1437 distinct 1082 max depth 4
+  legacy, inter, LANDED, MEMX=F, DRIFT=F: SysObsEquiv V 3/3/3, ObsEquiv V 3/3/3, NoForeignPrefix V 3/3/3 (head keeps <<sub,0>>)
+  legacy, inter, LANDED, MEMX=T, DRIFT=F: all P (4/3/3) except NoUnpublishedPrefix V 3/3/3 (file property)
+  legacy, inter, LANDED, MEMX=T, DRIFT=T: SysObsEquiv P 11/8/4; RemObsEquiv V 7/7/4 (stale AGENTS.md reminder r0 at e=1)
+  LANDED=F: all 7 checks P for every LEGACY/KIND/DRIFT/MEMX
+SpawnWakeN (ruling A recheck; INSTANCE SpawnWakeD + ul/nm + RECOUNT)
+  batch-78-swn.txt, 384 rows (AUTH x IFAIL x ILATE x WFIELDS x RAW x CREJ x RECOUNT x {CountAgree, Safety}), total generated 7960 distinct 4496 max depth 7
+  WFIELDS=T RECOUNT=T (78146120c): CountAgree P 48/48 (max 41/20/7)
+  RECOUNT=F or WFIELDS=F: CountAgree V 144/144 (shortest 7/6/3: admit -> flush -> FlushMiss with the prompt update on disk)
+  Safety P 192/192
+
+cargo (box, linux x86_64, 1.94.0, --offline, RUST_MIN_STACK=16777216, --skip actor::tests::native_history_retention_and_reader_limits)
+  78146120c: aborted_wake_ summary_write:: rejected_deferred_start wake_setup_failures failed_deferred_history_install unacked_wake_start -> 31 passed 0 failed
+  78146120c: agent::subagent::tests::wake:: -> 16 passed 1 failed (e2e_cursor_subagents_registry_steer_queue_wake_and_schema_retry: cursor-subagents checkout missing, env)
+  3fc11ae59 (RED): aborted_wake_ -> 2 passed 1 failed (aborted_wake_after_a_rejected_commit_keeps_summary_and_chat_file_in_step, left 3 right 4)
+  78146120c probe (cargo-probes/r78-ruling-b-load-head.rs): 5 passed; stored head kept on load (default, noReplay true, noReplay false) unless the head carries a <memory> section the fresh prompt lacks

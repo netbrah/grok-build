@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""Writes cfg/*.cfg for every module. Re-run after editing; output is committed."""
+import os, itertools
+os.chdir(os.path.dirname(os.path.abspath(__file__)))
+os.makedirs("cfg", exist_ok=True)
+for f in os.listdir("cfg"):
+    if f.endswith(".cfg"): os.remove(os.path.join("cfg", f))
+
+def w(name, consts, invs, spec="INIT Init\nNEXT Next"):
+    body = "CONSTANTS\n" + "".join(f"  {k} = {v}\n" for k, v in consts) + spec + "\nINVARIANTS " + " ".join(invs) + "\nCHECK_DEADLOCK FALSE\n"
+    open(f"cfg/{name}.cfg", "w").write(body)
+
+# ---- StaleHistoryRetry (SHR): C1 / C2 / R2-2 on the kp ladder --------------------------------
+S = {  # shape: ADMITTED MaxDiverge MaxLand MaxIter MaxRetry MaxNative SKEW (same as work/hts-stalehistory)
+ "admitted_lateack":        ("TRUE", 1, 2, 3, 2, 0, "FALSE"),
+ "admitted_lateack_native": ("TRUE", 1, 2, 3, 2, 1, "FALSE"),
+ "admitted_native":         ("TRUE", 0, 2, 3, 2, 1, "FALSE"),
+ "big":                     ("TRUE", 1, 4, 5, 2, 1, "FALSE"),
+ "stress3durable":          ("TRUE", 1, 2, 3, 2, 2, "FALSE"),
+ "unadmitted_skew":         ("FALSE", 0, 2, 3, 2, 0, "TRUE"),
+ "unadmitted_lateack_skew": ("FALSE", 1, 2, 3, 2, 0, "TRUE"),
+}
+K = ["ADMITTED", "MaxDiverge", "MaxLand", "MaxIter", "MaxRetry", "MaxNative", "SKEW"]
+def shr(v, shape, inv):
+    w(f"SHR_{v}_{shape}__{inv}", [("VARIANT", f'"{v}"')] + list(zip(K, S[shape])), ["TypeOK", inv])
+V = ["r2", "u1a", "u1b", "u2a", "u2b", "u3a", "u3b"]
+for v in V:
+    for sh in ["admitted_lateack", "admitted_lateack_native", "big"]: shr(v, sh, "MB_C1")
+    for sh in ["admitted_native", "admitted_lateack_native", "big", "stress3durable"]: shr(v, sh, "MB_C2")
+    for sh in ["unadmitted_skew", "unadmitted_lateack_skew"]: shr(v, sh, "MB_R22")
+    shr(v, "big", "RetrySound")            # directive :151 letter
+    for wi in ["W_NoRace", "W_NoDone", "NoDurableRefusal"]: shr(v, "big", wi)   # non-vacuity (expect violated)
+for v in ["u3a", "u3b"]: shr(v, "unadmitted_skew", "W_NoDefect")
+
+# ---- SiteAgreement (SA): R2-3 shapes, apex's call ----------------------------------------
+SAI = ["MB_R23", "MB_R22", "SelectedImpliesAdmitted", "SentSelectedImpliesAdmitted", "NoRewriteAfterSeal",
+       "NoNormalFlowRefusal", "Site2Agree", "W_NoHist", "W_NoSelected"]
+for site3, r22, flt in itertools.product(["own", "stored", "poststrip", "apex"], ["race", "defect"], ["FALSE", "TRUE"]):
+    tag = f"{site3}_{r22}" + ("_filter" if flt == "TRUE" else "")
+    for inv in SAI:
+        w(f"SA_{tag}__{inv}", [("SITE3", f'"{site3}"'), ("R22", f'"{r22}"'), ("MIDSWITCH", "TRUE"),
+          ("FILTER", flt), ("MaxTurns", 2)], ["TypeOK", inv])
+
+# ---- NativePlayback (NP): switch_projection mode, 11-25, F2 split by kind -----------------
+NPI = ["MB_NoWireStaged", "SelectedOnlyMessages", "ProdInactive", "F2Safe", "NoMixedSend", "NoD2UnderSelected",
+       "NoInvalidRaw", "NoInventedId", "NoRawOnInactive", "NoCutoverRefusal",
+       "W_NoDemote", "W_NoSelectedRaw", "W_NoReentry", "W_NoFlip", "W_NoCliHist"]
+def np_(tag, mode, cut, hm="split", proj="TRUE", comp="TRUE", mt=4, invs=NPI, side="off"):
+    for inv in invs:
+        w(f"NP_{tag}__{inv}", [("MODE", f'"{mode}"'), ("CUT", f'"{cut}"'), ("HISTMODEL", f'"{hm}"'),
+          ("INACTIVE_PROJECT", proj), ("COMPACT_DROPS_CLI", comp), ("MaxTurns", mt), ("SIDEARM", f'"{side}"')],
+          ["TypeOK", inv])
+for cut in ["leave", "rewrite", "refuse", "demote"]:
+    np_(f"perRow_{cut}", "perRow", cut)
+    np_(f"perRow_{cut}_whole", "perRow", cut, hm="whole", invs=["F2Safe", "NoMixedSend", "NoD2UnderSelected", "W_NoCliHist"])
+np_("perRow_demote_nocompact", "perRow", "demote", comp="FALSE", invs=["F2Safe", "W_NoReentry", "W_NoDemote"])
+np_("perRow_demote_big", "perRow", "demote", mt=6, invs=["F2Safe", "MB_NoWireStaged", "SelectedOnlyMessages"])
+np_("constSelected_leave", "constSelected", "leave", invs=["MB_NoWireStaged", "SelectedOnlyMessages", "ProdInactive"])
+np_("constInactive_leave", "constInactive", "leave", invs=["MB_NoWireStaged", "SelectedOnlyMessages", "ProdInactive", "F2Safe", "W_NoCliHist"])
+# mutant: the Inactive projection of raw server_tool_use removed (b1c061bf pin)
+np_("perRow_demote_noproject", "perRow", "demote", proj="FALSE", invs=["NoRawOnInactive"])
+
+# side-call arm (EL gate 7b, PR #28; apex ruling 6): r2 = neutral entry, r2live/f8live = live lastMode
+SIDE = ["NoToolSearchOnSideCallWire", "NoSideCallRefusal", "MB_NoWireStaged", "F2Safe",
+        "W_NoSideCall", "W_NoSideWithDisc", "W_NoSelectedSideEntry"]
+for arm in ["r2", "r2live", "f8live", "rawMut"]:
+    np_(f"perRow_demote_side_{arm}", "perRow", "demote", side=arm, invs=SIDE)
+
+# ---- R23Turn (RT): R2-3 per prompt, FILTER as a mid-turn config event (apex ruling 3) ------
+RTI = ["MB_R23", "MB_R22", "NoNormalFlowRefusal", "BoundedRefusal", "Site3Agree", "F2Safe"]
+RTW = ["W_NoRefusal", "W_NoEvent", "W_NoRecovery", "W_NoSelectedSend", "W_NoDemote", "W_NoMultiIter"]
+def rt(tag, site3, r22, fm, dem, invs, d="cfg", mp=3):
+    for inv in invs:
+        body = [("SITE3", f'"{site3}"'), ("R22", f'"{r22}"'), ("FILTERMODE", f'"{fm}"'), ("DEMOTE", dem),
+                ("MaxPrompts", mp), ("MaxIters", 2), ("MaxEvents", 1)]
+        txt = "CONSTANTS\n" + "".join(f"  {k} = {v}\n" for k, v in body) + "INIT Init\nNEXT Next\nINVARIANTS " + inv + "\nCHECK_DEADLOCK FALSE\n"
+        open(f"{d}/RT_{tag}__{inv}.cfg", "w").write(txt)
+for site3, r22, fm in itertools.product(["own", "poststrip", "apex", "storedPost"], ["race", "defect"], ["none", "midturn", "static"]):
+    rt(f"{site3}_{r22}_{fm}", site3, r22, fm, "TRUE", RTI)
+for r22, fm in itertools.product(["race", "defect"], ["none", "midturn"]):
+    rt(f"storedPost_{r22}_{fm}_nodemote", "storedPost", r22, fm, "FALSE", RTI)
+rt("storedPost_defect_midturn", "storedPost", "defect", "midturn", "TRUE", RTW)
+rt("apex_defect_midturn", "apex", "defect", "midturn", "TRUE", ["W_NoRefusal", "W_NoEvent"])
+# kp-u3 pending (brief t4 / t5 -> SEQUENCE 5f): not run until kp-u3 sha; selected by cp into cfg/
+os.makedirs("cfg-pending", exist_ok=True)
+rt("kpu3_t4", "storedPost", "defect", "midturn", "TRUE", ["BoundedRefusal", "W_NoRefusal", "MB_R23"], d="cfg-pending")
+rt("kpu3_t5", "storedPost", "defect", "none", "TRUE", ["Site3Agree", "F2Safe", "MB_R22", "W_NoDemote"], d="cfg-pending")
+rt("kpu3_t5_mut_apex", "apex", "defect", "none", "TRUE", ["Site3Agree"], d="cfg-pending")
+
+# ---- FormLatch (FL): ruling 8 latch d2_sent_since_cut + r9/r10/r13, kp-u4 brief ----------
+FLI = ["NoRawReplayWhileLatched", "LatchClearsOnlyAtCompaction", "ResumeRestoresLatch",
+       "NoFlipExceptAfterCompaction", "NoMixedSend", "F2Safe", "MB_NoWireStaged", "NoSigBreak",
+       "ThinkingContiguous", "NoDropInOpenTurn", "NoRawSentSplit", "F2Test", "F6Test",
+       "NoFlipStrict", "ThinkingContiguousLiteral"]
+# NoOrphanReplay RETIRED by apex ruling 14 (HANDOFF-apex-harness.md:279-324@d9d937d): orphans may
+# replay. one retired row stays (FL_latch_orphan__NoOrphanReplay, expected violated); the replacement
+# NoForeignCiphertextAfterProjectedSwitch lives in CipherSwitch (FC_*).
+FLW = ["W_f1", "W_f2", "W_f3", "W_f5", "W_f6", "W_RawReturn", "W_Continue"]
+def fl(tag, fix="latch", mut="none", src="flag", fork="TRUE", dsc="FALSE", orph="FALSE", mt=3, invs=FLI):
+    for inv in invs:
+        w(f"FL_{tag}__{inv}", [("FIX", f'"{fix}"'), ("MUT", f'"{mut}"'), ("LATCHSRC", f'"{src}"'), ("FORK", fork),
+          ("DSC", dsc), ("ORPHAN", orph), ("MaxItems", 2), ("MaxTurns", mt)], [inv])
+fl("latch"); fl("latch", invs=FLW)
+fl("latch_dsc", dsc="TRUE"); fl("latch_dsc", dsc="TRUE", invs=["W_f6"])
+fl("latch_orphan", orph="TRUE"); fl("latch_orphan", orph="TRUE", invs=["W_Orphan", "NoOrphanReplay"])
+fl("latch_nofork", fork="FALSE")
+fl("latch_boundary", src="boundary")
+fl("demote", fix="demote"); fl("item", fix="item")
+for m in ["noClear", "noSet", "noCut", "clearOnSwitch", "resumeLoses", "freshChild", "unsticky"]:
+    fl(f"mut_{m}", mut=m)
+fl("mut_clearIgnoresPrefix_dsc", mut="clearIgnoresPrefix", dsc="TRUE")
+fl("mut_freshChild_dsc", mut="freshChild", dsc="TRUE")
+fl("latch_big", mt=4, invs=FLI[:13])
+# availability: W_f1 violated = a blocked session reaches Selected again; W_RawReturn violated = a
+# retained D2-sent item is later sent raw
+fl("mut_noClear", mut="noClear", invs=["W_f1"]); fl("latch_dsc", dsc="TRUE", invs=["W_f1", "W_RawReturn"])
+fl("latch_boundary", src="boundary", invs=["W_RawReturn"]); fl("item", fix="item", invs=["W_RawReturn"])
+fl("latch_big", mt=4, invs=["W_RawReturn", "W_f1"])
+
+# ---- CipherSwitch (FC): apex ruling 14, NoForeignCiphertextAfterProjectedSwitch, holes h1/h2, item 3 ----
+# ruling 15 (HANDOFF-apex-harness.md:330-380@833b1e4): NFC_R15 (ScopedAny + carve-outs A, B), o1-o3, policies
+FCI = ["NoForeignCiphertextAfterProjectedSwitch", "NFC_AnySwitch", "NFC_Scoped", "NFC_ScopedAny", "NFC_R15",
+       "NoForeignMinterAfterProjectedSwitch", "NoForeignMinterCt", "NoNonClaudeSig", "NoOrphanReplay_RETIRED",
+       "O1_OrphanStripped", "O2_T0Kept", "O3_GateNotBypassed"]
+def fc(tag, h1="FALSE", h2="off", r8="off", doom="TRUE", pre="TRUE", az=False, mut="none", invs=FCI,
+       fix="skip", pol="switch", pend="mem", crash="FALSE", side="FALSE", legacy="FALSE", gate="FALSE",
+       pins="untagged", p400="FALSE", p5="FALSE", msw=3, neut="FALSE", ic="none", ms=4, cc=False, fam3="FALSE", pfail="FALSE", clearall="TRUE", sidehook="FALSE"):
+    models, claude, azs = ('{"c1", "g1", "g2"}', '{"c1"}', '{"g1", "g2"}') if az else ('{"c1", "c2", "g1"}', '{"c1", "c2"}', '{"g1"}')
+    if cc: models, claude, azs = '{"c1", "c2"}', '{"c1", "c2"}', '{}'  # Claude-only: isolates carve-out B
+    for inv in invs:
+        w(f"FC_{tag}__{inv}", [("MODELS", models), ("CLAUDE", claude), ("AZ", azs), ("H1", h1), ("H2", f'"{h2}"'),
+          ("R8", f'"{r8}"'), ("DOOM", doom), ("PRE", pre), ("AZKEEP", "TRUE" if az else "FALSE"),
+          ("MUT", f'"{mut}"'), ("OWNERFIX", f'"{fix}"'), ("POLICY", f'"{pol}"'), ("PEND", f'"{pend}"'),
+          ("CRASH", crash), ("SIDE", side), ("LEGACY", legacy), ("GATE", gate), ("PINCASE", f'"{pins}"'),
+          ("PROV400", p400), ("P5INIT", p5), ("NEUT", neut), ("INITCASE", f'"{ic}"'), ("FAM3", fam3), ("PFAIL", pfail), ("CLEARALL", clearall), ("SIDEHOOK", sidehook), ("MaxItems", 3), ("MaxSends", ms), ("MaxSwitch", msw)], ["TypeOK", inv])
+for fx in ["skip", "nearest"]:
+    fp = "" if fx == "skip" else "fix_"
+    for r8 in ["off", "on", "item3"]:
+        pfx = fp + ("" if r8 == "off" else f"{r8}_")
+        for orph in [True, False]:
+            o = dict(fix=fx) if orph else dict(doom="FALSE", pre="FALSE", fix=fx)
+            sfx = "" if orph else "_noorph"
+            fc(f"{pfx}base{sfx}", r8=r8, **o)
+            fc(f"{pfx}h1{sfx}", h1="TRUE", r8=r8, **o)
+            fc(f"{pfx}h2skip{sfx}", h2="skip", r8=r8, **o)
+            fc(f"{pfx}h2code{sfx}", h2="code", r8=r8, **o)
+            fc(f"{pfx}h1_h2code{sfx}", h1="TRUE", h2="code", r8=r8, **o)
+    fc(f"{fp}azkeep", az=True, fix=fx); fc(f"{fp}azkeep_h1", az=True, h1="TRUE", fix=fx)
+    fc(f"{fp}base", fix=fx, invs=["W_ProjWork", "W_OrphanCt", "W_OrphanCtAfterProj", "W_SendAfterProj", "W_T0"])
+    fc(f"{fp}h1", h1="TRUE", fix=fx, invs=["W_Mid", "W_CarveB"])
+fc("h2skip", h2="skip", invs=["W_Mid"]); fc("h2code", h2="code", invs=["W_ProjWork"])
+fc("azkeep", az=True, invs=["W_ProjWork"])
+fc("mut_noProject", mut="noProject"); fc("mut_noneKept", mut="noneKept")
+# r15 item 3 (pending øp): close h1 at the next send vs at turn end; item 3, orphans on
+POLI = ["NoNonClaudeSig", "NoForeignMinterCt", "NFC_R15", "NoForeignMinterAfterProjectedSwitch", "O1_OrphanStripped"]
+SHAPES = {"h1": dict(h1="TRUE"), "h2skip": dict(h2="skip"), "h1_h2code_crash": dict(h1="TRUE", h2="code", crash="TRUE"),
+          "h1_side": dict(h1="TRUE", side="TRUE")}
+for pol in ["switch", "nextSend", "turnEnd"]:
+    for pend in (["mem"] if pol == "switch" else ["mem", "persist"]):
+        for shp, kw in SHAPES.items():
+            fc(f"pol_{pol}_{pend}_{shp}", r8="item3", pol=pol, pend=pend, invs=POLI, **kw)
+            if pol != "switch": fc(f"pol_{pol}_{pend}_{shp}", r8="item3", pol=pol, pend=pend, invs=["W_Hook"], **kw)
+fc("pol_nextSend_mem_h1_side", r8="item3", pol="nextSend", h1="TRUE", side="TRUE", invs=["W_Side"])
+
+# r15 addenda C: legacy-only orphan generator (apex @e74e128/d8a8462) vs the r14 generator (item3_* rows)
+LEGI = ["NoForeignCiphertextAfterProjectedSwitch", "NFC_R15", "NoNonClaudeSig", "NoForeignMinterAfterProjectedSwitch",
+        "O1_OrphanStripped", "P5_NoOrphanSig"]
+for shp, kw in {"base": {}, "h1": dict(h1="TRUE"), "h2skip": dict(h2="skip"), "h1_h2code": dict(h1="TRUE", h2="code")}.items():
+    for fx in ["skip", "nearest"]:
+        fc(("leg_" if fx == "skip" else "fix_leg_") + f"item3_{shp}", r8="item3", doom="FALSE", legacy="TRUE", fix=fx, invs=LEGI, **kw)
+# r15 addenda A: send-time mint-tag gate cases on h1 (finding 7 corrected), with the 400 view
+for pc in ["untagged", "same", "mismatch", "oneT", "oneI"]:
+    fc(f"gate_{pc}_h1", h1="TRUE", r8="item3", doom="FALSE", legacy="TRUE", gate="TRUE", pins=pc, p400="TRUE", msw=1,
+       invs=["NoClaudeCtOnResponses", "No400", "Err1", "Err2"])
+# r15 addenda B/D/E + addendum 3 (@ddbdb40): policy x case, 400/retry counts (gate on, untagged =
+# RetainOptimistic worst case), neutral render on. t4'' primary, fwd comparison, t4' flagged (withdrawn)
+PCI = ["P5_NoOrphanSig", "NoNonClaudeSig", "NoClaudeCtOnResponses", "R13_OpenTurnClaudeKept",
+       "No400", "Err1", "Err2", "NoWipe"]
+POLS = {"t4pp": dict(r8="t4pp"), "fwd": dict(r8="item3"), "current": dict(r8="on"),
+        "next": dict(r8="item3", pol="nextSend", pend="persist"), "end": dict(r8="item3", pol="turnEnd", pend="persist"),
+        "t4ppnext": dict(r8="t4pp", pol="nextSend", pend="persist"), "FLAGGED_t4p": dict(r8="t4p"), "t4ppb": dict(r8="t4ppb")}
+CASES = {"p5": dict(h1="TRUE", p5="TRUE"), "h1": dict(h1="TRUE"), "h2skip": dict(h2="skip"),
+         "crash": dict(h1="TRUE", h2="code", crash="TRUE"), "side": dict(h1="TRUE", side="TRUE")}
+for pn, pk in POLS.items():
+    for cn, ck in CASES.items():
+        fc(f"pc_{pn}_{cn}", doom="FALSE", legacy="TRUE", gate="TRUE", p400="TRUE", neut="TRUE", msw=1,
+           invs=PCI, **pk, **ck)
+fc("pc_fwd_p5", h1="TRUE", p5="TRUE", r8="item3", doom="FALSE", legacy="TRUE", gate="TRUE", p400="TRUE",
+   neut="TRUE", msw=1, invs=["W_P5Reach", "W_Neut"])
+# np-fix-orphan-owner kept as a variant only (dropped job): one row per hazard on h1
+fc("pc_fwd_fixvariant_h1", h1="TRUE", r8="item3", doom="FALSE", legacy="TRUE", gate="TRUE", p400="TRUE",
+   neut="TRUE", msw=1, fix="nearest", invs=PCI)
+# t4'' unit cases n1 / n2 / n3 (fixed start on c1, no switch, two sends), under each encoder rule
+NI = ["N1_NoForeignBehindNeutral", "N2_ClaudeBehindNeutralKept", "N3_NoOwnerlessSig", "R13_OpenTurnClaudeKept"]
+for n in ["n1", "n2", "n3"]:
+    for rn, r8 in [("t4pp", "t4pp"), ("t4ppb", "t4ppb"), ("fwd", "item3"), ("current", "on"), ("FLAGGED_t4p", "t4p")]:
+        fc(f"n_{n}_{rn}", r8=r8, doom="FALSE", pre="FALSE", neut="TRUE", ic=n, msw=0, ms=2, invs=NI)
+# o2 pin under the shared skip-None helper, with the neutral render
+fc("o2_neut_h1", h1="TRUE", r8="t4pp", doom="FALSE", legacy="TRUE", neut="TRUE", invs=["O2_T0Kept", "W_T0"])
+
+# FOR-8 P2: carve-out B, NFC_ScopedAny / NFC_R15 (encoder owner) / NFC_R15H (t4'' helper owner) on h1, h2skip.
+# generators: r14 (doom orphans, FLAGGED, withdrawn premise) vs leg (add.2 narrowed: legacy no-model_id only)
+P2I = ["NFC_ScopedAny", "NFC_R15", "NFC_R15H", "NoForeignMinterAfterProjectedSwitch", "NoNonClaudeSig", "W_CarveB"]
+P2G = {"FLAGGEDr14": dict(), "leg": dict(doom="FALSE", legacy="TRUE")}
+for gn, gk in P2G.items():
+    for r8 in ["off", "t4pp"]:
+        fc(f"p2_{gn}_{r8}_h1", h1="TRUE", r8=r8, invs=P2I, **gk)
+        fc(f"p2_{gn}_{r8}_h2skip", h2="skip", r8=r8, invs=P2I, **gk)
+        fc(f"p2_{gn}_{r8}_cc_h1", h1="TRUE", r8=r8, cc=True, invs=P2I, **gk)
+# t4ppb ~ apex add.5 optional narrowing (owner only from the item's own response; legacy None unresolved), needs øp
+for shp, kw in {"h1": dict(h1="TRUE"), "h2skip": dict(h2="skip"), "base": {}}.items():
+    fc(f"p2_leg_t4ppb_{shp}", r8="t4ppb", doom="FALSE", legacy="TRUE", invs=P2I, **kw)
+
+# FOR-8 P3: project-at-next-send vs project-at-turn-end under t4'' + PROV400 (gate on, untagged = RetainOptimistic).
+# noleg cases (no stored orphan) attribute every 400 to the switch path; p5 uses its fixed legacy start.
+P3I = ["NoNonClaudeSig", "NoClaudeCtOnResponses", "P5_NoOrphanSig", "R13_OpenTurnClaudeKept", "No400", "Err1", "Err2", "NoWipe"]
+P3P = {"switch": dict(), "nextP": dict(pol="nextSend", pend="persist"), "endP": dict(pol="turnEnd", pend="persist"),
+       "nextM": dict(pol="nextSend", pend="mem"), "endM": dict(pol="turnEnd", pend="mem")}
+P3C = {"h1": dict(h1="TRUE"), "resume": dict(h1="TRUE", h2="code"), "side": dict(h1="TRUE", side="TRUE"),
+       "crash": dict(h1="TRUE", h2="code", crash="TRUE")}
+for pn, pk in P3P.items():
+    for cn, ck in P3C.items():
+        fc(f"p3_{pn}_{cn}", r8="t4pp", doom="FALSE", pre="FALSE", gate="TRUE", p400="TRUE", neut="TRUE", msw=1, invs=P3I, **pk, **ck)
+    fc(f"p3_{pn}_p5", r8="t4pp", doom="FALSE", legacy="TRUE", gate="TRUE", p400="TRUE", neut="TRUE", msw=1, h1="TRUE", p5="TRUE", invs=P3I, **pk)
+fc("p3_nextP_resume", r8="t4pp", doom="FALSE", pre="FALSE", gate="TRUE", p400="TRUE", neut="TRUE", msw=1, h1="TRUE", h2="code",
+   pol="nextSend", pend="persist", invs=["W_Hook"])
+fc("p3_endP_resume", r8="t4pp", doom="FALSE", pre="FALSE", gate="TRUE", p400="TRUE", neut="TRUE", msw=1, h1="TRUE", h2="code",
+   pol="turnEnd", pend="persist", invs=["W_Hook"])
+
+# FOR-8 P4: mint-tag gate (conversation.rs:157-169,171-226@48d5b010) runs after h1; compares pins, not providers.
+# noleg: only the h1 path carries Claude ciphertext to the Responses target; leg_base: a legacy (untagged) record, no switch.
+P4I = ["NoClaudeCtOnResponses", "No400", "Err1", "W_GateSeen"]
+for pc in ["untagged", "same", "mismatch", "oneT", "oneI"]:
+    fc(f"gate4_{pc}_h1", h1="TRUE", r8="t4pp", doom="FALSE", pre="FALSE", gate="TRUE", pins=pc, p400="TRUE", msw=1, invs=P4I)
+    fc(f"gate4_{pc}_leg_base", r8="t4pp", doom="FALSE", legacy="TRUE", gate="TRUE", pins=pc, p400="TRUE", msw=0,
+       invs=["NoClaudeCtOnResponses", "No400"])
+
+# FOR-8 r2 Q1: OwnerHelper unit cases (add.5 :618-711@b032844): n1-n6, t5b, o2 per owner rule x slug rule
+OHI = ["N1", "N2", "N3", "N4a", "N4b", "N5", "N6", "T5b", "O2", "T5bCross"]
+for rule in ["fwd", "narrow", "prevbuf", "stalebuf", "today"]:
+    for slug in ["t5b", "bug0937", "f8"]:
+        for inv in OHI:
+            w(f"OH_{rule}_{slug}__{inv}", [("RULE", f'"{rule}"'), ("SLUG", f'"{slug}"')], [inv])
+
+# FOR-8 r2 Q1: real add.5 narrowing (shared helper: encoder t4ppb half + projection "narrow") vs the t4ppb proxy
+for gn, gk in P2G.items():
+    for shp, kw in {"h1": dict(h1="TRUE"), "h2skip": dict(h2="skip"), "base": {}}.items():
+        fc(f"q1_{gn}_narrow_{shp}", r8="t4ppb", fix="narrow", invs=P2I, **gk, **kw)
+        fc(f"q1_{gn}_proxy_{shp}", r8="t4ppb", invs=P2I, **gk, **kw)
+
+# FOR-8 r2 Q2/Q3: family 3 (lenient Responses row) and the implemented marker (@3fa7e079) on the P3 cases
+Q3I = ["NoNonClaudeSig", "NoClaudeCtOnResponses", "P5_NoOrphanSig", "R13_OpenTurnClaudeKept",
+       "No400", "Err1", "Err2", "Err3", "NoWipe", "NoDrop3", "Drop1"]
+Q3P = {"switch": dict(), "nextP": dict(pol="nextSend", pend="persist"), "nextM": dict(pol="nextSend", pend="mem"),
+       "impl": dict(pol="nextSend", pend="impl")}
+for f3, f3n in [("FALSE", "strict"), ("TRUE", "fam3")]:
+    for pn, pk in Q3P.items():
+        if f3 == "FALSE" and pn == "switch": continue   # = P3 switch rows (regression)
+        for cn, ck in P3C.items():
+            fc(f"q3_{f3n}_{pn}_{cn}", r8="t4pp", doom="FALSE", pre="FALSE", gate="TRUE", p400="TRUE", neut="TRUE", msw=1,
+               fam3=f3, invs=Q3I, **pk, **ck)
+        fc(f"q3_{f3n}_{pn}_p5", r8="t4pp", doom="FALSE", legacy="TRUE", gate="TRUE", p400="TRUE", neut="TRUE", msw=1,
+           h1="TRUE", p5="TRUE", fam3=f3, invs=Q3I, **pk)
+# marker vs persisted-derived on a mid-turn round trip (two switches)
+for pn in ["nextP", "impl"]:
+    fc(f"q3_strict_{pn}_h1rt", r8="t4pp", doom="FALSE", pre="FALSE", gate="TRUE", p400="TRUE", neut="TRUE", msw=2, h1="TRUE",
+       invs=["NoNonClaudeSig", "NoClaudeCtOnResponses", "No400"], **Q3P[pn])
+
+# FOR-8 r2 steering (10:16): gap A variants on the implemented marker. implI = clears on every outcome
+# (as at 3fa7e079), implII = clears on Applied/NoMatch only. optional SIDEHOOK on the side window (labelled OPT).
+QAP = {"implI": dict(pol="nextSend", pend="impl", pfail="TRUE", clearall="TRUE"),
+       "implII": dict(pol="nextSend", pend="impl", pfail="TRUE", clearall="FALSE")}
+for f3, f3n in [("FALSE", "strict"), ("TRUE", "fam3")]:
+    for pn, pk in QAP.items():
+        for cn, ck in P3C.items():
+            fc(f"qa_{f3n}_{pn}_{cn}", r8="t4pp", doom="FALSE", pre="FALSE", gate="TRUE", p400="TRUE", neut="TRUE", msw=1,
+               fam3=f3, invs=Q3I, **pk, **ck)
+        fc(f"qa_{f3n}_{pn}_p5", r8="t4pp", doom="FALSE", legacy="TRUE", gate="TRUE", p400="TRUE", neut="TRUE", msw=1,
+           h1="TRUE", p5="TRUE", fam3=f3, invs=Q3I, **pk)
+    fc(f"qa_{f3n}_OPTsidehook_impl_side", r8="t4pp", doom="FALSE", pre="FALSE", gate="TRUE", p400="TRUE", neut="TRUE", msw=1,
+       h1="TRUE", side="TRUE", fam3=f3, pol="nextSend", pend="impl", sidehook="TRUE", invs=Q3I)
+
+print(len([f for f in os.listdir("cfg") if f.endswith(".cfg")]), "cfgs")

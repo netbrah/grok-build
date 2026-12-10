@@ -1,0 +1,159 @@
+name	module	exit	result	generated	distinct	depth	finished
+RW_today_u2a__OLD	Reconcile	0	No error has been found	89292	56908	31	1
+RW_today_u2a_skew__MB_R22	Reconcile	12	Invariant MB_R22 is violated	116	79	4	1
+RW_today_u2a__NoLostMemoryItem	Reconcile	12	Invariant NoLostMemoryItem is violated	1774	1272	9	1
+RW_today_u2a__MemChatAgree	Reconcile	12	Invariant MemChatAgree is violated	1600	1150	8	1
+RW_today_u2a__NoSilentRevert	Reconcile	12	Invariant NoSilentRevert is violated	1522	1092	8	1
+RW_today_u2a_c2__PostCrashAgree	Reconcile	0	No error has been found	148674	99042	33	1
+RW_today_u2a__W_Wedge	Reconcile	12	Invariant W_Wedge is violated	1449	955	9	1
+RW_today_u2a__PendClears	Reconcile	13	Temporal property PendClears was violated	42178	24758	29	1
+RW_today_u2a__W_CompQueued	Reconcile	12	Invariant W_CompQueued is violated	206	130	5	1
+RW_today_u2a__W_CompLanded	Reconcile	12	Invariant W_CompLanded is violated	675	430	8	1
+RW_today_u2a__W_CompFailed	Reconcile	12	Invariant W_CompFailed is violated	664	429	8	1
+RW_today_u2a__W_CompWedge	Reconcile	12	Invariant W_CompWedge is violated	1563	1030	9	1
+RW_today_u2a__W_CompCrash	Reconcile	12	Invariant W_CompCrash is violated	1566	1114	8	1
+RW_add38_u2a__OLD	Reconcile	0	No error has been found	93316	60852	31	1
+RW_add38_u2a_skew__MB_R22	Reconcile	12	Invariant MB_R22 is violated	149	112	5	1
+RW_add38_u2a__NoLostMemoryItem	Reconcile	0	No error has been found	93316	60852	31	1
+RW_add38_u2a__MemChatAgree	Reconcile	12	Invariant MemChatAgree is violated	1820	1330	9	1
+RW_add38_u2a__NoSilentRevert	Reconcile	12	Invariant NoSilentRevert is violated	1893	1377	9	1
+RW_add38_u2a_c2__PostCrashAgree	Reconcile	0	No error has been found	157618	106754	33	1
+RW_add38_u2a__W_Wedge	Reconcile	12	Invariant W_Wedge is violated	1495	987	9	1
+RW_add38_u2a__PendClears	Reconcile	13	Temporal property PendClears was violated	43338	26086	29	1
+RW_rebase_u2a__OLD	Reconcile	0	No error has been found	87028	58932	32	1
+RW_rebase_u2a_skew__MB_R22	Reconcile	12	Invariant MB_R22 is violated	101	71	4	1
+RW_rebase_u2a__NoLostMemoryItem	Reconcile	0	No error has been found	87028	58932	32	1
+RW_rebase_u2a__MemChatAgree	Reconcile	12	Invariant MemChatAgree is violated	1764	1280	9	1
+RW_rebase_u2a__NoSilentRevert	Reconcile	12	Invariant NoSilentRevert is violated	1959	1413	9	1
+RW_rebase_u2a_c2__PostCrashAgree	Reconcile	0	No error has been found	151186	104690	33	1
+RW_rebase_u2a__W_Wedge	Reconcile	12	Invariant W_Wedge is violated	1679	1111	10	1
+RW_rebase_u2a__PendClears	Reconcile	13	Temporal property PendClears was violated	38826	24310	31	1
+RW_rebaseg_u2a__OLD	Reconcile	0	No error has been found	89892	60436	31	1
+RW_rebaseg_u2a_skew__MB_R22	Reconcile	12	Invariant MB_R22 is violated	129	81	4	1
+RW_rebaseg_u2a__NoLostMemoryItem	Reconcile	0	No error has been found	89892	60436	31	1
+RW_rebaseg_u2a__MemChatAgree	Reconcile	12	Invariant MemChatAgree is violated	1836	1333	9	1
+RW_rebaseg_u2a__NoSilentRevert	Reconcile	0	No error has been found	89892	60436	31	1
+RW_rebaseg_u2a_c2__PostCrashAgree	Reconcile	0	No error has been found	157554	108546	33	1
+RW_rebaseg_u2a__W_Wedge	Reconcile	12	Invariant W_Wedge is violated	1444	955	9	1
+RW_rebaseg_u2a__PendClears	Reconcile	13	Temporal property PendClears was violated	39850	24614	29	1
+RW_rebaseg_u2a__W_CompQueued	Reconcile	12	Invariant W_CompQueued is violated	197	125	5	1
+RW_rebaseg_u2a__W_CompLanded	Reconcile	12	Invariant W_CompLanded is violated	798	520	8	1
+RW_rebaseg_u2a__W_CompFailed	Reconcile	12	Invariant W_CompFailed is violated	802	521	8	1
+RW_rebaseg_u2a__W_CompWedge	Reconcile	12	Invariant W_CompWedge is violated	1519	1007	9	1
+RW_rebaseg_u2a__W_CompCrash	Reconcile	12	Invariant W_CompCrash is violated	1558	1113	8	1
+RW_fix_u2a__OLD	Reconcile	0	No error has been found	83260	56188	31	1
+RW_fix_u2a_skew__MB_R22	Reconcile	12	Invariant MB_R22 is violated	94	65	4	1
+RW_fix_u2a__NoLostMemoryItem	Reconcile	0	No error has been found	83260	56188	31	1
+RW_fix_u2a__MemChatAgree	Reconcile	0	No error has been found	83260	56188	31	1
+RW_fix_u2a__NoSilentRevert	Reconcile	0	No error has been found	83260	56188	31	1
+RW_fix_u2a_c2__PostCrashAgree	Reconcile	0	No error has been found	144058	99306	32	1
+RW_fix_u2a__W_Wedge	Reconcile	0	No error has been found	36842	23486	30	1
+RW_fix_u2a__PendClears	Reconcile	0	No error has been found	36842	23486	30	1
+RW_fix_u2a__W_CompQueued	Reconcile	12	Invariant W_CompQueued is violated	220	141	6	1
+RW_fix_u2a__W_CompLanded	Reconcile	12	Invariant W_CompLanded is violated	578	374	7	1
+RW_fix_u2a__W_CompFailed	Reconcile	12	Invariant W_CompFailed is violated	577	375	7	1
+RW_fix_u2a__W_CompWedge	Reconcile	0	No error has been found	36842	23486	30	1
+RW_fix_u2a__W_CompCrash	Reconcile	12	Invariant W_CompCrash is violated	1581	1126	8	1
+RW_mfixclear_u2a__OLD	Reconcile	0	No error has been found	81004	54060	30	1
+RW_mfixclear_u2a_skew__MB_R22	Reconcile	12	Invariant MB_R22 is violated	149	102	5	1
+RW_mfixclear_u2a__NoLostMemoryItem	Reconcile	0	No error has been found	81004	54060	30	1
+RW_mfixclear_u2a__MemChatAgree	Reconcile	12	Invariant MemChatAgree is violated	1514	1083	8	1
+RW_mfixclear_u2a__NoSilentRevert	Reconcile	0	No error has been found	81004	54060	30	1
+RW_mfixclear_u2a_c2__PostCrashAgree	Reconcile	0	No error has been found	141178	96554	32	1
+RW_mfixclear_u2a__W_Wedge	Reconcile	0	No error has been found	36090	21982	28	1
+RW_mfixclear_u2a__PendClears	Reconcile	0	No error has been found	36090	21982	28	1
+RW_mfixnoflush_u2a__OLD	Reconcile	0	No error has been found	93660	59004	31	1
+RW_mfixnoflush_u2a_skew__MB_R22	Reconcile	12	Invariant MB_R22 is violated	130	84	4	1
+RW_mfixnoflush_u2a__NoLostMemoryItem	Reconcile	12	Invariant NoLostMemoryItem is violated	2458	1720	9	1
+RW_mfixnoflush_u2a__MemChatAgree	Reconcile	0	No error has been found	93660	59004	31	1
+RW_mfixnoflush_u2a__NoSilentRevert	Reconcile	0	No error has been found	93660	59004	31	1
+RW_mfixnoflush_u2a_c2__PostCrashAgree	Reconcile	0	No error has been found	156642	103994	32	1
+RW_mfixnoflush_u2a__W_Wedge	Reconcile	0	No error has been found	44738	25366	30	1
+RW_mfixnoflush_u2a__PendClears	Reconcile	0	No error has been found	44738	25366	30	1
+RW_mfixnocheck_u2a__OLD	Reconcile	0	No error has been found	83636	56876	31	1
+RW_mfixnocheck_u2a_skew__MB_R22	Reconcile	12	Invariant MB_R22 is violated	133	83	4	1
+RW_mfixnocheck_u2a__NoLostMemoryItem	Reconcile	0	No error has been found	83636	56876	31	1
+RW_mfixnocheck_u2a__MemChatAgree	Reconcile	0	No error has been found	83636	56876	31	1
+RW_mfixnocheck_u2a__NoSilentRevert	Reconcile	0	No error has been found	83636	56876	31	1
+RW_mfixnocheck_u2a_c2__PostCrashAgree	Reconcile	0	No error has been found	144746	100306	32	1
+RW_mfixnocheck_u2a__W_Wedge	Reconcile	0	No error has been found	36842	23862	30	1
+RW_mfixnocheck_u2a__PendClears	Reconcile	0	No error has been found	36842	23862	30	1
+RW_today_u3a__OLD	Reconcile	0	No error has been found	89292	56908	31	1
+RW_today_u3a_skew__MB_R22	Reconcile	0	No error has been found	52822	34470	31	1
+RW_today_u3a__NoLostMemoryItem	Reconcile	12	Invariant NoLostMemoryItem is violated	1896	1368	9	1
+RW_today_u3a__MemChatAgree	Reconcile	12	Invariant MemChatAgree is violated	1488	1054	8	1
+RW_today_u3a__NoSilentRevert	Reconcile	12	Invariant NoSilentRevert is violated	1581	1137	8	1
+RW_today_u3a_c2__PostCrashAgree	Reconcile	0	No error has been found	148674	99042	33	1
+RW_today_u3a__W_Wedge	Reconcile	12	Invariant W_Wedge is violated	1479	968	9	1
+RW_today_u3a__PendClears	Reconcile	13	Temporal property PendClears was violated	42178	24758	29	1
+RW_today_u3a__W_CompQueued	Reconcile	12	Invariant W_CompQueued is violated	192	120	5	1
+RW_today_u3a__W_CompLanded	Reconcile	12	Invariant W_CompLanded is violated	598	384	7	1
+RW_today_u3a__W_CompFailed	Reconcile	12	Invariant W_CompFailed is violated	578	374	7	1
+RW_today_u3a__W_CompWedge	Reconcile	12	Invariant W_CompWedge is violated	1657	1090	10	1
+RW_today_u3a__W_CompCrash	Reconcile	12	Invariant W_CompCrash is violated	1600	1154	8	1
+RW_add38_u3a__OLD	Reconcile	0	No error has been found	93316	60852	31	1
+RW_add38_u3a_skew__MB_R22	Reconcile	0	No error has been found	54834	36442	31	1
+RW_add38_u3a__NoLostMemoryItem	Reconcile	0	No error has been found	93316	60852	31	1
+RW_add38_u3a__MemChatAgree	Reconcile	12	Invariant MemChatAgree is violated	1637	1171	8	1
+RW_add38_u3a__NoSilentRevert	Reconcile	12	Invariant NoSilentRevert is violated	1910	1387	9	1
+RW_add38_u3a_c2__PostCrashAgree	Reconcile	0	No error has been found	157618	106754	33	1
+RW_add38_u3a__W_Wedge	Reconcile	12	Invariant W_Wedge is violated	1420	940	9	1
+RW_add38_u3a__PendClears	Reconcile	13	Temporal property PendClears was violated	43338	26086	29	1
+RW_rebase_u3a__OLD	Reconcile	0	No error has been found	87028	58932	32	1
+RW_rebase_u3a_skew__MB_R22	Reconcile	0	No error has been found	51690	35482	32	1
+RW_rebase_u3a__NoLostMemoryItem	Reconcile	0	No error has been found	87028	58932	32	1
+RW_rebase_u3a__MemChatAgree	Reconcile	12	Invariant MemChatAgree is violated	1571	1106	8	1
+RW_rebase_u3a__NoSilentRevert	Reconcile	12	Invariant NoSilentRevert is violated	2188	1573	9	1
+RW_rebase_u3a_c2__PostCrashAgree	Reconcile	0	No error has been found	151186	104690	33	1
+RW_rebase_u3a__W_Wedge	Reconcile	12	Invariant W_Wedge is violated	1575	1040	10	1
+RW_rebase_u3a__PendClears	Reconcile	13	Temporal property PendClears was violated	38826	24310	31	1
+RW_rebaseg_u3a__OLD	Reconcile	0	No error has been found	89892	60436	31	1
+RW_rebaseg_u3a_skew__MB_R22	Reconcile	0	No error has been found	53122	36234	31	1
+RW_rebaseg_u3a__NoLostMemoryItem	Reconcile	0	No error has been found	89892	60436	31	1
+RW_rebaseg_u3a__MemChatAgree	Reconcile	12	Invariant MemChatAgree is violated	1651	1178	8	1
+RW_rebaseg_u3a__NoSilentRevert	Reconcile	0	No error has been found	89892	60436	31	1
+RW_rebaseg_u3a_c2__PostCrashAgree	Reconcile	0	No error has been found	157554	108546	33	1
+RW_rebaseg_u3a__W_Wedge	Reconcile	12	Invariant W_Wedge is violated	1524	1004	9	1
+RW_rebaseg_u3a__PendClears	Reconcile	13	Temporal property PendClears was violated	39850	24614	29	1
+RW_rebaseg_u3a__W_CompQueued	Reconcile	12	Invariant W_CompQueued is violated	197	125	5	1
+RW_rebaseg_u3a__W_CompLanded	Reconcile	12	Invariant W_CompLanded is violated	614	392	8	1
+RW_rebaseg_u3a__W_CompFailed	Reconcile	12	Invariant W_CompFailed is violated	669	435	8	1
+RW_rebaseg_u3a__W_CompWedge	Reconcile	12	Invariant W_CompWedge is violated	1913	1242	10	1
+RW_rebaseg_u3a__W_CompCrash	Reconcile	12	Invariant W_CompCrash is violated	1596	1147	8	1
+RW_fix_u3a__OLD	Reconcile	0	No error has been found	83260	56188	31	1
+RW_fix_u3a_skew__MB_R22	Reconcile	0	No error has been found	49806	34110	31	1
+RW_fix_u3a__NoLostMemoryItem	Reconcile	0	No error has been found	83260	56188	31	1
+RW_fix_u3a__MemChatAgree	Reconcile	0	No error has been found	83260	56188	31	1
+RW_fix_u3a__NoSilentRevert	Reconcile	0	No error has been found	83260	56188	31	1
+RW_fix_u3a_c2__PostCrashAgree	Reconcile	0	No error has been found	144058	99306	32	1
+RW_fix_u3a__W_Wedge	Reconcile	0	No error has been found	36842	23486	30	1
+RW_fix_u3a__PendClears	Reconcile	0	No error has been found	36842	23486	30	1
+RW_fix_u3a__W_CompQueued	Reconcile	12	Invariant W_CompQueued is violated	208	132	6	1
+RW_fix_u3a__W_CompLanded	Reconcile	12	Invariant W_CompLanded is violated	580	374	7	1
+RW_fix_u3a__W_CompFailed	Reconcile	12	Invariant W_CompFailed is violated	651	417	8	1
+RW_fix_u3a__W_CompWedge	Reconcile	0	No error has been found	36842	23486	30	1
+RW_fix_u3a__W_CompCrash	Reconcile	12	Invariant W_CompCrash is violated	1626	1164	8	1
+RW_mfixclear_u3a__OLD	Reconcile	0	No error has been found	81004	54060	30	1
+RW_mfixclear_u3a_skew__MB_R22	Reconcile	0	No error has been found	48678	33046	30	1
+RW_mfixclear_u3a__NoLostMemoryItem	Reconcile	0	No error has been found	81004	54060	30	1
+RW_mfixclear_u3a__MemChatAgree	Reconcile	12	Invariant MemChatAgree is violated	1566	1123	8	1
+RW_mfixclear_u3a__NoSilentRevert	Reconcile	0	No error has been found	81004	54060	30	1
+RW_mfixclear_u3a_c2__PostCrashAgree	Reconcile	0	No error has been found	141178	96554	32	1
+RW_mfixclear_u3a__W_Wedge	Reconcile	0	No error has been found	36090	21982	28	1
+RW_mfixclear_u3a__PendClears	Reconcile	0	No error has been found	36090	21982	28	1
+RW_mfixnoflush_u3a__OLD	Reconcile	0	No error has been found	93660	59004	31	1
+RW_mfixnoflush_u3a_skew__MB_R22	Reconcile	0	No error has been found	55006	35518	31	1
+RW_mfixnoflush_u3a__NoLostMemoryItem	Reconcile	12	Invariant NoLostMemoryItem is violated	2449	1713	9	1
+RW_mfixnoflush_u3a__MemChatAgree	Reconcile	0	No error has been found	93660	59004	31	1
+RW_mfixnoflush_u3a__NoSilentRevert	Reconcile	0	No error has been found	93660	59004	31	1
+RW_mfixnoflush_u3a_c2__PostCrashAgree	Reconcile	0	No error has been found	156642	103994	32	1
+RW_mfixnoflush_u3a__W_Wedge	Reconcile	0	No error has been found	44738	25366	30	1
+RW_mfixnoflush_u3a__PendClears	Reconcile	0	No error has been found	44738	25366	30	1
+RW_mfixnocheck_u3a__OLD	Reconcile	0	No error has been found	83636	56876	31	1
+RW_mfixnocheck_u3a_skew__MB_R22	Reconcile	0	No error has been found	49994	34454	31	1
+RW_mfixnocheck_u3a__NoLostMemoryItem	Reconcile	0	No error has been found	83636	56876	31	1
+RW_mfixnocheck_u3a__MemChatAgree	Reconcile	0	No error has been found	83636	56876	31	1
+RW_mfixnocheck_u3a__NoSilentRevert	Reconcile	0	No error has been found	83636	56876	31	1
+RW_mfixnocheck_u3a_c2__PostCrashAgree	Reconcile	0	No error has been found	144746	100306	32	1
+RW_mfixnocheck_u3a__W_Wedge	Reconcile	0	No error has been found	36842	23862	30	1
+RW_mfixnocheck_u3a__PendClears	Reconcile	0	No error has been found	36842	23862	30	1

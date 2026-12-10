@@ -1,0 +1,7 @@
+runner: box Linux x86_64 8 cores; toolchain 1.94.0; cargo test --offline; RUST_MIN_STACK=16777216; every run adds --skip actor::tests::native_history_retention_and_reader_limits
+script: cargo-probes/cargo-ef8.sh (paths as env placeholders); raw logs kept off-repo; summary.tsv = every `test ... ok|FAILED` line
+run: 2026-12-08 17:34-18:21 EST
+head ef8ae584a: xai-chat-state --lib 566 passed 0 failed (1 filtered out). xai-grok-shell filtered (+ probe_m50.rs appended locally) 54 ok, 1 FAILED (native_projection_corrupt_head_or_image_never_uses_backup, a serde_json index panic in the test; it also fails at d65, box-local and not in the kp-wedge diff), and 3 slow section7 tests stopped after 28 min (not counted)
+M50 mutant (compound arm, m50.py): formal_probe_m50_reserialized_chat_refuses_as_stale FAILED, formal_probe_m50_symlinked_chat_writes_no_native_file FAILED, native_wedge_compound_rewrite_after_a_foreign_write_is_refused ok
+RED 5deb8b4ad (item 2): n15w_plain_rewrite_beside_a_head_that_still_describes_the_chat_is_refused FAILED, n15w_plain_rewrite_beside_a_stale_legacy_head_lands_after_a_reopen FAILED (0/2)
+RED f4e469fea (item 6): kpw6_* 0/5

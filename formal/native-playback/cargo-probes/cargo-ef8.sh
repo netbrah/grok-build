@@ -1,0 +1,34 @@
+#!/bin/bash
+set -u
+export PATH=${TOOLCHAIN_BIN:?}:${PROTOC_DIR:?}/bin:$PATH
+export PROTOC=${PROTOC_DIR:?}/bin/protoc CARGO_TARGET_DIR=${CARGO_TARGET_DIR:?} RUST_MIN_STACK=16777216
+C=${OUT:?}; W=${WT:?}
+SKIP=(--skip actor::tests::native_history_retention_and_reader_limits)
+CFG=(--config 'profile.dev.package.xai-grok-shell.debug=0' --config 'profile.dev.package.xai-grok-shell.codegen-units=8' --config 'profile.dev.package.xai-grok-shell.incremental=false')
+DT=crates/codegen/xai-grok-shell/src/session/storage/jsonl/durable_tests.rs
+SHELLF=(add30b_inactive_manual_compact c1_accepted_5_5_retained_allows_compaction c2b_pending_then_admitted c3_auto_compact_after_accepted_not_refused native_history_pending_input_and_compaction_respect_lifecycle context_full_native_primary_compaction_fails_closed_without_stale_links native_history_affinity_pin_preserves_views_until_rewrite native_history_compaction_reopens_ordinary_history native_history_ordinary_turn_matrix native_history_response_rewrite_invalidates_item_digest native_history_rewind_reopens_ordinary_history native_history_response_strip_invalidates_live_and_disk_views n15_reconcile_tests storage::jsonl::durable_tests formal_probe_)
+cd $W
+stage() { # name sha
+  local name=$1 sha=$2; shift 2
+  git checkout -q -- . && git checkout -q --detach $sha
+  echo "== stage $name sha $(git rev-parse --short=9 HEAD) start $(date '+%H:%M %Z')"
+}
+run() { local log=$1; shift; local s=$(date +%s); "$@" > $C/$log 2>&1; echo "-- $log exit=$? wall=$(( $(date +%s)-s ))s $(grep -E '^test result' $C/$log | tr '\n' ' ')"; }
+{
+echo "runner: box Linux x86_64 $(nproc) cores; RUST_MIN_STACK=$RUST_MIN_STACK; toolchain 1.94.0 offline"
+stage head ef8ae584a
+run cs-head.log cargo test --offline -j 4 -p xai-chat-state --lib -- "${SKIP[@]}"
+cat $C/probe_m50.rs >> $DT
+run sh-head.log cargo test --offline -j 2 -p xai-grok-shell --lib "${CFG[@]}" -- "${SHELLF[@]}" "${SKIP[@]}"
+python3 $C/m50.py
+run sh-m50.log cargo test --offline -j 2 -p xai-grok-shell --lib "${CFG[@]}" -- formal_probe_m50 native_wedge_compound_rewrite_after_a_foreign_write_is_refused "${SKIP[@]}"
+stage red-item2 5deb8b4ad
+run sh-5deb8b4a.log cargo test --offline -j 2 -p xai-grok-shell --lib "${CFG[@]}" -- n15w_plain_rewrite_beside "${SKIP[@]}"
+stage red-item6 f4e469fea
+run cs-f4e469fe.log cargo test --offline -j 4 -p xai-chat-state --lib -- kpw6 "${SKIP[@]}"
+stage red-item6-parent 77fabd348
+git checkout -q -- .
+git checkout -q --detach ef8ae584a
+echo "== done $(date '+%H:%M %Z')"
+} > $C/cargo.out 2>&1
+echo DONE > $C/cargo.done

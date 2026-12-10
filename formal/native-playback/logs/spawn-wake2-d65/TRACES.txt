@@ -1,0 +1,4 @@
+SWK2_keep_cmp_if0_fo0_cr0_rw1__NoUnpublishedPrefix V 6/6/5: install commits R (the wake's spawn prefix) -> admit -> flush miss -> abort keeps R -> a reopen loads the chat file as is: it runs on the prefix of a wake that never committed.
+SWK2_restore_s_cmp_if0_fo0_cr1_rw1__NoUnpublishedPrefix V 8/7/4: install commits R -> the process dies before the start commits or the abort runs -> no restore ever runs -> the reopen uses R.
+SWK2_restore_s_none_if1_fo0_cr0_rw1__NoUnpublishedPrefix V 14/11/5: install writes R -> flush miss -> the restore intent fails (WriteFailed) -> R stays -> the reopen uses it.
+SWK2_defer_* : 336/336 P. The chat file changes only after WakeStart is durable, so neither an abort nor a crash leaves an uncommitted prefix.

@@ -1,0 +1,105 @@
+name	module	exit	result	generated	distinct	depth	finished
+WF_C_env__TypeOK	WedgeFix	0	No error has been found	963	512	11	1
+WF_C_env__MemChatAgreeW	WedgeFix	0	No error has been found	963	512	11	1
+WF_C_env__FailClosedW	WedgeFix	0	No error has been found	963	512	11	1
+WF_C_env__NoLostUpdate	WedgeFix	0	No error has been found	963	512	11	1
+WF_C_env__RegSoundW	WedgeFix	0	No error has been found	963	512	11	1
+WF_C__RegistrationLiveW	WedgeFix	13	Temporal property RegistrationLiveW was violated	44	32	8	1
+WF_C_reopen__RegistrationLiveW	WedgeFix	13	Temporal property RegistrationLiveW was violated	48	36	8	1
+WF_C_resurrect__RegistrationLiveW	WedgeFix	13	Temporal property RegistrationLiveW was violated	48	36	8	1
+WF_C__RewriteCommits	WedgeFix	0	No error has been found	44	32	8	1
+WF_C_reopen__RewriteCommits	WedgeFix	0	No error has been found	48	36	8	1
+WF_C_resurrect__RewriteCommits	WedgeFix	0	No error has been found	48	36	8	1
+WF_C__W_Rewritten	WedgeFix	12	Invariant W_Rewritten is violated	12	10	4	1
+WF_C__W_Reg	WedgeFix	12	Invariant W_Reg is violated	3	3	2	1
+WF_A_pre_env__TypeOK	WedgeFix	0	No error has been found	3791	2009	15	1
+WF_A_pre_env__MemChatAgreeW	WedgeFix	0	No error has been found	3791	2009	15	1
+WF_A_pre_env__FailClosedW	WedgeFix	0	No error has been found	3791	2009	15	1
+WF_A_pre_env__NoLostUpdate	WedgeFix	0	No error has been found	3791	2009	15	1
+WF_A_pre_env__RegSoundW	WedgeFix	0	No error has been found	3791	2009	15	1
+WF_A_pre__RegistrationLiveW	WedgeFix	0	No error has been found	90	57	10	1
+WF_A_pre_reopen__RegistrationLiveW	WedgeFix	0	No error has been found	90	57	10	1
+WF_A_pre_resurrect__RegistrationLiveW	WedgeFix	13	Temporal property RegistrationLiveW was violated	165	106	12	1
+WF_A_pre__RewriteCommits	WedgeFix	0	No error has been found	90	57	10	1
+WF_A_pre_reopen__RewriteCommits	WedgeFix	0	No error has been found	90	57	10	1
+WF_A_pre_resurrect__RewriteCommits	WedgeFix	0	No error has been found	165	106	12	1
+WF_A_pre__W_Rewritten	WedgeFix	12	Invariant W_Rewritten is violated	22	18	5	1
+WF_A_pre__W_Reg	WedgeFix	12	Invariant W_Reg is violated	3	3	2	1
+WF_A_post_env__TypeOK	WedgeFix	0	No error has been found	1932	1050	14	1
+WF_A_post_env__MemChatAgreeW	WedgeFix	0	No error has been found	1932	1050	14	1
+WF_A_post_env__FailClosedW	WedgeFix	0	No error has been found	1932	1050	14	1
+WF_A_post_env__NoLostUpdate	WedgeFix	0	No error has been found	1932	1050	14	1
+WF_A_post_env__RegSoundW	WedgeFix	0	No error has been found	1932	1050	14	1
+WF_A_post__RegistrationLiveW	WedgeFix	13	Temporal property RegistrationLiveW was violated	77	50	10	1
+WF_A_post_reopen__RegistrationLiveW	WedgeFix	13	Temporal property RegistrationLiveW was violated	81	54	10	1
+WF_A_post_resurrect__RegistrationLiveW	WedgeFix	13	Temporal property RegistrationLiveW was violated	118	78	11	1
+WF_A_post__RewriteCommits	WedgeFix	0	No error has been found	77	50	10	1
+WF_A_post_reopen__RewriteCommits	WedgeFix	0	No error has been found	81	54	10	1
+WF_A_post_resurrect__RewriteCommits	WedgeFix	0	No error has been found	118	78	11	1
+WF_A_post__W_Rewritten	WedgeFix	12	Invariant W_Rewritten is violated	13	11	4	1
+WF_A_post__W_Reg	WedgeFix	12	Invariant W_Reg is violated	3	3	2	1
+WF_A_post_openfix_env__TypeOK	WedgeFix	0	No error has been found	2091	1116	15	1
+WF_A_post_openfix_env__MemChatAgreeW	WedgeFix	0	No error has been found	2091	1116	15	1
+WF_A_post_openfix_env__FailClosedW	WedgeFix	0	No error has been found	2091	1116	15	1
+WF_A_post_openfix_env__NoLostUpdate	WedgeFix	0	No error has been found	2091	1116	15	1
+WF_A_post_openfix_env__RegSoundW	WedgeFix	0	No error has been found	2091	1116	15	1
+WF_A_post_openfix__RegistrationLiveW	WedgeFix	0	No error has been found	77	48	10	1
+WF_A_post_openfix_reopen__RegistrationLiveW	WedgeFix	0	No error has been found	77	48	10	1
+WF_A_post_openfix_resurrect__RegistrationLiveW	WedgeFix	13	Temporal property RegistrationLiveW was violated	117	72	11	1
+WF_A_post_openfix__RewriteCommits	WedgeFix	0	No error has been found	77	48	10	1
+WF_A_post_openfix_reopen__RewriteCommits	WedgeFix	0	No error has been found	77	48	10	1
+WF_A_post_openfix_resurrect__RewriteCommits	WedgeFix	0	No error has been found	117	72	11	1
+WF_A_post_openfix__W_Rewritten	WedgeFix	12	Invariant W_Rewritten is violated	13	11	4	1
+WF_A_post_openfix__W_Reg	WedgeFix	12	Invariant W_Reg is violated	3	3	2	1
+WF_A_pre_partial_env__TypeOK	WedgeFix	0	No error has been found	4601	2528	15	1
+WF_A_pre_partial_env__MemChatAgreeW	WedgeFix	0	No error has been found	4601	2528	15	1
+WF_A_pre_partial_env__FailClosedW	WedgeFix	0	No error has been found	4601	2528	15	1
+WF_A_pre_partial_env__NoLostUpdate	WedgeFix	0	No error has been found	4601	2528	15	1
+WF_A_pre_partial_env__RegSoundW	WedgeFix	0	No error has been found	4601	2528	15	1
+WF_A_pre_partial__RegistrationLiveW	WedgeFix	13	Temporal property RegistrationLiveW was violated	60	48	10	1
+WF_A_pre_partial_reopen__RegistrationLiveW	WedgeFix	13	Temporal property RegistrationLiveW was violated	130	100	12	1
+WF_A_pre_partial_resurrect__RegistrationLiveW	WedgeFix	13	Temporal property RegistrationLiveW was violated	316	238	13	1
+WF_A_pre_partial__RewriteCommits	WedgeFix	0	No error has been found	60	48	10	1
+WF_A_pre_partial_reopen__RewriteCommits	WedgeFix	13	Temporal property RewriteCommits was violated	130	100	12	1
+WF_A_pre_partial_resurrect__RewriteCommits	WedgeFix	13	Temporal property RewriteCommits was violated	316	238	13	1
+WF_A_pre_partial__W_Rewritten	WedgeFix	12	Invariant W_Rewritten is violated	22	18	5	1
+WF_A_pre_partial__W_Reg	WedgeFix	12	Invariant W_Reg is violated	3	3	2	1
+WF_B_anchor_env__TypeOK	WedgeFix	0	No error has been found	2703	1384	15	1
+WF_B_anchor_env__MemChatAgreeW	WedgeFix	0	No error has been found	2703	1384	15	1
+WF_B_anchor_env__FailClosedW	WedgeFix	0	No error has been found	2703	1384	15	1
+WF_B_anchor_env__NoLostUpdate	WedgeFix	0	No error has been found	2703	1384	15	1
+WF_B_anchor_env__RegSoundW	WedgeFix	0	No error has been found	2703	1384	15	1
+WF_B_anchor__RegistrationLiveW	WedgeFix	0	No error has been found	69	42	10	1
+WF_B_anchor_reopen__RegistrationLiveW	WedgeFix	0	No error has been found	69	42	10	1
+WF_B_anchor_resurrect__RegistrationLiveW	WedgeFix	13	Temporal property RegistrationLiveW was violated	95	60	11	1
+WF_B_anchor__RewriteCommits	WedgeFix	0	No error has been found	69	42	10	1
+WF_B_anchor_reopen__RewriteCommits	WedgeFix	0	No error has been found	69	42	10	1
+WF_B_anchor_resurrect__RewriteCommits	WedgeFix	0	No error has been found	95	60	11	1
+WF_B_anchor__W_Rewritten	WedgeFix	12	Invariant W_Rewritten is violated	13	11	4	1
+WF_B_anchor__W_Reg	WedgeFix	12	Invariant W_Reg is violated	3	3	2	1
+WF_B_naive_env__TypeOK	WedgeFix	0	No error has been found	853	368	10	1
+WF_B_naive_env__MemChatAgreeW	WedgeFix	0	No error has been found	853	368	10	1
+WF_B_naive_env__FailClosedW	WedgeFix	0	No error has been found	853	368	10	1
+WF_B_naive_env__NoLostUpdate	WedgeFix	0	No error has been found	853	368	10	1
+WF_B_naive_env__RegSoundW	WedgeFix	0	No error has been found	853	368	10	1
+WF_B_naive__RegistrationLiveW	WedgeFix	0	No error has been found	63	32	8	1
+WF_B_naive_reopen__RegistrationLiveW	WedgeFix	0	No error has been found	63	32	8	1
+WF_B_naive_resurrect__RegistrationLiveW	WedgeFix	0	No error has been found	63	32	8	1
+WF_B_naive__RewriteCommits	WedgeFix	13	Temporal property RewriteCommits was violated	63	32	8	1
+WF_B_naive_reopen__RewriteCommits	WedgeFix	13	Temporal property RewriteCommits was violated	63	32	8	1
+WF_B_naive_resurrect__RewriteCommits	WedgeFix	13	Temporal property RewriteCommits was violated	63	32	8	1
+WF_B_naive__W_Rewritten	WedgeFix	0	No error has been found	63	32	8	1
+WF_B_naive__W_Reg	WedgeFix	12	Invariant W_Reg is violated	3	3	2	1
+WF_B_naive_nocas_env__TypeOK	WedgeFix	0	No error has been found	3372	1807	15	1
+WF_B_naive_nocas_env__MemChatAgreeW	WedgeFix	0	No error has been found	3372	1807	15	1
+WF_B_naive_nocas_env__FailClosedW	WedgeFix	0	No error has been found	3372	1807	15	1
+WF_B_naive_nocas_env__NoLostUpdate	WedgeFix	12	Invariant NoLostUpdate is violated	37	33	4	1
+WF_B_naive_nocas_env__RegSoundW	WedgeFix	0	No error has been found	3372	1807	15	1
+WF_B_naive_nocas__RegistrationLiveW	WedgeFix	0	No error has been found	69	42	10	1
+WF_B_naive_nocas_reopen__RegistrationLiveW	WedgeFix	0	No error has been found	69	42	10	1
+WF_B_naive_nocas_resurrect__RegistrationLiveW	WedgeFix	13	Temporal property RegistrationLiveW was violated	95	60	11	1
+WF_B_naive_nocas__RewriteCommits	WedgeFix	0	No error has been found	69	42	10	1
+WF_B_naive_nocas_reopen__RewriteCommits	WedgeFix	0	No error has been found	69	42	10	1
+WF_B_naive_nocas_resurrect__RewriteCommits	WedgeFix	0	No error has been found	95	60	11	1
+WF_B_naive_nocas__W_Rewritten	WedgeFix	12	Invariant W_Rewritten is violated	13	11	4	1
+WF_B_naive_nocas__W_Reg	WedgeFix	12	Invariant W_Reg is violated	3	3	2	1

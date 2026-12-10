@@ -1,0 +1,101 @@
+LoadNormalize traces (#51 af20dcb5). state, action, changed variables (disk = chat file, mem = memory, seen = bytes memory last read or wrote, auth, pend = compound renamed but not materialized, pb = the commit before binding, ph = phase, lost/dropq/badrec/ugc = ghosts).
+
+== LN_bytes_Lr_none__RewritesLand
+Error: Temporal property RewritesLand was violated.
+1 Initial disk="Lr" mem="none" seen="none" auth="none" pend=FALSE pb="none" ph="open" ext=0 crash=0 unav=FALSE lost=FALSE dropq=FALSE badrec=FALSE ugc=FALSE
+2 Open ph="rec"
+3 Rec2 ph="load"
+4 LoadA mem="L" seen="Lr" ph="idle"
+5 Crash mem="none" ph="open" crash=1
+6 Open ph="rec"
+7 Rec2 ph="load"
+8 LoadA mem="L" ph="idle"
+9 Stuttering 
+
+== LN_bytes_Lr_head__RewritesLand
+Error: Temporal property RewritesLand was violated.
+1 Initial disk="Lr" mem="none" seen="none" auth="head" pend=FALSE pb="none" ph="open" ext=0 crash=0 unav=FALSE lost=FALSE dropq=FALSE badrec=FALSE ugc=FALSE
+2 Open ph="rec"
+3 Rec2 ph="load"
+4 LoadA mem="L" seen="Lr" ph="idle"
+5 Crash mem="none" ph="open" crash=1
+6 Open ph="rec"
+7 Rec2 ph="load"
+8 LoadA mem="L" ph="idle"
+9 Stuttering 
+
+== LN_a_plain_Lc_none_ext__NoClobber
+Error: Invariant NoClobber is violated.
+1 Initial disk="Lc" mem="none" seen="none" auth="none" pend=FALSE pb="none" ph="open" ext=0 crash=0 unav=FALSE lost=FALSE dropq=FALSE badrec=FALSE ugc=FALSE
+2 Open ph="rec"
+3 Rec2 ph="load"
+4 LoadA mem="L" seen="Lc" ph="idle"
+5 Ext disk="Xr" ext=1
+6 Write2 disk="Rc" mem="R" seen="Rc" lost=TRUE
+
+== LN_a_guard_Lr_head_ext__RecoverSound
+Error: Invariant RecoverSound is violated.
+1 Initial disk="Lr" mem="none" seen="none" auth="head" pend=FALSE pb="none" ph="open" ext=0 crash=0 unav=FALSE lost=FALSE dropq=FALSE badrec=FALSE ugc=FALSE
+2 Open ph="rec"
+3 Rec2 ph="load"
+4 LoadA mem="L" seen="Lr" ph="idle"
+5 Write2 auth="cmp" pend=TRUE pb="Lc" ph="mat"
+6 Crash mem="none" ph="open" crash=1
+7 Open ph="rec"
+8 Rec2 ph="idle" unav=TRUE badrec=TRUE
+
+== LN_a_full_Lr_none_ext__NoClobber
+Error: Invariant NoClobber is violated.
+1 Initial disk="Lr" mem="none" seen="none" auth="none" pend=FALSE pb="none" ph="open" ext=0 crash=0 unav=FALSE lost=FALSE dropq=FALSE badrec=FALSE ugc=FALSE
+2 Open ph="rec"
+3 Rec2 ph="load"
+4 LoadA mem="L" seen="Lr" ph="idle"
+5 Ext disk="Xr" ext=1
+6 Write2 disk="Rc" mem="R" seen="Rc" lost=TRUE
+
+== LN_b_open_Lr_cmp__RewritesLand
+Error: Temporal property RewritesLand was violated.
+1 Initial disk="Lr" mem="none" seen="none" auth="cmp" pend=FALSE pb="none" ph="open" ext=0 crash=0 unav=FALSE lost=FALSE dropq=FALSE badrec=FALSE ugc=FALSE
+2 Open ph="rec"
+3 Rec2 ph="load"
+4 LoadA mem="L" seen="Lr" ph="idle"
+5 Crash mem="none" ph="open" crash=1
+6 Open ph="rec"
+7 Rec2 ph="load"
+8 LoadA mem="L" ph="idle"
+9 Stuttering 
+
+== LN_b_open_any_Lc_cmp_ext__NoUnguardedUnderCompound
+Error: Invariant NoUnguardedUnderCompound is violated.
+1 Initial disk="Lc" mem="none" seen="none" auth="cmp" pend=FALSE pb="none" ph="open" ext=0 crash=0 unav=FALSE lost=FALSE dropq=FALSE badrec=FALSE ugc=FALSE
+2 Open ph="rec"
+3 Rec2 ph="load"
+4 LoadA mem="L" seen="Lc" ph="idle"
+5 Ext disk="Xr" ext=1
+6 Crash mem="none" ph="open" crash=1
+7 Open disk="Lc" ph="rec" dropq=TRUE ugc=TRUE
+
+== LN_c_raw_Lr_none_ext__NoDropAtLoad
+Error: Invariant NoDropAtLoad is violated.
+1 Initial disk="Lr" mem="none" seen="none" auth="none" pend=FALSE pb="none" ph="open" ext=0 crash=0 unav=FALSE lost=FALSE dropq=FALSE badrec=FALSE ugc=FALSE
+2 Open ph="rec"
+3 Rec2 ph="load"
+4 LoadA mem="L" seen="Lr" ph="idle"
+5 Ext disk="Xr" ext=1
+6 Crash mem="none" ph="open" crash=1
+7 Open ph="rec"
+8 Rec2 ph="load"
+9 LoadA mem="L" seen="Xr" ph="idle"
+10 Write2 disk="Rc" mem="R" seen="Rc" dropq=TRUE
+
+== LN_c_raw_lossless_Xr_none__RewritesLand
+Error: Temporal property RewritesLand was violated.
+1 Initial disk="Xr" mem="none" seen="none" auth="none" pend=FALSE pb="none" ph="open" ext=0 crash=0 unav=FALSE lost=FALSE dropq=FALSE badrec=FALSE ugc=FALSE
+2 Open ph="rec"
+3 Rec2 ph="load"
+4 LoadA mem="L" seen="Xr" ph="idle"
+5 Crash mem="none" ph="open" crash=1
+6 Open ph="rec"
+7 Rec2 ph="load"
+8 LoadA mem="L" ph="idle"
+9 Stuttering 

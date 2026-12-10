@@ -1,0 +1,38 @@
+== SR_stalehead_sbypass_woff_bf0_st0_ua0_raw0_wf0_ro0__safety
+Initial        ch="L" raw=FALSE ck="L" ak="head" g=1 mem="L" pin=FALSE mck="L" mkind="head" mg=1 anch=TRUE unav="no" ph="idle" sap=FALSE newwedge=FALSE
+StripW         ch="S" raw=FALSE ck="L" ak="head" g=1 mem="S" pin=FALSE mck="L" mkind="head" mg=1 anch=TRUE unav="no" ph="idle" sap=TRUE newwedge=TRUE
+
+== SR_stalehead_sbypass_woff_bf0_st0_ua1_raw0_wf0_ro0__safety
+Initial        ch="L" raw=FALSE ck="L" ak="head" g=1 mem="L" pin=FALSE mck="L" mkind="head" mg=1 anch=TRUE unav="no" ph="idle" sap=FALSE newwedge=FALSE
+StripW         ch="S" raw=FALSE ck="L" ak="head" g=1 mem="S" pin=FALSE mck="L" mkind="head" mg=1 anch=TRUE unav="no" ph="idle" sap=TRUE newwedge=TRUE
+
+== SR_stalehead_svia_guard_woff_bf0_st0_ua0_raw0_wf0_ro0__safety
+Initial        ch="L" raw=FALSE ck="L" ak="head" g=1 mem="L" pin=FALSE mck="L" mkind="head" mg=1 anch=TRUE unav="no" ph="idle" sap=FALSE newwedge=FALSE
+StripW         ch="L" raw=FALSE ck="L" ak="head" g=1 mem="S" pin=FALSE mck="L" mkind="head" mg=1 anch=TRUE unav="no" ph="idle" sap=FALSE newwedge=FALSE
+
+== SR_anyauth_ssettle_woff_bf0_st1_ua0_raw0_wf0_ro0__StripLands
+Initial        ch="L" raw=FALSE ck="L" ak="head" g=1 mem="L" pin=FALSE mck="L" mkind="head" mg=1 anch=TRUE unav="no" ph="idle" sap=FALSE newwedge=FALSE
+StaleW         ch="L1" raw=FALSE ck="L" ak="head" g=1 mem="L1" pin=FALSE mck="L" mkind="head" mg=1 anch=TRUE unav="no" ph="idle" sap=FALSE newwedge=FALSE
+Start          ch="L1" raw=FALSE ck="L" ak="head" g=1 mem="L1" pin=FALSE mck="L" mkind="head" mg=1 anch=TRUE unav="no" ph="pend" sap=FALSE newwedge=FALSE
+Settle         ch="L1" raw=FALSE ck="L" ak="head" g=1 mem="L1" pin=FALSE mck="L" mkind="head" mg=1 anch=TRUE unav="no" ph="idle" sap=FALSE newwedge=FALSE
+Start          ch="L1" raw=FALSE ck="L" ak="head" g=1 mem="L1" pin=FALSE mck="L" mkind="head" mg=1 anch=TRUE unav="no" ph="pend" sap=FALSE newwedge=FALSE
+Settle         ch="L1" raw=FALSE ck="L" ak="head" g=1 mem="L1" pin=FALSE mck="L" mkind="head" mg=1 anch=TRUE unav="no" ph="idle" sap=FALSE newwedge=FALSE
+StripW         ch="L1" raw=FALSE ck="L" ak="head" g=1 mem="L1" pin=FALSE mck="L" mkind="head" mg=1 anch=TRUE unav="no" ph="idle" sap=FALSE newwedge=FALSE
+StripW         ch="L1" raw=FALSE ck="L" ak="head" g=1 mem="L1" pin=FALSE mck="L" mkind="head" mg=1 anch=TRUE unav="no" ph="idle" sap=FALSE newwedge=FALSE
+Stuttering
+Stuttering
+
+== SR_el_ssettle_woff_bf0_st1_ua0_raw0_wf0_ro1__StripLands
+Initial        ch="L" raw=FALSE ck="L" ak="head" g=1 mem="L" pin=FALSE mck="L" mkind="head" mg=1 anch=TRUE unav="no" ph="idle" sap=FALSE newwedge=FALSE
+StaleW         ch="L1" raw=FALSE ck="L" ak="head" g=1 mem="L1" pin=FALSE mck="L" mkind="head" mg=1 anch=TRUE unav="no" ph="idle" sap=FALSE newwedge=FALSE
+Start          ch="L1" raw=FALSE ck="L" ak="head" g=1 mem="L1" pin=FALSE mck="L" mkind="head" mg=1 anch=TRUE unav="no" ph="pend" sap=FALSE newwedge=FALSE
+Settle         ch="R" raw=FALSE ck="L" ak="head" g=1 mem="R" pin=FALSE mck="L" mkind="head" mg=1 anch=TRUE unav="no" ph="idle" sap=FALSE newwedge=FALSE
+Reopen         ch="R" raw=FALSE ck="L" ak="head" g=1 mem="R" pin=FALSE mck="none" mkind="none" mg=0 anch=TRUE unav="stale" ph="idle" sap=FALSE newwedge=FALSE
+StripW         ch="R" raw=FALSE ck="L" ak="head" g=1 mem="R" pin=FALSE mck="none" mkind="none" mg=0 anch=TRUE unav="stale" ph="idle" sap=FALSE newwedge=FALSE
+StripW         ch="R" raw=FALSE ck="L" ak="head" g=1 mem="R" pin=FALSE mck="none" mkind="none" mg=0 anch=TRUE unav="stale" ph="idle" sap=FALSE newwedge=FALSE
+Stuttering
+Stuttering
+
+== SRX_stalehead_sbypass_woff_bf0_st0_ua0_raw1_wf1_ro0__PinSound
+Initial        ch="L" raw=TRUE ck="L" ak="head" g=1 mem="L" pin=TRUE mck="L" mkind="head" mg=1 anch=TRUE unav="no" ph="idle" sap=FALSE newwedge=FALSE
+StripW         ch="L" raw=TRUE ck="L" ak="head" g=1 mem="S" pin=FALSE mck="L" mkind="head" mg=1 anch=TRUE unav="no" ph="idle" sap=FALSE newwedge=FALSE
