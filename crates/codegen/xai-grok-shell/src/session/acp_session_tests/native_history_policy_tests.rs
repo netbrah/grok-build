@@ -17530,8 +17530,9 @@ fn kp_port_b_n3_nonempty_candidates_with_empty_bridge_selects() {
 /// n3 case 3, the strip edge: the only candidates are `search_tool` and `use_tool`.
 /// The stored mode reads the post-strip surface, so the turn is Inactive and the
 /// request's client tools are empty.
-/// apex-harness ruling 1 (HANDOFF-apex-harness.md@1e74f81), amended by ruling 4
-/// (@b8c2d84): the pre-strip Selected reading was the 964/3 defect.
+/// apex-harness ruling 1 (`swarm/native-playback/HANDOFF-apex-harness.md:9-32@6bdc87b`,
+/// `:19,23,28`), amended by ruling 4 (`:81-90@6bdc87b`, `:87`): the pre-strip
+/// Selected reading was the 964/3 defect.
 #[test]
 fn kp_port_b_n3_bridge_only_strip_edge_is_inactive_after_the_strip() {
     // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
@@ -17754,6 +17755,15 @@ fn kpu3_t3_post_seal_rewrite_is_stale_history_u3a() {
                 let session = stale_history_session(&server).await;
                 let actor = session.actor.clone();
                 kpu3_reset_counts();
+                let logs = MssU4DiagnosticBytes(Arc::new(std::sync::Mutex::new(Vec::new())));
+                let writer = logs.clone();
+                let subscriber = tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::ERROR)
+                    .without_time()
+                    .with_ansi(false)
+                    .with_writer(move || writer.clone())
+                    .finish();
+                let log_guard = tracing::subscriber::set_default(subscriber);
                 let slot = std::rc::Rc::new(std::cell::RefCell::new(std::collections::VecDeque::from([
                     NativeHistoryBeforeFinalize::RewriteRequestItems,
                     NativeHistoryBeforeFinalize::RewriteRequestItems,
@@ -17765,6 +17775,15 @@ fn kpu3_t3_post_seal_rewrite_is_stale_history_u3a() {
                         run_native_history_prompt(&actor, "kpu3 skew", "kpu3-t3"),
                     )
                     .await;
+                drop(log_guard);
+                let captured = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+                assert_eq!(
+                    captured
+                        .matches("native history defect: request items were rewritten after the sealed mapping")
+                        .count(),
+                    1,
+                    "u3a logs the post-seal rewrite defect once: {captured}"
+                );
                 let error = outcome.err().expect("a post-seal rewrite refuses");
                 let err = format!("{error}");
                 assert_eq!(
