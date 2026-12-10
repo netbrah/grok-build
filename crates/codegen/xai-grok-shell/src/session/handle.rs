@@ -126,6 +126,10 @@ pub struct SessionHandle {
     /// Plan mode tracker, shared with the session actor via Arc.
     /// Exposed so the `x.ai/toggle_plan_mode` handler can toggle plan mode without going through the session command channel.
     pub plan_mode: std::sync::Arc<parking_lot::Mutex<crate::session::plan_mode::PlanModeTracker>>,
+    /// Ruling 8/9/10/14 (kp-u4) session form latch, shared with the session actor
+    /// so subagent fork spawns snapshot it into `SubagentSpawnContext`.
+    pub native_form_latch:
+        std::sync::Arc<parking_lot::Mutex<crate::session::persistence::NativeFormLatch>>,
     /// Compaction-arming flag: when set to `true`, the next turn unconditionally triggers auto-compaction regardless of context window usage.
     /// Consumed (reset to `false`) atomically on use via `compare_exchange`.
     /// Two arming sources (apex-ayl.49 K5): the debug handler `x.ai/debug/arm_auto_compact`,

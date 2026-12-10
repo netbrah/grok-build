@@ -318,16 +318,18 @@ pub(super) fn install_system_prompt(
     is_subagent_spawn: bool,
     preserve_inherited_system: bool,
     system_prompt: &str,
-) {
+) -> bool {
     if let Some(ConversationItem::System(sys)) = conversation.first_mut() {
         if is_subagent_spawn && !preserve_inherited_system {
             sys.content = std::sync::Arc::<str>::from(system_prompt);
         }
+        false
     } else {
         conversation.insert(0, ConversationItem::system(system_prompt.to_string()));
         if let Some(len) = inherited_prefix_len {
             *len += 1;
         }
+        true
     }
 }
 /// A resumed head keeps its enriched prompt, but its `<memory>` section must match this

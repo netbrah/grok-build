@@ -275,6 +275,7 @@ fn wedged_child_handle() -> (
                 crate::session::plan_mode::PlanModeTracker::new(PathBuf::from("/tmp")),
             ),
         ),
+        native_form_latch: Default::default(),
         force_compact: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         permission_handle: xai_grok_workspace::permission::PermissionHandle::allow_all(),
         attribution_callback: None,
