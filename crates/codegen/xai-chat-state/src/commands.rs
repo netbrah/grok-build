@@ -226,10 +226,11 @@ pub enum ChatStateCommand {
     /// memory took the compacted history (kp-bud: an acked compaction).
     ///
     /// `snapshot_len` is the conversation length of the [`LivePendingDiscovery`] read the image
-    /// was built from. A tool result that landed after that read is inside the replace's base,
-    /// so the actor carries it into the image when the image holds the call it answers
-    /// (kp-compact-race). A conversation shorter than the snapshot was rewritten under the
-    /// compaction: the reply is `false` and memory is unchanged.
+    /// was built from. Whatever landed after that read is inside the replace's base, so the actor
+    /// carries it into the image, in order (kp-compact-race, kp-compact-window): a tool result
+    /// only when its call is present, either in the image or carried earlier in the window. A
+    /// conversation shorter than the snapshot was rewritten under the compaction: the reply is
+    /// `false` and memory is unchanged.
     ReplaceConversationForCompactionAcked {
         items: Vec<ConversationItem>,
         snapshot_len: usize,

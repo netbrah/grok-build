@@ -226,24 +226,33 @@ impl ChatStateActor {
         }
     }
 
-    /// kp-compact-race: append to `image` every tool result memory took after the first
-    /// `snapshot_len` items that answers a call `image` holds and has no result there yet, in
-    /// conversation order. The compaction's image is built from a read at `snapshot_len`, and its
-    /// replace takes the whole conversation as its base, so such a result would otherwise be
-    /// dropped and leave its call unanswered. A result for a call the image does not hold has
-    /// nothing to answer (the compaction summarised that call) and is left out as before.
+    /// kp-compact-race, kp-compact-window: carry the window into `image`. The compaction's image
+    /// is built from a read at `snapshot_len`, and its replace takes the whole conversation as its
+    /// base, so every item memory took after the first `snapshot_len` items would otherwise be
+    /// dropped: a result leaves its call unanswered, and a new assistant tool call with its result
+    /// is lost, so the turn's later results come back as orphans.
+    ///
+    /// The window is taken in conversation order. A tool result is kept only when its call is
+    /// present, either in the image or carried earlier in the window, and the call has no result
+    /// there yet; a result whose call the image holds goes right after that call's group (see
+    /// [`Self::end_of_call_group`]), and one whose call came from the window follows it the same
+    /// way. A result for a call the compaction summarised has nothing to answer and is left out.
+    /// Every other item goes at the end of the image, in order: it happened after everything the
+    /// image holds.
+    ///
     /// `false` when memory is shorter than the snapshot: the history was rewritten under the
     /// compaction and its image is stale.
-    pub(super) fn carry_results_after_snapshot(
+    pub(super) fn carry_window_after_snapshot(
         &self,
         image: &mut Vec<ConversationItem>,
         snapshot_len: usize,
     ) -> bool {
-        let Some(late) = self.state.conversation.get(snapshot_len..) else {
+        let Some(window) = self.state.conversation.get(snapshot_len..) else {
             return false;
         };
-        for item in late {
+        for item in window {
             let ConversationItem::ToolResult(result) = item else {
+                image.push(item.clone());
                 continue;
             };
             let id = result.tool_call_id.as_str();
