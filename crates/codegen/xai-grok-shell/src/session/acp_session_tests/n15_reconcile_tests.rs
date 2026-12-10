@@ -3433,3 +3433,39 @@ fn kp_compact_retry_remote_v2_native_response_captured_during_the_compaction_app
         assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&mem), "memory and chat file disagree");
     });
 }
+
+/// kp-compact-retry: only a changed prefix is retried. A compaction whose rewrite the storage did
+/// not acknowledge fails after one summary call; a second summary would cost a call and fail the
+/// same way.
+#[test]
+fn kp_compact_retry_unacknowledged_compaction_is_not_retried() {
+    n15_local(async {
+        let fixture = kp_bud_fixture().await;
+        let actor = &fixture.session.actor;
+        let window = kp_bud_window_under_estimate(&fixture).await;
+        fixture
+            .session
+            .fail_native_rewrites
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        fixture.server.enqueue_response("/v1/messages", kp_bud_summary());
+        fixture.server.enqueue_response("/v1/messages", kp_bud_summary());
+        let seen = fixture.server.request_bodies().len();
+        let result = actor
+            .run_compact_only(
+                super::compaction::AutoCompactTriggerInfo {
+                    tokens_used: window + 1,
+                    context_window: window,
+                    percentage: 100,
+                    reason_override: None,
+                },
+                false,
+            )
+            .await;
+        assert!(result.is_err(), "a compaction that did not commit reported success");
+        assert_eq!(
+            fixture.server.request_bodies().len() - seen,
+            1,
+            "an unacknowledged compaction was retried"
+        );
+    });
+}
