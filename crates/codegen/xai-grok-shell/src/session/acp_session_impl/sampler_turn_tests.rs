@@ -4714,7 +4714,14 @@ async fn kp_compact_retry_remote_v2_prefix_repaired_after_the_check_retries_and_
         );
         assert!(result.is_ok(), "the v2 compaction did not retry over the changed prefix: {:?}", result.err());
         let text = serde_json::to_string(&after).unwrap();
-        assert_eq!(text.matches("kp-v2 prefix steer").count(), 1, "the steer is missing or twice");
+        // The opaque compaction item's cross-provider fallback quotes user messages as text, so
+        // count User items.
+        let _ = text;
+        let steers = after
+            .iter()
+            .filter(|item| matches!(item, ConversationItem::User(_)) && serde_json::to_string(item).unwrap().contains("kp-v2 prefix steer"))
+            .count();
+        assert_eq!(steers, 1, "the steer is missing or twice");
         let dangling_results = after
             .iter()
             .filter(|item| matches!(item, ConversationItem::ToolResult(r) if r.tool_call_id.as_str() == "toolu_kp_v2_dangling"))
