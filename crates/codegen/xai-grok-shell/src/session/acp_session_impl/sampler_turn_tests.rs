@@ -4713,10 +4713,8 @@ async fn kp_compact_retry_remote_v2_prefix_repaired_after_the_check_retries_and_
             "setup: the dangling call is in the history"
         );
         assert!(result.is_ok(), "the v2 compaction did not retry over the changed prefix: {:?}", result.err());
-        let text = serde_json::to_string(&after).unwrap();
         // The opaque compaction item's cross-provider fallback quotes user messages as text, so
         // count User items.
-        let _ = text;
         let steers = after
             .iter()
             .filter(|item| matches!(item, ConversationItem::User(_)) && serde_json::to_string(item).unwrap().contains("kp-v2 prefix steer"))
@@ -4726,7 +4724,7 @@ async fn kp_compact_retry_remote_v2_prefix_repaired_after_the_check_retries_and_
             .iter()
             .filter(|item| matches!(item, ConversationItem::ToolResult(r) if r.tool_call_id.as_str() == "toolu_kp_v2_dangling"))
             .count();
-        assert!(dangling_results <= 1, "the open call's synthetic result was carried twice");
+        assert_eq!(dangling_results, 1, "the open call's synthetic result is missing or twice");
     }).await;
 }
 
