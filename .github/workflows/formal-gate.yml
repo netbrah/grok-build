@@ -92,7 +92,7 @@ jobs:
       - name: Check kani
         id: kani-check
         env:
-          KANI_HASHES: ~/.kani/formal-gate-kani.sha256
+          KANI_HASHES: $HOME/.kani/formal-gate-kani.sha256
         run: |
           set -o pipefail
           ok=true
@@ -129,7 +129,7 @@ jobs:
       - name: Record kani hashes after install
         if: steps.kani-cache.outputs.cache-hit != 'true' || steps.kani-check.outputs.ok != 'true'
         env:
-          KANI_HASHES: ~/.kani/formal-gate-kani.sha256
+          KANI_HASHES: $HOME/.kani/formal-gate-kani.sha256
         run: |
           # No pipe into grep -q: it exits early and cargo dies of SIGPIPE (141).
           ver=$(cargo kani --version 2>&1) || { echo "$ver"; exit 1; }
