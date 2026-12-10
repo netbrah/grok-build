@@ -17696,11 +17696,19 @@ fn kpu3_t2_selected_unadmitted_refuses_once() {
                 );
                 let session = stale_history_session(&server).await;
                 let actor = session.actor.clone();
+                let mut sampling = actor.chat_state_handle.get_sampling_config().await.unwrap();
+                sampling.supports_search_tool = false;
+                actor.chat_state_handle.update_sampling_config(sampling);
+                let mut entry = super::support::entry_with_search_flag("test", false);
+                entry.info.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+                entry.api_base_url = Some(server.url());
+                entry.api_key = Some("test-key".into());
+                actor.models_manager.insert_test_entry("test", entry);
                 kpu3_reset_counts();
-                // The projection harness forces Selected and must still send.
-                // This force is the production-shaped one: the stored mode is
-                // Selected, then the bound build sees sst false (ruling 3).
-                let outcome = super::switch_projection::CLEAR_SST_BEFORE_BOUND_BUILD
+                // Force the primary turn's stored mode to Selected over an
+                // unadmitted Messages row without setting history_s3_forced(),
+                // so step 3 (SelectedImpliesAdmitted) fires independently of t4.
+                let outcome = super::switch_projection::FORCE_STORED_SELECTED_FOR_UNADMITTED_CHECK
                     .scope(
                         (),
                         run_native_history_prompt(&actor, "kpu3 unadmitted", "kpu3-t2"),
