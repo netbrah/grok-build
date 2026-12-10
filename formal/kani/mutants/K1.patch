@@ -1,0 +1,11 @@
+--- a/formal/kani/kernel/wake_count.rs
++++ b/formal/kani/kernel/wake_count.rs
+@@ -25,7 +25,7 @@
+ /// the prior summary value only when it was not.
+ pub(super) fn recount_num_messages(updates: Option<&str>, before: usize) -> usize {
+     match updates {
+-        Some(text) => count_nonempty_lines(text),
++        Some(_) => before,
+         None => before,
+     }
+ }
