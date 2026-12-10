@@ -1449,11 +1449,7 @@ impl SessionActor {
             conversation_snapshot,
             &current,
         )
-        .ok_or_else(|| {
-            acp::Error::internal_error().data(
-                "conversation changed while Codex remote compaction v2 was in flight; refusing stale replacement history",
-            )
-        })?;
+        .ok_or_else(Self::prefix_changed_compaction_error)?;
         if !interjections.is_empty() {
             tracing::info!(
                 session_id = %self.session_info.id.0,
@@ -1771,7 +1767,10 @@ impl SessionActor {
     ) -> Result<(), acp::Error> {
         let first = self.run_compact_inner(None, trigger, lossy_input).await;
         match first {
-            Err(error) if Self::is_prefix_changed_compaction_error(&error) => {
+            Err(error)
+                if Self::is_prefix_changed_compaction_error(&error)
+                    && !self.compaction.cancel.is_cancelled() =>
+            {
                 tracing::warn!(
                     session_id = %self.session_info.id.0,
                     "compaction: the history changed while the summary ran; retrying once from a fresh read"

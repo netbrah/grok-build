@@ -4724,7 +4724,10 @@ async fn kp_compact_retry_remote_v2_prefix_repaired_after_the_check_retries_and_
             .iter()
             .filter(|item| matches!(item, ConversationItem::ToolResult(r) if r.tool_call_id.as_str() == "toolu_kp_v2_dangling"))
             .count();
-        assert_eq!(dangling_results, 1, "the open call's synthetic result is missing or twice");
+        // The open call is inside the summarised prefix, and the v2 replacement is the opaque
+        // compaction item, so its synthetic result is not carried (unlike the local path, which
+        // keeps it once). Exactly 0: a carried or duplicated result fails here.
+        assert_eq!(dangling_results, 0, "the prefix's synthetic result was carried into the v2 replacement");
     }).await;
 }
 
