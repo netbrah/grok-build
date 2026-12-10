@@ -114,8 +114,10 @@ jobs:
       - name: Re-check kani after install
         if: steps.kani-cache.outputs.cache-hit != 'true' || steps.kani-check.outputs.ok != 'true'
         run: |
-          set -o pipefail
-          cargo kani --version | grep -qx "Kani Rust Verifier $KANI_VERSION (cargo plugin)"
+          # No pipe into grep -q: it exits early and cargo dies of SIGPIPE (141).
+          ver=$(cargo kani --version 2>&1) || { echo "$ver"; exit 1; }
+          echo "$ver"
+          grep -qx "Kani Rust Verifier $KANI_VERSION (cargo plugin)" <<< "$ver"
 
       - name: Save kani
         if: steps.kani-cache.outputs.cache-hit != 'true'
