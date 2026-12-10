@@ -1,0 +1,11 @@
+--- a/formal/kani/kernel/wake_count.rs
++++ b/formal/kani/kernel/wake_count.rs
+@@ -18,7 +18,7 @@
+             has_content = true;
+         }
+     }
+-    records + has_content as usize
++    records + 1
+ }
+ 
+ /// `num_messages` after a wake abort: the record count when `updates.jsonl` was readable,

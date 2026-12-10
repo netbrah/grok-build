@@ -1,0 +1,10 @@
+runner: Mac (Apple M4 Max), openjdk 25.0.1, one run-reconcile.sh, -workers 1
+tla2tools: TLC2 2026.11.19 rev bc1b506, sha256 fdffef247f563ef6edbfd44958d2a82db79e7564e07cb673262d896353fa6713
+model: spec/SpawnInstall.tla sha256 9996db7097bbba74c7a8ff98c1eb87254be4e531887648f64eb5acf46fffe28a (blob 276ea09e; adds SHAPE gonly_el = f0d39687 on the spawn install)
+cfgs: python3 gen-spawn-install-cfgs.py gonly_el -> spawn-install-gonly_el-cfgs.txt (324) plus the 9 SI_gonly_head_*_env__NoWedge rows (regression)
+prod: netbrah/grok-build PR #51 494289bf f0d39687 (read-only)
+cmd: JAVA=<openjdk> TLA2TOOLS=<tla2tools.jar> MODULE=SpawnInstall LIST=<those 333 rows> OUT=logs/<dir> WORKERS=1 ./run-reconcile.sh
+logs with Finished in: 333 of 333; ERROR rows: 0
+result: gonly_el 312 P, 12 V (all *_dead_*__ReconcileApplied, no actor, as for gonly); every gonly_el safety row P incl. SI_gonly_el_head_*_env__NoWedge;
+        regression: SI_gonly_head_{ok,unreg_*}_env__NoWedge still V 19/14/5, the 4 dead rows P
+run: 2026-12-08 14:49-14:55 EST

@@ -1,0 +1,29 @@
+== SRA_staged_bknone0_ab0_pactor_ssettle_woff_bf0_st0_ua0_raw0_wf0_ro0__safety (PDEP actor: hypothetical, not the code)
+Initial        ch="L" mem="L" sph="idle" sw="-" rep="none" unav="no" wi=FALSE
+SBeginS        ch="L" mem="L" sph="wr" sw="S" rep="wait" unav="no" wi=FALSE
+PTimeout       ch="L" mem="L" sph="idle" sw="-" rep="failed" unav="indet" wi=TRUE
+
+== LNQ_c_raw_q_qp1_qt0_Xr_none__RewritesLand (an older .jsonl.corrupt, one crash before the digest copy's fsync)
+Initial        disk="Xr" mem="none" seen="none" ph="open" qa="other" qb="none" qd=TRUE crash=0 auth="none"
+Open           disk="Xr" mem="none" seen="none" ph="rec" qa="other" qb="none" qd=TRUE crash=0 auth="none"
+Rec2           disk="Xr" mem="none" seen="none" ph="load" qa="other" qb="none" qd=TRUE crash=0 auth="none"
+LoadA          disk="Xr" mem="none" seen="none" ph="open" qa="other" qb="torn" qd=TRUE crash=1 auth="none"
+Open           disk="Xr" mem="none" seen="none" ph="rec" qa="other" qb="torn" qd=TRUE crash=1 auth="none"
+Rec2           disk="Xr" mem="none" seen="none" ph="load" qa="other" qb="torn" qd=TRUE crash=1 auth="none"
+LoadA          disk="Xr" mem="L" seen="Xr" ph="idle" qa="other" qb="torn" qd=FALSE crash=1 auth="none"
+Stuttering     disk=None mem=None seen=None ph=None qa=None qb=None qd=None crash=None auth=None
+Stuttering
+
+== LNQX_c_raw_q_qp0_qt0_Xr_none_cr2__RewritesLand (box; two crashes, no older quarantine)
+Initial        disk="Xr" mem="none" ph="open" qa="none" qb="none" qd=TRUE crash=0
+Open           disk="Xr" mem="none" ph="rec" qa="none" qb="none" qd=TRUE crash=0
+Rec2           disk="Xr" mem="none" ph="load" qa="none" qb="none" qd=TRUE crash=0
+LoadA          disk="Xr" mem="none" ph="open" qa="torn" qb="none" qd=TRUE crash=1
+Open           disk="Xr" mem="none" ph="rec" qa="torn" qb="none" qd=TRUE crash=1
+Rec2           disk="Xr" mem="none" ph="load" qa="torn" qb="none" qd=TRUE crash=1
+LoadA          disk="Xr" mem="none" ph="open" qa="torn" qb="torn" qd=TRUE crash=2
+Open           disk="Xr" mem="none" ph="rec" qa="torn" qb="torn" qd=TRUE crash=2
+Rec2           disk="Xr" mem="none" ph="load" qa="torn" qb="torn" qd=TRUE crash=2
+LoadA          disk="Xr" mem="L" ph="idle" qa="torn" qb="torn" qd=FALSE crash=2
+Stuttering     disk=None mem=None ph=None qa=None qb=None qd=None crash=None
+Stuttering

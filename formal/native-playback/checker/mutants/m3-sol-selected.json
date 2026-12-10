@@ -1,0 +1,27 @@
+{
+ "id": "m3-sol-selected",
+ "mode": "perRow",
+ "cut": "demote",
+ "why": "a Responses row Selected",
+ "kind": "mutant",
+ "steps": [
+  {
+   "op": "turn",
+   "b": "resp",
+   "sst": "T",
+   "out": "ok",
+   "mode": "Selected",
+   "raw": "any",
+   "d2": "any"
+  },
+  {
+   "op": "turn",
+   "b": "resp",
+   "sst": "T",
+   "out": "ok",
+   "mode": "any",
+   "raw": "any",
+   "d2": "any"
+  }
+ ]
+}

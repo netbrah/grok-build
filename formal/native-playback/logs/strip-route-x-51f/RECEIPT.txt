@@ -1,0 +1,4 @@
+runner: box (Linux x86_64, 8 cores), openjdk 21.0.13.1, TLC2 2026.11.19 rev bc1b506
+cmd: JAVA=java TLA2TOOLS=<tla2tools.jar> MODULE=StripRoute LIST=strip-route-x-cfgs.txt OUT=logs/strip-route-x-51f WORKERS=1 ./run-reconcile.sh
+cfgs: cfg/SRX_* = the SR_stalehead_*_woff_bf0_st0_ua0_raw1_* safety cfgs with one invariant each; 24 of 24 Finished in
+run: 2026-12-08 15:30 EST

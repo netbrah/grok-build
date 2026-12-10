@@ -1,0 +1,14 @@
+id	harness	mutant	expect	tier
+h1_n6	h1_n6	-	VERIFIED	fast
+h2	h2_recount_equals_records_for_any_prior_and_interleaving	-	VERIFIED	fast
+h2b	h2b_recount_after_a_consistent_prior	-	VERIFIED	fast
+h3	h3_unreadable_log_keeps_prior	-	VERIFIED	fast
+h4	h4_total_on_any_utf8	-	VERIFIED	fast
+K1	h2b_recount_after_a_consistent_prior	K1	CEX	fast
+K2	h3_unreadable_log_keeps_prior	K2	CEX	fast
+K3	h1_n6	K3	CEX	fast
+K4	h1_n6	K4	CEX	fast
+K5	h1_n6	K5	CEX	fast
+K6	h2_recount_equals_records_for_any_prior_and_interleaving	K6	CEX	fast
+K7	h4_total_on_any_utf8	K7	CEX	fast
+h1_n10	h1_n10	-	VERIFIED	deep

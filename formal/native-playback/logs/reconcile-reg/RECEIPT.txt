@@ -1,0 +1,12 @@
+host: Apple M4 Max, Darwin arm64
+java: openjdk version "25.0.1" 2025-10-21
+tla2tools: TLC2 2026.11.19 rev bc1b506, sha256 fdffef247f563ef6edbfd44958d2a82db79e7564e07cb673262d896353fa6713
+model tree: formal/native-playback as in this commit (ReconcileReg.tla extends Reconcile.tla, unchanged; gen-reg-cfgs.py, cfg/RG_* cfg/RN_*, reg-cfgs.txt)
+prod: feat/native-playback 6927f506 (cites); tip 58dc9ba7 changes only turn.rs:3222-3249 and compaction.rs:279+ (turn.rs cites after :3249 are -11 at the tip)
+tests mapped: engineering-lead/kp-n15-reconcile-rebase bac24b5a session/acp_session_tests/n15_reconcile_tests.rs (read-only)
+cmd: JAVA=<homebrew openjdk> TLA2TOOLS=<path to tla2tools.jar> MODULE=ReconcileReg LIST=<eighth of reg-cfgs.txt> OUT=logs/reg-<k> (8 in parallel, merged) ./run-reconcile.sh  (per cfg: cd spec && java -Xmx4g -XX:+UseParallelGC -XX:ParallelGCThreads=2 -XX:CICompilerCount=2 -cp tla2tools.jar tlc2.TLC -deadlock -workers 4 -noGenerateSpecTE -metadir /tmp/tlc-rc-<name> -config ../cfg/<name>.cfg ReconcileReg.tla); the 15 RG_*_noi cfgs in a second pass (2 in parallel)
+cfg list: reg-cfgs.txt (881)
+logs with 'Finished in': 881 of 881
+raw TLC logs are kept off-repo; summary.tsv has every result with generated/distinct/depth; TRACES.txt has every violated non-witness u3a cfg and RN test as step labels
+counts of a violated cfg are not stable between runs (TLC stops at the first violation); counts of a passing cfg are exact
+run ended: 2026-12-07 23:05 EST

@@ -1,0 +1,11 @@
+--- a/SideArm7b.tla	2026-12-09 14:05:00.416075663 -0500
++++ b/SideArm7b.tla	2026-12-09 14:05:00.416075663 -0500
+@@ -85,7 +85,7 @@
+ Eligible(r, x) == r.b = "msgs" /\ r.sst /\ x            \* row_native_history_eligible
+ Select(r, x) == IF PIN = "optin" /\ Eligible(r, x) THEN "Selected" ELSE "Inactive"
+ Settle(m, h) == IF m = "Selected" /\ "cli" \in h THEN "Inactive" ELSE m
+-Vote(r, s, h) == Settle(Select(r, Post(r, s)), h)       \* vote_native_history(..).settle(..)
++Vote(r, s, h) == Select(r, Post(r, s))       \* vote_native_history(..).settle(..)
+ Adm(r, s) == r.sst /\ Pre(s)                            \* for_row(sst, bundle.specs).admitted()
+ 
+ TypeOK ==

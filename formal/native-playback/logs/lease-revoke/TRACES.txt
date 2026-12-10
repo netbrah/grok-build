@@ -1,0 +1,27 @@
+LR_base__NoSilentDivergence	NoSilentDivergence	9 states	Initial -> Begin(1) -> SendEvidence(1) -> Capture(1) -> ShellAckTimeout(1) -> ShellEnd(1) -> Land -> Return
+LR_base__SAFE	NoSilentDivergence	9 states	Initial -> Begin(1) -> SendEvidence(1) -> Capture(1) -> ShellAckTimeout(1) -> ShellEnd(1) -> Land -> Return
+LR_base__W_CommitAfterRevoke	W_CommitAfterRevoke	10 states	Initial -> Begin(1) -> SendEvidence(1) -> Capture(1) -> Land -> Return -> ShellResolve(1) -> ShellEnd(1) -> ActorResolve(1)
+LR_base__W_CommitAfterShellTimeout	W_CommitAfterShellTimeout	10 states	Initial -> Begin(1) -> SendEvidence(1) -> Capture(1) -> ShellAckTimeout(1) -> Land -> Return -> ShellResolve(1) -> ActorResolve(1)
+LR_base__W_SlowRevokeCommit	W_SlowRevokeCommit	11 states	Initial -> Begin(1) -> SendEvidence(1) -> Capture(1) -> ShellAckTimeout(1) -> ShellResolve(1) -> Land -> Return -> ShellEnd(1) -> ActorResolve(1)
+LR_fix__W_CommitAfterRevoke	W_CommitAfterRevoke	10 states	Initial -> Begin(1) -> SendEvidence(1) -> Capture(1) -> Land -> Return -> ShellEnd(1) -> ShellResolve(1) -> ActorResolve(1)
+LR_fix__W_CommitAfterShellTimeout	W_CommitAfterShellTimeout	10 states	Initial -> Begin(1) -> SendEvidence(1) -> Capture(1) -> ShellAckTimeout(1) -> ShellResolve(1) -> Land -> Return -> ActorResolve(1)
+LR_fix__W_RevokeBeforeReturnCommit	W_RevokeBeforeReturnCommit	11 states	Initial -> Begin(1) -> SendEvidence(1) -> Capture(1) -> ShellAckTimeout(1) -> ShellEnd(1) -> Land -> ShellResolve(1) -> Return -> ActorResolve(1)
+LR_fix__W_SlowRevokeCommit	W_SlowRevokeCommit	11 states	Initial -> Begin(1) -> SendEvidence(1) -> Capture(1) -> ShellAckTimeout(1) -> ShellEnd(1) -> Land -> ShellResolve(1) -> Return -> ActorResolve(1)
+LR_fix_mAckEarly__NoLostAck	NoLostAck	6 states	Initial -> Begin(1) -> SendEvidence(1) -> Capture(1) -> Return
+LR_fix_mAckEarly__NoSilentDivergence	NoSilentDivergence	7 states	Initial -> Begin(1) -> SendEvidence(1) -> Capture(1) -> Return -> Land
+LR_fix_mAckEarly__SAFE	NoLostAck	6 states	Initial -> Begin(1) -> SendEvidence(1) -> Capture(1) -> Return
+LR_fix_mCapTrue__NoUseAfterRevoke	NoUseAfterRevoke	9 states	Initial -> Begin(1) -> SendEvidence(1) -> Capture(1) -> Land -> Return -> ShellResolve(1) -> ActorResolve(1)
+LR_fix_mCapTrue__SAFE	NoUseAfterRevoke	9 states	Initial -> Begin(1) -> SendEvidence(1) -> Capture(1) -> Land -> Return -> ShellResolve(1) -> ActorResolve(1)
+LR_fix_mOrdOnly__NoLostAck	NoLostAck	15 states	Initial -> Begin(1) -> SendEvidence(1) -> Capture(1) -> Crash -> Begin(2) -> SendEvidence(2) -> Capture(2) -> Land -> Return -> ShellResolve(2) -> ActorResolve(2) -> Land -> Return
+LR_fix_mOrdOnly__NoUseAfterRevoke	NoUseAfterRevoke	13 states	Initial -> Begin(1) -> SendEvidence(1) -> Capture(1) -> Crash -> Begin(2) -> SendEvidence(2) -> Capture(2) -> Land -> Return -> ShellResolve(2) -> ActorResolve(2)
+LR_fix_mOrdOnly__SAFE	NoUseAfterRevoke	13 states	Initial -> Begin(1) -> SendEvidence(1) -> Capture(1) -> Crash -> Begin(2) -> SendEvidence(2) -> Capture(2) -> Land -> Return -> ShellResolve(2) -> ActorResolve(2)
+LR_fix_mOrdOnly__ShellAgrees	ShellAgrees	14 states	Initial -> Begin(1) -> SendEvidence(1) -> Capture(1) -> Crash -> Begin(2) -> SendEvidence(2) -> Capture(2) -> Land -> Return -> ShellResolve(2) -> ActorResolve(2) -> Land
+LR_fix_mOrdOnly__SingleOwner	SingleOwner	14 states	Initial -> Begin(1) -> SendEvidence(1) -> Capture(1) -> Crash -> Begin(2) -> SendEvidence(2) -> Capture(2) -> Land -> Return -> ShellResolve(2) -> ActorResolve(2) -> Land
+LR_fix_mResIgnoreAuth__NoUseAfterRevoke	NoUseAfterRevoke	9 states	Initial -> Begin(1) -> SendEvidence(1) -> Capture(1) -> Land -> Return -> ShellResolve(1) -> ActorResolve(1)
+LR_fix_mResIgnoreAuth__SAFE	NoUseAfterRevoke	9 states	Initial -> Begin(1) -> SendEvidence(1) -> Capture(1) -> Land -> Return -> ShellResolve(1) -> ActorResolve(1)
+LR_fix_mResIgnoreSticky__SAFE	SafeRefuse	17 states	Initial -> Begin(1) -> SendEvidence(1) -> ShellAckTimeout(1) -> ShellEnd(1) -> ShellResolve(1) -> ActorResolve(1) -> TurnOver(1) -> Begin(2) -> Capture(1) -> SendEvidence(2) -> Capture(2) -> Land -> Return -> ShellResolve(2) -> ActorResolve(2)
+LR_fix_mResIgnoreSticky__SafeRefuse	SafeRefuse	17 states	Initial -> Begin(1) -> SendEvidence(1) -> ShellAckTimeout(1) -> ShellEnd(1) -> ShellResolve(1) -> ActorResolve(1) -> TurnOver(1) -> Begin(2) -> Capture(1) -> SendEvidence(2) -> Capture(2) -> Land -> Return -> ShellResolve(2) -> ActorResolve(2)
+LR_safe__W_CommitAfterRevoke	W_CommitAfterRevoke	10 states	Initial -> Begin(1) -> SendEvidence(1) -> Capture(1) -> Land -> Return -> ShellEnd(1) -> ShellResolve(1) -> ActorResolve(1)
+LR_safe__W_CommitAfterShellTimeout	W_CommitAfterShellTimeout	10 states	Initial -> Begin(1) -> SendEvidence(1) -> Capture(1) -> ShellAckTimeout(1) -> ShellResolve(1) -> Land -> Return -> ActorResolve(1)
+LR_safe__W_RevokeBeforeReturnCommit	W_RevokeBeforeReturnCommit	11 states	Initial -> Begin(1) -> SendEvidence(1) -> Capture(1) -> ShellAckTimeout(1) -> ShellResolve(1) -> ShellEnd(1) -> Land -> Return -> ActorResolve(1)
+LR_safe__W_SlowRevokeCommit	W_SlowRevokeCommit	11 states	Initial -> Begin(1) -> SendEvidence(1) -> Capture(1) -> ShellAckTimeout(1) -> ShellEnd(1) -> ShellResolve(1) -> Land -> Return -> ActorResolve(1)

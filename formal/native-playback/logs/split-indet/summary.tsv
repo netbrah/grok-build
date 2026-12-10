@@ -1,0 +1,89 @@
+name	module	exit	result	generated	distinct	depth	finished
+SX_all_recur_droprun__FailClosedI	SplitIndet	0	No error has been found	8926196	5706140	41	1
+SX_all_recur_droprun__IndClears	SplitIndet	13	Temporal property IndClears was violated	185149	113115	18	1
+SX_all_recur_droprun__MemChatAgreeF	SplitIndet	12	Invariant MemChatAgreeF is violated	201	152	4	1
+SX_all_recur_droprun__MemChatAgreeFI	SplitIndet	0	No error has been found	8926196	5706140	41	1
+SX_all_recur_droprun__MemChatAgreeQR	SplitIndet	0	No error has been found	8926196	5706140	41	1
+SX_all_recur_droprun__NoHiddenRewrite	SplitIndet	12	Invariant NoHiddenRewrite is violated	246	182	5	1
+SX_all_recur_droprun__NoHiddenRewriteI	SplitIndet	0	No error has been found	8926196	5706140	41	1
+SX_all_recur_droprun__NoLostMemoryItem	SplitIndet	0	No error has been found	8926196	5706140	41	1
+SX_all_recur_droprun__NoSilentRevert	SplitIndet	0	No error has been found	8926196	5706140	41	1
+SX_all_recur_droprun__PendClears	SplitIndet	13	Temporal property PendClears was violated	107741	65506	17	1
+SX_all_recur_droprun__RegSound	SplitIndet	0	No error has been found	8926196	5706140	41	1
+SX_all_recur_droprun__RegistrationLive	SplitIndet	13	Temporal property RegistrationLive was violated	126142	76830	17	1
+SX_all_recur_droprun__ReloadAgreeI	SplitIndet	0	No error has been found	8926196	5706140	41	1
+SX_all_recur_droprun__W_Indet	SplitIndet	12	Invariant W_Indet is violated	212	156	4	1
+SX_all_recur_droprun_reopen2__IndClears	SplitIndet	0	No error has been found	4432122	2992646	42	1
+SX_all_recur_droprun_reopen2__PendClears	SplitIndet	0	No error has been found	4432122	2992646	42	1
+SX_all_recur_droprun_reopen2__RegistrationLive	SplitIndet	13	Temporal property RegistrationLive was violated	3169430	2147408	27	1
+SX_all_recur_droprun_reopen__IndClears	SplitIndet	13	Temporal property IndClears was violated	93971	59993	15	1
+SX_all_recur_droprun_reopen__PendClears	SplitIndet	0	No error has been found	3178314	2131670	40	1
+SX_all_recur_droprun_reopen__RegistrationLive	SplitIndet	13	Temporal property RegistrationLive was violated	104596	66865	15	1
+SX_late_indet__FailClosedI	SplitIndet	0	No error has been found	2953068	2113532	35	1
+SX_late_indet__IndClears	SplitIndet	13	Temporal property IndClears was violated	6346	4252	11	1
+SX_late_indet__MemChatAgreeF	SplitIndet	12	Invariant MemChatAgreeF is violated	220	163	5	1
+SX_late_indet__MemChatAgreeFI	SplitIndet	0	No error has been found	2953068	2113532	35	1
+SX_late_indet__MemChatAgreeQR	SplitIndet	0	No error has been found	2953068	2113532	35	1
+SX_late_indet__NoHiddenRewrite	SplitIndet	12	Invariant NoHiddenRewrite is violated	234	173	5	1
+SX_late_indet__NoHiddenRewriteI	SplitIndet	0	No error has been found	2953068	2113532	35	1
+SX_late_indet__NoLostMemoryItem	SplitIndet	0	No error has been found	2953068	2113532	35	1
+SX_late_indet__NoSilentRevert	SplitIndet	0	No error has been found	2953068	2113532	35	1
+SX_late_indet__PendClears	SplitIndet	13	Temporal property PendClears was violated	13490	9211	12	1
+SX_late_indet__RegSound	SplitIndet	0	No error has been found	2953068	2113532	35	1
+SX_late_indet__RegistrationLive	SplitIndet	13	Temporal property RegistrationLive was violated	14479	9908	13	1
+SX_late_indet__ReloadAgreeI	SplitIndet	0	No error has been found	2953068	2113532	35	1
+SX_late_indet__W_Indet	SplitIndet	12	Invariant W_Indet is violated	249	189	5	1
+SX_late_indet_reopen__IndClears	SplitIndet	0	No error has been found	617378	448054	35	1
+SX_late_indet_reopen__PendClears	SplitIndet	0	No error has been found	617378	448054	35	1
+SX_late_indet_reopen__RegistrationLive	SplitIndet	0	No error has been found	617378	448054	35	1
+SX_plain_guarded__FailClosedI	SplitIndet	0	No error has been found	3374172	2382060	39	1
+SX_plain_guarded__IndClears	SplitIndet	0	No error has been found	290450	206214	37	1
+SX_plain_guarded__MemChatAgreeF	SplitIndet	0	No error has been found	3374172	2382060	39	1
+SX_plain_guarded__MemChatAgreeFI	SplitIndet	0	No error has been found	3374172	2382060	39	1
+SX_plain_guarded__MemChatAgreeQR	SplitIndet	0	No error has been found	3374172	2382060	39	1
+SX_plain_guarded__NoHiddenRewrite	SplitIndet	0	No error has been found	3374172	2382060	39	1
+SX_plain_guarded__NoHiddenRewriteI	SplitIndet	0	No error has been found	3374172	2382060	39	1
+SX_plain_guarded__NoLostMemoryItem	SplitIndet	0	No error has been found	3374172	2382060	39	1
+SX_plain_guarded__NoSilentRevert	SplitIndet	0	No error has been found	3374172	2382060	39	1
+SX_plain_guarded__PendClears	SplitIndet	0	No error has been found	290450	206214	37	1
+SX_plain_guarded__RegSound	SplitIndet	0	No error has been found	3374172	2382060	39	1
+SX_plain_guarded__RegistrationLive	SplitIndet	13	Temporal property RegistrationLive was violated	290450	206214	37	1
+SX_plain_guarded__ReloadAgreeI	SplitIndet	0	No error has been found	3374172	2382060	39	1
+SX_plain_guarded__W_Indet	SplitIndet	0	No error has been found	3374172	2382060	39	1
+SX_plain_guarded_late_indet__FailClosedI	SplitIndet	0	No error has been found	3973212	2818236	39	1
+SX_plain_guarded_late_indet__IndClears	SplitIndet	13	Temporal property IndClears was violated	70380	48017	17	1
+SX_plain_guarded_late_indet__MemChatAgreeF	SplitIndet	12	Invariant MemChatAgreeF is violated	234	173	5	1
+SX_plain_guarded_late_indet__MemChatAgreeFI	SplitIndet	0	No error has been found	3973212	2818236	39	1
+SX_plain_guarded_late_indet__MemChatAgreeQR	SplitIndet	0	No error has been found	3973212	2818236	39	1
+SX_plain_guarded_late_indet__NoHiddenRewrite	SplitIndet	12	Invariant NoHiddenRewrite is violated	214	161	5	1
+SX_plain_guarded_late_indet__NoHiddenRewriteI	SplitIndet	0	No error has been found	3973212	2818236	39	1
+SX_plain_guarded_late_indet__NoLostMemoryItem	SplitIndet	0	No error has been found	3973212	2818236	39	1
+SX_plain_guarded_late_indet__NoSilentRevert	SplitIndet	0	No error has been found	3973212	2818236	39	1
+SX_plain_guarded_late_indet__PendClears	SplitIndet	13	Temporal property PendClears was violated	49883	34313	16	1
+SX_plain_guarded_late_indet__RegSound	SplitIndet	0	No error has been found	3973212	2818236	39	1
+SX_plain_guarded_late_indet__RegistrationLive	SplitIndet	13	Temporal property RegistrationLive was violated	39154	26880	15	1
+SX_plain_guarded_late_indet__ReloadAgreeI	SplitIndet	0	No error has been found	3973212	2818236	39	1
+SX_plain_guarded_late_indet__W_Indet	SplitIndet	12	Invariant W_Indet is violated	207	154	4	1
+SX_plain_guarded_late_indet_reopen__IndClears	SplitIndet	0	No error has been found	707858	525030	38	1
+SX_plain_guarded_late_indet_reopen__PendClears	SplitIndet	0	No error has been found	707858	525030	38	1
+SX_plain_guarded_late_indet_reopen__RegistrationLive	SplitIndet	13	Temporal property RegistrationLive was violated	707858	525030	38	1
+SX_plain_guarded_late_none__FailClosedI	SplitIndet	0	No error has been found	5518044	3881772	39	1
+SX_plain_guarded_late_none__IndClears	SplitIndet	0	No error has been found	415250	308838	37	1
+SX_plain_guarded_late_none__MemChatAgreeF	SplitIndet	12	Invariant MemChatAgreeF is violated	216	160	5	1
+SX_plain_guarded_late_none__MemChatAgreeFI	SplitIndet	12	Invariant MemChatAgreeFI is violated	220	163	5	1
+SX_plain_guarded_late_none__MemChatAgreeQR	SplitIndet	0	No error has been found	5518044	3881772	39	1
+SX_plain_guarded_late_none__NoHiddenRewrite	SplitIndet	12	Invariant NoHiddenRewrite is violated	229	168	5	1
+SX_plain_guarded_late_none__NoHiddenRewriteI	SplitIndet	12	Invariant NoHiddenRewriteI is violated	220	164	5	1
+SX_plain_guarded_late_none__NoLostMemoryItem	SplitIndet	0	No error has been found	5518044	3881772	39	1
+SX_plain_guarded_late_none__NoSilentRevert	SplitIndet	0	No error has been found	5518044	3881772	39	1
+SX_plain_guarded_late_none__PendClears	SplitIndet	0	No error has been found	415250	308838	37	1
+SX_plain_guarded_late_none__RegSound	SplitIndet	0	No error has been found	5518044	3881772	39	1
+SX_plain_guarded_late_none__RegistrationLive	SplitIndet	13	Temporal property RegistrationLive was violated	219333	159600	22	1
+SX_plain_guarded_late_none__ReloadAgreeI	SplitIndet	0	No error has been found	5518044	3881772	39	1
+SX_plain_guarded_late_none__W_Indet	SplitIndet	0	No error has been found	5518044	3881772	39	1
+SX_plain_guarded_late_none_reopen__IndClears	SplitIndet	0	No error has been found	415250	308838	37	1
+SX_plain_guarded_late_none_reopen__PendClears	SplitIndet	0	No error has been found	415250	308838	37	1
+SX_plain_guarded_late_none_reopen__RegistrationLive	SplitIndet	13	Temporal property RegistrationLive was violated	116818	83696	19	1
+SX_plain_guarded_reopen__IndClears	SplitIndet	0	No error has been found	290450	206214	37	1
+SX_plain_guarded_reopen__PendClears	SplitIndet	0	No error has been found	290450	206214	37	1
+SX_plain_guarded_reopen__RegistrationLive	SplitIndet	13	Temporal property RegistrationLive was violated	290450	206214	37	1

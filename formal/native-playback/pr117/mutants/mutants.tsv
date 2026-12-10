@@ -1,0 +1,9 @@
+name	module	patch	cfg	cfgdir	expect_violated	meaning
+x-admPair	SideArm7b	x-admPair.patch	SA7b_pin_optin__NoSideSite3Defect	pack	NoSideSite3Defect	admission needs the bridge pair: site 3 Selected over a non-admitted side call
+x-prodSelect	SideArm7b	x-prodSelect.patch	SA7b_pin_prod__ProdPinned	pack	ProdPinned	the production selector pin removed
+x-entrySelTrue	SideArm7b	x-entrySelTrue.patch	SA7b_pin_optin__TitleNeverRefused	pack	TitleNeverRefused	prepare_side_call passes has_searchable_tools true (the entry pin removed) with the selector live
+x-noDemote	SideArm7b	x-noDemote.patch	SA7b_pin_optin__SideVoteParity	pack	SideVoteParity	vote without the client-discovery demote in the shared helper (EXPECTED SURVIVOR: parity holds by construction)
+fc-writeBack	SideArm7bFC	pack:writeBack.patch	FC_live_optin__FailClosed	fc	RefusalOnlySkips	pack mutant writeBack: the side call installs its items as the main conversation
+fc-wireOnRefusal	SideArm7bFC	fc-wireOnRefusal.patch	FC_live_optin__FailClosed	fc	NoHttpOnRefusal	a refused title still counts as a wire send
+fc-noConsume	SideArm7bFC	-	FC_live_optin_noconsume__RefusalsBounded	fc	RefusalsBounded	CONSUME=FALSE: a failed attempt does not advance the watermark
+sau-nostep3	SiteAgreementU3	sau-nostep3.patch	SAU_kpu3__MB_R23	sau	MB_R23	step 3 removed in SiteAgreementU3

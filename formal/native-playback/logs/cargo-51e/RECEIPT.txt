@@ -1,0 +1,8 @@
+runner: box (Linux x86_64, 8 cores, 15 GiB); toolchain 1.94.0, offline, formal's own grok-build worktree detached at 494289bf
+probes: probes/formal_probe_stale_head_reopen.rs (2 tests) and probes/formal_probe_r14.rs (2 tests) appended locally, not pushed to #51
+env: RUST_MIN_STACK=16777216 (the default stack overflows the shell suites; Box::pin not in #51)
+cmd: cargo test --offline -j 1 -p xai-grok-shell --lib --config profile.dev.package.xai-grok-shell.{debug=0,codegen-units=8,incremental=false} -- <the 5 class-A, 6 class-B, R14 strip, n15w bootstrap, n15x_, formal_probe_ filters> --skip actor::tests::native_history_retention_and_reader_limits --nocapture
+result: 11 passed, 9 failed (the 6 class-B tests and the 3 n15x c_raw REDs, as expected at 494289bf); build 8m 31s, wall 515 s
+also at 494289bf, box, same worktree, launched by this job's interrupted first worker and finished 14:44 EST (not re-run): cargo test --offline -j 4 -p xai-chat-state --lib -- --skip actor::tests::native_history_retention_and_reader_limits -> 560 passed, 0 failed, 1 filtered out (RUST_MIN_STACK=268435456)
+logs/cargo-51d/summary.tsv: the bisect sweep (494289bf, 7e618aa7, 80b17007, cc3546d9, 3366b6ce) run by this job's interrupted first worker on the box, 13:30-14:33 EST, with RUST_MIN_STACK=268435456
+run: 2026-12-08 15:11-15:20 EST

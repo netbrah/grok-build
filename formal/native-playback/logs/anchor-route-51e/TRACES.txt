@@ -1,0 +1,35 @@
+== AR_el_el_bf0_st0_nw0_ua1_ro0_cr0__safety
+Initial        ch="L" ck="L" ak="head" g=1 mem="L" mck="L" mkind="head" mg=1 anch=TRUE unav="no" ph="idle" tries=0 newwedge=FALSE
+CancelRewrite  ch="L" ck="L" ak="head" g=2 mem="L" mck="L" mkind="head" mg=2 anch=FALSE unav="no" ph="pend" tries=1 newwedge=FALSE
+Settle         ch="R" ck="L" ak="head" g=2 mem="R" mck="L" mkind="head" mg=2 anch=FALSE unav="no" ph="idle" tries=1 newwedge=TRUE
+
+== AR_el_el_bf0_st1_nw0_ua0_ro1_cr0__RewriteLandsUnlessIndet
+Initial        ch="L" ck="L" ak="head" g=1 mem="L" mck="L" mkind="head" mg=1 anch=TRUE unav="no" ph="idle" tries=0 newwedge=FALSE
+StaleW         ch="L1" ck="L" ak="head" g=1 mem="L1" mck="L" mkind="head" mg=1 anch=TRUE unav="no" ph="idle" tries=0 newwedge=FALSE
+Reopen         ch="L1" ck="L" ak="head" g=1 mem="L1" mck="none" mkind="none" mg=0 anch=TRUE unav="stale" ph="idle" tries=0 newwedge=FALSE
+Start          ch="L1" ck="L" ak="head" g=1 mem="L1" mck="none" mkind="none" mg=0 anch=TRUE unav="stale" ph="pend" tries=1 newwedge=FALSE
+Settle         ch="L1" ck="L" ak="head" g=1 mem="L1" mck="none" mkind="none" mg=0 anch=TRUE unav="stale" ph="idle" tries=1 newwedge=FALSE
+Start          ch="L1" ck="L" ak="head" g=1 mem="L1" mck="none" mkind="none" mg=0 anch=TRUE unav="stale" ph="pend" tries=2 newwedge=FALSE
+Settle         ch="L1" ck="L" ak="head" g=1 mem="L1" mck="none" mkind="none" mg=0 anch=TRUE unav="stale" ph="idle" tries=2 newwedge=FALSE
+Stuttering
+Stuttering
+
+== AR_cc_af_bf0_st1_nw0_ua0_ro0_cr0__RewriteLands
+Initial        ch="L" ck="L" ak="head" g=1 mem="L" mck="L" mkind="head" mg=1 anch=TRUE unav="no" ph="idle" tries=0 newwedge=FALSE
+StaleW         ch="L1" ck="L" ak="head" g=1 mem="L1" mck="L" mkind="head" mg=1 anch=TRUE unav="no" ph="idle" tries=0 newwedge=FALSE
+Start          ch="L1" ck="L" ak="head" g=1 mem="L1" mck="L" mkind="head" mg=1 anch=TRUE unav="no" ph="pend" tries=1 newwedge=FALSE
+Settle         ch="L1" ck="L" ak="head" g=1 mem="L1" mck="L" mkind="head" mg=1 anch=TRUE unav="no" ph="idle" tries=1 newwedge=FALSE
+Start          ch="L1" ck="L" ak="head" g=1 mem="L1" mck="L" mkind="head" mg=1 anch=TRUE unav="no" ph="pend" tries=2 newwedge=FALSE
+Settle         ch="L1" ck="L" ak="head" g=1 mem="L1" mck="L" mkind="head" mg=1 anch=TRUE unav="no" ph="idle" tries=2 newwedge=FALSE
+Stuttering
+Stuttering
+
+== ARW_base_af_bf0_st0_nw0_ua0_ro0_cr0__W_FreshStale
+Initial        ch="L" ck="L" ak="head" g=1 mem="L" mck="L" mkind="head" mg=1 anch=TRUE unav="no" ph="idle" tries=0 newwedge=FALSE
+Start          ch="L" ck="L" ak="head" g=1 mem="L" mck="L" mkind="head" mg=1 anch=TRUE unav="no" ph="pend" tries=1 newwedge=FALSE
+Settle         ch="R" ck="L" ak="head" g=1 mem="R" mck="L" mkind="head" mg=1 anch=TRUE unav="no" ph="idle" tries=1 newwedge=TRUE
+
+== AR_el_af_bf1_st0_nw0_ua0_ro0_cr0__safety
+Initial        ch="L" ck="L" ak="head" g=1 mem="L" mck="none" mkind="none" mg=0 anch=TRUE unav="indet" ph="idle" tries=0 newwedge=FALSE
+Start          ch="L" ck="L" ak="head" g=1 mem="L" mck="none" mkind="none" mg=0 anch=TRUE unav="indet" ph="pend" tries=1 newwedge=FALSE
+Settle         ch="R" ck="L" ak="head" g=1 mem="R" mck="none" mkind="none" mg=0 anch=TRUE unav="indet" ph="idle" tries=1 newwedge=TRUE

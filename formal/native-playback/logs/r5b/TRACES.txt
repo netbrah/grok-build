@@ -1,0 +1,32 @@
+== SWD_none_if0_il1_wf0_raw0__SummaryAgree
+Initial        pc="admit" ch="P" sum="P" com=FALSE
+Admit          pc="flush" ch="P" sum="P" com=FALSE
+FlushAck       pc="postflush" ch="P" sum="P" com=TRUE
+DInst          pc="aborted" ch="R" sum="P" com=FALSE
+== SWD_none_if0_il1_wf1_raw1__NoUnpublishedPrefix
+Initial        pc="admit" ch="P" sum="P" com=FALSE used=FALSE
+Admit          pc="flush" ch="P" sum="P" com=FALSE used=FALSE
+FlushAck       pc="postflush" ch="P" sum="P" com=TRUE used=FALSE
+DInst          pc="aborted" ch="R" sum="R" com=FALSE used=FALSE
+RawReopen      pc="reloaded" ch="R" sum="R" com=FALSE used=TRUE
+== LNQF_qf1_nonreg_b_Xr_none_mc1__RewritesLand
+Initial        ph="open" qa="other" qb="nonreg" qd=TRUE mem="none"
+Open           ph="rec" qa="other" qb="nonreg" qd=TRUE mem="none"
+Rec2           ph="load" qa="other" qb="nonreg" qd=TRUE mem="none"
+LoadA          ph="open" qa="other" qb="nonreg" qd=TRUE mem="none"
+Open           ph="rec" qa="other" qb="nonreg" qd=TRUE mem="none"
+Rec2           ph="load" qa="other" qb="nonreg" qd=TRUE mem="none"
+LoadA          ph="idle" qa="other" qb="nonreg" qd=FALSE mem="L"
+Stuttering     ph=None qa=None qb=None qd=None mem=None
+Stuttering
+== SM_fresh_stale_none_d0_q0__FreshLands
+Initial        pc="load" disk="none" bef="E" landed=FALSE
+Load           pc="inst" disk="none" bef="E" landed=FALSE
+Inst           pc="done" disk="none" bef="E" landed=FALSE
+Stuttering     pc=None disk=None bef=None landed=None
+Stuttering
+== SM_resume_any_none_d1_q0__NoBypass
+Initial        pc="load" disk="X" bef="E" deleted=FALSE unguarded=FALSE
+Load           pc="inst" disk="X" bef="X" deleted=FALSE unguarded=FALSE
+Del            pc="inst" disk="none" bef="X" deleted=TRUE unguarded=FALSE
+Inst           pc="done" disk="R" bef="X" deleted=TRUE unguarded=TRUE
