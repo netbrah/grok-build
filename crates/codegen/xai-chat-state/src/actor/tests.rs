@@ -18088,11 +18088,60 @@ async fn kp_race_carried_result_follows_the_delivered_sibling_before_the_summary
     );
 }
 
-/// Tracked separately, not fixed here: an item that is not a tool result and lands in the window
-/// (an assistant note, a user message) is still dropped by the replace, because the carry only
-/// looks at tool results. Ignored because it is red by design until that is decided.
+/// Two Assistant groups in the image, each getting one late result. Each result goes right after
+/// its own call's group, not after the first Assistant item with calls.
 #[tokio::test]
-#[ignore = "pre-existing drop of non-result items in the retention-to-replace window; tracked separately"]
+async fn kp_race_late_results_of_two_assistant_groups_each_follow_their_own_group() {
+    let first = ConversationItem::assistant_tool_calls(vec![kp_race_call("a1")]);
+    let second = ConversationItem::assistant_tool_calls(vec![kp_race_call("b1")]);
+    let h = TestHarness::new();
+    h.handle.push_assistant_response(first.clone());
+    h.handle.push_assistant_response(second.clone());
+    let snapshot_len = h.handle.get_conversation_len().await;
+    let image = vec![first, second, ConversationItem::user("kp-race summary")];
+    h.handle.push_tool_result(ConversationItem::tool_result("b1", "late b1"));
+    h.handle.push_tool_result(ConversationItem::tool_result("a1", "late a1"));
+    assert!(h.handle.replace_conversation_for_compaction_acked(image, snapshot_len).await);
+    assert_eq!(
+        kp_race_shape(&h.handle.get_conversation().await),
+        vec!["asst", "res:a1", "asst", "res:b1", "user"],
+        "each late result must sit right after its own call's group"
+    );
+}
+
+/// The settling path (a compound authority) with the retained group in place and the summary
+/// after it: the carried result goes right after its call's group, before the summary, and the
+/// checkpoint still matches memory. The other placement tests run on the plain path.
+#[tokio::test]
+async fn kp_race_carried_result_goes_after_its_group_before_the_summary_on_the_compound_path() {
+    let (base, items) = kp_disc_live_parallel();
+    let disk = KpbDisk::with(&base);
+    let mut actor = kpb_session(&items, &disk).await;
+    assert!(actor.rewrites_settle(), "setup: the settling path");
+    let (retained, snapshot_len) = kp_race_retention_read(&mut actor).await;
+    assert!(!retained.is_empty(), "setup: the group is live pending");
+    let mut image = retained;
+    image.push(ConversationItem::user("kp-race summary"));
+    actor.push_tool_result(ConversationItem::tool_result("c1", "kp-race late c1"));
+    assert!(kp_race_replace(&mut actor, image, snapshot_len).await, "the compaction did not install");
+    let shape = kp_race_shape(&actor.state.conversation);
+    let result_at = shape.iter().position(|kind| kind == "res:c1").expect("the late result was dropped by the replace");
+    assert_eq!(shape.last().map(String::as_str), Some("user"), "the summary stays last: {shape:?}");
+    assert!(result_at + 1 < shape.len(), "the result landed after the summary: {shape:?}");
+    assert!(
+        matches!(&actor.state.conversation[result_at - 1], ConversationItem::Assistant(a) if a.tool_calls.iter().any(|c| c.id.as_ref() == "c1")),
+        "the result is not right after the call that holds c1: {shape:?}"
+    );
+    assert_eq!(
+        actor.state.native.checkpoint.as_ref().unwrap().matches_history(&actor.state.conversation),
+        Ok(()),
+        "the checkpoint no longer describes memory"
+    );
+}
+
+/// An item that is not a tool result lands in the window (an assistant note). It is chronologically
+/// after everything the image holds, so it is carried at the end of the image, in order.
+#[tokio::test]
 async fn kp_race_non_result_item_between_retention_read_and_replace_survives() {
     let assistant = ConversationItem::assistant_tool_calls(vec![kp_race_call("c1")]);
     let h = TestHarness::new();
@@ -18103,7 +18152,105 @@ async fn kp_race_non_result_item_between_retention_read_and_replace_survives() {
     assert!(h.handle.replace_conversation_for_compaction_acked(image, snapshot_len).await);
     assert_eq!(
         kp_race_shape(&h.handle.get_conversation().await),
-        vec!["asst", "asst", "user"],
-        "the user message that landed after the retention read was dropped by the replace"
+        vec!["asst", "user", "asst"],
+        "the assistant note that landed after the retention read was dropped by the replace"
+    );
+}
+
+/// A new assistant tool call and its result land in the window, and the result of the call the
+/// image holds lands after them. All of it survives: the new call and its result are carried in
+/// order at the end of the image, and the older call's result keeps its place after its group.
+#[tokio::test]
+async fn kp_race_new_tool_call_and_its_result_in_the_window_survive() {
+    let assistant = ConversationItem::assistant_tool_calls(vec![kp_race_call("c1")]);
+    let h = TestHarness::new();
+    h.handle.push_assistant_response(assistant.clone());
+    let snapshot_len = h.handle.get_conversation_len().await;
+    let image = vec![assistant, ConversationItem::user("kp-race summary")];
+    h.handle.push_assistant_response(ConversationItem::assistant_tool_calls(vec![kp_race_call("c2")]));
+    h.handle.push_tool_result(ConversationItem::tool_result("c2", "window c2"));
+    h.handle.push_tool_result(ConversationItem::tool_result("c1", "window c1"));
+    assert!(h.handle.replace_conversation_for_compaction_acked(image, snapshot_len).await);
+    assert_eq!(
+        kp_race_shape(&h.handle.get_conversation().await),
+        vec!["asst", "res:c1", "user", "asst", "res:c2"],
+        "the new call and its result, or the older call's result, was dropped by the replace"
+    );
+}
+
+/// The turn goes on after the replace: the later result of a call that landed in the window must
+/// find its call, not become an orphan.
+#[tokio::test]
+async fn kp_race_later_result_for_a_call_carried_from_the_window_is_not_an_orphan() {
+    let assistant = ConversationItem::assistant_tool_calls(vec![kp_race_call("c1")]);
+    let h = TestHarness::new();
+    h.handle.push_assistant_response(assistant.clone());
+    let snapshot_len = h.handle.get_conversation_len().await;
+    let image = vec![assistant, ConversationItem::user("kp-race summary")];
+    h.handle.push_assistant_response(ConversationItem::assistant_tool_calls(vec![kp_race_call("c2"), kp_race_call("c3")]));
+    h.handle.push_tool_result(ConversationItem::tool_result("c2", "window c2"));
+    assert!(h.handle.replace_conversation_for_compaction_acked(image, snapshot_len).await);
+    h.handle.push_tool_result(ConversationItem::tool_result("c3", "after the replace c3"));
+    let conversation = h.handle.get_conversation().await;
+    assert_eq!(
+        kp_race_shape(&conversation),
+        vec!["asst", "user", "asst", "res:c2", "res:c3"],
+        "the call of the later result was dropped by the replace"
+    );
+    let mut seen_calls = std::collections::HashSet::new();
+    for item in &conversation {
+        match item {
+            ConversationItem::Assistant(assistant) => {
+                seen_calls.extend(assistant.tool_calls.iter().map(|call| call.id.to_string()));
+            }
+            ConversationItem::ToolResult(result) => assert!(
+                seen_calls.contains(result.tool_call_id.as_str()),
+                "orphan result for {}",
+                result.tool_call_id
+            ),
+            _ => {}
+        }
+    }
+}
+
+/// A result for a call the compaction summarised stays out even when other items of the window
+/// are carried.
+#[tokio::test]
+async fn kp_race_result_for_a_summarised_call_stays_out_when_the_window_is_carried() {
+    let h = TestHarness::new();
+    h.handle.push_assistant_response(ConversationItem::assistant_tool_calls(vec![kp_race_call("c1")]));
+    let snapshot_len = h.handle.get_conversation_len().await;
+    let image = vec![ConversationItem::user("kp-race summary")];
+    h.handle.push_assistant_response(ConversationItem::assistant_tool_calls(vec![kp_race_call("c2")]));
+    h.handle.push_tool_result(ConversationItem::tool_result("c1", "summarised call"));
+    h.handle.push_tool_result(ConversationItem::tool_result("c2", "window c2"));
+    assert!(h.handle.replace_conversation_for_compaction_acked(image, snapshot_len).await);
+    assert_eq!(
+        kp_race_shape(&h.handle.get_conversation().await),
+        vec!["user", "asst", "res:c2"],
+        "only the result of the summarised call may stay out"
+    );
+}
+
+/// The settling path: a new assistant call and its result land in the window of a compaction
+/// that keeps a live pending group. The compound installs and the call and result survive.
+#[tokio::test]
+async fn kp_race_new_tool_call_in_the_window_survives_the_compound_replace() {
+    let (base, items) = kp_disc_live_parallel();
+    let disk = KpbDisk::with(&base);
+    let mut actor = kpb_session(&items, &disk).await;
+    assert!(actor.rewrites_settle(), "setup: the settling path");
+    let (retained, snapshot_len) = kp_race_retention_read(&mut actor).await;
+    let mut image = vec![ConversationItem::user("kp-race summary")];
+    image.extend(retained);
+    actor.push_message(ConversationItem::assistant_tool_calls(vec![kp_race_call("c9")]));
+    actor.push_tool_result(ConversationItem::tool_result("c9", "window c9"));
+    assert!(kp_race_replace(&mut actor, image, snapshot_len).await, "the compaction did not install");
+    let ids = kp_race_result_ids(&actor.state.conversation);
+    assert_eq!(ids, vec!["c9".to_string()], "the window's call or result was dropped by the replace");
+    assert_eq!(
+        actor.state.native.checkpoint.as_ref().unwrap().matches_history(&actor.state.conversation),
+        Ok(()),
+        "the checkpoint no longer describes memory"
     );
 }
