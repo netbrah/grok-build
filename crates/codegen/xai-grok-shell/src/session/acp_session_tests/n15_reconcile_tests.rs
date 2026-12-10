@@ -2472,6 +2472,7 @@ async fn kp_disc_parallel_pending_fixture(delivered: usize) -> NativeProjectionD
         ],
         view_digests: vec![digest(&discovery_item), digest(&assistant_item)],
     };
+    let lease_end = lease.clone();
     h.append_native_evidence(
         "kp-disc-parallel-req".into(),
         lease,
@@ -2479,6 +2480,8 @@ async fn kp_disc_parallel_pending_fixture(delivered: usize) -> NativeProjectionD
     )
     .await
     .unwrap();
+    // The sampler ends the lease when the response is done; a later capture reserves what is left.
+    lease_end.finish();
     h.push_model_output(discovery_item);
     h.push_model_output(assistant_item);
     for id in KP_DISC_PAR_CALLS.iter().take(delivered) {
@@ -3000,5 +3003,210 @@ fn kp_compact_control_assistant_outside_the_capture_refuses_a_selected_send_with
             n15_error_field(&turn.outcome, "message"),
             "native compound projection refused: Incomplete"
         );
+    });
+}
+
+/// A second natively captured response (a Discovery `server_tool_use` plus one client call) through
+/// the chat-state handle, the way a turn captures one, so the window of a compaction can hold a live
+/// pending group of its own.
+async fn kp_win_capture_pending_group(
+    handle: &xai_chat_state::ChatStateHandle,
+    request: &str,
+    discovery_id: &str,
+    call_id: &str,
+) {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let discovery_raw = json!({
+        "type": "server_tool_use",
+        "id": discovery_id,
+        "name": "tool_search_tool_regex",
+        "input": {"query": "window"}
+    });
+    let discovery_item = ConversationItem::Discovery {
+        item: xai_grok_sampling_types::tool_search::ToolSearchItem::from_wire(discovery_raw.clone()).unwrap(),
+    };
+    let assistant_item = ConversationItem::assistant_tool_calls(vec![xai_grok_sampling_types::ToolCall {
+        namespace: None,
+        id: call_id.into(),
+        name: "alpha__lookup".into(),
+        arguments: "{}".into(),
+    }]);
+    let digest = |item: &ConversationItem| {
+        xai_chat_state::persistence::native::history_boundary(std::slice::from_ref(item)).unwrap().digest
+    };
+    let raws = vec![discovery_raw, json!({"type": "tool_use", "id": call_id, "name": "alpha__lookup", "input": {}})];
+    let lineage = handle.read_native_history().await.unwrap().checkpoint.unwrap().record.lineage.id.clone();
+    let lease = handle.begin_native_capture(lineage, request.into(), 2).await.unwrap();
+    let attempt = NativeAttemptEvidence {
+        attempt: 1,
+        admitted: true,
+        response_started: true,
+        provider_response_id: Some(json!(format!("msg_{request}"))),
+        source_stop_reason: Some("tool_use".into()),
+        stream_complete: true,
+        status: NativeResponseStatus::Accepted,
+        blocks: raws
+            .iter()
+            .enumerate()
+            .map(|(index, raw)| NativeCapturedBlock {
+                wire_index: index as u32,
+                arrival_ordinal: index as u64,
+                raw: raw.to_string(),
+                partial_json: None,
+                state: NativeBlockState::ClosedFaithful,
+            })
+            .collect(),
+        usage: std::collections::BTreeMap::from([("input_tokens".into(), json!(10))]),
+        messages_metadata: NativeMessagesCapture::CompatibilityUnrecorded,
+        latency_ms: Some(1),
+        http_dispatches: 1,
+        observed_bytes: 240,
+        failed_block: None,
+        view_roles: vec![Some((0, "Discovery".into())), Some((1, "Client".into()))],
+        view_digests: vec![digest(&discovery_item), digest(&assistant_item)],
+    };
+    let lease_end = lease.clone();
+    handle
+        .append_native_evidence(request.into(), lease, NativeEvidenceEvent::Attempt(Arc::new(attempt)))
+        .await
+        .unwrap();
+    lease_end.finish();
+    handle.push_model_output(discovery_item);
+    handle.push_model_output(assistant_item);
+}
+
+fn kp_win_occurrences(items: &[ConversationItem], needle: &str) -> usize {
+    items.iter().filter(|item| serde_json::to_string(item).unwrap().contains(needle)).count()
+}
+
+/// kp-compact-summary review: a prompt and an agent message land during the summary call. The image
+/// rebuilds the last user query and the agent-message anchor from the conversation, and the replace
+/// also carries the window raw, so reading the state context from a second read puts both in twice.
+/// One source: the state context comes from the read the summary comes from.
+#[test]
+fn kp_compact_summary_prompt_and_agent_message_during_the_summary_appear_once() {
+    n15_local(async {
+        let fixture = kp_disc_parallel_pending_fixture(2).await;
+        let handle = fixture.session.actor.chat_state_handle.clone();
+        super::compaction::AFTER_HISTORY_READ.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                Box::pin(async move {
+                    handle.push_user_message(ConversationItem::agent_message("kp-dup subagent finished"));
+                    handle.push_user_message(ConversationItem::user("<user_query>\nkp-dup new prompt\n</user_query>"));
+                })
+            }));
+        });
+        let mem = kp_disc_compact(&fixture).await;
+        assert_eq!(
+            (kp_win_occurrences(&mem, "kp-dup new prompt"), kp_win_occurrences(&mem, "kp-dup subagent finished")),
+            (1, 1),
+            "the prompt or the agent message is in the image twice: {}",
+            kp_disc_kinds(&mem)
+        );
+    });
+}
+
+/// kp-compact-summary review: a new prompt lands during the summary call and repairs the dangling
+/// call inside the summarised prefix (a synthetic result is inserted at memory[..history_len]), so
+/// the window would start one item early. The compaction must be refused, and memory stays as the
+/// repair left it.
+#[test]
+fn kp_compact_summary_prefix_repaired_during_the_summary_refuses_the_compaction() {
+    n15_local(async {
+        let fixture = kp_disc_parallel_pending_fixture(1).await;
+        let handle = fixture.session.actor.chat_state_handle.clone();
+        // The unanswered call (par_b) is not the last item: the repair inserts its result inside
+        // the prefix, not at its end.
+        handle.push_assistant_response(ConversationItem::assistant("kp-pref note after the open call"));
+        let after_hook = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = after_hook.clone();
+        super::compaction::AFTER_HISTORY_READ.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                Box::pin(async move {
+                    handle.push_user_message(ConversationItem::user("<user_query>\nkp-pref steer\n</user_query>"));
+                    *record.lock().unwrap() = handle.get_conversation().await;
+                })
+            }));
+        });
+        fixture.server.enqueue_response("/v1/messages", kp_bud_summary());
+        let compacted = fixture
+            .session
+            .actor
+            .run_compact_only(
+                super::compaction::AutoCompactTriggerInfo {
+                    tokens_used: 10_000,
+                    context_window: 1,
+                    percentage: 100,
+                    reason_override: None,
+                },
+                false,
+            )
+            .await;
+        let error = format!("{:?}", compacted.as_ref().err());
+        let mem = n15_memory(&fixture).await;
+        assert!(
+            compacted.is_err() && error.contains("compaction_not_committed"),
+            "the compaction installed over a prefix the repair changed: {}",
+            kp_disc_kinds(&mem)
+        );
+        assert_eq!(
+            n15_jsonl(&mem),
+            n15_jsonl(&after_hook.lock().unwrap()),
+            "memory changed after the refused compaction: {}",
+            kp_disc_kinds(&mem)
+        );
+    });
+}
+
+/// kp-compact-summary review: a natively captured response lands during the summary call. Its
+/// Discovery item and call are a live pending group past `history_len`, so the retention read must
+/// leave them to the window: the group appears once, the checkpoint matches memory, and a later
+/// result for its call pairs on an Inactive send. A retention read that ignores `before` retains
+/// the group and the replace carries it again.
+#[test]
+fn kp_compact_summary_native_response_captured_during_the_summary_appears_once() {
+    n15_local(async {
+        let fixture = kp_disc_parallel_pending_fixture(2).await;
+        let handle = fixture.session.actor.chat_state_handle.clone();
+        super::compaction::AFTER_HISTORY_READ.with(|slot| {
+            let handle = handle.clone();
+            *slot.borrow_mut() = Some(Box::new(move || {
+                Box::pin(async move {
+                    kp_win_capture_pending_group(&handle, "kp-win-capture-req", "srvtoolu_kp_win", "toolu_kp_win_cap").await;
+                })
+            }));
+        });
+        let mem = kp_disc_compact(&fixture).await;
+        assert_eq!(
+            kp_win_occurrences(&mem, "srvtoolu_kp_win"),
+            1,
+            "the captured Discovery item is missing or in the image twice: {}",
+            kp_disc_kinds(&mem)
+        );
+        assert_eq!(
+            kp_win_occurrences(&mem, "toolu_kp_win_cap"),
+            1,
+            "the captured call is missing or in the image twice: {}",
+            kp_disc_kinds(&mem)
+        );
+        let checkpoint = handle.read_native_history().await.unwrap().checkpoint.unwrap();
+        assert_eq!(checkpoint.matches_history(&mem), Ok(()), "the checkpoint no longer describes memory");
+        handle.push_tool_result(ConversationItem::tool_result("toolu_kp_win_cap", "kp-win captured result"));
+        fixture.fifo_flush().await;
+        let turn = kp_bud_run(&fixture, 1_000_000, false).await;
+        assert!(
+            !turn.samples().is_empty(),
+            "the next turn did not sample: {:?}",
+            n15_error_field(&turn.outcome, "message")
+        );
+        for body in turn.samples() {
+            let (calls, results) = kp_disc_wire_pairs(body);
+            let mut sorted_calls = calls.clone();
+            let mut sorted_results = results.clone();
+            sorted_calls.sort();
+            sorted_results.sort();
+            assert_eq!(sorted_results, sorted_calls, "a call is unanswered or a result is an orphan on the wire");
+            assert!(calls.contains(&"toolu_kp_win_cap".to_string()), "the wire lost the captured call");
+        }
     });
 }
