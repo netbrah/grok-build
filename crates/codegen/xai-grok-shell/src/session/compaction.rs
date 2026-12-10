@@ -212,6 +212,15 @@ thread_local! {
         Option<Box<dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>>>,
     > = const { std::cell::RefCell::new(None) };
 }
+// Test hook: runs once, on the compaction task, right after the history read that the summary
+// is built from and before the summary call, so a test can land a chat-state command inside the
+// summary window deterministically (kp-compact-summary).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_HISTORY_READ: std::cell::RefCell<
+        Option<Box<dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>>>,
+    > = const { std::cell::RefCell::new(None) };
+}
 #[cfg(test)]
 #[path = "compaction_codex_remote_v2_tests.rs"]
 mod codex_remote_compaction_v2_tests;
@@ -1899,6 +1908,10 @@ impl SessionActor {
             self.chat_state_handle.get_system_message(),
             self.chat_state_handle.get_conversation(),
         );
+        #[cfg(test)]
+        if let Some(hook) = AFTER_HISTORY_READ.with(|slot| slot.borrow_mut().take()) {
+            hook().await;
+        }
         // The Codex v2 branch below operates on the raw provider conversation
         // (leading system prefix included); `simplified_messages` is the separate
         // summarization copy built just after.
