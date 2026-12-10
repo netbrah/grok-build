@@ -4631,6 +4631,14 @@ async fn kp_compact_summary_remote_v2_window_carries_calls_results_and_user_mess
         let call_at = after.iter().position(|item| matches!(item, ConversationItem::Assistant(a) if a.tool_calls.iter().any(|c| c.id.as_ref() == "toolu_kp_v2_win")));
         let result_at = after.iter().position(|item| matches!(item, ConversationItem::ToolResult(r) if r.tool_call_id.as_str() == "toolu_kp_v2_win"));
         assert!(call_at.is_some() && result_at.is_some() && call_at < result_at, "the call and result are out of order: {call_at:?} {result_at:?}");
+        for needle in ["kp-v2 window result", "toolu_kp_v2_win\",\"name", "kp-v2 steer during the compaction"] {
+            assert_eq!(text.matches(needle).count(), 1, "{needle} appears more than once: the window was carried twice");
+        }
+        let earlier = after
+            .iter()
+            .filter(|item| matches!(item, ConversationItem::User(_)) && serde_json::to_string(item).unwrap().contains("Earlier work. "))
+            .count();
+        assert!(earlier <= 1, "the user history before the snapshot was carried again: {earlier} items");
     }).await;
 }
 
