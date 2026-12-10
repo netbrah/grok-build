@@ -2117,3 +2117,282 @@ fn pause_reminder_appears_once_per_pause_episode_and_not_after_stopping_response
         });
     });
 }
+
+/// Second pause episode: five search-only responses pause search (one reminder),
+/// a response with an ordinary tool call ends the episode, and five more
+/// search-only responses pause search again. The second episode must get its own
+/// reminder, so the conversation holds two.
+#[test]
+fn second_pause_episode_after_ordinary_tool_progress_gets_its_own_reminder() {
+    const PAUSE_REMINDER: &str = "Tool search is paused after 4 searches without using a tool; use the tools already loaded or answer.";
+
+    on_session_stack(|| {
+        run_paused(|| async {
+            let server =
+                MockInferenceServer::start_with_models(vec![MockModelEntry::new("test")])
+                    .await
+                    .expect("mock inference server");
+            for index in 0..5 {
+                server.enqueue_response(
+                    "/v1/responses",
+                    discovery_only_response(&[lone_client_call_item(&format!(
+                        "call_E1_{index}"
+                    ))]),
+                );
+            }
+            server.enqueue_response(
+                "/v1/responses",
+                discovery_only_response(&[ordinary_call_item("ordinary_EP")]),
+            );
+            for index in 0..5 {
+                server.enqueue_response(
+                    "/v1/responses",
+                    discovery_only_response(&[lone_client_call_item(&format!(
+                        "call_E2_{index}"
+                    ))]),
+                );
+            }
+            server.enqueue_response(
+                "/v1/responses",
+                discovery_only_response(&[serde_json::json!({
+                    "type": "message",
+                    "id": "msg_EP",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "Done.", "annotations": []}]
+                })]),
+            );
+
+            let fixture = native_answer_actor(&server).await;
+            seed_codex_family(&fixture.actor).await;
+            seed_searchable_mcp(&fixture.actor);
+            install_ordinary_tool(&fixture.actor).await;
+
+            let outcome = run_discovery_turn(&server, &fixture.actor, "req-second-episode").await;
+            pump_local_tasks().await;
+            assert!(
+                matches!(
+                    outcome,
+                    Ok(TurnOutcome::Completed {
+                        stop: CompletedStop::EndTurn,
+                        ..
+                    })
+                ),
+                "second-episode turn must complete: {:?}",
+                outcome.as_ref().err()
+            );
+
+            let conversation = fixture.actor.chat_state_handle.get_conversation().await;
+            let reminder_count = conversation
+                .iter()
+                .filter(|item| {
+                    matches!(item, ConversationItem::User(_))
+                        && item.text_content().contains(PAUSE_REMINDER)
+                })
+                .count();
+            assert_eq!(
+                reminder_count, 2,
+                "each pause episode must get its own reminder, got {reminder_count}"
+            );
+        });
+    });
+}
+
+/// m8: search-only loop past exhaustion, with the model's final response a
+/// plain text answer. The stopping search response (followups > MAX) must not
+/// push another pause reminder, so the conversation holds exactly one.
+#[test]
+fn search_only_loop_ending_on_text_answer_keeps_a_single_pause_reminder() {
+    const PAUSE_REMINDER: &str = "Tool search is paused after 4 searches without using a tool; use the tools already loaded or answer.";
+
+    on_session_stack(|| {
+        run_paused(|| async {
+            let server =
+                MockInferenceServer::start_with_models(vec![MockModelEntry::new("test")])
+                    .await
+                    .expect("mock inference server");
+            for index in 0..6 {
+                server.enqueue_response(
+                    "/v1/responses",
+                    discovery_only_response(&[lone_client_call_item(&format!(
+                        "call_M8_{index}"
+                    ))]),
+                );
+            }
+            server.enqueue_response(
+                "/v1/responses",
+                discovery_only_response(&[serde_json::json!({
+                    "type": "message",
+                    "id": "msg_M8",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "Done.", "annotations": []}]
+                })]),
+            );
+
+            let fixture = native_answer_actor(&server).await;
+            seed_codex_family(&fixture.actor).await;
+            seed_searchable_mcp(&fixture.actor);
+
+            let outcome = run_discovery_turn(&server, &fixture.actor, "req-m8-text-end").await;
+            pump_local_tasks().await;
+            assert!(
+                matches!(
+                    outcome,
+                    Ok(TurnOutcome::Completed {
+                        stop: CompletedStop::EndTurn,
+                        ..
+                    })
+                ),
+                "m8 turn must complete: {:?}",
+                outcome.as_ref().err()
+            );
+            assert_eq!(server.request_count_for("/v1/responses"), 6);
+
+            let conversation = fixture.actor.chat_state_handle.get_conversation().await;
+            let reminder_count = conversation
+                .iter()
+                .filter(|item| {
+                    matches!(item, ConversationItem::User(_))
+                        && item.text_content().contains(PAUSE_REMINDER)
+                })
+                .count();
+            assert_eq!(
+                reminder_count, 1,
+                "the stopping search response must not add a second pause reminder, got {reminder_count}"
+            );
+        });
+    });
+}
+
+/// m5b: a late interjection admitted during turn-end bookkeeping, after the
+/// pre-bookkeeping interjection drain, continues the turn. The stop notice must
+/// not be emitted before that continuation, so it is emitted 0 times when the
+/// continuation ends with a plain text answer.
+#[test]
+fn stop_notice_waits_for_late_interjection_admitted_during_bookkeeping() {
+    const STOP_NOTICE: &str =
+        "The turn stopped because the model kept searching for tools without using one.";
+
+    on_session_stack(|| {
+        run_paused(|| async {
+            use xai_grok_test_support::{InferenceEndpoint, InferenceRequestMatcher};
+
+            let server =
+                MockInferenceServer::start_with_models(vec![MockModelEntry::new("test")])
+                    .await
+                    .expect("mock inference server");
+            for index in 0..5 {
+                server.enqueue_response(
+                    "/v1/responses",
+                    discovery_only_response(&[lone_client_call_item(&format!(
+                        "call_LB_{index}"
+                    ))]),
+                );
+            }
+            let mut blocked = server.expect_response_blocked(
+                "lb-exhaust",
+                InferenceRequestMatcher::foreground_containing(
+                    InferenceEndpoint::Responses,
+                    "call_LB_4",
+                ),
+                discovery_only_response(&[lone_client_call_item("call_LB_5")]),
+            );
+            server.enqueue_response(
+                "/v1/responses",
+                discovery_only_response(&[serde_json::json!({
+                    "type": "message",
+                    "id": "msg_LB",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "Final answer.", "annotations": []}]
+                })]),
+            );
+
+            let mut fixture = native_answer_actor(&server).await;
+            seed_codex_family(&fixture.actor).await;
+            seed_searchable_mcp(&fixture.actor);
+
+            let actor_for_turn = fixture.actor.clone();
+            let turn_handle = tokio::task::spawn_local(async move {
+                tokio::time::timeout(
+                    Duration::from_secs(300),
+                    actor_for_turn.process_conversation_turn_with_recovery(
+                        "req-lb-late-interjection",
+                        None,
+                        None,
+                        None,
+                        &mut length_salvage::LengthSalvage::new(None),
+                        &mut Default::default(),
+                    ),
+                )
+                .await
+                .expect("late-interjection turn must finish within timeout")
+            });
+
+            blocked.wait_blocked().await;
+            // Hold the tool-bridge resources lock: turn-end bookkeeping awaits it
+            // (emit_turn_end_plan_cleanup), after the pre-bookkeeping interjection drain.
+            let resources = fixture
+                .actor
+                .tool_bridge_handle()
+                .shared_resources()
+                .await;
+            let resources_guard = resources.lock().await;
+            blocked.release();
+
+            // Wait until the released sixth response has been delivered, then give
+            // the turn time to reach the bookkeeping await on the resources lock.
+            while server.request_count_for("/v1/responses") < 6 {
+                tokio::task::yield_now().await;
+            }
+            for _ in 0..2000 {
+                tokio::task::yield_now().await;
+            }
+            fixture.actor.pending_interjections.push(PendingInterjection {
+                text: "Late note admitted during bookkeeping.".to_string(),
+                attachments: vec![],
+            });
+            drop(resources_guard);
+
+            let outcome = turn_handle.await.expect("late-interjection turn task panicked");
+            pump_local_tasks().await;
+            assert!(
+                matches!(
+                    outcome,
+                    Ok(TurnOutcome::Completed {
+                        stop: CompletedStop::EndTurn,
+                        ..
+                    })
+                ),
+                "late-interjection turn must end cleanly: {:?}",
+                outcome.as_ref().err()
+            );
+            assert_eq!(server.request_count_for("/v1/responses"), 7);
+            let inputs = request_inputs(&server);
+            assert!(
+                inputs[6]
+                    .iter()
+                    .any(|item| item.to_string().contains("Late note admitted during bookkeeping.")),
+                "seventh request must carry the late interjection"
+            );
+
+            let mut chunks = Vec::new();
+            while let Ok(event) = fixture.event_rx.try_recv() {
+                if let SessionEvent::Notification(SessionNotification::Acp(notification)) = event
+                    && let acp::SessionUpdate::AgentMessageChunk(chunk) = notification.update
+                {
+                    chunks.push(serde_json::to_value(chunk).unwrap());
+                }
+            }
+            let notice_count = chunks
+                .iter()
+                .filter(|chunk| chunk.to_string().contains(STOP_NOTICE))
+                .count();
+            assert_eq!(
+                notice_count, 0,
+                "stop notice must not be emitted when a late interjection continues the turn, got {notice_count}"
+            );
+        });
+    });
+}
