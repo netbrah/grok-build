@@ -1397,7 +1397,7 @@ pub struct Config {
     pub disable_web_search: bool,
     /// Whether the runtime turn-end TodoGate is force-enabled via the `--todo-gate` CLI flag. Session-scoped, not persisted.
     /// When true, flips the runtime policy's `enabled` bit on regardless of remote settings or the built-in default (which is `false`).
-    /// The gate runs only while a `/goal` is active (goal reminders inject `<task_completion_discipline>`). Global built-in templates do not activate it.
+    /// The gate does not currently run: it also requires `AgentDefinition::carries_task_completion_discipline`, which returns `false` for every agent, and it is also off while a `/goal` is active.
     #[serde(skip)]
     pub todo_gate: bool,
     /// Path for the Layer-3 LazinessDetector debug log (`--laziness-debug-log`). When `Some`, the classifier fires after every turn, bypassing the idle wait, the per-model enable gate, and the nudge cap.
