@@ -79,16 +79,21 @@ jobs:
             ~/.cargo/bin/kani
             ~/.kani
             ~/.rustup/toolchains/nightly-2026-08-21-*
-          key: kani-${{ env.KANI_VERSION }}-${{ runner.os }}-${{ runner.arch }}-v1
+          key: kani-${{ env.KANI_VERSION }}-${{ runner.os }}-${{ runner.arch }}-v2
 
-      # Integrity check on the restored kani (harness-lead review 6281176918,
-      # nit 2): the version must be KANI_VERSION and `cargo kani setup` must have
-      # left its bundle (cbmc, kani-driver) and the kani toolchain. A restored
-      # cache that fails the check is reinstalled.
+      # Version, presence and hash check on the restored kani (after #66).
+      # Version: `cargo kani --version` must report KANI_VERSION. Presence: the
+      # setup bundle (cbmc, kani-driver, kani-compiler) and the kani toolchain.
+      # Hash: sha256 of the three bundle binaries and of ~/.cargo/bin/cargo-kani
+      # and ~/.cargo/bin/kani must equal the list written right after the fresh
+      # install (~/.kani/formal-gate-kani.sha256, saved with the cache). The
+      # list lives in the same cache, so this catches corruption and partial
+      # restores, not a rewritten cache. A restored cache that fails is reinstalled.
       - name: Check kani
         id: kani-check
         run: |
           set -o pipefail
+          KANI_HASHES="$HOME/.kani/formal-gate-kani.sha256"
           ok=true
           ver=$(cargo kani --version 2>&1) || ok=false
           echo "$ver"
@@ -101,6 +106,13 @@ jobs:
           if [ -z "$tc" ] || ! rustup toolchain list | grep -q "^$tc"; then
             echo "kani toolchain '${tc:-unknown}' not installed"; ok=false
           fi
+          if [ ! -s "$KANI_HASHES" ]; then
+            echo "missing hash list $KANI_HASHES"; ok=false
+          elif sha256sum -c --quiet "$KANI_HASHES"; then
+            echo "hash check: $(wc -l < "$KANI_HASHES") files match"
+          else
+            echo "hash check failed"; ok=false
+          fi
           echo "kani check ok=$ok"
           echo "ok=$ok" >> "$GITHUB_OUTPUT"
 
@@ -111,13 +123,23 @@ jobs:
           cargo install --locked --force "kani-verifier@$KANI_VERSION"
           cargo kani setup
 
-      - name: Re-check kani after install
+      # After a fresh install: version and presence, then record the hashes
+      # that later restores are checked against.
+      - name: Record kani hashes after install
         if: steps.kani-cache.outputs.cache-hit != 'true' || steps.kani-check.outputs.ok != 'true'
         run: |
+          KANI_HASHES="$HOME/.kani/formal-gate-kani.sha256"
           # No pipe into grep -q: it exits early and cargo dies of SIGPIPE (141).
           ver=$(cargo kani --version 2>&1) || { echo "$ver"; exit 1; }
           echo "$ver"
           grep -qx "Kani Rust Verifier $KANI_VERSION (cargo plugin)" <<< "$ver"
+          bundle="$HOME/.kani/kani-$KANI_VERSION"
+          for b in cbmc kani-driver kani-compiler; do
+            [ -x "$bundle/bin/$b" ] || { echo "missing $bundle/bin/$b"; exit 1; }
+          done
+          sha256sum "$bundle/bin/cbmc" "$bundle/bin/kani-driver" "$bundle/bin/kani-compiler" \
+            "$HOME/.cargo/bin/cargo-kani" "$HOME/.cargo/bin/kani" > "$KANI_HASHES"
+          cat "$KANI_HASHES"
 
       - name: Save kani
         if: steps.kani-cache.outputs.cache-hit != 'true'
@@ -128,7 +150,7 @@ jobs:
             ~/.cargo/bin/kani
             ~/.kani
             ~/.rustup/toolchains/nightly-2026-08-21-*
-          key: kani-${{ env.KANI_VERSION }}-${{ runner.os }}-${{ runner.arch }}-v1
+          key: kani-${{ env.KANI_VERSION }}-${{ runner.os }}-${{ runner.arch }}-v2
 
       - name: Repo toolchain
         run: rustup toolchain install # from rust-toolchain.toml; cargo kani runs in the repo
