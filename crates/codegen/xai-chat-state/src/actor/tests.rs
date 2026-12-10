@@ -18240,6 +18240,95 @@ async fn kp_race_window_response_captured_natively_survives_the_compound_replace
     assert_eq!(kp_race_result_ids(&actor.state.conversation), vec!["c9".to_string()]);
 }
 
+/// kp-compact-summary review: an integrity repair inside the summarised prefix. A new prompt that
+/// lands during the summary call repairs the dangling call c2 by inserting a synthetic result
+/// inside memory[..history_len], so memory[history_len..] starts one item early and an item the
+/// summary already covers would be carried again. The replace must refuse: the prefix the image
+/// was built from is not the prefix memory has.
+#[tokio::test]
+async fn kp_race_prefix_repaired_during_the_summary_refuses_the_replace() {
+    let a1 = ConversationItem::assistant_tool_calls(vec![kp_race_call("c1"), kp_race_call("c2")]);
+    let h = TestHarness::new();
+    h.handle.push_user_message(ConversationItem::user(
+        "<user_query>\nfirst task\n</user_query>",
+    ));
+    h.handle.push_assistant_response(a1);
+    h.handle
+        .push_tool_result(ConversationItem::tool_result("c1", "r1"));
+    h.handle
+        .push_assistant_response(ConversationItem::assistant("kp-pref note before the read"));
+    let snapshot_len = h.handle.get_conversation_len().await;
+    h.handle.push_user_message(ConversationItem::user(
+        "<user_query>\nkp-pref steer\n</user_query>",
+    ));
+    let before = h.handle.get_conversation().await;
+    assert!(
+        before.len() > snapshot_len + 1,
+        "setup: the repair inserted a result inside the prefix: {:?}",
+        kp_race_shape(&before)
+    );
+    let image = vec![ConversationItem::user("summary")];
+    let installed = h
+        .handle
+        .replace_conversation_for_compaction_acked(image, snapshot_len)
+        .await;
+    let after = h.handle.get_conversation().await;
+    assert!(
+        !installed,
+        "the replace installed over a prefix that changed under it: {:?}",
+        kp_race_shape(&after)
+    );
+    assert_eq!(
+        kp_race_shape(&after),
+        kp_race_shape(&before),
+        "a refused replace must leave memory alone"
+    );
+}
+
+/// The other direction: the integrity repair removes a duplicate tool result from the prefix, so
+/// memory[history_len..] starts one item late and a window item (the new prompt) would be
+/// dropped without a word. The replace must refuse instead.
+#[tokio::test]
+async fn kp_race_prefix_deduplicated_during_the_summary_refuses_the_replace() {
+    let h = TestHarness::new();
+    h.handle.replace_conversation(vec![
+        ConversationItem::user("<user_query>\nfirst task\n</user_query>"),
+        ConversationItem::assistant_tool_calls(vec![kp_race_call("c1")]),
+        ConversationItem::tool_result("c1", "r1"),
+        ConversationItem::tool_result("c1", "r1 duplicate"),
+        ConversationItem::assistant("kp-pref note before the read"),
+    ]);
+    let snapshot_len = h.handle.get_conversation_len().await;
+    assert_eq!(snapshot_len, 5, "setup: the duplicate result is in memory");
+    h.handle.push_user_message(ConversationItem::user(
+        "<user_query>\nkp-pref steer\n</user_query>",
+    ));
+    let before = h.handle.get_conversation().await;
+    assert_eq!(
+        before.len(),
+        5,
+        "setup: the repair removed the duplicate and the steer was appended"
+    );
+    let installed = h
+        .handle
+        .replace_conversation_for_compaction_acked(
+            vec![ConversationItem::user("summary")],
+            snapshot_len,
+        )
+        .await;
+    let after = h.handle.get_conversation().await;
+    assert!(
+        !installed,
+        "the replace installed over a prefix that changed under it and dropped the steer: {:?}",
+        kp_race_shape(&after)
+    );
+    assert_eq!(
+        kp_race_shape(&after),
+        kp_race_shape(&before),
+        "a refused replace must leave memory alone"
+    );
+}
+
 /// An item that is not a tool result lands in the window (an assistant note). It is chronologically
 /// after everything the image holds, so it is carried at the end of the image, in order.
 #[tokio::test]
