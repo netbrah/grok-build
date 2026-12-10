@@ -3258,6 +3258,18 @@ impl SessionActor {
                 stored_native_requirement = Some(requirement);
                 requirement
             };
+            #[cfg(test)]
+            let native_requirement = if super::switch_projection::FORCE_STORED_SELECTED_FOR_UNADMITTED_CHECK
+                .try_with(|_| ())
+                .is_ok()
+            {
+                stored_native_requirement = Some(
+                    xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected,
+                );
+                xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected
+            } else {
+                native_requirement
+            };
             let native_entry = match native_requirement {
                 xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive => {
                     // Explicit Inactive needs no owner wait; the caller keeps this

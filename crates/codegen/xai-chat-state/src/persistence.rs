@@ -7306,6 +7306,150 @@ pub mod native {
                 xai_grok_sampling_types::conversation::projection::NativeHistoryAction::F
             );
         }
+
+        #[test]
+        fn post_seal_request_rewrite_logs_defect_and_returns_stale_history() {
+            use xai_grok_sampling_types::conversation::native_search_history::*;
+            use xai_grok_sampling_types::conversation::projection::{Boundary, TargetRoute};
+
+            #[derive(Clone, Default)]
+            struct DefectErrorLog(Arc<std::sync::Mutex<Vec<String>>>);
+            struct DefectFields(String);
+            impl tracing::field::Visit for DefectFields {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    use std::fmt::Write;
+                    let _ = write!(self.0, " {}={value:?}", field.name());
+                }
+            }
+            impl tracing::Subscriber for DefectErrorLog {
+                fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                    *metadata.level() <= tracing::Level::ERROR
+                }
+                fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                    tracing::span::Id::from_u64(1)
+                }
+                fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+                fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+                fn event(&self, event: &tracing::Event<'_>) {
+                    let mut fields = DefectFields(String::new());
+                    event.record(&mut fields);
+                    self.0
+                        .lock()
+                        .unwrap()
+                        .push(format!("{}{}", event.metadata().level(), fields.0));
+                }
+                fn enter(&self, _: &tracing::span::Id) {}
+                fn exit(&self, _: &tracing::span::Id) {}
+            }
+
+            let (checkpoint, items) = fixture_checkpoint("bm25");
+            let domain = fixture_domain();
+            let mut request = fixture_request(items.clone(), &["ordinary_client"]);
+            let route = TargetRoute::new(
+                xai_grok_sampling_types::ApiBackend::Messages,
+                Boundary::Vertex,
+                request.search_admission.unwrap(),
+            );
+            let history = history_boundary(&items).unwrap();
+            let issuer = NativeHistoryAuthorityIssuer::default();
+            let owner = issuer
+                .issue_owner(
+                    NativeHistorySealPurpose::OwningPrimary,
+                    1,
+                    checkpoint.record.lineage.id.clone(),
+                    1,
+                )
+                .unwrap();
+            let capture = NativeHistoryCapture {
+                history: history.clone(),
+                history_revision: 1,
+                lineage: checkpoint.record.lineage.clone(),
+                native_generation: checkpoint.record.generation,
+                high_water: checkpoint.record.high_water,
+                projection_revision: checkpoint.active.projection_revision,
+                strict_append_sequence: 1,
+                binding_generation: 1,
+                install_generation: 1,
+                issued_request: "00000000-0000-4000-8000-000000000013".into(),
+                target: domain,
+                execution: NativeHistoryExecution::Server,
+                original_admission: request.search_admission.unwrap(),
+                versions: NativeHistoryVersions {
+                    schema: 2,
+                    policy: 1,
+                    projection: 1,
+                    reader: 2,
+                    limits: 1,
+                },
+            };
+            let seal = issuer.issue_bound(&owner, capture.clone()).unwrap();
+            let context = NativeHistoryRequestContext::captured(
+                NativeHistoryRequirement::Selected,
+                capture.clone(),
+                NativeHistoryWriteAuthority::OwningPrimary {
+                    lineage: checkpoint.record.lineage.id.clone(),
+                    binding_generation: 1,
+                    request: capture.issued_request.clone(),
+                },
+            );
+            let mapping_entries: Vec<NativeHistoryMappingEntry> = items
+                .iter()
+                .enumerate()
+                .map(|(index, item)| {
+                    let item_digest = history_boundary(std::slice::from_ref(item)).unwrap().digest;
+                    NativeHistoryMappingEntry::durable(
+                        index as u32,
+                        item_digest.clone(),
+                        item_digest,
+                        vec![NativeHistoryTransform::Kept],
+                        None,
+                    )
+                })
+                .collect();
+            let durable_history_bytes: Arc<[u8]> = serde_json::to_vec(&items).unwrap().into();
+            let preparation = NativeBoundPreparation::issued(
+                NativeHistoryRequirement::Selected,
+                NativePreparationGrant::OwningPrimary,
+                capture.issued_request.clone(),
+                history.clone(),
+                NativeHistoryTransformMapping::checked(history.clone(), history, mapping_entries)
+                    .unwrap(),
+                Some(1),
+                Some(1),
+                1,
+                1,
+            )
+            .with_issued_context(context, seal, durable_history_bytes)
+            .unwrap();
+
+            request
+                .items
+                .push(ConversationItem::user("post-seal rewrite"));
+
+            let logs = DefectErrorLog::default();
+            let _guard = tracing::subscriber::set_default(logs.clone());
+            let result = checkpoint.prepare_projection(&preparation, &request, &route);
+            assert!(
+                matches!(result, Err(NativeUnavailable::StaleHistory)),
+                "post-seal rewrite must return StaleHistory: {result:?}"
+            );
+            let defect_count = logs
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|line| {
+                    line.contains(
+                        "native history defect: request items were rewritten after the sealed mapping",
+                    )
+                })
+                .count();
+            assert_eq!(defect_count, 1);
+        }
     }
 }
 

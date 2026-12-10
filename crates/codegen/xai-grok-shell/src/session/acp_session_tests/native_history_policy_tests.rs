@@ -17530,8 +17530,9 @@ fn kp_port_b_n3_nonempty_candidates_with_empty_bridge_selects() {
 /// n3 case 3, the strip edge: the only candidates are `search_tool` and `use_tool`.
 /// The stored mode reads the post-strip surface, so the turn is Inactive and the
 /// request's client tools are empty.
-/// apex-harness ruling 1 (HANDOFF-apex-harness.md@1e74f81), amended by ruling 4
-/// (@b8c2d84): the pre-strip Selected reading was the 964/3 defect.
+/// apex-harness ruling 1 (`swarm/native-playback/HANDOFF-apex-harness.md:9-32@6bdc87b`,
+/// `:19,23,28`), amended by ruling 4 (`:81-90@6bdc87b`, `:87`): the pre-strip
+/// Selected reading was the 964/3 defect.
 #[test]
 fn kp_port_b_n3_bridge_only_strip_edge_is_inactive_after_the_strip() {
     // Port the session-aware selector now, but keep production pinned to Inactive until the cutover (directive 2026-12-01; CUTOVER.md lists this test).
@@ -17696,11 +17697,19 @@ fn kpu3_t2_selected_unadmitted_refuses_once() {
                 );
                 let session = stale_history_session(&server).await;
                 let actor = session.actor.clone();
+                let mut sampling = actor.chat_state_handle.get_sampling_config().await.unwrap();
+                sampling.supports_search_tool = false;
+                actor.chat_state_handle.update_sampling_config(sampling);
+                let mut entry = super::support::entry_with_search_flag("test", false);
+                entry.info.api_backend = xai_grok_sampling_types::ApiBackend::Messages;
+                entry.api_base_url = Some(server.url());
+                entry.api_key = Some("test-key".into());
+                actor.models_manager.insert_test_entry("test", entry);
                 kpu3_reset_counts();
-                // The projection harness forces Selected and must still send.
-                // This force is the production-shaped one: the stored mode is
-                // Selected, then the bound build sees sst false (ruling 3).
-                let outcome = super::switch_projection::CLEAR_SST_BEFORE_BOUND_BUILD
+                // Force the primary turn's stored mode to Selected over an
+                // unadmitted Messages row without setting history_s3_forced(),
+                // so step 3 (SelectedImpliesAdmitted) fires independently of t4.
+                let outcome = super::switch_projection::FORCE_STORED_SELECTED_FOR_UNADMITTED_CHECK
                     .scope(
                         (),
                         run_native_history_prompt(&actor, "kpu3 unadmitted", "kpu3-t2"),
@@ -17746,6 +17755,15 @@ fn kpu3_t3_post_seal_rewrite_is_stale_history_u3a() {
                 let session = stale_history_session(&server).await;
                 let actor = session.actor.clone();
                 kpu3_reset_counts();
+                let logs = MssU4DiagnosticBytes(Arc::new(std::sync::Mutex::new(Vec::new())));
+                let writer = logs.clone();
+                let subscriber = tracing_subscriber::fmt()
+                    .with_max_level(tracing::Level::ERROR)
+                    .without_time()
+                    .with_ansi(false)
+                    .with_writer(move || writer.clone())
+                    .finish();
+                let log_guard = tracing::subscriber::set_default(subscriber);
                 let slot = std::rc::Rc::new(std::cell::RefCell::new(std::collections::VecDeque::from([
                     NativeHistoryBeforeFinalize::RewriteRequestItems,
                     NativeHistoryBeforeFinalize::RewriteRequestItems,
@@ -17757,6 +17775,15 @@ fn kpu3_t3_post_seal_rewrite_is_stale_history_u3a() {
                         run_native_history_prompt(&actor, "kpu3 skew", "kpu3-t3"),
                     )
                     .await;
+                drop(log_guard);
+                let captured = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+                assert_eq!(
+                    captured
+                        .matches("native history defect: request items were rewritten after the sealed mapping")
+                        .count(),
+                    1,
+                    "u3a logs the post-seal rewrite defect once: {captured}"
+                );
                 let error = outcome.err().expect("a post-seal rewrite refuses");
                 let err = format!("{error}");
                 assert_eq!(
@@ -18489,3 +18516,207 @@ include!("selected_large_catalog_tests.rs");
 
 #[path = "selected_self_reference_tests.rs"]
 pub(super) mod selected_self_reference_tests;
+
+fn kpu5_assert_three_rows_two_turns(expect_messages_selected: bool) {
+    use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
+    use xai_grok_sampling_types::ApiBackend;
+    super::length_salvage_tests::block_on_session(move || {
+        super::length_salvage_tests::current_thread_local(async move {
+            for (backend, path, reply_text, id1, id2, prompt1, prompt2) in [
+                (
+                    ApiBackend::Responses,
+                    "/v1/responses",
+                    "resp ok",
+                    "kpu5-resp-t1",
+                    "kpu5-resp-t2",
+                    "kpu5 responses turn 1",
+                    "kpu5 responses turn 2",
+                ),
+                (
+                    ApiBackend::ChatCompletions,
+                    "/v1/chat/completions",
+                    "cc ok",
+                    "kpu5-cc-t1",
+                    "kpu5-cc-t2",
+                    "kpu5 chat completions turn 1",
+                    "kpu5 chat completions turn 2",
+                ),
+                (
+                    ApiBackend::Messages,
+                    "/v1/messages",
+                    "msgs ok",
+                    "kpu5-msgs-t1",
+                    "kpu5-msgs-t2",
+                    "kpu5 messages turn 1",
+                    "kpu5 messages turn 2",
+                ),
+            ] {
+                super::switch_projection::PRIMARY_NATIVE_SELECTIONS
+                    .with(|log| log.borrow_mut().clear());
+                let server = xai_grok_test_support::MockInferenceServer::start()
+                    .await
+                    .expect("mock server");
+                for _ in 0..2 {
+                    let response = match backend {
+                        ApiBackend::Responses => xai_grok_test_support::ScriptedResponse::sse(
+                            xai_grok_test_support::sse::responses_api_script_exact(
+                                reply_text,
+                                "test",
+                            ),
+                        ),
+                        ApiBackend::ChatCompletions => {
+                            xai_grok_test_support::ScriptedResponse::sse(
+                                xai_grok_test_support::sse::chat_completion_script_exact(
+                                    reply_text,
+                                    "test",
+                                ),
+                            )
+                        }
+                        ApiBackend::Messages => {
+                            super::length_salvage_tests::messages_stop_sse(reply_text)
+                        }
+                        other => unreachable!("unexpected backend in kpu5 test: {other:?}"),
+                    };
+                    server.enqueue_response(path, response);
+                }
+                let session = NativeHistorySession::new(&server).await;
+                let actor = session.actor.clone();
+                actor.agent.replace(
+                    super::support::test_agent_with_tools(vec![
+                        xai_grok_tools::registry::types::ToolConfig::for_tool::<
+                            xai_grok_tools::implementations::grok_build::read_file::ReadFileTool,
+                        >()
+                        .with_name("warehouse_lookup"),
+                    ])
+                    .await,
+                );
+                let mut sampling = actor.chat_state_handle.get_sampling_config().await.unwrap();
+                sampling.api_backend = backend.clone();
+                sampling.supports_search_tool = true;
+                actor.chat_state_handle.update_sampling_config(sampling);
+                let mut entry = super::support::entry_with_search_flag("test", true);
+                entry.info.api_backend = backend.clone();
+                entry.api_base_url = Some(server.url());
+                entry.api_key = Some("test-key".into());
+                actor.models_manager.insert_test_entry("test", entry);
+
+                for (turn_idx, (prompt, id)) in
+                    [(prompt1, id1), (prompt2, id2)].into_iter().enumerate()
+                {
+                    let outcome = run_native_history_prompt(&actor, prompt, id).await;
+                    let err = outcome
+                        .as_ref()
+                        .err()
+                        .map(|error| format!("{error}"))
+                        .unwrap_or_default();
+                    for refusal_code in [
+                        "native_history_wire_staged",
+                        "native_history_plan_refused",
+                        "InvalidDeclarations",
+                        "native_history_selected_unadmitted",
+                        "native_history_compound_refused",
+                    ] {
+                        assert!(
+                            !err.contains(refusal_code),
+                            "{path} turn {} refused with {refusal_code}: {err}",
+                            turn_idx + 1
+                        );
+                    }
+                    assert!(
+                        outcome.is_ok(),
+                        "{path} turn {} must complete without error: {err}",
+                        turn_idx + 1
+                    );
+                }
+
+                let sent: Vec<_> = server
+                    .requests()
+                    .into_iter()
+                    .filter(|request| request.path == path)
+                    .collect();
+                assert_eq!(sent.len(), 2, "{path} must send both turns");
+
+                let selections = super::switch_projection::PRIMARY_NATIVE_SELECTIONS
+                    .with(|log| log.borrow().clone());
+                assert_eq!(
+                    selections.len(),
+                    2,
+                    "{path} must record 2 primary native selections"
+                );
+                let expected_requirement = if backend == ApiBackend::Messages
+                    && expect_messages_selected
+                {
+                    NativeHistoryRequirement::Selected
+                } else {
+                    NativeHistoryRequirement::Inactive
+                };
+                for (turn_idx, selection) in selections.iter().enumerate() {
+                    assert_eq!(
+                        selection.requirement,
+                        expected_requirement,
+                        "{path} turn {} requirement mismatch",
+                        turn_idx + 1
+                    );
+                }
+
+                let body1 = serde_json::to_string(&sent[0].body).unwrap_or_default();
+                let body2 = serde_json::to_string(&sent[1].body).unwrap_or_default();
+                if backend == ApiBackend::Messages {
+                    assert!(
+                        body1.contains("tool_search_tool_") && body2.contains("tool_search_tool_"),
+                        "{path} must include tool_search_tool_ on both turns: t1={body1} t2={body2}"
+                    );
+                } else {
+                    assert!(
+                        !body1.contains("tool_search_tool_") && !body2.contains("tool_search_tool_"),
+                        "{path} must not include tool_search_tool_: t1={body1} t2={body2}"
+                    );
+                }
+                assert!(
+                    body1.contains(prompt1),
+                    "{path} turn 1 body must contain turn 1 prompt: {body1}"
+                );
+                assert!(
+                    body2.contains(prompt1) && body2.contains(reply_text) && body2.contains(prompt2),
+                    "{path} turn 2 body must carry turn 1 prompt + reply + turn 2 prompt: {body2}"
+                );
+            }
+        });
+    });
+}
+
+#[test]
+fn kpu5_three_rows_two_turns_production_pin_unrefused() {
+    use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
+    use xai_grok_sampling_types::ApiBackend;
+    assert_eq!(
+        super::switch_projection::select_native_history(ApiBackend::Messages, true, true),
+        NativeHistoryRequirement::Inactive
+    );
+    kpu5_assert_three_rows_two_turns(false);
+}
+
+#[test]
+fn kpu5_three_rows_two_turns_row_selector_override_unrefused() {
+    use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement;
+    use xai_grok_sampling_types::ApiBackend;
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {
+        assert_eq!(
+            super::switch_projection::select_native_history(ApiBackend::Messages, true, true),
+            NativeHistoryRequirement::Selected
+        );
+        assert_eq!(
+            super::switch_projection::select_native_history(ApiBackend::Responses, true, true),
+            NativeHistoryRequirement::Inactive
+        );
+        assert_eq!(
+            super::switch_projection::select_native_history(
+                ApiBackend::ChatCompletions,
+                true,
+                true
+            ),
+            NativeHistoryRequirement::Inactive
+        );
+        kpu5_assert_three_rows_two_turns(true);
+    });
+}
