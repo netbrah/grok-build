@@ -1,0 +1,126 @@
+# Formal gate: TLC manifest, kani sidecar, mutant kill and code-anchor drift
+# checks from formal/ci (see formal/ci/README.md). Needs no secrets.
+name: formal-gate
+
+on:
+  pull_request:
+    branches: [feat/native-playback]
+  workflow_dispatch:
+    inputs:
+      tier:
+        description: gate tier
+        type: choice
+        options: [fast, deep]
+        default: fast
+
+permissions:
+  contents: read
+
+concurrency:
+  group: formal-gate-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  # TLC2 from the tlaplus v1.8.0 release. That asset is re-published in place
+  # upstream, so it is pinned by sha256; a mismatch fails the job.
+  TLA2TOOLS_URL: https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+  TLA2TOOLS_SHA256: 28db9aefb82351b746c3d87cfab58a9c82ae704ebcc9ee7544b79e68462d6f1b
+  KANI_VERSION: 0.68.0
+
+jobs:
+  formal-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # anchors.py needs cited_at history
+          persist-credentials: false
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      # restore/save are split so the caches are saved right after install,
+      # even when the gate step later fails.
+      - name: Restore tla2tools.jar
+        id: tla-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/formal-gate/tla2tools.jar
+          key: tla2tools-${{ env.TLA2TOOLS_SHA256 }}
+
+      - name: Fetch tla2tools.jar
+        if: steps.tla-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/.cache/formal-gate
+          curl -fsSL --retry 3 "$TLA2TOOLS_URL" -o ~/.cache/formal-gate/tla2tools.jar
+          echo "$TLA2TOOLS_SHA256  $HOME/.cache/formal-gate/tla2tools.jar" | sha256sum -c -
+
+      - name: Save tla2tools.jar
+        if: steps.tla-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/formal-gate/tla2tools.jar
+          key: tla2tools-${{ env.TLA2TOOLS_SHA256 }}
+
+      - name: Verify tla2tools.jar
+        run: |
+          echo "$TLA2TOOLS_SHA256  $HOME/.cache/formal-gate/tla2tools.jar" | sha256sum -c -
+          echo "TLA2TOOLS=$HOME/.cache/formal-gate/tla2tools.jar" >> "$GITHUB_ENV"
+
+      - name: Restore kani
+        id: kani-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+            ~/.kani
+            ~/.rustup/toolchains/nightly-2026-08-21-*
+          key: kani-${{ env.KANI_VERSION }}-${{ runner.os }}-${{ runner.arch }}-v1
+
+      - name: Install kani
+        if: steps.kani-cache.outputs.cache-hit != 'true'
+        working-directory: ${{ runner.temp }} # outside the repo's rust-toolchain.toml
+        run: |
+          cargo install --locked "kani-verifier@$KANI_VERSION"
+          cargo kani setup
+
+      - name: Save kani
+        if: steps.kani-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+            ~/.kani
+            ~/.rustup/toolchains/nightly-2026-08-21-*
+          key: kani-${{ env.KANI_VERSION }}-${{ runner.os }}-${{ runner.arch }}-v1
+
+      - name: Repo toolchain
+        run: rustup toolchain install # from rust-toolchain.toml; cargo kani runs in the repo
+
+      - name: Gate
+        env:
+          JOBS: '4'
+          TIER: ${{ inputs.tier || 'fast' }}
+          OUT: ${{ runner.temp }}/formal-gate
+          RUST_MIN_STACK: '8388608'
+        run: |
+          cargo kani --version
+          java -version
+          set -o pipefail
+          formal/ci/gate.sh --tier "$TIER" | tee "$RUNNER_TEMP/formal-gate-$TIER.txt"
+
+      - name: Upload receipts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: formal-gate-receipts
+          path: |
+            ${{ runner.temp }}/formal-gate-*.txt
+            ${{ runner.temp }}/formal-gate/logs
+          if-no-files-found: warn
+          retention-days: 14

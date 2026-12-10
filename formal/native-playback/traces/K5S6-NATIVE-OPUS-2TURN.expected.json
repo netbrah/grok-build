@@ -1,0 +1,25 @@
+{
+ "id": "K5S6-NATIVE-OPUS-2TURN",
+ "source": "apex-harness-jigs 449ee17:smoke/redteam/cases/k5s6-native-opus-2turn.json",
+ "kind": "expected",
+ "steps": [
+  {
+   "op": "turn",
+   "b": "msgs",
+   "sst": "T",
+   "out": "ok",
+   "mode": "any",
+   "raw": "any",
+   "d2": "any"
+  },
+  {
+   "op": "turn",
+   "b": "msgs",
+   "sst": "T",
+   "out": "ok",
+   "mode": "any",
+   "raw": "any",
+   "d2": "any"
+  }
+ ]
+}

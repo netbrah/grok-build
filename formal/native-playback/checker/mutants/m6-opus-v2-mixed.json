@@ -1,0 +1,27 @@
+{
+ "id": "m6-opus-v2-mixed",
+ "mode": "perRow",
+ "cut": "demote",
+ "why": "raw + D2 in one Selected request",
+ "kind": "mutant",
+ "steps": [
+  {
+   "op": "turn",
+   "b": "msgs",
+   "sst": "T",
+   "out": "ok",
+   "mode": "any",
+   "raw": "any",
+   "d2": "any"
+  },
+  {
+   "op": "turn",
+   "b": "msgs",
+   "sst": "T",
+   "out": "ok",
+   "mode": "Selected",
+   "raw": "T",
+   "d2": "T"
+  }
+ ]
+}

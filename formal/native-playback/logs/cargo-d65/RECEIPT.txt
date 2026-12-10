@@ -1,0 +1,16 @@
+runner: box Linux x86_64 8 cores; toolchain 1.94.0; cargo test --offline; RUST_MIN_STACK=16777216; every run adds --skip actor::tests::native_history_retention_and_reader_limits
+script: cargo-probes/cargo-d65.sh (paths as env placeholders); raw logs kept off-repo; summary.tsv = every `test ... ok|FAILED` line
+run: 2026-12-08 18:36-19:26 EST, plus the :779 probe 19:41-19:51 EST
+verified head: 4d1b4a6b8 = d65fb1fd1 + scripts/mutants/kp_wedge_mutants.py only (git diff --stat d65fb1fd1 4d1b4a6b8: 1 file, +9/-4); the code under test is d65fb1fd1's
+head d65fb1fd1:
+  xai-chat-state --lib: 581 passed, 0 failed, 1 filtered out (includes kpw6_*, kpw6b_*)
+  xai-grok-shell filtered (native_wedge_, n15w_, n15x_, kpw_, strip_rewrite_, subagent::tests::wake::, the n-series lifecycle tests): 56 ok, 3 FAILED:
+    agent::subagent::tests::wake::unacked_wake_start_and_abort_fail_closed_without_parking_runner (wake.rs:779, the chat-file byte assert; EL's red)
+    agent::subagent::tests::wake::mod_adapter_tests::e2e_cursor_subagents_registry_steer_queue_wake_and_schema_retry (needs a cursor-subagents checkout that is absent on the box: environment)
+    session::storage::jsonl::durable_tests::native_projection_corrupt_head_or_image_never_uses_backup (serde_json index panic in the test; fails at ef8ae584a too; box-local, not in the kp-wedge diff)
+  formal probes (probe_m50.rs + probe_q.rs appended locally): 3/3 ok (formal_probe_quarantine_torn_digest_copy_leaves_no_pin passing = the torn-target hole is in the code)
+M50, compound arm only (m50b.py arm, 1 site): 1 ok, 2 FAILED (both formal_probe_m50_*); the existing native_wedge_compound_rewrite_after_a_foreign_write_is_refused passes
+M50, EL harness literal (m50b.py all: kp_wedge_mutants.py replaces every match; 2 sites at d65, compound :2495 and plain :2453): native_wedge_ + n15w_ 19 ok, 2 FAILED (native_wedge_guarded_plain_replace_refuses_a_resumed_legacy_file, native_wedge_plain_rewrite_after_a_foreign_write_is_refused)
+RED 8ed4f6283 (ruling A): kpw6b_a_landed_strip_has_its_pre_strip_backup, kpw6b_a_backup_that_cannot_be_made_durable_refuses_the_strip FAILED (0/2); native_wedge_strip_rewrite_writes_the_pre_strip_backup, native_wedge_strip_rewrite_refuses_when_the_backup_cannot_be_made_durable FAILED (0/2); all 4 pass at d65
+wake red bisect: ef8ae584a FAILED, 94e53f7fc (base) ok, d65fb1fd1 FAILED
+wake :779 probe at 4d1b4a6b8 (cargo-probes/wake779-probe.patch, local worktree only, never pushed to EL's branch): :779 replaced by "the prior transcript is the tail, and only system / project_instructions rows precede it" -> 1 passed: meta.json, summary attempt_id, next_trace_turn and the no-subagent_spawned asserts (:784-807) all pass

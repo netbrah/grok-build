@@ -1,0 +1,21 @@
+# 78146120c, box, cargo test --offline -j 4 -p xai-grok-shell --lib -- formal_probe_b --nocapture --test-threads=1 (probe appended to agent/mvp_agent/tests.rs, reverted after): 5 passed
+test agent::mvp_agent::tests::formal_probe_b::formal_probe_b_load_default ... FORMALPROBE nr=None pre_len=1 pre_first_is_system=true fresh_len=9048 fresh_has_memory=false
+FORMALPROBE nr=None replace_head=Some(true)
+FORMALPROBE nr=None dir=["chat_history.jsonl.lock", "title_refresh_idx", "summary.json.lock", "system_prompt.txt", "chat_history.jsonl", "events.jsonl", "prompt_context.json", "summary.json"] chat_lines=2 chat_has_sentinel=true
+FORMALPROBE nr=None memblk=false mem_head_kept=true mem_head_len=73 file_head_kept=true txt_kept=true mem_eq_fresh=false
+test agent::mvp_agent::tests::formal_probe_b::formal_probe_b_load_memblock ... FORMALPROBE nr=Some(true) pre_len=1 pre_first_is_system=true fresh_len=9048 fresh_has_memory=false
+FORMALPROBE nr=Some(true) replace_head=Some(true)
+FORMALPROBE nr=Some(true) dir=["chat_history.jsonl.lock", "title_refresh_idx", "summary.json.lock", "system_prompt.txt", "chat_history.jsonl", "events.jsonl", "prompt_context.json", "summary.json"] chat_lines=2 chat_has_sentinel=true
+FORMALPROBE nr=Some(true) memblk=true mem_head_kept=false mem_head_len=9048 file_head_kept=false txt_kept=false mem_eq_fresh=true
+test agent::mvp_agent::tests::formal_probe_b::formal_probe_b_load_memblock_replay ... FORMALPROBE nr=None pre_len=1 pre_first_is_system=true fresh_len=9048 fresh_has_memory=false
+FORMALPROBE nr=None replace_head=Some(true)
+FORMALPROBE nr=None dir=["chat_history.jsonl.lock", "title_refresh_idx", "summary.json.lock", "system_prompt.txt", "chat_history.jsonl", "events.jsonl", "prompt_context.json", "summary.json"] chat_lines=2 chat_has_sentinel=true
+FORMALPROBE nr=None memblk=true mem_head_kept=false mem_head_len=9048 file_head_kept=false txt_kept=false mem_eq_fresh=true
+test agent::mvp_agent::tests::formal_probe_b::formal_probe_b_load_noreplay ... FORMALPROBE nr=Some(true) pre_len=1 pre_first_is_system=true fresh_len=9048 fresh_has_memory=false
+FORMALPROBE nr=Some(true) replace_head=Some(true)
+FORMALPROBE nr=Some(true) dir=["chat_history.jsonl.lock", "title_refresh_idx", "summary.json.lock", "system_prompt.txt", "chat_history.jsonl", "events.jsonl", "prompt_context.json", "summary.json"] chat_lines=2 chat_has_sentinel=true
+FORMALPROBE nr=Some(true) memblk=false mem_head_kept=true mem_head_len=73 file_head_kept=true txt_kept=true mem_eq_fresh=false
+test agent::mvp_agent::tests::formal_probe_b::formal_probe_b_load_replay ... FORMALPROBE nr=Some(false) pre_len=1 pre_first_is_system=true fresh_len=9048 fresh_has_memory=false
+FORMALPROBE nr=Some(false) replace_head=Some(true)
+FORMALPROBE nr=Some(false) dir=["chat_history.jsonl.lock", "title_refresh_idx", "summary.json.lock", "system_prompt.txt", "chat_history.jsonl", "events.jsonl", "prompt_context.json", "summary.json"] chat_lines=2 chat_has_sentinel=true
+FORMALPROBE nr=Some(false) memblk=false mem_head_kept=true mem_head_len=73 file_head_kept=true txt_kept=true mem_eq_fresh=false

@@ -1,0 +1,50 @@
+CompactDiscovery traces (PR #49 3366b6ce). state, action, variables.
+
+== CD_as_is__NoInvalidHistory
+Error: Invariant NoInvalidHistory is violated.
+1 Initial other=1 view={} want=FALSE crashes=0 ih=FALSE pend={} src={} kd={} stage="idle" bref=FALSE
+2 Ask other=2 view={} want=TRUE crashes=0 ih=FALSE pend={} src={} kd={} stage="idle" bref=FALSE
+3 Sample other=2 view={1} want=FALSE crashes=0 ih=FALSE pend={1} src={1} kd={1} stage="idle" bref=FALSE
+4 Ask other=3 view={1} want=TRUE crashes=0 ih=FALSE pend={1} src={1} kd={1} stage="idle" bref=FALSE
+5 Compact other=1 view={} want=TRUE crashes=0 ih=FALSE pend={1} src={1} kd={1} stage="idle" bref=FALSE
+6 PlanRefuse other=1 view={} want=TRUE crashes=0 ih=TRUE pend={1} src={1} kd={1} stage="idle" bref=FALSE
+
+== CD_as_is_nocrash__TurnCompletes
+Error: Temporal property TurnCompletes was violated.
+1 Initial other=1 view={} want=FALSE crashes=0 ih=FALSE pend={} src={} kd={} stage="idle" bref=FALSE
+2 Ask other=3 view={} want=TRUE crashes=0 ih=FALSE pend={} src={} kd={} stage="idle" bref=FALSE
+3 Sample other=3 view={2} want=FALSE crashes=0 ih=FALSE pend={2} src={2} kd={2} stage="idle" bref=FALSE
+4 Ask other=3 view={2} want=TRUE crashes=0 ih=FALSE pend={2} src={2} kd={2} stage="idle" bref=FALSE
+5 Compact other=1 view={} want=TRUE crashes=0 ih=FALSE pend={2} src={2} kd={2} stage="idle" bref=FALSE
+6 PlanRefuse other=1 view={} want=TRUE crashes=0 ih=TRUE pend={2} src={2} kd={2} stage="idle" bref=FALSE
+7 Stuttering
+
+== CD_late__NoInvalidHistory
+Error: Invariant NoInvalidHistory is violated.
+1 Initial other=1 view={} want=FALSE crashes=0 ih=FALSE pend={} src={} kd={} stage="idle" bref=FALSE
+2 Ask other=2 view={} want=TRUE crashes=0 ih=FALSE pend={} src={} kd={} stage="idle" bref=FALSE
+3 Sample other=2 view={1} want=FALSE crashes=0 ih=FALSE pend={1} src={1} kd={1} stage="idle" bref=FALSE
+4 Ask other=3 view={1} want=TRUE crashes=0 ih=FALSE pend={1} src={1} kd={1} stage="idle" bref=FALSE
+5 Compact other=1 view={} want=TRUE crashes=0 ih=FALSE pend={1} src={1} kd={1} stage="compacted" bref=FALSE
+6 Crash other=1 view={} want=TRUE crashes=1 ih=FALSE pend={1} src={1} kd={1} stage="idle" bref=FALSE
+7 PlanRefuse other=1 view={} want=TRUE crashes=1 ih=TRUE pend={1} src={1} kd={1} stage="idle" bref=FALSE
+
+== CD_keep_d2__NoNeedlessRefuse
+Error: Invariant NoNeedlessRefuse is violated.
+1 Initial other=1 view={} want=FALSE crashes=0 ih=FALSE pend={} src={} kd={} stage="idle" bref=FALSE
+2 Ask other=2 view={} want=TRUE crashes=0 ih=FALSE pend={} src={} kd={} stage="idle" bref=FALSE
+3 Sample other=2 view={1} want=FALSE crashes=0 ih=FALSE pend={1} src={1} kd={1} stage="idle" bref=FALSE
+4 Ask other=3 view={1} want=TRUE crashes=0 ih=FALSE pend={1} src={1} kd={1} stage="idle" bref=FALSE
+5 Compact other=1 view={1} want=TRUE crashes=0 ih=FALSE pend={1} src={1} kd={1} stage="idle" bref=FALSE
+6 Sample other=1 view={1, 2} want=FALSE crashes=0 ih=FALSE pend={2} src={1, 2} kd={1, 2} stage="idle" bref=FALSE
+7 Ask other=2 view={1, 2} want=TRUE crashes=0 ih=FALSE pend={2} src={1, 2} kd={1, 2} stage="idle" bref=FALSE
+8 Compact other=1 view={1, 2} want=TRUE crashes=0 ih=FALSE pend={2} src={1, 2} kd={1, 2} stage="idle" bref=FALSE
+9 BudgetRefuse other=1 view={1, 2} want=FALSE crashes=0 ih=FALSE pend={2} src={1, 2} kd={1, 2} stage="idle" bref=TRUE
+
+== CD_rederive__PendingKept
+Error: Invariant PendingKept is violated.
+1 Initial other=1 view={} want=FALSE crashes=0 ih=FALSE pend={} src={} kd={} stage="idle" bref=FALSE
+2 Ask other=2 view={} want=TRUE crashes=0 ih=FALSE pend={} src={} kd={} stage="idle" bref=FALSE
+3 Sample other=2 view={1} want=FALSE crashes=0 ih=FALSE pend={1} src={1} kd={1} stage="idle" bref=FALSE
+4 Ask other=3 view={1} want=TRUE crashes=0 ih=FALSE pend={1} src={1} kd={1} stage="idle" bref=FALSE
+5 Compact other=1 view={} want=TRUE crashes=0 ih=FALSE pend={1} src={1} kd={1} stage="idle" bref=FALSE

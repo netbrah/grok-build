@@ -1,0 +1,52 @@
+name	module	exit	result	generated	distinct	depth	finished
+BS_fd_coarse_between__NoAckForeign	BlobStamp	12	Invariant NoAckForeign is violated	137699	47795	9	1
+BS_fd_coarse_between__SAFE	BlobStamp	12	Invariant NoAckNonDurable is violated	174493	57441	9	1
+BS_fd_coarse_closed_forget__NoAckForeign	BlobStamp	0	No error has been found	10935811	3528412	28	1
+BS_fd_coarse_closed_forget__SAFE	BlobStamp	0	No error has been found	10935811	3528412	28	1
+BS_fd_coarse_closed_keep__SAFE	BlobStamp	12	Invariant NoAckNonDurable is violated	118134	47866	12	1
+BS_fd_coarse_noext__SAFE	BlobStamp	0	No error has been found	239489	100188	24	1
+BS_fd_fine_between__NoAckForeign	BlobStamp	0	No error has been found	20183852	6726532	27	1
+BS_fd_fine_between__SAFE	BlobStamp	0	No error has been found	20183852	6726532	27	1
+BS_fd_fine_between__W_NoSkip	BlobStamp	12	Invariant W_NoSkip is violated	3922	1480	6	1
+BS_fd_fine_closed_forget__SAFE	BlobStamp	0	No error has been found	3977644	1648976	27	1
+BS_fd_fine_closed_keep__SAFE	BlobStamp	0	No error has been found	4328728	1891654	27	1
+BS_fd_fine_noext__SAFE	BlobStamp	0	No error has been found	56354	26896	23	1
+BS_fd_fine_noext__W_NoCrashAfterSkipAck	BlobStamp	12	Invariant W_NoCrashAfterSkipAck is violated	1416	474	8	1
+BS_m_early_fd_fine_noext__SAFE	BlobStamp	12	Invariant EntrySound is violated	63	22	4	1
+BS_m_early_path_fine_noext__NoAck	BlobStamp	12	Invariant NoAckNonDurable is violated	440	166	6	1
+BS_m_early_path_fine_noext__SAFE	BlobStamp	12	Invariant EntrySound is violated	63	22	4	1
+BS_m_nocheck_fd_fine_between__SAFE	BlobStamp	12	Invariant NoAckNonDurable is violated	60310	23953	9	1
+BS_m_nocheck_fd_fine_noext__SAFE	BlobStamp	0	No error has been found	60838	26896	23	1
+BS_m_noforget_fd_coarse_noext__SAFE	BlobStamp	0	No error has been found	252465	106216	24	1
+BS_m_noforget_fd_fine_between__SAFE	BlobStamp	0	No error has been found	21618466	7291274	27	1
+BS_m_persist_fd_coarse_closed_forget__SAFE	BlobStamp	0	No error has been found	10935811	3528412	28	1
+BS_m_persist_fd_coarse_noext__SAFE	BlobStamp	0	No error has been found	246957	105930	25	1
+BS_m_persist_fd_fine_between__SAFE	BlobStamp	0	No error has been found	22729566	8162290	28	1
+BS_m_persist_fd_fine_closed_forget__SAFE	BlobStamp	0	No error has been found	3977644	1648976	27	1
+BS_m_persist_fd_fine_closed_keep__SAFE	BlobStamp	0	No error has been found	4794176	2210246	28	1
+BS_nonunix_coarse_between__SAFE	BlobStamp	12	Invariant NoAckNonDurable is violated	155310	50386	9	1
+BS_nonunix_coarse_closed_forget__SAFE	BlobStamp	0	No error has been found	11540323	3547982	28	1
+BS_nonunix_coarse_closed_keep__SAFE	BlobStamp	12	Invariant NoAckNonDurable is violated	134663	52299	12	1
+BS_nonunix_coarse_noext__SAFE	BlobStamp	0	No error has been found	239489	100188	24	1
+BS_nonunix_fine_between__NoAckForeign	BlobStamp	12	Invariant NoAckForeign is violated	153517	58150	9	1
+BS_nonunix_fine_between__SAFE	BlobStamp	12	Invariant NoAckNonDurable is violated	153709	58309	9	1
+BS_nonunix_fine_closed_forget__SAFE	BlobStamp	0	No error has been found	9090834	3623306	27	1
+BS_nonunix_fine_closed_keep__SAFE	BlobStamp	12	Invariant NoAckNonDurable is violated	123197	52531	11	1
+BS_nonunix_fine_noext__SAFE	BlobStamp	0	No error has been found	56354	26896	23	1
+BS_off_coarse_between__NoAckForeign	BlobStamp	0	No error has been found	19667117	4072198	23	1
+BS_off_coarse_between__SAFE	BlobStamp	0	No error has been found	19667117	4072198	23	1
+BS_off_coarse_noext__SAFE	BlobStamp	0	No error has been found	116231	37438	19	1
+BS_off_fine_between__NoAckForeign	BlobStamp	0	No error has been found	7774226	1977974	22	1
+BS_off_fine_between__SAFE	BlobStamp	0	No error has been found	7774226	1977974	22	1
+BS_off_fine_between__W_NoSkip	BlobStamp	0	No error has been found	7774226	1977974	22	1
+BS_off_fine_noext__SAFE	BlobStamp	0	No error has been found	28500	10228	18	1
+BS_path_coarse_between__NoAckForeign	BlobStamp	12	Invariant NoAckForeign is violated	141392	48594	9	1
+BS_path_coarse_between__SAFE	BlobStamp	12	Invariant NoAckNonDurable is violated	140555	48450	9	1
+BS_path_coarse_closed_forget__SAFE	BlobStamp	0	No error has been found	10935811	3528412	28	1
+BS_path_coarse_closed_keep__SAFE	BlobStamp	12	Invariant NoAckNonDurable is violated	126265	50119	12	1
+BS_path_coarse_noext__SAFE	BlobStamp	0	No error has been found	239489	100188	24	1
+BS_path_coarse_noext_c2__SAFE	BlobStamp	0	No error has been found	10525643	2288473	29	1
+BS_path_fine_between__SAFE	BlobStamp	12	Invariant NoAckNonDurable is violated	76432	29686	9	1
+BS_path_fine_closed_forget__SAFE	BlobStamp	0	No error has been found	3977644	1648976	27	1
+BS_path_fine_closed_keep__SAFE	BlobStamp	0	No error has been found	4328728	1891654	27	1
+BS_path_fine_noext__SAFE	BlobStamp	0	No error has been found	56354	26896	23	1

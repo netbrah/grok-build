@@ -1,0 +1,11 @@
+--- a/formal/kani/kernel/wake_count.rs
++++ b/formal/kani/kernel/wake_count.rs
+@@ -14,7 +14,7 @@
+         if c == '\n' {
+             records += has_content as usize;
+             has_content = false;
+-        } else if !c.is_whitespace() {
++        } else if true {
+             has_content = true;
+         }
+     }

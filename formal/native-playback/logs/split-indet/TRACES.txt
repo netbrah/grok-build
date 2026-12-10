@@ -1,0 +1,30 @@
+SX_all_recur_droprun__IndClears	IndClears	18 states	Initial -> Base -> Base -> Base -> Base -> Base -> Start -> Timeout1 -> RwMem -> RwDropRun -> BgLand -> NG:Reconcile -> RecoverFault -> RwMem -> RwLate -> PushMem2 -> AppendPrompt2 -> STUTTER
+SX_all_recur_droprun__MemChatAgreeF	MemChatAgreeF	4 states	Initial -> Crash -> RwMem -> RwLate
+SX_all_recur_droprun__NoHiddenRewrite	NoHiddenRewrite	4 states	Initial -> Crash -> RwMem -> RwLate
+SX_all_recur_droprun__PendClears	PendClears	15 states	Initial -> Base -> Base -> Base -> Base -> Start -> Timeout1 -> RwMem -> BgNever -> RwFail -> RwMem -> RwLate -> PushMem2 -> AppendPrompt2 -> STUTTER
+SX_all_recur_droprun__RegistrationLive	RegistrationLive	17 states	Initial -> Base -> Base -> Base -> Base -> Base -> Base -> Base -> Base -> Start -> Timeout1 -> RwMem -> BgNever -> RwLate -> PushMem2 -> AppendPrompt2 -> STUTTER
+SX_all_recur_droprun__W_Indet	W_Indet	4 states	Initial -> Crash -> RwMem -> RwLate
+SX_all_recur_droprun_reopen2__RegistrationLive	RegistrationLive	27 states	Initial -> Base -> Base -> Base -> Base -> Base -> Base -> Base -> Base -> Base -> Start -> AdoptA2 -> Base -> Start -> Timeout1 -> RwMem -> BgNever -> RwUnknown -> Reopen -> RwMem -> RwOk -> NG:StartReg -> NG:Read -> NG:StartReg -> NG:Read -> NG:StartReg -> STUTTER
+SX_all_recur_droprun_reopen__IndClears	IndClears	14 states	Initial -> Base -> Start -> Timeout1 -> RegTimeout -> RwMem -> BgLand -> RwUnknown -> Reopen -> RwMem -> RwLate -> PushMem2 -> AppendPrompt2 -> STUTTER
+SX_all_recur_droprun_reopen__RegistrationLive	RegistrationLive	13 states	Initial -> Base -> Start -> Timeout1 -> BgNever -> PushMem2 -> AppendPrompt2 -> RwMem -> RwUnknown -> Reopen -> RwMem -> RwUnknown -> STUTTER
+SX_late_indet__IndClears	IndClears	10 states	Initial -> Base -> Start -> Timeout1 -> RwMem -> BgLand -> RwUnknown -> PushMem2 -> AppendPrompt2 -> STUTTER
+SX_late_indet__MemChatAgreeF	MemChatAgreeF	4 states	Initial -> Crash -> RwMem -> RwLate
+SX_late_indet__NoHiddenRewrite	NoHiddenRewrite	4 states	Initial -> Crash -> RwMem -> RwLate
+SX_late_indet__PendClears	PendClears	11 states	Initial -> Base -> Base -> Start -> Timeout1 -> BgLand -> RwMem -> RwUnknown -> PushMem2 -> AppendPrompt2 -> STUTTER
+SX_late_indet__RegistrationLive	RegistrationLive	11 states	Initial -> Base -> Base -> Start -> Timeout1 -> BgNever -> RwMem -> RwLate -> PushMem2 -> AppendPrompt2 -> STUTTER
+SX_late_indet__W_Indet	W_Indet	4 states	Initial -> Crash -> RwMem -> RwLate
+SX_plain_guarded__RegistrationLive	RegistrationLive	27 states	Initial -> Base -> Base -> Base -> Base -> Base -> Base -> Base -> Base -> Base -> Start -> Timeout1 -> BgNever -> PushMem2 -> AppendPrompt2 -> NG:Reconcile -> RecoverFault -> RwMem -> RwOk -> PushMem2 -> NG:StartReg -> AppendPrompt2 -> NG:Read -> NG:StartReg -> NG:Read -> NG:StartReg -> STUTTER
+SX_plain_guarded_late_indet__IndClears	IndClears	14 states	Initial -> Base -> Base -> Base -> Base -> Base -> Start -> Timeout1 -> BgNever -> RwMem -> RwUnknown -> PushMem2 -> AppendPrompt2 -> STUTTER
+SX_plain_guarded_late_indet__MemChatAgreeF	MemChatAgreeF	4 states	Initial -> Crash -> RwMem -> RwLate
+SX_plain_guarded_late_indet__NoHiddenRewrite	NoHiddenRewrite	4 states	Initial -> Crash -> RwMem -> RwLate
+SX_plain_guarded_late_indet__PendClears	PendClears	15 states	Initial -> Base -> Base -> Base -> Base -> Base -> Start -> Timeout1 -> BgLand -> PushMem2 -> AppendPrompt2 -> RwMem -> RwUnknown -> RecoverFault -> STUTTER
+SX_plain_guarded_late_indet__RegistrationLive	RegistrationLive	14 states	Initial -> Base -> Base -> Base -> Base -> Base -> Start -> Timeout1 -> BgNever -> RwMem -> RwLate -> PushMem2 -> AppendPrompt2 -> STUTTER
+SX_plain_guarded_late_indet__W_Indet	W_Indet	4 states	Initial -> Crash -> RwMem -> RwLate
+SX_plain_guarded_late_indet_reopen__RegistrationLive	RegistrationLive	32 states	Initial -> Base -> Base -> Base -> Base -> Base -> Base -> Base -> Base -> Base -> Start -> AdoptA2 -> Base -> Start -> Timeout1 -> RegTimeout -> BgNever -> PushMem2 -> AppendPrompt2 -> NG:Reconcile -> RecoverFault -> RwMem -> RwLate -> Reopen -> PushMem2 -> AppendPrompt2 -> NG:StartReg -> NG:Read -> NG:StartReg -> NG:Read -> NG:StartReg -> STUTTER
+SX_plain_guarded_late_none__MemChatAgreeF	MemChatAgreeF	4 states	Initial -> Crash -> RwMem -> RwLate
+SX_plain_guarded_late_none__MemChatAgreeFI	MemChatAgreeFI	4 states	Initial -> Crash -> RwMem -> RwLate
+SX_plain_guarded_late_none__NoHiddenRewrite	NoHiddenRewrite	4 states	Initial -> Crash -> RwMem -> RwLate
+SX_plain_guarded_late_none__NoHiddenRewriteI	NoHiddenRewriteI	4 states	Initial -> Crash -> RwMem -> RwLate
+SX_plain_guarded_late_none__RegistrationLive	RegistrationLive	22 states	Initial -> Base -> Base -> Base -> Base -> Base -> Base -> Base -> Base -> Start -> Timeout1 -> RwMem -> BgNever -> RwLate -> NG:Reconcile -> NG:Reconcile -> PushMem2 -> AppendPrompt2 -> NG:Reconcile -> RecoverFault -> NG:StartReg -> STUTTER
+SX_plain_guarded_late_none_reopen__RegistrationLive	RegistrationLive	19 states	Initial -> Base -> Base -> Base -> Base -> Base -> Start -> Timeout1 -> BgNever -> NG:Reconcile -> RecoverFault -> RwMem -> RwLate -> NG:StartReg -> NG:Read -> NG:StartReg -> NG:Read -> NG:StartReg -> STUTTER
+SX_plain_guarded_reopen__RegistrationLive	RegistrationLive	27 states	Initial -> Base -> Base -> Base -> Base -> Base -> Base -> Base -> Base -> Base -> Start -> Timeout1 -> BgNever -> PushMem2 -> AppendPrompt2 -> NG:Reconcile -> RecoverFault -> RwMem -> RwOk -> NG:StartReg -> NG:Read -> NG:StartReg -> NG:Read -> PushMem2 -> NG:StartReg -> AppendPrompt2 -> STUTTER

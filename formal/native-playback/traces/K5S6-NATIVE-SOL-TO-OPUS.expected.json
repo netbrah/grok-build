@@ -1,0 +1,30 @@
+{
+ "id": "K5S6-NATIVE-SOL-TO-OPUS",
+ "source": "apex-harness-jigs 449ee17:smoke/redteam/cases/k5s6-native-sol-to-opus.json",
+ "kind": "expected",
+ "steps": [
+  {
+   "op": "turn",
+   "b": "resp",
+   "sst": "T",
+   "out": "ok",
+   "mode": "any",
+   "raw": "any",
+   "d2": "any"
+  },
+  {
+   "op": "switch",
+   "b": "msgs",
+   "sst": "any"
+  },
+  {
+   "op": "turn",
+   "b": "msgs",
+   "sst": "any",
+   "out": "ok",
+   "mode": "any",
+   "raw": "any",
+   "d2": "any"
+  }
+ ]
+}
