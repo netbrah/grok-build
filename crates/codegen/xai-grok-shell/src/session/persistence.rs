@@ -334,6 +334,7 @@ pub enum PersistenceMsg {
     },
     PlanState(TodoState),
     PlanModeState(crate::session::plan_mode::PlanModeSnapshot),
+    NativeFormLatch(NativeFormLatch),
     RewindPoint(RewindPoint),
     /// Truncate rewind points from a specific prompt index (inclusive).
     /// Syncs the persisted file with the in-memory FileStateTracker after rewind.
@@ -1202,6 +1203,58 @@ impl<'de> serde::Deserialize<'de> for PersistedAgentSelection {
     }
 }
 
+/// Persisted session form latch (kp-u4, apex rulings 8/9/10/14).
+///
+/// Tracks whether any retained `Discovery` item has been sent converted (D2)
+/// since the last compaction cut that dropped all D2-sent Discovery items,
+/// along with any positional thinking cut index recorded on a raw->D2 flip.
+///
+/// Absent (`None` on `Summary`) for pre-port sessions: resume conservatively
+/// treats a pre-port session containing `Discovery` as latched (`ResumePre`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NativeFormLatch {
+    #[serde(default)]
+    pub d2_sent_since_cut: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_cut_after_item: Option<usize>,
+}
+
+impl NativeFormLatch {
+    /// Resolve the initial latch on session bring-up or resume.
+    ///
+    /// - `Some(saved)`: post-port session or fork child — restore verbatim
+    ///   (`ResumePost` / `ForkSplice`).
+    /// - `None`: pre-port session — conservatively latch iff the loaded
+    ///   conversation carries any `ConversationItem::Discovery` (`ResumePre`).
+    pub(crate) fn resolve_initial(
+        persisted: Option<Self>,
+        conversation: &[ConversationItem],
+    ) -> Self {
+        match persisted {
+            Some(saved) => saved,
+            None => {
+                let has_discovery = conversation
+                    .iter()
+                    .any(|item| matches!(item, ConversationItem::Discovery { .. }));
+                Self {
+                    d2_sent_since_cut: has_discovery,
+                    thinking_cut_after_item: None,
+                }
+            }
+        }
+    }
+
+    /// Shift `thinking_cut_after_item` when an item is inserted at `insert_at`
+    /// (matching `inherited_prefix_len += 1`).
+    pub(crate) fn shift_for_insert(&mut self, insert_at: usize) {
+        if let Some(ref mut cut) = self.thinking_cut_after_item
+            && insert_at <= *cut
+        {
+            *cut += 1;
+        }
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Summary {
     pub info: Info,
@@ -1264,6 +1317,10 @@ pub struct Summary {
     /// `None` means no inherited prefix (non-forked session).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inherited_prefix_len: Option<usize>,
+    /// Ruling 8/9/10/14 session form latch (`d2_sent_since_cut` + thinking cut index).
+    /// `None` on pre-port sessions (resume conservatively latches if Discovery is present).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_form_latch: Option<NativeFormLatch>,
     /// Visibility override. `None` means the default for `session_kind`, `Some` is explicit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden: Option<bool>,
@@ -1398,6 +1455,7 @@ impl Summary {
             fork_context_source: None,
             fork_parent_prompt_id: None,
             inherited_prefix_len: None,
+            native_form_latch: Some(NativeFormLatch::default()),
             hidden: None,
             source_workspace_dir: None,
             git_root_dir: git_metadata.git_root_dir,
@@ -2433,6 +2491,11 @@ impl SessionPersistence {
                 PersistenceMsg::PlanModeState(state) => {
                     if let Err(e) = self.storage.write_plan_mode_state(&self.info, &state).await {
                         tracing::warn!(?e, "failed to write plan mode state");
+                    }
+                }
+                PersistenceMsg::NativeFormLatch(latch) => {
+                    if let Err(e) = self.storage.update_native_form_latch(&self.info, latch).await {
+                        tracing::warn!(?e, "failed to write native form latch");
                     }
                 }
                 PersistenceMsg::GoalModeState(state) => {

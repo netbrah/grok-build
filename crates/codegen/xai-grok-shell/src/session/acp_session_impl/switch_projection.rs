@@ -541,9 +541,10 @@ pub(crate) fn messages_bridge_strip_names(
     }
 }
 
-/// Client-kind discovery cannot be emitted raw on a Selected Messages encode.
-/// A Selected decision demotes to Inactive when history still holds one
-/// (apex-harness ruling 4). Server-kind discovery stays eligible.
+/// Discovery that cannot be emitted raw on a Selected Messages encode —
+/// client-kind `Call`/`Output` (ruling 4) or server-kind discovery whose raw
+/// JSON fails round-trip / join validation (ruling 2) — demotes a Selected
+/// decision to Inactive. Valid server-kind discovery stays eligible.
 pub(crate) fn demote_selected_for_client_discovery(
     requirement: NativeHistoryRequirement,
     items: &[ConversationItem],
@@ -551,18 +552,7 @@ pub(crate) fn demote_selected_for_client_discovery(
     if requirement != NativeHistoryRequirement::Selected {
         return requirement;
     }
-    let client_discovery = items.iter().any(|item| {
-        matches!(
-            item,
-            ConversationItem::Discovery { item }
-                if matches!(
-                    item.kind(),
-                    xai_grok_sampling_types::conversation::tool_search::ToolSearchKind::Call
-                        | xai_grok_sampling_types::conversation::tool_search::ToolSearchKind::Output
-                )
-        )
-    });
-    if client_discovery {
+    if xai_grok_sampling_types::conversation::has_non_raw_messages_discovery(items) {
         NativeHistoryRequirement::Inactive
     } else {
         requirement
@@ -650,6 +640,10 @@ pub(crate) enum NativeHistoryBeforeFinalize {
     /// Rewrite `request.items` after the seal. A pure function of the request,
     /// so classing it as a race rebuilds the same body (R2-2, u3a).
     RewriteRequestItems,
+    /// Append a client-kind Discovery item after the preparation is sealed,
+    /// triggering a StaleHistoryRace retry whose post-race history would demote
+    /// if the selector were re-run (kp-u4 B2 sticky-on-retry pin).
+    AppendClientDiscovery,
 }
 
 #[cfg(test)]
@@ -880,15 +874,28 @@ impl SessionActor {
         self.settle_native_mode(vote).await
     }
 
-    /// Settle a vote against the actor's history. The history is read only when
-    /// the vote needs it, so a non-Selected or forced vote adds no await.
+    /// Settle a vote against the session form latch and actor history.
+    /// A non-Selected or forced vote adds no lock or await.
     pub(super) async fn settle_native_mode(&self, vote: NativeModeVote) -> NativeHistoryRequirement {
-        if vote.needs_history() {
-            let items = self.chat_state_handle.get_conversation().await;
-            vote.settle(&items)
-        } else {
-            vote.settle(&[])
+        if !vote.needs_history() {
+            return vote.settle(&[]);
         }
+        // Ruling 8 / FormLatch `SelPred`: once an Inactive primary send carries
+        // Discovery, the session stays Inactive until compaction clears the latch.
+        if self.native_form_latch.lock().d2_sent_since_cut {
+            return NativeHistoryRequirement::Inactive;
+        }
+        let items = self.chat_state_handle.get_conversation().await;
+        vote.settle(&items)
+    }
+
+    /// Persist the current ruling-8/9/10/14 session form latch to `summary.json`.
+    pub(super) fn persist_native_form_latch(&self) {
+        let latch = *self.native_form_latch.lock();
+        let _ = self
+            .notifications
+            .persistence_tx
+            .send(crate::session::persistence::PersistenceMsg::NativeFormLatch(latch));
     }
 }
 
