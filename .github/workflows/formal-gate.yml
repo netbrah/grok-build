@@ -106,12 +106,22 @@ jobs:
           if [ -z "$tc" ] || ! rustup toolchain list | grep -q "^$tc"; then
             echo "kani toolchain '${tc:-unknown}' not installed"; ok=false
           fi
+          want="$bundle/bin/cbmc $bundle/bin/kani-driver $bundle/bin/kani-compiler $HOME/.cargo/bin/cargo-kani $HOME/.cargo/bin/kani"
           if [ ! -s "$KANI_HASHES" ]; then
             echo "missing hash list $KANI_HASHES"; ok=false
-          elif sha256sum -c --quiet "$KANI_HASHES"; then
-            echo "hash check: $(wc -l < "$KANI_HASHES") files match"
           else
-            echo "hash check failed"; ok=false
+            # The list must name exactly the five files, once each; a short or
+            # padded list would otherwise pass sha256sum -c on what it does name.
+            [ "$(wc -l < "$KANI_HASHES")" -eq 5 ] || { echo "hash list does not have 5 entries"; ok=false; }
+            for f in $want; do
+              awk -v f="$f" '$2 == f { n++ } END { exit n != 1 }' "$KANI_HASHES" \
+                || { echo "hash list does not name $f exactly once"; ok=false; }
+            done
+            if sha256sum -c --quiet "$KANI_HASHES"; then
+              echo "hash check: $(wc -l < "$KANI_HASHES") files match"
+            else
+              echo "hash check failed"; ok=false
+            fi
           fi
           echo "kani check ok=$ok"
           echo "ok=$ok" >> "$GITHUB_OUTPUT"
@@ -124,7 +134,7 @@ jobs:
           cargo kani setup
 
       # After a fresh install: version and presence, then record the hashes
-      # that later restores are checked against.
+      # that later restores are checked against, and verify the list just written.
       - name: Record kani hashes after install
         if: steps.kani-cache.outputs.cache-hit != 'true' || steps.kani-check.outputs.ok != 'true'
         run: |
@@ -140,6 +150,11 @@ jobs:
           sha256sum "$bundle/bin/cbmc" "$bundle/bin/kani-driver" "$bundle/bin/kani-compiler" \
             "$HOME/.cargo/bin/cargo-kani" "$HOME/.cargo/bin/kani" > "$KANI_HASHES"
           cat "$KANI_HASHES"
+          # Verify what was just written, so an unreadable or short list fails
+          # here and is never saved with the cache.
+          [ "$(wc -l < "$KANI_HASHES")" -eq 5 ] || { echo "hash list does not have 5 entries"; exit 1; }
+          sha256sum -c --quiet "$KANI_HASHES"
+          echo "hash list verified: 5 files"
 
       - name: Save kani
         if: steps.kani-cache.outputs.cache-hit != 'true'
