@@ -42,9 +42,11 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Cache tla2tools.jar
+      # restore/save are split so the caches are saved right after install,
+      # even when the gate step later fails.
+      - name: Restore tla2tools.jar
         id: tla-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/formal-gate/tla2tools.jar
           key: tla2tools-${{ env.TLA2TOOLS_SHA256 }}
@@ -54,15 +56,23 @@ jobs:
         run: |
           mkdir -p ~/.cache/formal-gate
           curl -fsSL --retry 3 "$TLA2TOOLS_URL" -o ~/.cache/formal-gate/tla2tools.jar
+          echo "$TLA2TOOLS_SHA256  $HOME/.cache/formal-gate/tla2tools.jar" | sha256sum -c -
+
+      - name: Save tla2tools.jar
+        if: steps.tla-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/formal-gate/tla2tools.jar
+          key: tla2tools-${{ env.TLA2TOOLS_SHA256 }}
 
       - name: Verify tla2tools.jar
         run: |
           echo "$TLA2TOOLS_SHA256  $HOME/.cache/formal-gate/tla2tools.jar" | sha256sum -c -
           echo "TLA2TOOLS=$HOME/.cache/formal-gate/tla2tools.jar" >> "$GITHUB_ENV"
 
-      - name: Cache kani
+      - name: Restore kani
         id: kani-cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/bin/cargo-kani
@@ -77,6 +87,17 @@ jobs:
         run: |
           cargo install --locked "kani-verifier@$KANI_VERSION"
           cargo kani setup
+
+      - name: Save kani
+        if: steps.kani-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+            ~/.kani
+            ~/.rustup/toolchains/nightly-2026-08-21-*
+          key: kani-${{ env.KANI_VERSION }}-${{ runner.os }}-${{ runner.arch }}-v1
 
       - name: Repo toolchain
         run: rustup toolchain install # from rust-toolchain.toml; cargo kani runs in the repo
