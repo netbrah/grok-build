@@ -1,0 +1,108 @@
+ADD	CipherSwitch	cfg/FC_q3_fam3_switch_h1__Err1.cfg	V	fast	-
+ADD	CipherSwitch	cfg/FC_n_n3_current__N3_NoOwnerlessSig.cfg	V	fast	-
+ADD	CipherSwitch	cfg/FC_gate4_oneI_leg_base__NoClaudeCtOnResponses.cfg	V	fast	-
+ADD	CipherSwitch	cfg/FC_pc_fwd_p5__NoNonClaudeSig.cfg	V	fast	-
+ADD	CipherSwitch	cfg/FC_pc_fwd_p5__NoWipe.cfg	V	fast	-
+ADD	FormLatch	cfg/FL_item__F2Safe.cfg	V	fast	-
+ADD	FormLatch	cfg/FL_item__F2Test.cfg	V	fast	-
+ADD	FormLatch	cfg/FL_mut_clearOnSwitch__LatchClearsOnlyAtCompaction.cfg	V	fast	-
+ADD	FormLatch	cfg/FL_item__NoMixedSend.cfg	V	fast	-
+ADD	FormLatch	cfg/FL_latch_boundary__W_RawReturn.cfg	V	fast	-
+ADD	LeaseRevoke	cfg/LR_fix_mAckEarly__NoSilentDivergence.cfg	V	fast	-
+ADD	LeaseRevoke	cfg/LR_fix_mOrdOnly__SingleOwner.cfg	V	fast	-
+ADD	NativePlayback	cfg/NP_perRow_rewrite__F2Safe.cfg	V	fast	-
+ADD	NativePlayback	cfg/NP_perRow_leave__NoD2UnderSelected.cfg	V	fast	-
+ADD	NativePlayback	cfg/NP_perRow_leave__NoMixedSend.cfg	V	fast	-
+ADD	NativePlayback	cfg/NP_perRow_demote_noproject__NoRawOnInactive.cfg	V	fast	-
+ADD	NativePlayback	cfg/NP_perRow_demote_side_f8live__NoSideCallRefusal.cfg	V	fast	-
+ADD	PersistAck	cfg/PA_prod_u2a_repro__AllDone.cfg	V	fast	-
+ADD	PersistAck	cfg/PA_prod_u3a_load_nocrash__MB_C1.cfg	V	fast	-
+ADD	R23Turn	cfg/RT_apex_race_static__BoundedRefusal.cfg	V	fast	-
+ADD	R23Turn	cfg/RT_poststrip_race_static__MB_R22.cfg	V	fast	-
+ADD	Reconcile	cfg/XC_today_u2a_c2__OLD.cfg	V	fast	-
+ADD	Reconcile	cfg/RC_mnoclear_u3a__W_Wedge.cfg	V	fast	-
+ADD	ReconcileReg	cfg/RN_today_c36__TestExpect.cfg	V	fast	-
+ADD	ReconcileReg	cfg/RN_split_c32__TestExpectSplit.cfg	V	fast	-
+ADD	SpawnInstall	cfg/SI_acked_cmp_unreg_fbplain_clean__NoUnguardedUnderCompound.cfg	V	fast	-
+ADD	SpawnPrefixZ	cfg/SPZ_legT_inter_drT_ldT_mxT__NoForeignPrefixAny.cfg	V	fast	-
+ADD	SpawnWake1	cfg/SWK_quarantine_cmp_ap0_if0_fo0__NoWedge.cfg	V	fast	-
+ADD	SplitIndet	cfg/SX_late_indet__IndClears.cfg	V	fast	-
+ADD	SplitIndet	cfg/SX_late_indet__PendClears.cfg	V	fast	-
+ADD	StaleHistoryRetry	cfg/SHR_r2_admitted_lateack__MB_C1.cfg	V	fast	-
+ADD	StripRoute	cfg/SR_anyauth_soff_woff_bf0_st1_ua0_raw0_wf0_ro0__RewriteLandsUnlessIndet.cfg	V	fast	-
+GAP	BlobDurable	SAFE
+GAP	BlobReopen	RetainedSyncLE4
+GAP	BlobReopen	RetainedSyncLE6
+GAP	BudgetSample	SamplesEventually
+GAP	CipherSwitch	Drop1
+GAP	CompactDiscovery	TypeOK
+GAP	EstimateRaise	TypeOK
+GAP	FormLatch	MB_NoWireStaged
+GAP	FormLatch	NoDropInOpenTurn
+GAP	FormLatchNoGate	LatchClearsOnlyAtCompaction
+GAP	FormLatchRelease	F2Safe
+GAP	FormLatchRelease	F6Test
+GAP	FormLatchRelease	LatchClearsOnlyAtCompaction
+GAP	FormLatchRelease	NoFlipExceptAfterCompaction
+GAP	FormLatchRelease	NoRawReplayWhileLatched
+GAP	FormLatchRelease	ResumeRestoresLatch
+GAP	LeaseRevoke	RevokeImpliesTimeout
+GAP	LeaseRevoke	WriteResolves
+GAP	LoadNormalize	MemChatAgree
+GAP	LoadNormalizeQ	MemChatAgree
+GAP	LoadNormalizeQ	NoClobber
+GAP	LoadNormalizeQ	NoUnguardedUnderCompound
+GAP	LoadNormalizeQ	RecoverSound
+GAP	LoadNormalizeQF	MemChatAgree
+GAP	LoadNormalizeQF	NoClobber
+GAP	LoadNormalizeQF	NoDropAtLoad
+GAP	LoadNormalizeQF	NoDropUnquarantined
+GAP	LoadNormalizeQF	NoUnguardedUnderCompound
+GAP	LoadNormalizeQF	RecoverSound
+GAP	OwnerHelper	N1
+GAP	OwnerHelper	N2
+GAP	OwnerHelper	N3
+GAP	OwnerHelper	N4a
+GAP	OwnerHelper	N4b
+GAP	OwnerHelper	N6
+GAP	OwnerHelper	O2
+GAP	OwnerHelper	T5b
+GAP	PersistAck	Repro12
+GAP	PersistAck	SAFE
+GAP	Reconcile	PostCrashAgree
+GAP	Reconcile	SAFE
+GAP	ReplayCutover	SR_f2_leave_hold
+GAP	ReplayCutover	SR_f2_prod_hold
+GAP	ReplayCutover	SR_f2_refuse_hold
+GAP	ReplayCutover	SR_f2_rewrite_hold
+GAP	ReplayCutover	SR_f2_wit_W_NoProductionSelected
+GAP	SettleWait	B7
+GAP	SiteAgreementU3	MB_R22
+GAP	SiteAgreementU3	MB_R23
+GAP	SiteAgreementU3	NoRewriteAfterSeal
+GAP	SiteAgreementU3	SentSelectedImpliesAdmitted
+GAP	SpawnMissing	NoLoss
+GAP	SpawnWake	WakeSettles
+GAP	SpawnWake1	WakeSettles
+GAP	SpawnWakeD	AbortHistoryEquivalent
+GAP	SpawnWakeD	NoLostUpdate
+GAP	SpawnWakeD	NoResurrect
+GAP	SpawnWakeD	NoTranscriptLoss
+GAP	SpawnWakeD	NoWedge
+GAP	SpawnWakeD	WakeSettles
+GAP	SpawnWakeN	Safety
+GAP	SplitImpl	PendClears
+GAP	StaleHistoryRetry	RetrySound
+GAP	StripRetry	SR_f1_inactive_hold
+GAP	StripRetry	SR_f1_selected_hold
+GAP	StripRouteAck	ReplyAnswered
+GAP	StripRouteAck	RewriteLandsUnlessIndet
+GAP	StripRouteAck	StripLands
+GAP	StripRouteAck	SwitchLands
+GAP	StripRouteAck	WaitEnds
+GAP	StripRouteAck	outcome
+GAP	WedgeFix	FailClosedW
+GAP	WedgeFix	MemChatAgreeW
+GAP	WedgeFix	RegSoundW
+GAP	WedgeFix	TypeOK
+# 224 gated P invariants, 32 ADD, 75 GAP
