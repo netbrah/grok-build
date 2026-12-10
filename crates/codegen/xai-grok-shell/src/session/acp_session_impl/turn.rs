@@ -2937,6 +2937,7 @@ impl SessionActor {
         let mut todo_gate_fires: u32 = 0;
         let mut discovery_searches_without_progress: u32 = 0;
         let mut discovery_followups_without_progress: u32 = 0;
+        let mut discovery_pause_reminded: bool = false;
         // Committed provider outputs and harness answers share the same per-call guard.
         let mut answered_discovery_call_ids: std::collections::HashSet<String> =
             std::collections::HashSet::new();
@@ -4196,6 +4197,7 @@ impl SessionActor {
             if !tool_calls.is_empty() {
                 discovery_searches_without_progress = 0;
                 discovery_followups_without_progress = 0;
+                discovery_pause_reminded = false;
             }
             answered_discovery_call_ids.extend(answered_in_response);
             // Pair committed client calls before Length retry or ordinary-tool dispatch.
@@ -4260,10 +4262,29 @@ impl SessionActor {
                     "tool_search answer arm: appended paired tool_search_output"
                 );
             }
-            if discovery_search_paused {
-                self.push_system_reminder(&format!(
-                    "Tool search is paused after {MAX_DISCOVERY_SEARCHES_WITHOUT_PROGRESS} searches without using a tool; use the tools already loaded or answer."
-                ));
+            if discovery_search_paused
+                && !discovery_pause_reminded
+                && (!tool_calls.is_empty()
+                    || discovery_followups_without_progress
+                        <= MAX_DISCOVERY_FOLLOWUPS_WITHOUT_PROGRESS)
+            {
+                discovery_pause_reminded = true;
+                let reminder = super::reminders::wrap_in_reminder_tag(
+                    &format!(
+                        "Tool search is paused after {MAX_DISCOVERY_SEARCHES_WITHOUT_PROGRESS} searches without using a tool; use the tools already loaded or answer."
+                    ),
+                    "system-reminder",
+                );
+                if !tool_calls.is_empty() && !self.native_inputs_held().await {
+                    // Flush after ordinary tool results so the reminder cannot split their pairing run.
+                    self.pending_skill_reminders.lock().push(reminder);
+                } else {
+                    self.hold_or_push_user_item(
+                        reminder,
+                        super::interjection::HeldSource::SkillReminder,
+                    )
+                    .await?;
+                }
             }
             if let Some(text) = fallback_text {
                 tracing::warn!(
@@ -4377,6 +4398,7 @@ impl SessionActor {
                     super::length_salvage::SalvageStep::None => {}
                 }
             }
+            let mut stopped_on_discovery_exhaustion = false;
             if tool_calls.is_empty() {
                 if answered_any {
                     // One final follow-up delivers the paused search answer and reminder.
@@ -4393,17 +4415,9 @@ impl SessionActor {
                     tracing::warn!(
                         prompt_id = %req_id,
                         discovery_followups_without_progress,
-                        "tool search follow-up limit exhausted — emitting notice chunk"
+                        "tool search follow-up limit exhausted — stopping turn"
                     );
-                    self.send_update(
-                        acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
-                            acp::ContentBlock::Text(acp::TextContent::new(
-                                "The turn stopped because the model kept searching for tools without using one."
-                            )),
-                        )),
-                        None,
-                    )
-                    .await;
+                    stopped_on_discovery_exhaustion = true;
                 }
                 if !schema_ok
                     && !turn_refused
@@ -4478,6 +4492,17 @@ impl SessionActor {
                         "Drained late interjection(s) or parent Steer(s) during turn-end bookkeeping; continuing"
                     );
                     continue;
+                }
+                if stopped_on_discovery_exhaustion {
+                    self.send_update(
+                        acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                            acp::ContentBlock::Text(acp::TextContent::new(
+                                "The turn stopped because the model kept searching for tools without using one.",
+                            )),
+                        )),
+                        None,
+                    )
+                    .await;
                 }
                 let structured_output = match (
                     structured_output_validator.as_ref(),
