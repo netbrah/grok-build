@@ -4771,6 +4771,7 @@ fn identity_snapshot_handle(
         ask_user_question_enabled: true,
         non_interactive: false,
         plan_mode: actor.plan_mode.clone(),
+        native_form_latch: actor.native_form_latch.clone(),
         force_compact: actor.compaction.force_compact.clone(),
         permission_handle: xai_grok_workspace::permission::PermissionHandle::allow_all(),
         attribution_callback: None,

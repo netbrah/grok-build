@@ -769,6 +769,11 @@ pub(crate) struct SessionActor {
     /// came back `WriteFailed`. Memory is projected but the disk is not, so a
     /// later `NoMatch` settles only through a disk-acked rewrite.
     pub(crate) switch_projection_unacked: std::cell::Cell<bool>,
+    /// Ruling 8/9/10/14 (kp-u4) session form latch (`d2_sent_since_cut` +
+    /// positional thinking-cut index), shared with `SessionHandle` so subagent
+    /// fork spawns snapshot it synchronously.
+    pub(crate) native_form_latch:
+        std::sync::Arc<parking_lot::Mutex<crate::session::persistence::NativeFormLatch>>,
     /// Start of the current transient-recovery episode (first failed attempt; cleared on a successful sample).
     /// Prompt-scoped with the counter above.
     pub(crate) transient_episode_start: std::cell::Cell<Option<tokio::time::Instant>>,

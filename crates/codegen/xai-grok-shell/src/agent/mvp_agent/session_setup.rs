@@ -694,6 +694,9 @@ impl MvpAgent {
                     persisted_goal_mode: None,
                     persisted_workflow_runs: Vec::new(),
                     persisted_announcement_state: None,
+                    persisted_native_form_latch: Some(
+                        crate::session::persistence::NativeFormLatch::default(),
+                    ),
                     session_meta: arguments.meta.as_ref(),
                     persisted_agent_profile: None,
                     prefetch: None,
@@ -1263,6 +1266,7 @@ impl MvpAgent {
                         persisted_goal_mode: _persisted_goal_mode,
                         persisted_workflow_runs,
                         persisted_announcement_state,
+                        persisted_native_form_latch: summary.native_form_latch,
                         session_meta: request_meta.as_ref(),
                         persisted_agent_profile: restore_profile,
                         model_agent_type: restore_model_agent_type.as_deref(),

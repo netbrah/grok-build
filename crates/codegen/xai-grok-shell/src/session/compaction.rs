@@ -294,6 +294,10 @@ impl SessionActor {
             .select_with_identity(&binding.config);
         let mut request = ConversationRequest::default().with_tools(tools);
         request.native_eligible_inputs = inputs;
+        // Admission uses the pre-strip tool surface (unlike the primary turn,
+        // which strips before `for_row`). On a bridge-only Messages+sst surface
+        // `request.search_admission.admitted()` stays true here while `stored`
+        // resolves Inactive; mode parity (`kpn9_mode_parity`) compares `stored`.
         request.search_admission = Some(xai_grok_sampling_types::SearchAdmission::for_row(
             binding.config.supports_search_tool,
             &request.tools,
@@ -1524,6 +1528,7 @@ impl SessionActor {
                 return Err(Self::unacked_compaction_error());
             }
         }
+        self.update_native_form_latch_after_compaction().await;
         // The replace may have carried results that landed after the retention read.
         let new_len = self.chat_state_handle.get_conversation_len().await;
         self.compaction
@@ -3117,6 +3122,7 @@ impl SessionActor {
                 return Err(Self::unacked_compaction_error());
             }
         }
+        self.update_native_form_latch_after_compaction().await;
         self.reseed_active_goal_after_compaction().await;
         let new_len = self.chat_state_handle.get_conversation_len().await;
         if self.startup_hints.inherited_prefix_len.is_some() {
@@ -3443,6 +3449,33 @@ impl SessionActor {
             ));
         }
     }
+    /// Ruling 10 (kp-u4): clear the session form latch and positional thinking
+    /// cut at a compaction commit iff no `Discovery` item survives in the
+    /// installed post-compaction history (e.g. a fork child whose re-pinned
+    /// inherited prefix still holds D2-sent Discovery keeps the latch set).
+    async fn update_native_form_latch_after_compaction(&self) {
+        let installed = self.chat_state_handle.get_conversation().await;
+        let has_surviving_discovery = installed
+            .iter()
+            .any(|item| matches!(item, ConversationItem::Discovery { .. }));
+        if has_surviving_discovery {
+            return;
+        }
+        let changed = {
+            let mut latch = self.native_form_latch.lock();
+            if latch.d2_sent_since_cut || latch.thinking_cut_after_item.is_some() {
+                latch.d2_sent_since_cut = false;
+                latch.thinking_cut_after_item = None;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.persist_native_form_latch();
+        }
+    }
+
     /// Compact without auto-continue. The outer turn loop rebuilds and retries.
     /// Emits telemetry (`auto_compact_fired`) and UI notifications automatically.
     #[tracing::instrument(

@@ -9451,3 +9451,81 @@ fn messages_native_replay_preserves_client_and_cache_checks() {
         .skip(marked + 1)
         .any(|tool| tool["name"] == "DeferredToolPlaceholder"));
 }
+
+#[test]
+fn kpu4_f3b_positional_cut_omits_owner_none_block() {
+    let signed = |id: &str, text: &str, sig: &str| {
+        ConversationItem::Reasoning(
+            crate::rs::ReasoningItem {
+                id: Some(id.to_owned()),
+                summary: vec![crate::rs::SummaryPart::SummaryText(
+                    crate::rs::SummaryTextContent {
+                        text: text.to_owned(),
+                    },
+                )],
+                content: None,
+                encrypted_content: Some(sig.to_owned()),
+                status: None,
+            }
+            .into(),
+        )
+    };
+    let disc = ConversationItem::Discovery {
+        item: super::tool_search::ToolSearchItem::from_wire(serde_json::json!({
+            "type": "server_tool_use",
+            "id": "srvtoolu_kpu4_unit",
+            "name": "tool_search_tool_bm25",
+            "input": {"query": "lookup"}
+        }))
+        .expect("server discovery"),
+    };
+
+    // Case 1: owner_models[item_idx] == None (no Assistant with Some(model_id))
+    // and req.model = None (r8_active == false) so R8 does not suppress it.
+    // The positional cut MUST still omit the post-cut block (kills m04 and m08).
+    let items_owner_none = vec![
+        ConversationItem::user("u1"),
+        signed("r0", "before cut", "sig_BEFORE_CUT"),
+        disc.clone(),
+        signed("r1", "owner none after cut", "sig_OWNER_NONE_CUT"),
+        ConversationItem::assistant("neutral reply without model_id"),
+        ConversationItem::user("u2"),
+    ];
+    let mut req = ConversationRequest::from_items(items_owner_none);
+    req.model = None;
+    req.thinking_cut_after_item = Some(2);
+    let body = serde_json::to_string(&build_messages_request(&req)).unwrap();
+    assert!(
+        body.contains("sig_BEFORE_CUT"),
+        "pre-cut thinking must be kept: {body}"
+    );
+    assert!(
+        !body.contains("sig_OWNER_NONE_CUT"),
+        "KPU4_M04_UNIT: positional cut must omit owner-None thinking after cut: {body}"
+    );
+
+    // Case 2: Claude-owned thinking with open-turn bound (`thinking_cut_before_item`).
+    let items_claude = vec![
+        ConversationItem::user("u1"),
+        signed("r0", "t0", "sig_CLAUDE_T0"),
+        disc,
+        signed("r1", "t1", "sig_CLAUDE_T1"),
+        ConversationItem::assistant_with_model("a1", "claude-sonnet-4-6"),
+        ConversationItem::user("u2"),
+        signed("r2", "t2 open turn", "sig_CLAUDE_T2_OPEN"),
+        ConversationItem::assistant_with_model("a2", "claude-sonnet-4-6"),
+    ];
+    let mut req2 = ConversationRequest::from_items(items_claude).with_model("claude-sonnet-4-6");
+    req2.thinking_cut_after_item = Some(2);
+    req2.thinking_cut_before_item = Some(6);
+    let body2 = serde_json::to_string(&build_messages_request(&req2)).unwrap();
+    assert!(body2.contains("sig_CLAUDE_T0"), "T0 before cut kept: {body2}");
+    assert!(
+        !body2.contains("sig_CLAUDE_T1"),
+        "KPU4_M08_UNIT: T1 after cut omitted: {body2}"
+    );
+    assert!(
+        body2.contains("sig_CLAUDE_T2_OPEN"),
+        "open-turn T2 at/after thinking_cut_before_item preserved: {body2}"
+    );
+}

@@ -358,6 +358,7 @@ async fn create_test_actor_inner(
         transient_retries_prompt_total: std::cell::Cell::new(0),
         pending_switch_projection: std::cell::Cell::new(false),
         switch_projection_unacked: std::cell::Cell::new(false),
+        native_form_latch: Default::default(),
         transient_episode_start: std::cell::Cell::new(None),
         status_wake: Default::default(),
         session_info: SessionInfo {

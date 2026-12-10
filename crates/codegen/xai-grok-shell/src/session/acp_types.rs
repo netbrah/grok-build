@@ -697,6 +697,12 @@ pub struct StartupHints {
     /// option 3). Not on the wire.
     #[serde(skip)]
     pub defer_history_install: bool,
+    /// Persisted or fork-inherited ruling-8/9/10/14 session form latch.
+    /// `Some(saved)` restores verbatim (`ResumePost` / `ForkSplice`);
+    /// `None` triggers conservative pre-port `ResumePre` detection on loaded history.
+    /// Not on the wire.
+    #[serde(skip)]
+    pub inherited_native_form_latch: Option<crate::session::persistence::NativeFormLatch>,
 }
 
 impl StartupHints {

@@ -591,6 +591,12 @@ fn fork_summary(
         fork_context_source: options.fork_context_source.clone(),
         fork_parent_prompt_id: options.fork_parent_prompt_id.clone(),
         inherited_prefix_len: counters.inherited_prefix_len,
+        native_form_latch: source.native_form_latch.map(|mut latch| {
+            if options.strip_reasoning {
+                latch.thinking_cut_after_item = None;
+            }
+            latch
+        }),
         hidden: None,
         source_workspace_dir: options.source_workspace_dir.clone(),
         git_root_dir: None,

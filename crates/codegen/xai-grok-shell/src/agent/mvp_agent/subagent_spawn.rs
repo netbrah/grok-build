@@ -247,6 +247,9 @@ impl MvpAgent {
         let inherited_tool_overrides = parent_handle
             .as_ref()
             .and_then(|ps| ps.resolved_tool_overrides.load_full().map(|o| (*o).clone()));
+        let parent_native_form_latch = parent_handle
+            .as_ref()
+            .map(|ps| *ps.native_form_latch.lock());
         let memory_config = self.memory_config_snapshot();
         let mut ctx = crate::agent::subagent::SubagentSpawnContext {
             lsp: parent_lsp,
@@ -278,6 +281,7 @@ impl MvpAgent {
                 .active_message_parent_prompt_index
                 .clone(),
             inherited_tool_overrides,
+            parent_native_form_latch,
             yolo_mode,
             subagent_event_tx: self.subagent_event_tx.event_sender().0,
             parent_depth,
