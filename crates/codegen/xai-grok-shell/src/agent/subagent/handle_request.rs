@@ -1224,6 +1224,31 @@ pub(crate) async fn run_shell_child(
     let task_prompt_text = prompt.clone();
     let (mut forked_conversation, mut inherited_prefix_len) =
         (forked_conversation, inherited_prefix_len.unwrap_or(0));
+    // Ruling 9 (kp-u4): a fork child inherits its parent's session form latch
+    // (d2_sent_since_cut + thinking cut index) alongside `inherited_prefix_len`.
+    let mut inherited_native_form_latch = match context_source {
+        InitialContextSource::Forked => {
+            if verbatim_mirror_fork
+                || forked_conversation.iter().any(|item| {
+                    matches!(
+                        item,
+                        xai_grok_sampling_types::conversation::ConversationItem::Discovery { .. }
+                    )
+                })
+            {
+                ctx.parent_native_form_latch
+            } else {
+                Some(crate::session::persistence::NativeFormLatch::default())
+            }
+        }
+        InitialContextSource::Resumed => std::fs::read(child_session_dir.join("summary.json"))
+            .ok()
+            .and_then(|bytes| {
+                serde_json::from_slice::<crate::session::persistence::Summary>(&bytes).ok()
+            })
+            .and_then(|summary| summary.native_form_latch),
+        InitialContextSource::New => Some(crate::session::persistence::NativeFormLatch::default()),
+    };
     // v2 native spawn: the first agent message is seeded into the child's
     // initial conversation as the untrusted-marker item (source parity,
     // open-grok@240c99c9 handle_request.rs:839; WT route dimensions as
@@ -1252,6 +1277,9 @@ pub(crate) async fn run_shell_child(
         let insert_at = inherited_prefix_len.min(forked_conversation.len());
         forked_conversation.insert(insert_at, reminder);
         inherited_prefix_len += 1;
+        if let Some(ref mut latch) = inherited_native_form_latch {
+            latch.shift_for_insert(insert_at);
+        }
     }
     let effective_source_str = match &context_source {
         InitialContextSource::New => "new",
@@ -1772,6 +1800,7 @@ pub(crate) async fn run_shell_child(
             preserve_inherited_system: verbatim_mirror_fork,
             parent_cwd: Some(ctx.parent_cwd.clone()),
             defer_history_install: is_wake,
+            inherited_native_form_latch,
             ..Default::default()
         },
         xai_grok_workspace::permission::ClientType::Generic,

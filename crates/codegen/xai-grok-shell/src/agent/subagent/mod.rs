@@ -237,6 +237,9 @@ pub(crate) struct SubagentSpawnContext {
     pub active_message_parent_prompt_index: Arc<std::sync::atomic::AtomicUsize>,
     /// The parent's cutoff at spawn, applied to the child's first turn. `None` if unset.
     pub inherited_tool_overrides: Option<xai_grok_sampling_types::ToolOverrides>,
+    /// Ruling 9 (kp-u4): snapshot of the parent's session form latch at spawn,
+    /// inherited by fork children alongside `inherited_prefix_len`.
+    pub parent_native_form_latch: Option<crate::session::persistence::NativeFormLatch>,
     pub yolo_mode: bool,
     pub subagent_event_tx: mpsc::UnboundedSender<SubagentEvent>,
     pub parent_depth: u32,
@@ -1344,6 +1347,7 @@ fn stamp_live_fork_session_metadata(
     model_id: &str,
     inherited_prefix_len: Option<usize>,
     fork_context_source: &str,
+    native_form_latch: Option<crate::session::persistence::NativeFormLatch>,
 ) {
     let dir = match session::persistence::ensure_owner_only_session_dir(child_session_info) {
         Ok(dir) => dir,
@@ -1368,6 +1372,9 @@ fn stamp_live_fork_session_metadata(
     summary.parent_session_id = Some(parent_session_id.to_string());
     summary.fork_parent_prompt_id = parent_prompt_id;
     summary.inherited_prefix_len = inherited_prefix_len;
+    if let Some(latch) = native_form_latch {
+        summary.native_form_latch = Some(latch);
+    }
     summary.forked_at = Some(chrono::Utc::now());
     if let Ok(bytes) = serde_json::to_vec_pretty(summary)
         && let Err(e) = std::fs::write(&summary_path, bytes)
@@ -1719,6 +1726,7 @@ async fn bootstrap_initial_context(
                     effective_model_id,
                     Some(2),
                     "forked_digest",
+                    Some(crate::session::persistence::NativeFormLatch::default()),
                 );
             }
             return BootstrapInitialContext::Ready(ctx_out);
@@ -1744,6 +1752,7 @@ async fn bootstrap_initial_context(
                 effective_model_id,
                 ctx_out.prefix_len,
                 marker,
+                ctx.parent_native_form_latch,
             );
         }
         return BootstrapInitialContext::Ready(ctx_out);
@@ -1809,6 +1818,7 @@ async fn bootstrap_initial_context(
                 effective_model_id,
                 ctx_out.prefix_len,
                 marker,
+                ctx.parent_native_form_latch,
             );
         }
         return BootstrapInitialContext::Ready(ctx_out);
@@ -1884,6 +1894,7 @@ async fn bootstrap_initial_context(
                         effective_model_id,
                         Some(2),
                         "forked_digest",
+                        Some(crate::session::persistence::NativeFormLatch::default()),
                     );
                 }
                 BootstrapInitialContext::Ready(ctx_out)

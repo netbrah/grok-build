@@ -36,6 +36,7 @@ At the cutover, remove the `ROW_SELECTOR_OPT_IN` wrapper and the directive comme
 
 These go together at the cutover:
 
-- `select_native_history`: drop the pin.
+- `select_native_history`: drop the pin. Condition (øp, 2026-12-07 20:09 ET), verbatim: "Do not drop the production selector pin until a fix lands and a 300-tool Selected session completes live."
 - `current_row_native_history`: drop the early return.
+- `side_call.rs` (`prepare_side_call`): move from `select_native_history(..., false)` onto `vote_native_history(..., &[] as &[ToolSpec], |spec| spec.name.as_str()).settle(&[])` so no non-test caller outside `switch_projection.rs` invokes `select_native_history` directly.
 - `turn.rs`: decide whether the local tool-search guard stays Selected-only.

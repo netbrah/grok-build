@@ -90,17 +90,21 @@ impl NativeHistorySession {
             )),
             cwd: "/tmp".into(),
         });
-        let history = if resumed {
+        let (history, resumed_latch, resumed_prefix_len) = if resumed {
             use crate::session::storage::StorageAdapter;
-            crate::session::storage::JsonlStorageAdapter::with_explicit_session_dir(
+            let loaded = crate::session::storage::JsonlStorageAdapter::with_explicit_session_dir(
                 directory.path().to_path_buf(),
             )
             .load_session(&info)
             .await
-            .unwrap()
-            .chat_history
+            .unwrap();
+            let latch = crate::session::persistence::NativeFormLatch::resolve_initial(
+                loaded.summary.native_form_latch,
+                &loaded.chat_history,
+            );
+            (loaded.chat_history, latch, loaded.summary.inherited_prefix_len)
         } else {
-            Vec::new()
+            (Vec::new(), Default::default(), None)
         };
         if let Some(fixture_info) = selected_self_reference_tests::fixture_info() {
             info = fixture_info;
@@ -193,6 +197,10 @@ impl NativeHistorySession {
             );
         }
         actor.session_info = info;
+        *actor.native_form_latch.lock() = resumed_latch;
+        if resumed_prefix_len.is_some() {
+            actor.startup_hints.inherited_prefix_len = resumed_prefix_len;
+        }
         actor.max_retries = max_attempts;
         // These fixtures declare sampler attempts, not turn-level recovery attempts.
         actor.transient_retry_enabled = false;
@@ -17887,17 +17895,26 @@ enum Kpn9History {
     /// Only the Messages bridge pair is declared: the post-strip surface is
     /// empty, so every site reads Inactive (ruling 1).
     BridgeOnly,
+    /// Ruling 8 session form latch is set (`d2_sent_since_cut = true`):
+    /// every site stays Inactive until compaction clears the latch.
+    Latched,
     /// Admitted Messages with searchable tools and no client-kind discovery:
     /// every site reads Selected.
     Plain,
 }
 
 /// n9 (harness-lead ruling, commitcomment-213908647): every production site that
-/// re-derives the native mode reads the post-strip surface and the client-kind
-/// demote, as the primary turn does. One history, one admitted Messages row,
-/// row selector on: primary (`turn.rs`), side call (`parent_cached_request`),
-/// compaction (`prepare_compaction_tool_surface`), and the idle model switch
-/// (`handle_set_session_model`) must agree.
+/// re-derives the native mode reads the post-strip surface, the form latch
+/// (ruling 8), and the non-raw discovery demote (rulings 2 & 4), as the primary
+/// turn does. One history, one admitted Messages row, row selector on:
+/// primary (`turn.rs`), `current_row_native_history` (`switch_projection.rs`),
+/// side call (`parent_cached_request`), compaction (`prepare_compaction_tool_surface`),
+/// and the idle model switch (`handle_set_session_model`) must agree.
+///
+/// Note (#45 nit 5): mode parity is parity of the settled `NativeHistoryRequirement`,
+/// NOT of `request.search_admission` — side calls and compaction compute
+/// `SearchAdmission::for_row` before the Messages bridge strip, whereas the primary
+/// turn strips `effective_tools` before `for_row`.
 fn kpn9_mode_parity(shape: Kpn9History) {
     use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::{
         Inactive, Selected,
@@ -17924,10 +17941,15 @@ fn kpn9_mode_parity(shape: Kpn9History) {
                             .await;
                     }
                     Kpn9History::BridgeOnly => kpu3_bridge_only(&actor).await,
+                    Kpn9History::Latched => {
+                        actor.native_form_latch.lock().d2_sent_since_cut = true;
+                    }
                     Kpn9History::Plain => {}
                 }
                 let expected = match shape {
-                    Kpn9History::ClientDiscovery | Kpn9History::BridgeOnly => Inactive,
+                    Kpn9History::ClientDiscovery
+                    | Kpn9History::BridgeOnly
+                    | Kpn9History::Latched => Inactive,
                     Kpn9History::Plain => Selected,
                 };
                 kpu3_reset_counts();
@@ -17936,6 +17958,9 @@ fn kpn9_mode_parity(shape: Kpn9History) {
                 let _ = run_native_history_prompt(&actor, "kpn9 primary", "kpn9-primary").await;
                 let primary = super::switch_projection::PRIMARY_NATIVE_SELECTIONS
                     .with(|log| log.borrow().last().map(|row| row.requirement));
+
+                // current_row_native_history (5th parity site, #45 nit 1).
+                let current_row = Some(actor.current_row_native_history().await);
 
                 // Side call: the production AuxCall shape over the same history.
                 let setup = actor.prepare_side_call().await.expect("kpn9 side-call setup");
@@ -17984,9 +18009,9 @@ fn kpn9_mode_parity(shape: Kpn9History) {
                     .map(|arm| if arm == "native" { Selected } else { Inactive });
 
                 assert_eq!(
-                    [primary, side_call, compaction, model_switch],
-                    [Some(expected); 4],
-                    "KPN9_MODE_PARITY {shape:?}: [primary, side_call, compaction, model_switch]"
+                    [primary, current_row, side_call, compaction, model_switch],
+                    [Some(expected); 5],
+                    "KPN9_MODE_PARITY {shape:?}: [primary, current_row, side_call, compaction, model_switch]"
                 );
                 assert_eq!(kpu3_defects(), 0, "KPN9_NO_DEFECT {shape:?}: no site reached a defect path");
             });
@@ -18005,12 +18030,18 @@ fn kpn9_mode_parity_bridge_only_is_inactive_at_every_site() {
 }
 
 #[test]
+fn kpn9_mode_parity_latched_is_inactive_at_every_site() {
+    kpn9_mode_parity(Kpn9History::Latched);
+}
+
+#[test]
 fn kpn9_mode_parity_plain_is_selected_at_every_site() {
     kpn9_mode_parity(Kpn9History::Plain);
 }
 
 include!("accepted_evidence_tests.rs");
 include!("n15_reconcile_tests.rs");
+include!("kp_u4_cutover_policy_tests.rs");
 
 /// kp-wedge (c), formal's ruling (SpawnInstall.tla, lab@d72dc75): the spawn path's history
 /// install is `replace_conversation_guarded(R)` only. Memory holds the loaded history (no

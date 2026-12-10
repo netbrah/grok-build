@@ -1537,13 +1537,20 @@ pub(crate) async fn spawn_session_actor(
     save_prompt_context(&session_info, &prompt_context);
     let is_subagent_spawn = startup_hints.is_subagent;
     let session_non_interactive = startup_hints.non_interactive;
-    install_system_prompt(
+    let mut initial_native_form_latch =
+        crate::session::persistence::NativeFormLatch::resolve_initial(
+            startup_hints.inherited_native_form_latch,
+            &conversation,
+        );
+    if install_system_prompt(
         &mut conversation,
         &mut startup_hints.inherited_prefix_len,
         is_subagent_spawn,
         startup_hints.preserve_inherited_system,
         &system_prompt,
-    );
+    ) {
+        initial_native_form_latch.shift_for_insert(0);
+    }
     if !is_subagent_spawn && reconcile_resumed_memory_section(&mut conversation, &system_prompt) {
         tracing::info!(
             target: xai_grok_telemetry::memory_log::TARGET,
@@ -1564,7 +1571,9 @@ pub(crate) async fn spawn_session_actor(
         if let Some(ref mut len) = startup_hints.inherited_prefix_len {
             *len += 1;
         }
+        initial_native_form_latch.shift_for_insert(insert_at);
     }
+    let native_form_latch = std::sync::Arc::new(parking_lot::Mutex::new(initial_native_form_latch));
     if let Some(section) = agent.agents_md_section()
         && should_set_classifier_project_instructions(
             owns_permission_manager,
@@ -1951,6 +1960,7 @@ pub(crate) async fn spawn_session_actor(
         transient_retries_prompt_total: std::cell::Cell::new(0),
         pending_switch_projection: std::cell::Cell::new(false),
         switch_projection_unacked: std::cell::Cell::new(false),
+        native_form_latch: native_form_latch.clone(),
         transient_episode_start: std::cell::Cell::new(None),
         auth_method_id,
         model_auth_memo: std::cell::RefCell::new(None),
@@ -2608,6 +2618,7 @@ pub(crate) async fn spawn_session_actor(
         ask_user_question_enabled,
         non_interactive: session_non_interactive,
         plan_mode: plan_mode.clone(),
+        native_form_latch,
         force_compact,
         permission_handle: permissions_for_handle,
         attribution_callback: attribution_callback_for_handle,
@@ -2830,10 +2841,7 @@ pub(crate) async fn spawn_session_on_thread(
         Some(ctx) => tracing::info_span!(parent: &ctx.parent, "spawn.history_load"),
         None => tracing::info_span!("spawn.history_load"),
     };
-    let join_handle = std::thread::Builder::new()
-        .name(thread_name)
-        .stack_size(session_thread_stack_size())
-        .spawn(move || {
+    let session_thread_body = move || {
             let (initial_last_compaction, initial_prompt_texts) = {
                 let _history_load_span = history_load_span.entered();
                 let session_dir = crate::session::persistence::session_dir(
@@ -3038,7 +3046,14 @@ pub(crate) async fn spawn_session_on_thread(
             };
             local.block_on(&rt, actor_main);
             rt.block_on(xai_grok_telemetry::session_ctx::drain_at_session_exit());
-        });
+    };
+    #[cfg(test)]
+    let session_thread_body =
+        super::switch_projection::row_selector_opt_in_carry(session_thread_body);
+    let join_handle = std::thread::Builder::new()
+        .name(thread_name)
+        .stack_size(session_thread_stack_size())
+        .spawn(session_thread_body);
     let join_handle = match join_handle {
         Ok(h) => h,
         Err(e) => {

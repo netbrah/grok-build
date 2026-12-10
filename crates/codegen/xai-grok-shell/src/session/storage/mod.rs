@@ -1422,6 +1422,12 @@ pub trait StorageAdapter: Send + Sync {
         state: &crate::session::plan_mode::PlanModeSnapshot,
     ) -> io::Result<()>;
 
+    async fn update_native_form_latch(
+        &self,
+        info: &Info,
+        latch: crate::session::persistence::NativeFormLatch,
+    ) -> io::Result<()>;
+
     async fn write_signals(&self, info: &Info, signals: &SessionSignals) -> io::Result<()>;
 
     async fn read_usage(
