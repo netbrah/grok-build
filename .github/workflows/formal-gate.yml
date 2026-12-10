@@ -91,10 +91,9 @@ jobs:
       # restores, not a rewritten cache. A restored cache that fails is reinstalled.
       - name: Check kani
         id: kani-check
-        env:
-          KANI_HASHES: $HOME/.kani/formal-gate-kani.sha256
         run: |
           set -o pipefail
+          KANI_HASHES="$HOME/.kani/formal-gate-kani.sha256"
           ok=true
           ver=$(cargo kani --version 2>&1) || ok=false
           echo "$ver"
@@ -128,9 +127,8 @@ jobs:
       # that later restores are checked against.
       - name: Record kani hashes after install
         if: steps.kani-cache.outputs.cache-hit != 'true' || steps.kani-check.outputs.ok != 'true'
-        env:
-          KANI_HASHES: $HOME/.kani/formal-gate-kani.sha256
         run: |
+          KANI_HASHES="$HOME/.kani/formal-gate-kani.sha256"
           # No pipe into grep -q: it exits early and cargo dies of SIGPIPE (141).
           ver=$(cargo kani --version 2>&1) || { echo "$ver"; exit 1; }
           echo "$ver"
