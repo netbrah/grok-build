@@ -12,10 +12,10 @@ static TURNS_ACTIVE: xai_grok_telemetry::activity::ActivityGauge =
     xai_grok_telemetry::activity::ActivityGauge::work(
         xai_grok_telemetry::activity::TURNS_ACTIVE_KEY,
     );
-/// Expensive MCP search executions per turn; over-budget calls still receive empty outputs.
-const MAX_DISCOVERY_SEARCHES_PER_TURN: u32 = 4;
+/// Expensive MCP searches without ordinary tool progress; capped calls still receive outputs.
+const MAX_DISCOVERY_SEARCHES_WITHOUT_PROGRESS: u32 = 4;
 /// Discovery-only continuations are bounded independently of accepted-call pairing.
-const MAX_DISCOVERY_FOLLOWUPS_PER_TURN: u32 = 4;
+const MAX_DISCOVERY_FOLLOWUPS_WITHOUT_PROGRESS: u32 = 4;
 /// H2 (apex-waj.57, R4): the hard ceiling on an answer's `tools` array — the search
 /// declaration's documented default `limit`. Both the call's own `limit` and this
 /// constant cap the number of tool definitions the answer carries.
@@ -2935,8 +2935,9 @@ impl SessionActor {
         > = None;
         let mut identical_tool_calls = IdenticalToolCallRun::default();
         let mut todo_gate_fires: u32 = 0;
-        let mut discovery_searches_this_turn: u32 = 0;
-        let mut discovery_followups_this_turn: u32 = 0;
+        let mut discovery_searches_without_progress: u32 = 0;
+        let mut discovery_followups_without_progress: u32 = 0;
+        let mut discovery_pause_reminded: bool = false;
         // Committed provider outputs and harness answers share the same per-call guard.
         let mut answered_discovery_call_ids: std::collections::HashSet<String> =
             std::collections::HashSet::new();
@@ -4198,15 +4199,23 @@ impl SessionActor {
                         ));
                 }
             }
+            if !tool_calls.is_empty() {
+                discovery_searches_without_progress = 0;
+                discovery_followups_without_progress = 0;
+                discovery_pause_reminded = false;
+            }
             answered_discovery_call_ids.extend(answered_in_response);
             // Pair committed client calls before Length retry or ordinary-tool dispatch.
             let mut answered_any = false;
+            let mut discovery_search_paused = false;
             for (call_id, query, limit) in &pending_discovery_calls {
                 if answered_discovery_call_ids.contains(call_id) {
                     continue;
                 }
-                let results = if discovery_searches_this_turn < MAX_DISCOVERY_SEARCHES_PER_TURN {
-                    discovery_searches_this_turn += 1;
+                let results = if discovery_searches_without_progress
+                    < MAX_DISCOVERY_SEARCHES_WITHOUT_PROGRESS
+                {
+                    discovery_searches_without_progress += 1;
                     let capped = (*limit).min(DISCOVERY_ANSWER_TOOL_CEILING) as usize;
                     if recovery_policy == NativeMcpRecoveryPolicy::Responses {
                         self.retry_native_mcp_auth(&mut turn_sampling.native_mcp_recovery)
@@ -4214,6 +4223,7 @@ impl SessionActor {
                     }
                     self.tool_search_results(query, capped)
                 } else {
+                    discovery_search_paused = true;
                     Vec::new()
                 };
                 let tools: Vec<serde_json::Value> = results
@@ -4253,9 +4263,33 @@ impl SessionActor {
                     call_id = %call_id,
                     result_count,
                     tools_dropped,
-                    discovery_searches_this_turn,
+                    discovery_searches_without_progress,
                     "tool_search answer arm: appended paired tool_search_output"
                 );
+            }
+            if discovery_search_paused
+                && !discovery_pause_reminded
+                && (!tool_calls.is_empty()
+                    || discovery_followups_without_progress
+                        <= MAX_DISCOVERY_FOLLOWUPS_WITHOUT_PROGRESS)
+            {
+                discovery_pause_reminded = true;
+                let reminder = super::reminders::wrap_in_reminder_tag(
+                    &format!(
+                        "Tool search is paused after {MAX_DISCOVERY_SEARCHES_WITHOUT_PROGRESS} searches without using a tool; use the tools already loaded or answer."
+                    ),
+                    "system-reminder",
+                );
+                if !tool_calls.is_empty() && !self.native_inputs_held().await {
+                    // Flush after ordinary tool results so the reminder cannot split their pairing run.
+                    self.pending_skill_reminders.lock().push(reminder);
+                } else {
+                    self.hold_or_push_user_item(
+                        reminder,
+                        super::interjection::HeldSource::SkillReminder,
+                    )
+                    .await?;
+                }
             }
             if let Some(text) = fallback_text {
                 tracing::warn!(
@@ -4369,12 +4403,26 @@ impl SessionActor {
                     super::length_salvage::SalvageStep::None => {}
                 }
             }
+            let mut stopped_on_discovery_exhaustion = false;
             if tool_calls.is_empty() {
-                if answered_any && discovery_followups_this_turn < MAX_DISCOVERY_FOLLOWUPS_PER_TURN
-                {
-                    discovery_followups_this_turn += 1;
-                    salvage.step_boundary();
-                    continue;
+                if answered_any {
+                    // One final follow-up delivers the paused search answer and reminder.
+                    if discovery_followups_without_progress
+                        < MAX_DISCOVERY_FOLLOWUPS_WITHOUT_PROGRESS
+                        || (discovery_search_paused
+                            && discovery_followups_without_progress
+                                == MAX_DISCOVERY_FOLLOWUPS_WITHOUT_PROGRESS)
+                    {
+                        discovery_followups_without_progress += 1;
+                        salvage.step_boundary();
+                        continue;
+                    }
+                    tracing::warn!(
+                        prompt_id = %req_id,
+                        discovery_followups_without_progress,
+                        "tool search follow-up limit exhausted — stopping turn"
+                    );
+                    stopped_on_discovery_exhaustion = true;
                 }
                 if !schema_ok
                     && !turn_refused
@@ -4449,6 +4497,17 @@ impl SessionActor {
                         "Drained late interjection(s) or parent Steer(s) during turn-end bookkeeping; continuing"
                     );
                     continue;
+                }
+                if stopped_on_discovery_exhaustion {
+                    self.send_update(
+                        acp::SessionUpdate::AgentMessageChunk(acp::ContentChunk::new(
+                            acp::ContentBlock::Text(acp::TextContent::new(
+                                "The turn stopped because the model kept searching for tools without using one.",
+                            )),
+                        )),
+                        None,
+                    )
+                    .await;
                 }
                 let structured_output = match (
                     structured_output_validator.as_ref(),
