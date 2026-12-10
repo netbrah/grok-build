@@ -17868,14 +17868,20 @@ fn kp_disc_selected_view_coordinates_leave_source_only_links_out_of_the_derivati
 // snapshot length a result that landed in the window is inside the base and the image drops it.
 // ---------------------------------------------------------------------------
 
-/// The compaction's retention read: the live pending items and the conversation length at the read.
+/// The compaction's history read and retention read: the conversation length at the read, and the
+/// live pending items before it.
 async fn kp_race_retention_read(actor: &mut ChatStateActor) -> (Vec<ConversationItem>, usize) {
+    let history_len = actor.state.conversation.len();
+    (kp_race_retention_before(actor, history_len).await, history_len)
+}
+
+/// The retention read for a history read of `before` items.
+async fn kp_race_retention_before(actor: &mut ChatStateActor, before: usize) -> Vec<ConversationItem> {
     let (reply, read) = tokio::sync::oneshot::channel();
     actor
-        .handle_command(crate::commands::ChatStateCommand::LivePendingDiscoveryItems { reply })
+        .handle_command(crate::commands::ChatStateCommand::LivePendingDiscoveryItems { before, reply })
         .await;
-    let read = read.await.unwrap();
-    (read.items, read.conversation_len)
+    read.await.unwrap()
 }
 
 /// The compaction's replace, as the acked command the shell sends.
@@ -17903,6 +17909,31 @@ fn kp_race_result_ids(items: &[ConversationItem]) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+/// The retention read stops at the history read: a pending result that landed after it is the
+/// replace's window, which the replace carries, so the read must not return it too.
+#[tokio::test]
+async fn kp_race_retention_read_leaves_items_after_the_history_read_to_the_window() {
+    let (base, items) = kp_disc_live_parallel();
+    let disk = KpbDisk::with(&base);
+    let mut actor = kpb_session(&items, &disk).await;
+    let history_len = actor.state.conversation.len();
+    actor.push_tool_result(ConversationItem::tool_result("c1", "kp-race result after the history read"));
+    let retained = kp_race_retention_before(&mut actor, history_len).await;
+    assert!(!retained.is_empty(), "setup: the group is live pending");
+    assert!(
+        kp_race_result_ids(&retained).is_empty(),
+        "the retention returned a result from the window: {:?}",
+        kp_race_result_ids(&retained)
+    );
+    let covering = actor.state.conversation.len();
+    let with_window = kp_race_retention_before(&mut actor, covering).await;
+    assert_eq!(
+        kp_race_result_ids(&with_window),
+        vec!["c1".to_string()],
+        "setup: a retention read that covers the result returns it"
+    );
 }
 
 /// The settling path (a compound authority): c1's result is pushed after the retention read and
@@ -18137,6 +18168,76 @@ async fn kp_race_carried_result_goes_after_its_group_before_the_summary_on_the_c
         Ok(()),
         "the checkpoint no longer describes memory"
     );
+}
+
+/// kp-compact-summary (3): the window holds a second response the actor captured natively (a
+/// Discovery `server_tool_use` and a client call, so the checkpoint gets a new link and a Waiting
+/// ledger entry), not an item pushed outside the capture. The compound replace must keep both
+/// groups live, carry the response in order, and leave the checkpoint matching memory; a later
+/// result for the new call must then find its call. The disk models the legacy head
+/// (`with_legacy_head`): the capture re-anchors memory on its own transaction, and a disk that does
+/// not model the head makes every later compound defer on the anchor check.
+#[tokio::test]
+async fn kp_race_window_response_captured_natively_survives_the_compound_replace() {
+    use crate::persistence::native::{NativeAppendAck, NativePrimaryPublication};
+    use xai_grok_sampling_types::conversation::native_search_history::NativeEvidenceEvent;
+    let (base, items) = kp_disc_live_parallel();
+    let disk = KpbDisk::with_legacy_head(&base);
+    let mut actor = kpb_session(&items, &disk).await;
+    assert!(actor.rewrites_settle(), "setup: the settling path");
+    let (retained, snapshot_len) = kp_race_retention_read(&mut actor).await;
+    assert!(!retained.is_empty(), "setup: the group is live pending");
+    let lineage = actor.state.native.lineage.clone().expect("setup: a native lineage");
+    let lease = actor
+        .begin_native_capture(lineage, "kp-sum-window".into(), 2, None, NativePrimaryPublication::Legacy)
+        .expect("setup: the window capture begins");
+    let attempt = s3l_attempt(
+        S3lProfile::Observed,
+        1,
+        "tool_use",
+        vec![
+            s3l_json!({"type":"server_tool_use","id":"s2","name":"tool_search_tool_regex","input":{"query":"fetch"}}),
+            s3l_json!({"type":"tool_use","id":"c9","name":"alpha__lookup","input":{}}),
+        ],
+    );
+    let outputs = s3l_output_items(&attempt);
+    let ack = actor
+        .append_native_evidence("kp-sum-window".into(), lease, NativeEvidenceEvent::Attempt(attempt))
+        .await
+        .expect("setup: the window response is captured");
+    assert!(matches!(ack, NativeAppendAck::Applied { .. }), "setup: {ack:?}");
+    for output in outputs {
+        actor.push_model_output(output);
+    }
+    let mut image = vec![ConversationItem::user("kp-race summary")];
+    image.extend(retained);
+    assert!(
+        kp_race_replace(&mut actor, image, snapshot_len).await,
+        "the compaction did not install over a natively captured window response"
+    );
+    let calls: Vec<String> = actor
+        .state
+        .conversation
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::Assistant(assistant) => Some(assistant.tool_calls.iter().map(|c| c.id.to_string())),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(calls.contains(&"c9".to_string()), "the captured call was dropped: {calls:?}");
+    assert_eq!(
+        actor.state.native.checkpoint.as_ref().unwrap().matches_history(&actor.state.conversation),
+        Ok(()),
+        "the checkpoint no longer describes memory"
+    );
+    let live = kpb_states(actor.state.native.checkpoint.as_ref().unwrap())
+        .into_iter()
+        .filter(|state| state == "LivePending")
+        .count();
+    assert_eq!(live, 2, "both groups must stay live pending");
+    actor.push_tool_result(ConversationItem::tool_result("c9", "after the replace c9"));
+    assert_eq!(kp_race_result_ids(&actor.state.conversation), vec!["c9".to_string()]);
 }
 
 /// An item that is not a tool result lands in the window (an assistant note). It is chronologically

@@ -118,12 +118,12 @@ impl ChatStateHandle {
     }
 
     /// Conversation items belonging to live pending Discovery groups (and their waiting client
-    /// tool call / result tail), in conversation order, so compaction preserves them, with the
-    /// conversation length at the read (pass it to
-    /// [`Self::replace_conversation_for_compaction_acked`]).
-    pub async fn live_pending_discovery_items(&self) -> crate::LivePendingDiscovery {
+    /// tool call / result tail) before index `before`, in conversation order, so compaction
+    /// preserves them. `before` is the length of the history read the compaction was built from;
+    /// the rest is carried by [`Self::replace_conversation_for_compaction_acked`].
+    pub async fn live_pending_discovery_items(&self, before: usize) -> Vec<ConversationItem> {
         self.query("LivePendingDiscoveryItems", |reply| {
-            ChatStateCommand::LivePendingDiscoveryItems { reply }
+            ChatStateCommand::LivePendingDiscoveryItems { before, reply }
         })
         .await
         .unwrap_or_default()
