@@ -1,4 +1,8 @@
 /target
+# Build outputs under any crate dir (a per-crate CARGO_TARGET_DIR once committed crates/target).
+crates/target/
+*/target/
+**/target/
 **/*.rs.bk
 .DS_Store
 .codegraph/

@@ -2783,12 +2783,12 @@ fn kp_compact_race_carried_result_sits_right_after_its_call_on_the_wire() {
 }
 
 /// (2) The hook shortens memory by one item (a guarded replace that installs) after the
-/// retention read, so the snapshot is longer than memory. The compaction must then be refused
-/// with `compaction_not_committed`, and memory stays as the shortening left it. A shell that
-/// passes `0` as the snapshot disables the stale-snapshot check for every compaction, so it
-/// installs the stale image here and fails this test.
+/// retention read, so the snapshot is longer than memory. The first replace is refused, and the
+/// retry (kp-compact-retry) compacts the shortened history: the removed item is not brought back.
+/// A shell that passes `0` as the snapshot disables the stale-snapshot check, so it installs the
+/// stale image, removed item included, and fails this test.
 #[test]
-fn kp_compact_race_memory_shortened_after_the_retention_read_refuses_the_compaction() {
+fn kp_compact_race_memory_shortened_after_the_retention_read_retries_from_the_shorter_history() {
     n15_local(async {
         let fixture = kp_disc_parallel_pending_fixture(1).await;
         let handle = fixture.session.actor.chat_state_handle.clone();
@@ -2798,15 +2798,16 @@ fn kp_compact_race_memory_shortened_after_the_retention_read_refuses_the_compact
             *slot.borrow_mut() = Some(Box::new(move || {
                 Box::pin(async move {
                     let mut shorter = handle.get_conversation().await;
-                    shorter.pop();
+                    let removed = shorter.pop().unwrap();
                     assert!(
                         handle.replace_conversation_guarded_acked(shorter).await,
                         "setup: the shortening replace installed"
                     );
-                    *record.lock().unwrap() = handle.get_conversation().await;
+                    *record.lock().unwrap() = vec![removed];
                 })
             }));
         });
+        fixture.server.enqueue_response("/v1/messages", kp_bud_summary());
         fixture.server.enqueue_response("/v1/messages", kp_bud_summary());
         let compacted = fixture
             .session
@@ -2821,18 +2822,16 @@ fn kp_compact_race_memory_shortened_after_the_retention_read_refuses_the_compact
                 false,
             )
             .await;
-        let error = format!("{:?}", compacted.as_ref().err());
-        assert!(
-            compacted.is_err() && error.contains("compaction_not_committed"),
-            "the compaction over a shortened history was not refused: {compacted:?}"
-        );
+        fixture.fifo_flush().await;
+        assert!(compacted.is_ok(), "the compaction did not retry over the shortened history: {compacted:?}");
         let mem = n15_memory(&fixture).await;
-        assert_eq!(
-            n15_jsonl(&mem),
-            n15_jsonl(&shortened.lock().unwrap()),
-            "memory changed after the refused compaction: {}",
+        let removed = serde_json::to_string(&shortened.lock().unwrap()[0]).unwrap();
+        assert!(
+            !mem.iter().any(|item| serde_json::to_string(item).unwrap() == removed),
+            "the item the shortening removed came back: {}",
             kp_disc_kinds(&mem)
         );
+        assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&mem), "memory and chat file disagree");
     });
 }
 
@@ -3106,55 +3105,191 @@ fn kp_compact_summary_prompt_and_agent_message_during_the_summary_appear_once() 
     });
 }
 
-/// kp-compact-summary review: a new prompt lands during the summary call and repairs the dangling
-/// call inside the summarised prefix (a synthetic result is inserted at memory[..history_len]), so
-/// the window would start one item early. The compaction must be refused, and memory stays as the
-/// repair left it.
+/// kp-compact-retry: a new prompt lands during the summary call and its synthetic cancel insert
+/// answers the open call inside the summarised prefix, so the prefix digest no longer matches and
+/// the first replace is refused. The compaction retries once from a fresh history read (which holds
+/// the insert and the prompt), and that one installs: the steer and the synthetic result are each
+/// in memory once, and the chat file agrees.
 #[test]
-fn kp_compact_summary_prefix_repaired_during_the_summary_refuses_the_compaction() {
+fn kp_compact_retry_cancel_insert_in_the_prefix_retries_once_and_installs() {
     n15_local(async {
         let fixture = kp_disc_parallel_pending_fixture(1).await;
         let handle = fixture.session.actor.chat_state_handle.clone();
         // The unanswered call (par_b) is not the last item: the repair inserts its result inside
         // the prefix, not at its end.
         handle.push_assistant_response(ConversationItem::assistant("kp-pref note after the open call"));
-        let after_hook = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let record = after_hook.clone();
+        let reads = kp_retry_arm_history_hook(
+            1,
+            std::rc::Rc::new(move |round: usize| {
+                let handle = handle.clone();
+                Box::pin(async move {
+                    if round == 0 {
+                        handle.push_user_message(ConversationItem::user("<user_query>\nkp-pref steer\n</user_query>"));
+                    }
+                }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>
+            }),
+        );
+        let compacted = kp_retry_compact(&fixture, 2).await;
+        let mem = n15_memory(&fixture).await;
+        assert!(compacted.is_ok(), "the compaction did not retry over the changed prefix: {compacted:?}; {}", kp_disc_kinds(&mem));
+        assert_eq!(reads.get(), 2, "the compaction did not take a fresh history read for its retry");
+        assert_eq!(kp_win_occurrences(&mem, "kp-pref steer"), 1, "the steer is missing or twice: {}", kp_disc_kinds(&mem));
+        assert_eq!(
+            kp_disc_result_ids(&mem).iter().filter(|id| id.as_str() == "toolu_kp_par_b").count(),
+            1,
+            "the open call's synthetic result is missing or twice: {}",
+            kp_disc_kinds(&mem)
+        );
+        assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&mem), "memory and chat file disagree");
+    });
+}
+
+/// Arm `AFTER_HISTORY_READ` for `rounds + 1` history reads: each read counts, and the first
+/// `rounds + 1` reads run `body(round)`. Returns the read counter.
+fn kp_retry_arm_history_hook(
+    rounds: usize,
+    body: std::rc::Rc<dyn Fn(usize) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>>,
+) -> std::rc::Rc<std::cell::Cell<usize>> {
+    let reads = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    fn arm(
+        round: usize,
+        rounds: usize,
+        reads: std::rc::Rc<std::cell::Cell<usize>>,
+        body: std::rc::Rc<dyn Fn(usize) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>>,
+    ) {
         super::compaction::AFTER_HISTORY_READ.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(move || {
-                Box::pin(async move {
-                    handle.push_user_message(ConversationItem::user("<user_query>\nkp-pref steer\n</user_query>"));
-                    *record.lock().unwrap() = handle.get_conversation().await;
-                })
+                reads.set(reads.get() + 1);
+                if round < rounds {
+                    arm(round + 1, rounds, reads.clone(), body.clone());
+                }
+                body(round)
             }));
         });
+    }
+    arm(0, rounds, reads.clone(), body);
+    reads
+}
+
+/// The ext `compact` entry (`SessionCommand::CompactSession` runs `run_compact`), with `summaries`
+/// scripted summary responses.
+async fn kp_retry_compact(fixture: &NativeProjectionDiskFixture, summaries: usize) -> Result<(), agent_client_protocol::Error> {
+    for _ in 0..summaries {
         fixture.server.enqueue_response("/v1/messages", kp_bud_summary());
-        let compacted = fixture
-            .session
-            .actor
-            .run_compact_only(
-                super::compaction::AutoCompactTriggerInfo {
-                    tokens_used: 10_000,
-                    context_window: 1,
-                    percentage: 100,
-                    reason_override: None,
-                },
-                false,
-            )
-            .await;
-        let error = format!("{:?}", compacted.as_ref().err());
-        let mem = n15_memory(&fixture).await;
+    }
+    let compacted = fixture.session.actor.run_compact().await;
+    fixture.fifo_flush().await;
+    compacted
+}
+
+/// `turns` real prompt turns, each with a tool call and its result, so the retained prune has
+/// results old enough to hard-clear once the next real prompt lands.
+async fn kp_retry_long_session(handle: &xai_chat_state::ChatStateHandle, turns: usize) {
+    for turn in 0..turns {
+        handle.increment_prompt_index();
+        handle.push_user_message(ConversationItem::user(format!("<user_query>\nkp-retry prompt {turn}\n</user_query>")));
+        let id = format!("toolu_kp_retry_{turn}");
+        handle.push_assistant_response(ConversationItem::assistant_tool_calls(vec![xai_grok_sampling_types::ToolCall {
+            namespace: None,
+            id: id.clone().into(),
+            name: "alpha__lookup".into(),
+            arguments: "{}".into(),
+        }]));
+        handle.push_tool_result(ConversationItem::tool_result(&id, format!("kp-retry result {turn}")));
+        handle.push_assistant_response(ConversationItem::assistant(format!("kp-retry done {turn}")));
+    }
+}
+
+fn kp_retry_cleared(items: &[ConversationItem]) -> usize {
+    items
+        .iter()
+        .filter(|item| matches!(item, ConversationItem::ToolResult(r) if r.content.contains("too old]")))
+        .count()
+}
+
+/// kp-compact-retry: only the ext `compact` can run while a real prompt is pushed. In a session past
+/// the hard-clear age (10 prompts), the prompt's end-of-push retained prune hard-clears an aged-out
+/// result inside the summarised prefix, in place, so the prefix digest no longer matches and the
+/// replace is refused. The compaction retries once from a fresh read and installs; the prompt is
+/// in memory once.
+#[test]
+fn kp_compact_retry_ext_compact_overlapping_a_real_prompt_in_a_long_session_installs() {
+    n15_local(async {
+        let fixture = kp_disc_parallel_pending_fixture(2).await;
+        let handle = fixture.session.actor.chat_state_handle.clone();
+        kp_retry_long_session(&handle, 12).await;
+        let cleared_before = kp_retry_cleared(&handle.get_conversation().await);
+        let cleared_in_hook = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let seen = cleared_in_hook.clone();
+        let hook_handle = handle.clone();
+        let reads = kp_retry_arm_history_hook(
+            1,
+            std::rc::Rc::new(move |round: usize| {
+                let handle = hook_handle.clone();
+                let seen = seen.clone();
+                Box::pin(async move {
+                    if round == 0 {
+                        handle.increment_prompt_index();
+                        handle.push_user_message(ConversationItem::user("<user_query>\nkp-retry prompt during the compaction\n</user_query>"));
+                        seen.set(kp_retry_cleared(&handle.get_conversation().await));
+                    }
+                }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>
+            }),
+        );
+        let compacted = kp_retry_compact(&fixture, 2).await;
         assert!(
-            compacted.is_err() && error.contains("compaction_not_committed"),
-            "the compaction installed over a prefix the repair changed: {}",
-            kp_disc_kinds(&mem)
+            cleared_in_hook.get() > cleared_before,
+            "setup: the prompt's retained prune hard-cleared a prefix result ({cleared_before} -> {})",
+            cleared_in_hook.get()
         );
+        let mem = n15_memory(&fixture).await;
+        assert!(compacted.is_ok(), "the ext compact overlapping a real prompt was refused: {compacted:?}");
+        assert_eq!(reads.get(), 2, "the compaction did not take a fresh history read for its retry");
         assert_eq!(
-            n15_jsonl(&mem),
-            n15_jsonl(&after_hook.lock().unwrap()),
-            "memory changed after the refused compaction: {}",
+            kp_win_occurrences(&mem, "kp-retry prompt during the compaction"),
+            1,
+            "the prompt is missing or twice: {}",
             kp_disc_kinds(&mem)
         );
+        assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&mem), "memory and chat file disagree");
+    });
+}
+
+/// kp-compact-retry: the prefix changes again during the retry's summary call. The compaction is
+/// refused after the one retry, visibly (`compaction_prefix_changed`), and memory is as the second
+/// change left it.
+#[test]
+fn kp_compact_retry_prefix_changed_on_both_attempts_is_refused_visibly() {
+    n15_local(async {
+        let fixture = kp_disc_parallel_pending_fixture(2).await;
+        let handle = fixture.session.actor.chat_state_handle.clone();
+        kp_retry_long_session(&handle, 12).await;
+        let after_hook = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let record = after_hook.clone();
+        let hook_handle = handle.clone();
+        let reads = kp_retry_arm_history_hook(
+            1,
+            std::rc::Rc::new(move |round: usize| {
+                let handle = hook_handle.clone();
+                let record = record.clone();
+                Box::pin(async move {
+                    handle.increment_prompt_index();
+                    handle.push_user_message(ConversationItem::user(format!("<user_query>\nkp-retry overlap {round}\n</user_query>")));
+                    *record.borrow_mut() = handle.get_conversation().await;
+                }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>
+            }),
+        );
+        let compacted = kp_retry_compact(&fixture, 2).await;
+        let mem = n15_memory(&fixture).await;
+        let error = format!("{:?}", compacted.as_ref().err());
+        assert_eq!(reads.get(), 2, "the compaction did not retry exactly once");
+        assert!(
+            compacted.is_err() && error.contains("compaction_prefix_changed"),
+            "a compaction whose prefix changed twice was not refused visibly: {error}"
+        );
+        assert_eq!(n15_jsonl(&mem), n15_jsonl(&after_hook.borrow()), "memory changed after the refused compaction");
+        fixture.fifo_flush().await;
+        assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&mem), "memory and chat file disagree after the refusal");
     });
 }
 
@@ -3208,5 +3343,278 @@ fn kp_compact_summary_native_response_captured_during_the_summary_appears_once()
             assert_eq!(sorted_results, sorted_calls, "a call is unanswered or a result is an orphan on the wire");
             assert!(calls.contains(&"toolu_kp_win_cap".to_string()), "the wire lost the captured call");
         }
+    });
+}
+
+/// Items other than the Codex remote compaction item, whose cross-provider fallback quotes the
+/// history as text.
+fn kp_retry_occurrences_outside_the_compaction_item(items: &[ConversationItem], needle: &str) -> usize {
+    items
+        .iter()
+        .filter(|item| !matches!(item, ConversationItem::BackendToolCall(_)))
+        .filter(|item| serde_json::to_string(item).unwrap().contains(needle))
+        .count()
+}
+
+/// kp-compact-retry: the Codex remote v2 install on a session with a native checkpoint. A natively
+/// captured response lands during the remote compaction call, so a live pending Discovery group
+/// sits past the history read. The retention read must leave it to the window: the group appears
+/// once and the checkpoint matches memory. A v2 retention read with no bound retains it and the
+/// replace carries it again.
+#[test]
+fn kp_compact_retry_remote_v2_native_response_captured_during_the_compaction_appears_once() {
+    n15_local(async {
+        let fixture = kp_disc_parallel_pending_fixture(2).await;
+        let actor = &fixture.session.actor;
+        let handle = actor.chat_state_handle.clone();
+        {
+            let mut slot = actor.agent.borrow_mut();
+            let agent = &*slot;
+            let mut policy = agent.compaction_policy().clone();
+            policy.two_pass_enabled = false;
+            policy.remote_compaction_v2 = true;
+            policy.memory_flush_enabled = false;
+            policy.wall_clock_budget_secs = 30;
+            *slot = xai_grok_agent::Agent::new(
+                agent.definition().clone(),
+                agent.prompt_context().clone(),
+                agent.system_prompt().to_string(),
+                agent.tool_bridge().clone(),
+                agent.reminder_policy().clone(),
+                policy,
+                Vec::new(),
+                true,
+            );
+        }
+        let mut binding = handle.capture_transport_binding().await.unwrap();
+        binding.config.api_backend = xai_grok_sampling_types::ApiBackend::Responses;
+        binding.config.max_completion_tokens = Some(24_000);
+        handle.install_transport_binding(binding).await.unwrap();
+        let mut entry = crate::session::acp_session::support::entry_with_search_flag("u5a", true);
+        entry.info.model_family = Some("codex".into());
+        actor.models_manager.insert_test_entry("u5a", entry);
+        let hook_handle = handle.clone();
+        super::compaction::AFTER_HISTORY_READ.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                Box::pin(async move {
+                    kp_win_capture_pending_group(&hook_handle, "kp-v2-capture-req", "srvtoolu_kp_v2win", "toolu_kp_v2win_cap").await;
+                })
+            }));
+        });
+        let events = [
+            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"compaction","encrypted_content":"kp-v2-native-opaque-compaction"}}),
+            json!({"type":"response.completed","response":{"id":"resp_kp_v2_native","usage":{"input_tokens":10,"output_tokens":5}}}),
+        ];
+        fixture.server.enqueue_response(
+            "/v1/responses",
+            ScriptedResponse::sse(events.into_iter().map(|e| SseEvent::data(e.to_string())).collect()),
+        );
+        let compacted = actor.run_compact().await;
+        fixture.fifo_flush().await;
+        assert!(compacted.is_ok(), "the remote v2 compaction failed: {compacted:?}");
+        let mem = n15_memory(&fixture).await;
+        assert!(
+            serde_json::to_string(&mem).unwrap().contains("kp-v2-native-opaque-compaction"),
+            "setup: the compaction took the remote v2 path: {}",
+            kp_disc_kinds(&mem)
+        );
+        assert_eq!(
+            kp_retry_occurrences_outside_the_compaction_item(&mem, "srvtoolu_kp_v2win"),
+            1,
+            "the captured Discovery item is missing or twice: {}",
+            kp_disc_kinds(&mem)
+        );
+        assert_eq!(
+            kp_retry_occurrences_outside_the_compaction_item(&mem, "toolu_kp_v2win_cap"),
+            1,
+            "the captured call is missing or twice: {}",
+            kp_disc_kinds(&mem)
+        );
+        let checkpoint = handle.read_native_history().await.unwrap().checkpoint.unwrap();
+        assert_eq!(checkpoint.matches_history(&mem), Ok(()), "the checkpoint no longer describes memory");
+        assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&mem), "memory and chat file disagree");
+    });
+}
+
+/// Puts an `n15` fixture's session on the Codex remote compaction v2 path (Responses backend, codex
+/// model family, `remote_compaction_v2`) and scripts `calls` remote compaction responses.
+async fn kp_retry_v2_session(fixture: &NativeProjectionDiskFixture, calls: usize) {
+    let actor = &fixture.session.actor;
+    let handle = actor.chat_state_handle.clone();
+    {
+        let mut slot = actor.agent.borrow_mut();
+        let agent = &*slot;
+        let mut policy = agent.compaction_policy().clone();
+        policy.two_pass_enabled = false;
+        policy.remote_compaction_v2 = true;
+        policy.memory_flush_enabled = false;
+        policy.wall_clock_budget_secs = 30;
+        *slot = xai_grok_agent::Agent::new(
+            agent.definition().clone(),
+            agent.prompt_context().clone(),
+            agent.system_prompt().to_string(),
+            agent.tool_bridge().clone(),
+            agent.reminder_policy().clone(),
+            policy,
+            Vec::new(),
+            true,
+        );
+    }
+    let mut binding = handle.capture_transport_binding().await.unwrap();
+    binding.config.api_backend = xai_grok_sampling_types::ApiBackend::Responses;
+    binding.config.max_completion_tokens = Some(24_000);
+    handle.install_transport_binding(binding).await.unwrap();
+    let mut entry = crate::session::acp_session::support::entry_with_search_flag("u5a", true);
+    entry.info.model_family = Some("codex".into());
+    actor.models_manager.insert_test_entry("u5a", entry);
+    for call in 0..calls {
+        let events = [
+            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"compaction","encrypted_content":format!("kp-v2-remote-opaque-{call}")}}),
+            json!({"type":"response.completed","response":{"id":format!("resp_kp_v2_remote_{call}"),"usage":{"input_tokens":10,"output_tokens":5}}}),
+        ];
+        fixture.server.enqueue_response(
+            "/v1/responses",
+            ScriptedResponse::sse(events.into_iter().map(|e| SseEvent::data(e.to_string())).collect()),
+        );
+    }
+}
+
+/// The ext `compact`, flushed to disk afterwards.
+async fn kp_retry_v2_compact(fixture: &NativeProjectionDiskFixture) -> Result<(), agent_client_protocol::Error> {
+    let compacted = fixture.session.actor.run_compact().await;
+    fixture.fifo_flush().await;
+    compacted
+}
+
+/// kp-compact-retry BLOCK (harness-lead review 6274140889, B1): on the Codex remote v2 path, the
+/// prefix changes during the remote call itself. The long-window check after the remote call
+/// (`codex_remote_compaction_v2_interjections`) sees the hard-cleared prefix and must refuse with
+/// `compaction_prefix_changed`, so the retry runs; before, it returned a plain internal error and
+/// the compaction was refused with no retry. Hard-clear trigger: a real prompt lands in a session
+/// past the hard-clear age.
+#[test]
+fn kp_compact_retry_remote_v2_hard_clear_during_the_remote_call_retries_and_installs() {
+    n15_local(async {
+        let fixture = kp_disc_parallel_pending_fixture(2).await;
+        let handle = fixture.session.actor.chat_state_handle.clone();
+        kp_retry_v2_session(&fixture, 2).await;
+        kp_retry_long_session(&handle, 12).await;
+        let cleared_before = kp_retry_cleared(&handle.get_conversation().await);
+        let cleared_in_hook = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let seen = cleared_in_hook.clone();
+        let hook_handle = handle.clone();
+        let reads = kp_retry_arm_history_hook(
+            1,
+            std::rc::Rc::new(move |round: usize| {
+                let handle = hook_handle.clone();
+                let seen = seen.clone();
+                Box::pin(async move {
+                    if round == 0 {
+                        handle.increment_prompt_index();
+                        handle.push_user_message(ConversationItem::user("<user_query>\nkp-retry v2 prompt during the remote call\n</user_query>"));
+                        seen.set(kp_retry_cleared(&handle.get_conversation().await));
+                    }
+                }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>
+            }),
+        );
+        let compacted = kp_retry_v2_compact(&fixture).await;
+        assert!(
+            cleared_in_hook.get() > cleared_before,
+            "setup: the prompt's retained prune hard-cleared a prefix result ({cleared_before} -> {})",
+            cleared_in_hook.get()
+        );
+        let remote_calls = fixture.server.requests().iter().filter(|r| r.path == "/v1/responses").count();
+        let mem = n15_memory(&fixture).await;
+        assert!(remote_calls >= 1, "setup: the compaction took the remote v2 path (no /v1/responses request)");
+        assert!(compacted.is_ok(), "the v2 compaction did not retry over the prefix hard-cleared during the remote call: {compacted:?}");
+        assert_eq!(reads.get(), 2, "the compaction did not take a fresh history read for its retry");
+        assert_eq!(
+            kp_retry_occurrences_outside_the_compaction_item(&mem, "kp-retry v2 prompt during the remote call"),
+            1,
+            "the prompt is missing or twice: {}",
+            kp_disc_kinds(&mem)
+        );
+        assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&mem), "memory and chat file disagree");
+    });
+}
+
+/// kp-compact-retry BLOCK (B1), cancel-insert trigger: a new prompt lands during the remote v2
+/// call, and its synthetic cancel insert answers the open call inside the summarised prefix.
+#[test]
+fn kp_compact_retry_remote_v2_cancel_insert_during_the_remote_call_retries_and_installs() {
+    n15_local(async {
+        let fixture = kp_disc_parallel_pending_fixture(1).await;
+        let handle = fixture.session.actor.chat_state_handle.clone();
+        kp_retry_v2_session(&fixture, 2).await;
+        // The unanswered call (par_b) is not the last item: the repair inserts its result inside
+        // the prefix, not at its end.
+        handle.push_assistant_response(ConversationItem::assistant("kp-pref note after the open call"));
+        let synthetic_in_hook = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let seen = synthetic_in_hook.clone();
+        let hook_handle = handle.clone();
+        let reads = kp_retry_arm_history_hook(
+            1,
+            std::rc::Rc::new(move |round: usize| {
+                let handle = hook_handle.clone();
+                let seen = seen.clone();
+                Box::pin(async move {
+                    if round == 0 {
+                        handle.push_user_message(ConversationItem::user("<user_query>\nkp-pref v2 steer\n</user_query>"));
+                        seen.set(kp_disc_result_ids(&handle.get_conversation().await).iter().filter(|id| id.as_str() == "toolu_kp_par_b").count());
+                    }
+                }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>
+            }),
+        );
+        let compacted = kp_retry_v2_compact(&fixture).await;
+        assert_eq!(synthetic_in_hook.get(), 1, "setup: the prompt's push inserted the synthetic result for the open call");
+        let remote_calls = fixture.server.requests().iter().filter(|r| r.path == "/v1/responses").count();
+        let mem = n15_memory(&fixture).await;
+        assert!(remote_calls >= 1, "setup: the compaction took the remote v2 path (no /v1/responses request)");
+        assert!(compacted.is_ok(), "the v2 compaction did not retry over the cancel insert during the remote call: {compacted:?}");
+        assert_eq!(reads.get(), 2, "the compaction did not take a fresh history read for its retry");
+        assert_eq!(kp_retry_occurrences_outside_the_compaction_item(&mem, "kp-pref v2 steer"), 1, "the steer is missing or twice: {}", kp_disc_kinds(&mem));
+        assert_eq!(
+            kp_disc_result_ids(&mem).iter().filter(|id| id.as_str() == "toolu_kp_par_b").count(),
+            1,
+            "the open call's synthetic result is missing or twice: {}",
+            kp_disc_kinds(&mem)
+        );
+        assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&mem), "memory and chat file disagree");
+    });
+}
+
+/// kp-compact-retry: only a changed prefix is retried. A compaction whose rewrite the storage did
+/// not acknowledge fails after one summary call; a second summary would cost a call and fail the
+/// same way.
+#[test]
+fn kp_compact_retry_unacknowledged_compaction_is_not_retried() {
+    n15_local(async {
+        let fixture = kp_bud_fixture().await;
+        let actor = &fixture.session.actor;
+        let window = kp_bud_window_under_estimate(&fixture).await;
+        fixture
+            .session
+            .fail_native_rewrites
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        fixture.server.enqueue_response("/v1/messages", kp_bud_summary());
+        fixture.server.enqueue_response("/v1/messages", kp_bud_summary());
+        let seen = fixture.server.request_bodies().len();
+        let result = actor
+            .run_compact_only(
+                super::compaction::AutoCompactTriggerInfo {
+                    tokens_used: window + 1,
+                    context_window: window,
+                    percentage: 100,
+                    reason_override: None,
+                },
+                false,
+            )
+            .await;
+        assert!(result.is_err(), "a compaction that did not commit reported success");
+        assert_eq!(
+            fixture.server.request_bodies().len() - seen,
+            1,
+            "an unacknowledged compaction was retried"
+        );
     });
 }

@@ -511,6 +511,16 @@ impl ChatStateHandle {
         items: Vec<ConversationItem>,
         snapshot: CompactionSnapshot,
     ) -> bool {
+        self.install_compaction(items, snapshot).await == crate::CompactionInstall::Installed
+    }
+
+    /// [`Self::replace_conversation_for_compaction_acked`], telling a changed prefix (a fresh read
+    /// and summary can succeed) from a storage that did not acknowledge (kp-compact-retry).
+    pub async fn install_compaction(
+        &self,
+        items: Vec<ConversationItem>,
+        snapshot: CompactionSnapshot,
+    ) -> crate::CompactionInstall {
         let (reply, response) = oneshot::channel();
         if self
             .cmd_tx
@@ -521,9 +531,9 @@ impl ChatStateHandle {
             })
             .is_err()
         {
-            return false;
+            return crate::CompactionInstall::NotAcked;
         }
-        response.await.unwrap_or(false)
+        response.await.unwrap_or(crate::CompactionInstall::NotAcked)
     }
 
     /// Replace conversation history outside compaction through the guarded settle (formal's N1:

@@ -17899,7 +17899,7 @@ async fn kp_race_replace(
             reply,
         })
         .await;
-    outcome.await.unwrap()
+    outcome.await.unwrap() == crate::CompactionInstall::Installed
 }
 
 fn kp_race_result_ids(items: &[ConversationItem]) -> Vec<String> {
@@ -18496,5 +18496,35 @@ async fn kp_race_new_tool_call_in_the_window_survives_the_compound_replace() {
         actor.state.native.checkpoint.as_ref().unwrap().matches_history(&actor.state.conversation),
         Ok(()),
         "the checkpoint no longer describes memory"
+    );
+}
+
+/// kp-compact-retry: the cost of the prefix digest. A compaction pays `CompactionSnapshot::of` at
+/// the history read and `is_prefix_of` at the replace, each a SHA-256 over the serialised items.
+/// Run with `--ignored --nocapture` (release for the shipped number).
+#[test]
+#[ignore = "measurement, not a check"]
+fn kp_retry_digest_cost_on_a_large_session() {
+    let turns = 2_000usize;
+    let mut conversation = vec![ConversationItem::system("kp-retry digest system")];
+    for turn in 0..turns {
+        conversation.push(ConversationItem::user(format!("<user_query>\nprompt {turn}\n</user_query>")));
+        conversation.push(ConversationItem::assistant_tool_calls(vec![kp_race_call(&format!("c{turn}"))]));
+        conversation.push(ConversationItem::tool_result(&format!("c{turn}"), "x".repeat(8_000)));
+        conversation.push(ConversationItem::assistant("y".repeat(1_000)));
+    }
+    let bytes = serde_json::to_vec(&conversation).unwrap().len();
+    let runs = 10u32;
+    let started = std::time::Instant::now();
+    for _ in 0..runs {
+        let snapshot = CompactionSnapshot::of(&conversation);
+        assert!(snapshot.is_prefix_of(&conversation));
+    }
+    let per_compaction = started.elapsed() / runs;
+    eprintln!(
+        "KP_RETRY_DIGEST_COST items={} serialized_bytes={} per_compaction_of_plus_is_prefix_of={:?}",
+        conversation.len(),
+        bytes,
+        per_compaction
     );
 }

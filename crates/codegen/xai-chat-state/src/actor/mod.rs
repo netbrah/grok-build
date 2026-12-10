@@ -960,7 +960,7 @@ impl ChatStateActor {
                 // anything processed since the retention read is inside the base. Carry that
                 // window into the image here, for the settling and the plain path alike.
                 if !self.carry_window_after_snapshot(&mut items, &snapshot) {
-                    let _ = reply.send(false);
+                    let _ = reply.send(crate::CompactionInstall::PrefixChanged);
                     return;
                 }
                 self.replace_conversation(items, true);
@@ -969,7 +969,11 @@ impl ChatStateActor {
                 } else {
                     true
                 };
-                let _ = reply.send(installed);
+                let _ = reply.send(if installed {
+                    crate::CompactionInstall::Installed
+                } else {
+                    crate::CompactionInstall::NotAcked
+                });
             }
             ChatStateCommand::RepairHistory {
                 dry_run,
