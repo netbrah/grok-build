@@ -15,7 +15,7 @@ At the cutover, remove the `ROW_SELECTOR_OPT_IN` wrapper and the directive comme
 | `session::acp_session::native_history_policy_tests::native_history_opted_in_selected_requires_valid_plan` | `native_history_production_selected_requires_valid_plan` |
 | `session::acp_session::native_history_policy_tests::kp_port_b_n3_empty_candidates_with_nonempty_bridge_stays_inactive` | |
 | `session::acp_session::native_history_policy_tests::kp_port_b_n3_nonempty_candidates_with_empty_bridge_selects` | |
-| `session::acp_session::native_history_policy_tests::kp_port_b_n3_bridge_only_strip_edge_selects_before_the_strip` | |
+| `session::acp_session::native_history_policy_tests::kp_port_b_n3_bridge_only_strip_edge_is_inactive_after_the_strip` | |
 | `session::acp_session::native_messages_replay_tests::messages_opted_in_native_selection_requires_valid_replay_plan` | `messages_production_native_selection_requires_valid_replay_plan` |
 | `session::acp_session::native_messages_replay_tests::native_history_selector_is_per_row` | |
 | `session::acp_session::native_messages_replay_tests::native_history_row_selector_negative_controls` | |
@@ -40,3 +40,8 @@ These go together at the cutover:
 - `current_row_native_history`: drop the early return.
 - `side_call.rs` (`prepare_side_call`): move from `select_native_history(..., false)` onto `vote_native_history(..., &[] as &[ToolSpec], |spec| spec.name.as_str()).settle(&[])` so no non-test caller outside `switch_projection.rs` invokes `select_native_history` directly.
 - `turn.rs`: decide whether the local tool-search guard stays Selected-only.
+
+## Citation note (`Selected -> Inactive` flips)
+
+- `kp_port_b_n3_bridge_only_strip_edge_is_inactive_after_the_strip` (`Selected -> Inactive` flip): apex-harness ruling 1 (`swarm/native-playback/HANDOFF-apex-harness.md:9-32@6bdc87b`, `:19`, `:23`, `:28`), as amended by ruling 4 (`swarm/native-playback/HANDOFF-apex-harness.md:81-90@6bdc87b`, `:87`).
+- `S1_ROW_DEMOTES_CLIENT_DISCOVERY` (`Selected -> Inactive` flip): apex-harness ruling 4 (`swarm/native-playback/HANDOFF-apex-harness.md:81-90@6bdc87b`, `:87`).
