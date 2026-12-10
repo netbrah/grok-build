@@ -10,6 +10,7 @@ use xai_grok_sampling_types::{
     conversation::projection::{Boundary, TargetRoute},
 };
 
+use crate::CompactionSnapshot;
 use crate::StrictAppendAck;
 use crate::actor::ChatStateActor;
 use crate::events::ChatStateEvent;
@@ -16154,10 +16155,10 @@ async fn kp_bud_compaction_reseed_cap_keeps_the_delta_since_the_model_response()
     let before = h.handle.get_estimated_total_tokens().await;
     assert_eq!(before, 5, "setup: model-reported 2 plus a delta of 3");
     let history = h.handle.get_conversation().await;
-    let snapshot_len = history.len();
+    let snapshot = CompactionSnapshot::of(&history);
     let installed = h
         .handle
-        .replace_conversation_for_compaction_acked(history, snapshot_len)
+        .replace_conversation_for_compaction_acked(history, snapshot)
         .await;
     assert!(installed, "setup: the compaction installed");
     let after = h.handle.get_estimated_total_tokens().await;
@@ -16183,10 +16184,10 @@ async fn kp_bud_compaction_reseed_cap_bounds_a_scaled_estimate_above_the_pre_rep
     let before = h.handle.get_estimated_total_tokens().await;
     assert_eq!(before, 36_000, "setup: model-reported 11k plus a 25k delta");
     let history = h.handle.get_conversation().await;
-    let snapshot_len = history.len();
+    let snapshot = CompactionSnapshot::of(&history);
     let installed = h
         .handle
-        .replace_conversation_for_compaction_acked(history, snapshot_len)
+        .replace_conversation_for_compaction_acked(history, snapshot)
         .await;
     assert!(installed, "setup: the compaction installed");
     let after = h.handle.get_estimated_total_tokens().await;
@@ -17868,27 +17869,33 @@ fn kp_disc_selected_view_coordinates_leave_source_only_links_out_of_the_derivati
 // snapshot length a result that landed in the window is inside the base and the image drops it.
 // ---------------------------------------------------------------------------
 
-/// The compaction's retention read: the live pending items and the conversation length at the read.
-async fn kp_race_retention_read(actor: &mut ChatStateActor) -> (Vec<ConversationItem>, usize) {
+/// The compaction's history read and retention read: the conversation length at the read, and the
+/// live pending items before it.
+async fn kp_race_retention_read(actor: &mut ChatStateActor) -> (Vec<ConversationItem>, CompactionSnapshot) {
+    let snapshot = CompactionSnapshot::of(&actor.state.conversation);
+    (kp_race_retention_before(actor, snapshot.len).await, snapshot)
+}
+
+/// The retention read for a history read of `before` items.
+async fn kp_race_retention_before(actor: &mut ChatStateActor, before: usize) -> Vec<ConversationItem> {
     let (reply, read) = tokio::sync::oneshot::channel();
     actor
-        .handle_command(crate::commands::ChatStateCommand::LivePendingDiscoveryItems { reply })
+        .handle_command(crate::commands::ChatStateCommand::LivePendingDiscoveryItems { before, reply })
         .await;
-    let read = read.await.unwrap();
-    (read.items, read.conversation_len)
+    read.await.unwrap()
 }
 
 /// The compaction's replace, as the acked command the shell sends.
 async fn kp_race_replace(
     actor: &mut ChatStateActor,
     image: Vec<ConversationItem>,
-    snapshot_len: usize,
+    snapshot: CompactionSnapshot,
 ) -> bool {
     let (reply, outcome) = tokio::sync::oneshot::channel();
     actor
         .handle_command(crate::commands::ChatStateCommand::ReplaceConversationForCompactionAcked {
             items: image,
-            snapshot_len,
+            snapshot,
             reply,
         })
         .await;
@@ -17905,6 +17912,31 @@ fn kp_race_result_ids(items: &[ConversationItem]) -> Vec<String> {
         .collect()
 }
 
+/// The retention read stops at the history read: a pending result that landed after it is the
+/// replace's window, which the replace carries, so the read must not return it too.
+#[tokio::test]
+async fn kp_race_retention_read_leaves_items_after_the_history_read_to_the_window() {
+    let (base, items) = kp_disc_live_parallel();
+    let disk = KpbDisk::with(&base);
+    let mut actor = kpb_session(&items, &disk).await;
+    let history_len = actor.state.conversation.len();
+    actor.push_tool_result(ConversationItem::tool_result("c1", "kp-race result after the history read"));
+    let retained = kp_race_retention_before(&mut actor, history_len).await;
+    assert!(!retained.is_empty(), "setup: the group is live pending");
+    assert!(
+        kp_race_result_ids(&retained).is_empty(),
+        "the retention returned a result from the window: {:?}",
+        kp_race_result_ids(&retained)
+    );
+    let covering = actor.state.conversation.len();
+    let with_window = kp_race_retention_before(&mut actor, covering).await;
+    assert_eq!(
+        kp_race_result_ids(&with_window),
+        vec!["c1".to_string()],
+        "setup: a retention read that covers the result returns it"
+    );
+}
+
 /// The settling path (a compound authority): c1's result is pushed after the retention read and
 /// before the replace. The retained group answers c1 at the end of the compacted history and
 /// the checkpoint still matches memory.
@@ -17914,12 +17946,12 @@ async fn kp_race_result_between_retention_read_and_compound_replace_survives() {
     let disk = KpbDisk::with(&base);
     let mut actor = kpb_session(&items, &disk).await;
     assert!(actor.rewrites_settle(), "setup: the settling path");
-    let (retained, snapshot_len) = kp_race_retention_read(&mut actor).await;
+    let (retained, snapshot) = kp_race_retention_read(&mut actor).await;
     assert!(!retained.is_empty(), "setup: the group is live pending");
     let mut image = vec![ConversationItem::user("kp-race summary")];
     image.extend(retained);
     actor.push_tool_result(ConversationItem::tool_result("c1", "kp-race late result"));
-    assert!(kp_race_replace(&mut actor, image, snapshot_len).await, "the compaction did not install");
+    assert!(kp_race_replace(&mut actor, image, snapshot).await, "the compaction did not install");
     assert_eq!(
         kp_race_result_ids(&actor.state.conversation),
         vec!["c1".to_string()],
@@ -17946,14 +17978,14 @@ async fn kp_race_result_between_retention_read_and_plain_replace_survives() {
     let h = TestHarness::new();
     h.handle.push_assistant_response(assistant.clone());
     h.handle.push_tool_result(ConversationItem::tool_result("c1", "first"));
-    let snapshot_len = h.handle.get_conversation_len().await;
+    let snapshot = CompactionSnapshot::of(&h.handle.get_conversation().await);
     let image = vec![
         ConversationItem::user("kp-race summary"),
         assistant,
         ConversationItem::tool_result("c1", "first"),
     ];
     h.handle.push_tool_result(ConversationItem::tool_result("c2", "kp-race late result"));
-    assert!(h.handle.replace_conversation_for_compaction_acked(image, snapshot_len).await, "the compaction did not install");
+    assert!(h.handle.replace_conversation_for_compaction_acked(image, snapshot).await, "the compaction did not install");
     assert_eq!(
         kp_race_result_ids(&h.handle.get_conversation().await),
         vec!["c1".to_string(), "c2".to_string()],
@@ -17974,10 +18006,10 @@ async fn kp_race_result_for_a_summarised_call_is_not_carried() {
             arguments: "{}".into(),
         },
     ]));
-    let snapshot_len = h.handle.get_conversation_len().await;
+    let snapshot = CompactionSnapshot::of(&h.handle.get_conversation().await);
     h.handle.push_tool_result(ConversationItem::tool_result("c1", "kp-race orphan"));
     let image = vec![ConversationItem::user("kp-race summary")];
-    assert!(h.handle.replace_conversation_for_compaction_acked(image, snapshot_len).await);
+    assert!(h.handle.replace_conversation_for_compaction_acked(image, snapshot).await);
     assert_eq!(
         kp_race_result_ids(&h.handle.get_conversation().await),
         Vec::<String>::new(),
@@ -17994,7 +18026,10 @@ async fn kp_race_replace_with_a_snapshot_longer_than_memory_is_refused() {
     let before = h.handle.get_conversation().await;
     let installed = h
         .handle
-        .replace_conversation_for_compaction_acked(vec![ConversationItem::user("kp-race summary")], before.len() + 1)
+        .replace_conversation_for_compaction_acked(
+            vec![ConversationItem::user("kp-race summary")],
+            CompactionSnapshot::of(&[before.clone(), vec![ConversationItem::assistant("kp-race gone")]].concat()),
+        )
         .await;
     assert!(!installed, "a stale image was installed");
     assert_eq!(h.handle.get_conversation().await.len(), before.len(), "memory changed");
@@ -18012,12 +18047,12 @@ async fn kp_race_result_the_image_already_holds_is_not_duplicated() {
             arguments: "{}".into(),
         },
     ]));
-    let snapshot_len = h.handle.get_conversation_len().await;
+    let snapshot = CompactionSnapshot::of(&h.handle.get_conversation().await);
     let image = h.handle.get_conversation().await;
     let mut image = image;
     image.push(ConversationItem::tool_result("c1", "kp-race held"));
     h.handle.push_tool_result(ConversationItem::tool_result("c1", "kp-race held"));
-    assert!(h.handle.replace_conversation_for_compaction_acked(image, snapshot_len).await);
+    assert!(h.handle.replace_conversation_for_compaction_acked(image, snapshot).await);
     assert_eq!(kp_race_result_ids(&h.handle.get_conversation().await), vec!["c1".to_string()]);
 }
 
@@ -18051,12 +18086,12 @@ async fn kp_race_two_late_results_are_carried_each_after_its_call() {
     let assistant = ConversationItem::assistant_tool_calls(vec![kp_race_call("c1"), kp_race_call("c2")]);
     let h = TestHarness::new();
     h.handle.push_assistant_response(assistant.clone());
-    let snapshot_len = h.handle.get_conversation_len().await;
+    let snapshot = CompactionSnapshot::of(&h.handle.get_conversation().await);
     // The compacted image keeps the call in place, and the summary follows it.
     let image = vec![assistant, ConversationItem::user("kp-race summary")];
     h.handle.push_tool_result(ConversationItem::tool_result("c1", "late c1"));
     h.handle.push_tool_result(ConversationItem::tool_result("c2", "late c2"));
-    assert!(h.handle.replace_conversation_for_compaction_acked(image, snapshot_len).await);
+    assert!(h.handle.replace_conversation_for_compaction_acked(image, snapshot).await);
     let conversation = h.handle.get_conversation().await;
     assert_eq!(
         kp_race_shape(&conversation),
@@ -18073,14 +18108,14 @@ async fn kp_race_carried_result_follows_the_delivered_sibling_before_the_summary
     let h = TestHarness::new();
     h.handle.push_assistant_response(assistant.clone());
     h.handle.push_tool_result(ConversationItem::tool_result("c1", "delivered c1"));
-    let snapshot_len = h.handle.get_conversation_len().await;
+    let snapshot = CompactionSnapshot::of(&h.handle.get_conversation().await);
     let image = vec![
         assistant,
         ConversationItem::tool_result("c1", "delivered c1"),
         ConversationItem::user("kp-race summary"),
     ];
     h.handle.push_tool_result(ConversationItem::tool_result("c2", "late c2"));
-    assert!(h.handle.replace_conversation_for_compaction_acked(image, snapshot_len).await);
+    assert!(h.handle.replace_conversation_for_compaction_acked(image, snapshot).await);
     assert_eq!(
         kp_race_shape(&h.handle.get_conversation().await),
         vec!["asst", "res:c1", "res:c2", "user"],
@@ -18097,11 +18132,11 @@ async fn kp_race_late_results_of_two_assistant_groups_each_follow_their_own_grou
     let h = TestHarness::new();
     h.handle.push_assistant_response(first.clone());
     h.handle.push_assistant_response(second.clone());
-    let snapshot_len = h.handle.get_conversation_len().await;
+    let snapshot = CompactionSnapshot::of(&h.handle.get_conversation().await);
     let image = vec![first, second, ConversationItem::user("kp-race summary")];
     h.handle.push_tool_result(ConversationItem::tool_result("b1", "late b1"));
     h.handle.push_tool_result(ConversationItem::tool_result("a1", "late a1"));
-    assert!(h.handle.replace_conversation_for_compaction_acked(image, snapshot_len).await);
+    assert!(h.handle.replace_conversation_for_compaction_acked(image, snapshot).await);
     assert_eq!(
         kp_race_shape(&h.handle.get_conversation().await),
         vec!["asst", "res:a1", "asst", "res:b1", "user"],
@@ -18118,12 +18153,12 @@ async fn kp_race_carried_result_goes_after_its_group_before_the_summary_on_the_c
     let disk = KpbDisk::with(&base);
     let mut actor = kpb_session(&items, &disk).await;
     assert!(actor.rewrites_settle(), "setup: the settling path");
-    let (retained, snapshot_len) = kp_race_retention_read(&mut actor).await;
+    let (retained, snapshot) = kp_race_retention_read(&mut actor).await;
     assert!(!retained.is_empty(), "setup: the group is live pending");
     let mut image = retained;
     image.push(ConversationItem::user("kp-race summary"));
     actor.push_tool_result(ConversationItem::tool_result("c1", "kp-race late c1"));
-    assert!(kp_race_replace(&mut actor, image, snapshot_len).await, "the compaction did not install");
+    assert!(kp_race_replace(&mut actor, image, snapshot).await, "the compaction did not install");
     let shape = kp_race_shape(&actor.state.conversation);
     let result_at = shape.iter().position(|kind| kind == "res:c1").expect("the late result was dropped by the replace");
     assert_eq!(shape.last().map(String::as_str), Some("user"), "the summary stays last: {shape:?}");
@@ -18139,6 +18174,215 @@ async fn kp_race_carried_result_goes_after_its_group_before_the_summary_on_the_c
     );
 }
 
+/// kp-compact-summary (3): the window holds a second response the actor captured natively (a
+/// Discovery `server_tool_use` and a client call, so the checkpoint gets a new link and a Waiting
+/// ledger entry), not an item pushed outside the capture. The compound replace must keep both
+/// groups live, carry the response in order, and leave the checkpoint matching memory; a later
+/// result for the new call must then find its call. The disk models the legacy head
+/// (`with_legacy_head`): the capture re-anchors memory on its own transaction, and a disk that does
+/// not model the head makes every later compound defer on the anchor check.
+#[tokio::test]
+async fn kp_race_window_response_captured_natively_survives_the_compound_replace() {
+    use crate::persistence::native::{NativeAppendAck, NativePrimaryPublication};
+    use xai_grok_sampling_types::conversation::native_search_history::NativeEvidenceEvent;
+    let (base, items) = kp_disc_live_parallel();
+    let disk = KpbDisk::with_legacy_head(&base);
+    let mut actor = kpb_session(&items, &disk).await;
+    assert!(actor.rewrites_settle(), "setup: the settling path");
+    let (retained, snapshot) = kp_race_retention_read(&mut actor).await;
+    assert!(!retained.is_empty(), "setup: the group is live pending");
+    let lineage = actor.state.native.lineage.clone().expect("setup: a native lineage");
+    let lease = actor
+        .begin_native_capture(lineage, "kp-sum-window".into(), 2, None, NativePrimaryPublication::Legacy)
+        .expect("setup: the window capture begins");
+    let attempt = s3l_attempt(
+        S3lProfile::Observed,
+        1,
+        "tool_use",
+        vec![
+            s3l_json!({"type":"server_tool_use","id":"s2","name":"tool_search_tool_regex","input":{"query":"fetch"}}),
+            s3l_json!({"type":"tool_use","id":"c9","name":"alpha__lookup","input":{}}),
+        ],
+    );
+    let outputs = s3l_output_items(&attempt);
+    let ack = actor
+        .append_native_evidence("kp-sum-window".into(), lease, NativeEvidenceEvent::Attempt(attempt))
+        .await
+        .expect("setup: the window response is captured");
+    assert!(matches!(ack, NativeAppendAck::Applied { .. }), "setup: {ack:?}");
+    for output in outputs {
+        actor.push_model_output(output);
+    }
+    let mut image = vec![ConversationItem::user("kp-race summary")];
+    image.extend(retained);
+    assert!(
+        kp_race_replace(&mut actor, image, snapshot).await,
+        "the compaction did not install over a natively captured window response"
+    );
+    let calls: Vec<String> = actor
+        .state
+        .conversation
+        .iter()
+        .filter_map(|item| match item {
+            ConversationItem::Assistant(assistant) => Some(assistant.tool_calls.iter().map(|c| c.id.to_string())),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(calls.contains(&"c9".to_string()), "the captured call was dropped: {calls:?}");
+    assert_eq!(
+        actor.state.native.checkpoint.as_ref().unwrap().matches_history(&actor.state.conversation),
+        Ok(()),
+        "the checkpoint no longer describes memory"
+    );
+    let live = kpb_states(actor.state.native.checkpoint.as_ref().unwrap())
+        .into_iter()
+        .filter(|state| state == "LivePending")
+        .count();
+    assert_eq!(live, 2, "both groups must stay live pending");
+    actor.push_tool_result(ConversationItem::tool_result("c9", "after the replace c9"));
+    assert_eq!(kp_race_result_ids(&actor.state.conversation), vec!["c9".to_string()]);
+}
+
+/// kp-compact-summary review: an integrity repair inside the summarised prefix. A new prompt that
+/// lands during the summary call repairs the dangling call c2 by inserting a synthetic result
+/// inside memory[..history_len], so memory[history_len..] starts one item early and an item the
+/// summary already covers would be carried again. The replace must refuse: the prefix the image
+/// was built from is not the prefix memory has.
+#[tokio::test]
+async fn kp_race_prefix_repaired_during_the_summary_refuses_the_replace() {
+    let a1 = ConversationItem::assistant_tool_calls(vec![kp_race_call("c1"), kp_race_call("c2")]);
+    let h = TestHarness::new();
+    h.handle.push_user_message(ConversationItem::user(
+        "<user_query>\nfirst task\n</user_query>",
+    ));
+    h.handle.push_assistant_response(a1);
+    h.handle
+        .push_tool_result(ConversationItem::tool_result("c1", "r1"));
+    h.handle
+        .push_assistant_response(ConversationItem::assistant("kp-pref note before the read"));
+    let snapshot = CompactionSnapshot::of(&h.handle.get_conversation().await);
+    h.handle.push_user_message(ConversationItem::user(
+        "<user_query>\nkp-pref steer\n</user_query>",
+    ));
+    let before = h.handle.get_conversation().await;
+    assert!(
+        before.len() > snapshot.len + 1,
+        "setup: the repair inserted a result inside the prefix: {:?}",
+        kp_race_shape(&before)
+    );
+    let image = vec![ConversationItem::user("summary")];
+    let installed = h
+        .handle
+        .replace_conversation_for_compaction_acked(image, snapshot)
+        .await;
+    let after = h.handle.get_conversation().await;
+    assert!(
+        !installed,
+        "the replace installed over a prefix that changed under it: {:?}",
+        kp_race_shape(&after)
+    );
+    assert_eq!(
+        kp_race_shape(&after),
+        kp_race_shape(&before),
+        "a refused replace must leave memory alone"
+    );
+}
+
+/// The other direction: the integrity repair removes a duplicate tool result from the prefix, so
+/// memory[history_len..] starts one item late and a window item (the new prompt) would be
+/// dropped without a word. The replace must refuse instead.
+#[tokio::test]
+async fn kp_race_prefix_deduplicated_during_the_summary_refuses_the_replace() {
+    let h = TestHarness::new();
+    h.handle.replace_conversation(vec![
+        ConversationItem::user("<user_query>\nfirst task\n</user_query>"),
+        ConversationItem::assistant_tool_calls(vec![kp_race_call("c1")]),
+        ConversationItem::tool_result("c1", "r1"),
+        ConversationItem::tool_result("c1", "r1 duplicate"),
+        ConversationItem::assistant("kp-pref note before the read"),
+    ]);
+    let snapshot = CompactionSnapshot::of(&h.handle.get_conversation().await);
+    assert_eq!(snapshot.len, 5, "setup: the duplicate result is in memory");
+    h.handle.push_user_message(ConversationItem::user(
+        "<user_query>\nkp-pref steer\n</user_query>",
+    ));
+    let before = h.handle.get_conversation().await;
+    assert_eq!(
+        before.len(),
+        5,
+        "setup: the repair removed the duplicate and the steer was appended"
+    );
+    let installed = h
+        .handle
+        .replace_conversation_for_compaction_acked(
+            vec![ConversationItem::user("summary")],
+            snapshot,
+        )
+        .await;
+    let after = h.handle.get_conversation().await;
+    assert!(
+        !installed,
+        "the replace installed over a prefix that changed under it and dropped the steer: {:?}",
+        kp_race_shape(&after)
+    );
+    assert_eq!(
+        kp_race_shape(&after),
+        kp_race_shape(&before),
+        "a refused replace must leave memory alone"
+    );
+}
+
+/// A repair that lands at the end of the prefix (the last call is the open one) leaves the
+/// summarised items where they were: the synthetic result and the prompt are window, carried once.
+#[tokio::test]
+async fn kp_race_repair_after_the_prefix_is_carried_as_window() {
+    let h = TestHarness::new();
+    h.handle.push_user_message(ConversationItem::user("<user_query>\nfirst task\n</user_query>"));
+    h.handle.push_assistant_response(ConversationItem::assistant_tool_calls(vec![kp_race_call("c1")]));
+    let snapshot = CompactionSnapshot::of(&h.handle.get_conversation().await);
+    h.handle.push_user_message(ConversationItem::user("<user_query>\nkp-pref steer\n</user_query>"));
+    let image = vec![
+        ConversationItem::assistant_tool_calls(vec![kp_race_call("c1")]),
+        ConversationItem::user("kp-race summary"),
+    ];
+    assert!(
+        h.handle.replace_conversation_for_compaction_acked(image, snapshot).await,
+        "a repair after the prefix is window, not a prefix change"
+    );
+    assert_eq!(
+        kp_race_shape(&h.handle.get_conversation().await),
+        vec!["asst", "res:c1", "user", "user"],
+        "the synthetic result sits with its call and the prompt is carried once"
+    );
+}
+
+/// The same length is not the same prefix: an item rewritten in place is refused.
+#[tokio::test]
+async fn kp_race_prefix_rewritten_in_place_during_the_summary_refuses_the_replace() {
+    let h = TestHarness::new();
+    h.handle.replace_conversation(vec![
+        ConversationItem::user("<user_query>\nfirst task\n</user_query>"),
+        ConversationItem::assistant("kp-pref reply"),
+    ]);
+    let snapshot = CompactionSnapshot::of(&h.handle.get_conversation().await);
+    h.handle.replace_conversation(vec![
+        ConversationItem::user("<user_query>\nfirst task\n</user_query>"),
+        ConversationItem::assistant("kp-pref reply, rewritten"),
+    ]);
+    let before = h.handle.get_conversation().await;
+    let installed = h
+        .handle
+        .replace_conversation_for_compaction_acked(vec![ConversationItem::user("kp-race summary")], snapshot)
+        .await;
+    assert!(!installed, "an image over a rewritten prefix was installed");
+    assert_eq!(
+        serde_json::to_string(&h.handle.get_conversation().await).unwrap(),
+        serde_json::to_string(&before).unwrap(),
+        "a refused replace must leave memory alone"
+    );
+}
+
 /// An item that is not a tool result lands in the window (an assistant note). It is chronologically
 /// after everything the image holds, so it is carried at the end of the image, in order.
 #[tokio::test]
@@ -18146,10 +18390,10 @@ async fn kp_race_non_result_item_between_retention_read_and_replace_survives() {
     let assistant = ConversationItem::assistant_tool_calls(vec![kp_race_call("c1")]);
     let h = TestHarness::new();
     h.handle.push_assistant_response(assistant.clone());
-    let snapshot_len = h.handle.get_conversation_len().await;
+    let snapshot = CompactionSnapshot::of(&h.handle.get_conversation().await);
     let image = vec![assistant, ConversationItem::user("kp-race summary")];
     h.handle.push_assistant_response(ConversationItem::assistant("kp-race note in the window"));
-    assert!(h.handle.replace_conversation_for_compaction_acked(image, snapshot_len).await);
+    assert!(h.handle.replace_conversation_for_compaction_acked(image, snapshot).await);
     assert_eq!(
         kp_race_shape(&h.handle.get_conversation().await),
         vec!["asst", "user", "asst"],
@@ -18165,12 +18409,12 @@ async fn kp_race_new_tool_call_and_its_result_in_the_window_survive() {
     let assistant = ConversationItem::assistant_tool_calls(vec![kp_race_call("c1")]);
     let h = TestHarness::new();
     h.handle.push_assistant_response(assistant.clone());
-    let snapshot_len = h.handle.get_conversation_len().await;
+    let snapshot = CompactionSnapshot::of(&h.handle.get_conversation().await);
     let image = vec![assistant, ConversationItem::user("kp-race summary")];
     h.handle.push_assistant_response(ConversationItem::assistant_tool_calls(vec![kp_race_call("c2")]));
     h.handle.push_tool_result(ConversationItem::tool_result("c2", "window c2"));
     h.handle.push_tool_result(ConversationItem::tool_result("c1", "window c1"));
-    assert!(h.handle.replace_conversation_for_compaction_acked(image, snapshot_len).await);
+    assert!(h.handle.replace_conversation_for_compaction_acked(image, snapshot).await);
     assert_eq!(
         kp_race_shape(&h.handle.get_conversation().await),
         vec!["asst", "res:c1", "user", "asst", "res:c2"],
@@ -18185,11 +18429,11 @@ async fn kp_race_later_result_for_a_call_carried_from_the_window_is_not_an_orpha
     let assistant = ConversationItem::assistant_tool_calls(vec![kp_race_call("c1")]);
     let h = TestHarness::new();
     h.handle.push_assistant_response(assistant.clone());
-    let snapshot_len = h.handle.get_conversation_len().await;
+    let snapshot = CompactionSnapshot::of(&h.handle.get_conversation().await);
     let image = vec![assistant, ConversationItem::user("kp-race summary")];
     h.handle.push_assistant_response(ConversationItem::assistant_tool_calls(vec![kp_race_call("c2"), kp_race_call("c3")]));
     h.handle.push_tool_result(ConversationItem::tool_result("c2", "window c2"));
-    assert!(h.handle.replace_conversation_for_compaction_acked(image, snapshot_len).await);
+    assert!(h.handle.replace_conversation_for_compaction_acked(image, snapshot).await);
     h.handle.push_tool_result(ConversationItem::tool_result("c3", "after the replace c3"));
     let conversation = h.handle.get_conversation().await;
     assert_eq!(
@@ -18219,12 +18463,12 @@ async fn kp_race_later_result_for_a_call_carried_from_the_window_is_not_an_orpha
 async fn kp_race_result_for_a_summarised_call_stays_out_when_the_window_is_carried() {
     let h = TestHarness::new();
     h.handle.push_assistant_response(ConversationItem::assistant_tool_calls(vec![kp_race_call("c1")]));
-    let snapshot_len = h.handle.get_conversation_len().await;
+    let snapshot = CompactionSnapshot::of(&h.handle.get_conversation().await);
     let image = vec![ConversationItem::user("kp-race summary")];
     h.handle.push_assistant_response(ConversationItem::assistant_tool_calls(vec![kp_race_call("c2")]));
     h.handle.push_tool_result(ConversationItem::tool_result("c1", "summarised call"));
     h.handle.push_tool_result(ConversationItem::tool_result("c2", "window c2"));
-    assert!(h.handle.replace_conversation_for_compaction_acked(image, snapshot_len).await);
+    assert!(h.handle.replace_conversation_for_compaction_acked(image, snapshot).await);
     assert_eq!(
         kp_race_shape(&h.handle.get_conversation().await),
         vec!["user", "asst", "res:c2"],
@@ -18240,12 +18484,12 @@ async fn kp_race_new_tool_call_in_the_window_survives_the_compound_replace() {
     let disk = KpbDisk::with(&base);
     let mut actor = kpb_session(&items, &disk).await;
     assert!(actor.rewrites_settle(), "setup: the settling path");
-    let (retained, snapshot_len) = kp_race_retention_read(&mut actor).await;
+    let (retained, snapshot) = kp_race_retention_read(&mut actor).await;
     let mut image = vec![ConversationItem::user("kp-race summary")];
     image.extend(retained);
     actor.push_message(ConversationItem::assistant_tool_calls(vec![kp_race_call("c9")]));
     actor.push_tool_result(ConversationItem::tool_result("c9", "window c9"));
-    assert!(kp_race_replace(&mut actor, image, snapshot_len).await, "the compaction did not install");
+    assert!(kp_race_replace(&mut actor, image, snapshot).await, "the compaction did not install");
     let ids = kp_race_result_ids(&actor.state.conversation);
     assert_eq!(ids, vec!["c9".to_string()], "the window's call or result was dropped by the replace");
     assert_eq!(

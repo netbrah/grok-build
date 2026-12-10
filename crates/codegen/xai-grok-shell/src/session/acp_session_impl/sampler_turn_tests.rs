@@ -3335,7 +3335,8 @@ impl ParentGoldenWire {
 
 fn parent_golden_response(path: &str, body: &serde_json::Value) -> String {
     let model = body["model"].as_str().unwrap();
-    if model == "r12-compact-remote" {
+    // `kp-compact-remote` answers the same compaction but is not frozen in the golden record.
+    if model == "r12-compact-remote" || model == "kp-compact-remote" {
         let events = [
             serde_json::json!({"type":"response.output_item.done","output_index":0,"item":{"type":"compaction","encrypted_content":"parent-fixture-opaque-compaction"}}),
             serde_json::json!({"type":"response.completed","response":{"id":"resp_parent_compaction","usage":{"input_tokens":10,"output_tokens":5}}}),
@@ -4562,6 +4563,166 @@ async fn interim_messages_discovery_compaction_lifecycle() {
                 "provenance":{"header_flags":exchanges.iter().map(|exchange| &exchange.headers).collect::<Vec<_>>()}
             }));
         }
+    }).await;
+}
+
+/// kp-compact-summary: the Codex remote v2 install used to keep only the user messages that landed
+/// while the compaction ran, so a tool call and its result from the same window were dropped (and a
+/// later result for the call came back an orphan). The replace now carries the whole window, in
+/// order, from the history read the request was built from.
+#[tokio::test(flavor = "current_thread")]
+async fn kp_compact_summary_remote_v2_window_carries_calls_results_and_user_messages() {
+    const NAME: &str = "session::acp_session::sampler_turn::tests::kp_compact_summary_remote_v2_window_carries_calls_results_and_user_messages";
+    if parent_golden_isolated(NAME) {
+        return;
+    }
+    tokio::task::LocalSet::new().run_until(async {
+        let mut fixture = parent_golden_fixture(ApiBackend::Responses).await;
+        fixture.binding.config.model = "r12-compact-remote".into();
+        fixture.binding.config.max_completion_tokens = Some(24_000);
+        fixture.actor.chat_state_handle.install_transport_binding(fixture.binding.clone()).await.unwrap();
+        let actor = std::sync::Arc::get_mut(&mut fixture.actor).unwrap();
+        actor.compaction.compaction_mode = xai_chat_state::CompactionMode::Summary;
+        actor.compaction.verbatim_input = true;
+        {
+            let mut slot = actor.agent.borrow_mut();
+            let agent = &*slot;
+            let mut policy = agent.compaction_policy().clone();
+            policy.two_pass_enabled = false;
+            policy.remote_compaction_v2 = true;
+            policy.memory_flush_enabled = false;
+            policy.wall_clock_budget_secs = 30;
+            *slot = xai_grok_agent::Agent::new(
+                agent.definition().clone(), agent.prompt_context().clone(), agent.system_prompt().to_string(),
+                agent.tool_bridge().clone(), agent.reminder_policy().clone(), policy, Vec::new(), true,
+            );
+        }
+        fixture.history.insert(1, ConversationItem::user("Earlier work. ".repeat(3000)));
+        fixture.history.insert(2, ConversationItem::assistant("Earlier result. ".repeat(1800)));
+        actor.chat_state_handle.replace_conversation(fixture.history.clone());
+        let mut entry = support::entry_with_search_flag("r12-compact-remote", true);
+        entry.info.model_family = Some("codex".into());
+        actor.models_manager.insert_test_entry("r12-compact-remote", entry);
+        let handle = fixture.actor.chat_state_handle.clone();
+        crate::session::acp_session::compaction::AFTER_HISTORY_READ.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                Box::pin(async move {
+                    handle.push_assistant_response(ConversationItem::assistant_tool_calls(vec![
+                        xai_grok_sampling_types::ToolCall {
+                            namespace: None,
+                            id: "toolu_kp_v2_win".into(),
+                            name: "alpha__lookup".into(),
+                            arguments: "{}".into(),
+                        },
+                    ]));
+                    handle.push_tool_result(ConversationItem::tool_result("toolu_kp_v2_win", "kp-v2 window result"));
+                    handle.push_user_message(ConversationItem::user("kp-v2 steer during the compaction"));
+                })
+            }));
+        });
+        let result = tokio::time::timeout(std::time::Duration::from_secs(300), fixture.actor.run_compact())
+            .await
+            .expect("actual compaction entry completes");
+        assert!(result.is_ok(), "actual remote compaction failed: {:?}", result.err());
+        let after = fixture.actor.chat_state_handle.get_conversation().await;
+        let text = serde_json::to_string(&after).unwrap();
+        assert!(text.contains("kp-v2 window result"), "the window's tool result was dropped by the v2 install");
+        assert!(text.contains("toolu_kp_v2_win"), "the window's tool call was dropped by the v2 install");
+        assert!(text.contains("kp-v2 steer during the compaction"), "the window's user message was dropped by the v2 install");
+        let call_at = after.iter().position(|item| matches!(item, ConversationItem::Assistant(a) if a.tool_calls.iter().any(|c| c.id.as_ref() == "toolu_kp_v2_win")));
+        let result_at = after.iter().position(|item| matches!(item, ConversationItem::ToolResult(r) if r.tool_call_id.as_str() == "toolu_kp_v2_win"));
+        assert!(call_at.is_some() && result_at.is_some() && call_at < result_at, "the call and result are out of order: {call_at:?} {result_at:?}");
+        for needle in ["kp-v2 window result", "toolu_kp_v2_win\",\"name", "kp-v2 steer during the compaction"] {
+            assert_eq!(text.matches(needle).count(), 1, "{needle} appears more than once: the window was carried twice");
+        }
+        let earlier = after
+            .iter()
+            .filter(|item| matches!(item, ConversationItem::User(_)) && serde_json::to_string(item).unwrap().contains("Earlier work. "))
+            .count();
+        assert!(earlier <= 1, "the user history before the snapshot was carried again: {earlier} items");
+    }).await;
+}
+
+/// kp-compact-summary review: the Codex remote v2 install checks the stale prefix, then reads the
+/// retention set and replaces. A prompt that lands in that gap repairs the dangling call inside the
+/// summarised prefix, so the window would shift by the inserted result. The replace must refuse and
+/// leave memory as the repair left it.
+#[tokio::test(flavor = "current_thread")]
+async fn kp_compact_summary_remote_v2_prefix_repaired_after_the_check_refuses_the_compaction() {
+    const NAME: &str = "session::acp_session::sampler_turn::tests::kp_compact_summary_remote_v2_prefix_repaired_after_the_check_refuses_the_compaction";
+    if parent_golden_isolated(NAME) {
+        return;
+    }
+    tokio::task::LocalSet::new().run_until(async {
+        let mut fixture = parent_golden_fixture(ApiBackend::Responses).await;
+        fixture.binding.config.model = "kp-compact-remote".into();
+        fixture.binding.config.max_completion_tokens = Some(24_000);
+        fixture.actor.chat_state_handle.install_transport_binding(fixture.binding.clone()).await.unwrap();
+        let actor = std::sync::Arc::get_mut(&mut fixture.actor).unwrap();
+        actor.compaction.compaction_mode = xai_chat_state::CompactionMode::Summary;
+        actor.compaction.verbatim_input = true;
+        {
+            let mut slot = actor.agent.borrow_mut();
+            let agent = &*slot;
+            let mut policy = agent.compaction_policy().clone();
+            policy.two_pass_enabled = false;
+            policy.remote_compaction_v2 = true;
+            policy.memory_flush_enabled = false;
+            policy.wall_clock_budget_secs = 30;
+            *slot = xai_grok_agent::Agent::new(
+                agent.definition().clone(), agent.prompt_context().clone(), agent.system_prompt().to_string(),
+                agent.tool_bridge().clone(), agent.reminder_policy().clone(), policy, Vec::new(), true,
+            );
+        }
+        fixture.history.insert(1, ConversationItem::user("Earlier work. ".repeat(3000)));
+        fixture.history.insert(2, ConversationItem::assistant("Earlier result. ".repeat(1800)));
+        actor.chat_state_handle.replace_conversation(fixture.history.clone());
+        // A call nobody answered sits in the history the compaction summarises.
+        actor.chat_state_handle.push_assistant_response(ConversationItem::assistant_tool_calls(vec![
+            xai_grok_sampling_types::ToolCall {
+                namespace: None,
+                id: "toolu_kp_v2_dangling".into(),
+                name: "alpha__lookup".into(),
+                arguments: "{}".into(),
+            },
+        ]));
+        // The open call is not the last item, so its repair lands inside the summarised prefix.
+        actor.chat_state_handle.push_assistant_response(ConversationItem::assistant("kp-v2 note after the open call"));
+        let mut entry = support::entry_with_search_flag("kp-compact-remote", true);
+        entry.info.model_family = Some("codex".into());
+        actor.models_manager.insert_test_entry("kp-compact-remote", entry);
+        let handle = fixture.actor.chat_state_handle.clone();
+        let recorded = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let record = recorded.clone();
+        crate::session::acp_session::compaction::AFTER_RETENTION_READ.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                Box::pin(async move {
+                    handle.push_user_message(ConversationItem::user("kp-v2 prefix steer"));
+                    *record.borrow_mut() = handle.get_conversation().await;
+                })
+            }));
+        });
+        let result = tokio::time::timeout(std::time::Duration::from_secs(300), fixture.actor.run_compact())
+            .await
+            .expect("actual compaction entry completes");
+        let after = fixture.actor.chat_state_handle.get_conversation().await;
+        let recorded = recorded.borrow();
+        assert!(!recorded.is_empty(), "setup: the retention hook ran");
+        assert!(
+            serde_json::to_string(&recorded.as_slice()).unwrap().contains("toolu_kp_v2_dangling"),
+            "setup: the dangling call is in the history"
+        );
+        assert!(
+            result.is_err(),
+            "the v2 compaction installed over a prefix the repair changed: {} items after, {} before",
+            after.len(),
+            recorded.len()
+        );
+        assert_eq!(
+            serde_json::to_string(&after).unwrap(),
+            serde_json::to_string(&*recorded).unwrap(),
+            "memory changed after the refused compaction"
+        );
     }).await;
 }
 

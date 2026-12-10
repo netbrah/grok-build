@@ -8,7 +8,7 @@ use xai_grok_sampling_types::{
     ToolSpec, TraceContext, conversation::projection::TargetRoute,
 };
 
-use crate::commands::{ChatStateCommand, RepairHistoryBlocked, StrictAppendAck, StrictAppendError};
+use crate::commands::{ChatStateCommand, CompactionSnapshot, RepairHistoryBlocked, StrictAppendAck, StrictAppendError};
 use crate::types::{
     AutoCompactTrigger, ChatStateSnapshot, ConversationCounts, Credentials, NotificationMeta,
     TurnCapture,
@@ -118,12 +118,12 @@ impl ChatStateHandle {
     }
 
     /// Conversation items belonging to live pending Discovery groups (and their waiting client
-    /// tool call / result tail), in conversation order, so compaction preserves them, with the
-    /// conversation length at the read (pass it to
-    /// [`Self::replace_conversation_for_compaction_acked`]).
-    pub async fn live_pending_discovery_items(&self) -> crate::LivePendingDiscovery {
+    /// tool call / result tail) before index `before`, in conversation order, so compaction
+    /// preserves them. `before` is the length of the history read the compaction was built from;
+    /// the rest is carried by [`Self::replace_conversation_for_compaction_acked`].
+    pub async fn live_pending_discovery_items(&self, before: usize) -> Vec<ConversationItem> {
         self.query("LivePendingDiscoveryItems", |reply| {
-            ChatStateCommand::LivePendingDiscoveryItems { reply }
+            ChatStateCommand::LivePendingDiscoveryItems { before, reply }
         })
         .await
         .unwrap_or_default()
@@ -503,20 +503,20 @@ impl ChatStateHandle {
 
     /// Replace conversation history for compaction and wait for the outcome: `true` only when
     /// memory took `items` (on the native and the guarded-replace paths, after the storage ack).
-    /// A gone actor is `false`. `snapshot_len` is the length the image was built at (the
-    /// retention read's `conversation_len`, or the length of the history it was cloned from); the
-    /// items processed after it are carried into the image.
+    /// A gone actor is `false`. `snapshot` describes the history read the image was built from;
+    /// the items processed after it are carried into the image, and a conversation that no longer
+    /// starts with the snapshot's items is refused.
     pub async fn replace_conversation_for_compaction_acked(
         &self,
         items: Vec<ConversationItem>,
-        snapshot_len: usize,
+        snapshot: CompactionSnapshot,
     ) -> bool {
         let (reply, response) = oneshot::channel();
         if self
             .cmd_tx
             .send(ChatStateCommand::ReplaceConversationForCompactionAcked {
                 items,
-                snapshot_len,
+                snapshot,
                 reply,
             })
             .is_err()
