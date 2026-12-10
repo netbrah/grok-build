@@ -3343,3 +3343,93 @@ fn kp_compact_summary_native_response_captured_during_the_summary_appears_once()
         }
     });
 }
+
+/// Items other than the Codex remote compaction item, whose cross-provider fallback quotes the
+/// history as text.
+fn kp_retry_occurrences_outside_the_compaction_item(items: &[ConversationItem], needle: &str) -> usize {
+    items
+        .iter()
+        .filter(|item| !matches!(item, ConversationItem::BackendToolCall(_)))
+        .filter(|item| serde_json::to_string(item).unwrap().contains(needle))
+        .count()
+}
+
+/// kp-compact-retry: the Codex remote v2 install on a session with a native checkpoint. A natively
+/// captured response lands during the remote compaction call, so a live pending Discovery group
+/// sits past the history read. The retention read must leave it to the window: the group appears
+/// once and the checkpoint matches memory. A v2 retention read with no bound retains it and the
+/// replace carries it again.
+#[test]
+fn kp_compact_retry_remote_v2_native_response_captured_during_the_compaction_appears_once() {
+    n15_local(async {
+        let fixture = kp_disc_parallel_pending_fixture(2).await;
+        let actor = &fixture.session.actor;
+        let handle = actor.chat_state_handle.clone();
+        {
+            let mut slot = actor.agent.borrow_mut();
+            let agent = &*slot;
+            let mut policy = agent.compaction_policy().clone();
+            policy.two_pass_enabled = false;
+            policy.remote_compaction_v2 = true;
+            policy.memory_flush_enabled = false;
+            policy.wall_clock_budget_secs = 30;
+            *slot = xai_grok_agent::Agent::new(
+                agent.definition().clone(),
+                agent.prompt_context().clone(),
+                agent.system_prompt().to_string(),
+                agent.tool_bridge().clone(),
+                agent.reminder_policy().clone(),
+                policy,
+                Vec::new(),
+                true,
+            );
+        }
+        let mut binding = handle.capture_transport_binding().await.unwrap();
+        binding.config.api_backend = xai_grok_sampling_types::ApiBackend::Responses;
+        binding.config.max_completion_tokens = Some(24_000);
+        handle.install_transport_binding(binding).await.unwrap();
+        let mut entry = crate::session::acp_session::support::entry_with_search_flag("u5a", true);
+        entry.info.model_family = Some("codex".into());
+        actor.models_manager.insert_test_entry("u5a", entry);
+        let hook_handle = handle.clone();
+        super::compaction::AFTER_HISTORY_READ.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                Box::pin(async move {
+                    kp_win_capture_pending_group(&hook_handle, "kp-v2-capture-req", "srvtoolu_kp_v2win", "toolu_kp_v2win_cap").await;
+                })
+            }));
+        });
+        let events = [
+            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"compaction","encrypted_content":"kp-v2-native-opaque-compaction"}}),
+            json!({"type":"response.completed","response":{"id":"resp_kp_v2_native","usage":{"input_tokens":10,"output_tokens":5}}}),
+        ];
+        fixture.server.enqueue_response(
+            "/v1/responses",
+            ScriptedResponse::sse(events.into_iter().map(|e| SseEvent::data(e.to_string())).collect()),
+        );
+        let compacted = actor.run_compact().await;
+        fixture.fifo_flush().await;
+        assert!(compacted.is_ok(), "the remote v2 compaction failed: {compacted:?}");
+        let mem = n15_memory(&fixture).await;
+        assert!(
+            serde_json::to_string(&mem).unwrap().contains("kp-v2-native-opaque-compaction"),
+            "setup: the compaction took the remote v2 path: {}",
+            kp_disc_kinds(&mem)
+        );
+        assert_eq!(
+            kp_retry_occurrences_outside_the_compaction_item(&mem, "srvtoolu_kp_v2win"),
+            1,
+            "the captured Discovery item is missing or twice: {}",
+            kp_disc_kinds(&mem)
+        );
+        assert_eq!(
+            kp_retry_occurrences_outside_the_compaction_item(&mem, "toolu_kp_v2win_cap"),
+            1,
+            "the captured call is missing or twice: {}",
+            kp_disc_kinds(&mem)
+        );
+        let checkpoint = handle.read_native_history().await.unwrap().checkpoint.unwrap();
+        assert_eq!(checkpoint.matches_history(&mem), Ok(()), "the checkpoint no longer describes memory");
+        assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&mem), "memory and chat file disagree");
+    });
+}
