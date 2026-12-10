@@ -685,6 +685,10 @@ tokio::task_local! {
     /// backend and `supports_search_tool` false after the stored mode is captured
     /// and before the bound build (kp-u3 t4).
     pub(crate) static CLEAR_SST_BEFORE_BOUND_BUILD: ();
+    /// Forces the primary turn's stored mode to `Selected` without setting
+    /// `history_s3_forced()`, so step 3 (`SelectedImpliesAdmitted`) still fires
+    /// on an unadmitted bound request (`kp-u3` `t2`, `n11`).
+    pub(crate) static FORCE_STORED_SELECTED_FOR_UNADMITTED_CHECK: ();
 }
 
 #[cfg(test)]
