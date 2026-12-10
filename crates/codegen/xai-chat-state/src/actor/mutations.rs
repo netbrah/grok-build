@@ -240,16 +240,19 @@ impl ChatStateActor {
     /// Every other item goes at the end of the image, in order: it happened after everything the
     /// image holds.
     ///
-    /// `false` when memory is shorter than the snapshot: the history was rewritten under the
-    /// compaction and its image is stale.
+    /// `false` when memory no longer starts with the items the snapshot digested: shorter, or
+    /// rewritten under the compaction. An integrity repair (a synthetic result inserted, a
+    /// duplicate result removed) in that prefix shifts every later index, so `memory[len..]` would
+    /// carry an item the summary covers or drop one it does not.
     pub(super) fn carry_window_after_snapshot(
         &self,
         image: &mut Vec<ConversationItem>,
-        snapshot_len: usize,
+        snapshot: &crate::CompactionSnapshot,
     ) -> bool {
-        let Some(window) = self.state.conversation.get(snapshot_len..) else {
+        if !snapshot.is_prefix_of(&self.state.conversation) {
             return false;
-        };
+        }
+        let window = &self.state.conversation[snapshot.len..];
         for item in window {
             let ConversationItem::ToolResult(result) = item else {
                 image.push(item.clone());
