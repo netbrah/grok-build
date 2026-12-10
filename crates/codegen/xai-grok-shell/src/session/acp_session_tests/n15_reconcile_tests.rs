@@ -2783,12 +2783,12 @@ fn kp_compact_race_carried_result_sits_right_after_its_call_on_the_wire() {
 }
 
 /// (2) The hook shortens memory by one item (a guarded replace that installs) after the
-/// retention read, so the snapshot is longer than memory. The compaction must then be refused
-/// with `compaction_not_committed`, and memory stays as the shortening left it. A shell that
-/// passes `0` as the snapshot disables the stale-snapshot check for every compaction, so it
-/// installs the stale image here and fails this test.
+/// retention read, so the snapshot is longer than memory. The first replace is refused, and the
+/// retry (kp-compact-retry) compacts the shortened history: the removed item is not brought back.
+/// A shell that passes `0` as the snapshot disables the stale-snapshot check, so it installs the
+/// stale image, removed item included, and fails this test.
 #[test]
-fn kp_compact_race_memory_shortened_after_the_retention_read_refuses_the_compaction() {
+fn kp_compact_race_memory_shortened_after_the_retention_read_retries_from_the_shorter_history() {
     n15_local(async {
         let fixture = kp_disc_parallel_pending_fixture(1).await;
         let handle = fixture.session.actor.chat_state_handle.clone();
@@ -2798,15 +2798,16 @@ fn kp_compact_race_memory_shortened_after_the_retention_read_refuses_the_compact
             *slot.borrow_mut() = Some(Box::new(move || {
                 Box::pin(async move {
                     let mut shorter = handle.get_conversation().await;
-                    shorter.pop();
+                    let removed = shorter.pop().unwrap();
                     assert!(
                         handle.replace_conversation_guarded_acked(shorter).await,
                         "setup: the shortening replace installed"
                     );
-                    *record.lock().unwrap() = handle.get_conversation().await;
+                    *record.lock().unwrap() = vec![removed];
                 })
             }));
         });
+        fixture.server.enqueue_response("/v1/messages", kp_bud_summary());
         fixture.server.enqueue_response("/v1/messages", kp_bud_summary());
         let compacted = fixture
             .session
@@ -2821,18 +2822,16 @@ fn kp_compact_race_memory_shortened_after_the_retention_read_refuses_the_compact
                 false,
             )
             .await;
-        let error = format!("{:?}", compacted.as_ref().err());
-        assert!(
-            compacted.is_err() && error.contains("compaction_not_committed"),
-            "the compaction over a shortened history was not refused: {compacted:?}"
-        );
+        fixture.fifo_flush().await;
+        assert!(compacted.is_ok(), "the compaction did not retry over the shortened history: {compacted:?}");
         let mem = n15_memory(&fixture).await;
-        assert_eq!(
-            n15_jsonl(&mem),
-            n15_jsonl(&shortened.lock().unwrap()),
-            "memory changed after the refused compaction: {}",
+        let removed = serde_json::to_string(&shortened.lock().unwrap()[0]).unwrap();
+        assert!(
+            !mem.iter().any(|item| serde_json::to_string(item).unwrap() == removed),
+            "the item the shortening removed came back: {}",
             kp_disc_kinds(&mem)
         );
+        assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&mem), "memory and chat file disagree");
     });
 }
 

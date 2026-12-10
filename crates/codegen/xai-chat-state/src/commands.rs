@@ -87,6 +87,18 @@ impl CompactionSnapshot {
     }
 }
 
+/// What a compaction replace did (kp-compact-retry).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompactionInstall {
+    /// Memory took the image.
+    Installed,
+    /// Memory no longer starts with the snapshot's items, so the window cannot be told from the
+    /// summarised prefix; memory is unchanged. A fresh read and summary can succeed.
+    PrefixChanged,
+    /// The storage did not acknowledge the image (or the actor is gone); memory is unchanged.
+    NotAcked,
+}
+
 /// Commands sent to the ChatStateActor via mpsc channel.
 pub enum ChatStateCommand {
     ProjectNativeSwitchHistory {
@@ -273,7 +285,7 @@ pub enum ChatStateCommand {
     ReplaceConversationForCompactionAcked {
         items: Vec<ConversationItem>,
         snapshot: CompactionSnapshot,
-        reply: oneshot::Sender<bool>,
+        reply: oneshot::Sender<CompactionInstall>,
     },
 
     /// Out-of-band history repair; `dry_run` only reports.

@@ -17899,7 +17899,7 @@ async fn kp_race_replace(
             reply,
         })
         .await;
-    outcome.await.unwrap()
+    outcome.await.unwrap() == crate::CompactionInstall::Installed
 }
 
 fn kp_race_result_ids(items: &[ConversationItem]) -> Vec<String> {
