@@ -1596,3 +1596,526 @@ fn native_answer_card_empty_budget_and_provider_answer_preserve_semantics() {
         });
     });
 }
+
+#[test]
+fn mixed_paused_response_preserves_ordinary_tool_result_without_cancellation() {
+    on_session_stack(|| {
+        run_paused(|| async {
+            use crate::tools::todo::TodoState;
+            use xai_grok_tools::types::resources::State;
+
+            let server = MockInferenceServer::start_with_models(vec![MockModelEntry::new("test")])
+                .await
+                .expect("mock inference server");
+            let mut items: Vec<serde_json::Value> = (0..5)
+                .map(|index| lone_client_call_item(&format!("call_T1_{index}")))
+                .collect();
+            items.push(ordinary_call_item("ordinary_T1"));
+            server.enqueue_response("/v1/responses", discovery_only_response(&items));
+
+            let fixture = native_answer_actor(&server).await;
+            seed_codex_family(&fixture.actor).await;
+            seed_searchable_mcp(&fixture.actor);
+            install_ordinary_tool(&fixture.actor).await;
+
+            let outcome = run_discovery_turn(&server, &fixture.actor, "req-t1-mixed-pause").await;
+            pump_local_tasks().await;
+
+            assert!(
+                matches!(
+                    outcome,
+                    Ok(TurnOutcome::Completed {
+                        ref tools_called,
+                        stop: CompletedStop::EndTurn,
+                        ..
+                    }) if tools_called == &["todo_write"]
+                ),
+                "mixed paused response must execute ordinary tool once and finish: {:?}",
+                outcome.as_ref().err()
+            );
+            assert_eq!(server.request_count_for("/v1/responses"), 2);
+
+            let input = second_request_input(&server);
+            assert_ordinary_result(&input, "ordinary_T1");
+            for item in &input {
+                let text = item.to_string();
+                assert!(
+                    !text.contains("cancelled by the user")
+                        && !text.contains("User cancelled")
+                        && !text.contains("was not executed"),
+                    "second request input must not contain synthetic cancellation text: {item}"
+                );
+            }
+            for index in 0..5 {
+                let tools = if index < 4 {
+                    vec![shipping_tool_definition()]
+                } else {
+                    vec![]
+                };
+                assert_native_pair(&input, &format!("call_T1_{index}"), tools);
+            }
+
+            let reminder = "Tool search is paused after 4 searches without using a tool; use the tools already loaded or answer.";
+            let ord_output_pos = input
+                .iter()
+                .position(|item| {
+                    item["type"] == "function_call_output" && item["call_id"] == "ordinary_T1"
+                })
+                .expect("ordinary_T1 function_call_output must ride second request");
+            let reminder_pos = input
+                .iter()
+                .position(|item| item.to_string().contains(reminder))
+                .expect("pause reminder must ride second request");
+            assert!(
+                reminder_pos > ord_output_pos,
+                "pause reminder must follow ordinary_T1 function_call_output ({reminder_pos} > {ord_output_pos})"
+            );
+
+            let conversation = fixture.actor.chat_state_handle.get_conversation().await;
+            let tool_results: Vec<_> = conversation
+                .iter()
+                .filter_map(|item| match item {
+                    ConversationItem::ToolResult(tr) if tr.tool_call_id == "ordinary_T1" => {
+                        Some(tr)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                tool_results.len(),
+                1,
+                "exactly one ToolResult for ordinary_T1 in conversation"
+            );
+            assert!(
+                !tool_results[0]
+                    .content
+                    .starts_with("Tool execution was cancelled by the user"),
+                "ToolResult must not carry the base's synthesized dangling-result marker: {:?}",
+                tool_results[0]
+            );
+            assert!(
+                !tool_results[0].content.contains("cancelled"),
+                "ToolResult must preserve real output rather than cancellation: {:?}",
+                tool_results[0].content
+            );
+
+            let todo_state = fixture
+                .actor
+                .agent
+                .borrow()
+                .tool_bridge()
+                .read_resource::<State<TodoState>>()
+                .await
+                .expect("TodoState resource");
+            assert!(
+                todo_state.0.has_id("ordinary_T1"),
+                "TodoState must contain ordinary_T1 written by todo_write"
+            );
+        });
+    });
+}
+
+#[test]
+fn stop_notice_waits_for_post_exhaustion_continuation_and_fires_at_most_once() {
+    const STOP_NOTICE: &str =
+        "The turn stopped because the model kept searching for tools without using one.";
+
+    on_session_stack(|| {
+        run_paused(|| async {
+            use xai_grok_test_support::{InferenceEndpoint, InferenceRequestMatcher};
+
+            // Case (a): continuation searches again, then turn ends -> stop notice emitted once, after continuation.
+            {
+                let server =
+                    MockInferenceServer::start_with_models(vec![MockModelEntry::new("test")])
+                        .await
+                        .expect("mock inference server");
+                for index in 0..5 {
+                    server.enqueue_response(
+                        "/v1/responses",
+                        discovery_only_response(&[lone_client_call_item(&format!(
+                            "call_T2A_{index}"
+                        ))]),
+                    );
+                }
+                let mut blocked = server.expect_response_blocked(
+                    "t2a-exhaust",
+                    InferenceRequestMatcher::foreground_containing(
+                        InferenceEndpoint::Responses,
+                        "call_T2A_4",
+                    ),
+                    discovery_only_response(&[lone_client_call_item("call_T2A_5")]),
+                );
+                server.enqueue_response(
+                    "/v1/responses",
+                    discovery_only_response(&[lone_client_call_item("call_T2A_6")]),
+                );
+
+                let mut fixture = native_answer_actor(&server).await;
+                seed_codex_family(&fixture.actor).await;
+                seed_searchable_mcp(&fixture.actor);
+
+                let actor_for_turn = fixture.actor.clone();
+                let turn_handle = tokio::task::spawn_local(async move {
+                    tokio::time::timeout(
+                        Duration::from_secs(300),
+                        actor_for_turn.process_conversation_turn_with_recovery(
+                            "req-t2a-continue-search",
+                            None,
+                            None,
+                            None,
+                            &mut length_salvage::LengthSalvage::new(None),
+                            &mut Default::default(),
+                        ),
+                    )
+                    .await
+                    .expect("t2a turn must finish within timeout")
+                });
+
+                blocked.wait_blocked().await;
+                let mut chunks = Vec::new();
+                while let Ok(event) = fixture.event_rx.try_recv() {
+                    if let SessionEvent::Notification(SessionNotification::Acp(notification)) = event
+                        && let acp::SessionUpdate::AgentMessageChunk(chunk) = notification.update
+                    {
+                        chunks.push(serde_json::to_value(chunk).unwrap());
+                    }
+                }
+                assert_eq!(
+                    chunks
+                        .iter()
+                        .filter(|chunk| chunk.to_string().contains(STOP_NOTICE))
+                        .count(),
+                    0,
+                    "no stop notice before post-exhaustion continuation"
+                );
+
+                fixture.actor.pending_interjections.push(PendingInterjection {
+                    text: "Please check once more before stopping.".to_string(),
+                    attachments: vec![],
+                });
+                blocked.release();
+
+                let outcome = turn_handle.await.expect("t2a turn task panicked");
+                pump_local_tasks().await;
+                assert!(
+                    matches!(
+                        outcome,
+                        Ok(TurnOutcome::Completed {
+                            stop: CompletedStop::EndTurn,
+                            ..
+                        })
+                    ),
+                    "t2a turn must end cleanly: {:?}",
+                    outcome.as_ref().err()
+                );
+                assert_eq!(server.request_count_for("/v1/responses"), 7);
+                let inputs = request_inputs(&server);
+                assert!(
+                    inputs[6]
+                        .iter()
+                        .any(|item| item.to_string().contains("Please check once more before stopping.")),
+                    "seventh request must carry the drained interjection"
+                );
+
+                while let Ok(event) = fixture.event_rx.try_recv() {
+                    if let SessionEvent::Notification(SessionNotification::Acp(notification)) = event
+                        && let acp::SessionUpdate::AgentMessageChunk(chunk) = notification.update
+                    {
+                        chunks.push(serde_json::to_value(chunk).unwrap());
+                    }
+                }
+                let notice_count = chunks
+                    .iter()
+                    .filter(|chunk| chunk.to_string().contains(STOP_NOTICE))
+                    .count();
+                assert_eq!(
+                    notice_count, 1,
+                    "stop notice must be emitted exactly once at actual turn end, got {notice_count}"
+                );
+            }
+
+            // Case (b): continuation executes an ordinary tool call then finishes with text -> stop notice emitted 0 times.
+            {
+                let server =
+                    MockInferenceServer::start_with_models(vec![MockModelEntry::new("test")])
+                        .await
+                        .expect("mock inference server");
+                for index in 0..5 {
+                    server.enqueue_response(
+                        "/v1/responses",
+                        discovery_only_response(&[lone_client_call_item(&format!(
+                            "call_T2B_{index}"
+                        ))]),
+                    );
+                }
+                let mut blocked = server.expect_response_blocked(
+                    "t2b-exhaust",
+                    InferenceRequestMatcher::foreground_containing(
+                        InferenceEndpoint::Responses,
+                        "call_T2B_4",
+                    ),
+                    discovery_only_response(&[lone_client_call_item("call_T2B_5")]),
+                );
+                server.enqueue_response(
+                    "/v1/responses",
+                    discovery_only_response(&[ordinary_call_item("ordinary_T2B")]),
+                );
+                server.enqueue_response(
+                    "/v1/responses",
+                    discovery_only_response(&[serde_json::json!({
+                        "type": "message",
+                        "id": "msg_T2B",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": "Recovered with tool.", "annotations": []}]
+                    })]),
+                );
+
+                let mut fixture = native_answer_actor(&server).await;
+                seed_codex_family(&fixture.actor).await;
+                seed_searchable_mcp(&fixture.actor);
+                install_ordinary_tool(&fixture.actor).await;
+
+                let actor_for_turn = fixture.actor.clone();
+                let turn_handle = tokio::task::spawn_local(async move {
+                    tokio::time::timeout(
+                        Duration::from_secs(300),
+                        actor_for_turn.process_conversation_turn_with_recovery(
+                            "req-t2b-continue-tool",
+                            None,
+                            None,
+                            None,
+                            &mut length_salvage::LengthSalvage::new(None),
+                            &mut Default::default(),
+                        ),
+                    )
+                    .await
+                    .expect("t2b turn must finish within timeout")
+                });
+
+                blocked.wait_blocked().await;
+                let mut chunks = Vec::new();
+                while let Ok(event) = fixture.event_rx.try_recv() {
+                    if let SessionEvent::Notification(SessionNotification::Acp(notification)) = event
+                        && let acp::SessionUpdate::AgentMessageChunk(chunk) = notification.update
+                    {
+                        chunks.push(serde_json::to_value(chunk).unwrap());
+                    }
+                }
+                assert_eq!(
+                    chunks
+                        .iter()
+                        .filter(|chunk| chunk.to_string().contains(STOP_NOTICE))
+                        .count(),
+                    0,
+                    "no stop notice before ordinary-tool continuation"
+                );
+
+                fixture.actor.pending_interjections.push(PendingInterjection {
+                    text: "Use the tool you already found.".to_string(),
+                    attachments: vec![],
+                });
+                blocked.release();
+
+                let outcome = turn_handle.await.expect("t2b turn task panicked");
+                pump_local_tasks().await;
+                assert!(
+                    matches!(
+                        outcome,
+                        Ok(TurnOutcome::Completed {
+                            ref tools_called,
+                            stop: CompletedStop::EndTurn,
+                            ..
+                        }) if tools_called == &["todo_write"]
+                    ),
+                    "t2b turn must complete with todo_write: {:?}",
+                    outcome.as_ref().err()
+                );
+                assert_eq!(server.request_count_for("/v1/responses"), 8);
+
+                while let Ok(event) = fixture.event_rx.try_recv() {
+                    if let SessionEvent::Notification(SessionNotification::Acp(notification)) = event
+                        && let acp::SessionUpdate::AgentMessageChunk(chunk) = notification.update
+                    {
+                        chunks.push(serde_json::to_value(chunk).unwrap());
+                    }
+                }
+                assert!(
+                    chunks
+                        .iter()
+                        .any(|chunk| chunk.to_string().contains("Recovered with tool.")),
+                    "recovered final answer must reach client"
+                );
+                let notice_count = chunks
+                    .iter()
+                    .filter(|chunk| chunk.to_string().contains(STOP_NOTICE))
+                    .count();
+                assert_eq!(
+                    notice_count, 0,
+                    "stop notice must not be emitted when continuation uses an ordinary tool and finishes, got {notice_count}"
+                );
+            }
+        });
+    });
+}
+
+#[test]
+fn pause_reminder_appears_once_per_pause_episode_and_not_after_stopping_response() {
+    const PAUSE_REMINDER: &str = "Tool search is paused after 4 searches without using a tool; use the tools already loaded or answer.";
+
+    on_session_stack(|| {
+        run_paused(|| async {
+            // Subcase (a): search-only loop to exhaustion -> reminder appears once in inputs[5] and once in conversation, before call_T3A_5.
+            {
+                let server =
+                    MockInferenceServer::start_with_models(vec![MockModelEntry::new("test")])
+                        .await
+                        .expect("mock inference server");
+                for index in 0..6 {
+                    server.enqueue_response(
+                        "/v1/responses",
+                        discovery_only_response(&[lone_client_call_item(&format!(
+                            "call_T3A_{index}"
+                        ))]),
+                    );
+                }
+                let fixture = native_answer_actor(&server).await;
+                seed_codex_family(&fixture.actor).await;
+                seed_searchable_mcp(&fixture.actor);
+
+                let outcome = run_discovery_turn(&server, &fixture.actor, "req-t3a-exhaust").await;
+                pump_local_tasks().await;
+                assert!(
+                    matches!(
+                        outcome,
+                        Ok(TurnOutcome::Completed {
+                            stop: CompletedStop::EndTurn,
+                            ..
+                        })
+                    ),
+                    "t3a must complete: {:?}",
+                    outcome.as_ref().err()
+                );
+                assert_eq!(server.request_count_for("/v1/responses"), 6);
+
+                let inputs = request_inputs(&server);
+                let input5_count = inputs[5]
+                    .iter()
+                    .filter(|item| item.to_string().contains(PAUSE_REMINDER))
+                    .count();
+                assert_eq!(
+                    input5_count, 1,
+                    "inputs[5] must carry exactly 1 pause reminder"
+                );
+
+                let conversation = fixture.actor.chat_state_handle.get_conversation().await;
+                let reminder_positions: Vec<usize> = conversation
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(pos, item)| match item {
+                        ConversationItem::User(_) if item.text_content().contains(PAUSE_REMINDER) => {
+                            Some(pos)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    reminder_positions.len(),
+                    1,
+                    "conversation must contain exactly 1 pause reminder, not a duplicate after stopping response"
+                );
+                let stopping_call_pos = conversation
+                    .iter()
+                    .position(|item| {
+                        matches!(
+                            item,
+                            ConversationItem::Discovery { item: d } if d.call_id() == Some("call_T3A_5")
+                        )
+                    })
+                    .expect("stopping call_T3A_5 must exist in conversation");
+                assert!(
+                    reminder_positions[0] < stopping_call_pos,
+                    "pause reminder must precede the stopping 6th call ({} < {stopping_call_pos})",
+                    reminder_positions[0]
+                );
+            }
+
+            // Subcase (b): batched >= 5 searches followed by another search -> reminder appears once across the entire pause episode.
+            {
+                let server =
+                    MockInferenceServer::start_with_models(vec![MockModelEntry::new("test")])
+                        .await
+                        .expect("mock inference server");
+                let batch: Vec<serde_json::Value> = (0..5)
+                    .map(|index| lone_client_call_item(&format!("call_T3B_{index}")))
+                    .collect();
+                server.enqueue_response("/v1/responses", discovery_only_response(&batch));
+                server.enqueue_response(
+                    "/v1/responses",
+                    discovery_only_response(&[lone_client_call_item("call_T3B_5")]),
+                );
+                server.enqueue_response(
+                    "/v1/responses",
+                    discovery_only_response(&[serde_json::json!({
+                        "type": "message",
+                        "id": "msg_T3B",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": "Done.", "annotations": []}]
+                    })]),
+                );
+
+                let fixture = native_answer_actor(&server).await;
+                seed_codex_family(&fixture.actor).await;
+                seed_searchable_mcp(&fixture.actor);
+
+                let outcome = run_discovery_turn(&server, &fixture.actor, "req-t3b-batched").await;
+                pump_local_tasks().await;
+                assert!(
+                    matches!(
+                        outcome,
+                        Ok(TurnOutcome::Completed {
+                            stop: CompletedStop::EndTurn,
+                            ..
+                        })
+                    ),
+                    "t3b must complete: {:?}",
+                    outcome.as_ref().err()
+                );
+                assert_eq!(server.request_count_for("/v1/responses"), 3);
+
+                let inputs = request_inputs(&server);
+                assert_eq!(
+                    inputs[1]
+                        .iter()
+                        .filter(|item| item.to_string().contains(PAUSE_REMINDER))
+                        .count(),
+                    1,
+                    "inputs[1] must carry 1 pause reminder"
+                );
+                assert_eq!(
+                    inputs[2]
+                        .iter()
+                        .filter(|item| item.to_string().contains(PAUSE_REMINDER))
+                        .count(),
+                    1,
+                    "inputs[2] must still carry only 1 pause reminder total"
+                );
+
+                let conversation = fixture.actor.chat_state_handle.get_conversation().await;
+                let conv_reminder_count = conversation
+                    .iter()
+                    .filter(|item| {
+                        matches!(item, ConversationItem::User(_))
+                            && item.text_content().contains(PAUSE_REMINDER)
+                    })
+                    .count();
+                assert_eq!(
+                    conv_reminder_count, 1,
+                    "conversation must contain only 1 pause reminder total for the pause episode"
+                );
+            }
+        });
+    });
+}
