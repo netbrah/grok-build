@@ -81,12 +81,43 @@ jobs:
             ~/.rustup/toolchains/nightly-2026-08-21-*
           key: kani-${{ env.KANI_VERSION }}-${{ runner.os }}-${{ runner.arch }}-v1
 
+      # Integrity check on the restored kani (harness-lead review 6281176918,
+      # nit 2): the version must be KANI_VERSION and `cargo kani setup` must have
+      # left its bundle (cbmc, kani-driver) and the kani toolchain. A restored
+      # cache that fails the check is reinstalled.
+      - name: Check kani
+        id: kani-check
+        run: |
+          set -o pipefail
+          ok=true
+          ver=$(cargo kani --version 2>&1) || ok=false
+          echo "$ver"
+          grep -qx "Kani Rust Verifier $KANI_VERSION (cargo plugin)" <<< "$ver" || ok=false
+          bundle="$HOME/.kani/kani-$KANI_VERSION"
+          for b in cbmc kani-driver kani-compiler; do
+            [ -x "$bundle/bin/$b" ] || { echo "missing $bundle/bin/$b"; ok=false; }
+          done
+          tc=$(cat "$bundle/rust-toolchain-version" 2>/dev/null || true)
+          if [ -z "$tc" ] || ! rustup toolchain list | grep -q "^$tc"; then
+            echo "kani toolchain '${tc:-unknown}' not installed"; ok=false
+          fi
+          echo "kani check ok=$ok"
+          echo "ok=$ok" >> "$GITHUB_OUTPUT"
+
       - name: Install kani
-        if: steps.kani-cache.outputs.cache-hit != 'true'
+        if: steps.kani-cache.outputs.cache-hit != 'true' || steps.kani-check.outputs.ok != 'true'
         working-directory: ${{ runner.temp }} # outside the repo's rust-toolchain.toml
         run: |
-          cargo install --locked "kani-verifier@$KANI_VERSION"
+          cargo install --locked --force "kani-verifier@$KANI_VERSION"
           cargo kani setup
+
+      - name: Re-check kani after install
+        if: steps.kani-cache.outputs.cache-hit != 'true' || steps.kani-check.outputs.ok != 'true'
+        run: |
+          # No pipe into grep -q: it exits early and cargo dies of SIGPIPE (141).
+          ver=$(cargo kani --version 2>&1) || { echo "$ver"; exit 1; }
+          echo "$ver"
+          grep -qx "Kani Rust Verifier $KANI_VERSION (cargo plugin)" <<< "$ver"
 
       - name: Save kani
         if: steps.kani-cache.outputs.cache-hit != 'true'
