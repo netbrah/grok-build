@@ -4643,13 +4643,13 @@ async fn kp_compact_summary_remote_v2_window_carries_calls_results_and_user_mess
     }).await;
 }
 
-/// kp-compact-summary review: the Codex remote v2 install checks the stale prefix, then reads the
-/// retention set and replaces. A prompt that lands in that gap repairs the dangling call inside the
-/// summarised prefix, so the window would shift by the inserted result. The replace must refuse and
-/// leave memory as the repair left it.
+/// kp-compact-summary review, kp-compact-retry: the Codex remote v2 install checks the stale prefix,
+/// then reads the retention set and replaces. A prompt that lands in that gap repairs the dangling
+/// call inside the summarised prefix, so the first replace is refused; the compaction retries once
+/// from a fresh read and installs, with the steer once.
 #[tokio::test(flavor = "current_thread")]
-async fn kp_compact_summary_remote_v2_prefix_repaired_after_the_check_refuses_the_compaction() {
-    const NAME: &str = "session::acp_session::sampler_turn::tests::kp_compact_summary_remote_v2_prefix_repaired_after_the_check_refuses_the_compaction";
+async fn kp_compact_retry_remote_v2_prefix_repaired_after_the_check_retries_and_installs() {
+    const NAME: &str = "session::acp_session::sampler_turn::tests::kp_compact_retry_remote_v2_prefix_repaired_after_the_check_retries_and_installs";
     if parent_golden_isolated(NAME) {
         return;
     }
@@ -4712,17 +4712,14 @@ async fn kp_compact_summary_remote_v2_prefix_repaired_after_the_check_refuses_th
             serde_json::to_string(&recorded.as_slice()).unwrap().contains("toolu_kp_v2_dangling"),
             "setup: the dangling call is in the history"
         );
-        assert!(
-            result.is_err(),
-            "the v2 compaction installed over a prefix the repair changed: {} items after, {} before",
-            after.len(),
-            recorded.len()
-        );
-        assert_eq!(
-            serde_json::to_string(&after).unwrap(),
-            serde_json::to_string(&*recorded).unwrap(),
-            "memory changed after the refused compaction"
-        );
+        assert!(result.is_ok(), "the v2 compaction did not retry over the changed prefix: {:?}", result.err());
+        let text = serde_json::to_string(&after).unwrap();
+        assert_eq!(text.matches("kp-v2 prefix steer").count(), 1, "the steer is missing or twice");
+        let dangling_results = after
+            .iter()
+            .filter(|item| matches!(item, ConversationItem::ToolResult(r) if r.tool_call_id.as_str() == "toolu_kp_v2_dangling"))
+            .count();
+        assert!(dangling_results <= 1, "the open call's synthetic result was carried twice");
     }).await;
 }
 

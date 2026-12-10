@@ -3106,55 +3106,189 @@ fn kp_compact_summary_prompt_and_agent_message_during_the_summary_appear_once() 
     });
 }
 
-/// kp-compact-summary review: a new prompt lands during the summary call and repairs the dangling
-/// call inside the summarised prefix (a synthetic result is inserted at memory[..history_len]), so
-/// the window would start one item early. The compaction must be refused, and memory stays as the
-/// repair left it.
+/// kp-compact-retry: a new prompt lands during the summary call and its synthetic cancel insert
+/// answers the open call inside the summarised prefix, so the prefix digest no longer matches and
+/// the first replace is refused. The compaction retries once from a fresh history read (which holds
+/// the insert and the prompt), and that one installs: the steer and the synthetic result are each
+/// in memory once, and the chat file agrees.
 #[test]
-fn kp_compact_summary_prefix_repaired_during_the_summary_refuses_the_compaction() {
+fn kp_compact_retry_cancel_insert_in_the_prefix_retries_once_and_installs() {
     n15_local(async {
         let fixture = kp_disc_parallel_pending_fixture(1).await;
         let handle = fixture.session.actor.chat_state_handle.clone();
         // The unanswered call (par_b) is not the last item: the repair inserts its result inside
         // the prefix, not at its end.
         handle.push_assistant_response(ConversationItem::assistant("kp-pref note after the open call"));
-        let after_hook = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let record = after_hook.clone();
+        let reads = kp_retry_arm_history_hook(
+            1,
+            std::rc::Rc::new(move |round: usize| {
+                let handle = handle.clone();
+                Box::pin(async move {
+                    if round == 0 {
+                        handle.push_user_message(ConversationItem::user("<user_query>\nkp-pref steer\n</user_query>"));
+                    }
+                }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>
+            }),
+        );
+        let compacted = kp_retry_compact(&fixture, 2).await;
+        let mem = n15_memory(&fixture).await;
+        assert!(compacted.is_ok(), "the compaction did not retry over the changed prefix: {compacted:?}; {}", kp_disc_kinds(&mem));
+        assert_eq!(reads.get(), 2, "the compaction did not take a fresh history read for its retry");
+        assert_eq!(kp_win_occurrences(&mem, "kp-pref steer"), 1, "the steer is missing or twice: {}", kp_disc_kinds(&mem));
+        assert_eq!(
+            kp_disc_result_ids(&mem).iter().filter(|id| id.as_str() == "toolu_kp_par_b").count(),
+            1,
+            "the open call's synthetic result is missing or twice: {}",
+            kp_disc_kinds(&mem)
+        );
+        assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&mem), "memory and chat file disagree");
+    });
+}
+
+/// Arm `AFTER_HISTORY_READ` for `rounds + 1` history reads: each read counts, and the first
+/// `rounds + 1` reads run `body(round)`. Returns the read counter.
+fn kp_retry_arm_history_hook(
+    rounds: usize,
+    body: std::rc::Rc<dyn Fn(usize) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>>,
+) -> std::rc::Rc<std::cell::Cell<usize>> {
+    let reads = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    fn arm(
+        round: usize,
+        rounds: usize,
+        reads: std::rc::Rc<std::cell::Cell<usize>>,
+        body: std::rc::Rc<dyn Fn(usize) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>>,
+    ) {
         super::compaction::AFTER_HISTORY_READ.with(|slot| {
             *slot.borrow_mut() = Some(Box::new(move || {
-                Box::pin(async move {
-                    handle.push_user_message(ConversationItem::user("<user_query>\nkp-pref steer\n</user_query>"));
-                    *record.lock().unwrap() = handle.get_conversation().await;
-                })
+                reads.set(reads.get() + 1);
+                if round < rounds {
+                    arm(round + 1, rounds, reads.clone(), body.clone());
+                }
+                body(round)
             }));
         });
+    }
+    arm(0, rounds, reads.clone(), body);
+    reads
+}
+
+/// The ext `compact` entry (`SessionCommand::CompactSession` runs `run_compact`), with `summaries`
+/// scripted summary responses.
+async fn kp_retry_compact(fixture: &NativeProjectionDiskFixture, summaries: usize) -> Result<(), agent_client_protocol::Error> {
+    for _ in 0..summaries {
         fixture.server.enqueue_response("/v1/messages", kp_bud_summary());
-        let compacted = fixture
-            .session
-            .actor
-            .run_compact_only(
-                super::compaction::AutoCompactTriggerInfo {
-                    tokens_used: 10_000,
-                    context_window: 1,
-                    percentage: 100,
-                    reason_override: None,
-                },
-                false,
-            )
-            .await;
-        let error = format!("{:?}", compacted.as_ref().err());
-        let mem = n15_memory(&fixture).await;
+    }
+    let compacted = fixture.session.actor.run_compact().await;
+    fixture.fifo_flush().await;
+    compacted
+}
+
+/// `turns` real prompt turns, each with a tool call and its result, so the retained prune has
+/// results old enough to hard-clear once the next real prompt lands.
+async fn kp_retry_long_session(handle: &xai_chat_state::ChatStateHandle, turns: usize) {
+    for turn in 0..turns {
+        handle.increment_prompt_index();
+        handle.push_user_message(ConversationItem::user(format!("<user_query>\nkp-retry prompt {turn}\n</user_query>")));
+        let id = format!("toolu_kp_retry_{turn}");
+        handle.push_assistant_response(ConversationItem::assistant_tool_calls(vec![xai_grok_sampling_types::ToolCall {
+            namespace: None,
+            id: id.clone().into(),
+            name: "alpha__lookup".into(),
+            arguments: "{}".into(),
+        }]));
+        handle.push_tool_result(ConversationItem::tool_result(&id, format!("kp-retry result {turn}")));
+        handle.push_assistant_response(ConversationItem::assistant(format!("kp-retry done {turn}")));
+    }
+}
+
+fn kp_retry_cleared(items: &[ConversationItem]) -> usize {
+    items
+        .iter()
+        .filter(|item| matches!(item, ConversationItem::ToolResult(r) if r.content.contains("too old]")))
+        .count()
+}
+
+/// kp-compact-retry: only the ext `compact` can run while a real prompt is pushed. In a session past
+/// the hard-clear age (10 prompts), the prompt's end-of-push retained prune hard-clears an aged-out
+/// result inside the summarised prefix, in place, so the prefix digest no longer matches and the
+/// replace is refused. The compaction retries once from a fresh read and installs; the prompt is
+/// in memory once.
+#[test]
+fn kp_compact_retry_ext_compact_overlapping_a_real_prompt_in_a_long_session_installs() {
+    n15_local(async {
+        let fixture = kp_disc_parallel_pending_fixture(2).await;
+        let handle = fixture.session.actor.chat_state_handle.clone();
+        kp_retry_long_session(&handle, 12).await;
+        let cleared_before = kp_retry_cleared(&handle.get_conversation().await);
+        let cleared_in_hook = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let seen = cleared_in_hook.clone();
+        let hook_handle = handle.clone();
+        let reads = kp_retry_arm_history_hook(
+            1,
+            std::rc::Rc::new(move |round: usize| {
+                let handle = hook_handle.clone();
+                let seen = seen.clone();
+                Box::pin(async move {
+                    if round == 0 {
+                        handle.increment_prompt_index();
+                        handle.push_user_message(ConversationItem::user("<user_query>\nkp-retry prompt during the compaction\n</user_query>"));
+                        seen.set(kp_retry_cleared(&handle.get_conversation().await));
+                    }
+                }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>
+            }),
+        );
+        let compacted = kp_retry_compact(&fixture, 2).await;
         assert!(
-            compacted.is_err() && error.contains("compaction_not_committed"),
-            "the compaction installed over a prefix the repair changed: {}",
-            kp_disc_kinds(&mem)
+            cleared_in_hook.get() > cleared_before,
+            "setup: the prompt's retained prune hard-cleared a prefix result ({cleared_before} -> {})",
+            cleared_in_hook.get()
         );
+        let mem = n15_memory(&fixture).await;
+        assert!(compacted.is_ok(), "the ext compact overlapping a real prompt was refused: {compacted:?}");
+        assert_eq!(reads.get(), 2, "the compaction did not take a fresh history read for its retry");
         assert_eq!(
-            n15_jsonl(&mem),
-            n15_jsonl(&after_hook.lock().unwrap()),
-            "memory changed after the refused compaction: {}",
+            kp_win_occurrences(&mem, "kp-retry prompt during the compaction"),
+            1,
+            "the prompt is missing or twice: {}",
             kp_disc_kinds(&mem)
         );
+        assert_eq!(n15_chat_bytes(&fixture), n15_jsonl(&mem), "memory and chat file disagree");
+    });
+}
+
+/// kp-compact-retry: the prefix changes again during the retry's summary call. The compaction is
+/// refused after the one retry, visibly (`compaction_prefix_changed`), and memory is as the second
+/// change left it.
+#[test]
+fn kp_compact_retry_prefix_changed_on_both_attempts_is_refused_visibly() {
+    n15_local(async {
+        let fixture = kp_disc_parallel_pending_fixture(2).await;
+        let handle = fixture.session.actor.chat_state_handle.clone();
+        kp_retry_long_session(&handle, 12).await;
+        let after_hook = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let record = after_hook.clone();
+        let hook_handle = handle.clone();
+        let reads = kp_retry_arm_history_hook(
+            1,
+            std::rc::Rc::new(move |round: usize| {
+                let handle = hook_handle.clone();
+                let record = record.clone();
+                Box::pin(async move {
+                    handle.increment_prompt_index();
+                    handle.push_user_message(ConversationItem::user(format!("<user_query>\nkp-retry overlap {round}\n</user_query>")));
+                    *record.borrow_mut() = handle.get_conversation().await;
+                }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>
+            }),
+        );
+        let compacted = kp_retry_compact(&fixture, 2).await;
+        let mem = n15_memory(&fixture).await;
+        let error = format!("{:?}", compacted.as_ref().err());
+        assert_eq!(reads.get(), 2, "the compaction did not retry exactly once");
+        assert!(
+            compacted.is_err() && error.contains("compaction_prefix_changed"),
+            "a compaction whose prefix changed twice was not refused visibly: {error}"
+        );
+        assert_eq!(n15_jsonl(&mem), n15_jsonl(&after_hook.borrow()), "memory changed after the refused compaction");
     });
 }
 
