@@ -2776,9 +2776,10 @@ pub(super) mod tests {
                 actor.chat_state_handle.replace_conversation(history);
                 let before =
                     serde_json::to_vec(&actor.chat_state_handle.get_conversation().await).unwrap();
-                // Client-kind discovery demotes the stored mode (apex-harness ruling 4
-                // @b8c2d84). current_row reads that same input, so the row is Inactive
-                // and the side call stays Inactive with it.
+                // Client-kind discovery demotes the stored mode (apex-harness ruling 4,
+                // swarm/native-playback/HANDOFF-apex-harness.md:81-90@6bdc87b `:87`).
+                // current_row reads that same input, so the row is Inactive and the side
+                // call stays Inactive with it.
                 assert_eq!(
                     actor.current_row_native_history().await,
                     NativeHistoryRequirement::Inactive,
