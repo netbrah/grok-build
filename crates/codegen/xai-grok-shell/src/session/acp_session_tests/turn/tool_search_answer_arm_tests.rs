@@ -2265,10 +2265,13 @@ fn search_only_loop_ending_on_text_answer_keeps_a_single_pause_reminder() {
     });
 }
 
-/// m5b: a late interjection admitted during turn-end bookkeeping, after the
-/// pre-bookkeeping interjection drain, continues the turn. The stop notice must
-/// not be emitted before that continuation, so it is emitted 0 times when the
-/// continuation ends with a plain text answer.
+/// A late interjection that continues the turn must not leave a stop notice
+/// behind: it is emitted 0 times when the continuation ends with a plain text
+/// answer. Kills the mutants that move the notice before the pre-bookkeeping
+/// interjection drain (m5a, m5c, m5d). It does NOT kill m5b (notice between
+/// that drain and bookkeeping): the resources-lock stall used here does not
+/// reliably hold the turn after that drain, so the interjection is absorbed by
+/// the earlier drain. m5b remains an open gap.
 #[test]
 fn stop_notice_waits_for_late_interjection_admitted_during_bookkeeping() {
     const STOP_NOTICE: &str =
