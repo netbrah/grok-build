@@ -138,7 +138,7 @@ jobs:
           d=$(mktemp -d)
           for n in cbmc kani-driver kani-compiler cargo-kani kani; do echo "$n" > "$d/$n"; done
           files="$d/cbmc $d/kani-driver $d/kani-compiler $d/cargo-kani $d/kani"
-          sha256sum $files   # five temp paths made above, no spaces > "$d/good"
+          sha256sum "$d/cbmc" "$d/kani-driver" "$d/kani-compiler" "$d/cargo-kani" "$d/kani" > "$d/good"
           awk 'NR == 4 { $1 = substr($1, 1, 4) } { print $1 "  " $2 }' "$d/good" > "$d/trunc"
           echo "truncated list:"; cat "$d/trunc"
           hash_list_ok() { # LIST
