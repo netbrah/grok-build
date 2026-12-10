@@ -1519,11 +1519,11 @@ impl SessionActor {
             tracing::Span::current().record("compaction_prefix_released", true);
         }
         let mut replacement = replacement;
-        let snapshot_len = conversation_snapshot.len();
-        self.retain_live_pending_discovery_items(&mut replacement, snapshot_len).await;
+        let snapshot = xai_chat_state::CompactionSnapshot::of(conversation_snapshot);
+        self.retain_live_pending_discovery_items(&mut replacement, snapshot.len).await;
         if !self
             .chat_state_handle
-            .replace_conversation_for_compaction_acked(replacement, snapshot_len)
+            .replace_conversation_for_compaction_acked(replacement, snapshot)
             .await
         {
             return Err(Self::unacked_compaction_error());
@@ -1911,8 +1911,10 @@ impl SessionActor {
             self.chat_state_handle.get_conversation(),
         );
         // The replace's snapshot: everything that lands after this read is not in the summary,
-        // so the replace carries it (kp-compact-summary).
-        let history_len = full_conversation.len();
+        // so the replace carries it (kp-compact-summary). Its digest lets the replace refuse when
+        // memory no longer starts with these items (an integrity repair shifted the window).
+        let snapshot = xai_chat_state::CompactionSnapshot::of(&full_conversation);
+        let history_len = snapshot.len;
         #[cfg(test)]
         if let Some(hook) = AFTER_HISTORY_READ.with(|slot| slot.borrow_mut().take()) {
             hook().await;
@@ -2414,7 +2416,11 @@ impl SessionActor {
         };
         let generate_session_compact = compact_output.content.clone();
         let user_message_prefix = self.build_user_message_prefix().await;
-        let conversation = self.chat_state_handle.get_conversation().await;
+        // One source: the state context (last user query, agent-message anchor) comes from the
+        // read the summary comes from. A second read would include the window, which the replace
+        // carries raw, so a prompt or agent message that landed meanwhile would be in the image
+        // twice.
+        let conversation = &codex_provider_conversation;
         let (discovered_agents_md, all_skills_for_compaction, _edited_paths, mut state_context) =
             if use_short_prompt {
                 let empty_edited: std::collections::BTreeSet<String> = Default::default();
@@ -3060,7 +3066,7 @@ impl SessionActor {
         let new_len = compacted_history.len();
         if !self
             .chat_state_handle
-            .replace_conversation_for_compaction_acked(compacted_history, history_len)
+            .replace_conversation_for_compaction_acked(compacted_history, snapshot)
             .await
         {
             return Err(Self::unacked_compaction_error());

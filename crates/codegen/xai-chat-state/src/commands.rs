@@ -52,6 +52,41 @@ pub enum StrictAppendError {
     Indeterminate(std::io::Error),
 }
 
+/// The conversation read a compaction image is built from: how many items it held and a digest of
+/// them (kp-compact-summary). The replace takes whatever memory holds after `len` items as the
+/// window to carry, which is only the window while memory still starts with the digested items.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompactionSnapshot {
+    pub len: usize,
+    /// `None` when the items could not be digested; such a snapshot never matches.
+    digest: Option<String>,
+}
+
+impl CompactionSnapshot {
+    /// The snapshot of `items`, the whole conversation as it was read.
+    pub fn of(items: &[ConversationItem]) -> Self {
+        Self {
+            len: items.len(),
+            digest: crate::persistence::native::history_boundary(items)
+                .ok()
+                .map(|boundary| boundary.digest),
+        }
+    }
+
+    /// Whether `conversation` still starts with exactly the snapshot's items.
+    pub fn is_prefix_of(&self, conversation: &[ConversationItem]) -> bool {
+        let Some(prefix) = conversation.get(..self.len) else {
+            return false;
+        };
+        let Some(digest) = &self.digest else {
+            return false;
+        };
+        crate::persistence::native::history_boundary(prefix)
+            .ok()
+            .is_some_and(|boundary| &boundary.digest == digest)
+    }
+}
+
 /// Commands sent to the ChatStateActor via mpsc channel.
 pub enum ChatStateCommand {
     ProjectNativeSwitchHistory {
@@ -228,15 +263,16 @@ pub enum ChatStateCommand {
     /// Replace history for compaction and reply once the rewrite settled: `true` only when
     /// memory took the compacted history (kp-bud: an acked compaction).
     ///
-    /// `snapshot_len` is the length of the conversation read the image was built from (the
-    /// history read the summary comes from, kp-compact-summary). Whatever landed after that read
-    /// is inside the replace's base, so the actor carries it into the image, in order
-    /// (kp-compact-race, kp-compact-window): a tool result only when its call is present, either
-    /// in the image or carried earlier in the window. A conversation shorter than the snapshot
-    /// was rewritten under the compaction: the reply is `false` and memory is unchanged.
+    /// `snapshot` describes the conversation read the image was built from (the history read the
+    /// summary comes from, kp-compact-summary). Whatever landed after that read is inside the
+    /// replace's base, so the actor carries it into the image, in order (kp-compact-race,
+    /// kp-compact-window): a tool result only when its call is present, either in the image or
+    /// carried earlier in the window. A conversation whose first `snapshot.len` items are not the
+    /// items the snapshot digested (shorter, or rewritten or repaired in place) means the window
+    /// cannot be told from the summarised prefix: the reply is `false` and memory is unchanged.
     ReplaceConversationForCompactionAcked {
         items: Vec<ConversationItem>,
-        snapshot_len: usize,
+        snapshot: CompactionSnapshot,
         reply: oneshot::Sender<bool>,
     },
 
