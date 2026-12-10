@@ -986,6 +986,129 @@ fn selected_reload_and_auxiliary_preserve_request_local_authority() {
     run_scenario(ReplayScenario::ResumeAuxiliary);
 }
 
+fn selected_resume_with_latch(latch: Option<crate::session::persistence::NativeFormLatch>) {
+    use xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::{
+        Inactive, Selected,
+    };
+    crate::session::acp_session::switch_projection::ROW_SELECTOR_OPT_IN.sync_scope((), || {
+        super::super::length_salvage_tests::block_on_session(move || {
+            super::super::length_salvage_tests::current_thread_local(SYNTHETIC_SESSION.scope(
+                (),
+                async move {
+                    let server = MockInferenceServer::start().await.unwrap();
+                    server.set_capture_request_bytes(true);
+                    server.enqueue_response("/v1/messages", response(&raw_pairs(false, false)));
+                    let session = stale_history_session(&server).await;
+                    selected_install_fixture_tools(&session.actor).await;
+                    run_native_history_prompt(
+                        &session.actor,
+                        "selected fixture search",
+                        "selected-latch-seed",
+                    )
+                    .await
+                    .unwrap();
+                    let checkpoint = selected_flush_and_reload(&session).await;
+                    let seed = server.requests().into_iter().last().unwrap();
+                    assert!(!seed.body.as_ref().unwrap()["tools"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|tool| tool["name"] == "tool_search_tool_regex"));
+
+                    let summary_path = session.directory.path().join("summary.json");
+                    let mut summary: Value =
+                        serde_json::from_slice(&std::fs::read(&summary_path).unwrap()).unwrap();
+                    match latch {
+                        Some(saved) => {
+                            summary["native_form_latch"] = serde_json::to_value(saved).unwrap();
+                        }
+                        None => {
+                            summary.as_object_mut().unwrap().remove("native_form_latch");
+                        }
+                    }
+                    std::fs::write(&summary_path, serde_json::to_vec_pretty(&summary).unwrap())
+                        .unwrap();
+                    let resumed = NativeHistorySession::resume(&server, session).await;
+                    let actor = &resumed.actor;
+                    selected_install_fixture_tools(actor).await;
+                    kpu4_configure_messages_row(actor, &server, "test").await;
+                    let restored = actor
+                        .chat_state_handle
+                        .read_native_history()
+                        .await
+                        .unwrap()
+                        .checkpoint
+                        .unwrap();
+                    assert!(restored.source == checkpoint.source);
+                    assert!(restored.identity == checkpoint.identity);
+                    let mut sampling = actor.chat_state_handle.get_sampling_config().await.unwrap();
+                    sampling.server_tools = Some(vec!["tool_search_tool_regex_20251119".into()]);
+                    actor.chat_state_handle.update_sampling_config(sampling);
+                    server.enqueue_response(
+                        "/v1/messages",
+                        super::super::length_salvage_tests::messages_stop_sse("resumed replay"),
+                    );
+                    kpu3_reset_counts();
+                    run_native_history_prompt(
+                        actor,
+                        "selected fixture replay",
+                        "selected-latch-resume",
+                    )
+                    .await
+                    .unwrap();
+                    let request = server.requests().into_iter().last().unwrap();
+                    let raw = request.raw_body.as_ref().expect("raw transport capture");
+                    let body = request.body.as_ref().unwrap();
+                    let declarations = body["tools"].as_array().unwrap();
+                    assert!(declarations.iter().any(|tool| {
+                        tool["name"] == "tool_search_tool_regex"
+                            && tool["type"] == "tool_search_tool_regex_20251119"
+                    }));
+                    let mode = super::super::switch_projection::PRIMARY_NATIVE_SELECTIONS
+                        .with(|log| log.borrow().last().map(|row| row.requirement));
+                    if latch.is_some() {
+                        assert_eq!(
+                            mode,
+                            Some(Selected),
+                            "T14_RECORDED_CLEAR: restored clear latch must retain Selected"
+                        );
+                        for name in ["tool_search_tool_bm25", "DeferredToolPlaceholder"] {
+                            assert!(declarations.iter().any(|tool| tool["name"] == name));
+                        }
+                        assert!(
+                            framed_native_bytes(raw.as_bytes())
+                                == include_bytes!("selected_sonnet_native_base.bytes"),
+                            "T14_RECORDED_CLEAR_RAW: both non-F self-reference groups remain raw"
+                        );
+                    } else {
+                        assert_eq!(
+                            mode,
+                            Some(Inactive),
+                            "T14_LEGACY_INACTIVE: discovery without a recorded latch resumes conservatively"
+                        );
+                        assert!(
+                            native_byte_slices(raw.as_bytes()).is_empty(),
+                            "T14_LEGACY_D2: conservative resume must not replay Selected raw blocks"
+                        );
+                    }
+                },
+            ));
+        });
+    });
+}
+
+#[test]
+#[serial_test::serial(selected_self_reference)]
+fn selected_self_reference_t14_recorded_clear_latch_rebinds_raw_groups() {
+    selected_resume_with_latch(Some(crate::session::persistence::NativeFormLatch::default()));
+}
+
+#[test]
+#[serial_test::serial(selected_self_reference)]
+fn selected_self_reference_t14_legacy_resume_without_latch_stays_inactive() {
+    selected_resume_with_latch(None);
+}
+
 fn selected_bundle_normalized(
     checkpoint: &xai_chat_state::persistence::native::NativeCheckpoint,
 ) -> Value {
