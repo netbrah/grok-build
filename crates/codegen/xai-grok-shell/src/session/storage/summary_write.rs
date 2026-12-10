@@ -104,6 +104,8 @@ pub(crate) struct SummaryPatch {
     pub session_kind_if_absent: Option<String>,
     /// The session's selected agent, applied as one unit (see [`Summary::set_agent`]).
     pub agent: Option<PersistedAgent>,
+    /// Ruling 8/9/10/14 session form latch (last-writer-wins).
+    pub native_form_latch: Option<crate::session::persistence::NativeFormLatch>,
 }
 
 impl Summary {
@@ -193,6 +195,9 @@ impl Summary {
                 self.session_summary.clear();
             }
             self.title_is_manual = false;
+            if let Some(latch) = patch.native_form_latch {
+                self.native_form_latch = Some(latch);
+            }
             self.updated_at = now;
             return cleared_manual;
         } else if let Some(title) = &patch.generated_title {
@@ -213,6 +218,9 @@ impl Summary {
                 self.title_is_manual = false;
                 absent_title_applied = true;
             }
+        }
+        if let Some(latch) = patch.native_form_latch {
+            self.native_form_latch = Some(latch);
         }
         self.updated_at = now;
         absent_title_applied

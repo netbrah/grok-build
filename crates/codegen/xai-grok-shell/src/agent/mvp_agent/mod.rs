@@ -242,6 +242,7 @@ pub(crate) struct SessionSpawnOptions<'a> {
     pub persisted_announcement_state: Option<
         crate::session::announcement_state::AnnouncementState,
     >,
+    pub persisted_native_form_latch: Option<crate::session::persistence::NativeFormLatch>,
     pub session_meta: Option<&'a acp::Meta>,
     pub persisted_agent_profile: Option<xai_grok_agent::AgentDefinition>,
     pub model_agent_type: Option<&'a str>,
@@ -387,6 +388,7 @@ pub(crate) fn chat_session_spawn_options<'a>(
         persisted_goal_mode: None,
         persisted_workflow_runs: Vec::new(),
         persisted_announcement_state: None,
+        persisted_native_form_latch: Some(crate::session::persistence::NativeFormLatch::default()),
         session_meta,
         persisted_agent_profile: None,
         model_agent_type,
