@@ -1,0 +1,11 @@
+--- a/formal/kani/kernel/wake_count.rs
++++ b/formal/kani/kernel/wake_count.rs
+@@ -11,7 +11,7 @@
+     let mut records = 0;
+     let mut has_content = false;
+     for c in text.chars() {
+-        if c == '\n' {
++        if c == '\n' || c == '\r' {
+             records += has_content as usize;
+             has_content = false;
+         } else if !c.is_whitespace() {
