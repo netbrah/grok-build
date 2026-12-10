@@ -33,17 +33,18 @@ Tiers: `fast` runs the rows marked `fast`; `deep` runs every row. Anchors run in
 kani: `cargo install --locked kani-verifier@0.68.0 && cargo kani setup` (CBMC 6.11.0, nightly-2026-08-21). The sidecar is described in `formal/kani/README.md`.
 
 ## measured (receipts/)
-Measured 2026-12-10 on an 8 vCPU / 16 GB linux box with JOBS=4.
-- `receipts/fast.txt`: 155 checks (12 kani, 111 tlc, 32 anchors), 0 failed, 9 anchors N/A, mutants killed 50/50, 112 s.
-- `receipts/deep.txt`: 485 checks (13 kani, 440 tlc, 32 anchors), 0 failed, 9 anchors N/A, mutants killed 207/207, 313 s.
+Measured 2026-12-10 on an 8 vCPU / 16 GB linux box, TLC2 2026.12.06 rev ee917f6 (tla2tools v1.8.0, sha256 28db9aef...), on a tree of grok-build 5585a8599 (kp-u4 merge) with this branch's `formal/` copied in, so all 32 anchors are in scope.
+- `receipts/fast.txt`: 161 checks (12 kani, 117 tlc, 32 anchors), 0 failed, 0 anchors N/A, mutants killed 54/54, 137 s, JOBS=6.
+- `receipts/deep.txt`: 494 checks (13 kani, 449 tlc, 32 anchors), 0 failed, 0 anchors N/A, mutants killed 212/212, 353 s, JOBS=4.
 
 The longest fast-tier tasks are the kani K6 mutant (about 66 s) and h2 (about 49 s). TLC configs take 0.5 to 7 s each.
 
 ## anchors and scope
 `anchors.tsv` columns: model, path, lines `A-B`, sha256, cited_at, note. The hash is taken over the cited lines after stripping each line and dropping empty lines.
-- A row applies only when `cited_at` is an ancestor of HEAD. Rows cited on another line of history print `N/A`. On this branch the tree is 5b1fcd2d, so the 6927f506 (kp-u3) and 78146120c (ruling A) rows are N/A.
+- A row applies only when `cited_at` is an ancestor of HEAD. Rows cited on another line of history print `N/A`. All rows are cited at 5585a8599 (kp-u4 merge on feat/native-playback). This branch's own product tree is 5b1fcd2d, which is not on that line, so here every anchor prints N/A; run the gate on a feat/native-playback checkout at or after 5585a8599 with `formal/` from this branch to check them.
 - If `cited_at` is missing from the clone, the row fails, because a shallow clone cannot decide scope. CI needs `fetch-depth: 0`.
 - `--update-anchors` re-anchors in-scope rows to the current tree (new line range or new hash, `cited_at` set to HEAD). Run it only after someone has re-read the model against the new code, and say so in the commit message.
+- `vacuity-sweep.py` lists each gated invariant (P row) that has no gated negative (V row for the same invariant in the same model family): `ADD` when a V receipt exists, `GAP` when none does.
 - `anchors.py seed` fills rows whose sha256 is `-` from `git show cited_at:path`.
 
 ## adding to the manifest

@@ -30,10 +30,19 @@
 (*   prompt) | "static" (the old SiteAgreement FILTER: bound list narrower  *)
 (*   on any prompt, the over-count apex objected to)                        *)
 (* DEMOTE: kp-u4 selector input (client-kind discovery retained -> Inactive)*)
+(* "storedU4" (re-review @5585a859): storedPost + the merged kp-u4 settle.  *)
+(*   settle_native_mode (switch_projection.rs:879-890) returns Inactive when *)
+(*   the ruling-8 latch is set, else demotes on has_non_raw_messages_discovery *)
+(*   (messages.rs:1049-1086: client kind OR server kind that fails raw      *)
+(*   round-trip / join). Both extra causes are folded into xd, chosen       *)
+(*   freely per prompt (over-approximation; FormLatch owns the latch).      *)
+(* "storedU4RawMut": PLANTED MUTANT of storedU4 (not code): the encoder    *)
+(*   keys raw emission off the pre-settle vote instead of the stored mode  *)
+(*   (messages.rs:1104-1110 reads the captured context). Expected: F2Safe V.*)
 EXTENDS Naturals
 
 CONSTANTS SITE3, R22, FILTERMODE, DEMOTE, MaxPrompts, MaxIters, MaxEvents
-ASSUME SITE3 \in {"own", "poststrip", "apex", "storedPost"}
+ASSUME SITE3 \in {"own", "poststrip", "apex", "storedPost", "storedU4", "storedU4RawMut"}
 ASSUME R22 \in {"race", "defect"} /\ FILTERMODE \in {"none", "midturn", "static"}
 ASSUME DEMOTE \in BOOLEAN
 
@@ -43,10 +52,10 @@ Refusals == {"refused_fast", "retry_loop", "build_refused"}
 
 VARIABLES cfg, snap, inTurn, iters, tools, narrow, stored, m3, s3reached, reqAdm,
           rewrite, out, hist, sent, prompts, events, refusals, eventInPrompt,
-          refusedInPrompt, recovered, everRefused
+          refusedInPrompt, recovered, everRefused, xd
 vars == <<cfg, snap, inTurn, iters, tools, narrow, stored, m3, s3reached, reqAdm,
           rewrite, out, hist, sent, prompts, events, refusals, eventInPrompt,
-          refusedInPrompt, recovered, everRefused>>
+          refusedInPrompt, recovered, everRefused, xd>>
 
 NoSent == [raw |-> FALSE, d2 |-> FALSE, mode |-> "none", b |-> "none"]
 
@@ -60,7 +69,7 @@ Init ==
   /\ stored = "none" /\ m3 = "none" /\ s3reached = FALSE /\ reqAdm = FALSE
   /\ rewrite = FALSE /\ out = "none" /\ hist \in SUBSET {"srv", "cli"} /\ sent = NoSent
   /\ prompts = 0 /\ events = 0 /\ refusals = 0 /\ eventInPrompt = FALSE
-  /\ refusedInPrompt = FALSE /\ recovered = FALSE /\ everRefused = FALSE
+  /\ refusedInPrompt = FALSE /\ recovered = FALSE /\ everRefused = FALSE /\ xd = FALSE
 
 \* a prompt starts: snapshot the live config, prepare the tool list
 Begin ==
@@ -72,6 +81,7 @@ Begin ==
   /\ prompts' = prompts + 1 /\ eventInPrompt' = FALSE /\ refusedInPrompt' = FALSE
   /\ m3' = "none" /\ s3reached' = FALSE /\ reqAdm' = FALSE /\ rewrite' = FALSE
   /\ out' = "none" /\ sent' = NoSent
+  /\ xd' \in (IF SITE3 \in {"storedU4", "storedU4RawMut"} THEN BOOLEAN ELSE {FALSE})
   /\ UNCHANGED <<cfg, hist, events, refusals, recovered, everRefused>>
 
 \* between prompts: any config (model switch); no event counted
@@ -79,7 +89,7 @@ Switch ==
   /\ ~inTurn /\ \E r \in Rows : r # cfg /\ cfg' = r
   /\ UNCHANGED <<snap, inTurn, iters, tools, narrow, stored, m3, s3reached, reqAdm, rewrite,
                  out, hist, sent, prompts, events, refusals, eventInPrompt, refusedInPrompt,
-                 recovered, everRefused>>
+                 recovered, everRefused, xd>>
 
 \* inside a prompt: a live-config write lands (ruling 3). sst flip on the same
 \* model, or a model/backend change.
@@ -88,14 +98,14 @@ MidEvent ==
   /\ \E r \in Rows : r # cfg /\ cfg' = r
   /\ events' = events + 1 /\ eventInPrompt' = TRUE
   /\ UNCHANGED <<snap, inTurn, iters, tools, narrow, stored, m3, s3reached, reqAdm, rewrite,
-                 out, hist, sent, prompts, refusals, refusedInPrompt, recovered, everRefused>>
+                 out, hist, sent, prompts, refusals, refusedInPrompt, recovered, everRefused, xd>>
 
 \* compaction between prompts drops client-kind items
 Compact ==
   /\ ~inTurn /\ "cli" \in hist /\ hist' = hist \ {"cli"}
   /\ UNCHANGED <<cfg, snap, inTurn, iters, tools, narrow, stored, m3, s3reached, reqAdm,
                  rewrite, out, sent, prompts, events, refusals, eventInPrompt, refusedInPrompt,
-                 recovered, everRefused>>
+                 recovered, everRefused, xd>>
 
 \* one loop iteration: one bound build and (maybe) one send
 Iter ==
@@ -107,12 +117,12 @@ Iter ==
          xa0 == tools.nonMcp \/ (tools.mcp /\ Live(cfg)) \/ (tools.pair /\ ~snapMS)
          xa == xa0 /\ ~narrow                                    \* "static": narrower on any prompt
          adm == cfg.sst /\ xa
-         dem == DEMOTE /\ "cli" \in hist
+         dem == (DEMOTE /\ "cli" \in hist) \/ xd
          s1 == IF SITE3 = "own" THEN Sel(snap.b, snap.sst, x1) /\ ~dem
                                 ELSE Sel(snap.b, snap.sst, x3) /\ ~dem
          st == IF stored = "none" THEN Md(s1) ELSE stored        \* sticky for the prompt
          ownerBad == st = "Selected" /\ cfg.b # snap.b           \* model/backend moved
-         enforce == SITE3 \in {"apex", "storedPost"} /\ st = "Selected" /\ ~adm
+         enforce == SITE3 \in {"apex", "storedPost", "storedU4", "storedU4RawMut"} /\ st = "Selected" /\ ~adm
          s3 == CASE SITE3 = "own" -> Md(Sel(cfg.b, cfg.sst, xa))
                  [] SITE3 = "apex" -> Md(cfg.b = "msgs" /\ adm)
                  [] OTHER -> st
@@ -124,7 +134,8 @@ Iter ==
               ELSE IF ~rw THEN "ok"
               ELSE IF R22 = "race" THEN "retry_loop" ELSE "refused_fast"
          \* encoder reads the captured entry (stored mode), messages.rs:897-903
-         selMsgs == st = "Selected" /\ cfg.b = "msgs"
+         vote == IF stored = "none" THEN Md(Sel(snap.b, snap.sst, x3)) ELSE stored
+         selMsgs == (IF SITE3 = "storedU4RawMut" THEN vote ELSE st) = "Selected" /\ cfg.b = "msgs"
          snd == [raw |-> selMsgs /\ "srv" \in hist,
                  d2 |-> ("cli" \in hist) \/ ("srv" \in hist /\ ~selMsgs),
                  mode |-> st, b |-> cfg.b]
@@ -142,13 +153,13 @@ Iter ==
         /\ everRefused' = (everRefused \/ refused)
         /\ recovered' = (recovered \/ (everRefused /\ ~refusedInPrompt /\ o = "ok"
                                       /\ st = "Selected"))
-  /\ UNCHANGED <<cfg, snap, tools, narrow, prompts, events, eventInPrompt>>
+  /\ UNCHANGED <<cfg, snap, tools, narrow, prompts, events, eventInPrompt, xd>>
 
 EndTurn ==
   /\ inTurn /\ iters > 0 /\ inTurn' = FALSE
   /\ UNCHANGED <<cfg, snap, iters, tools, narrow, stored, m3, s3reached, reqAdm, rewrite, out,
                  hist, sent, prompts, events, refusals, eventInPrompt, refusedInPrompt,
-                 recovered, everRefused>>
+                 recovered, everRefused, xd>>
 
 Next == Begin \/ Switch \/ MidEvent \/ Compact \/ Iter \/ EndTurn
 Spec == Init /\ [][Next]_vars
@@ -180,4 +191,6 @@ W_NoRecovery == ~recovered                    \* Selected and ok on a later prom
 W_NoSelectedSend == ~(out = "ok" /\ stored = "Selected")
 W_NoDemote == ~(Built /\ stored = "Inactive" /\ reqAdm /\ cfg.b = "msgs" /\ "cli" \in hist)
 W_NoMultiIter == iters < 2
+\* storedU4: the extra demote (latch / unroundtrippable server kind) fires with no client kind
+W_NoXDemote == ~(Built /\ xd /\ stored = "Inactive" /\ reqAdm /\ cfg.b = "msgs" /\ "cli" \notin hist)
 =============================================================================
