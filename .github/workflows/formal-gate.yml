@@ -106,15 +106,62 @@ jobs:
           if [ -z "$tc" ] || ! rustup toolchain list | grep -q "^$tc"; then
             echo "kani toolchain '${tc:-unknown}' not installed"; ok=false
           fi
+          want="$bundle/bin/cbmc $bundle/bin/kani-driver $bundle/bin/kani-compiler $HOME/.cargo/bin/cargo-kani $HOME/.cargo/bin/kani"
           if [ ! -s "$KANI_HASHES" ]; then
             echo "missing hash list $KANI_HASHES"; ok=false
-          elif sha256sum -c --quiet "$KANI_HASHES"; then
-            echo "hash check: $(wc -l < "$KANI_HASHES") files match"
           else
-            echo "hash check failed"; ok=false
+            # The list must name exactly the five files, once each; a short or
+            # padded list would otherwise pass sha256sum -c on what it does name.
+            [ "$(wc -l < "$KANI_HASHES")" -eq 5 ] || { echo "hash list does not have 5 entries"; ok=false; }
+            for f in $want; do
+              awk -v f="$f" '$2 == f { n++ } END { exit n != 1 }' "$KANI_HASHES" \
+                || { echo "hash list does not name $f exactly once"; ok=false; }
+            done
+            # --strict: without it a malformed or truncated hash line is only a
+            # warning and sha256sum -c exits 0, so that file is never verified.
+            if sha256sum -c --quiet --strict "$KANI_HASHES"; then
+              echo "hash check: $(wc -l < "$KANI_HASHES") files match"
+            else
+              echo "hash check failed"; ok=false
+            fi
           fi
           echo "kani check ok=$ok"
           echo "ok=$ok" >> "$GITHUB_OUTPUT"
+
+      # Negative test: a hash list that names all five files but has one
+      # truncated hash line must be rejected by Check kani's hash-list rules
+      # (5 entries, each name once, sha256sum -c --strict). A good list must
+      # pass. Uses temp files only, never the kani install or its cache, and
+      # fails this job only if the rejection does not happen.
+      - name: Negative test, truncated hash line
+        run: |
+          d=$(mktemp -d)
+          for n in cbmc kani-driver kani-compiler cargo-kani kani; do echo "$n" > "$d/$n"; done
+          files="$d/cbmc $d/kani-driver $d/kani-compiler $d/cargo-kani $d/kani"
+          sha256sum "$d/cbmc" "$d/kani-driver" "$d/kani-compiler" "$d/cargo-kani" "$d/kani" > "$d/good"
+          awk 'NR == 4 { $1 = substr($1, 1, 4) } { print $1 "  " $2 }' "$d/good" > "$d/trunc"
+          echo "truncated list:"; cat "$d/trunc"
+          hash_list_ok() { # LIST
+            list=$1; ok=true
+            [ "$(wc -l < "$list")" -eq 5 ] || { echo "hash list does not have 5 entries"; ok=false; }
+            for f in $files; do
+              awk -v f="$f" '$2 == f { n++ } END { exit n != 1 }' "$list" \
+                || { echo "hash list does not name $f exactly once"; ok=false; }
+            done
+            if sha256sum -c --quiet --strict "$list"; then
+              echo "hash check: $(wc -l < "$list") files match"
+            else
+              echo "hash check failed"; ok=false
+            fi
+            [ "$ok" = true ]
+          }
+          rc=0; hash_list_ok "$d/good" || rc=$?
+          if [ "$rc" = 0 ]; then echo "PASS: good list accepted"; else echo "FAIL: good list rejected"; exit 1; fi
+          rc=0; hash_list_ok "$d/trunc" || rc=$?
+          if [ "$rc" != 0 ]; then echo "PASS: truncated hash line rejected"; else echo "FAIL: truncated hash line accepted"; exit 1; fi
+          # Show the gap --strict closes: without it the truncated list passes.
+          if sha256sum -c --quiet "$d/trunc"; then echo "note: sha256sum -c without --strict accepts the truncated list"; fi
+          rm -rf "$d"
 
       - name: Install kani
         if: steps.kani-cache.outputs.cache-hit != 'true' || steps.kani-check.outputs.ok != 'true'
@@ -124,7 +171,7 @@ jobs:
           cargo kani setup
 
       # After a fresh install: version and presence, then record the hashes
-      # that later restores are checked against.
+      # that later restores are checked against, and verify the list just written.
       - name: Record kani hashes after install
         if: steps.kani-cache.outputs.cache-hit != 'true' || steps.kani-check.outputs.ok != 'true'
         run: |
@@ -140,6 +187,11 @@ jobs:
           sha256sum "$bundle/bin/cbmc" "$bundle/bin/kani-driver" "$bundle/bin/kani-compiler" \
             "$HOME/.cargo/bin/cargo-kani" "$HOME/.cargo/bin/kani" > "$KANI_HASHES"
           cat "$KANI_HASHES"
+          # Verify what was just written, so an unreadable or short list fails
+          # here and is never saved with the cache.
+          [ "$(wc -l < "$KANI_HASHES")" -eq 5 ] || { echo "hash list does not have 5 entries"; exit 1; }
+          sha256sum -c --quiet --strict "$KANI_HASHES"
+          echo "hash list verified: 5 files"
 
       - name: Save kani
         if: steps.kani-cache.outputs.cache-hit != 'true'
