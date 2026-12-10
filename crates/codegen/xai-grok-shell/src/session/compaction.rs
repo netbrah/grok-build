@@ -37,6 +37,8 @@ use xai_grok_sampling_types::{
 };
 /// Prefix on the early-guard failure payloads below; the user-facing normalizer strips it (the renderer prepends its own headline).
 const COMPACTION_FAILED_GUARD_PREFIX: &str = "Compaction failed: ";
+/// The local error code of a compaction refused over a changed prefix (kp-compact-retry).
+const PREFIX_CHANGED_CODE: &str = "compaction_prefix_changed";
 /// Human-readable "next fire" for a scheduled loop in the compaction reminder.
 fn format_loop_next_fire(
     next: chrono::DateTime<chrono::Utc>,
@@ -849,11 +851,7 @@ impl SessionActor {
         self.maybe_pre_compaction_flush(total_tokens, context_window, "pre_compaction")
             .await;
         if let Err(e) = self
-            .run_compact_inner(
-                None,
-                xai_grok_telemetry::events::CompactionTrigger::Manual,
-                false,
-            )
+            .run_compact_inner_retrying(xai_grok_telemetry::events::CompactionTrigger::Manual, false)
             .await
         {
             let span = tracing::Span::current();
@@ -1451,11 +1449,7 @@ impl SessionActor {
             conversation_snapshot,
             &current,
         )
-        .ok_or_else(|| {
-            acp::Error::internal_error().data(
-                "conversation changed while Codex remote compaction v2 was in flight; refusing stale replacement history",
-            )
-        })?;
+        .ok_or_else(Self::prefix_changed_compaction_error)?;
         if !interjections.is_empty() {
             tracing::info!(
                 session_id = %self.session_info.id.0,
@@ -1521,12 +1515,14 @@ impl SessionActor {
         let mut replacement = replacement;
         let snapshot = xai_chat_state::CompactionSnapshot::of(conversation_snapshot);
         self.retain_live_pending_discovery_items(&mut replacement, snapshot.len).await;
-        if !self
-            .chat_state_handle
-            .replace_conversation_for_compaction_acked(replacement, snapshot)
-            .await
-        {
-            return Err(Self::unacked_compaction_error());
+        match self.chat_state_handle.install_compaction(replacement, snapshot).await {
+            xai_chat_state::CompactionInstall::Installed => {}
+            xai_chat_state::CompactionInstall::PrefixChanged => {
+                return Err(Self::prefix_changed_compaction_error());
+            }
+            xai_chat_state::CompactionInstall::NotAcked => {
+                return Err(Self::unacked_compaction_error());
+            }
         }
         // The replace may have carried results that landed after the retention read.
         let new_len = self.chat_state_handle.get_conversation_len().await;
@@ -1744,6 +1740,54 @@ impl SessionActor {
             "compaction_not_committed",
             "compaction did not commit to the session history; the session was not compacted",
         )
+    }
+
+    /// kp-compact-retry: memory no longer starts with the history the summary was built from (a
+    /// retained prune or a cancel insert rewrote it while the summary ran), so the replace was
+    /// refused and the session was not compacted.
+    fn prefix_changed_compaction_error() -> acp::Error {
+        crate::sampling::error::local_error(
+            PREFIX_CHANGED_CODE,
+            "compaction_prefix_changed: the session history changed while compaction ran; the session was not compacted",
+        )
+    }
+
+    fn is_prefix_changed_compaction_error(error: &acp::Error) -> bool {
+        crate::sampling::error::error_code_from_data(error) == Some(PREFIX_CHANGED_CODE)
+    }
+
+    /// `run_compact_inner`, retried once from a fresh history read and summary call when the
+    /// replace found the prefix changed (kp-compact-retry). Only the ext `compact` can overlap a
+    /// real prompt, whose retained prune or cancel insert rewrites the prefix in place; the
+    /// retry's read holds that rewrite. A second change is refused, and logged.
+    async fn run_compact_inner_retrying(
+        &self,
+        trigger: xai_grok_telemetry::events::CompactionTrigger,
+        lossy_input: bool,
+    ) -> Result<(), acp::Error> {
+        let first = self.run_compact_inner(None, trigger, lossy_input).await;
+        match first {
+            Err(error)
+                if Self::is_prefix_changed_compaction_error(&error)
+                    && !self.compaction.cancel.is_cancelled() =>
+            {
+                tracing::warn!(
+                    session_id = %self.session_info.id.0,
+                    "compaction: the history changed while the summary ran; retrying once from a fresh read"
+                );
+                let second = self.run_compact_inner(None, trigger, lossy_input).await;
+                if let Err(error) = &second
+                    && Self::is_prefix_changed_compaction_error(error)
+                {
+                    tracing::warn!(
+                        session_id = %self.session_info.id.0,
+                        "compaction refused: the history changed again during the retry; the session was not compacted"
+                    );
+                }
+                second
+            }
+            other => other,
+        }
     }
 
     async fn projected_caps_ok(
@@ -3064,12 +3108,14 @@ impl SessionActor {
             return Err(self.reject_over_cap_install(&e, auto_trigger).await);
         }
         let new_len = compacted_history.len();
-        if !self
-            .chat_state_handle
-            .replace_conversation_for_compaction_acked(compacted_history, snapshot)
-            .await
-        {
-            return Err(Self::unacked_compaction_error());
+        match self.chat_state_handle.install_compaction(compacted_history, snapshot).await {
+            xai_chat_state::CompactionInstall::Installed => {}
+            xai_chat_state::CompactionInstall::PrefixChanged => {
+                return Err(Self::prefix_changed_compaction_error());
+            }
+            xai_chat_state::CompactionInstall::NotAcked => {
+                return Err(Self::unacked_compaction_error());
+            }
         }
         self.reseed_active_goal_after_compaction().await;
         let new_len = self.chat_state_handle.get_conversation_len().await;
@@ -3456,11 +3502,7 @@ impl SessionActor {
         .await;
         let compact_start = std::time::Instant::now();
         let result = self
-            .run_compact_inner(
-                None,
-                xai_grok_telemetry::events::CompactionTrigger::Auto,
-                lossy_input,
-            )
+            .run_compact_inner_retrying(xai_grok_telemetry::events::CompactionTrigger::Auto, lossy_input)
             .await;
         let elapsed_ms = compact_start.elapsed().as_millis() as i64;
         match result {
