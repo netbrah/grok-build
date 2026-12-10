@@ -543,14 +543,16 @@ impl SessionActor {
             .is_some_and(xai_grok_sampling_types::SearchAdmission::admitted);
         // Selected is the only mode that projects history groups. Inactive
         // production turns keep the declaration filter below and do not rewrite
-        // stored discovery. `site3` is the stored mode; keep still comes from
-        // the request admission.
-        let site3 = stored;
-        #[cfg(test)]
-        super::switch_projection::observe_site3(stored, site3);
-        if site3
+        // stored discovery. Site 3 branches directly on the stored mode; keep
+        // still comes from the request admission.
+        if stored
             == xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected
         {
+            #[cfg(test)]
+            super::switch_projection::observe_site3(
+                stored,
+                xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected,
+            );
             // Responses keeps client tool_search discovery. Admitted Messages
             // keeps server_tool_use discovery. Rewriting either after the
             // bound build seals the send mapping makes the commit see a
@@ -579,6 +581,12 @@ impl SessionActor {
                     project_absent_bridge_group(request)?;
                 }
             }
+        } else {
+            #[cfg(test)]
+            super::switch_projection::observe_site3(
+                stored,
+                xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Inactive,
+            );
         }
         if *backend == xai_grok_sampling_types::ApiBackend::ChatCompletions && admitted {
             tracing::debug!(
