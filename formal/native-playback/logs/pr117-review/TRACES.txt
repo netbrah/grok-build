@@ -1,0 +1,80 @@
+##### SA7b_live_optin__TitleNeverRefused
+SA7b_live_optin__TitleNeverRefused (length 3)
+  1 Initial predicate: surf=[nb |-> FALSE, pair |-> FALSE]; row=[b |-> "msgs", sst |-> TRUE]; mainMode="none"; hist={}; turns=0; side=[ kind |-> "none", entry |-> "none", stored |-> "none", mainVote |-> "none", adm |-> FALSE, defect |-> FALSE, out |-> "none", raw |-> FALSE, unknown |-> FALSE, conv |-> FALSE, neutral |-> FALSE, d
+  2 MainTurn: surf=[nb |-> TRUE, pair |-> FALSE]; mainMode="Selected"; turns=1
+  3 SideCall: side=[ kind |-> "title", entry |-> "Selected", stored |-> "Inactive", mainVote |-> "Selected", adm |-> FALSE, defect |-> FALSE, out |-> "refused_dispatch", raw |-> FALSE, unknown |-> FALSE, conv |-> FALSE, neutral |-> FALSE, decl |-> FALSE, iDisc |-> FALSE, sDisc |-> FALSE, toolsEq |-> TRUE, admEq |-> TRUE, histBef
+
+##### SA7b_pin_optin__TitleNeverRefused
+SA7b_pin_optin__TitleNeverRefused: no trace
+
+##### SAV_storedNoStep3__NoRewriteAfterSeal
+SAV_storedNoStep3__NoRewriteAfterSeal (length 3)
+  1 Initial predicate: out="none"; reqAdm=FALSE; h2=FALSE; h3=FALSE; row=[b |-> "msgs", sst |-> FALSE]; ha=FALSE; stored="none"; e1=FALSE; cfgSel=FALSE; rewrite=FALSE; turns=0; hist=FALSE; m2="none"; m3="none"
+  2 Turn: out="ok"; reqAdm=TRUE; h3=TRUE; row=[b |-> "msgs", sst |-> TRUE]; ha=TRUE; stored="Selected"; e1=TRUE; turns=1; hist=TRUE; m2="Inactive"; m3="Selected"
+  3 Turn: out="refused_fast"; reqAdm=FALSE; ha=FALSE; rewrite=TRUE; turns=2
+
+##### SAU_kpu3__SelectedImpliesAdmitted
+SAU_kpu3__SelectedImpliesAdmitted (length 2)
+  1 Initial predicate: out="none"; reqAdm=FALSE; h2=FALSE; h3=FALSE; row=[b |-> "msgs", sst |-> FALSE]; ha=FALSE; stored="none"; e1=FALSE; cfgSel=FALSE; rewrite=FALSE; turns=0; hist=FALSE; m2="none"; m3="none"
+  2 Turn: out="refused_fast"; h3=TRUE; row=[b |-> "msgs", sst |-> TRUE]; stored="Selected"; e1=TRUE; turns=1; m2="Inactive"; m3="Selected"
+
+##### SA_kpu3__SelectedImpliesAdmitted
+SA_kpu3__SelectedImpliesAdmitted (length 2)
+  1 Initial predicate: out="none"; reqAdm=FALSE; h2=FALSE; h3=FALSE; row=[b |-> "msgs", sst |-> FALSE]; ha=FALSE; stored="none"; e1=FALSE; cfgSel=FALSE; rewrite=FALSE; turns=0; hist=FALSE; m2="none"; m3="none"
+  2 Turn: out="refused_fast"; h3=TRUE; row=[b |-> "msgs", sst |-> TRUE]; stored="Selected"; e1=TRUE; turns=1; m2="Inactive"; m3="Inactive"
+
+##### FL_mut_noGate__NoRawReplayWhileLatched
+FL_mut_noGate__NoRawReplayWhileLatched (length 3)
+  1 Initial predicate: fresh=FALSE; bnd=0; lastAct="init"; prevD2=FALSE; its=<<>>; inPrompt=FALSE; forked=FALSE; d2SentSinceCut=FALSE; compacts=0; row=[b |-> "msgs", sst |-> TRUE]; ps=FALSE; lastSend=[ ok |-> FALSE, b |-> "none", mode |-> "none", f |-> <<"none", "none">>, d2raw |-> FALSE, rawd2 |-> FALSE, rawd2Uncut |-> FALSE, s
+  2 ResumePre: lastAct="resumePre"; its=<< [ k |-> "srv", wasD2 |-> TRUE, last |-> "d2", wasRaw |-> FALSE, inh |-> FALSE ] >>; d2SentSinceCut=TRUE; recorded=FALSE; resumed="pre"; th=<< [ cut |-> FALSE, open |-> FALSE, pos |-> 1, orph |-> FALSE, own |-> 0, snap |-> <<"d2", "none">>, pred |-> 0, inh |-> FALSE ] >>
+  3 Turn: bnd=1; lastAct="send"; prevD2=TRUE; its=<< [ k |-> "srv", wasD2 |-> TRUE, last |-> "raw", wasRaw |-> TRUE, inh |-> FALSE ] >>; inPrompt=TRUE; ps=TRUE; lastSend=[ ok |-> TRUE, b |-> "msgs", mode |-> "Selected", f |-> <<"raw", "none">>, d2raw |-> TRUE, rawd2 |-> FALSE, rawd2Uncut |-> FALSE, sigBad |-> TRUE, rawSplit |-> 
+
+##### FL_mut_clearOnSwitch__LatchClearsOnlyAtCompaction
+FL_mut_clearOnSwitch__LatchClearsOnlyAtCompaction (length 3)
+  1 Initial predicate: fresh=FALSE; bnd=0; lastAct="init"; prevD2=FALSE; its=<<>>; inPrompt=FALSE; forked=FALSE; d2SentSinceCut=FALSE; compacts=0; row=[b |-> "msgs", sst |-> FALSE]; ps=FALSE; lastSend=[ ok |-> FALSE, b |-> "none", mode |-> "none", f |-> <<"none", "none">>, d2raw |-> FALSE, rawd2 |-> FALSE, rawd2Uncut |-> FALSE, 
+  2 ResumePre: lastAct="resumePre"; its=<< [ k |-> "cli", wasD2 |-> TRUE, last |-> "d2", wasRaw |-> FALSE, inh |-> FALSE ] >>; d2SentSinceCut=TRUE; recorded=FALSE; resumed="pre"; th=<< [ cut |-> FALSE, open |-> FALSE, pos |-> 1, orph |-> FALSE, own |-> 0, snap |-> <<"d2", "none">>, pred |-> 0, inh |-> FALSE ] >>
+  3 Switch: lastAct="switch"; prevD2=TRUE; d2SentSinceCut=FALSE; row=[b |-> "msgs", sst |-> TRUE]
+
+##### FL_mut_noCut__NoFlipExceptAfterCompaction
+FL_mut_noCut__NoFlipExceptAfterCompaction (length 5)
+  1 Initial predicate: fresh=FALSE; bnd=0; lastAct="init"; prevD2=FALSE; its=<<>>; inPrompt=FALSE; forked=FALSE; d2SentSinceCut=FALSE; compacts=0; row=[b |-> "msgs", sst |-> TRUE]; ps=FALSE; lastSend=[ ok |-> FALSE, b |-> "none", mode |-> "none", f |-> <<"none", "none">>, d2raw |-> FALSE, rawd2 |-> FALSE, rawd2Uncut |-> FALSE, s
+  2 Turn: bnd=1; lastAct="send"; its=<< [ k |-> "srv", wasD2 |-> FALSE, last |-> "none", wasRaw |-> FALSE, inh |-> FALSE ] >>; inPrompt=TRUE; ps=TRUE; lastSend=[ ok |-> TRUE, b |-> "msgs", mode |-> "Selected", f |-> <<"none", "none">>, d2raw |-> FALSE, rawd2 |-> FALSE, rawd2Uncut |-> FALSE, sigBad |-> FALSE, rawSplit |-> FALSE, 
+  3 Continue: its=<< [ k |-> "srv", wasD2 |-> FALSE, last |-> "raw", wasRaw |-> TRUE, inh |-> FALSE ] >>; lastSend=[ ok |-> TRUE, b |-> "msgs", mode |-> "Selected", f |-> <<"raw", "none">>, d2raw |-> FALSE, rawd2 |-> FALSE, rawd2Uncut |-> FALSE, sigBad |-> FALSE, rawSplit |-> FALSE, exempt |-> FALSE, latched |-> FALSE, gap |-> F
+  4 EndPrompt: lastAct="end"; inPrompt=FALSE
+  5 Turn: lastAct="send"; its=<<[k |-> "srv", wasD2 |-> TRUE, last |-> "d2", wasRaw |-> TRUE, inh |-> FALSE]>>; inPrompt=TRUE; d2SentSinceCut=TRUE; ps=FALSE; lastSend=[ ok |-> TRUE, b |-> "msgs", mode |-> "Inactive", f |-> <<"d2", "none">>, d2raw |-> FALSE, rawd2 |-> TRUE, rawd2Uncut |-> TRUE, sigBad |-> TRUE, rawSplit |-> TRUE,
+
+##### FL_latch_boundary__NoFlipExceptAfterCompaction
+FL_latch_boundary__NoFlipExceptAfterCompaction (length 6)
+  1 Initial predicate: fresh=FALSE; bnd=0; lastAct="init"; prevD2=FALSE; its=<<>>; inPrompt=FALSE; forked=FALSE; d2SentSinceCut=FALSE; compacts=0; row=[b |-> "msgs", sst |-> TRUE]; ps=FALSE; lastSend=[ ok |-> FALSE, b |-> "none", mode |-> "none", f |-> <<"none", "none">>, d2raw |-> FALSE, rawd2 |-> FALSE, rawd2Uncut |-> FALSE, s
+  2 Turn: bnd=1; lastAct="send"; its=<< [ k |-> "srv", wasD2 |-> FALSE, last |-> "none", wasRaw |-> FALSE, inh |-> FALSE ] >>; inPrompt=TRUE; ps=TRUE; lastSend=[ ok |-> TRUE, b |-> "msgs", mode |-> "Selected", f |-> <<"none", "none">>, d2raw |-> FALSE, rawd2 |-> FALSE, rawd2Uncut |-> FALSE, sigBad |-> FALSE, rawSplit |-> FALSE, 
+  3 EndPrompt: lastAct="end"; inPrompt=FALSE
+  4 Turn: lastAct="send"; its=<< [ k |-> "srv", wasD2 |-> TRUE, last |-> "d2", wasRaw |-> FALSE, inh |-> FALSE ] >>; inPrompt=TRUE; d2SentSinceCut=TRUE; ps=FALSE; lastSend=[ ok |-> TRUE, b |-> "msgs", mode |-> "Inactive", f |-> <<"d2", "none">>, d2raw |-> FALSE, rawd2 |-> FALSE, rawd2Uncut |-> FALSE, sigBad |-> FALSE, rawSplit |
+  5 EndPrompt: lastAct="end"; prevD2=TRUE; inPrompt=FALSE
+  6 Turn: lastAct="send"; its=<< [ k |-> "srv", wasD2 |-> TRUE, last |-> "raw", wasRaw |-> TRUE, inh |-> FALSE ] >>; inPrompt=TRUE; ps=TRUE; lastSend=[ ok |-> TRUE, b |-> "msgs", mode |-> "Selected", f |-> <<"raw", "none">>, d2raw |-> TRUE, rawd2 |-> FALSE, rawd2Uncut |-> FALSE, sigBad |-> TRUE, rawSplit |-> FALSE, exempt |-> FA
+
+##### FL_latch__W_f1
+FL_latch__W_f1 (length 6)
+  1 Initial predicate: fresh=FALSE; bnd=0; lastAct="init"; prevD2=FALSE; its=<<>>; inPrompt=FALSE; forked=FALSE; d2SentSinceCut=FALSE; compacts=0; row=[b |-> "msgs", sst |-> TRUE]; ps=FALSE; lastSend=[ ok |-> FALSE, b |-> "none", mode |-> "none", f |-> <<"none", "none">>, d2raw |-> FALSE, rawd2 |-> FALSE, rawd2Uncut |-> FALSE, s
+  2 ResumePre: lastAct="resumePre"; its=<< [ k |-> "srv", wasD2 |-> TRUE, last |-> "d2", wasRaw |-> FALSE, inh |-> FALSE ] >>; d2SentSinceCut=TRUE; recorded=FALSE; resumed="pre"; th=<< [ cut |-> FALSE, open |-> FALSE, pos |-> 1, orph |-> FALSE, own |-> 0, snap |-> <<"d2", "none">>, pred |-> 0, inh |-> FALSE ] >>
+  3 Turn: lastAct="send"; prevD2=TRUE; inPrompt=TRUE; ps=TRUE; lastSend=[ ok |-> TRUE, b |-> "msgs", mode |-> "Inactive", f |-> <<"d2", "none">>, d2raw |-> FALSE, rawd2 |-> FALSE, rawd2Uncut |-> FALSE, sigBad |-> FALSE, rawSplit |-> FALSE, exempt |-> FALSE, latched |-> TRUE, gap |-> FALSE, litGap |-> FALSE, openCut |-> FALSE, or
+  4 EndPrompt: lastAct="end"; inPrompt=FALSE
+  5 Compact: fresh=TRUE; lastAct="compact"; its=<<>>; d2SentSinceCut=FALSE; compacts=1; cutAll=TRUE; th=<<>>
+  6 Turn: fresh=FALSE; lastAct="send"; prevD2=FALSE; inPrompt=TRUE; lastSend=[ ok |-> TRUE, b |-> "msgs", mode |-> "Selected", f |-> <<"none", "none">>, d2raw |-> FALSE, rawd2 |-> FALSE, rawd2Uncut |-> FALSE, sigBad |-> FALSE, rawSplit |-> FALSE, exempt |-> TRUE, latched |-> FALSE, gap |-> FALSE, litGap |-> FALSE, openCut |-> FA
+
+##### FC_live_optin__NoTitleRefusal
+FC_live_optin__NoTitleRefusal (length 3)
+  1 Initial predicate: titles=0; surf=[nb |-> FALSE, pair |-> FALSE]; wire=0; row=[b |-> "msgs", sst |-> TRUE]; ckpt=0; mainMode="none"; hist={}; turns=0; side=[ kind |-> "none", out |-> "none", entry |-> "none", stored |-> "none", mainVote |-> "none", adm |-> FALSE, defect |-> FALSE, raw |-> FALSE, unknown |-> FALSE, conv |-> F
+  2 OtherFC: surf=[nb |-> TRUE, pair |-> FALSE]; mainMode="Selected"; turns=1
+  3 SideCallFC: ckpt=1; side=[ kind |-> "title", out |-> "refused_dispatch", entry |-> "Selected", stored |-> "Inactive", mainVote |-> "Selected", adm |-> FALSE, defect |-> FALSE, raw |-> FALSE, unknown |-> FALSE, conv |-> FALSE, neutral |-> FALSE, decl |-> FALSE, iDisc |-> FALSE, sDisc |-> FALSE, toolsEq |-> TRUE, admEq |-> TRU
+
+##### fc-wireOnRefusal
+fc-wireOnRefusal (length 3)
+  1 Initial predicate: titles=0; surf=[nb |-> FALSE, pair |-> FALSE]; wire=0; row=[b |-> "msgs", sst |-> TRUE]; ckpt=0; mainMode="none"; hist={}; turns=0; side=[ kind |-> "none", out |-> "none", entry |-> "none", stored |-> "none", mainVote |-> "none", adm |-> FALSE, defect |-> FALSE, raw |-> FALSE, unknown |-> FALSE, conv |-> F
+  2 OtherFC: surf=[nb |-> TRUE, pair |-> FALSE]; mainMode="Selected"; turns=1
+  3 SideCallFC: wire=1; ckpt=1; side=[ kind |-> "title", out |-> "refused_dispatch", entry |-> "Selected", stored |-> "Inactive", mainVote |-> "Selected", adm |-> FALSE, defect |-> FALSE, raw |-> FALSE, unknown |-> FALSE, conv |-> FALSE, neutral |-> FALSE, decl |-> FALSE, iDisc |-> FALSE, sDisc |-> FALSE, toolsEq |-> TRUE, admEq
+
+##### x-prodSelect
+x-prodSelect (length 2)
+  1 Initial predicate: surf=[nb |-> FALSE, pair |-> FALSE]; row=[b |-> "msgs", sst |-> TRUE]; mainMode="none"; hist={}; turns=0; side=[ kind |-> "none", entry |-> "none", stored |-> "none", mainVote |-> "none", adm |-> FALSE, defect |-> FALSE, out |-> "none", raw |-> FALSE, unknown |-> FALSE, conv |-> FALSE, neutral |-> FALSE, d
+  2 MainTurn: surf=[nb |-> TRUE, pair |-> FALSE]; mainMode="Selected"; turns=1
+

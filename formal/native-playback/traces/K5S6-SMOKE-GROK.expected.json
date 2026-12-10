@@ -1,0 +1,16 @@
+{
+ "id": "K5S6-SMOKE-GROK",
+ "source": "apex-harness-jigs 449ee17:smoke/redteam/cases/k5s6-smoke-grok.json",
+ "kind": "expected",
+ "steps": [
+  {
+   "op": "turn",
+   "b": "cc",
+   "sst": "any",
+   "out": "ok",
+   "mode": "any",
+   "raw": "any",
+   "d2": "any"
+  }
+ ]
+}

@@ -1,0 +1,882 @@
+name	module	exit	result	generated	distinct	depth	finished
+RG_add38_u2a__MemChatAgree	ReconcileReg	12	Invariant MemChatAgree is violated	140	85	4	1
+RG_add38_u2a__MemChatAgreeQ	ReconcileReg	12	Invariant MemChatAgreeQ is violated	350	206	5	1
+RG_add38_u2a__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	8956	5235	8	1
+RG_add38_u2a__MemChatAgreeR	ReconcileReg	12	Invariant MemChatAgreeR is violated	151	90	4	1
+RG_add38_u2a__NoLostMemoryItem	ReconcileReg	0	No error has been found	11768300	5369516	39	1
+RG_add38_u2a__NoSilentRevert	ReconcileReg	12	Invariant NoSilentRevert is violated	9192	5272	8	1
+RG_add38_u2a__OLD	ReconcileReg	0	No error has been found	11768300	5369516	39	1
+RG_add38_u2a__PendClears	ReconcileReg	13	Temporal property PendClears was violated	77754	37497	15	1
+RG_add38_u2a__RegSound	ReconcileReg	0	No error has been found	11768300	5369516	39	1
+RG_add38_u2a__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	107358	51239	16	1
+RG_add38_u2a_c1__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	74428	40464	11	1
+RG_add38_u2a_c2__PostCrashAgreeA	ReconcileReg	0	No error has been found	32909378	13686258	40	1
+RG_add38_u2a_f__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	228	138	4	1
+RG_add38_u2a_f__NoLostMemoryItem	ReconcileReg	0	No error has been found	32192044	14389196	40	1
+RG_add38_u2a_f__PendClears	ReconcileReg	13	Temporal property PendClears was violated	100740	47657	14	1
+RG_add38_u2a_f__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	67085	32045	13	1
+RG_add38_u2a_skew__MB_R22	ReconcileReg	12	Invariant MB_R22 is violated	262	159	5	1
+RG_add38_u3a__MemChatAgree	ReconcileReg	12	Invariant MemChatAgree is violated	121	76	4	1
+RG_add38_u3a__MemChatAgreeQ	ReconcileReg	12	Invariant MemChatAgreeQ is violated	270	164	5	1
+RG_add38_u3a__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	9195	5296	8	1
+RG_add38_u3a__MemChatAgreeR	ReconcileReg	12	Invariant MemChatAgreeR is violated	151	90	4	1
+RG_add38_u3a__NoLostMemoryItem	ReconcileReg	0	No error has been found	11768300	5369516	39	1
+RG_add38_u3a__NoSilentRevert	ReconcileReg	12	Invariant NoSilentRevert is violated	8918	5158	8	1
+RG_add38_u3a__OLD	ReconcileReg	0	No error has been found	11768300	5369516	39	1
+RG_add38_u3a__PendClears	ReconcileReg	13	Temporal property PendClears was violated	99854	47709	15	1
+RG_add38_u3a__RegSound	ReconcileReg	0	No error has been found	11768300	5369516	39	1
+RG_add38_u3a__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	99301	47577	15	1
+RG_add38_u3a_c1__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	75400	41092	11	1
+RG_add38_u3a_c2__PostCrashAgreeA	ReconcileReg	0	No error has been found	32909378	13686258	40	1
+RG_add38_u3a_f__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	317	204	5	1
+RG_add38_u3a_f__NoLostMemoryItem	ReconcileReg	0	No error has been found	32192044	14389196	40	1
+RG_add38_u3a_f__PendClears	ReconcileReg	13	Temporal property PendClears was violated	115245	54461	14	1
+RG_add38_u3a_f__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	107669	50551	14	1
+RG_add38_u3a_noi__MemChatAgreeQR	ReconcileReg	0	No error has been found	10335580	4633756	39	1
+RG_add38_u3a_noi__PendClears	ReconcileReg	13	Temporal property PendClears was violated	384208	172022	20	1
+RG_add38_u3a_noi__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	375138	168005	20	1
+RG_add38_u3a_skew__MB_R22	ReconcileReg	0	No error has been found	7484450	3415730	39	1
+RG_fixplus_u2a__MemChatAgree	ReconcileReg	12	Invariant MemChatAgree is violated	43	33	3	1
+RG_fixplus_u2a__MemChatAgreeQ	ReconcileReg	12	Invariant MemChatAgreeQ is violated	273	164	5	1
+RG_fixplus_u2a__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	13134	7493	9	1
+RG_fixplus_u2a__MemChatAgreeR	ReconcileReg	12	Invariant MemChatAgreeR is violated	139	86	4	1
+RG_fixplus_u2a__NoLostMemoryItem	ReconcileReg	0	No error has been found	10509980	4844252	39	1
+RG_fixplus_u2a__NoSilentRevert	ReconcileReg	0	No error has been found	10509980	4844252	39	1
+RG_fixplus_u2a__OLD	ReconcileReg	0	No error has been found	10509980	4844252	39	1
+RG_fixplus_u2a__PendClears	ReconcileReg	13	Temporal property PendClears was violated	49030	24350	14	1
+RG_fixplus_u2a__RegSound	ReconcileReg	0	No error has been found	10509980	4844252	39	1
+RG_fixplus_u2a__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	62554	31000	15	1
+RG_fixplus_u2a__W_CasStale	ReconcileReg	12	Invariant W_CasStale is violated	3868	2291	7	1
+RG_fixplus_u2a__W_CompFailed	ReconcileReg	12	Invariant W_CompFailed is violated	3545	2093	7	1
+RG_fixplus_u2a__W_CompLanded	ReconcileReg	12	Invariant W_CompLanded is violated	3182	1896	7	1
+RG_fixplus_u2a__W_CompLandedReg	ReconcileReg	0	No error has been found	10509980	4844252	39	1
+RG_fixplus_u2a__W_CrashLanded	ReconcileReg	12	Invariant W_CrashLanded is violated	1767	1062	6	1
+RG_fixplus_u2a__W_CrashRun	ReconcileReg	12	Invariant W_CrashRun is violated	240	136	4	1
+RG_fixplus_u2a__W_NoPendRwWedge	ReconcileReg	12	Invariant W_NoPendRwWedge is violated	80138	43739	11	1
+RG_fixplus_u2a__W_PromptLost	ReconcileReg	12	Invariant W_PromptLost is violated	3804	2256	7	1
+RG_fixplus_u2a__W_RefReadChat	ReconcileReg	12	Invariant W_RefReadChat is violated	2573	1513	7	1
+RG_fixplus_u2a__W_RefReadMem	ReconcileReg	12	Invariant W_RefReadMem is violated	2841	1682	7	1
+RG_fixplus_u2a__W_RefRecover	ReconcileReg	12	Invariant W_RefRecover is violated	544	321	5	1
+RG_fixplus_u2a__W_RefReload	ReconcileReg	12	Invariant W_RefReload is violated	8590	4987	8	1
+RG_fixplus_u2a__W_RefTimeout	ReconcileReg	12	Invariant W_RefTimeout is violated	574	347	5	1
+RG_fixplus_u2a__W_RegOk	ReconcileReg	12	Invariant W_RegOk is violated	545	322	5	1
+RG_fixplus_u2a__W_RegOkAfterRw	ReconcileReg	12	Invariant W_RegOkAfterRw is violated	4392	2572	7	1
+RG_fixplus_u2a__W_RwCompact	ReconcileReg	12	Invariant W_RwCompact is violated	556	332	5	1
+RG_fixplus_u2a__W_RwFailed	ReconcileReg	12	Invariant W_RwFailed is violated	308	186	5	1
+RG_fixplus_u2a__W_RwInteg	ReconcileReg	12	Invariant W_RwInteg is violated	524	308	5	1
+RG_fixplus_u2a__W_RwPop	ReconcileReg	12	Invariant W_RwPop is violated	628	388	5	1
+RG_fixplus_u2a__W_RwPrune	ReconcileReg	12	Invariant W_RwPrune is violated	572	344	5	1
+RG_fixplus_u2a__W_Wedge	ReconcileReg	12	Invariant W_Wedge is violated	19300	10930	9	1
+RG_fixplus_u2a_c1__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	61134	33280	11	1
+RG_fixplus_u2a_c2__PostCrashAgreeA	ReconcileReg	0	No error has been found	30617906	12788034	41	1
+RG_fixplus_u2a_f__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	292	176	5	1
+RG_fixplus_u2a_f__NoLostMemoryItem	ReconcileReg	12	Invariant NoLostMemoryItem is violated	97402	53413	11	1
+RG_fixplus_u2a_f__PendClears	ReconcileReg	13	Temporal property PendClears was violated	71347	34838	13	1
+RG_fixplus_u2a_f__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	54634	27142	13	1
+RG_fixplus_u2a_f__W_Diverged	ReconcileReg	12	Invariant W_Diverged is violated	4895	2910	7	1
+RG_fixplus_u2a_f__W_MemOnly	ReconcileReg	12	Invariant W_MemOnly is violated	536	323	5	1
+RG_fixplus_u2a_f__W_RefFlush	ReconcileReg	12	Invariant W_RefFlush is violated	9958	5847	8	1
+RG_fixplus_u2a_skew__MB_R22	ReconcileReg	12	Invariant MB_R22 is violated	211	124	4	1
+RG_fixplus_u3a__MemChatAgree	ReconcileReg	12	Invariant MemChatAgree is violated	139	87	4	1
+RG_fixplus_u3a__MemChatAgreeQ	ReconcileReg	12	Invariant MemChatAgreeQ is violated	400	235	5	1
+RG_fixplus_u3a__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	9686	5580	8	1
+RG_fixplus_u3a__MemChatAgreeR	ReconcileReg	12	Invariant MemChatAgreeR is violated	141	85	4	1
+RG_fixplus_u3a__NoLostMemoryItem	ReconcileReg	0	No error has been found	10509980	4844252	39	1
+RG_fixplus_u3a__NoSilentRevert	ReconcileReg	0	No error has been found	10509980	4844252	39	1
+RG_fixplus_u3a__OLD	ReconcileReg	0	No error has been found	10509980	4844252	39	1
+RG_fixplus_u3a__PendClears	ReconcileReg	13	Temporal property PendClears was violated	89401	44020	15	1
+RG_fixplus_u3a__RegSound	ReconcileReg	0	No error has been found	10509980	4844252	39	1
+RG_fixplus_u3a__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	98971	48602	16	1
+RG_fixplus_u3a__W_CasStale	ReconcileReg	12	Invariant W_CasStale is violated	3933	2337	7	1
+RG_fixplus_u3a__W_CompFailed	ReconcileReg	12	Invariant W_CompFailed is violated	3541	2102	7	1
+RG_fixplus_u3a__W_CompLanded	ReconcileReg	12	Invariant W_CompLanded is violated	3382	2012	7	1
+RG_fixplus_u3a__W_CompLandedReg	ReconcileReg	0	No error has been found	10509980	4844252	39	1
+RG_fixplus_u3a__W_CrashLanded	ReconcileReg	12	Invariant W_CrashLanded is violated	1358	815	6	1
+RG_fixplus_u3a__W_CrashRun	ReconcileReg	12	Invariant W_CrashRun is violated	421	251	5	1
+RG_fixplus_u3a__W_NoPendRwWedge	ReconcileReg	12	Invariant W_NoPendRwWedge is violated	73821	40216	11	1
+RG_fixplus_u3a__W_PromptLost	ReconcileReg	12	Invariant W_PromptLost is violated	3748	2226	7	1
+RG_fixplus_u3a__W_RefReadChat	ReconcileReg	12	Invariant W_RefReadChat is violated	2813	1668	7	1
+RG_fixplus_u3a__W_RefReadMem	ReconcileReg	12	Invariant W_RefReadMem is violated	2426	1436	7	1
+RG_fixplus_u3a__W_RefRecover	ReconcileReg	12	Invariant W_RefRecover is violated	339	205	5	1
+RG_fixplus_u3a__W_RefReload	ReconcileReg	12	Invariant W_RefReload is violated	8561	4969	8	1
+RG_fixplus_u3a__W_RefTimeout	ReconcileReg	12	Invariant W_RefTimeout is violated	480	286	5	1
+RG_fixplus_u3a__W_RegOk	ReconcileReg	12	Invariant W_RegOk is violated	571	336	5	1
+RG_fixplus_u3a__W_RegOkAfterRw	ReconcileReg	12	Invariant W_RegOkAfterRw is violated	2978	1784	7	1
+RG_fixplus_u3a__W_RwCompact	ReconcileReg	12	Invariant W_RwCompact is violated	540	322	5	1
+RG_fixplus_u3a__W_RwFailed	ReconcileReg	12	Invariant W_RwFailed is violated	353	214	5	1
+RG_fixplus_u3a__W_RwInteg	ReconcileReg	12	Invariant W_RwInteg is violated	746	470	5	1
+RG_fixplus_u3a__W_RwPop	ReconcileReg	12	Invariant W_RwPop is violated	548	322	5	1
+RG_fixplus_u3a__W_RwPrune	ReconcileReg	12	Invariant W_RwPrune is violated	478	287	5	1
+RG_fixplus_u3a__W_Wedge	ReconcileReg	12	Invariant W_Wedge is violated	19595	11119	9	1
+RG_fixplus_u3a_c1__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	108976	58694	12	1
+RG_fixplus_u3a_c2__PostCrashAgreeA	ReconcileReg	0	No error has been found	30617906	12788034	41	1
+RG_fixplus_u3a_f__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	558	333	5	1
+RG_fixplus_u3a_f__NoLostMemoryItem	ReconcileReg	12	Invariant NoLostMemoryItem is violated	95041	51987	11	1
+RG_fixplus_u3a_f__PendClears	ReconcileReg	13	Temporal property PendClears was violated	78070	38130	14	1
+RG_fixplus_u3a_f__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	67021	32906	13	1
+RG_fixplus_u3a_f__W_Diverged	ReconcileReg	12	Invariant W_Diverged is violated	3942	2353	7	1
+RG_fixplus_u3a_f__W_MemOnly	ReconcileReg	12	Invariant W_MemOnly is violated	405	241	5	1
+RG_fixplus_u3a_f__W_RefFlush	ReconcileReg	12	Invariant W_RefFlush is violated	10327	6093	8	1
+RG_fixplus_u3a_noi__MemChatAgreeQR	ReconcileReg	0	No error has been found	9178700	4164460	39	1
+RG_fixplus_u3a_noi__PendClears	ReconcileReg	13	Temporal property PendClears was violated	388981	183430	21	1
+RG_fixplus_u3a_noi__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	318480	150886	20	1
+RG_fixplus_u3a_skew__MB_R22	ReconcileReg	0	No error has been found	6855290	3153098	39	1
+RG_fixreal_u2a__MemChatAgree	ReconcileReg	12	Invariant MemChatAgree is violated	140	86	4	1
+RG_fixreal_u2a__MemChatAgreeQ	ReconcileReg	12	Invariant MemChatAgreeQ is violated	349	209	5	1
+RG_fixreal_u2a__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	10421	6061	8	1
+RG_fixreal_u2a__MemChatAgreeR	ReconcileReg	12	Invariant MemChatAgreeR is violated	151	90	4	1
+RG_fixreal_u2a__NoLostMemoryItem	ReconcileReg	0	No error has been found	11585948	5321084	39	1
+RG_fixreal_u2a__NoSilentRevert	ReconcileReg	0	No error has been found	11585948	5321084	39	1
+RG_fixreal_u2a__OLD	ReconcileReg	0	No error has been found	11585948	5321084	39	1
+RG_fixreal_u2a__PendClears	ReconcileReg	13	Temporal property PendClears was violated	66304	32544	15	1
+RG_fixreal_u2a__RegSound	ReconcileReg	0	No error has been found	11585948	5321084	39	1
+RG_fixreal_u2a__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	92910	45347	15	1
+RG_fixreal_u2a__W_CasStale	ReconcileReg	12	Invariant W_CasStale is violated	3626	2145	7	1
+RG_fixreal_u2a__W_CompFailed	ReconcileReg	12	Invariant W_CompFailed is violated	3489	2077	7	1
+RG_fixreal_u2a__W_CompLanded	ReconcileReg	12	Invariant W_CompLanded is violated	3380	2022	7	1
+RG_fixreal_u2a__W_CompLandedReg	ReconcileReg	0	No error has been found	11585948	5321084	39	1
+RG_fixreal_u2a__W_CrashLanded	ReconcileReg	12	Invariant W_CrashLanded is violated	1415	871	6	1
+RG_fixreal_u2a__W_CrashRun	ReconcileReg	12	Invariant W_CrashRun is violated	472	279	5	1
+RG_fixreal_u2a__W_NoPendRwWedge	ReconcileReg	12	Invariant W_NoPendRwWedge is violated	81934	44515	11	1
+RG_fixreal_u2a__W_PromptLost	ReconcileReg	12	Invariant W_PromptLost is violated	3921	2308	7	1
+RG_fixreal_u2a__W_RefReadChat	ReconcileReg	12	Invariant W_RefReadChat is violated	2624	1546	7	1
+RG_fixreal_u2a__W_RefReadMem	ReconcileReg	12	Invariant W_RefReadMem is violated	2814	1661	7	1
+RG_fixreal_u2a__W_RefRecover	ReconcileReg	12	Invariant W_RefRecover is violated	558	324	5	1
+RG_fixreal_u2a__W_RefReload	ReconcileReg	12	Invariant W_RefReload is violated	8670	5066	8	1
+RG_fixreal_u2a__W_RefTimeout	ReconcileReg	12	Invariant W_RefTimeout is violated	519	306	5	1
+RG_fixreal_u2a__W_RegOk	ReconcileReg	12	Invariant W_RegOk is violated	565	331	5	1
+RG_fixreal_u2a__W_RegOkAfterRw	ReconcileReg	12	Invariant W_RegOkAfterRw is violated	4556	2677	7	1
+RG_fixreal_u2a__W_RwCompact	ReconcileReg	12	Invariant W_RwCompact is violated	530	312	5	1
+RG_fixreal_u2a__W_RwFailed	ReconcileReg	12	Invariant W_RwFailed is violated	312	190	5	1
+RG_fixreal_u2a__W_RwInteg	ReconcileReg	12	Invariant W_RwInteg is violated	711	433	5	1
+RG_fixreal_u2a__W_RwPop	ReconcileReg	12	Invariant W_RwPop is violated	635	394	5	1
+RG_fixreal_u2a__W_RwPrune	ReconcileReg	12	Invariant W_RwPrune is violated	767	480	5	1
+RG_fixreal_u2a__W_Wedge	ReconcileReg	12	Invariant W_Wedge is violated	19464	11066	9	1
+RG_fixreal_u2a_c1__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	67649	36825	11	1
+RG_fixreal_u2a_c2__PostCrashAgreeA	ReconcileReg	0	No error has been found	32858258	13759074	41	1
+RG_fixreal_u2a_f__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	453	276	5	1
+RG_fixreal_u2a_f__NoLostMemoryItem	ReconcileReg	0	No error has been found	33479692	15030332	40	1
+RG_fixreal_u2a_f__PendClears	ReconcileReg	13	Temporal property PendClears was violated	79815	38543	14	1
+RG_fixreal_u2a_f__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	65699	32128	13	1
+RG_fixreal_u2a_f__W_Diverged	ReconcileReg	12	Invariant W_Diverged is violated	4754	2803	7	1
+RG_fixreal_u2a_f__W_MemOnly	ReconcileReg	12	Invariant W_MemOnly is violated	563	338	5	1
+RG_fixreal_u2a_f__W_RefFlush	ReconcileReg	12	Invariant W_RefFlush is violated	9747	5773	8	1
+RG_fixreal_u2a_skew__MB_R22	ReconcileReg	12	Invariant MB_R22 is violated	328	206	5	1
+RG_fixreal_u3a__MemChatAgree	ReconcileReg	12	Invariant MemChatAgree is violated	109	75	4	1
+RG_fixreal_u3a__MemChatAgreeQ	ReconcileReg	12	Invariant MemChatAgreeQ is violated	299	181	5	1
+RG_fixreal_u3a__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	11617	6752	8	1
+RG_fixreal_u3a__MemChatAgreeR	ReconcileReg	12	Invariant MemChatAgreeR is violated	140	86	4	1
+RG_fixreal_u3a__NoLostMemoryItem	ReconcileReg	0	No error has been found	11585948	5321084	39	1
+RG_fixreal_u3a__NoSilentRevert	ReconcileReg	0	No error has been found	11585948	5321084	39	1
+RG_fixreal_u3a__OLD	ReconcileReg	0	No error has been found	11585948	5321084	39	1
+RG_fixreal_u3a__PendClears	ReconcileReg	13	Temporal property PendClears was violated	131642	63527	16	1
+RG_fixreal_u3a__RegSound	ReconcileReg	0	No error has been found	11585948	5321084	39	1
+RG_fixreal_u3a__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	104665	50896	16	1
+RG_fixreal_u3a__W_CasStale	ReconcileReg	12	Invariant W_CasStale is violated	4167	2460	7	1
+RG_fixreal_u3a__W_CompFailed	ReconcileReg	12	Invariant W_CompFailed is violated	3298	1976	7	1
+RG_fixreal_u3a__W_CompLanded	ReconcileReg	12	Invariant W_CompLanded is violated	3569	2112	7	1
+RG_fixreal_u3a__W_CompLandedReg	ReconcileReg	0	No error has been found	11585948	5321084	39	1
+RG_fixreal_u3a__W_CrashLanded	ReconcileReg	12	Invariant W_CrashLanded is violated	1674	1009	6	1
+RG_fixreal_u3a__W_CrashRun	ReconcileReg	12	Invariant W_CrashRun is violated	265	162	5	1
+RG_fixreal_u3a__W_NoPendRwWedge	ReconcileReg	12	Invariant W_NoPendRwWedge is violated	81852	44458	11	1
+RG_fixreal_u3a__W_PromptLost	ReconcileReg	12	Invariant W_PromptLost is violated	3680	2193	7	1
+RG_fixreal_u3a__W_RefReadChat	ReconcileReg	12	Invariant W_RefReadChat is violated	2967	1767	7	1
+RG_fixreal_u3a__W_RefReadMem	ReconcileReg	12	Invariant W_RefReadMem is violated	2346	1393	7	1
+RG_fixreal_u3a__W_RefRecover	ReconcileReg	12	Invariant W_RefRecover is violated	284	173	5	1
+RG_fixreal_u3a__W_RefReload	ReconcileReg	12	Invariant W_RefReload is violated	8455	4907	8	1
+RG_fixreal_u3a__W_RefTimeout	ReconcileReg	12	Invariant W_RefTimeout is violated	578	350	5	1
+RG_fixreal_u3a__W_RegOk	ReconcileReg	12	Invariant W_RegOk is violated	367	217	5	1
+RG_fixreal_u3a__W_RegOkAfterRw	ReconcileReg	12	Invariant W_RegOkAfterRw is violated	3633	2163	7	1
+RG_fixreal_u3a__W_RwCompact	ReconcileReg	12	Invariant W_RwCompact is violated	578	352	5	1
+RG_fixreal_u3a__W_RwFailed	ReconcileReg	12	Invariant W_RwFailed is violated	297	175	5	1
+RG_fixreal_u3a__W_RwInteg	ReconcileReg	12	Invariant W_RwInteg is violated	612	380	5	1
+RG_fixreal_u3a__W_RwPop	ReconcileReg	12	Invariant W_RwPop is violated	559	333	5	1
+RG_fixreal_u3a__W_RwPrune	ReconcileReg	12	Invariant W_RwPrune is violated	509	300	5	1
+RG_fixreal_u3a__W_Wedge	ReconcileReg	12	Invariant W_Wedge is violated	18504	10567	9	1
+RG_fixreal_u3a_c1__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	105705	56934	12	1
+RG_fixreal_u3a_c2__PostCrashAgreeA	ReconcileReg	0	No error has been found	32858258	13759074	41	1
+RG_fixreal_u3a_f__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	422	253	5	1
+RG_fixreal_u3a_f__NoLostMemoryItem	ReconcileReg	0	No error has been found	33479692	15030332	40	1
+RG_fixreal_u3a_f__PendClears	ReconcileReg	13	Temporal property PendClears was violated	120226	57250	14	1
+RG_fixreal_u3a_f__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	92104	44650	14	1
+RG_fixreal_u3a_f__W_Diverged	ReconcileReg	12	Invariant W_Diverged is violated	4018	2411	7	1
+RG_fixreal_u3a_f__W_MemOnly	ReconcileReg	12	Invariant W_MemOnly is violated	287	175	5	1
+RG_fixreal_u3a_f__W_RefFlush	ReconcileReg	12	Invariant W_RefFlush is violated	10821	6413	8	1
+RG_fixreal_u3a_noi__MemChatAgreeQR	ReconcileReg	0	No error has been found	10254668	4641292	39	1
+RG_fixreal_u3a_noi__PendClears	ReconcileReg	13	Temporal property PendClears was violated	356920	165017	20	1
+RG_fixreal_u3a_noi__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	367352	169661	20	1
+RG_fixreal_u3a_skew__MB_R22	ReconcileReg	0	No error has been found	7393274	3391514	39	1
+RG_msplitckfirst_u2a__MemChatAgree	ReconcileReg	12	Invariant MemChatAgree is violated	125	79	4	1
+RG_msplitckfirst_u2a__MemChatAgreeQ	ReconcileReg	12	Invariant MemChatAgreeQ is violated	296	180	5	1
+RG_msplitckfirst_u2a__MemChatAgreeQR	ReconcileReg	0	No error has been found	9871308	4467116	38	1
+RG_msplitckfirst_u2a__MemChatAgreeR	ReconcileReg	12	Invariant MemChatAgreeR is violated	127	76	4	1
+RG_msplitckfirst_u2a__NoLostMemoryItem	ReconcileReg	0	No error has been found	9871308	4467116	38	1
+RG_msplitckfirst_u2a__NoSilentRevert	ReconcileReg	0	No error has been found	9871308	4467116	38	1
+RG_msplitckfirst_u2a__OLD	ReconcileReg	0	No error has been found	9871308	4467116	38	1
+RG_msplitckfirst_u2a__PendClears	ReconcileReg	13	Temporal property PendClears was violated	74518	34916	14	1
+RG_msplitckfirst_u2a__RegSound	ReconcileReg	0	No error has been found	9871308	4467116	38	1
+RG_msplitckfirst_u2a__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	95402	44150	15	1
+RG_msplitckfirst_u2a_c1__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	105058	55092	12	1
+RG_msplitckfirst_u2a_c2__PostCrashAgreeA	ReconcileReg	0	No error has been found	26097074	10548562	39	1
+RG_msplitckfirst_u2a_f__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	294	179	5	1
+RG_msplitckfirst_u2a_f__NoLostMemoryItem	ReconcileReg	0	No error has been found	27237612	12201068	40	1
+RG_msplitckfirst_u2a_f__PendClears	ReconcileReg	13	Temporal property PendClears was violated	119803	55145	14	1
+RG_msplitckfirst_u2a_f__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	112439	51748	14	1
+RG_msplitckfirst_u2a_frd__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	336	205	5	1
+RG_msplitckfirst_u2a_frd__NoLostMemoryItem	ReconcileReg	12	Invariant NoLostMemoryItem is violated	46157	25054	10	1
+RG_msplitckfirst_u2a_frd__PendClears	ReconcileReg	13	Temporal property PendClears was violated	118936	55880	14	1
+RG_msplitckfirst_u2a_frd__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	96286	45194	14	1
+RG_msplitckfirst_u2a_skew__MB_R22	ReconcileReg	12	Invariant MB_R22 is violated	264	160	5	1
+RG_msplitckfirst_u3a__MemChatAgree	ReconcileReg	12	Invariant MemChatAgree is violated	146	87	4	1
+RG_msplitckfirst_u3a__MemChatAgreeQ	ReconcileReg	12	Invariant MemChatAgreeQ is violated	309	181	5	1
+RG_msplitckfirst_u3a__MemChatAgreeQR	ReconcileReg	0	No error has been found	9871308	4467116	38	1
+RG_msplitckfirst_u3a__MemChatAgreeR	ReconcileReg	12	Invariant MemChatAgreeR is violated	146	87	4	1
+RG_msplitckfirst_u3a__NoLostMemoryItem	ReconcileReg	0	No error has been found	9871308	4467116	38	1
+RG_msplitckfirst_u3a__NoSilentRevert	ReconcileReg	0	No error has been found	9871308	4467116	38	1
+RG_msplitckfirst_u3a__OLD	ReconcileReg	0	No error has been found	9871308	4467116	38	1
+RG_msplitckfirst_u3a__PendClears	ReconcileReg	13	Temporal property PendClears was violated	195310	87915	17	1
+RG_msplitckfirst_u3a__RegSound	ReconcileReg	0	No error has been found	9871308	4467116	38	1
+RG_msplitckfirst_u3a__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	117237	53837	16	1
+RG_msplitckfirst_u3a_c1__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	112271	58893	12	1
+RG_msplitckfirst_u3a_c2__PostCrashAgreeA	ReconcileReg	0	No error has been found	26097074	10548562	39	1
+RG_msplitckfirst_u3a_f__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	327	200	5	1
+RG_msplitckfirst_u3a_f__NoLostMemoryItem	ReconcileReg	0	No error has been found	27237612	12201068	40	1
+RG_msplitckfirst_u3a_f__PendClears	ReconcileReg	13	Temporal property PendClears was violated	267025	118555	16	1
+RG_msplitckfirst_u3a_f__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	120135	55121	14	1
+RG_msplitckfirst_u3a_frd__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	319	191	5	1
+RG_msplitckfirst_u3a_frd__NoLostMemoryItem	ReconcileReg	12	Invariant NoLostMemoryItem is violated	51423	27963	10	1
+RG_msplitckfirst_u3a_frd__PendClears	ReconcileReg	13	Temporal property PendClears was violated	119409	55873	14	1
+RG_msplitckfirst_u3a_frd__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	114406	53694	14	1
+RG_msplitckfirst_u3a_skew__MB_R22	ReconcileReg	0	No error has been found	6048082	2729906	38	1
+RG_msplitnocas_u2a__MemChatAgree	ReconcileReg	0	No error has been found	2705868	1918412	35	1
+RG_msplitnocas_u2a__MemChatAgreeQ	ReconcileReg	0	No error has been found	2705868	1918412	35	1
+RG_msplitnocas_u2a__MemChatAgreeQR	ReconcileReg	0	No error has been found	2705868	1918412	35	1
+RG_msplitnocas_u2a__MemChatAgreeR	ReconcileReg	0	No error has been found	2705868	1918412	35	1
+RG_msplitnocas_u2a__NoLostMemoryItem	ReconcileReg	0	No error has been found	2705868	1918412	35	1
+RG_msplitnocas_u2a__NoSilentRevert	ReconcileReg	0	No error has been found	2705868	1918412	35	1
+RG_msplitnocas_u2a__OLD	ReconcileReg	0	No error has been found	2705868	1918412	35	1
+RG_msplitnocas_u2a__PendClears	ReconcileReg	13	Temporal property PendClears was violated	59370	40630	16	1
+RG_msplitnocas_u2a__RegSound	ReconcileReg	0	No error has been found	2705868	1918412	35	1
+RG_msplitnocas_u2a__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	61636	42089	16	1
+RG_msplitnocas_u2a_c1__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	1399903	1019229	21	1
+RG_msplitnocas_u2a_c2__PostCrashAgreeA	ReconcileReg	0	No error has been found	7767666	4576114	37	1
+RG_msplitnocas_u2a_f__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	264	195	5	1
+RG_msplitnocas_u2a_f__NoLostMemoryItem	ReconcileReg	0	No error has been found	9058860	6201644	39	1
+RG_msplitnocas_u2a_f__PendClears	ReconcileReg	13	Temporal property PendClears was violated	76582	50601	15	1
+RG_msplitnocas_u2a_f__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	78295	51782	15	1
+RG_msplitnocas_u2a_frd__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	246	182	5	1
+RG_msplitnocas_u2a_frd__NoLostMemoryItem	ReconcileReg	12	Invariant NoLostMemoryItem is violated	28859	22441	10	1
+RG_msplitnocas_u2a_frd__PendClears	ReconcileReg	13	Temporal property PendClears was violated	76587	51258	15	1
+RG_msplitnocas_u2a_frd__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	78986	52838	15	1
+RG_msplitnocas_u2a_skew__MB_R22	ReconcileReg	12	Invariant MB_R22 is violated	319	232	5	1
+RG_msplitnocas_u3a__MemChatAgree	ReconcileReg	0	No error has been found	2705868	1918412	35	1
+RG_msplitnocas_u3a__MemChatAgreeQ	ReconcileReg	0	No error has been found	2705868	1918412	35	1
+RG_msplitnocas_u3a__MemChatAgreeQR	ReconcileReg	0	No error has been found	2705868	1918412	35	1
+RG_msplitnocas_u3a__MemChatAgreeR	ReconcileReg	0	No error has been found	2705868	1918412	35	1
+RG_msplitnocas_u3a__NoLostMemoryItem	ReconcileReg	0	No error has been found	2705868	1918412	35	1
+RG_msplitnocas_u3a__NoSilentRevert	ReconcileReg	0	No error has been found	2705868	1918412	35	1
+RG_msplitnocas_u3a__OLD	ReconcileReg	0	No error has been found	2705868	1918412	35	1
+RG_msplitnocas_u3a__PendClears	ReconcileReg	13	Temporal property PendClears was violated	90045	61649	18	1
+RG_msplitnocas_u3a__RegSound	ReconcileReg	0	No error has been found	2705868	1918412	35	1
+RG_msplitnocas_u3a__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	70756	48354	17	1
+RG_msplitnocas_u3a_c1__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	213558	162498	15	1
+RG_msplitnocas_u3a_c2__PostCrashAgreeA	ReconcileReg	0	No error has been found	7767666	4576114	37	1
+RG_msplitnocas_u3a_f__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	309	238	5	1
+RG_msplitnocas_u3a_f__NoLostMemoryItem	ReconcileReg	0	No error has been found	9058860	6201644	39	1
+RG_msplitnocas_u3a_f__PendClears	ReconcileReg	13	Temporal property PendClears was violated	156810	102103	17	1
+RG_msplitnocas_u3a_f__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	81008	53473	15	1
+RG_msplitnocas_u3a_frd__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	260	195	5	1
+RG_msplitnocas_u3a_frd__NoLostMemoryItem	ReconcileReg	12	Invariant NoLostMemoryItem is violated	29943	23195	10	1
+RG_msplitnocas_u3a_frd__PendClears	ReconcileReg	13	Temporal property PendClears was violated	202530	134186	18	1
+RG_msplitnocas_u3a_frd__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	80631	53965	16	1
+RG_msplitnocas_u3a_skew__MB_R22	ReconcileReg	0	No error has been found	1699858	1199090	35	1
+RG_msplitnog3_u2a__MemChatAgree	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_msplitnog3_u2a__MemChatAgreeQ	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_msplitnog3_u2a__MemChatAgreeQR	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_msplitnog3_u2a__MemChatAgreeR	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_msplitnog3_u2a__NoLostMemoryItem	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_msplitnog3_u2a__NoSilentRevert	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_msplitnog3_u2a__OLD	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_msplitnog3_u2a__PendClears	ReconcileReg	0	No error has been found	231794	153574	32	1
+RG_msplitnog3_u2a__RegSound	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_msplitnog3_u2a__RegistrationLive	ReconcileReg	0	No error has been found	231794	153574	32	1
+RG_msplitnog3_u2a_c1__RegistrationLive	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_msplitnog3_u2a_c2__PostCrashAgreeA	ReconcileReg	0	No error has been found	6818370	4012786	36	1
+RG_msplitnog3_u2a_f__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	242	180	5	1
+RG_msplitnog3_u2a_f__NoLostMemoryItem	ReconcileReg	0	No error has been found	7313004	5051948	39	1
+RG_msplitnog3_u2a_f__PendClears	ReconcileReg	13	Temporal property PendClears was violated	83677	52162	16	1
+RG_msplitnog3_u2a_f__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	57925	36324	15	1
+RG_msplitnog3_u2a_frd__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	250	183	5	1
+RG_msplitnog3_u2a_frd__NoLostMemoryItem	ReconcileReg	12	Invariant NoLostMemoryItem is violated	28664	22269	10	1
+RG_msplitnog3_u2a_frd__PendClears	ReconcileReg	0	No error has been found	774322	509926	36	1
+RG_msplitnog3_u2a_frd__RegistrationLive	ReconcileReg	0	No error has been found	774322	509926	36	1
+RG_msplitnog3_u2a_skew__MB_R22	ReconcileReg	12	Invariant MB_R22 is violated	128	88	4	1
+RG_msplitnog3_u3a__MemChatAgree	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_msplitnog3_u3a__MemChatAgreeQ	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_msplitnog3_u3a__MemChatAgreeQR	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_msplitnog3_u3a__MemChatAgreeR	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_msplitnog3_u3a__NoLostMemoryItem	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_msplitnog3_u3a__NoSilentRevert	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_msplitnog3_u3a__OLD	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_msplitnog3_u3a__PendClears	ReconcileReg	0	No error has been found	231794	153574	32	1
+RG_msplitnog3_u3a__RegSound	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_msplitnog3_u3a__RegistrationLive	ReconcileReg	0	No error has been found	231794	153574	32	1
+RG_msplitnog3_u3a_c1__RegistrationLive	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_msplitnog3_u3a_c2__PostCrashAgreeA	ReconcileReg	0	No error has been found	6818370	4012786	36	1
+RG_msplitnog3_u3a_f__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	240	178	5	1
+RG_msplitnog3_u3a_f__NoLostMemoryItem	ReconcileReg	0	No error has been found	7313004	5051948	39	1
+RG_msplitnog3_u3a_f__PendClears	ReconcileReg	13	Temporal property PendClears was violated	75985	47562	16	1
+RG_msplitnog3_u3a_f__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	181287	111811	18	1
+RG_msplitnog3_u3a_frd__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	418	316	5	1
+RG_msplitnog3_u3a_frd__NoLostMemoryItem	ReconcileReg	12	Invariant NoLostMemoryItem is violated	26508	20608	10	1
+RG_msplitnog3_u3a_frd__PendClears	ReconcileReg	0	No error has been found	774322	509926	36	1
+RG_msplitnog3_u3a_frd__RegistrationLive	ReconcileReg	0	No error has been found	774322	509926	36	1
+RG_msplitnog3_u3a_skew__MB_R22	ReconcileReg	0	No error has been found	1496650	1052210	35	1
+RG_msplitnoprune_u2a__MemChatAgree	ReconcileReg	12	Invariant MemChatAgree is violated	121	83	4	1
+RG_msplitnoprune_u2a__MemChatAgreeQ	ReconcileReg	12	Invariant MemChatAgreeQ is violated	399	306	5	1
+RG_msplitnoprune_u2a__MemChatAgreeQR	ReconcileReg	0	No error has been found	3887852	2656604	39	1
+RG_msplitnoprune_u2a__MemChatAgreeR	ReconcileReg	12	Invariant MemChatAgreeR is violated	121	79	4	1
+RG_msplitnoprune_u2a__NoLostMemoryItem	ReconcileReg	0	No error has been found	3887852	2656604	39	1
+RG_msplitnoprune_u2a__NoSilentRevert	ReconcileReg	0	No error has been found	3887852	2656604	39	1
+RG_msplitnoprune_u2a__OLD	ReconcileReg	0	No error has been found	3887852	2656604	39	1
+RG_msplitnoprune_u2a__PendClears	ReconcileReg	13	Temporal property PendClears was violated	63605	43470	17	1
+RG_msplitnoprune_u2a__RegSound	ReconcileReg	0	No error has been found	3887852	2656604	39	1
+RG_msplitnoprune_u2a__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	53398	36614	16	1
+RG_msplitnoprune_u2a_c1__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	72629	56862	12	1
+RG_msplitnoprune_u2a_c2__PostCrashAgreeA	ReconcileReg	0	No error has been found	11685106	6770466	40	1
+RG_msplitnoprune_u2a_f__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	422	320	5	1
+RG_msplitnoprune_u2a_f__NoLostMemoryItem	ReconcileReg	0	No error has been found	11331500	7401244	40	1
+RG_msplitnoprune_u2a_f__PendClears	ReconcileReg	13	Temporal property PendClears was violated	74678	48898	15	1
+RG_msplitnoprune_u2a_f__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	86441	56414	16	1
+RG_msplitnoprune_u2a_frd__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	332	253	5	1
+RG_msplitnoprune_u2a_frd__NoLostMemoryItem	ReconcileReg	12	Invariant NoLostMemoryItem is violated	28625	22456	10	1
+RG_msplitnoprune_u2a_frd__PendClears	ReconcileReg	13	Temporal property PendClears was violated	70437	46941	15	1
+RG_msplitnoprune_u2a_frd__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	77547	51727	15	1
+RG_msplitnoprune_u2a_skew__MB_R22	ReconcileReg	12	Invariant MB_R22 is violated	120	86	4	1
+RG_msplitnoprune_u3a__MemChatAgree	ReconcileReg	12	Invariant MemChatAgree is violated	136	90	4	1
+RG_msplitnoprune_u3a__MemChatAgreeQ	ReconcileReg	12	Invariant MemChatAgreeQ is violated	358	285	5	1
+RG_msplitnoprune_u3a__MemChatAgreeQR	ReconcileReg	0	No error has been found	3887852	2656604	39	1
+RG_msplitnoprune_u3a__MemChatAgreeR	ReconcileReg	12	Invariant MemChatAgreeR is violated	147	94	4	1
+RG_msplitnoprune_u3a__NoLostMemoryItem	ReconcileReg	0	No error has been found	3887852	2656604	39	1
+RG_msplitnoprune_u3a__NoSilentRevert	ReconcileReg	0	No error has been found	3887852	2656604	39	1
+RG_msplitnoprune_u3a__OLD	ReconcileReg	0	No error has been found	3887852	2656604	39	1
+RG_msplitnoprune_u3a__PendClears	ReconcileReg	13	Temporal property PendClears was violated	68330	46717	17	1
+RG_msplitnoprune_u3a__RegSound	ReconcileReg	0	No error has been found	3887852	2656604	39	1
+RG_msplitnoprune_u3a__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	176057	120294	20	1
+RG_msplitnoprune_u3a_c1__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	79162	61998	12	1
+RG_msplitnoprune_u3a_c2__PostCrashAgreeA	ReconcileReg	0	No error has been found	11685106	6770466	40	1
+RG_msplitnoprune_u3a_f__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	254	183	5	1
+RG_msplitnoprune_u3a_f__NoLostMemoryItem	ReconcileReg	0	No error has been found	11331500	7401244	40	1
+RG_msplitnoprune_u3a_f__PendClears	ReconcileReg	13	Temporal property PendClears was violated	81242	53105	16	1
+RG_msplitnoprune_u3a_f__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	86101	56183	16	1
+RG_msplitnoprune_u3a_frd__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	266	195	5	1
+RG_msplitnoprune_u3a_frd__NoLostMemoryItem	ReconcileReg	12	Invariant NoLostMemoryItem is violated	31376	24447	10	1
+RG_msplitnoprune_u3a_frd__PendClears	ReconcileReg	13	Temporal property PendClears was violated	80135	53480	16	1
+RG_msplitnoprune_u3a_frd__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	252603	166753	19	1
+RG_msplitnoprune_u3a_skew__MB_R22	ReconcileReg	0	No error has been found	2509394	1709306	39	1
+RG_msplitnora_u2a__MemChatAgree	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_msplitnora_u2a__MemChatAgreeQ	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_msplitnora_u2a__MemChatAgreeQR	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_msplitnora_u2a__MemChatAgreeR	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_msplitnora_u2a__NoLostMemoryItem	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_msplitnora_u2a__NoSilentRevert	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_msplitnora_u2a__OLD	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_msplitnora_u2a__PendClears	ReconcileReg	0	No error has been found	231794	153574	32	1
+RG_msplitnora_u2a__RegSound	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_msplitnora_u2a__RegistrationLive	ReconcileReg	0	No error has been found	231794	153574	32	1
+RG_msplitnora_u2a_c1__RegistrationLive	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_msplitnora_u2a_c2__PostCrashAgreeA	ReconcileReg	0	No error has been found	6818370	4012786	36	1
+RG_msplitnora_u2a_f__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	259	186	5	1
+RG_msplitnora_u2a_f__NoLostMemoryItem	ReconcileReg	0	No error has been found	7576684	5222396	39	1
+RG_msplitnora_u2a_f__PendClears	ReconcileReg	13	Temporal property PendClears was violated	80010	49149	16	1
+RG_msplitnora_u2a_f__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	58027	35857	15	1
+RG_msplitnora_u2a_frd__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	220	169	5	1
+RG_msplitnora_u2a_frd__NoLostMemoryItem	ReconcileReg	12	Invariant NoLostMemoryItem is violated	28777	22317	10	1
+RG_msplitnora_u2a_frd__PendClears	ReconcileReg	13	Temporal property PendClears was violated	81443	51230	16	1
+RG_msplitnora_u2a_frd__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	60522	38161	15	1
+RG_msplitnora_u2a_skew__MB_R22	ReconcileReg	12	Invariant MB_R22 is violated	246	181	5	1
+RG_msplitnora_u3a__MemChatAgree	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_msplitnora_u3a__MemChatAgreeQ	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_msplitnora_u3a__MemChatAgreeQR	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_msplitnora_u3a__MemChatAgreeR	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_msplitnora_u3a__NoLostMemoryItem	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_msplitnora_u3a__NoSilentRevert	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_msplitnora_u3a__OLD	ReconcileReg	0	No error has been found	2299452	1624652	36	1
+RG_msplitnora_u3a__PendClears	ReconcileReg	0	No error has been found	231794	153574	32	1
+RG_msplitnora_u3a__RegSound	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_msplitnora_u3a__RegistrationLive	ReconcileReg	0	No error has been found	231794	153574	32	1
+RG_msplitnora_u3a_c1__RegistrationLive	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_msplitnora_u3a_c2__PostCrashAgreeA	ReconcileReg	0	No error has been found	6818370	4012786	36	1
+RG_msplitnora_u3a_f__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	246	178	5	1
+RG_msplitnora_u3a_f__NoLostMemoryItem	ReconcileReg	0	No error has been found	7576684	5222396	39	1
+RG_msplitnora_u3a_f__PendClears	ReconcileReg	13	Temporal property PendClears was violated	62852	38799	15	1
+RG_msplitnora_u3a_f__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	103177	62789	17	1
+RG_msplitnora_u3a_frd__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	244	184	5	1
+RG_msplitnora_u3a_frd__NoLostMemoryItem	ReconcileReg	12	Invariant NoLostMemoryItem is violated	25741	19982	10	1
+RG_msplitnora_u3a_frd__PendClears	ReconcileReg	13	Temporal property PendClears was violated	282504	175721	20	1
+RG_msplitnora_u3a_frd__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	91844	57608	16	1
+RG_msplitnora_u3a_skew__MB_R22	ReconcileReg	0	No error has been found	1496650	1052210	35	1
+RG_rebaseg_u2a__MemChatAgree	ReconcileReg	12	Invariant MemChatAgree is violated	140	88	4	1
+RG_rebaseg_u2a__MemChatAgreeQ	ReconcileReg	12	Invariant MemChatAgreeQ is violated	288	173	5	1
+RG_rebaseg_u2a__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	10154	5882	8	1
+RG_rebaseg_u2a__MemChatAgreeR	ReconcileReg	12	Invariant MemChatAgreeR is violated	142	88	4	1
+RG_rebaseg_u2a__NoLostMemoryItem	ReconcileReg	0	No error has been found	11553452	5298476	39	1
+RG_rebaseg_u2a__NoSilentRevert	ReconcileReg	0	No error has been found	11553452	5298476	39	1
+RG_rebaseg_u2a__OLD	ReconcileReg	0	No error has been found	11553452	5298476	39	1
+RG_rebaseg_u2a__PendClears	ReconcileReg	13	Temporal property PendClears was violated	92600	44262	15	1
+RG_rebaseg_u2a__RegSound	ReconcileReg	0	No error has been found	11553452	5298476	39	1
+RG_rebaseg_u2a__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	71463	34476	15	1
+RG_rebaseg_u2a__W_CasStale	ReconcileReg	12	Invariant W_CasStale is violated	4416	2604	7	1
+RG_rebaseg_u2a__W_CompFailed	ReconcileReg	12	Invariant W_CompFailed is violated	3421	2041	7	1
+RG_rebaseg_u2a__W_CompLanded	ReconcileReg	12	Invariant W_CompLanded is violated	3316	1967	7	1
+RG_rebaseg_u2a__W_CompLandedReg	ReconcileReg	0	No error has been found	11553452	5298476	39	1
+RG_rebaseg_u2a__W_CrashLanded	ReconcileReg	12	Invariant W_CrashLanded is violated	1302	804	6	1
+RG_rebaseg_u2a__W_CrashRun	ReconcileReg	12	Invariant W_CrashRun is violated	424	256	5	1
+RG_rebaseg_u2a__W_NoPendRwWedge	ReconcileReg	12	Invariant W_NoPendRwWedge is violated	74968	40681	11	1
+RG_rebaseg_u2a__W_PromptLost	ReconcileReg	12	Invariant W_PromptLost is violated	4027	2377	7	1
+RG_rebaseg_u2a__W_RefReadChat	ReconcileReg	12	Invariant W_RefReadChat is violated	2472	1441	7	1
+RG_rebaseg_u2a__W_RefReadMem	ReconcileReg	12	Invariant W_RefReadMem is violated	2725	1600	7	1
+RG_rebaseg_u2a__W_RefRecover	ReconcileReg	12	Invariant W_RefRecover is violated	571	341	5	1
+RG_rebaseg_u2a__W_RefReload	ReconcileReg	0	No error has been found	11553452	5298476	39	1
+RG_rebaseg_u2a__W_RefTimeout	ReconcileReg	12	Invariant W_RefTimeout is violated	554	334	5	1
+RG_rebaseg_u2a__W_RegOk	ReconcileReg	12	Invariant W_RegOk is violated	476	284	5	1
+RG_rebaseg_u2a__W_RegOkAfterRw	ReconcileReg	12	Invariant W_RegOkAfterRw is violated	4567	2672	7	1
+RG_rebaseg_u2a__W_RwCompact	ReconcileReg	12	Invariant W_RwCompact is violated	663	413	5	1
+RG_rebaseg_u2a__W_RwFailed	ReconcileReg	12	Invariant W_RwFailed is violated	309	181	5	1
+RG_rebaseg_u2a__W_RwInteg	ReconcileReg	12	Invariant W_RwInteg is violated	764	482	6	1
+RG_rebaseg_u2a__W_RwPop	ReconcileReg	12	Invariant W_RwPop is violated	632	384	5	1
+RG_rebaseg_u2a__W_RwPrune	ReconcileReg	12	Invariant W_RwPrune is violated	652	406	5	1
+RG_rebaseg_u2a__W_Wedge	ReconcileReg	12	Invariant W_Wedge is violated	18918	10767	9	1
+RG_rebaseg_u2a_c1__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	103730	55705	12	1
+RG_rebaseg_u2a_c2__PostCrashAgreeA	ReconcileReg	0	No error has been found	32515010	13549266	40	1
+RG_rebaseg_u2a_f__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	559	329	5	1
+RG_rebaseg_u2a_f__NoLostMemoryItem	ReconcileReg	0	No error has been found	31147900	13897868	40	1
+RG_rebaseg_u2a_f__PendClears	ReconcileReg	13	Temporal property PendClears was violated	74616	34941	13	1
+RG_rebaseg_u2a_f__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	120820	55919	14	1
+RG_rebaseg_u2a_f__W_Diverged	ReconcileReg	12	Invariant W_Diverged is violated	4377	2605	7	1
+RG_rebaseg_u2a_f__W_MemOnly	ReconcileReg	12	Invariant W_MemOnly is violated	561	331	5	1
+RG_rebaseg_u2a_f__W_RefFlush	ReconcileReg	12	Invariant W_RefFlush is violated	8473	5034	8	1
+RG_rebaseg_u2a_skew__MB_R22	ReconcileReg	12	Invariant MB_R22 is violated	312	194	5	1
+RG_rebaseg_u3a__MemChatAgree	ReconcileReg	12	Invariant MemChatAgree is violated	109	75	4	1
+RG_rebaseg_u3a__MemChatAgreeQ	ReconcileReg	12	Invariant MemChatAgreeQ is violated	334	200	5	1
+RG_rebaseg_u3a__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	9274	5405	8	1
+RG_rebaseg_u3a__MemChatAgreeR	ReconcileReg	12	Invariant MemChatAgreeR is violated	134	86	4	1
+RG_rebaseg_u3a__NoLostMemoryItem	ReconcileReg	0	No error has been found	11553452	5298476	39	1
+RG_rebaseg_u3a__NoSilentRevert	ReconcileReg	0	No error has been found	11553452	5298476	39	1
+RG_rebaseg_u3a__OLD	ReconcileReg	0	No error has been found	11553452	5298476	39	1
+RG_rebaseg_u3a__PendClears	ReconcileReg	13	Temporal property PendClears was violated	94911	45363	15	1
+RG_rebaseg_u3a__RegSound	ReconcileReg	0	No error has been found	11553452	5298476	39	1
+RG_rebaseg_u3a__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	71594	34537	15	1
+RG_rebaseg_u3a__W_CasStale	ReconcileReg	12	Invariant W_CasStale is violated	3663	2171	7	1
+RG_rebaseg_u3a__W_CompFailed	ReconcileReg	12	Invariant W_CompFailed is violated	3376	2013	7	1
+RG_rebaseg_u3a__W_CompLanded	ReconcileReg	12	Invariant W_CompLanded is violated	3384	2012	7	1
+RG_rebaseg_u3a__W_CompLandedReg	ReconcileReg	0	No error has been found	11553452	5298476	39	1
+RG_rebaseg_u3a__W_CrashLanded	ReconcileReg	12	Invariant W_CrashLanded is violated	1242	763	6	1
+RG_rebaseg_u3a__W_CrashRun	ReconcileReg	12	Invariant W_CrashRun is violated	231	132	4	1
+RG_rebaseg_u3a__W_NoPendRwWedge	ReconcileReg	12	Invariant W_NoPendRwWedge is violated	75311	40984	11	1
+RG_rebaseg_u3a__W_PromptLost	ReconcileReg	12	Invariant W_PromptLost is violated	3630	2169	7	1
+RG_rebaseg_u3a__W_RefReadChat	ReconcileReg	12	Invariant W_RefReadChat is violated	2795	1644	7	1
+RG_rebaseg_u3a__W_RefReadMem	ReconcileReg	12	Invariant W_RefReadMem is violated	2796	1655	7	1
+RG_rebaseg_u3a__W_RefRecover	ReconcileReg	12	Invariant W_RefRecover is violated	547	325	5	1
+RG_rebaseg_u3a__W_RefReload	ReconcileReg	0	No error has been found	11553452	5298476	39	1
+RG_rebaseg_u3a__W_RefTimeout	ReconcileReg	12	Invariant W_RefTimeout is violated	539	333	5	1
+RG_rebaseg_u3a__W_RegOk	ReconcileReg	12	Invariant W_RegOk is violated	398	244	5	1
+RG_rebaseg_u3a__W_RegOkAfterRw	ReconcileReg	12	Invariant W_RegOkAfterRw is violated	3201	1896	7	1
+RG_rebaseg_u3a__W_RwCompact	ReconcileReg	12	Invariant W_RwCompact is violated	672	422	5	1
+RG_rebaseg_u3a__W_RwFailed	ReconcileReg	12	Invariant W_RwFailed is violated	214	134	4	1
+RG_rebaseg_u3a__W_RwInteg	ReconcileReg	12	Invariant W_RwInteg is violated	633	386	5	1
+RG_rebaseg_u3a__W_RwPop	ReconcileReg	12	Invariant W_RwPop is violated	516	306	5	1
+RG_rebaseg_u3a__W_RwPrune	ReconcileReg	12	Invariant W_RwPrune is violated	554	332	5	1
+RG_rebaseg_u3a__W_Wedge	ReconcileReg	12	Invariant W_Wedge is violated	19963	11286	9	1
+RG_rebaseg_u3a_c1__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	101318	54326	12	1
+RG_rebaseg_u3a_c2__PostCrashAgreeA	ReconcileReg	0	No error has been found	32515010	13549266	40	1
+RG_rebaseg_u3a_f__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	326	194	5	1
+RG_rebaseg_u3a_f__NoLostMemoryItem	ReconcileReg	0	No error has been found	31147900	13897868	40	1
+RG_rebaseg_u3a_f__PendClears	ReconcileReg	13	Temporal property PendClears was violated	101874	47857	14	1
+RG_rebaseg_u3a_f__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	109086	51288	14	1
+RG_rebaseg_u3a_f__W_Diverged	ReconcileReg	12	Invariant W_Diverged is violated	4791	2854	7	1
+RG_rebaseg_u3a_f__W_MemOnly	ReconcileReg	12	Invariant W_MemOnly is violated	418	251	5	1
+RG_rebaseg_u3a_f__W_RefFlush	ReconcileReg	12	Invariant W_RefFlush is violated	9193	5385	8	1
+RG_rebaseg_u3a_noi__MemChatAgreeQR	ReconcileReg	0	No error has been found	10222172	4618684	39	1
+RG_rebaseg_u3a_noi__PendClears	ReconcileReg	13	Temporal property PendClears was violated	362614	162394	20	1
+RG_rebaseg_u3a_noi__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	380196	170088	20	1
+RG_rebaseg_u3a_skew__MB_R22	ReconcileReg	0	No error has been found	7377026	3380210	39	1
+RG_split_u2a__MemChatAgree	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_split_u2a__MemChatAgreeQ	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_split_u2a__MemChatAgreeQR	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_split_u2a__MemChatAgreeR	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_split_u2a__NoLostMemoryItem	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_split_u2a__NoSilentRevert	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_split_u2a__OLD	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_split_u2a__PendClears	ReconcileReg	0	No error has been found	231794	153574	32	1
+RG_split_u2a__RegSound	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_split_u2a__RegistrationLive	ReconcileReg	0	No error has been found	231794	153574	32	1
+RG_split_u2a__W_CasStale	ReconcileReg	12	Invariant W_CasStale is violated	2417	1996	7	1
+RG_split_u2a__W_CompFailed	ReconcileReg	12	Invariant W_CompFailed is violated	2329	1928	7	1
+RG_split_u2a__W_CompLanded	ReconcileReg	12	Invariant W_CompLanded is violated	1571	1296	7	1
+RG_split_u2a__W_CompLandedReg	ReconcileReg	12	Invariant W_CompLandedReg is violated	2869	2351	7	1
+RG_split_u2a__W_CrashLanded	ReconcileReg	12	Invariant W_CrashLanded is violated	1176	959	6	1
+RG_split_u2a__W_CrashRun	ReconcileReg	12	Invariant W_CrashRun is violated	196	140	4	1
+RG_split_u2a__W_NoPendRwWedge	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_split_u2a__W_PromptLost	ReconcileReg	12	Invariant W_PromptLost is violated	2504	2054	7	1
+RG_split_u2a__W_RefReadChat	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_split_u2a__W_RefReadMem	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_split_u2a__W_RefRecover	ReconcileReg	12	Invariant W_RefRecover is violated	379	297	5	1
+RG_split_u2a__W_RefReload	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_split_u2a__W_RefTimeout	ReconcileReg	12	Invariant W_RefTimeout is violated	416	314	5	1
+RG_split_u2a__W_RegOk	ReconcileReg	12	Invariant W_RegOk is violated	426	324	5	1
+RG_split_u2a__W_RegOkAfterRw	ReconcileReg	12	Invariant W_RegOkAfterRw is violated	1205	955	6	1
+RG_split_u2a__W_RwCompact	ReconcileReg	12	Invariant W_RwCompact is violated	402	300	5	1
+RG_split_u2a__W_RwFailed	ReconcileReg	12	Invariant W_RwFailed is violated	244	180	5	1
+RG_split_u2a__W_RwInteg	ReconcileReg	12	Invariant W_RwInteg is violated	416	319	5	1
+RG_split_u2a__W_RwPop	ReconcileReg	12	Invariant W_RwPop is violated	455	350	5	1
+RG_split_u2a__W_RwPrune	ReconcileReg	12	Invariant W_RwPrune is violated	429	326	5	1
+RG_split_u2a__W_Wedge	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_split_u2a_c1__RegistrationLive	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_split_u2a_c2__PostCrashAgreeA	ReconcileReg	0	No error has been found	6818370	4012786	36	1
+RG_split_u2a_f__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	264	196	5	1
+RG_split_u2a_f__NoLostMemoryItem	ReconcileReg	0	No error has been found	7313004	5051948	39	1
+RG_split_u2a_f__PendClears	ReconcileReg	13	Temporal property PendClears was violated	80676	50374	16	1
+RG_split_u2a_f__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	66537	41750	15	1
+RG_split_u2a_f__W_Diverged	ReconcileReg	12	Invariant W_Diverged is violated	2874	2373	7	1
+RG_split_u2a_f__W_MemOnly	ReconcileReg	12	Invariant W_MemOnly is violated	277	202	5	1
+RG_split_u2a_f__W_RefFlush	ReconcileReg	12	Invariant W_RefFlush is violated	6218	5070	8	1
+RG_split_u2a_frd__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	334	250	5	1
+RG_split_u2a_frd__NoLostMemoryItem	ReconcileReg	12	Invariant NoLostMemoryItem is violated	28633	22254	10	1
+RG_split_u2a_frd__PendClears	ReconcileReg	0	No error has been found	774322	509926	36	1
+RG_split_u2a_frd__RegistrationLive	ReconcileReg	0	No error has been found	774322	509926	36	1
+RG_split_u2a_frd__W_Diverged	ReconcileReg	12	Invariant W_Diverged is violated	3643	2972	7	1
+RG_split_u2a_frd__W_MemOnly	ReconcileReg	12	Invariant W_MemOnly is violated	418	316	5	1
+RG_split_u2a_frd__W_RefFlush	ReconcileReg	12	Invariant W_RefFlush is violated	6497	5309	8	1
+RG_split_u2a_skew__MB_R22	ReconcileReg	12	Invariant MB_R22 is violated	111	81	4	1
+RG_split_u3a__MemChatAgree	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_split_u3a__MemChatAgreeQ	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_split_u3a__MemChatAgreeQR	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_split_u3a__MemChatAgreeR	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_split_u3a__NoLostMemoryItem	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_split_u3a__NoSilentRevert	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_split_u3a__OLD	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_split_u3a__PendClears	ReconcileReg	0	No error has been found	231794	153574	32	1
+RG_split_u3a__RegSound	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_split_u3a__RegistrationLive	ReconcileReg	0	No error has been found	231794	153574	32	1
+RG_split_u3a__W_CasStale	ReconcileReg	12	Invariant W_CasStale is violated	2332	1933	7	1
+RG_split_u3a__W_CompFailed	ReconcileReg	12	Invariant W_CompFailed is violated	2252	1864	7	1
+RG_split_u3a__W_CompLanded	ReconcileReg	12	Invariant W_CompLanded is violated	1136	920	6	1
+RG_split_u3a__W_CompLandedReg	ReconcileReg	12	Invariant W_CompLandedReg is violated	3335	2716	7	1
+RG_split_u3a__W_CrashLanded	ReconcileReg	12	Invariant W_CrashLanded is violated	1016	837	6	1
+RG_split_u3a__W_CrashRun	ReconcileReg	12	Invariant W_CrashRun is violated	182	128	4	1
+RG_split_u3a__W_NoPendRwWedge	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_split_u3a__W_PromptLost	ReconcileReg	12	Invariant W_PromptLost is violated	2175	1795	7	1
+RG_split_u3a__W_RefReadChat	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_split_u3a__W_RefReadMem	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_split_u3a__W_RefRecover	ReconcileReg	12	Invariant W_RefRecover is violated	316	238	5	1
+RG_split_u3a__W_RefReload	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_split_u3a__W_RefTimeout	ReconcileReg	12	Invariant W_RefTimeout is violated	410	314	5	1
+RG_split_u3a__W_RegOk	ReconcileReg	12	Invariant W_RegOk is violated	228	167	5	1
+RG_split_u3a__W_RegOkAfterRw	ReconcileReg	12	Invariant W_RegOkAfterRw is violated	1063	876	6	1
+RG_split_u3a__W_RwCompact	ReconcileReg	12	Invariant W_RwCompact is violated	480	377	5	1
+RG_split_u3a__W_RwFailed	ReconcileReg	12	Invariant W_RwFailed is violated	236	172	5	1
+RG_split_u3a__W_RwInteg	ReconcileReg	12	Invariant W_RwInteg is violated	417	321	5	1
+RG_split_u3a__W_RwPop	ReconcileReg	12	Invariant W_RwPop is violated	540	430	5	1
+RG_split_u3a__W_RwPrune	ReconcileReg	12	Invariant W_RwPrune is violated	420	318	5	1
+RG_split_u3a__W_Wedge	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_split_u3a_c1__RegistrationLive	ReconcileReg	0	No error has been found	2299452	1624652	35	1
+RG_split_u3a_c2__PostCrashAgreeA	ReconcileReg	0	No error has been found	6818370	4012786	36	1
+RG_split_u3a_f__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	219	161	5	1
+RG_split_u3a_f__NoLostMemoryItem	ReconcileReg	0	No error has been found	7313004	5051948	39	1
+RG_split_u3a_f__PendClears	ReconcileReg	13	Temporal property PendClears was violated	96254	59858	16	1
+RG_split_u3a_f__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	67781	42602	16	1
+RG_split_u3a_f__W_Diverged	ReconcileReg	12	Invariant W_Diverged is violated	2949	2420	7	1
+RG_split_u3a_f__W_MemOnly	ReconcileReg	12	Invariant W_MemOnly is violated	261	188	5	1
+RG_split_u3a_f__W_RefFlush	ReconcileReg	12	Invariant W_RefFlush is violated	5800	4740	8	1
+RG_split_u3a_frd__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	206	150	4	1
+RG_split_u3a_frd__NoLostMemoryItem	ReconcileReg	12	Invariant NoLostMemoryItem is violated	27222	21194	10	1
+RG_split_u3a_frd__PendClears	ReconcileReg	0	No error has been found	774322	509926	36	1
+RG_split_u3a_frd__RegistrationLive	ReconcileReg	0	No error has been found	774322	509926	36	1
+RG_split_u3a_frd__W_Diverged	ReconcileReg	12	Invariant W_Diverged is violated	2475	2017	7	1
+RG_split_u3a_frd__W_MemOnly	ReconcileReg	12	Invariant W_MemOnly is violated	269	193	5	1
+RG_split_u3a_frd__W_RefFlush	ReconcileReg	12	Invariant W_RefFlush is violated	5916	4790	8	1
+RG_split_u3a_skew__MB_R22	ReconcileReg	0	No error has been found	1496650	1052210	35	1
+RG_today_u2a__MemChatAgree	ReconcileReg	12	Invariant MemChatAgree is violated	62	44	3	1
+RG_today_u2a__MemChatAgreeQ	ReconcileReg	12	Invariant MemChatAgreeQ is violated	291	179	5	1
+RG_today_u2a__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	8053	4676	8	1
+RG_today_u2a__MemChatAgreeR	ReconcileReg	12	Invariant MemChatAgreeR is violated	125	79	4	1
+RG_today_u2a__NoLostMemoryItem	ReconcileReg	12	Invariant NoLostMemoryItem is violated	9124	5225	8	1
+RG_today_u2a__NoSilentRevert	ReconcileReg	12	Invariant NoSilentRevert is violated	7720	4494	8	1
+RG_today_u2a__OLD	ReconcileReg	0	No error has been found	10001564	4593532	38	1
+RG_today_u2a__PendClears	ReconcileReg	13	Temporal property PendClears was violated	106833	50639	16	1
+RG_today_u2a__RegSound	ReconcileReg	0	No error has been found	10001564	4593532	38	1
+RG_today_u2a__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	94860	45204	16	1
+RG_today_u2a__W_CasStale	ReconcileReg	12	Invariant W_CasStale is violated	4273	2526	7	1
+RG_today_u2a__W_CompFailed	ReconcileReg	12	Invariant W_CompFailed is violated	3297	1965	7	1
+RG_today_u2a__W_CompLanded	ReconcileReg	12	Invariant W_CompLanded is violated	3868	2302	7	1
+RG_today_u2a__W_CompLandedReg	ReconcileReg	0	No error has been found	10001564	4593532	38	1
+RG_today_u2a__W_CrashLanded	ReconcileReg	12	Invariant W_CrashLanded is violated	1290	789	6	1
+RG_today_u2a__W_CrashRun	ReconcileReg	12	Invariant W_CrashRun is violated	234	136	4	1
+RG_today_u2a__W_NoPendRwWedge	ReconcileReg	12	Invariant W_NoPendRwWedge is violated	71863	39010	11	1
+RG_today_u2a__W_PromptLost	ReconcileReg	12	Invariant W_PromptLost is violated	3978	2348	7	1
+RG_today_u2a__W_RefReadChat	ReconcileReg	12	Invariant W_RefReadChat is violated	2766	1629	7	1
+RG_today_u2a__W_RefReadMem	ReconcileReg	12	Invariant W_RefReadMem is violated	2623	1553	7	1
+RG_today_u2a__W_RefRecover	ReconcileReg	12	Invariant W_RefRecover is violated	345	202	5	1
+RG_today_u2a__W_RefReload	ReconcileReg	0	No error has been found	10001564	4593532	38	1
+RG_today_u2a__W_RefTimeout	ReconcileReg	12	Invariant W_RefTimeout is violated	503	307	5	1
+RG_today_u2a__W_RegOk	ReconcileReg	12	Invariant W_RegOk is violated	352	212	5	1
+RG_today_u2a__W_RegOkAfterRw	ReconcileReg	12	Invariant W_RegOkAfterRw is violated	3027	1801	7	1
+RG_today_u2a__W_RwCompact	ReconcileReg	12	Invariant W_RwCompact is violated	486	293	5	1
+RG_today_u2a__W_RwFailed	ReconcileReg	12	Invariant W_RwFailed is violated	309	189	5	1
+RG_today_u2a__W_RwInteg	ReconcileReg	12	Invariant W_RwInteg is violated	539	325	5	1
+RG_today_u2a__W_RwPop	ReconcileReg	12	Invariant W_RwPop is violated	521	308	5	1
+RG_today_u2a__W_RwPrune	ReconcileReg	12	Invariant W_RwPrune is violated	527	328	5	1
+RG_today_u2a__W_Wedge	ReconcileReg	12	Invariant W_Wedge is violated	17584	10012	9	1
+RG_today_u2a_c1__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	96104	51601	11	1
+RG_today_u2a_c2__PostCrashAgreeA	ReconcileReg	0	No error has been found	29275154	12174818	40	1
+RG_today_u2a_f__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	534	315	5	1
+RG_today_u2a_f__NoLostMemoryItem	ReconcileReg	12	Invariant NoLostMemoryItem is violated	9881	5820	8	1
+RG_today_u2a_f__PendClears	ReconcileReg	13	Temporal property PendClears was violated	68816	32831	14	1
+RG_today_u2a_f__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	98891	47179	14	1
+RG_today_u2a_f__W_Diverged	ReconcileReg	12	Invariant W_Diverged is violated	3893	2336	7	1
+RG_today_u2a_f__W_MemOnly	ReconcileReg	12	Invariant W_MemOnly is violated	292	181	5	1
+RG_today_u2a_f__W_RefFlush	ReconcileReg	12	Invariant W_RefFlush is violated	8236	4817	8	1
+RG_today_u2a_skew__MB_R22	ReconcileReg	12	Invariant MB_R22 is violated	83	53	3	1
+RG_today_u3a__MemChatAgree	ReconcileReg	12	Invariant MemChatAgree is violated	131	82	4	1
+RG_today_u3a__MemChatAgreeQ	ReconcileReg	12	Invariant MemChatAgreeQ is violated	296	179	5	1
+RG_today_u3a__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	8140	4718	8	1
+RG_today_u3a__MemChatAgreeR	ReconcileReg	12	Invariant MemChatAgreeR is violated	145	88	4	1
+RG_today_u3a__NoLostMemoryItem	ReconcileReg	12	Invariant NoLostMemoryItem is violated	8444	4857	8	1
+RG_today_u3a__NoSilentRevert	ReconcileReg	12	Invariant NoSilentRevert is violated	8500	4942	8	1
+RG_today_u3a__OLD	ReconcileReg	0	No error has been found	10001564	4593532	38	1
+RG_today_u3a__PendClears	ReconcileReg	13	Temporal property PendClears was violated	115036	54278	16	1
+RG_today_u3a__RegSound	ReconcileReg	0	No error has been found	10001564	4593532	38	1
+RG_today_u3a__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	89761	42832	16	1
+RG_today_u3a__W_CasStale	ReconcileReg	12	Invariant W_CasStale is violated	4108	2416	7	1
+RG_today_u3a__W_CompFailed	ReconcileReg	12	Invariant W_CompFailed is violated	3132	1856	7	1
+RG_today_u3a__W_CompLanded	ReconcileReg	12	Invariant W_CompLanded is violated	3404	2013	7	1
+RG_today_u3a__W_CompLandedReg	ReconcileReg	0	No error has been found	10001564	4593532	38	1
+RG_today_u3a__W_CrashLanded	ReconcileReg	12	Invariant W_CrashLanded is violated	1479	887	6	1
+RG_today_u3a__W_CrashRun	ReconcileReg	12	Invariant W_CrashRun is violated	436	260	5	1
+RG_today_u3a__W_NoPendRwWedge	ReconcileReg	12	Invariant W_NoPendRwWedge is violated	77227	41870	11	1
+RG_today_u3a__W_PromptLost	ReconcileReg	12	Invariant W_PromptLost is violated	3735	2204	7	1
+RG_today_u3a__W_RefReadChat	ReconcileReg	12	Invariant W_RefReadChat is violated	2489	1453	7	1
+RG_today_u3a__W_RefReadMem	ReconcileReg	12	Invariant W_RefReadMem is violated	2725	1616	7	1
+RG_today_u3a__W_RefRecover	ReconcileReg	12	Invariant W_RefRecover is violated	327	199	5	1
+RG_today_u3a__W_RefReload	ReconcileReg	0	No error has been found	10001564	4593532	38	1
+RG_today_u3a__W_RefTimeout	ReconcileReg	12	Invariant W_RefTimeout is violated	583	355	5	1
+RG_today_u3a__W_RegOk	ReconcileReg	12	Invariant W_RegOk is violated	370	224	5	1
+RG_today_u3a__W_RegOkAfterRw	ReconcileReg	12	Invariant W_RegOkAfterRw is violated	3020	1790	7	1
+RG_today_u3a__W_RwCompact	ReconcileReg	12	Invariant W_RwCompact is violated	593	367	5	1
+RG_today_u3a__W_RwFailed	ReconcileReg	12	Invariant W_RwFailed is violated	270	164	5	1
+RG_today_u3a__W_RwInteg	ReconcileReg	12	Invariant W_RwInteg is violated	556	350	5	1
+RG_today_u3a__W_RwPop	ReconcileReg	12	Invariant W_RwPop is violated	543	318	5	1
+RG_today_u3a__W_RwPrune	ReconcileReg	12	Invariant W_RwPrune is violated	576	345	5	1
+RG_today_u3a__W_Wedge	ReconcileReg	12	Invariant W_Wedge is violated	19333	10982	9	1
+RG_today_u3a_c1__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	94729	51019	11	1
+RG_today_u3a_c2__PostCrashAgreeA	ReconcileReg	0	No error has been found	29275154	12174818	40	1
+RG_today_u3a_f__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	545	322	5	1
+RG_today_u3a_f__NoLostMemoryItem	ReconcileReg	12	Invariant NoLostMemoryItem is violated	11569	6799	8	1
+RG_today_u3a_f__PendClears	ReconcileReg	13	Temporal property PendClears was violated	97088	46442	14	1
+RG_today_u3a_f__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	91418	43804	14	1
+RG_today_u3a_f__W_Diverged	ReconcileReg	12	Invariant W_Diverged is violated	3978	2410	7	1
+RG_today_u3a_f__W_MemOnly	ReconcileReg	12	Invariant W_MemOnly is violated	412	251	5	1
+RG_today_u3a_f__W_RefFlush	ReconcileReg	12	Invariant W_RefFlush is violated	8917	5249	8	1
+RG_today_u3a_noi__MemChatAgreeQR	ReconcileReg	12	Invariant MemChatAgreeQR is violated	7090	4120	8	1
+RG_today_u3a_noi__PendClears	ReconcileReg	13	Temporal property PendClears was violated	389373	172882	22	1
+RG_today_u3a_noi__RegistrationLive	ReconcileReg	13	Temporal property RegistrationLive was violated	362319	161455	21	1
+RG_today_u3a_skew__MB_R22	ReconcileReg	0	No error has been found	6601082	3027738	38	1
+RN_add38_adoptcmp__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	1164	716	12	1
+RN_add38_adoptcmp__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	1156	711	12	1
+RN_add38_c30__TestExpect	ReconcileReg	0	No error has been found	1663	1016	21	1
+RN_add38_c30__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	741	467	10	1
+RN_add38_c31__TestExpect	ReconcileReg	0	No error has been found	1407	808	18	1
+RN_add38_c31__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	337	212	7	1
+RN_add38_c32__TestExpect	ReconcileReg	0	No error has been found	1727	1080	22	1
+RN_add38_c32__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	932	586	11	1
+RN_add38_c33__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	744	468	9	1
+RN_add38_c33__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	740	466	9	1
+RN_add38_c34__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	573	360	9	1
+RN_add38_c34__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	612	388	9	1
+RN_add38_c36__TestExpect	ReconcileReg	0	No error has been found	1599	952	20	1
+RN_add38_c36__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	567	356	8	1
+RN_add38_c37__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	1126	706	12	1
+RN_add38_c37__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	1116	698	12	1
+RN_add38_c38__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	1427	880	14	1
+RN_add38_c38__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	1423	877	14	1
+RN_add38_flush__TestExpect	ReconcileReg	0	No error has been found	1791	1080	22	1
+RN_add38_flush__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	946	596	11	1
+RN_add38_pop__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	1108	695	12	1
+RN_add38_pop__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	1103	691	12	1
+RN_add38_repair__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	1418	873	14	1
+RN_add38_repair__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	1425	878	14	1
+RN_add38_rwfailed__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	933	586	11	1
+RN_add38_rwfailed__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	932	585	11	1
+RN_add38_tracea__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	743	468	10	1
+RN_add38_tracea__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	740	466	9	1
+RN_add38_traceb__TestExpect	ReconcileReg	0	No error has been found	1663	1016	21	1
+RN_add38_traceb__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	750	474	10	1
+RN_fixplus_adoptcmp__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	1222	745	12	1
+RN_fixplus_adoptcmp__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	1179	724	12	1
+RN_fixplus_c30__TestExpect	ReconcileReg	0	No error has been found	1663	1016	21	1
+RN_fixplus_c30__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	740	466	9	1
+RN_fixplus_c31__TestExpect	ReconcileReg	0	No error has been found	1407	808	18	1
+RN_fixplus_c31__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	355	221	7	1
+RN_fixplus_c32__TestExpect	ReconcileReg	0	No error has been found	1727	1080	22	1
+RN_fixplus_c32__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	929	584	10	1
+RN_fixplus_c33__TestExpect	ReconcileReg	0	No error has been found	1647	984	21	1
+RN_fixplus_c33__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	809	509	10	1
+RN_fixplus_c34__TestExpect	ReconcileReg	0	No error has been found	1599	936	20	1
+RN_fixplus_c34__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	669	419	9	1
+RN_fixplus_c36__TestExpect	ReconcileReg	0	No error has been found	1599	952	20	1
+RN_fixplus_c36__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	567	356	8	1
+RN_fixplus_c37__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	1121	702	12	1
+RN_fixplus_c37__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	1216	756	12	1
+RN_fixplus_c38__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	1421	875	14	1
+RN_fixplus_c38__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	1419	873	14	1
+RN_fixplus_flush__TestExpect	ReconcileReg	0	No error has been found	1791	1080	22	1
+RN_fixplus_flush__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	935	588	11	1
+RN_fixplus_pop__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	1109	696	12	1
+RN_fixplus_pop__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	1116	699	12	1
+RN_fixplus_repair__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	1414	871	14	1
+RN_fixplus_repair__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	1425	878	14	1
+RN_fixplus_rwfailed__TestExpect	ReconcileReg	0	No error has been found	1791	1080	22	1
+RN_fixplus_rwfailed__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	936	589	11	1
+RN_fixplus_tracea__TestExpect	ReconcileReg	0	No error has been found	1647	984	21	1
+RN_fixplus_tracea__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	838	525	10	1
+RN_fixplus_traceb__TestExpect	ReconcileReg	0	No error has been found	1663	1016	21	1
+RN_fixplus_traceb__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	740	466	9	1
+RN_fixreal_adoptcmp__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	1182	726	12	1
+RN_fixreal_adoptcmp__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	1158	714	12	1
+RN_fixreal_c30__TestExpect	ReconcileReg	0	No error has been found	1663	1016	21	1
+RN_fixreal_c30__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	740	466	9	1
+RN_fixreal_c31__TestExpect	ReconcileReg	0	No error has been found	1407	808	18	1
+RN_fixreal_c31__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	332	208	7	1
+RN_fixreal_c32__TestExpect	ReconcileReg	0	No error has been found	1727	1080	22	1
+RN_fixreal_c32__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	937	591	11	1
+RN_fixreal_c33__TestExpect	ReconcileReg	0	No error has been found	1647	984	21	1
+RN_fixreal_c33__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	825	515	10	1
+RN_fixreal_c34__TestExpect	ReconcileReg	0	No error has been found	1599	936	20	1
+RN_fixreal_c34__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	655	412	9	1
+RN_fixreal_c36__TestExpect	ReconcileReg	0	No error has been found	1599	952	20	1
+RN_fixreal_c36__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	567	356	8	1
+RN_fixreal_c37__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	1105	692	12	1
+RN_fixreal_c37__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	1106	693	12	1
+RN_fixreal_c38__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	1421	875	14	1
+RN_fixreal_c38__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	1418	873	14	1
+RN_fixreal_flush__TestExpect	ReconcileReg	0	No error has been found	1791	1080	22	1
+RN_fixreal_flush__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	932	585	11	1
+RN_fixreal_pop__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	1103	691	12	1
+RN_fixreal_pop__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	1111	696	12	1
+RN_fixreal_repair__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	1420	875	14	1
+RN_fixreal_repair__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	1416	872	14	1
+RN_fixreal_rwfailed__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	939	591	11	1
+RN_fixreal_rwfailed__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	943	594	11	1
+RN_fixreal_tracea__TestExpect	ReconcileReg	0	No error has been found	1647	984	21	1
+RN_fixreal_tracea__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	846	532	10	1
+RN_fixreal_traceb__TestExpect	ReconcileReg	0	No error has been found	1663	1016	21	1
+RN_fixreal_traceb__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	740	466	9	1
+RN_rebaseg_adoptcmp__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	1176	721	12	1
+RN_rebaseg_adoptcmp__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	1195	731	12	1
+RN_rebaseg_c30__TestExpect	ReconcileReg	0	No error has been found	1663	1016	21	1
+RN_rebaseg_c30__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	741	467	10	1
+RN_rebaseg_c31__TestExpect	ReconcileReg	0	No error has been found	1407	808	18	1
+RN_rebaseg_c31__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	304	187	7	1
+RN_rebaseg_c32__TestExpect	ReconcileReg	0	No error has been found	1727	1080	22	1
+RN_rebaseg_c32__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	949	600	11	1
+RN_rebaseg_c33__TestExpect	ReconcileReg	0	No error has been found	1647	984	21	1
+RN_rebaseg_c33__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	806	506	10	1
+RN_rebaseg_c34__TestExpect	ReconcileReg	0	No error has been found	1599	936	20	1
+RN_rebaseg_c34__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	676	425	9	1
+RN_rebaseg_c36__TestExpect	ReconcileReg	0	No error has been found	1599	952	20	1
+RN_rebaseg_c36__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	568	356	8	1
+RN_rebaseg_c37__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	1124	704	12	1
+RN_rebaseg_c37__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	1112	697	12	1
+RN_rebaseg_c38__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	1423	878	14	1
+RN_rebaseg_c38__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	1418	873	14	1
+RN_rebaseg_flush__TestExpect	ReconcileReg	0	No error has been found	1791	1080	22	1
+RN_rebaseg_flush__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	982	627	11	1
+RN_rebaseg_pop__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	1156	722	12	1
+RN_rebaseg_pop__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	1103	690	11	1
+RN_rebaseg_repair__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	1420	874	14	1
+RN_rebaseg_repair__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	1414	871	14	1
+RN_rebaseg_rwfailed__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	934	586	11	1
+RN_rebaseg_rwfailed__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	943	595	11	1
+RN_rebaseg_tracea__TestExpect	ReconcileReg	0	No error has been found	1647	984	21	1
+RN_rebaseg_tracea__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	849	530	10	1
+RN_rebaseg_traceb__TestExpect	ReconcileReg	0	No error has been found	1663	1016	21	1
+RN_rebaseg_traceb__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	740	466	9	1
+RN_split_adoptcmp__TestExpect	ReconcileReg	0	No error has been found	1583	1048	23	1
+RN_split_adoptcmp__TestExpectSplit	ReconcileReg	0	No error has been found	1583	1048	23	1
+RN_split_adoptcmp__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	1203	762	13	1
+RN_split_c30__TestExpect	ReconcileReg	0	No error has been found	1535	1016	21	1
+RN_split_c30__TestExpectSplit	ReconcileReg	0	No error has been found	1535	1016	21	1
+RN_split_c30__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	725	467	10	1
+RN_split_c31__TestExpect	ReconcileReg	0	No error has been found	1343	808	18	1
+RN_split_c31__TestExpectSplit	ReconcileReg	0	No error has been found	1343	808	18	1
+RN_split_c31__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	294	183	7	1
+RN_split_c32__TestExpect	ReconcileReg	0	No error has been found	1599	1080	22	1
+RN_split_c32__TestExpectSplit	ReconcileReg	12	Invariant TestExpectSplit is violated	905	586	11	1
+RN_split_c32__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	929	607	11	1
+RN_split_c32rd__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	904	585	11	1
+RN_split_c32rd__TestExpectSplit	ReconcileReg	0	No error has been found	1599	1080	22	1
+RN_split_c32rd__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	903	584	10	1
+RN_split_c33__TestExpect	ReconcileReg	0	No error has been found	1519	984	21	1
+RN_split_c33__TestExpectSplit	ReconcileReg	0	No error has been found	1519	984	21	1
+RN_split_c33__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	813	522	10	1
+RN_split_c34__TestExpect	ReconcileReg	0	No error has been found	1471	936	20	1
+RN_split_c34__TestExpectSplit	ReconcileReg	0	No error has been found	1471	936	20	1
+RN_split_c34__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	635	405	9	1
+RN_split_c36__TestExpect	ReconcileReg	0	No error has been found	1471	952	20	1
+RN_split_c36__TestExpectSplit	ReconcileReg	0	No error has been found	1471	952	20	1
+RN_split_c36__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	562	356	8	1
+RN_split_c37__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	1194	771	12	1
+RN_split_c37__TestExpectSplit	ReconcileReg	0	No error has been found	1647	1112	23	1
+RN_split_c37__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	1130	734	12	1
+RN_split_c38__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	1438	943	15	1
+RN_split_c38__TestExpectSplit	ReconcileReg	0	No error has been found	1743	1208	25	1
+RN_split_c38__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	1409	923	14	1
+RN_split_flush__TestExpect	ReconcileReg	0	No error has been found	1599	1080	22	1
+RN_split_flush__TestExpectSplit	ReconcileReg	0	No error has been found	1599	1080	22	1
+RN_split_flush__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	911	592	11	1
+RN_split_pop__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	1165	753	12	1
+RN_split_pop__TestExpectSplit	ReconcileReg	0	No error has been found	1647	1112	23	1
+RN_split_pop__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	1220	785	13	1
+RN_split_repair__TestExpect	ReconcileReg	0	No error has been found	1775	1240	25	1
+RN_split_repair__TestExpectSplit	ReconcileReg	0	No error has been found	1775	1240	25	1
+RN_split_repair__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	1396	917	14	1
+RN_split_rwfailed__TestExpect	ReconcileReg	0	No error has been found	1599	1064	22	1
+RN_split_rwfailed__TestExpectSplit	ReconcileReg	0	No error has been found	1599	1064	22	1
+RN_split_rwfailed__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	976	635	11	1
+RN_split_tracea__TestExpect	ReconcileReg	0	No error has been found	1519	984	21	1
+RN_split_tracea__TestExpectSplit	ReconcileReg	0	No error has been found	1519	984	21	1
+RN_split_tracea__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	827	531	10	1
+RN_split_traceb__TestExpect	ReconcileReg	0	No error has been found	1535	1016	21	1
+RN_split_traceb__TestExpectSplit	ReconcileReg	0	No error has been found	1535	1016	21	1
+RN_split_traceb__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	725	467	9	1
+RN_today_adoptcmp__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	1237	751	12	1
+RN_today_adoptcmp__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	1165	716	12	1
+RN_today_c30__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	773	487	10	1
+RN_today_c30__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	740	466	9	1
+RN_today_c31__TestExpect	ReconcileReg	0	No error has been found	1407	808	18	1
+RN_today_c31__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	330	204	7	1
+RN_today_c32__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	1055	666	11	1
+RN_today_c32__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	1035	657	11	1
+RN_today_c33__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	936	585	11	1
+RN_today_c33__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	744	466	10	1
+RN_today_c34__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	683	429	9	1
+RN_today_c34__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	653	411	9	1
+RN_today_c36__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	568	356	8	1
+RN_today_c36__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	566	356	8	1
+RN_today_c37__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	1198	746	12	1
+RN_today_c37__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	1212	751	12	1
+RN_today_c38__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	1509	921	14	1
+RN_today_c38__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	1519	924	14	1
+RN_today_flush__TestExpect	ReconcileReg	0	No error has been found	1791	1080	22	1
+RN_today_flush__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	932	585	11	1
+RN_today_pop__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	1177	731	12	1
+RN_today_pop__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	1184	733	12	1
+RN_today_repair__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	1484	912	14	1
+RN_today_repair__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	1523	930	14	1
+RN_today_rwfailed__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	963	607	11	1
+RN_today_rwfailed__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	1068	672	11	1
+RN_today_tracea__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	816	512	10	1
+RN_today_tracea__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	913	570	10	1
+RN_today_traceb__TestExpect	ReconcileReg	12	Invariant TestExpect is violated	740	466	9	1
+RN_today_traceb__W_TestDone	ReconcileReg	12	Invariant W_TestDone is violated	757	476	10	1

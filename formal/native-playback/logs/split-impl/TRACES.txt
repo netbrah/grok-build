@@ -1,0 +1,12 @@
+SI_droprun__W_Dropped	W_Dropped	5 states	Initial -> S_Crash -> S_RwMem -> S_RwFail
+SI_late__MemChatAgreeF	MemChatAgreeF	5 states	Initial -> S_Crash -> S_RwMem -> S_RwLate
+SI_late__NoHiddenRewrite	NoHiddenRewrite	5 states	Initial -> S_Crash -> S_RwMem -> S_RwLate
+SI_late__W_Dropped	W_Dropped	5 states	Initial -> S_Crash -> S_RwMem -> S_RwFail
+SI_norecur__W_Dropped	W_Dropped	5 states	Initial -> S_Crash -> S_RwMem -> S_RwFail
+SI_plainnp__MemChatAgreeF	MemChatAgreeF	5 states	Initial -> S_Crash -> S_RwMem -> S_RwFail
+SI_plainnp__W_Dropped	W_Dropped	7 states	Initial -> S_Base -> S_Start -> S_CrashLand -> S_RwMem -> S_RwFail
+SI_recur__W_Dropped	W_Dropped	5 states	Initial -> S_Crash -> S_RwMem -> S_RwFail
+SI_recur__W_Recur	W_Recur	6 states	Initial -> S_Crash -> S_RwMem -> S_RwFail -> S_RwMem
+SI_recurdroprun__W_Dropped	W_Dropped	5 states	Initial -> S_Crash -> S_RwMem -> S_RwFail
+SI_late__RegistrationLive	RegistrationLive (lasso)	13 states	Initial -> S_Base -> S_Start -> S_Timeout1 -> S_BgNever -> S_RwMem -> S_RwLate -> S_Reconcile -> S_PushMem2 -> S_AppendPrompt2 -> S_Reconcile -> S_ReadR -> S_StartRegR
+SI_plainnp__RegistrationLive	RegistrationLive (lasso)	26 states	Initial -> S_Base -> S_Base -> S_Start -> S_AdoptA2 -> S_Base -> S_Base -> S_Base -> S_Base -> S_Base -> S_Base -> S_Base -> S_Start -> S_Timeout1 -> S_BgNever -> S_PushMem2 -> S_AppendPrompt2 -> S_Reconcile -> S_RecoverFaultR -> S_RwMem -> S_RwFail -> S_StartRegR -> S_ReadR -> S_StartRegR -> S_ReadR -> S_StartRegR

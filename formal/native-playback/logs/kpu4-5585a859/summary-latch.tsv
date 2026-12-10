@@ -1,0 +1,25 @@
+FL_latch__F2Safe	0	No error has been found	566363/110212/16
+FL_latch__LatchClearsOnlyAtCompaction	0	No error has been found	566363/110212/16
+FL_latch__NoFlipExceptAfterCompaction	0	No error has been found	566363/110212/16
+FL_latch__NoRawReplayWhileLatched	0	No error has been found	566363/110212/16
+FL_latch__W_Continue	12	violated (new jar)	65/35/3
+FL_latch__W_f1	12	violated (new jar)	4535/2031/6
+FL_latch__W_f2	12	violated (new jar)	529/196/4
+FL_latch__W_f5	12	violated (new jar)	2581/1168/6
+FL_latch__W_f6	12	violated (new jar)	8426/3431/7
+FL_latch_big__LatchClearsOnlyAtCompaction	0	No error has been found	1990686/372388/19
+FL_latch_big__NoFlipExceptAfterCompaction	0	No error has been found	1990686/372388/19
+FL_latch_big__NoRawReplayWhileLatched	0	No error has been found	1990686/372388/19
+FL_latch_boundary__LatchClearsOnlyAtCompaction	0	No error has been found	598163/117864/16
+FL_latch_boundary__NoFlipExceptAfterCompaction	12	violated (new jar)	3815/1699/6
+FL_latch_boundary__NoRawReplayWhileLatched	0	No error has been found	598163/117864/16
+FL_latch_dsc__LatchClearsOnlyAtCompaction	0	No error has been found	928366/178662/15
+FL_latch_dsc__NoFlipExceptAfterCompaction	0	No error has been found	928366/178662/15
+FL_latch_dsc__NoRawReplayWhileLatched	0	No error has been found	928366/178662/15
+FL_mut_clearOnSwitch__LatchClearsOnlyAtCompaction	12	violated (new jar)	120/41/3
+FL_mut_noCut__NoFlipExceptAfterCompaction	12	violated (new jar)	1140/525/5
+FL_mut_noGate__LatchClearsOnlyAtCompaction	0	No error has been found	644195/126824/16
+FL_mut_noGate__NoFlipExceptAfterCompaction	12	violated (new jar)	195/77/3
+FL_mut_noGate__NoRawReplayWhileLatched	12	violated (new jar)	195/77/3
+FL_mut_noSet__NoFlipExceptAfterCompaction	12	violated (new jar)	3813/1696/6
+FL_mut_resumeLoses__LatchClearsOnlyAtCompaction	12	violated (new jar)	870/381/5

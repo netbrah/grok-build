@@ -1,0 +1,16 @@
+{
+ "id": "K5S6-SMOKE-OPUS-SEARCHON",
+ "source": "apex-harness-jigs 449ee17:smoke/redteam/cases/k5s6-smoke-opus-searchon.json",
+ "kind": "expected",
+ "steps": [
+  {
+   "op": "turn",
+   "b": "msgs",
+   "sst": "T",
+   "out": "ok",
+   "mode": "any",
+   "raw": "any",
+   "d2": "any"
+  }
+ ]
+}

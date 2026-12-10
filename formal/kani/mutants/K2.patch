@@ -1,0 +1,10 @@
+--- a/formal/kani/kernel/wake_count.rs
++++ b/formal/kani/kernel/wake_count.rs
+@@ -26,6 +26,6 @@
+ pub(super) fn recount_num_messages(updates: Option<&str>, before: usize) -> usize {
+     match updates {
+         Some(text) => count_nonempty_lines(text),
+-        None => before,
++        None => 0,
+     }
+ }

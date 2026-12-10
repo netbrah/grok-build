@@ -1,0 +1,89 @@
+sha	test	result
+3366b6ce	c2b_pending_then_admitted_applied_clears_pending_and_allows_compaction	ok
+3366b6ce	native_history_compaction_reopens_ordinary_history	ok
+3366b6ce	native_history_pending_input_and_compaction_respect_lifecycle	ok
+3366b6ce	c3_auto_compact_after_accepted_not_refused	ok
+3366b6ce	native_history_response_rewrite_invalidates_item_digest	ok
+3366b6ce	native_history_rewind_reopens_ordinary_history	ok
+3366b6ce	add30b_inactive_manual_compact_is_unaffected_by_unadmitted_pending	ok
+3366b6ce	native_history_affinity_pin_preserves_views_until_rewrite	ok
+3366b6ce	c1_accepted_5_5_retained_allows_compaction	ok
+3366b6ce	context_full_native_primary_compaction_fails_closed_without_stale_links	ok
+3366b6ce	native_history_ordinary_turn_matrix	ok
+3366b6ce	test-result	test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 7709 filtered out; finished in 2.94s cargo-exit=0 wall=1041s
+cc3546d9	c2b_pending_then_admitted_applied_clears_pending_and_allows_compaction	FAILED
+cc3546d9	native_history_compaction_reopens_ordinary_history	FAILED
+cc3546d9	c3_auto_compact_after_accepted_not_refused	FAILED
+cc3546d9	c1_accepted_5_5_retained_allows_compaction	FAILED
+cc3546d9	add30b_inactive_manual_compact_is_unaffected_by_unadmitted_pending	FAILED
+cc3546d9	native_history_pending_input_and_compaction_respect_lifecycle	FAILED
+cc3546d9	native_history_affinity_pin_preserves_views_until_rewrite	FAILED
+cc3546d9	formal_probe_stale_head_reopen_plain_rewrite	ok
+cc3546d9	native_history_response_rewrite_invalidates_item_digest	FAILED
+cc3546d9	native_history_rewind_reopens_ordinary_history	FAILED
+cc3546d9	context_full_native_primary_compaction_fails_closed_without_stale_links	FAILED
+cc3546d9	native_history_ordinary_turn_matrix	FAILED
+cc3546d9	probe-output	FORMAL-PROBE read_native_history on the stale head: Err(StaleHistory)
+cc3546d9	probe-output	FORMAL-PROBE plain rewrite (no known checkpoint) over the stale head: Ok(())
+cc3546d9	probe-output	FORMAL-PROBE authority unchanged: true
+cc3546d9	probe-output	FORMAL-PROBE chat is compacted: true
+cc3546d9	test-result	test result: FAILED. 1 passed; 11 failed; 0 ignored; 0 measured; 7708 filtered out; finished in 2.90s cargo-exit=101 wall=1110s
+80b17007	c2b_pending_then_admitted_applied_clears_pending_and_allows_compaction	ok
+80b17007	native_history_compaction_reopens_ordinary_history	FAILED
+80b17007	c3_auto_compact_after_accepted_not_refused	ok
+80b17007	add30b_inactive_manual_compact_is_unaffected_by_unadmitted_pending	ok
+80b17007	native_history_pending_input_and_compaction_respect_lifecycle	ok
+80b17007	formal_probe_stale_head_reopen_plain_rewrite	ok
+80b17007	c1_accepted_5_5_retained_allows_compaction	ok
+80b17007	native_history_affinity_pin_preserves_views_until_rewrite	FAILED
+80b17007	native_history_response_rewrite_invalidates_item_digest	FAILED
+80b17007	native_history_rewind_reopens_ordinary_history	FAILED
+80b17007	context_full_native_primary_compaction_fails_closed_without_stale_links	FAILED
+80b17007	native_history_ordinary_turn_matrix	FAILED
+80b17007	probe-output	FORMAL-PROBE read_native_history on the stale head: Err(StaleHistory)
+80b17007	probe-output	FORMAL-PROBE plain rewrite (no known checkpoint) over the stale head: Ok(())
+80b17007	probe-output	FORMAL-PROBE authority unchanged: true
+80b17007	probe-output	FORMAL-PROBE chat is compacted: true
+80b17007	test-result	test result: FAILED. 6 passed; 6 failed; 0 ignored; 0 measured; 7726 filtered out; finished in 1.98s cargo-exit=101 wall=309s
+7e618aa7	c2b_pending_then_admitted_applied_clears_pending_and_allows_compaction	ok
+7e618aa7	c3_auto_compact_after_accepted_not_refused	ok
+7e618aa7	add30b_inactive_manual_compact_is_unaffected_by_unadmitted_pending	ok
+7e618aa7	native_history_compaction_reopens_ordinary_history	FAILED
+7e618aa7	n15w_bootstrap_timeout_plain_replace_refuses_a_legacy_head	FAILED
+7e618aa7	formal_probe_stale_head_reopen_plain_rewrite	ok
+7e618aa7	native_history_affinity_pin_preserves_views_until_rewrite	FAILED
+7e618aa7	c1_accepted_5_5_retained_allows_compaction	ok
+7e618aa7	native_history_pending_input_and_compaction_respect_lifecycle	ok
+7e618aa7	native_history_response_rewrite_invalidates_item_digest	FAILED
+7e618aa7	native_history_rewind_reopens_ordinary_history	FAILED
+7e618aa7	context_full_native_primary_compaction_fails_closed_without_stale_links	FAILED
+7e618aa7	native_history_ordinary_turn_matrix	FAILED
+7e618aa7	probe-output	FORMAL-PROBE read_native_history on the stale head: Err(StaleHistory)
+7e618aa7	probe-output	FORMAL-PROBE plain rewrite (no known checkpoint) over the stale head: Ok(())
+7e618aa7	probe-output	FORMAL-PROBE authority unchanged: true
+7e618aa7	probe-output	FORMAL-PROBE chat is compacted: true
+7e618aa7	test-result	test result: FAILED. 6 passed; 7 failed; 0 ignored; 0 measured; 7726 filtered out; finished in 2.12s cargo-exit=101 wall=346s
+494289bf	c2b_pending_then_admitted_applied_clears_pending_and_allows_compaction	ok
+494289bf	n15x_resumed_file_with_a_dropped_discovery_line_takes_every_rewrite	FAILED
+494289bf	n15x_resumed_legacy_inline_reasoning_file_takes_every_rewrite	FAILED
+494289bf	n15x_resumed_old_serializer_file_takes_every_rewrite	FAILED
+494289bf	c3_auto_compact_after_accepted_not_refused	ok
+494289bf	add30b_inactive_manual_compact_is_unaffected_by_unadmitted_pending	ok
+494289bf	n15w_bootstrap_timeout_plain_replace_refuses_a_legacy_head	ok
+494289bf	formal_probe_stale_head_reopen_plain_rewrite	ok
+494289bf	formal_probe_stale_head_reopen_plain_rewrite_known	ok
+494289bf	c1_accepted_5_5_retained_allows_compaction	ok
+494289bf	native_history_pending_input_and_compaction_respect_lifecycle	ok
+494289bf	native_history_affinity_pin_preserves_views_until_rewrite	FAILED
+494289bf	native_history_compaction_reopens_ordinary_history	FAILED
+494289bf	native_history_rewind_reopens_ordinary_history	FAILED
+494289bf	native_history_response_rewrite_invalidates_item_digest	FAILED
+494289bf	context_full_native_primary_compaction_fails_closed_without_stale_links	FAILED
+494289bf	native_history_ordinary_turn_matrix	FAILED
+494289bf	probe-output	FORMAL-PROBE read_native_history on the stale head: Err(StaleHistory)
+494289bf	probe-output	FORMAL-PROBE plain rewrite (no known checkpoint) over the stale head: Err(StaleHistory)
+494289bf	probe-output	FORMAL-PROBE authority unchanged: true
+494289bf	probe-output	FORMAL-PROBE chat is compacted: false
+494289bf	probe-output	FORMAL-PROBE plain rewrite (known checkpoint) over the stale head: Ok(())
+494289bf	probe-output	FORMAL-PROBE chat is compacted: true
+494289bf	test-result	test result: FAILED. 8 passed; 9 failed; 0 ignored; 0 measured; 7726 filtered out; finished in 2.09s cargo-exit=101 wall=290s

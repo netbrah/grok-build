@@ -1,0 +1,90 @@
+name	module	exit	result	generated	distinct	depth	finished
+LR_base__NoLostAck	LeaseRevoke	0	No error has been found	57643	27614	27	1
+LR_base__NoSilentDivergence	LeaseRevoke	12	Invariant NoSilentDivergence is violated	1587	916	9	1
+LR_base__NoUseAfterRevoke	LeaseRevoke	0	No error has been found	57643	27614	27	1
+LR_base__RevokeImpliesTimeout	LeaseRevoke	0	No error has been found	57643	27614	27	1
+LR_base__SAFE	LeaseRevoke	12	Invariant NoSilentDivergence is violated	1803	1000	9	1
+LR_base__SafeRefuse	LeaseRevoke	0	No error has been found	57643	27614	27	1
+LR_base__ShellAgrees	LeaseRevoke	0	No error has been found	57643	27614	27	1
+LR_base__SingleOwner	LeaseRevoke	0	No error has been found	57643	27614	27	1
+LR_base__W_CommitAfterRevoke	LeaseRevoke	12	Invariant W_CommitAfterRevoke is violated	1575	906	9	1
+LR_base__W_CommitAfterShellTimeout	LeaseRevoke	12	Invariant W_CommitAfterShellTimeout is violated	2406	1340	10	1
+LR_base__W_RevokeBeforeReturnCommit	LeaseRevoke	0	No error has been found	57643	27614	27	1
+LR_base__W_SlowRevokeCommit	LeaseRevoke	12	Invariant W_SlowRevokeCommit is violated	2758	1486	10	1
+LR_base__WriteResolves	LeaseRevoke	0	No error has been found	57643	27614	27	1
+LR_fix__NoLostAck	LeaseRevoke	0	No error has been found	61637	29986	27	1
+LR_fix__NoSilentDivergence	LeaseRevoke	0	No error has been found	61637	29986	27	1
+LR_fix__NoUseAfterRevoke	LeaseRevoke	0	No error has been found	61637	29986	27	1
+LR_fix__RevokeImpliesTimeout	LeaseRevoke	0	No error has been found	61637	29986	27	1
+LR_fix__SAFE	LeaseRevoke	0	No error has been found	61637	29986	27	1
+LR_fix__SafeRefuse	LeaseRevoke	0	No error has been found	61637	29986	27	1
+LR_fix__ShellAgrees	LeaseRevoke	0	No error has been found	61637	29986	27	1
+LR_fix__SingleOwner	LeaseRevoke	0	No error has been found	61637	29986	27	1
+LR_fix__W_CommitAfterRevoke	LeaseRevoke	12	Invariant W_CommitAfterRevoke is violated	1677	947	9	1
+LR_fix__W_CommitAfterShellTimeout	LeaseRevoke	12	Invariant W_CommitAfterShellTimeout is violated	1850	1062	9	1
+LR_fix__W_RevokeBeforeReturnCommit	LeaseRevoke	12	Invariant W_RevokeBeforeReturnCommit is violated	4703	2597	12	1
+LR_fix__W_SlowRevokeCommit	LeaseRevoke	12	Invariant W_SlowRevokeCommit is violated	2885	1648	10	1
+LR_fix__WriteResolves	LeaseRevoke	0	No error has been found	61637	29986	27	1
+LR_fix_mAckEarly__NoLostAck	LeaseRevoke	12	Invariant NoLostAck is violated	137	87	6	1
+LR_fix_mAckEarly__NoSilentDivergence	LeaseRevoke	12	Invariant NoSilentDivergence is violated	276	174	7	1
+LR_fix_mAckEarly__NoUseAfterRevoke	LeaseRevoke	0	No error has been found	137893	64172	27	1
+LR_fix_mAckEarly__RevokeImpliesTimeout	LeaseRevoke	0	No error has been found	137893	64172	27	1
+LR_fix_mAckEarly__SAFE	LeaseRevoke	12	Invariant NoLostAck is violated	138	95	6	1
+LR_fix_mAckEarly__SafeRefuse	LeaseRevoke	0	No error has been found	137893	64172	27	1
+LR_fix_mAckEarly__ShellAgrees	LeaseRevoke	0	No error has been found	137893	64172	27	1
+LR_fix_mAckEarly__SingleOwner	LeaseRevoke	0	No error has been found	137893	64172	27	1
+LR_fix_mCapTrue__NoLostAck	LeaseRevoke	0	No error has been found	73259	36180	27	1
+LR_fix_mCapTrue__NoSilentDivergence	LeaseRevoke	0	No error has been found	73259	36180	27	1
+LR_fix_mCapTrue__NoUseAfterRevoke	LeaseRevoke	12	Invariant NoUseAfterRevoke is violated	1427	817	9	1
+LR_fix_mCapTrue__RevokeImpliesTimeout	LeaseRevoke	0	No error has been found	73259	36180	27	1
+LR_fix_mCapTrue__SAFE	LeaseRevoke	12	Invariant NoUseAfterRevoke is violated	1478	835	9	1
+LR_fix_mCapTrue__SafeRefuse	LeaseRevoke	0	No error has been found	73259	36180	27	1
+LR_fix_mCapTrue__ShellAgrees	LeaseRevoke	0	No error has been found	73259	36180	27	1
+LR_fix_mCapTrue__SingleOwner	LeaseRevoke	0	No error has been found	73259	36180	27	1
+LR_fix_mNoReserveGate__NoLostAck	LeaseRevoke	0	No error has been found	80188	36720	27	1
+LR_fix_mNoReserveGate__NoSilentDivergence	LeaseRevoke	0	No error has been found	80188	36720	27	1
+LR_fix_mNoReserveGate__NoUseAfterRevoke	LeaseRevoke	0	No error has been found	80188	36720	27	1
+LR_fix_mNoReserveGate__RevokeImpliesTimeout	LeaseRevoke	0	No error has been found	80188	36720	27	1
+LR_fix_mNoReserveGate__SAFE	LeaseRevoke	0	No error has been found	80188	36720	27	1
+LR_fix_mNoReserveGate__SafeRefuse	LeaseRevoke	0	No error has been found	80188	36720	27	1
+LR_fix_mNoReserveGate__ShellAgrees	LeaseRevoke	0	No error has been found	80188	36720	27	1
+LR_fix_mNoReserveGate__SingleOwner	LeaseRevoke	0	No error has been found	80188	36720	27	1
+LR_fix_mOrdOnly__NoLostAck	LeaseRevoke	12	Invariant NoLostAck is violated	17533	9288	14	1
+LR_fix_mOrdOnly__NoSilentDivergence	LeaseRevoke	0	No error has been found	69816	34824	27	1
+LR_fix_mOrdOnly__NoUseAfterRevoke	LeaseRevoke	12	Invariant NoUseAfterRevoke is violated	7908	4325	12	1
+LR_fix_mOrdOnly__RevokeImpliesTimeout	LeaseRevoke	0	No error has been found	69816	34824	27	1
+LR_fix_mOrdOnly__SAFE	LeaseRevoke	12	Invariant NoUseAfterRevoke is violated	7833	4223	12	1
+LR_fix_mOrdOnly__SafeRefuse	LeaseRevoke	0	No error has been found	69816	34824	27	1
+LR_fix_mOrdOnly__ShellAgrees	LeaseRevoke	12	Invariant ShellAgrees is violated	10787	5816	13	1
+LR_fix_mOrdOnly__SingleOwner	LeaseRevoke	12	Invariant SingleOwner is violated	11278	6043	13	1
+LR_fix_mResIgnoreAuth__NoLostAck	LeaseRevoke	0	No error has been found	73259	36180	27	1
+LR_fix_mResIgnoreAuth__NoSilentDivergence	LeaseRevoke	0	No error has been found	73259	36180	27	1
+LR_fix_mResIgnoreAuth__NoUseAfterRevoke	LeaseRevoke	12	Invariant NoUseAfterRevoke is violated	1101	621	8	1
+LR_fix_mResIgnoreAuth__RevokeImpliesTimeout	LeaseRevoke	0	No error has been found	73259	36180	27	1
+LR_fix_mResIgnoreAuth__SAFE	LeaseRevoke	12	Invariant NoUseAfterRevoke is violated	1299	729	9	1
+LR_fix_mResIgnoreAuth__SafeRefuse	LeaseRevoke	0	No error has been found	73259	36180	27	1
+LR_fix_mResIgnoreAuth__ShellAgrees	LeaseRevoke	0	No error has been found	73259	36180	27	1
+LR_fix_mResIgnoreAuth__SingleOwner	LeaseRevoke	0	No error has been found	73259	36180	27	1
+LR_fix_mResIgnoreSticky__NoLostAck	LeaseRevoke	0	No error has been found	62136	30220	27	1
+LR_fix_mResIgnoreSticky__NoSilentDivergence	LeaseRevoke	0	No error has been found	62136	30220	27	1
+LR_fix_mResIgnoreSticky__NoUseAfterRevoke	LeaseRevoke	0	No error has been found	62136	30220	27	1
+LR_fix_mResIgnoreSticky__RevokeImpliesTimeout	LeaseRevoke	0	No error has been found	62136	30220	27	1
+LR_fix_mResIgnoreSticky__SAFE	LeaseRevoke	12	Invariant SafeRefuse is violated	23220	11983	16	1
+LR_fix_mResIgnoreSticky__SafeRefuse	LeaseRevoke	12	Invariant SafeRefuse is violated	25072	12939	16	1
+LR_fix_mResIgnoreSticky__ShellAgrees	LeaseRevoke	0	No error has been found	62136	30220	27	1
+LR_fix_mResIgnoreSticky__SingleOwner	LeaseRevoke	0	No error has been found	62136	30220	27	1
+LR_fix_nl3__SAFE	LeaseRevoke	0	No error has been found	1010308	505378	39	1
+LR_safe__NoLostAck	LeaseRevoke	0	No error has been found	61637	29986	27	1
+LR_safe__NoSilentDivergence	LeaseRevoke	0	No error has been found	61637	29986	27	1
+LR_safe__NoUseAfterRevoke	LeaseRevoke	0	No error has been found	61637	29986	27	1
+LR_safe__RevokeImpliesTimeout	LeaseRevoke	0	No error has been found	61637	29986	27	1
+LR_safe__SAFE	LeaseRevoke	0	No error has been found	61637	29986	27	1
+LR_safe__SafeRefuse	LeaseRevoke	0	No error has been found	61637	29986	27	1
+LR_safe__ShellAgrees	LeaseRevoke	0	No error has been found	61637	29986	27	1
+LR_safe__SingleOwner	LeaseRevoke	0	No error has been found	61637	29986	27	1
+LR_safe__W_CommitAfterRevoke	LeaseRevoke	12	Invariant W_CommitAfterRevoke is violated	1896	1008	10	1
+LR_safe__W_CommitAfterShellTimeout	LeaseRevoke	12	Invariant W_CommitAfterShellTimeout is violated	1332	751	9	1
+LR_safe__W_RevokeBeforeReturnCommit	LeaseRevoke	12	Invariant W_RevokeBeforeReturnCommit is violated	2385	1321	10	1
+LR_safe__W_SlowRevokeCommit	LeaseRevoke	12	Invariant W_SlowRevokeCommit is violated	2145	1193	10	1
+LR_safe__WriteResolves	LeaseRevoke	0	No error has been found	61637	29986	27	1
+LR_safe_nl3__SAFE	LeaseRevoke	0	No error has been found	1010308	505378	39	1

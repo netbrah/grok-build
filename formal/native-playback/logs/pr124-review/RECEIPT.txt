@@ -1,0 +1,15 @@
+FOR-8 pr124 review receipt (formal). PR netbrah/harness-lab#124 head 93c1940a (base 3becd5a), OPEN at review time.
+TLC 2026.11.19 rev bc1b506, java 25.0.1, -workers 1, CHECK_DEADLOCK FALSE in every cfg. Host: M4 Max (arm64). Every row finished=1.
+key-scan on the PR added lines: scripts/key-scan.sh --diff 3becd5a at 93c1940a -> covered 17782 lines, 3 commits, 0 hits, 0 errors.
+
+pack as is: knowledge/formal/k5s6-7b-pack/run-pack.sh (JOBS=14 requested, script caps at 4), then mutants/run-mutants.sh BASELINE=1.
+result: 145/145 rows verdict_ok and counts_ok (79 hold, 66 violated; violated counts now enforced, CHECK_V_COUNTS=1). 24/24 mutants KILLED, baseline hold.
+per family rows: 3f 11, 4f 12, 5f 44, 7b 42, cal 1, latch 35 = 145.
+vs the PR's own receipts/summary.tsv and receipts/mutants-summary.tsv: 0 differences.
+vs our receipts (logs/pr117-review): 142 of 145 rows same verdict and gen/distinct/depth; 3 new rows are FormLatchSideCall (FL_sc__* 1658965/307180/17 hold; W and mutant 162/69/3 violated).
+
+spec identity vs grok-build formal/k5s6-verify 456267331 (sha256):
+  SPEC_SRC modules StaleHistoryRetry, SiteAgreement, R23Turn, NativePlayback, FormLatch, SiteAgreementU3, SiteAgreementVac, FormLatchNoGate, FormLatchRelease: all 9 equal spec-sha256.txt.
+  pack spec/SideArm7bFC.tla == formal/native-playback/pr117/SideArm7bFC.tla (dda2110f...). SideArm7b.tla unchanged from PR 117.
+  pack-local SideArm7b, SideArm7bFC, FormLatchSideCall are not listed in spec-sha256.txt (not pinned by run-pack.sh).
+  cfgs: SAU_kpu3 (8), SAV (7), FC (6), FL_rel (8), FL_mut_noGate (3) byte-identical to ours. Mutant patches: bodies identical except x-admPair comment text; x-noDemote (survivor) not in pack.
