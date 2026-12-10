@@ -1,0 +1,31 @@
+name	module	exit	result	generated	distinct	depth	finished
+BU_prod__NoOverBudgetSample	BudgetSample	12	Invariant NoOverBudgetSample is violated	249	195	7	1
+BU_prod__NoNeedlessRefuse	BudgetSample	0	No error has been found	1184	934	22	1
+BU_prod__SamplesEventually	BudgetSample	0	No error has been found	1184	934	22	1
+BU_prod__W_Refused	BudgetSample	12	Invariant W_Refused is violated	153	112	6	1
+BU_prod_t3__NoOverBudgetSample	BudgetSample	12	Invariant NoOverBudgetSample is violated	244	189	7	1
+BU_prod_noslow__NoOverBudgetSample	BudgetSample	12	Invariant NoOverBudgetSample is violated	248	193	7	1
+BU_i__NoOverBudgetSample	BudgetSample	12	Invariant NoOverBudgetSample is violated	340	271	8	1
+BU_i__NoNeedlessRefuse	BudgetSample	0	No error has been found	1765	1420	24	1
+BU_i__SamplesEventually	BudgetSample	0	No error has been found	1765	1420	24	1
+BU_i__W_Refused	BudgetSample	12	Invariant W_Refused is violated	215	159	6	1
+BU_i_t3__NoOverBudgetSample	BudgetSample	12	Invariant NoOverBudgetSample is violated	355	284	9	1
+BU_i_noslow__NoOverBudgetSample	BudgetSample	12	Invariant NoOverBudgetSample is violated	333	260	9	1
+BU_ii__NoOverBudgetSample	BudgetSample	12	Invariant NoOverBudgetSample is violated	573	431	11	1
+BU_ii__NoNeedlessRefuse	BudgetSample	12	Invariant NoNeedlessRefuse is violated	760	571	13	1
+BU_ii__SamplesEventually	BudgetSample	0	No error has been found	1232	967	23	1
+BU_ii__W_Refused	BudgetSample	12	Invariant W_Refused is violated	149	109	6	1
+BU_ii_t3__NoOverBudgetSample	BudgetSample	12	Invariant NoOverBudgetSample is violated	562	425	11	1
+BU_ii_noslow__NoOverBudgetSample	BudgetSample	12	Invariant NoOverBudgetSample is violated	727	548	14	1
+BU_ii_sample__NoOverBudgetSample	BudgetSample	12	Invariant NoOverBudgetSample is violated	421	315	9	1
+BU_ii_sample__NoNeedlessRefuse	BudgetSample	0	No error has been found	1417	1116	23	1
+BU_ii_sample__SamplesEventually	BudgetSample	0	No error has been found	1417	1116	23	1
+BU_ii_sample__W_Refused	BudgetSample	12	Invariant W_Refused is violated	150	110	6	1
+BU_ii_sample_t3__NoOverBudgetSample	BudgetSample	12	Invariant NoOverBudgetSample is violated	421	316	9	1
+BU_ii_sample_noslow__NoOverBudgetSample	BudgetSample	12	Invariant NoOverBudgetSample is violated	441	331	10	1
+BU_iii__NoOverBudgetSample	BudgetSample	0	No error has been found	1944	1546	28	1
+BU_iii__NoNeedlessRefuse	BudgetSample	0	No error has been found	1944	1546	28	1
+BU_iii__SamplesEventually	BudgetSample	0	No error has been found	1944	1546	28	1
+BU_iii__W_Refused	BudgetSample	12	Invariant W_Refused is violated	279	210	8	1
+BU_iii_t3__NoOverBudgetSample	BudgetSample	0	No error has been found	4274	3308	40	1
+BU_iii_noslow__NoOverBudgetSample	BudgetSample	0	No error has been found	1300	972	27	1

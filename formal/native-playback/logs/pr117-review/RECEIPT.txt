@@ -1,0 +1,17 @@
+FOR-8 pr117 review receipt (formal). TLC 2026.11.19 rev bc1b506, java 25.0.1, -workers 1, CHECK_DEADLOCK FALSE in every cfg, -metadir per run.
+Host: M4 Max (arm64) for every row below; no box fallback needed. Every log contains "Finished in" (checked per row: finished=1).
+PR under review: netbrah/harness-lab#117 head 3477b6fe (base c89a1dda), MERGED 2026-12-09 19:10:17Z = 2:10 PM EST, during this review (merge commit 40d76ca).
+key-scan on the PR added lines: scripts/key-scan.sh -C <wt@3477b6fe> --diff c89a1dda --summary -> covered 5582 lines, 3 commits; 0 hits; 0 errors.
+
+A. pack as is (summary-pack.tsv 86 rows, mutants-pack.tsv 16 rows)
+   cmd: knowledge/formal/k5s6-7b-pack/run-pack.sh (JOBS requested 14, script caps at 4; HEAP<=1200m), then run-mutants.sh with BASELINE=1
+   result: 86/86 verdict_ok, 49 hold rows counts_ok yes, 37 violated rows counts n/a (script does not pin V counts); 16/16 KILLED, baseline hold.
+   per family (rows hold/viol): 3f 11 (4/7), 4f 12 (6/6), 5f 26 (17/9), 7b 36 (21/15), cal 1 (1/0).
+B. review extras (summary-review.tsv 72 rows), runner: formal/native-playback/run-kpu.sh BATCH OUT with JOBS=14
+   latch (25 rows)  batch-pr117-latch.txt  FormLatch + FormLatchNoGate
+   sa (25 rows)     batch-pr117-sa.txt     SiteAgreement, SiteAgreementU3, SiteAgreementVac
+   release (8 rows) batch-pr117-rel.txt    FormLatchRelease (run twice: first run F6Test V 40490/11848/8 was an f6 bookkeeping gap in my variant, fixed, rerun P; only the rerun is recorded)
+   fc-extra (14)    pr117/run-pr117-review.sh: SideArm7bFC rows (6) and 8 extra mutants (fc-*, sau-nostep3, x-*)
+C. counts of violated mutant rows differ from older receipts (FL_mut_clearOnSwitch 120/41/3 vs 150/61/3, noCut 1140/525/5 vs 2102/973/6, noSet 3813/1696/6 vs 6915/2895/7): FormLatch.tla changed since those runs; same invariant violated.
+D. raw logs are not committed (they hold local paths). TRACES.txt: shortest counterexamples via tracefmt.py.
+E. anchors: anchors.py on the 4 pack maps (3f@e8f7c6ad 36 cites, 4f@1fd3c10d 8, 5f@6927f506 30, 7b@4523efd0 48): 0 bad. LATCH-MAP-8b871f3c.md cites checked in range.

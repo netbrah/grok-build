@@ -1,0 +1,79 @@
+name	module	exit	result	generated	distinct	depth	finished
+XC_today_u2a__OLD	Reconcile	0	No error has been found	35044	24228	28	1
+XC_today_u2a_skew__MB_R22	Reconcile	12	Invariant MB_R22 is violated	97	68	4	1
+XC_today_u2a__NoLostMemoryItem	Reconcile	12	Invariant NoLostMemoryItem is violated	1843	1340	9	1
+XC_today_u2a__MemChatAgree	Reconcile	12	Invariant MemChatAgree is violated	1758	1271	9	1
+XC_today_u2a_c2__OLD	Reconcile	12	Invariant NoLostMemoryItem is violated	2431	1842	9	1
+XC_today_u2a_c2__PostCrashAgree	Reconcile	0	No error has been found	63706	44570	30	1
+XC_today_u2a__W_Wedge	Reconcile	12	Invariant W_Wedge is violated	1298	838	9	1
+XC_today_u2a__PendClears	Reconcile	13	Temporal property PendClears was violated	15034	8686	27	1
+XC_today_u2a__W_CrashLanded	Reconcile	12	Invariant W_CrashLanded is violated	473	314	6	1
+XC_today_u2a__W_CrashLandedPrompt	Reconcile	12	Invariant W_CrashLandedPrompt is violated	1401	998	8	1
+XC_today_u2a__W_CrashRun	Reconcile	12	Invariant W_CrashRun is violated	260	171	5	1
+XC_today_u2a__W_PromptLost	Reconcile	12	Invariant W_PromptLost is violated	811	560	7	1
+XC_today_u2a__W_WedgeCrash	Reconcile	12	Invariant W_WedgeCrash is violated	3736	2676	11	1
+XC_add38_u2a__OLD	Reconcile	0	No error has been found	35180	24676	28	1
+XC_add38_u2a_skew__MB_R22	Reconcile	12	Invariant MB_R22 is violated	127	87	4	1
+XC_add38_u2a__NoLostMemoryItem	Reconcile	0	No error has been found	35180	24676	28	1
+XC_add38_u2a__MemChatAgree	Reconcile	0	No error has been found	35180	24676	28	1
+XC_add38_u2a_c2__OLD	Reconcile	0	No error has been found	64154	45330	30	1
+XC_add38_u2a_c2__PostCrashAgree	Reconcile	0	No error has been found	64154	45330	30	1
+XC_add38_u2a__W_Wedge	Reconcile	12	Invariant W_Wedge is violated	1303	844	10	1
+XC_add38_u2a__PendClears	Reconcile	13	Temporal property PendClears was violated	15034	8822	27	1
+XC_add38_u2a__W_CrashLanded	Reconcile	12	Invariant W_CrashLanded is violated	455	309	6	1
+XC_add38_u2a__W_CrashLandedPrompt	Reconcile	12	Invariant W_CrashLandedPrompt is violated	1377	976	8	1
+XC_add38_u2a__W_CrashRun	Reconcile	12	Invariant W_CrashRun is violated	250	164	5	1
+XC_add38_u2a__W_PromptLost	Reconcile	12	Invariant W_PromptLost is violated	900	628	7	1
+XC_add38_u2a__W_WedgeCrash	Reconcile	12	Invariant W_WedgeCrash is violated	4081	2933	11	1
+XC_rebase_u2a__OLD	Reconcile	0	No error has been found	34052	23300	28	1
+XC_rebase_u2a_skew__MB_R22	Reconcile	12	Invariant MB_R22 is violated	150	98	4	1
+XC_rebase_u2a__NoLostMemoryItem	Reconcile	0	No error has been found	34052	23300	28	1
+XC_rebase_u2a__MemChatAgree	Reconcile	0	No error has been found	34052	23300	28	1
+XC_rebase_u2a_c2__OLD	Reconcile	0	No error has been found	62402	43330	30	1
+XC_rebase_u2a_c2__PostCrashAgree	Reconcile	0	No error has been found	62402	43330	30	1
+XC_rebase_u2a__W_Wedge	Reconcile	0	No error has been found	14658	8070	26	1
+XC_rebase_u2a__PendClears	Reconcile	0	No error has been found	14658	8070	26	1
+XC_rebase_u2a__W_CrashLanded	Reconcile	12	Invariant W_CrashLanded is violated	538	359	6	1
+XC_rebase_u2a__W_CrashLandedPrompt	Reconcile	12	Invariant W_CrashLandedPrompt is violated	1443	1028	8	1
+XC_rebase_u2a__W_CrashRun	Reconcile	12	Invariant W_CrashRun is violated	263	165	5	1
+XC_rebase_u2a__W_PromptLost	Reconcile	12	Invariant W_PromptLost is violated	880	614	7	1
+XC_rebase_u2a__W_WedgeCrash	Reconcile	0	No error has been found	34052	23300	28	1
+XC_today_u3a__OLD	Reconcile	0	No error has been found	35044	24228	28	1
+XC_today_u3a_skew__MB_R22	Reconcile	0	No error has been found	25698	18130	28	1
+XC_today_u3a__NoLostMemoryItem	Reconcile	12	Invariant NoLostMemoryItem is violated	1803	1304	9	1
+XC_today_u3a__MemChatAgree	Reconcile	12	Invariant MemChatAgree is violated	1877	1358	9	1
+XC_today_u3a_c2__OLD	Reconcile	12	Invariant NoLostMemoryItem is violated	2765	2098	9	1
+XC_today_u3a_c2__PostCrashAgree	Reconcile	0	No error has been found	63706	44570	30	1
+XC_today_u3a__W_Wedge	Reconcile	12	Invariant W_Wedge is violated	1292	834	9	1
+XC_today_u3a__PendClears	Reconcile	13	Temporal property PendClears was violated	15034	8686	27	1
+XC_today_u3a__W_CrashLanded	Reconcile	12	Invariant W_CrashLanded is violated	484	322	6	1
+XC_today_u3a__W_CrashLandedPrompt	Reconcile	12	Invariant W_CrashLandedPrompt is violated	1335	947	8	1
+XC_today_u3a__W_CrashRun	Reconcile	12	Invariant W_CrashRun is violated	238	148	5	1
+XC_today_u3a__W_PromptLost	Reconcile	12	Invariant W_PromptLost is violated	836	585	7	1
+XC_today_u3a__W_WedgeCrash	Reconcile	12	Invariant W_WedgeCrash is violated	3935	2828	11	1
+XC_add38_u3a__OLD	Reconcile	0	No error has been found	35180	24676	28	1
+XC_add38_u3a_skew__MB_R22	Reconcile	0	No error has been found	25766	18354	28	1
+XC_add38_u3a__NoLostMemoryItem	Reconcile	0	No error has been found	35180	24676	28	1
+XC_add38_u3a__MemChatAgree	Reconcile	0	No error has been found	35180	24676	28	1
+XC_add38_u3a_c2__OLD	Reconcile	0	No error has been found	64154	45330	30	1
+XC_add38_u3a_c2__PostCrashAgree	Reconcile	0	No error has been found	64154	45330	30	1
+XC_add38_u3a__W_Wedge	Reconcile	12	Invariant W_Wedge is violated	1298	840	9	1
+XC_add38_u3a__PendClears	Reconcile	13	Temporal property PendClears was violated	15034	8822	27	1
+XC_add38_u3a__W_CrashLanded	Reconcile	12	Invariant W_CrashLanded is violated	464	315	6	1
+XC_add38_u3a__W_CrashLandedPrompt	Reconcile	12	Invariant W_CrashLandedPrompt is violated	1409	1003	8	1
+XC_add38_u3a__W_CrashRun	Reconcile	12	Invariant W_CrashRun is violated	228	146	5	1
+XC_add38_u3a__W_PromptLost	Reconcile	12	Invariant W_PromptLost is violated	810	559	7	1
+XC_add38_u3a__W_WedgeCrash	Reconcile	12	Invariant W_WedgeCrash is violated	3829	2742	11	1
+XC_rebase_u3a__OLD	Reconcile	0	No error has been found	34052	23300	28	1
+XC_rebase_u3a_skew__MB_R22	Reconcile	0	No error has been found	25202	17666	28	1
+XC_rebase_u3a__NoLostMemoryItem	Reconcile	0	No error has been found	34052	23300	28	1
+XC_rebase_u3a__MemChatAgree	Reconcile	0	No error has been found	34052	23300	28	1
+XC_rebase_u3a_c2__OLD	Reconcile	0	No error has been found	62402	43330	30	1
+XC_rebase_u3a_c2__PostCrashAgree	Reconcile	0	No error has been found	62402	43330	30	1
+XC_rebase_u3a__W_Wedge	Reconcile	0	No error has been found	14658	8070	26	1
+XC_rebase_u3a__PendClears	Reconcile	0	No error has been found	14658	8070	26	1
+XC_rebase_u3a__W_CrashLanded	Reconcile	12	Invariant W_CrashLanded is violated	475	317	6	1
+XC_rebase_u3a__W_CrashLandedPrompt	Reconcile	12	Invariant W_CrashLandedPrompt is violated	1469	1049	8	1
+XC_rebase_u3a__W_CrashRun	Reconcile	12	Invariant W_CrashRun is violated	234	144	5	1
+XC_rebase_u3a__W_PromptLost	Reconcile	12	Invariant W_PromptLost is violated	882	615	7	1
+XC_rebase_u3a__W_WedgeCrash	Reconcile	0	No error has been found	34052	23300	28	1

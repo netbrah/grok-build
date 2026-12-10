@@ -1,0 +1,13 @@
+host: Darwin arm64 Apple M4 Max (runner: the Mac, JOBS=14, -workers 1 per TLC)
+java: openjdk version "25.0.1" 2025-10-21
+tla2tools sha256: fdffef247f563ef6edbfd44958d2a82db79e7564e07cb673262d896353fa6713
+tlc: TLC2 Version 2026.11.19.180144 (rev: bc1b506)
+prod shas: kp-u1 e8f7c6ad (u1a), kp-u2 1fd3c10d (u2a), kp-u3 6927f506 (u3a)
+cmd: JAVA=<homebrew openjdk> TLA2TOOLS=<path to tla2tools.jar> JOBS=14 ./run-kpu.sh batch-kpu-u{1,2,3}.txt <outdir>
+     per row: cd spec && java -Xmx2g -XX:+UseParallelGC -XX:ParallelGCThreads=1 -cp tla2tools.jar tlc2.TLC -workers 1 -noGenerateSpecTE -metadir <tmp> -config <cfg|cfg-pending>/<row>.cfg <Module>.tla
+     run-kpu.sh = run-mac-5b.sh with the cfg lookup falling back from cfg/ to cfg-pending/
+rows: u1 18, u2 18, u3 41 = 77
+logs with 'Finished in': 77 of 77
+deadlock reports: 0
+raw TLC logs are kept off-repo (gitignored); summary.tsv has every result with generated/distinct/depth; TRACES.txt has every counterexample (state 1 elided, later states show changed vars only)
+run: 2026-12-09 13:08 EST (7 s wall for all three batches)

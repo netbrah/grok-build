@@ -1,0 +1,59 @@
+WedgeFix traces (PR #48 631c0580 fix-2 residual). Compact form: state, action, changed variables.
+
+Error: Temporal property RegistrationLiveW was violated.
+== WF_C__RegistrationLiveW.log
+1 Initial  {}
+2 Start line 74, col 3 to line 77, col 101 {'ph': '"rep"', 'rwn': '1'}
+3 Replace line 91, col 3 to line 94, col 102 {'ch': '"c"', 'ph': '"inst"'}
+4 Inst line 113, col 3 to line 114, col 96 {'mem': '"c"', 'ph': '"none"'}
+5 Crash line 146, col 10 to line 146, col 73 {'unav': 'TRUE', 'crash': '1'}
+6 Stuttering  {}
+
+Error: Temporal property RegistrationLiveW was violated.
+== WF_A_post_reopen__RegistrationLiveW.log
+1 Initial  {}
+2 Start line 74, col 3 to line 77, col 101 {'ph': '"rep"', 'rwn': '1'}
+3 Replace line 91, col 3 to line 94, col 102 {'ch': '"c"', 'ph': '"ret2"'}
+4 Crash line 146, col 10 to line 146, col 73 {'mem': '"c"', 'unav': 'TRUE', 'ph': '"none"', 'crash': '1'}
+5 ReopenWhenUnav line 147, col 19 to line 147, col 93 {'ro': '1'}
+6 ReopenWhenUnav line 147, col 19 to line 147, col 93 {'ro': '2'}
+7 Stuttering  {}
+
+Error: Temporal property RegistrationLiveW was violated.
+== WF_A_pre_partial_reopen__RegistrationLiveW.log
+1 Initial  {}
+2 Start line 74, col 3 to line 77, col 101 {'ph': '"ret"', 'rwn': '1'}
+3 RetirePre line 86, col 14 to line 86, col 40 {'ck': '"none"', 'ak': '"none"', 'brk': 'TRUE', 'mak': '<<"none", 0>>', 'ph': '"rep"', 'stale': 'TRUE'}
+4 Replace line 91, col 3 to line 94, col 102 {'ch': '"c"', 'ph': '"inst"'}
+5 Crash line 146, col 10 to line 146, col 73 {'mem': '"c"', 'mak': '<<"none", 1>>', 'unav': 'TRUE', 'ph': '"none"', 'crash': '1'}
+6 ReopenWhenUnav line 147, col 19 to line 147, col 93 {'ro': '1'}
+7 ReopenWhenUnav line 147, col 19 to line 147, col 93 {'ro': '2'}
+8 Stuttering  {}
+
+Error: Temporal property RewriteCommits was violated.
+== WF_B_naive__RewriteCommits.log
+1 Initial  {}
+2 Start line 74, col 3 to line 77, col 101 {'ph': '"cas"', 'rwn': '1'}
+3 Crash line 146, col 10 to line 146, col 73 {'ph': '"none"', 'crash': '1'}
+4 Start line 74, col 3 to line 77, col 101 {'ph': '"cas"', 'rwn': '2'}
+5 Cas line 101, col 3 to line 106, col 84 {'ph': '"none"'}
+6 Reg line 119, col 3 to line 121, col 98 {'regok': 'TRUE'}
+7 Commit line 124, col 3 to line 128, col 83 {'g': '2', 'mak': '<<"head", 2>>', 'regok': 'FALSE', 'nc': '1'}
+8 Reg line 119, col 3 to line 121, col 98 {'regok': 'TRUE'}
+lasso back to 7
+
+Error: Invariant NoLostUpdate is violated.
+== WF_B_naive_nocas_env__NoLostUpdate.log
+1 Initial  {}
+2 Start line 74, col 3 to line 77, col 101 {'ph': '"cas"', 'rwn': '1'}
+3 Newer line 161, col 3 to line 163, col 103 {'g': '2', 'nw': 'TRUE'}
+4 Cas line 101, col 3 to line 106, col 84 {'ck': '"c"', 'ak': '"cmp"', 'g': '3', 'ph': '"mat"', 'stale': 'TRUE', 'lu': 'TRUE'}
+
+Error: Temporal property RegistrationLiveW was violated.
+== WF_B_anchor_resurrect__RegistrationLiveW.log
+1 Initial  {}
+2 Start line 74, col 3 to line 77, col 101 {'ph': '"cas"', 'rwn': '1'}
+3 Cas line 101, col 3 to line 106, col 84 {'ck': '"c"', 'ak': '"cmp"', 'g': '2', 'ph': '"mat"', 'stale': 'TRUE'}
+4 Crash line 146, col 10 to line 146, col 73 {'ch': '"c"', 'mem': '"c"', 'mak': '<<"cmp", 2>>', 'ph': '"none"', 'crash': '1'}
+5 Resurrect line 151, col 3 to line 153, col 89 {'ck': '"h"', 'ak': '"head"', 'g': '1', 'res': 'TRUE'}
+6 Stuttering  {}

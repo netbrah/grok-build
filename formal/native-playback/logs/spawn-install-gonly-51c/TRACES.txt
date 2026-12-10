@@ -1,0 +1,9 @@
+SpawnInstall gonly trace at #51 af20dcb5 (state, action, changed variables).
+
+== SI_gonly_head_ok_env__NoWedge
+Error: Invariant NoWedge is violated.
+1 Initial ch="L" auth="head" aimg="L" mem="L" ck="none" pc="boot" q=FALSE res="none" pw=FALSE intent=FALSE ug=FALSE wedge=FALSE crash=0
+2 Boot pc="snap"
+3 Snap pc="inst"
+4 Inst pc="settle" intent=TRUE
+5 Settle ch="R" mem="R" pc="done" intent=FALSE wedge=TRUE

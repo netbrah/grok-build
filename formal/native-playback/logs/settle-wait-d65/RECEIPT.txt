@@ -1,0 +1,8 @@
+runner: box (Linux x86_64, 8 cores), openjdk 21.0.13.1, TLC2 2026.11.19 rev bc1b506 (tla2tools sha256 fdffef247f563ef6edbfd44958d2a82db79e7564e07cb673262d896353fa6713)
+prod: netbrah/grok-build PR #51 head d65fb1fd1 (engineering-lead/kp-wedge, read-only)
+model: spec/SettleWait.tla sha256 848f36fdbc4b5b0676ce8fa73c095e362016ffa213fa2b5e8c9bcb2ae68cffe3 (new, (b1) in-actor settle wait)
+list: settle-wait-cfgs.txt 364 rows (360 matrix + 4 compaction B5/B6 rows)
+cmd: TLA2TOOLS=<tla2tools.jar> ./run-box-list.sh SettleWait settle-wait-cfgs.txt <out> 3 ; python3 summarize-logs.py (in <out>, logs/ subdir)
+logs with Finished in: 364 of 364; ERROR rows: 0; raw logs kept off-repo
+run: 2026-12-08 18:37-18:40 EST (an earlier identical sweep 18:28 EST gave the same result column on every row)
+result: Bounded B7 P 72/72, B6 compact c1p1a0 P; B4 V only compact rows; B3 V on every compound CACK=1 row and on every compaction row with a pending projection; ReplyAnswered d0 (settle path) P 108/108, d1 (Disk path) V 36/36 exactly the STALL=1 rows

@@ -1,0 +1,11 @@
+--- a/SideArm7bFC.tla	2026-12-09 14:05:00.424075330 -0500
++++ b/SideArm7bFC.tla	2026-12-09 14:05:00.424075330 -0500
+@@ -38,7 +38,7 @@
+   /\ side'.kind = "title" => ckpt < K
+   /\ ckpt'    = IF side'.kind = "title" /\ CONSUME THEN ckpt + 1 ELSE ckpt
+   /\ titles'  = IF side'.kind = "title" /\ side'.out = "ok" THEN titles + 1 ELSE titles
+-  /\ wire'    = IF side'.kind = "title" /\ side'.out = "ok" THEN wire + 1 ELSE wire
++  /\ wire'    = IF side'.kind = "title" THEN wire + 1 ELSE wire
+   /\ refused' = IF side'.kind = "title" /\ side'.out # "ok" THEN refused + 1 ELSE refused
+ 
+ OtherFC ==

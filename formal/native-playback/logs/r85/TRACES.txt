@@ -1,0 +1,58 @@
+== SPY_legT_inter_drF_ldT__ObsEquiv
+State 1: <Initial predicate>
+/\ seen = [sys |-> <<"none", 0>>, rem |-> <<"none", 0>>]
+/\ e = 0
+/\ ch = [sys |-> <<"none", 0>>, rem |-> <<"none", 0>>]
+/\ pc = "start"
+State 2: <Wake line 29, col 9 to line 29, col 103 of module SpawnPrefix>
+/\ seen = [sys |-> <<"none", 0>>, rem |-> <<"none", 0>>]
+/\ e = 0
+/\ ch = [sys |-> <<"sub", 0>>, rem |-> <<"r", 0>>]
+/\ pc = "aborted"
+State 3: <Reopen line 32, col 11 to line 32, col 97 of module SpawnPrefix>
+/\ seen = [sys |-> <<"sub", 0>>, rem |-> <<"r", 0>>]
+/\ e = 0
+/\ ch = [sys |-> <<"sub", 0>>, rem |-> <<"r", 0>>]
+/\ pc = "reopened"
+== SPY_legT_inter_drT_ldT__AnyInitNow
+State 1: <Initial predicate>
+/\ seen = [sys |-> <<"none", 0>>, rem |-> <<"none", 0>>]
+/\ e = 0
+/\ ch = [sys |-> <<"none", 0>>, rem |-> <<"none", 0>>]
+/\ pc = "start"
+State 2: <Wake line 29, col 9 to line 29, col 103 of module SpawnPrefix>
+/\ seen = [sys |-> <<"none", 0>>, rem |-> <<"none", 0>>]
+/\ e = 0
+/\ ch = [sys |-> <<"sub", 0>>, rem |-> <<"r", 0>>]
+/\ pc = "aborted"
+State 3: <Tick line 31, col 9 to line 31, col 85 of module SpawnPrefix>
+/\ seen = [sys |-> <<"none", 0>>, rem |-> <<"none", 0>>]
+/\ e = 1
+/\ ch = [sys |-> <<"sub", 0>>, rem |-> <<"r", 0>>]
+/\ pc = "aborted"
+State 4: <Reopen line 32, col 11 to line 32, col 97 of module SpawnPrefix>
+/\ seen = [sys |-> <<"sub", 0>>, rem |-> <<"r", 0>>]
+/\ e = 1
+/\ ch = [sys |-> <<"sub", 0>>, rem |-> <<"r", 0>>]
+/\ pc = "reopened"
+== SPY_legT_sub_drT_ldT__NoForeignPrefixAny
+State 1: <Initial predicate>
+/\ seen = [sys |-> <<"none", 0>>, rem |-> <<"none", 0>>]
+/\ e = 0
+/\ ch = [sys |-> <<"none", 0>>, rem |-> <<"none", 0>>]
+/\ pc = "start"
+State 2: <Wake line 29, col 9 to line 29, col 103 of module SpawnPrefix>
+/\ seen = [sys |-> <<"none", 0>>, rem |-> <<"none", 0>>]
+/\ e = 0
+/\ ch = [sys |-> <<"sub", 0>>, rem |-> <<"r", 0>>]
+/\ pc = "aborted"
+State 3: <Tick line 31, col 9 to line 31, col 85 of module SpawnPrefix>
+/\ seen = [sys |-> <<"none", 0>>, rem |-> <<"none", 0>>]
+/\ e = 1
+/\ ch = [sys |-> <<"sub", 0>>, rem |-> <<"r", 0>>]
+/\ pc = "aborted"
+State 4: <Reopen line 32, col 11 to line 32, col 97 of module SpawnPrefix>
+/\ seen = [sys |-> <<"sub", 1>>, rem |-> <<"r", 0>>]
+/\ e = 1
+/\ ch = [sys |-> <<"sub", 0>>, rem |-> <<"r", 0>>]
+/\ pc = "reopened"

@@ -1,0 +1,48 @@
+variant	harness	verdict	kani_time_s	unwind	bound
+GREEN 78146120c	h1_n6	PASS	26.15	10	6B ascii
+GREEN 78146120c	h1_n10	PASS	231.54	14	10B ascii
+GREEN 78146120c	h2	PASS	45.31	40	p<=3, any before
+GREEN 78146120c	h2b	PASS	28.62	40	p<=3, before=p
+GREEN 78146120c	h3	PASS	0.04	default	-
+GREEN 78146120c	h4	PASS	4.24	6	4B utf8
+RED 3fc11ae59 (transcribed)	h1_n6	PASS	28.95	10	6B ascii
+RED 3fc11ae59 (transcribed)	h1_n10	PASS	239.1	14	10B ascii
+RED 3fc11ae59 (transcribed)	h2	FAIL	2.03	40	p<=3, any before
+RED 3fc11ae59 (transcribed)	h2b	FAIL	2.09	40	p<=3, before=p
+RED 3fc11ae59 (transcribed)	h3	PASS	0.01	default	-
+RED 3fc11ae59 (transcribed)	h4	PASS	4.32	6	4B utf8
+K1	h1_n6	PASS	27.85	10	6B ascii
+K1	h2	FAIL	2.03	40	p<=3, any before
+K1	h2b	FAIL	1.99	40	p<=3, before=p
+K1	h3	PASS	0.01	default	-
+K1	h4	PASS	4.22	6	4B utf8
+K2	h1_n6	PASS	27.86	10	6B ascii
+K2	h2	PASS	40.38	40	p<=3, any before
+K2	h2b	PASS	31.31	40	p<=3, before=p
+K2	h3	FAIL	0.05	default	-
+K2	h4	PASS	4.53	6	4B utf8
+K3	h1_n6	FAIL	28.99	10	6B ascii
+K3	h2	FAIL	32.21	40	p<=3, any before
+K3	h2b	FAIL	36.88	40	p<=3, before=p
+K3	h3	PASS	0.03	default	-
+K3	h4	PASS	4.36	6	4B utf8
+K4	h1_n6	FAIL	33.51	10	6B ascii
+K4	h2	FAIL	41.99	40	p<=3, any before
+K4	h2b	FAIL	40.15	40	p<=3, before=p
+K4	h3	PASS	0.03	default	-
+K4	h4	PASS	5.13	6	4B utf8
+K5	h1_n6	FAIL	28.15	10	6B ascii
+K5	h2	FAIL	36.1	40	p<=3, any before
+K5	h2b	FAIL	32.55	40	p<=3, before=p
+K5	h3	PASS	0.03	default	-
+K5	h4	PASS	4.18	6	4B utf8
+K6	h1_n6	PASS	28.47	10	6B ascii
+K6	h2	FAIL	69.94	40	p<=3, any before
+K6	h2b	PASS	49.12	40	p<=3, before=p
+K6	h3	PASS	0.03	default	-
+K6	h4	PASS	4.08	6	4B utf8
+K7	h1_n6	FAIL	38.11	10	6B ascii
+K7	h2	PASS	41.88	40	p<=3, any before
+K7	h2b	PASS	47.74	40	p<=3, before=p
+K7	h3	PASS	0.03	default	-
+K7	h4	FAIL	4.86	6	4B utf8

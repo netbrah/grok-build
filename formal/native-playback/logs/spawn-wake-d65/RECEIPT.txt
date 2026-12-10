@@ -1,0 +1,9 @@
+runner: box (Linux x86_64, 8 cores), openjdk 21.0.13.1, TLC2 2026.11.19 rev bc1b506 (tla2tools sha256 fdffef247f563ef6edbfd44958d2a82db79e7564e07cb673262d896353fa6713)
+prod: netbrah/grok-build PR #51 head d65fb1fd1 (engineering-lead/kp-wedge, read-only)
+model: spec/SpawnWake1.tla sha256 f36da57d891836fa2e186b7aa56a2c7277247f0fa958a99530c3fecfd4fd26c5 (v1 of (d); identical to the file the run used, sha256 184ef514..., except the module name; superseded by spec/SpawnWake.tla v2, kept for the APPEND rows)
+list: spawn-wake1-cfgs.txt 768 rows (ABORT keep|restore|restore_g|quarantine x AUTH none|head|cmp x APPEND x IFAIL x FLUSHOK x 8 checks)
+cmd: TLA2TOOLS=<tla2tools.jar> ./run-box-list.sh SpawnWake1 spawn-wake1-cfgs.txt <out> 3 ; python3 summarize-logs.py
+logs with Finished in: 768 of 768; ERROR rows: 0; raw logs kept off-repo
+run: 2026-12-08 18:40-18:42 EST (an earlier identical sweep 18:33 EST gave the same result/generated/distinct/depth on every row)
+result, ABORT=keep (d65) APPEND=0 (the code: the turn is gated, notification_drain.rs:433-465): NoLostUpdate, NoWedge, NoResurrect, NoTranscriptLoss, AbortHistoryEquivalent, WakeSettles P on every AUTH; TestChatUnchanged V (none, cmp), SummaryAgree V (none, cmp)
+ABORT=restore (unguarded write of P back): NoLostUpdate V + NoWedge V under cmp. ABORT=restore_g: safe, but still leaves R under cmp (TestChatUnchanged V). ABORT=quarantine: NoTranscriptLoss V, AbortHistoryEquivalent V everywhere, NoWedge V under cmp. APPEND=1 (hypothetical): NoResurrect V for every ABORT.

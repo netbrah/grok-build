@@ -1,0 +1,11 @@
+runner: box (Linux x86_64, 8 cores), openjdk 21.0.13.1, TLC2 2026.11.19 rev bc1b506 (tla2tools sha256 fdffef247f563ef6edbfd44958d2a82db79e7564e07cb673262d896353fa6713)
+prod: netbrah/grok-build PR #51 head 4d1b4a6b8 (= d65fb1fd1 + scripts/mutants/kp_wedge_mutants.py only)
+model: spec/SpawnWake.tla sha256 2e315987b2c9f8916d5572426e9a8cc6e8f6c13b8163c3accfa1025a2be7dd07 (v2: + ABORT restore_s (HL: restore through the settle) and defer (install after the start flush ack), CRASH, RAW reopen, NoUnpublishedPrefix)
+list: spawn-wake2-cfgs.txt 2016 rows (ABORT 6 x AUTH 3 x IFAIL x FLUSHOK x CRASH x RAW x 7 checks; APPEND=FALSE, the code)
+cmd: TLA2TOOLS=<tla2tools.jar> ./run-box-list.sh SpawnWake spawn-wake2-cfgs.txt <out> 5 ; python3 summarize-logs.py
+logs with Finished in: 2016 of 2016; ERROR rows: 0; raw logs kept off-repo
+run: 2026-12-08 19:23-19:30 EST
+result: defer 336/336 P (every check incl. NoUnpublishedPrefix, TestChatUnchanged; max SWK2_defer_cmp_if1_fo1_cr1_rw1 17/10/6).
+  restore_s: NoLostUpdate, NoWedge, NoResurrect, NoTranscriptLoss, WakeSettles 240/240 P; NoUnpublishedPrefix V 12 (crash before the abort, or a failed restore); TestChatUnchanged V 24.
+  keep (d65): NoUnpublishedPrefix V 16 (every RAW=1 row on none/cmp), TestChatUnchanged V 32; everything else P.
+  restore (unguarded): NoLostUpdate V 16, NoWedge V 16 under cmp. quarantine: NoTranscriptLoss V 48.

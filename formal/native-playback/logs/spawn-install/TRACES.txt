@@ -1,0 +1,52 @@
+SpawnInstall traces (PR #51 5db9d189). state, action, variables. L = loaded history, R = reconciled.
+
+== SI_el_cmp_ok_clean__MemChatAgree
+Error: Invariant MemChatAgree is violated.
+1 Initial wedge=FALSE mem="L" auth="cmp" ug=FALSE res="none" q=FALSE ch="L" ck="none" pc="boot" pw=FALSE crash=0 intent=FALSE aimg="L"
+2 Boot wedge=FALSE mem="L" auth="cmp" ug=FALSE res="none" q=FALSE ch="L" ck="L" pc="snap" pw=FALSE crash=0 intent=FALSE aimg="L"
+3 Snap wedge=FALSE mem="L" auth="cmp" ug=FALSE res="none" q=TRUE ch="L" ck="L" pc="inst" pw=FALSE crash=0 intent=FALSE aimg="L"
+4 PExec wedge=FALSE mem="L" auth="cmp" ug=FALSE res="skipped" q=FALSE ch="L" ck="L" pc="inst" pw=FALSE crash=0 intent=FALSE aimg="L"
+5 Inst wedge=FALSE mem="R" auth="cmp" ug=FALSE res="skipped" q=FALSE ch="L" ck="L" pc="done" pw=FALSE crash=0 intent=FALSE aimg="L"
+
+== SI_el_cmp_unreg_fbplain_clean__NoUnguardedUnderCompound
+Error: Invariant NoUnguardedUnderCompound is violated.
+1 Initial wedge=FALSE mem="L" auth="cmp" ug=FALSE res="none" q=FALSE ch="L" ck="none" pc="boot" pw=FALSE crash=0 intent=FALSE aimg="L"
+2 Boot wedge=FALSE mem="L" auth="cmp" ug=FALSE res="none" q=FALSE ch="L" ck="L" pc="snap" pw=FALSE crash=0 intent=FALSE aimg="L"
+3 Snap wedge=FALSE mem="L" auth="cmp" ug=FALSE res="none" q=FALSE ch="L" ck="L" pc="inst" pw=FALSE crash=0 intent=FALSE aimg="L"
+4 Inst wedge=FALSE mem="R" auth="cmp" ug=FALSE res="none" q=FALSE ch="L" ck="L" pc="done" pw=TRUE crash=0 intent=FALSE aimg="L"
+5 PlainWrite wedge=FALSE mem="R" auth="cmp" ug=TRUE res="none" q=FALSE ch="R" ck="L" pc="done" pw=FALSE crash=0 intent=FALSE aimg="L"
+
+== SI_el_none_ok_env__MemChatAgree
+Error: Invariant MemChatAgree is violated.
+1 Initial wedge=FALSE mem="L" auth="none" ug=FALSE res="none" q=FALSE ch="L" ck="none" pc="boot" pw=FALSE crash=0 intent=FALSE aimg="L"
+2 Boot wedge=FALSE mem="L" auth="none" ug=FALSE res="none" q=FALSE ch="L" ck="none" pc="snap" pw=FALSE crash=0 intent=FALSE aimg="L"
+3 Snap wedge=FALSE mem="L" auth="none" ug=FALSE res="none" q=TRUE ch="L" ck="none" pc="inst" pw=FALSE crash=0 intent=FALSE aimg="L"
+4 PExec wedge=FALSE mem="L" auth="none" ug=FALSE res="failed" q=FALSE ch="L" ck="none" pc="inst" pw=FALSE crash=0 intent=FALSE aimg="L"
+5 Inst wedge=FALSE mem="R" auth="none" ug=FALSE res="failed" q=FALSE ch="L" ck="none" pc="done" pw=FALSE crash=0 intent=FALSE aimg="L"
+
+== SI_guarded_none_ok_clean__MemChatAgree
+Error: Invariant MemChatAgree is violated.
+1 Initial wedge=FALSE mem="L" auth="none" ug=FALSE res="none" q=FALSE ch="L" ck="none" pc="boot" pw=FALSE crash=0 intent=FALSE aimg="L"
+2 Boot wedge=FALSE mem="L" auth="none" ug=FALSE res="none" q=FALSE ch="L" ck="none" pc="snap" pw=FALSE crash=0 intent=FALSE aimg="L"
+3 Snap wedge=FALSE mem="L" auth="none" ug=FALSE res="none" q=TRUE ch="L" ck="none" pc="inst" pw=FALSE crash=0 intent=FALSE aimg="L"
+4 PExec wedge=FALSE mem="L" auth="none" ug=FALSE res="written" q=FALSE ch="R" ck="none" pc="inst" pw=FALSE crash=0 intent=FALSE aimg="L"
+5 Inst wedge=FALSE mem="L" auth="none" ug=FALSE res="written" q=FALSE ch="R" ck="none" pc="settle" pw=FALSE crash=0 intent=TRUE aimg="L"
+6 Settle wedge=FALSE mem="L" auth="none" ug=FALSE res="written" q=FALSE ch="R" ck="none" pc="done" pw=FALSE crash=0 intent=FALSE aimg="L"
+
+== SI_guarded_none_ok_live__ReconcileApplied
+Error: Temporal property ReconcileApplied was violated.
+1 Initial wedge=FALSE mem="L" auth="none" ug=FALSE res="none" q=FALSE ch="L" ck="none" pc="boot" pw=FALSE crash=0 intent=FALSE aimg="L"
+2 Boot wedge=FALSE mem="L" auth="none" ug=FALSE res="none" q=FALSE ch="L" ck="none" pc="snap" pw=FALSE crash=0 intent=FALSE aimg="L"
+3 Snap wedge=FALSE mem="L" auth="none" ug=FALSE res="none" q=TRUE ch="L" ck="none" pc="inst" pw=FALSE crash=0 intent=FALSE aimg="L"
+4 PExec wedge=FALSE mem="L" auth="none" ug=FALSE res="written" q=FALSE ch="R" ck="none" pc="inst" pw=FALSE crash=0 intent=FALSE aimg="L"
+5 Inst wedge=FALSE mem="L" auth="none" ug=FALSE res="written" q=FALSE ch="R" ck="none" pc="settle" pw=FALSE crash=0 intent=TRUE aimg="L"
+6 Settle wedge=FALSE mem="L" auth="none" ug=FALSE res="written" q=FALSE ch="R" ck="none" pc="done" pw=FALSE crash=0 intent=FALSE aimg="L"
+7 Stuttering
+
+== SI_gonly_head_ok_env__NoWedge
+Error: Invariant NoWedge is violated.
+1 Initial wedge=FALSE mem="L" auth="head" ug=FALSE res="none" q=FALSE ch="L" ck="none" pc="boot" pw=FALSE crash=0 intent=FALSE aimg="L"
+2 Boot wedge=FALSE mem="L" auth="head" ug=FALSE res="none" q=FALSE ch="L" ck="none" pc="snap" pw=FALSE crash=0 intent=FALSE aimg="L"
+3 Snap wedge=FALSE mem="L" auth="head" ug=FALSE res="none" q=FALSE ch="L" ck="none" pc="inst" pw=FALSE crash=0 intent=FALSE aimg="L"
+4 Inst wedge=FALSE mem="L" auth="head" ug=FALSE res="none" q=FALSE ch="L" ck="none" pc="settle" pw=FALSE crash=0 intent=TRUE aimg="L"
+5 Settle wedge=TRUE mem="R" auth="head" ug=FALSE res="none" q=FALSE ch="R" ck="none" pc="done" pw=FALSE crash=0 intent=FALSE aimg="L"

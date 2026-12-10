@@ -1,0 +1,297 @@
+name	module	exit	result	generated	distinct	depth	finished
+BR_barrier_dir_coarse_closed_power__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	328486	152105	12	1
+BR_barrier_dir_coarse_closed_proc__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	200325	97785	11	1
+BR_barrier_dir_coarse_open__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	195410	86714	10	1
+BR_barrier_dir_d1_coarse_closed_power__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	397181	183687	13	1
+BR_barrier_dir_d1_coarse_closed_proc__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	277431	127184	12	1
+BR_barrier_dir_d1_coarse_open__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	436061	178766	11	1
+BR_barrier_dir_d1_fine_closed_power__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	345588	162627	13	1
+BR_barrier_dir_d1_fine_closed_proc__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	239072	113157	12	1
+BR_barrier_dir_d1_fine_open__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	583983	241102	12	1
+BR_barrier_dir_d1_noext__NoRetainedSyncInWindow	BlobReopen	0	No error has been found	31124	17156	23	1
+BR_barrier_dir_d1_noext__W_AckAfterReopen	BlobReopen	12	Invariant W_AckAfterReopen is violated	10711	5742	9	1
+BR_barrier_dir_d1_noext_both__SAFE	BlobReopen	0	No error has been found	160126	80691	23	1
+BR_barrier_dir_d1_noext_power__SAFE	BlobReopen	0	No error has been found	133459	70407	23	1
+BR_barrier_dir_d1_noext_proc__SAFE	BlobReopen	0	No error has been found	95898	49353	23	1
+BR_barrier_dir_d1_nonunix_closed__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	378296	170143	12	1
+BR_barrier_dir_d1_nonunix_noext__SAFE	BlobReopen	0	No error has been found	160126	80691	23	1
+BR_barrier_dir_d1_nonunix_off_closed__SAFE	BlobReopen	0	No error has been found	2157981	985512	25	1
+BR_barrier_dir_d1_nonunix_off_noext__SAFE	BlobReopen	0	No error has been found	193404	97437	24	1
+BR_barrier_dir_fine_closed_power__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	261190	124974	12	1
+BR_barrier_dir_fine_closed_proc__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	166310	83684	11	1
+BR_barrier_dir_fine_open__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	392468	168171	11	1
+BR_barrier_dir_noext__NoRetainedSyncInWindow	BlobReopen	0	No error has been found	19206	9063	21	1
+BR_barrier_dir_noext__W_AckAfterReopen	BlobReopen	12	Invariant W_AckAfterReopen is violated	4798	2771	8	1
+BR_barrier_dir_noext_both__SAFE	BlobReopen	0	No error has been found	128812	59789	21	1
+BR_barrier_dir_noext_power__SAFE	BlobReopen	0	No error has been found	105007	51529	21	1
+BR_barrier_dir_noext_proc__SAFE	BlobReopen	0	No error has been found	104706	51989	21	1
+BR_barrier_dir_nonunix_closed__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	234746	110953	11	1
+BR_barrier_dir_nonunix_noext__SAFE	BlobReopen	0	No error has been found	128812	59789	21	1
+BR_barrier_dir_nonunix_off_closed__SAFE	BlobReopen	0	No error has been found	1477134	619664	22	1
+BR_barrier_dir_nonunix_off_noext__SAFE	BlobReopen	0	No error has been found	115828	50668	21	1
+BR_barrier_fs_coarse_closed_c2__SAFE	BlobReopen	0	No error has been found	1957074	625510	24	1
+BR_barrier_fs_coarse_closed_power__SAFE	BlobReopen	0	No error has been found	859633	401091	22	1
+BR_barrier_fs_coarse_closed_proc__SAFE	BlobReopen	0	No error has been found	871304	413383	22	1
+BR_barrier_fs_coarse_open__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	191630	86255	10	1
+BR_barrier_fs_d1_coarse_closed_c2__SAFE	BlobReopen	0	No error has been found	2406055	771577	25	1
+BR_barrier_fs_d1_coarse_closed_power__SAFE	BlobReopen	0	No error has been found	977219	480797	24	1
+BR_barrier_fs_d1_coarse_closed_proc__SAFE	BlobReopen	0	No error has been found	827166	397383	24	1
+BR_barrier_fs_d1_coarse_open__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	452432	188378	11	1
+BR_barrier_fs_d1_fine_closed_power__SAFE	BlobReopen	0	No error has been found	815815	412466	24	1
+BR_barrier_fs_d1_fine_closed_proc__SAFE	BlobReopen	0	No error has been found	650331	323184	24	1
+BR_barrier_fs_d1_fine_open__SAFE	BlobReopen	0	No error has been found	2625810	1167728	25	1
+BR_barrier_fs_d1_noext__NoRetainedSyncInWindow	BlobReopen	0	No error has been found	31124	17156	23	1
+BR_barrier_fs_d1_noext__W_AckAfterReopen	BlobReopen	12	Invariant W_AckAfterReopen is violated	10214	5429	9	1
+BR_barrier_fs_d1_noext_both__SAFE	BlobReopen	0	No error has been found	160126	80691	23	1
+BR_barrier_fs_d1_noext_power__SAFE	BlobReopen	0	No error has been found	133459	70407	23	1
+BR_barrier_fs_d1_noext_proc__SAFE	BlobReopen	0	No error has been found	95898	49353	23	1
+BR_barrier_fs_d1_nonunix_closed__SAFE	BlobReopen	0	No error has been found	1237166	586844	24	1
+BR_barrier_fs_d1_nonunix_noext__SAFE	BlobReopen	0	No error has been found	160126	80691	23	1
+BR_barrier_fs_d1_nonunix_off_closed__SAFE	BlobReopen	0	No error has been found	1627935	759311	25	1
+BR_barrier_fs_d1_nonunix_off_noext__SAFE	BlobReopen	0	No error has been found	193404	97437	24	1
+BR_barrier_fs_fine_closed_power__SAFE	BlobReopen	0	No error has been found	689449	332267	22	1
+BR_barrier_fs_fine_closed_proc__SAFE	BlobReopen	0	No error has been found	683855	334522	22	1
+BR_barrier_fs_fine_open__SAFE	BlobReopen	0	No error has been found	2337798	966624	22	1
+BR_barrier_fs_noext__NoRetainedSyncInWindow	BlobReopen	0	No error has been found	19206	9063	21	1
+BR_barrier_fs_noext__W_AckAfterReopen	BlobReopen	12	Invariant W_AckAfterReopen is violated	4373	2570	8	1
+BR_barrier_fs_noext_both__SAFE	BlobReopen	0	No error has been found	128812	59789	21	1
+BR_barrier_fs_noext_power__SAFE	BlobReopen	0	No error has been found	105007	51529	21	1
+BR_barrier_fs_noext_proc__SAFE	BlobReopen	0	No error has been found	104706	51989	21	1
+BR_barrier_fs_nonunix_closed__SAFE	BlobReopen	0	No error has been found	1071148	486229	22	1
+BR_barrier_fs_nonunix_noext__SAFE	BlobReopen	0	No error has been found	128812	59789	21	1
+BR_barrier_fs_nonunix_off_closed__SAFE	BlobReopen	0	No error has been found	1077495	468019	22	1
+BR_barrier_fs_nonunix_off_noext__SAFE	BlobReopen	0	No error has been found	115828	50668	21	1
+BR_epoch_coarse_closed_power__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	281400	135904	12	1
+BR_epoch_coarse_closed_proc__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	268547	129665	11	1
+BR_epoch_coarse_open__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	177288	81171	11	1
+BR_epoch_d1_coarse_closed_power__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	378082	174081	13	1
+BR_epoch_d1_coarse_closed_proc__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	403770	174982	13	1
+BR_epoch_d1_coarse_open__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	290183	115554	11	1
+BR_epoch_d1_fine_closed_power__SAFE	BlobReopen	0	No error has been found	1131286	569652	25	1
+BR_epoch_d1_fine_closed_proc__SAFE	BlobReopen	0	No error has been found	1040775	500891	25	1
+BR_epoch_d1_fine_open__SAFE	BlobReopen	0	No error has been found	2358756	1028276	25	1
+BR_epoch_d1_noext__NoRetainedSyncInWindow	BlobReopen	12	Invariant NoRetainedSyncInWindow is violated	1924	1148	9	1
+BR_epoch_d1_noext__W_AckAfterReopen	BlobReopen	12	Invariant W_AckAfterReopen is violated	6618	3523	9	1
+BR_epoch_d1_noext_both__SAFE	BlobReopen	0	No error has been found	166435	83246	24	1
+BR_epoch_d1_noext_power__SAFE	BlobReopen	0	No error has been found	134475	71538	24	1
+BR_epoch_d1_noext_proc__SAFE	BlobReopen	0	No error has been found	107387	54002	24	1
+BR_epoch_d1_nonunix_closed__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	531435	224876	13	1
+BR_epoch_d1_nonunix_noext__SAFE	BlobReopen	0	No error has been found	166435	83246	24	1
+BR_epoch_d1_nonunix_off_closed__SAFE	BlobReopen	0	No error has been found	2208832	1017382	25	1
+BR_epoch_d1_nonunix_off_noext__SAFE	BlobReopen	0	No error has been found	183155	92858	24	1
+BR_epoch_fine_closed_power__SAFE	BlobReopen	0	No error has been found	1126460	539940	22	1
+BR_epoch_fine_closed_proc__SAFE	BlobReopen	0	No error has been found	1206123	584232	22	1
+BR_epoch_fine_open__SAFE	BlobReopen	0	No error has been found	2434894	1027853	22	1
+BR_epoch_noext__NoRetainedSyncInWindow	BlobReopen	12	Invariant NoRetainedSyncInWindow is violated	1032	608	8	1
+BR_epoch_noext__W_AckAfterReopen	BlobReopen	12	Invariant W_AckAfterReopen is violated	4487	2614	8	1
+BR_epoch_noext_both__SAFE	BlobReopen	0	No error has been found	153250	74440	21	1
+BR_epoch_noext_power__SAFE	BlobReopen	0	No error has been found	119205	60454	21	1
+BR_epoch_noext_proc__SAFE	BlobReopen	0	No error has been found	126815	65195	21	1
+BR_epoch_nonunix_closed__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	341902	159319	11	1
+BR_epoch_nonunix_noext__SAFE	BlobReopen	0	No error has been found	153250	74440	21	1
+BR_epoch_nonunix_off_closed__SAFE	BlobReopen	0	No error has been found	1577265	653682	22	1
+BR_epoch_nonunix_off_noext__SAFE	BlobReopen	0	No error has been found	113374	49988	21	1
+BR_lazy_gate_coarse_closed_c2__SAFE	BlobReopen	0	No error has been found	11323351	3793803	31	1
+BR_lazy_gate_coarse_closed_power__SAFE	BlobReopen	0	No error has been found	3531523	1599416	31	1
+BR_lazy_gate_coarse_closed_proc__SAFE	BlobReopen	0	No error has been found	4279602	1951443	31	1
+BR_lazy_gate_coarse_open__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	154219	72821	10	1
+BR_lazy_gate_d1_coarse_closed_c2__SAFE	BlobReopen	0	No error has been found	16783632	5901433	36	1
+BR_lazy_gate_d1_coarse_closed_power__SAFE	BlobReopen	0	No error has been found	3973817	1984606	34	1
+BR_lazy_gate_d1_coarse_closed_proc__SAFE	BlobReopen	0	No error has been found	4349748	2114239	34	1
+BR_lazy_gate_d1_coarse_open__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	273782	114773	11	1
+BR_lazy_gate_d1_fine_closed_power__SAFE	BlobReopen	0	No error has been found	2862050	1494843	34	1
+BR_lazy_gate_d1_fine_closed_proc__SAFE	BlobReopen	0	No error has been found	2994579	1523604	34	1
+BR_lazy_gate_d1_fine_open__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	1115596	495249	15	1
+BR_lazy_gate_d1_noext__NoRetainedSyncInWindow	BlobReopen	0	No error has been found	67179	39850	33	1
+BR_lazy_gate_d1_noext__W_AckAfterReopen	BlobReopen	12	Invariant W_AckAfterReopen is violated	12545	6971	10	1
+BR_lazy_gate_d1_noext_both__SAFE	BlobReopen	0	No error has been found	393884	221973	33	1
+BR_lazy_gate_d1_noext_fail__NoRetainedSyncInWindow	BlobReopen	12	Invariant NoRetainedSyncInWindow is violated	15338	8520	10	1
+BR_lazy_gate_d1_noext_power__SAFE	BlobReopen	0	No error has been found	297605	173435	33	1
+BR_lazy_gate_d1_noext_proc__SAFE	BlobReopen	0	No error has been found	287330	163092	33	1
+BR_lazy_gate_d1_nonunix_closed__SAFE	BlobReopen	0	No error has been found	5534555	2686862	34	1
+BR_lazy_gate_d1_nonunix_noext__SAFE	BlobReopen	0	No error has been found	393884	221973	33	1
+BR_lazy_gate_d1_nonunix_off_closed__SAFE	BlobReopen	0	No error has been found	7185252	3459979	36	1
+BR_lazy_gate_d1_nonunix_off_noext__SAFE	BlobReopen	0	No error has been found	510562	287737	35	1
+BR_lazy_gate_d1_refuse_coarse_closed_proc__SAFE	BlobReopen	0	No error has been found	3041287	1582655	34	1
+BR_lazy_gate_d1_refuse_noext__NoRetainedSyncInWindow	BlobReopen	0	No error has been found	322258	185872	33	1
+BR_lazy_gate_d1_refuse_noext__W_AckAfterReopen	BlobReopen	12	Invariant W_AckAfterReopen is violated	13426	7457	10	1
+BR_lazy_gate_fine_closed_power__SAFE	BlobReopen	0	No error has been found	2422304	1149738	31	1
+BR_lazy_gate_fine_closed_proc__SAFE	BlobReopen	0	No error has been found	2877114	1371408	31	1
+BR_lazy_gate_fine_open__SAFE	BlobReopen	0	No error has been found	6175944	2589097	31	1
+BR_lazy_gate_noext__NoRetainedSyncInWindow	BlobReopen	0	No error has been found	40763	21794	30	1
+BR_lazy_gate_noext__W_AckAfterReopen	BlobReopen	12	Invariant W_AckAfterReopen is violated	6923	4111	9	1
+BR_lazy_gate_noext_both__SAFE	BlobReopen	0	No error has been found	303871	155107	30	1
+BR_lazy_gate_noext_fail__NoRetainedSyncInWindow	BlobReopen	12	Invariant NoRetainedSyncInWindow is violated	9494	5484	9	1
+BR_lazy_gate_noext_power__SAFE	BlobReopen	0	No error has been found	226521	119310	30	1
+BR_lazy_gate_noext_proc__SAFE	BlobReopen	0	No error has been found	264188	140008	30	1
+BR_lazy_gate_nonunix_closed__SAFE	BlobReopen	0	No error has been found	4904494	2194184	31	1
+BR_lazy_gate_nonunix_noext__SAFE	BlobReopen	0	No error has been found	303871	155107	30	1
+BR_lazy_gate_nonunix_off_closed__SAFE	BlobReopen	0	No error has been found	4431880	1961522	31	1
+BR_lazy_gate_nonunix_off_noext__SAFE	BlobReopen	0	No error has been found	279638	141584	30	1
+BR_lazy_gate_refuse_coarse_closed_proc__SAFE	BlobReopen	0	No error has been found	2968247	1519492	31	1
+BR_lazy_gate_refuse_noext__NoRetainedSyncInWindow	BlobReopen	0	No error has been found	255560	136954	30	1
+BR_lazy_gate_refuse_noext__W_AckAfterReopen	BlobReopen	12	Invariant W_AckAfterReopen is violated	8339	4851	8	1
+BR_lazy_nogate_coarse_closed_power__SAFE	BlobReopen	0	No error has been found	6532462	2338788	30	1
+BR_lazy_nogate_coarse_closed_proc__SAFE	BlobReopen	0	No error has been found	9070973	3172212	30	1
+BR_lazy_nogate_coarse_open__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	169368	77996	10	1
+BR_lazy_nogate_d1_coarse_closed_power__SAFE	BlobReopen	0	No error has been found	8439186	3191713	33	1
+BR_lazy_nogate_d1_coarse_closed_proc__SAFE	BlobReopen	0	No error has been found	10466609	3709538	33	1
+BR_lazy_nogate_d1_coarse_open__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	307717	121481	11	1
+BR_lazy_nogate_d1_fine_closed_power__SAFE	BlobReopen	0	No error has been found	6334840	2478131	33	1
+BR_lazy_nogate_d1_fine_closed_proc__SAFE	BlobReopen	0	No error has been found	7662538	2804511	33	1
+BR_lazy_nogate_d1_fine_open__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	1193500	467431	14	1
+BR_lazy_nogate_d1_noext__NoRetainedSyncInWindow	BlobReopen	12	Invariant NoRetainedSyncInWindow is violated	1932	1170	9	1
+BR_lazy_nogate_d1_noext__W_AckAfterReopen	BlobReopen	12	Invariant W_AckAfterReopen is violated	9388	4783	8	1
+BR_lazy_nogate_d1_noext_both__SAFE	BlobReopen	0	No error has been found	1138499	444707	32	1
+BR_lazy_nogate_d1_noext_power__SAFE	BlobReopen	0	No error has been found	787565	324590	32	1
+BR_lazy_nogate_d1_noext_proc__SAFE	BlobReopen	0	No error has been found	925809	352723	32	1
+BR_lazy_nogate_d1_nonunix_closed__SAFE	BlobReopen	0	No error has been found	12489349	4503883	34	1
+BR_lazy_nogate_d1_nonunix_noext__SAFE	BlobReopen	0	No error has been found	1138499	444707	32	1
+BR_lazy_nogate_d1_nonunix_off_closed__SAFE	BlobReopen	0	No error has been found	12491643	4372155	35	1
+BR_lazy_nogate_d1_nonunix_off_noext__SAFE	BlobReopen	0	No error has been found	1123707	418056	34	1
+BR_lazy_nogate_fine_closed_power__SAFE	BlobReopen	0	No error has been found	4632285	1721481	30	1
+BR_lazy_nogate_fine_closed_proc__SAFE	BlobReopen	0	No error has been found	6353632	2296352	30	1
+BR_lazy_nogate_fine_open__SAFE	BlobReopen	0	No error has been found	12966942	4211900	30	1
+BR_lazy_nogate_noext__NoRetainedSyncInWindow	BlobReopen	12	Invariant NoRetainedSyncInWindow is violated	1004	600	8	1
+BR_lazy_nogate_noext__W_AckAfterReopen	BlobReopen	12	Invariant W_AckAfterReopen is violated	4329	2553	8	1
+BR_lazy_nogate_noext_both__SAFE	BlobReopen	0	No error has been found	823999	302067	29	1
+BR_lazy_nogate_noext_power__SAFE	BlobReopen	0	No error has been found	540006	207352	29	1
+BR_lazy_nogate_noext_proc__SAFE	BlobReopen	0	No error has been found	750338	279688	29	1
+BR_lazy_nogate_nonunix_closed__SAFE	BlobReopen	0	No error has been found	10004999	3473095	30	1
+BR_lazy_nogate_nonunix_noext__SAFE	BlobReopen	0	No error has been found	823999	302067	29	1
+BR_lazy_nogate_nonunix_off_closed__SAFE	BlobReopen	0	No error has been found	6610236	2124445	30	1
+BR_lazy_nogate_nonunix_off_noext__SAFE	BlobReopen	0	No error has been found	515686	174655	29	1
+BR_open_coarse_closed_c2__SAFE	BlobReopen	0	No error has been found	10370533	3619405	32	1
+BR_open_coarse_closed_power__SAFE	BlobReopen	0	No error has been found	3221344	1490975	32	1
+BR_open_coarse_closed_proc__SAFE	BlobReopen	0	No error has been found	3774756	1767899	32	1
+BR_open_coarse_open__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	135047	67166	10	1
+BR_open_d1_coarse_closed_c2__SAFE	BlobReopen	0	No error has been found	14993251	5452573	36	1
+BR_open_d1_coarse_closed_power__SAFE	BlobReopen	0	No error has been found	3564399	1802926	35	1
+BR_open_d1_coarse_closed_proc__SAFE	BlobReopen	0	No error has been found	3751323	1849177	35	1
+BR_open_d1_coarse_open__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	230985	104209	11	1
+BR_open_d1_fine_closed_power__SAFE	BlobReopen	0	No error has been found	2587624	1365416	35	1
+BR_open_d1_fine_closed_proc__SAFE	BlobReopen	0	No error has been found	2587778	1330815	35	1
+BR_open_d1_fine_open__SAFE	BlobReopen	0	No error has been found	5553143	2700825	36	1
+BR_open_d1_noext__NoRetainedSyncInWindow	BlobReopen	0	No error has been found	54637	32820	34	1
+BR_open_d1_noext__W_AckAfterReopen	BlobReopen	12	Invariant W_AckAfterReopen is violated	12159	6757	10	1
+BR_open_d1_noext_both__SAFE	BlobReopen	0	No error has been found	339050	190560	34	1
+BR_open_d1_noext_fail__NoRetainedSyncInWindow	BlobReopen	12	Invariant NoRetainedSyncInWindow is violated	13329	7485	11	1
+BR_open_d1_noext_power__SAFE	BlobReopen	0	No error has been found	267549	155825	34	1
+BR_open_d1_noext_proc__SAFE	BlobReopen	0	No error has been found	239218	135603	34	1
+BR_open_d1_nonunix_closed__SAFE	BlobReopen	0	No error has been found	4850776	2384924	35	1
+BR_open_d1_nonunix_noext__SAFE	BlobReopen	0	No error has been found	339050	190560	34	1
+BR_open_d1_nonunix_off_closed__SAFE	BlobReopen	0	No error has been found	6143839	3015123	37	1
+BR_open_d1_nonunix_off_noext__SAFE	BlobReopen	0	No error has been found	428666	242306	36	1
+BR_open_d1_refuse_coarse_closed_proc__SAFE	BlobReopen	0	No error has been found	2493223	1332319	35	1
+BR_open_d1_refuse_noext__NoRetainedSyncInWindow	BlobReopen	0	No error has been found	271969	155873	34	1
+BR_open_d1_refuse_noext__W_AckAfterReopen	BlobReopen	12	Invariant W_AckAfterReopen is violated	11110	6248	10	1
+BR_open_fine_closed_power__SAFE	BlobReopen	0	No error has been found	2221051	1073058	32	1
+BR_open_fine_closed_proc__SAFE	BlobReopen	0	No error has been found	2539799	1237117	32	1
+BR_open_fine_open__SAFE	BlobReopen	0	No error has been found	4895945	2174823	32	1
+BR_open_noext__NoRetainedSyncInWindow	BlobReopen	0	No error has been found	34481	18577	31	1
+BR_open_noext__W_AckAfterReopen	BlobReopen	12	Invariant W_AckAfterReopen is violated	5628	3326	9	1
+BR_open_noext_both__SAFE	BlobReopen	0	No error has been found	263513	134582	31	1
+BR_open_noext_fail__NoRetainedSyncInWindow	BlobReopen	12	Invariant NoRetainedSyncInWindow is violated	9119	5251	9	1
+BR_open_noext_power__SAFE	BlobReopen	0	No error has been found	206642	109338	31	1
+BR_open_noext_proc__SAFE	BlobReopen	0	No error has been found	225793	120569	31	1
+BR_open_nonunix_closed__SAFE	BlobReopen	0	No error has been found	4361948	1995658	32	1
+BR_open_nonunix_noext__SAFE	BlobReopen	0	No error has been found	263513	134582	31	1
+BR_open_nonunix_off_closed__SAFE	BlobReopen	0	No error has been found	4028285	1821633	32	1
+BR_open_nonunix_off_noext__SAFE	BlobReopen	0	No error has been found	246381	125398	31	1
+BR_open_refuse_coarse_closed_proc__SAFE	BlobReopen	0	No error has been found	2522613	1351245	32	1
+BR_open_refuse_noext__NoRetainedSyncInWindow	BlobReopen	0	No error has been found	222782	118616	31	1
+BR_open_refuse_noext__W_AckAfterReopen	BlobReopen	12	Invariant W_AckAfterReopen is violated	6925	4182	9	1
+BR_prod_coarse_closed_power__SAFE	BlobReopen	0	No error has been found	1461723	670431	22	1
+BR_prod_coarse_closed_proc__SAFE	BlobReopen	0	No error has been found	1600680	740352	22	1
+BR_prod_coarse_open__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	166947	76939	10	1
+BR_prod_d1_coarse_closed_power__SAFE	BlobReopen	0	No error has been found	1453768	711162	25	1
+BR_prod_d1_coarse_closed_proc__SAFE	BlobReopen	0	No error has been found	1432876	668955	25	1
+BR_prod_d1_coarse_open__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	292856	115650	11	1
+BR_prod_d1_fine_closed_power__SAFE	BlobReopen	0	No error has been found	1119916	563511	25	1
+BR_prod_d1_fine_closed_proc__SAFE	BlobReopen	0	No error has been found	1036536	498616	25	1
+BR_prod_d1_fine_open__SAFE	BlobReopen	0	No error has been found	2356966	1020200	25	1
+BR_prod_d1_noext__NoRetainedSyncInWindow	BlobReopen	12	Invariant NoRetainedSyncInWindow is violated	2005	1224	10	1
+BR_prod_d1_noext__RetainedSyncLE3	BlobReopen	12	Invariant RetainedSyncLE is violated	104486	48402	15	1
+BR_prod_d1_noext__RetainedSyncLE4	BlobReopen	0	No error has been found	165761	83186	24	1
+BR_prod_d1_noext__W_AckAfterReopen	BlobReopen	12	Invariant W_AckAfterReopen is violated	9278	4819	9	1
+BR_prod_d1_noext_both__SAFE	BlobReopen	0	No error has been found	165761	83186	24	1
+BR_prod_d1_noext_power__SAFE	BlobReopen	0	No error has been found	132979	70896	24	1
+BR_prod_d1_noext_proc__SAFE	BlobReopen	0	No error has been found	106012	53502	24	1
+BR_prod_d1_nonunix_closed__SAFE	BlobReopen	0	No error has been found	1960999	911158	25	1
+BR_prod_d1_nonunix_noext__SAFE	BlobReopen	0	No error has been found	165761	83186	24	1
+BR_prod_d1_nonunix_off_closed__SAFE	BlobReopen	0	No error has been found	2208832	1017382	25	1
+BR_prod_d1_nonunix_off_noext__SAFE	BlobReopen	0	No error has been found	183155	92858	24	1
+BR_prod_fine_closed_power__SAFE	BlobReopen	0	No error has been found	1085358	516995	22	1
+BR_prod_fine_closed_proc__SAFE	BlobReopen	0	No error has been found	1159085	555817	22	1
+BR_prod_fine_open__SAFE	BlobReopen	0	No error has been found	2524565	1045043	22	1
+BR_prod_noext__NoRetainedSyncInWindow	BlobReopen	12	Invariant NoRetainedSyncInWindow is violated	1030	610	8	1
+BR_prod_noext__RetainedSyncLE5	BlobReopen	12	Invariant RetainedSyncLE is violated	73589	32861	12	1
+BR_prod_noext__RetainedSyncLE6	BlobReopen	0	No error has been found	158945	75873	21	1
+BR_prod_noext__W_AckAfterReopen	BlobReopen	12	Invariant W_AckAfterReopen is violated	5195	2851	7	1
+BR_prod_noext_both__SAFE	BlobReopen	0	No error has been found	158945	75873	21	1
+BR_prod_noext_power__SAFE	BlobReopen	0	No error has been found	122704	61750	21	1
+BR_prod_noext_proc__SAFE	BlobReopen	0	No error has been found	130687	66451	21	1
+BR_prod_nonunix_closed__SAFE	BlobReopen	0	No error has been found	1945630	867481	22	1
+BR_prod_nonunix_noext__SAFE	BlobReopen	0	No error has been found	158945	75873	21	1
+BR_prod_nonunix_off_closed__SAFE	BlobReopen	0	No error has been found	1577265	653682	22	1
+BR_prod_nonunix_off_noext__SAFE	BlobReopen	0	No error has been found	113374	49988	21	1
+BR_seed_coarse_closed_power__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	344108	159276	12	1
+BR_seed_coarse_closed_proc__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	223955	108001	11	1
+BR_seed_coarse_open__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	180330	82335	10	1
+BR_seed_d1_coarse_closed_power__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	363912	167470	13	1
+BR_seed_d1_coarse_closed_proc__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	258366	114572	12	1
+BR_seed_d1_coarse_open__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	301615	120604	11	1
+BR_seed_d1_fine_closed_power__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	306082	141673	13	1
+BR_seed_d1_fine_closed_proc__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	195205	89911	13	1
+BR_seed_d1_fine_open__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	420284	170739	12	1
+BR_seed_d1_noext__NoRetainedSyncInWindow	BlobReopen	0	No error has been found	32147	17885	23	1
+BR_seed_d1_noext__W_AckAfterReopen	BlobReopen	12	Invariant W_AckAfterReopen is violated	8595	4432	9	1
+BR_seed_d1_noext_both__SAFE	BlobReopen	0	No error has been found	152088	76958	23	1
+BR_seed_d1_noext_power__SAFE	BlobReopen	0	No error has been found	123587	65796	23	1
+BR_seed_d1_noext_proc__SAFE	BlobReopen	0	No error has been found	95311	49013	23	1
+BR_seed_d1_nonunix_closed__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	341926	148751	13	1
+BR_seed_d1_nonunix_noext__SAFE	BlobReopen	0	No error has been found	152088	76958	23	1
+BR_seed_d1_nonunix_off_closed__SAFE	BlobReopen	0	No error has been found	2208832	1017382	25	1
+BR_seed_d1_nonunix_off_noext__SAFE	BlobReopen	0	No error has been found	183155	92858	24	1
+BR_seed_exist_coarse_closed_power__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	28036	17679	9	1
+BR_seed_exist_coarse_closed_proc__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	21395	13877	9	1
+BR_seed_exist_coarse_open__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	110349	54755	9	1
+BR_seed_exist_d1_coarse_closed_power__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	20870	12317	9	1
+BR_seed_exist_d1_coarse_closed_proc__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	25117	15180	9	1
+BR_seed_exist_d1_coarse_open__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	76260	37345	9	1
+BR_seed_exist_d1_fine_closed_power__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	22301	13266	9	1
+BR_seed_exist_d1_fine_closed_proc__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	27647	16966	9	1
+BR_seed_exist_d1_fine_open__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	83130	40296	8	1
+BR_seed_exist_d1_noext__NoRetainedSyncInWindow	BlobReopen	0	No error has been found	36895	21109	23	1
+BR_seed_exist_d1_noext__W_AckAfterReopen	BlobReopen	12	Invariant W_AckAfterReopen is violated	10561	5663	8	1
+BR_seed_exist_d1_noext_both__SAFE	BlobReopen	12	Invariant EntrySound is violated	525	308	5	1
+BR_seed_exist_d1_noext_power__SAFE	BlobReopen	12	Invariant EntrySound is violated	721	474	7	1
+BR_seed_exist_d1_noext_proc__SAFE	BlobReopen	12	Invariant EntrySound is violated	506	354	6	1
+BR_seed_exist_d1_nonunix_closed__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	24613	14423	9	1
+BR_seed_exist_d1_nonunix_noext__SAFE	BlobReopen	12	Invariant EntrySound is violated	387	229	5	1
+BR_seed_exist_d1_nonunix_off_closed__SAFE	BlobReopen	0	No error has been found	2208832	1017382	25	1
+BR_seed_exist_d1_nonunix_off_noext__SAFE	BlobReopen	0	No error has been found	183155	92858	24	1
+BR_seed_exist_fine_closed_power__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	28653	17792	9	1
+BR_seed_exist_fine_closed_proc__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	23582	14483	9	1
+BR_seed_exist_fine_open__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	66387	34797	9	1
+BR_seed_exist_noext__NoRetainedSyncInWindow	BlobReopen	0	No error has been found	21198	10251	21	1
+BR_seed_exist_noext__W_AckAfterReopen	BlobReopen	12	Invariant W_AckAfterReopen is violated	4113	2367	8	1
+BR_seed_exist_noext_both__SAFE	BlobReopen	12	Invariant EntrySound is violated	551	325	6	1
+BR_seed_exist_noext_power__SAFE	BlobReopen	12	Invariant EntrySound is violated	599	405	6	1
+BR_seed_exist_noext_proc__SAFE	BlobReopen	12	Invariant EntrySound is violated	478	346	6	1
+BR_seed_exist_nonunix_closed__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	45644	28186	9	1
+BR_seed_exist_nonunix_noext__SAFE	BlobReopen	12	Invariant EntrySound is violated	539	318	5	1
+BR_seed_exist_nonunix_off_closed__SAFE	BlobReopen	0	No error has been found	1577265	653682	22	1
+BR_seed_exist_nonunix_off_noext__SAFE	BlobReopen	0	No error has been found	113374	49988	21	1
+BR_seed_fine_closed_power__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	265982	127300	12	1
+BR_seed_fine_closed_proc__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	164169	82345	11	1
+BR_seed_fine_open__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	371520	162791	11	1
+BR_seed_noext__NoRetainedSyncInWindow	BlobReopen	0	No error has been found	19206	9063	21	1
+BR_seed_noext__W_AckAfterReopen	BlobReopen	12	Invariant W_AckAfterReopen is violated	3594	2135	8	1
+BR_seed_noext_both__SAFE	BlobReopen	0	No error has been found	129970	60519	21	1
+BR_seed_noext_power__SAFE	BlobReopen	0	No error has been found	104520	51422	21	1
+BR_seed_noext_proc__SAFE	BlobReopen	0	No error has been found	105794	52719	21	1
+BR_seed_nonunix_closed__SAFE	BlobReopen	12	Invariant NoAckNonDurable is violated	261702	123756	11	1
+BR_seed_nonunix_noext__SAFE	BlobReopen	0	No error has been found	129970	60519	21	1
+BR_seed_nonunix_off_closed__SAFE	BlobReopen	0	No error has been found	1577265	653682	22	1
+BR_seed_nonunix_off_noext__SAFE	BlobReopen	0	No error has been found	113374	49988	21	1

@@ -1,0 +1,64 @@
+name	module	exit	result	generated	distinct	depth	finished
+SB_a__AuthChatAgree	SplitBoot	0	No error has been found	11106310	6742594	41	1
+SB_a__FailClosedI	SplitBoot	0	No error has been found	11106310	6742594	41	1
+SB_a__MemChatAgreeFI	SplitBoot	0	No error has been found	11106310	6742594	41	1
+SB_a__MemChatAgreeQR	SplitBoot	0	No error has been found	11106310	6742594	41	1
+SB_a__NoHiddenRewriteI	SplitBoot	0	No error has been found	11106310	6742594	41	1
+SB_a__NoLostMemoryItem	SplitBoot	0	No error has been found	11106310	6742594	41	1
+SB_a__NoPlainOverCompound	SplitBoot	0	No error has been found	11106310	6742594	41	1
+SB_a__NoSilentRevert	SplitBoot	0	No error has been found	11106310	6742594	41	1
+SB_a__RegSound	SplitBoot	0	No error has been found	11106310	6742594	41	1
+SB_a__ReloadAgreeI	SplitBoot	0	No error has been found	11106310	6742594	41	1
+SB_a__W_Bf	SplitBoot	12	Invariant W_Bf is violated	31	25	3	1
+SB_a__W_Pu	SplitBoot	0	No error has been found	11106310	6742594	41	1
+SB_a_sm_noreopen__RewriteAfterBoot	SplitBoot	13	Temporal property RewriteAfterBoot was violated	140039	105299	15	1
+SB_a_sm_reopen__BootClears	SplitBoot	0	No error has been found	2941894	2064434	41	1
+SB_a_sm_reopen__IndClears	SplitBoot	13	Temporal property IndClears was violated	97004	75318	13	1
+SB_a_sm_reopen__PendClears	SplitBoot	0	No error has been found	2941894	2064434	41	1
+SB_a_sm_reopen__RegistrationLive	SplitBoot	13	Temporal property RegistrationLive was violated	69347	54244	13	1
+SB_a_sm_reopen__RewriteAfterBoot	SplitBoot	0	No error has been found	2941894	2064434	41	1
+SB_b__AuthChatAgree	SplitBoot	0	No error has been found	9563974	5919602	41	1
+SB_b__FailClosedI	SplitBoot	0	No error has been found	9563974	5919602	41	1
+SB_b__MemChatAgreeFI	SplitBoot	0	No error has been found	9563974	5919602	41	1
+SB_b__MemChatAgreeQR	SplitBoot	0	No error has been found	9563974	5919602	41	1
+SB_b__NoHiddenRewriteI	SplitBoot	0	No error has been found	9563974	5919602	41	1
+SB_b__NoLostMemoryItem	SplitBoot	0	No error has been found	9563974	5919602	41	1
+SB_b__NoPlainOverCompound	SplitBoot	0	No error has been found	9563974	5919602	41	1
+SB_b__NoSilentRevert	SplitBoot	0	No error has been found	9563974	5919602	41	1
+SB_b__RegSound	SplitBoot	0	No error has been found	9563974	5919602	41	1
+SB_b__ReloadAgreeI	SplitBoot	0	No error has been found	9563974	5919602	41	1
+SB_b__W_Bf	SplitBoot	12	Invariant W_Bf is violated	31	25	3	1
+SB_b__W_Pu	SplitBoot	0	No error has been found	9563974	5919602	41	1
+SB_b_sm_noreopen__RewriteAfterBoot	SplitBoot	13	Temporal property RewriteAfterBoot was violated	102797	75930	14	1
+SB_b_sm_reopen__BootClears	SplitBoot	0	No error has been found	1818078	1269466	41	1
+SB_b_sm_reopen__IndClears	SplitBoot	13	Temporal property IndClears was violated	95039	71479	14	1
+SB_b_sm_reopen__PendClears	SplitBoot	0	No error has been found	1818078	1269466	41	1
+SB_b_sm_reopen__RegistrationLive	SplitBoot	13	Temporal property RegistrationLive was violated	95602	71847	14	1
+SB_b_sm_reopen__RewriteAfterBoot	SplitBoot	0	No error has been found	1818078	1269466	41	1
+SB_nobf__AuthChatAgree	SplitBoot	0	No error has been found	8819084	5498940	41	1
+SB_nobf__FailClosedI	SplitBoot	0	No error has been found	8819084	5498940	41	1
+SB_nobf__MemChatAgreeFI	SplitBoot	0	No error has been found	8819084	5498940	41	1
+SB_nobf__MemChatAgreeQR	SplitBoot	0	No error has been found	8819084	5498940	41	1
+SB_nobf__NoHiddenRewriteI	SplitBoot	0	No error has been found	8819084	5498940	41	1
+SB_nobf__NoLostMemoryItem	SplitBoot	0	No error has been found	8819084	5498940	41	1
+SB_nobf__NoPlainOverCompound	SplitBoot	0	No error has been found	8819084	5498940	41	1
+SB_nobf__NoSilentRevert	SplitBoot	0	No error has been found	8819084	5498940	41	1
+SB_nobf__RegSound	SplitBoot	0	No error has been found	8819084	5498940	41	1
+SB_none__AuthChatAgree	SplitBoot	0	No error has been found	11905798	7084738	41	1
+SB_none__FailClosedI	SplitBoot	0	No error has been found	11905798	7084738	41	1
+SB_none__MemChatAgreeFI	SplitBoot	0	No error has been found	11905798	7084738	41	1
+SB_none__MemChatAgreeQR	SplitBoot	12	Invariant MemChatAgreeQR is violated	5738	4417	7	1
+SB_none__NoHiddenRewriteI	SplitBoot	0	No error has been found	11905798	7084738	41	1
+SB_none__NoLostMemoryItem	SplitBoot	0	No error has been found	11905798	7084738	41	1
+SB_none__NoPlainOverCompound	SplitBoot	12	Invariant NoPlainOverCompound is violated	1737	1384	6	1
+SB_none__NoSilentRevert	SplitBoot	0	No error has been found	11905798	7084738	41	1
+SB_none__RegSound	SplitBoot	0	No error has been found	11905798	7084738	41	1
+SB_none__ReloadAgreeI	SplitBoot	0	No error has been found	11905798	7084738	41	1
+SB_none__W_Bf	SplitBoot	12	Invariant W_Bf is violated	31	25	3	1
+SB_none__W_Pu	SplitBoot	12	Invariant W_Pu is violated	1938	1552	6	1
+SB_none_sm_noreopen__RewriteAfterBoot	SplitBoot	13	Temporal property RewriteAfterBoot was violated	128796	94205	14	1
+SB_none_sm_reopen__BootClears	SplitBoot	0	No error has been found	3526166	2438978	41	1
+SB_none_sm_reopen__IndClears	SplitBoot	13	Temporal property IndClears was violated	78205	59436	13	1
+SB_none_sm_reopen__PendClears	SplitBoot	0	No error has been found	3526166	2438978	41	1
+SB_none_sm_reopen__RegistrationLive	SplitBoot	13	Temporal property RegistrationLive was violated	57633	44063	12	1
+SB_none_sm_reopen__RewriteAfterBoot	SplitBoot	0	No error has been found	3526166	2438978	41	1

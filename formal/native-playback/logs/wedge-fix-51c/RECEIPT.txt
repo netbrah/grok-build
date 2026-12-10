@@ -1,0 +1,10 @@
+host: Apple M4 Max, Darwin arm64
+java: openjdk version "25.0.1" 2025-10-21
+tla2tools: TLC2 2026.11.19 rev bc1b506, sha256 fdffef247f563ef6edbfd44958d2a82db79e7564e07cb673262d896353fa6713
+model: spec/WedgeFix.tla blob a6a9ae9b7a7601008b988148546c89aef30c339b (standalone, unchanged)
+prod: netbrah/grok-build PR #51 af20dcb5 (read-only): B_anchor cc3546d9 (legacy_anchor = digest(authority.json) at load, jsonl/mod.rs:3448, and on an acked ordinary commit, mutations.rs:193; prepare_rewrite anchors previous_authority_digest on it, persistence.rs:1789-1838; memory-side CAS Disk = mak, mutations.rs:362-380; storage CAS and re-CAS, jsonl:2372-2381)
+cmd: JAVA=<homebrew openjdk> TLA2TOOLS=<path to tla2tools.jar> MODULE=WedgeFix LIST=wedge-fix-cfgs.txt OUT=logs/wf-51c WORKERS=1 ./run-reconcile.sh
+cfg list: wedge-fix-cfgs.txt (104), the 631c0580 receipt set; every result, generated, distinct and depth equals logs/wedge-fix (0 differences)
+logs with Finished in: 104 of 104
+raw TLC logs are kept off-repo; summary.tsv has every result
+run ended: 2026-12-08 12:00 EST

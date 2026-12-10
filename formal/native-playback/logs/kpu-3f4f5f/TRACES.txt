@@ -1,0 +1,211 @@
+PA_off_u1a_admitted_native__MB_C2 (length 10)
+  1 Initial predicate: landed=FALSE; md=FALSE; mg=1; ap="idl ...
+  2 BaseA: prep=[h |-> 0, g |-> 1, sendOk |-> TRUE]; pc="commit"
+  3 BaseA: landed=TRUE; hist=1; lands=1
+  4 BaseA: md=TRUE; refs=1; pc="build"; retries=1; last="race"
+  5 BaseA: landed=FALSE; prep=[h |-> 1, g |-> 1, sendOk |-> TRUE]; pc="commit"
+  6 BaseA: landed=TRUE; hist=2; lands=2
+  7 BaseA: refs=2; pc="build"; retries=2
+  8 BaseA: landed=FALSE; prep=[h |-> 2, g |-> 1, sendOk |-> TRUE]; pc="commit"
+  9 BaseA: md=FALSE; mg=2; nats=1; dg=2
+  10 BaseA: refs=3; pc="failed"; code="native_history_stale_durable"; quiet=1; last="durable"
+PA_off_u1a_big__MB_C2 (length 10)
+  1 Initial predicate: landed=FALSE; md=FALSE; mg=1; ap="idl ...
+  2 BaseA: prep=[h |-> 0, g |-> 1, sendOk |-> TRUE]; pc="commit"
+  3 BaseA: landed=TRUE; hist=1; lands=1
+  4 BaseA: dg=2; divs=1
+  5 BaseA: refs=1; pc="build"; retries=1; last="race"
+  6 BaseA: landed=FALSE; prep=[h |-> 1, g |-> 1, sendOk |-> TRUE]; pc="commit"
+  7 BaseA: landed=TRUE; hist=2; lands=2
+  8 BaseA: refs=2; pc="build"; retries=2
+  9 BaseA: landed=FALSE; prep=[h |-> 2, g |-> 1, sendOk |-> TRUE]; pc="commit"
+  10 BaseA: refs=3; pc="failed"; code="native_history_stale_durable"; quiet=1; last="durable"
+PA_off_u1a_unadmitted_skew__MB_R22 (length 3)
+  1 Initial predicate: landed=FALSE; md=FALSE; mg=1; ap="idl ...
+  2 BaseA: prep=[h |-> 0, g |-> 1, sendOk |-> FALSE]; pc="commit"
+  3 BaseA: md=TRUE; refs=1; pc="build"; quiet=1; retries=1; last="rewrite"
+PA_off_u2a_unadmitted_skew__MB_R22 (length 3)
+  1 Initial predicate: landed=FALSE; md=FALSE; mg=1; ap="idl ...
+  2 BaseA: prep=[h |-> 0, g |-> 1, sendOk |-> FALSE]; pc="commit"
+  3 BaseA: md=TRUE; refs=1; pc="build"; quiet=1; retries=1; last="rewrite"
+RT_kpu3_t4__W_NoRefusal (length 4)
+  1 Initial predicate: s3reached=FALSE; events=0; reqAdm=FAL ...
+  2 Begin: tools=[nonMcp |-> TRUE, mcp |-> FALSE, pair |-> FALSE]; prompts=1; inTurn=TRUE
+  3 MidEvent: events=1; eventInPrompt=TRUE; cfg=[b |-> "msgs", sst |-> FALSE]
+  4 Iter: refusedInPrompt=TRUE; refusals=1; out="refused_fast"; iters=1; everRefused=TRUE; stored="Selected"; inTurn=FALSE; m3="Selected"
+RT_kpu3_t5__W_NoDemote (length 3)
+  1 Initial predicate: s3reached=FALSE; events=0; reqAdm=FAL ...
+  2 Begin: tools=[nonMcp |-> TRUE, mcp |-> FALSE, pair |-> FALSE]; prompts=1; inTurn=TRUE
+  3 Iter: s3reached=TRUE; reqAdm=TRUE; out="ok"; iters=1; stored="Inactive"; sent=[b |-> "msgs", raw |-> FALSE, d2 |-> TRUE, mode |-> "Inactive"]; m3="Inactive"
+RT_kpu3_t5_mut_apex__Site3Agree (length 3)
+  1 Initial predicate: s3reached=FALSE; events=0; reqAdm=FAL ...
+  2 Begin: tools=[nonMcp |-> TRUE, mcp |-> FALSE, pair |-> FALSE]; prompts=1; inTurn=TRUE
+  3 Iter: s3reached=TRUE; reqAdm=TRUE; out="ok"; iters=1; stored="Inactive"; sent=[b |-> "msgs", raw |-> FALSE, d2 |-> TRUE, mode |-> "Inactive"]; m3="Selected"
+SAU_kpu3__NoNormalFlowRefusal (length 2)
+  1 Initial predicate: out="none"; reqAdm=FALSE; h2=FALSE; h ...
+  2 Turn: out="refused_fast"; h3=TRUE; row=[b |-> "msgs", sst |-> TRUE]; stored="Selected"; e1=TRUE; turns=1; m2="Inactive"; m3="Selected"
+SAU_kpu3__SelectedImpliesAdmitted (length 2)
+  1 Initial predicate: out="none"; reqAdm=FALSE; h2=FALSE; h ...
+  2 Turn: out="refused_fast"; h3=TRUE; row=[b |-> "msgs", sst |-> TRUE]; stored="Selected"; e1=TRUE; turns=1; m2="Inactive"; m3="Selected"
+SA_kpu3__NoNormalFlowRefusal (length 2)
+  1 Initial predicate: out="none"; reqAdm=FALSE; h2=FALSE; h ...
+  2 Turn: out="refused_fast"; h3=TRUE; row=[b |-> "msgs", sst |-> TRUE]; stored="Selected"; e1=TRUE; turns=1; m2="Inactive"; m3="Inactive"
+SA_kpu3__SelectedImpliesAdmitted (length 2)
+  1 Initial predicate: out="none"; reqAdm=FALSE; h2=FALSE; h ...
+  2 Turn: out="refused_fast"; h3=TRUE; row=[b |-> "msgs", sst |-> TRUE]; stored="Selected"; e1=TRUE; turns=1; m2="Inactive"; m3="Inactive"
+SHR_kpu3_unadmitted_skew__W_NoDefect (length 3)
+  1 Initial predicate: landed=FALSE; md=FALSE; mg=1; prep=[h ...
+  2 Build: prep=[h |-> 0, g |-> 1, sendOk |-> FALSE]; pc="commit"
+  3 CommitR2: md=TRUE; refs=1; pc="failed"; quiet=1; last="defect"
+SHR_u1a_admitted_lateack_native__MB_C2 (length 10)
+  1 Initial predicate: landed=FALSE; md=FALSE; mg=1; prep=[h ...
+  2 Build: prep=[h |-> 0, g |-> 1, sendOk |-> TRUE]; pc="commit"
+  3 Land: landed=TRUE; hist=1; lands=1
+  4 LateAck: dg=2; divs=1
+  5 CommitR2: refs=1; pc="build"; retries=1; last="race"
+  6 Build: landed=FALSE; prep=[h |-> 1, g |-> 1, sendOk |-> TRUE]; pc="commit"
+  7 Land: landed=TRUE; hist=2; lands=2
+  8 CommitR2: refs=2; pc="build"; retries=2
+  9 Build: landed=FALSE; prep=[h |-> 2, g |-> 1, sendOk |-> TRUE]; pc="commit"
+  10 CommitR2: refs=3; pc="failed"; quiet=1; last="durable"
+SHR_u1a_admitted_native__MB_C2 (length 10)
+  1 Initial predicate: landed=FALSE; md=FALSE; mg=1; prep=[h ...
+  2 Build: prep=[h |-> 0, g |-> 1, sendOk |-> TRUE]; pc="commit"
+  3 Land: landed=TRUE; hist=1; lands=1
+  4 CommitR2: md=TRUE; refs=1; pc="build"; retries=1; last="race"
+  5 Build: landed=FALSE; prep=[h |-> 1, g |-> 1, sendOk |-> TRUE]; pc="commit"
+  6 Land: landed=TRUE; hist=2; lands=2
+  7 CommitR2: refs=2; pc="build"; retries=2
+  8 Build: landed=FALSE; prep=[h |-> 2, g |-> 1, sendOk |-> TRUE]; pc="commit"
+  9 NativeOK: md=FALSE; mg=2; nats=1; dg=2
+  10 CommitR2: refs=3; pc="failed"; quiet=1; last="durable"
+SHR_u1a_big__MB_C2 (length 10)
+  1 Initial predicate: landed=FALSE; md=FALSE; mg=1; prep=[h ...
+  2 Build: prep=[h |-> 0, g |-> 1, sendOk |-> TRUE]; pc="commit"
+  3 Land: landed=TRUE; hist=1; lands=1
+  4 LateAck: dg=2; divs=1
+  5 CommitR2: refs=1; pc="build"; retries=1; last="race"
+  6 Build: landed=FALSE; prep=[h |-> 1, g |-> 1, sendOk |-> TRUE]; pc="commit"
+  7 Land: landed=TRUE; hist=2; lands=2
+  8 CommitR2: refs=2; pc="build"; retries=2
+  9 Build: landed=FALSE; prep=[h |-> 2, g |-> 1, sendOk |-> TRUE]; pc="commit"
+  10 CommitR2: refs=3; pc="failed"; quiet=1; last="durable"
+SHR_u1a_big__NoDurableRefusal (length 4)
+  1 Initial predicate: landed=FALSE; md=FALSE; mg=1; prep=[h ...
+  2 Build: prep=[h |-> 0, g |-> 1, sendOk |-> TRUE]; pc="commit"
+  3 LateAck: dg=2; divs=1
+  4 CommitR2: md=TRUE; mg=2; refs=1; pc="build"; quiet=1; retries=1; last="durable"
+SHR_u1a_big__W_NoDone (length 11)
+  1 Initial predicate: landed=FALSE; md=FALSE; mg=1; prep=[h ...
+  2 Build: prep=[h |-> 0, g |-> 1, sendOk |-> TRUE]; pc="commit"
+  3 CommitR2: md=TRUE; mg=2; pc="build"; dg=2; iters=1; hist=1
+  4 Build: prep=[h |-> 1, g |-> 2, sendOk |-> TRUE]; pc="commit"
+  5 CommitR2: mg=3; pc="build"; dg=3; iters=2; hist=2
+  6 Build: prep=[h |-> 2, g |-> 3, sendOk |-> TRUE]; pc="commit"
+  7 CommitR2: mg=4; pc="build"; dg=4; iters=3; hist=3
+  8 Build: prep=[h |-> 3, g |-> 4, sendOk |-> TRUE]; pc="commit"
+  9 CommitR2: mg=5; pc="build"; dg=5; iters=4; hist=4
+  10 Build: prep=[h |-> 4, g |-> 5, sendOk |-> TRUE]; pc="commit"
+  11 CommitR2: mg=6; pc="done"; dg=6; iters=5; hist=5
+SHR_u1a_big__W_NoRace (length 4)
+  1 Initial predicate: landed=FALSE; md=FALSE; mg=1; prep=[h ...
+  2 Build: prep=[h |-> 0, g |-> 1, sendOk |-> TRUE]; pc="commit"
+  3 Land: landed=TRUE; hist=1; lands=1
+  4 CommitR2: md=TRUE; refs=1; pc="build"; retries=1; last="race"
+SHR_u1a_stress3durable__MB_C2 (length 10)
+  1 Initial predicate: landed=FALSE; md=FALSE; mg=1; prep=[h ...
+  2 Build: prep=[h |-> 0, g |-> 1, sendOk |-> TRUE]; pc="commit"
+  3 Land: landed=TRUE; hist=1; lands=1
+  4 LateAck: dg=2; divs=1
+  5 CommitR2: refs=1; pc="build"; retries=1; last="race"
+  6 Build: landed=FALSE; prep=[h |-> 1, g |-> 1, sendOk |-> TRUE]; pc="commit"
+  7 Land: landed=TRUE; hist=2; lands=2
+  8 CommitR2: refs=2; pc="build"; retries=2
+  9 Build: landed=FALSE; prep=[h |-> 2, g |-> 1, sendOk |-> TRUE]; pc="commit"
+  10 CommitR2: refs=3; pc="failed"; quiet=1; last="durable"
+SHR_u1a_unadmitted_lateack_skew__MB_R22 (length 3)
+  1 Initial predicate: landed=FALSE; md=FALSE; mg=1; prep=[h ...
+  2 Build: prep=[h |-> 0, g |-> 1, sendOk |-> FALSE]; pc="commit"
+  3 CommitR2: md=TRUE; refs=1; pc="build"; quiet=1; retries=1; last="rewrite"
+SHR_u1a_unadmitted_skew__MB_R22 (length 3)
+  1 Initial predicate: landed=FALSE; md=FALSE; mg=1; prep=[h ...
+  2 Build: prep=[h |-> 0, g |-> 1, sendOk |-> FALSE]; pc="commit"
+  3 CommitR2: md=TRUE; refs=1; pc="build"; quiet=1; retries=1; last="rewrite"
+SHR_u2a_big__NoDurableRefusal (length 4)
+  1 Initial predicate: landed=FALSE; md=FALSE; mg=1; prep=[h ...
+  2 Build: prep=[h |-> 0, g |-> 1, sendOk |-> TRUE]; pc="commit"
+  3 LateAck: dg=2; divs=1
+  4 CommitR2: md=TRUE; mg=2; refs=1; pc="build"; dretries=1; quiet=1; last="durable"
+SHR_u2a_big__W_NoDone (length 11)
+  1 Initial predicate: landed=FALSE; md=FALSE; mg=1; prep=[h ...
+  2 Build: prep=[h |-> 0, g |-> 1, sendOk |-> TRUE]; pc="commit"
+  3 CommitR2: md=TRUE; mg=2; pc="build"; dg=2; iters=1; hist=1
+  4 Build: prep=[h |-> 1, g |-> 2, sendOk |-> TRUE]; pc="commit"
+  5 CommitR2: mg=3; pc="build"; dg=3; iters=2; hist=2
+  6 Build: prep=[h |-> 2, g |-> 3, sendOk |-> TRUE]; pc="commit"
+  7 CommitR2: mg=4; pc="build"; dg=4; iters=3; hist=3
+  8 Build: prep=[h |-> 3, g |-> 4, sendOk |-> TRUE]; pc="commit"
+  9 CommitR2: mg=5; pc="build"; dg=5; iters=4; hist=4
+  10 Build: prep=[h |-> 4, g |-> 5, sendOk |-> TRUE]; pc="commit"
+  11 CommitR2: mg=6; pc="done"; dg=6; iters=5; hist=5
+SHR_u2a_big__W_NoRace (length 4)
+  1 Initial predicate: landed=FALSE; md=FALSE; mg=1; prep=[h ...
+  2 Build: prep=[h |-> 0, g |-> 1, sendOk |-> TRUE]; pc="commit"
+  3 Land: landed=TRUE; hist=1; lands=1
+  4 CommitR2: md=TRUE; refs=1; pc="build"; retries=1; last="race"
+SHR_u2a_stress3durable__MB_C2 (length 10)
+  1 Initial predicate: landed=FALSE; md=FALSE; mg=1; prep=[h ...
+  2 Build: prep=[h |-> 0, g |-> 1, sendOk |-> TRUE]; pc="commit"
+  3 LateAck: dg=2; divs=1
+  4 CommitR2: md=TRUE; mg=2; refs=1; pc="build"; dretries=1; quiet=1; last="durable"
+  5 Build: prep=[h |-> 0, g |-> 2, sendOk |-> TRUE]; pc="commit"
+  6 NativeOK: md=FALSE; mg=3; nats=1; dg=3
+  7 CommitR2: md=TRUE; refs=2; pc="build"; dretries=2; quiet=2
+  8 Build: prep=[h |-> 0, g |-> 3, sendOk |-> TRUE]; pc="commit"
+  9 NativeOK: md=FALSE; mg=4; nats=2; dg=4
+  10 CommitR2: refs=3; pc="failed"; quiet=3
+SHR_u2a_unadmitted_lateack_skew__MB_R22 (length 3)
+  1 Initial predicate: landed=FALSE; md=FALSE; mg=1; prep=[h ...
+  2 Build: prep=[h |-> 0, g |-> 1, sendOk |-> FALSE]; pc="commit"
+  3 CommitR2: md=TRUE; refs=1; pc="build"; quiet=1; retries=1; last="rewrite"
+SHR_u2a_unadmitted_skew__MB_R22 (length 3)
+  1 Initial predicate: landed=FALSE; md=FALSE; mg=1; prep=[h ...
+  2 Build: prep=[h |-> 0, g |-> 1, sendOk |-> FALSE]; pc="commit"
+  3 CommitR2: md=TRUE; refs=1; pc="build"; quiet=1; retries=1; last="rewrite"
+SHR_u3a_big__NoDurableRefusal (length 4)
+  1 Initial predicate: landed=FALSE; md=FALSE; mg=1; prep=[h ...
+  2 Build: prep=[h |-> 0, g |-> 1, sendOk |-> TRUE]; pc="commit"
+  3 LateAck: dg=2; divs=1
+  4 CommitR2: md=TRUE; mg=2; refs=1; pc="build"; dretries=1; quiet=1; last="durable"
+SHR_u3a_big__W_NoDone (length 11)
+  1 Initial predicate: landed=FALSE; md=FALSE; mg=1; prep=[h ...
+  2 Build: prep=[h |-> 0, g |-> 1, sendOk |-> TRUE]; pc="commit"
+  3 CommitR2: md=TRUE; mg=2; pc="build"; dg=2; iters=1; hist=1
+  4 Build: prep=[h |-> 1, g |-> 2, sendOk |-> TRUE]; pc="commit"
+  5 CommitR2: mg=3; pc="build"; dg=3; iters=2; hist=2
+  6 Build: prep=[h |-> 2, g |-> 3, sendOk |-> TRUE]; pc="commit"
+  7 CommitR2: mg=4; pc="build"; dg=4; iters=3; hist=3
+  8 Build: prep=[h |-> 3, g |-> 4, sendOk |-> TRUE]; pc="commit"
+  9 CommitR2: mg=5; pc="build"; dg=5; iters=4; hist=4
+  10 Build: prep=[h |-> 4, g |-> 5, sendOk |-> TRUE]; pc="commit"
+  11 CommitR2: mg=6; pc="done"; dg=6; iters=5; hist=5
+SHR_u3a_big__W_NoRace (length 4)
+  1 Initial predicate: landed=FALSE; md=FALSE; mg=1; prep=[h ...
+  2 Build: prep=[h |-> 0, g |-> 1, sendOk |-> TRUE]; pc="commit"
+  3 Land: landed=TRUE; hist=1; lands=1
+  4 CommitR2: md=TRUE; refs=1; pc="build"; retries=1; last="race"
+SHR_u3a_stress3durable__MB_C2 (length 10)
+  1 Initial predicate: landed=FALSE; md=FALSE; mg=1; prep=[h ...
+  2 Build: prep=[h |-> 0, g |-> 1, sendOk |-> TRUE]; pc="commit"
+  3 LateAck: dg=2; divs=1
+  4 CommitR2: md=TRUE; mg=2; refs=1; pc="build"; dretries=1; quiet=1; last="durable"
+  5 Build: prep=[h |-> 0, g |-> 2, sendOk |-> TRUE]; pc="commit"
+  6 NativeOK: md=FALSE; mg=3; nats=1; dg=3
+  7 CommitR2: md=TRUE; refs=2; pc="build"; dretries=2; quiet=2
+  8 Build: prep=[h |-> 0, g |-> 3, sendOk |-> TRUE]; pc="commit"
+  9 NativeOK: md=FALSE; mg=4; nats=2; dg=4
+  10 CommitR2: refs=3; pc="failed"; quiet=3
+SHR_u3a_unadmitted_skew__W_NoDefect (length 3)
+  1 Initial predicate: landed=FALSE; md=FALSE; mg=1; prep=[h ...
+  2 Build: prep=[h |-> 0, g |-> 1, sendOk |-> FALSE]; pc="commit"
+  3 CommitR2: md=TRUE; refs=1; pc="failed"; quiet=1; last="defect"
