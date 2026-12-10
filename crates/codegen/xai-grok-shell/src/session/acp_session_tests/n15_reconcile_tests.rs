@@ -2897,3 +2897,108 @@ fn kp_compact_window_new_tool_call_in_the_window_survives_and_its_later_result_p
         }
     });
 }
+
+/// kp-compact-summary: the turn starts a new tool call while the summary is being built, after
+/// the history read the summary comes from and before the retention read. The call, its result and
+/// the second result of the retained parallel set all land there. The window starts at the history
+/// read, so every one of them survives, in order after the summary.
+#[test]
+fn kp_compact_summary_window_new_tool_call_during_the_summary_survives() {
+    n15_local(async {
+        let fixture = kp_disc_parallel_pending_fixture(1).await;
+        let handle = fixture.session.actor.chat_state_handle.clone();
+        let new_call = |id: &str| xai_grok_sampling_types::ToolCall {
+            namespace: None,
+            id: id.into(),
+            name: "alpha__lookup".into(),
+            arguments: "{}".into(),
+        };
+        super::compaction::AFTER_HISTORY_READ.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                Box::pin(async move {
+                    handle.push_assistant_response(ConversationItem::assistant_tool_calls(vec![
+                        new_call("toolu_kp_sum_a"),
+                        new_call("toolu_kp_sum_b"),
+                    ]));
+                    handle.push_tool_result(ConversationItem::tool_result("toolu_kp_sum_a", "kp-sum result a"));
+                    handle.push_tool_result(ConversationItem::tool_result(
+                        KP_DISC_PAR_CALLS[1],
+                        format!("kp-disc result {}", KP_DISC_PAR_CALLS[1]),
+                    ));
+                })
+            }));
+        });
+        let mem = kp_disc_compact(&fixture).await;
+        assert_eq!(
+            kp_disc_result_ids(&mem),
+            [KP_DISC_PAR_CALLS[0], KP_DISC_PAR_CALLS[1], "toolu_kp_sum_a"],
+            "the call or result that landed during the summary was dropped: {}",
+            kp_disc_kinds(&mem)
+        );
+        let calls: Vec<String> = mem
+            .iter()
+            .filter_map(|item| match item {
+                ConversationItem::Assistant(assistant) => Some(assistant.tool_calls.iter().map(|c| c.id.to_string())),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert!(
+            calls.contains(&"toolu_kp_sum_a".to_string()) && calls.contains(&"toolu_kp_sum_b".to_string()),
+            "the new call was dropped: {calls:?}"
+        );
+    });
+}
+
+/// kp-compact-summary: a note lands while the summary is built, with nothing else in the window.
+#[test]
+fn kp_compact_summary_window_assistant_note_during_the_summary_survives() {
+    n15_local(async {
+        let fixture = kp_disc_parallel_pending_fixture(2).await;
+        let handle = fixture.session.actor.chat_state_handle.clone();
+        super::compaction::AFTER_HISTORY_READ.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                Box::pin(async move {
+                    handle.push_assistant_response(ConversationItem::assistant("kp-sum note during the summary"));
+                })
+            }));
+        });
+        let mem = kp_disc_compact(&fixture).await;
+        let text = String::from_utf8(n15_jsonl(&mem)).unwrap();
+        assert!(
+            text.contains("kp-sum note during the summary"),
+            "the note that landed during the summary was dropped: {}",
+            kp_disc_kinds(&mem)
+        );
+    });
+}
+
+/// kp-compact-summary, control for the shell tests above: an assistant item pushed outside the
+/// native capture makes a Selected send refuse (`native compound projection refused: Incomplete`)
+/// with no compaction at all, while the same fixture without it samples. So the window tests end
+/// on an Inactive send, and the refusal is not a compaction effect.
+#[test]
+fn kp_compact_control_assistant_outside_the_capture_refuses_a_selected_send_without_compaction() {
+    n15_local(async {
+        let clean = kp_disc_parallel_pending_fixture(2).await;
+        let turn = kp_bud_run(&clean, 1_000_000, true).await;
+        assert!(
+            !turn.samples().is_empty(),
+            "setup: the clean fixture must sample on a Selected send: {:?}",
+            n15_error_field(&turn.outcome, "message")
+        );
+        let touched = kp_disc_parallel_pending_fixture(2).await;
+        touched
+            .session
+            .actor
+            .chat_state_handle
+            .push_assistant_response(ConversationItem::assistant("kp-control outside the capture"));
+        touched.fifo_flush().await;
+        let turn = kp_bud_run(&touched, 1_000_000, true).await;
+        assert!(turn.samples().is_empty(), "the Selected send sampled with an item outside the capture");
+        assert_eq!(
+            n15_error_field(&turn.outcome, "message"),
+            "native compound projection refused: Incomplete"
+        );
+    });
+}
