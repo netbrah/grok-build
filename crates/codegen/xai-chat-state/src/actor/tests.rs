@@ -18549,6 +18549,7 @@ async fn kpfua_n17_error_after_the_capture_ack_fails_native_closed() {
         .unwrap();
     let (attempt, _items) = kpih_attempt_and_items();
     let before = kpih_stored_generation(&disk);
+    let shell_lease = lease.clone();
     super::mutations::FAIL_AFTER_CAPTURE_ACK
         .with(|fault| fault.set(Some(NativeUnavailable::InvalidReference)));
     let refused = handle
@@ -18563,6 +18564,11 @@ async fn kpfua_n17_error_after_the_capture_ack_fails_native_closed() {
         kpih_stored_generation(&disk) > before,
         "the acknowledged write is on disk: before={before:?} now={:?}",
         kpih_stored_generation(&disk)
+    );
+    assert_eq!(
+        shell_lease.reserve(1).err(),
+        Some(NativeUnavailable::InvalidReference),
+        "the shell's lease refuses further evidence for the rest of the turn"
     );
     assert_eq!(
         handle.read_native_history().await.err(),
