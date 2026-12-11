@@ -108,6 +108,16 @@ fn projection_changed_count(
         .count()
 }
 
+/// Test-only: fails the step that installs an acknowledged capture write (kp-fu-a, n17) with this
+/// reason, once. The persistence stub always acknowledges, and the real failures (a capacity
+/// overflow, a conflicting or invalid pending record) cannot be provoked through the handle.
+#[cfg(test)]
+thread_local! {
+    pub(super) static FAIL_AFTER_CAPTURE_ACK: std::cell::Cell<
+        Option<xai_grok_sampling_types::conversation::native_search_history::NativeUnavailable>,
+    > = const { std::cell::Cell::new(None) };
+}
+
 impl ChatStateActor {
     fn note_native_history_change(&mut self) {
         if let Some(revision) = self.state.native.history_revision.checked_add(1) {
@@ -1094,6 +1104,10 @@ impl ChatStateActor {
                     .max(candidate.bytes.len() as u64);
                 lease
                     .limit_generations(candidate.available_capture_bytes().unwrap_or(0), copies)?;
+                #[cfg(test)]
+                if let Some(reason) = FAIL_AFTER_CAPTURE_ACK.with(std::cell::Cell::take) {
+                    return Err(reason);
+                }
                 owner.primary_pending =
                     candidate.pending_primary(&lease, &attempts, &self.state.conversation)?;
                 self.state.native.checkpoint =

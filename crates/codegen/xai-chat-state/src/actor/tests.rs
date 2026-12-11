@@ -18528,3 +18528,58 @@ fn kp_retry_digest_cost_on_a_large_session() {
         per_compaction
     );
 }
+
+// ============================================================================
+// kp-fu-a (n17): an error after the capture write's acknowledgement fails native closed
+// ============================================================================
+
+/// The capture write is acknowledged and lands on disk, then the step that installs it in
+/// memory fails. The actor must not stay available with its memory behind the disk: it fails
+/// native history closed with that reason, on the lease and on the actor, and it says so.
+#[tokio::test]
+async fn kpfua_n17_error_after_the_capture_ack_fails_native_closed() {
+    use xai_grok_sampling_types::conversation::native_search_history::*;
+    let log = KpihWarnLog::default();
+    let _subscriber = tracing::subscriber::set_default(log.clone());
+    let disk = KpbDisk::default();
+    let (handle, token) = kpih_spawn(&disk, crate::actor::NativeTimeouts::PRODUCTION);
+    let lease = handle
+        .begin_native_primary_capture("mock".into(), "kpfua-n17".into(), 1, None)
+        .await
+        .unwrap();
+    let (attempt, _items) = kpih_attempt_and_items();
+    let before = kpih_stored_generation(&disk);
+    super::mutations::FAIL_AFTER_CAPTURE_ACK
+        .with(|fault| fault.set(Some(NativeUnavailable::InvalidReference)));
+    let refused = handle
+        .append_native_evidence(
+            "kpfua-n17".into(),
+            lease,
+            NativeEvidenceEvent::Attempt(std::sync::Arc::new(attempt)),
+        )
+        .await;
+    assert_eq!(refused.err(), Some(NativeUnavailable::InvalidReference));
+    assert!(
+        kpih_stored_generation(&disk) > before,
+        "the acknowledged write is on disk: before={before:?} now={:?}",
+        kpih_stored_generation(&disk)
+    );
+    assert_eq!(
+        handle.read_native_history().await.err(),
+        Some(NativeUnavailable::InvalidReference),
+        "memory is behind the disk, so the actor must be unavailable, not silently available"
+    );
+    assert_eq!(
+        handle
+            .begin_native_primary_capture("mock".into(), "kpfua-later".into(), 2, None)
+            .await
+            .err(),
+        Some(NativeUnavailable::InvalidReference),
+        "no later capture starts on top of the divergence"
+    );
+    let warned = log.site("capture_install");
+    assert_eq!(warned.len(), 1, "{:?}", log.all());
+    assert!(warned[0].starts_with("WARN "), "{}", warned[0]);
+    assert!(warned[0].contains("InvalidReference"), "{}", warned[0]);
+    token.cancel();
+}
