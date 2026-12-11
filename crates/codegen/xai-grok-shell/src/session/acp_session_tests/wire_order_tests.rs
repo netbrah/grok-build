@@ -117,6 +117,7 @@ async fn encode_selected(
     request.max_output_tokens = Some(512);
     request.search_admission = Some(admission);
     request.tools = vec![ToolSpec {
+        namespace: None,
         name: "refprobe__cluster_probe".into(),
         description: Some("Probe the cluster".into()),
         parameters: json!({"type":"object"}),

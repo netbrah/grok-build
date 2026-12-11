@@ -40,6 +40,103 @@ pub const FLAT_TOOL_NAME_DELIMITER: &str = "__";
 /// (`NB/codex-rs/codex-mcp/src/tools.rs:287-303`). Bare and non-MCP names pass through unnamespaced.
 pub const MCP_NAMESPACE_PREFIX: &str = "mcp__";
 
+/// Combined `len("mcp__" + server) + len(tool)` budget for a hosted-search namespace member.
+pub const HOSTED_MCP_NAME_BUDGET: usize = 128;
+
+/// `mcp__<server>`.
+#[must_use]
+pub fn mcp_namespace_for_server(server: &str) -> String {
+    format!("{MCP_NAMESPACE_PREFIX}{server}")
+}
+
+/// Byte length of the namespace name plus the bare tool name.
+#[must_use]
+pub fn hosted_mcp_combined_len(server: &str, tool: &str) -> usize {
+    MCP_NAMESPACE_PREFIX.len() + server.len() + tool.len()
+}
+
+/// `len("mcp__" + server) + len(tool) <= 128`.
+#[must_use]
+pub fn hosted_mcp_name_within_budget(server: &str, tool: &str) -> bool {
+    hosted_mcp_combined_len(server, tool) <= HOSTED_MCP_NAME_BUDGET
+}
+
+/// Pinned namespace description. The fork has no per-server description field.
+#[must_use]
+pub fn namespace_tools_description(server: &str) -> String {
+    format!("Tools for working with {server}.")
+}
+
+/// Split a catalog key `<server>__<tool>` that contains exactly one delimiter.
+#[must_use]
+pub fn split_mcp_catalog_key(name: &str) -> Option<(&str, &str)> {
+    let (server, tool) = name.split_once(FLAT_TOOL_NAME_DELIMITER)?;
+    if server.is_empty()
+        || tool.is_empty()
+        || server.contains(FLAT_TOOL_NAME_DELIMITER)
+        || tool.contains(FLAT_TOOL_NAME_DELIMITER)
+    {
+        return None;
+    }
+    Some((server, tool))
+}
+
+fn mcp_server_segment_ok(server: &str) -> bool {
+    let mut chars = server.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
+        _ => return false,
+    }
+    chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+}
+
+fn mcp_tool_segment_ok(tool: &str) -> bool {
+    !tool.is_empty() && tool.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+}
+
+/// Map a received `(namespace, bare name)` to the catalog key `<server>__<tool>`.
+///
+/// Strips `mcp__` exactly once, joins with `__`, and rejects a key that would
+/// fail MCP admission (empty segment, a second `__`, or an illegal character).
+#[must_use]
+pub fn catalog_key_from_mcp_namespace(namespace: &str, bare_name: &str) -> Option<String> {
+    let server = namespace.strip_prefix(MCP_NAMESPACE_PREFIX)?;
+    if server.is_empty() || server.contains(FLAT_TOOL_NAME_DELIMITER) {
+        return None;
+    }
+    if !mcp_server_segment_ok(server) || !mcp_tool_segment_ok(bare_name) {
+        return None;
+    }
+    if bare_name.contains(FLAT_TOOL_NAME_DELIMITER) {
+        return None;
+    }
+    let key = format!("{server}{FLAT_TOOL_NAME_DELIMITER}{bare_name}");
+    split_mcp_catalog_key(&key)?;
+    Some(key)
+}
+
+/// Name the shell executes, or the name a non-Responses wire projects.
+///
+/// `None` namespace keeps the stored name. `Some` maps through
+/// [`catalog_key_from_mcp_namespace`]. An unknown namespace or a key that
+/// does not validate returns `None` (the caller surfaces an error; it does
+/// not panic and does not rewrite the stored [`crate::ToolCall`]).
+#[must_use]
+pub fn executed_catalog_key(namespace: Option<&str>, name: &str) -> Option<String> {
+    match namespace {
+        None => Some(name.to_owned()),
+        Some(namespace) => catalog_key_from_mcp_namespace(namespace, name),
+    }
+}
+
+/// Flat-wire projection of a stored call. A namespaced MCP call becomes
+/// `<server>__<tool>`. An invalid namespace keeps the bare name so the
+/// projection does not invent a key and does not panic.
+#[must_use]
+pub fn project_stored_tool_call_name(namespace: Option<&str>, name: &str) -> String {
+    executed_catalog_key(namespace, name).unwrap_or_else(|| name.to_owned())
+}
+
 /// The canonical identity of a callable tool: the namespace split is preserved, never flattened into storage.
 ///
 /// Storing `namespace` and `name` separately is mandatory, not stylistic: a flat-string-only store cannot

@@ -609,6 +609,33 @@ impl ModelsManager {
             .unwrap_or(false)
     }
 
+    /// The row's [`xai_grok_sampling_types::ToolSearchMode`]. A missing catalog
+    /// row is `Off`: the mode is never guessed from the slug.
+    pub(crate) fn model_tool_search(
+        &self,
+        model_id: &str,
+    ) -> xai_grok_sampling_types::ToolSearchMode {
+        self.with_catalog_entry(model_id, |e| e.info().tool_search)
+            .unwrap_or_default()
+    }
+
+    /// Catalog `model_family` for `model_id`. A missing row is `None`.
+    /// The slug is never consulted.
+    pub(crate) fn model_family(&self, model_id: &str) -> Option<String> {
+        self.with_catalog_entry(model_id, |e| e.info().model_family.clone())
+            .flatten()
+    }
+
+    /// The row's ordered native Messages search variants. Absent (or a
+    /// missing catalog row) is `None`: BM25-only declaration bytes.
+    pub(crate) fn model_tool_search_variants(
+        &self,
+        model_id: &str,
+    ) -> Option<xai_grok_sampling_types::ToolSearchVariants> {
+        self.with_catalog_entry(model_id, |e| e.info().tool_search_variants.clone())
+            .flatten()
+    }
+
     /// The operator's `deferred_tools` list for `model_id`'s catalog row
     /// (apex-waj.86) — the tool NAMES to withhold (`defer_loading`) on the
     /// admitted route, resolved from the comma-separated `[model.<id>]` value

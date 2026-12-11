@@ -19,7 +19,7 @@ use xai_grok_sampler::{AuthScheme, SamplerConfig};
 use xai_grok_sampling_types::{
     CONTEXT_WINDOWS_META_KEY, CatalogFamily, CompactionAtTokens, CompactionsRemaining,
     MODEL_NOTICE_META_KEY, ModelNotice, REASONING_EFFORT_META_KEY, REASONING_EFFORTS_META_KEY,
-    ReasoningEffort, ReasoningEffortOption, ReasoningSummary, SamplingError,
+    ReasoningEffort, ReasoningEffortOption, ReasoningSummary, SamplingError, ToolSearchMode,
     context_windows_meta_value, conversation::ToolCacheBreakpoint, is_anthropic_model,
     messages::McpServerDecl, reasoning_effort_meta_value, reasoning_efforts_meta_value,
     resolve_api_backend, resolve_family, resolve_reasoning_efforts,
@@ -1855,18 +1855,33 @@ impl Config {
     }
     pub fn new_from_toml_cfg(raw_config: &toml::Value) -> Result<Self, String> {
         let raw_config = &xai_grok_login::expand_auth_alias(raw_config);
+        if let Some(models) = raw_config.get("model").and_then(toml::Value::as_table) {
+            for (row, model) in models {
+                if let Some(value) = model.get("tool_search_variants") {
+                    value.clone().try_into::<xai_grok_sampling_types::ToolSearchVariants>()
+                        .map_err(|error| format!("model.{row}.tool_search_variants: {error}"))?;
+                }
+            }
+        }
         let super::config_model_override_parse::ParsedModelOverrides {
             models: config_models,
             warnings: config_warnings,
         } = super::config_model_override_parse::parse_model_overrides(raw_config);
         let (mut auth_providers, auth_provider_warnings) = parse_auth_providers(raw_config);
         let (model_providers, mut model_provider_warnings) = parse_model_providers(raw_config);
+        validate_baked_tool_search()?;
         for (model_id, model) in &config_models {
             // MGW F1 (apex-ayl.115): server-tool pairing violations are
             // structurally invalid requests — a loud config-load
             // rejection naming the value (FIX-PASS R4; the
             // mtls_cert_dir check below is the precedent).
             if let Err(e) = validate_server_tool_pairing(model_id, model) {
+                return Err(e);
+            }
+            if let Err(e) = validate_tool_search_mode(model_id, model) {
+                return Err(e);
+            }
+            if let Err(e) = validate_tool_search_variants_row(model_id, model) {
                 return Err(e);
             }
             let Some(cert_dir) = model.mtls_cert_dir.as_deref() else {
@@ -3585,10 +3600,28 @@ pub(crate) fn resolve_model_list(
                 if entry.info.agent_type == DEFAULT_AGENT_TYPE {
                     entry.info.agent_type.clone_from(&donor.info.agent_type);
                 }
+                if entry.info.tool_search_variants.is_none() {
+                    entry.info.tool_search_variants.clone_from(&donor.info.tool_search_variants);
+                }
                 if entry.info.api_backend == ApiBackend::default()
                     && entry.info.feed_api_backend.is_none()
                 {
+                    // The feed omitted the backend, so the derived mode was
+                    // computed against the ChatCompletions default. Re-derive
+                    // once the donor's family is known. An explicit mode does
+                    // not match that default derivation and is kept.
+                    let derived_for_default = ToolSearchMode::from_legacy_flag(
+                        entry.info.supports_search_tool,
+                        ApiBackend::default(),
+                    );
+                    let derived = entry.info.tool_search == derived_for_default;
                     entry.info.api_backend.clone_from(&donor.info.api_backend);
+                    if derived {
+                        entry.info.tool_search = ToolSearchMode::from_legacy_flag(
+                            entry.info.supports_search_tool,
+                            entry.info.api_backend.clone(),
+                        );
+                    }
                 }
             }
             if let Some(bundled) = bundled_extra.get(key) {
@@ -4861,8 +4894,8 @@ pub struct ModelVariant {
 /// CATALOG-BAKE-1 (apex-071, D2): map one embedded-catalog row (the
 /// enriched `xai-grok-models::DefaultModelEntry`) into a
 /// [`ModelEntryConfig`] for the Layer-1 base. Mirrors the pre-bake
-/// seed-row mapping: the endpoint's inference base URL fills `base_url`
-/// (the artifact is deployment-independent), the generated cap aliases
+/// seed-row mapping: endpoint defaults fill `base_url` unless the row pins
+/// its own native endpoint, and the generated cap aliases
 /// fold into the runtime caps (`max_input_tokens` -> `context_window`,
 /// `max_output_tokens` -> `max_completion_tokens`, values above u32::MAX
 /// dropped), and the feed provenance fields stay `None` — they are
@@ -4872,22 +4905,45 @@ pub(crate) fn entry_config_from_default_row(
     row: &crate::models::DefaultModelEntry,
     endpoints: &EndpointsConfig,
 ) -> ModelEntryConfig {
+    let api_backend = row.api_backend.clone().unwrap_or_default();
+    let tool_search = row.resolved_tool_search();
+    // The enum is the switch. For baked rows the projected bit matches today's
+    // `supports_search_tool` fold: off stays closed, Responses client and
+    // Messages server stay open. Responses server stays closed until the
+    // hosted declaration lands.
+    let supports_search_tool = tool_search.legacy_admission_bit(api_backend.clone());
+    let scalar = row
+        .context_window
+        .or_else(|| row.max_input_tokens.and_then(NonZeroU64::new));
+    let (context_window, context_windows) =
+        context_window_choices(scalar, row.context_windows.as_deref().unwrap_or_default())
+            .unwrap_or_else(|| {
+                (
+                    NonZeroU64::new(200_000).expect("200000 is non-zero"),
+                    Vec::new(),
+                )
+            });
     ModelEntryConfig {
         id: row.id.clone(),
         model: row.model.clone(),
         model_family: row.model_family.clone(),
         multi_agent_v2: row.multi_agent_v2,
         strict_responses_input: row.strict_responses_input.unwrap_or(false),
-        supports_search_tool: row.supports_search_tool.unwrap_or(false),
+        supports_search_tool,
+        tool_search,
+        tool_search_variants: row.tool_search_variants.clone(),
         use_responses_lite: row.use_responses_lite.unwrap_or(false),
-        base_url: endpoints.resolve_inference_base_url(),
-        api_base_url: Some(endpoints.xai_api_base_url.clone()),
+        base_url: row
+            .base_url
+            .clone()
+            .unwrap_or_else(|| endpoints.resolve_inference_base_url()),
+        api_base_url: row
+            .base_url
+            .is_none()
+            .then(|| endpoints.xai_api_base_url.clone()),
         name: row.name.clone(),
         description: row.description.clone(),
-        context_window: row
-            .context_window
-            .or_else(|| row.max_input_tokens.and_then(NonZeroU64::new))
-            .unwrap_or_else(|| NonZeroU64::new(200_000).expect("200000 is non-zero")),
+        context_window,
         feed_max_input_tokens: None,
         feed_max_output_tokens: None,
         feed_api_backend: None,
@@ -4899,7 +4955,7 @@ pub(crate) fn entry_config_from_default_row(
         max_completion_tokens: row
             .max_completion_tokens
             .or_else(|| row.max_output_tokens.and_then(|v| u32::try_from(v).ok())),
-        api_backend: row.api_backend.clone().unwrap_or_default(),
+        api_backend,
         auth_scheme: row.auth_scheme,
         agent_type: default_agent_type(),
         inference_idle_timeout_secs: None,
@@ -4937,17 +4993,16 @@ pub(crate) fn entry_config_from_default_row(
         // surface is config.toml).
         // MGW F5 (apex-ayl.114): same ruling for the two tool-control keys
         // (disable_parallel_tool_use / tools_cache_breakpoint).
-        // MGW F1 (apex-ayl.115): same ruling for the three server-tool keys
-        // (server_tools / mcp_servers / mcp_toolset_server).
+        // MCP server and tool-set bindings remain config-only.
         top_k: None,
         stop_sequences: None,
         disable_parallel_tool_use: None,
         tools_cache_breakpoint: None,
-        server_tools: None,
+        server_tools: row.server_tools.clone(),
         mcp_servers: None,
         mcp_toolset_server: None,
         notice: None,
-        context_windows: Vec::new(),
+        context_windows,
         max_request_bytes: None,
         reasoning_effort_server_default: false,
         reasoning_summary: None,
@@ -4999,6 +5054,14 @@ pub struct ModelEntryConfig {
     /// `tool_search` contract. Absent = false (gate stays closed).
     #[serde(default)]
     pub supports_search_tool: bool,
+    /// Resolved tool search mode. Absent on the wire JSON means
+    /// [`ToolSearchMode::Off`] via serde default. Baked and TOML resolution
+    /// set this from an explicit `tool_search` or from `supports_search_tool`.
+    #[serde(default)]
+    pub tool_search: ToolSearchMode,
+    /// Ordered native Messages search variants; absent defaults to BM25.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_search_variants: Option<xai_grok_sampling_types::ToolSearchVariants>,
     /// Responses-lite declaration placement (S3a): tools ride a leading
     /// `additional_tools` input item, not top-level `tools`. Absent = false.
     #[serde(default)]
@@ -5251,6 +5314,8 @@ impl Default for ModelEntryConfig {
             multi_agent_v2: None,
             strict_responses_input: false,
             supports_search_tool: false,
+            tool_search: ToolSearchMode::Off,
+            tool_search_variants: None,
             use_responses_lite: false,
             feed_max_input_tokens: None,
             feed_max_output_tokens: None,
@@ -5297,6 +5362,16 @@ pub struct ConfigModelOverride {
     /// on the same binary.
     #[serde(default)]
     pub supports_search_tool: Option<bool>,
+    /// Per-row tool search mode (`off` | `server` | `client`).
+    /// Absent inherits the resolved row. An explicit value replaces it and
+    /// is the switch. Messages `client` is rejected at config load.
+    /// `supports_search_tool = true` still maps when this is absent
+    /// (Messages → server, Responses → client).
+    #[serde(default)]
+    pub tool_search: Option<ToolSearchMode>,
+    /// Ordered Messages native search types: bm25, regex, or both; absent inherits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_search_variants: Option<xai_grok_sampling_types::ToolSearchVariants>,
     /// Native hosted tool discovery (S3a): the operator's per-row list of tool
     /// NAMES to withhold on the admitted route, comma-separated. Absent leaves
     /// the row's list untouched (inherit); a present value replaces it.
@@ -5453,6 +5528,9 @@ impl ConfigModelOverride {
         if let Some(v) = self.supports_search_tool {
             entry.info.supports_search_tool = v;
         }
+        if let Some(variants) = &self.tool_search_variants {
+            entry.info.tool_search_variants = Some(variants.clone());
+        }
         if let Some(ref v) = self.deferred_tools {
             entry.info.deferred_tools = v
                 .split(',')
@@ -5492,6 +5570,16 @@ impl ConfigModelOverride {
         }
         if let Some(ref v) = self.api_backend {
             entry.info.api_backend = v.clone();
+        }
+        if let Some(mode) = self.tool_search {
+            entry.info.tool_search = mode;
+            entry.info.supports_search_tool =
+                mode.legacy_admission_bit(entry.info.api_backend.clone());
+        } else if self.supports_search_tool.is_some() || self.api_backend.is_some() {
+            entry.info.tool_search = ToolSearchMode::from_legacy_flag(
+                entry.info.supports_search_tool,
+                entry.info.api_backend.clone(),
+            );
         }
         if let Some(v) = self.auth_scheme {
             entry.info.auth_scheme = v;
@@ -5662,6 +5750,12 @@ pub struct ModelInfo {
     /// this through the existing config plumbing. Default false (off).
     #[serde(default)]
     pub supports_search_tool: bool,
+    /// Resolved tool search mode. [`ToolSearchMode::Off`] on the baked grok rows.
+    #[serde(default)]
+    pub tool_search: ToolSearchMode,
+    /// Ordered native Messages search variants; absent defaults to BM25.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_search_variants: Option<xai_grok_sampling_types::ToolSearchVariants>,
     /// Native hosted tool discovery (S3a): the operator's per-row list of tool
     /// NAMES to withhold (`defer_loading: true`) on the admitted route. Empty
     /// withholds nothing, so an unmarked row stays byte-identical to the
@@ -5839,6 +5933,8 @@ impl ModelInfo {
             multi_agent_v2: None,
             strict_responses_input: false,
             supports_search_tool: false,
+            tool_search: ToolSearchMode::Off,
+            tool_search_variants: None,
             deferred_tools: Vec::new(),
             use_responses_lite: false,
             base_url: String::new(),
@@ -5903,6 +5999,8 @@ impl ModelInfo {
             multi_agent_v2: entry.multi_agent_v2.clone(),
             strict_responses_input: entry.strict_responses_input,
             supports_search_tool: entry.supports_search_tool,
+            tool_search: entry.tool_search,
+            tool_search_variants: entry.tool_search_variants.clone(),
             deferred_tools: Vec::new(),
             use_responses_lite: entry.use_responses_lite,
             base_url: entry.base_url.clone(),
@@ -6709,6 +6807,8 @@ pub(crate) fn resolve_aux_model_sampling_config(
                 multi_agent_v2: None,
                 strict_responses_input: false,
                 supports_search_tool: false,
+                tool_search: ToolSearchMode::Off,
+                tool_search_variants: None,
                 deferred_tools: Vec::new(),
                 use_responses_lite: false,
                 model: catalog_entry
@@ -6935,6 +7035,122 @@ fn resolve_server_tool_slugs(model_name: &str, raw: &str, backend: &ApiBackend) 
 /// Unknown slugs are NOT rejected here (the resolver soft-refuses them);
 /// an empty/whitespace `mcp_toolset_server` is unset (the F2
 /// stop_sequences precedent).
+/// Messages `client` is a hard error at config load. An unset `tool_search`
+/// never errors: `supports_search_tool = true` maps to server on Messages.
+/// The effective wire is the override's `api_backend`, else the baked row's.
+fn validate_tool_search_mode(model_id: &str, model: &ConfigModelOverride) -> Result<(), String> {
+    let Some(mode) = model.tool_search else {
+        return Ok(());
+    };
+    let backend = model
+        .api_backend
+        .clone()
+        .or_else(|| baked_api_backend(model_id));
+    match backend {
+        Some(backend) => mode.reject_unsupported(model_id, backend),
+        None => Ok(()),
+    }
+}
+
+/// `tool_search_variants` selects the native search declarations of a
+/// Messages `tool_search = "server"` row, and only that row reads it
+/// (`build_messages_request`). Any other row (off, client, no search, or a
+/// `server` row on another wire such as Responses) cannot carry the list:
+/// config load fails and names the row rather than silently ignoring it.
+fn tool_search_variants_error(
+    model_id: &str,
+    backend: &ApiBackend,
+    mode: ToolSearchMode,
+) -> Option<String> {
+    if *backend == ApiBackend::Messages && mode == ToolSearchMode::Server {
+        return None;
+    }
+    let mode = match mode {
+        ToolSearchMode::Off => "off",
+        ToolSearchMode::Server => "server",
+        ToolSearchMode::Client => "client",
+    };
+    let wire = match backend {
+        ApiBackend::Messages => "messages",
+        ApiBackend::Responses => "responses",
+        ApiBackend::ChatCompletions => "chat_completions",
+        ApiBackend::GenerateContent => "generate_content",
+    };
+    Some(format!(
+        "model.{model_id}.tool_search_variants requires api_backend = \"messages\" with \
+         tool_search = \"server\" (the row resolves to api_backend = \"{wire}\", \
+         tool_search = \"{mode}\"); variants apply only to Messages server search rows"
+    ))
+}
+
+/// Override-row check. The effective wire and mode mirror
+/// `ConfigModelOverride::apply_to_entry`: an explicit `api_backend` and
+/// `tool_search` win; else `supports_search_tool` or `api_backend` re-derive the
+/// mode from the legacy flag; else the baked row's (absent row: chat_completions, off).
+fn validate_tool_search_variants_row(
+    model_id: &str,
+    model: &ConfigModelOverride,
+) -> Result<(), String> {
+    if model.tool_search_variants.is_none() {
+        return Ok(());
+    }
+    let baked = crate::models::default_model_rows()
+        .iter()
+        .find(|row| row.id.as_deref().unwrap_or(row.model.as_str()) == model_id);
+    let baked_backend = baked.and_then(|row| row.api_backend.clone()).unwrap_or_default();
+    let backend = model.api_backend.clone().unwrap_or(baked_backend.clone());
+    let baked_mode = baked
+        .map(|row| row.resolved_tool_search())
+        .unwrap_or(ToolSearchMode::Off);
+    let mode = match model.tool_search {
+        Some(mode) => mode,
+        None if model.supports_search_tool.is_some() || model.api_backend.is_some() => {
+            let flag = model
+                .supports_search_tool
+                .unwrap_or_else(|| baked_mode.legacy_admission_bit(baked_backend));
+            ToolSearchMode::from_legacy_flag(flag, backend.clone())
+        }
+        None => baked_mode,
+    };
+    match tool_search_variants_error(model_id, &backend, mode) {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+fn baked_api_backend(model_id: &str) -> Option<ApiBackend> {
+    crate::models::default_model_rows().iter().find_map(|row| {
+        let key = row.id.as_deref().unwrap_or(row.model.as_str());
+        (key == model_id).then(|| row.api_backend.clone()).flatten()
+    })
+}
+
+/// Baked rows are checked at load too, so a catalogue `client` on Messages
+/// fails with the same message as a TOML override. Unset rows resolve to
+/// `off` or Messages `server` and do not error.
+fn validate_baked_tool_search() -> Result<(), String> {
+    validate_baked_rows_tool_search(crate::models::default_model_rows())
+}
+
+/// The baked-row check over an explicit row set, so tests can prove it fires.
+/// A baked row carrying `tool_search_variants` must be a Messages `server` row.
+pub(crate) fn validate_baked_rows_tool_search(
+    rows: &[crate::models::DefaultModelEntry],
+) -> Result<(), String> {
+    for row in rows {
+        let id = row.id.clone().unwrap_or_else(|| row.model.clone());
+        let backend = row.api_backend.clone().unwrap_or_default();
+        let mode = row.resolved_tool_search();
+        mode.reject_unsupported(&id, backend.clone())?;
+        if row.tool_search_variants.is_some()
+            && let Some(error) = tool_search_variants_error(&id, &backend, mode)
+        {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
 fn validate_server_tool_pairing(model_id: &str, model: &ConfigModelOverride) -> Result<(), String> {
     let selects_mcp_toolset = model.server_tools.as_deref().is_some_and(|raw| {
         raw.split(',')
@@ -7103,6 +7319,7 @@ pub(crate) fn sampling_config_for_model(
         stop_sequences,
         disable_parallel_tool_use: info.disable_parallel_tool_use,
         tool_cache_breakpoint,
+        tool_search_variants: info.tool_search_variants.clone(),
         server_tools,
         mcp_servers: info.mcp_servers.clone(),
         mcp_toolset_server,
@@ -7179,6 +7396,8 @@ fn resolve_hidden_default_web_search_sampling_config(
             multi_agent_v2: None,
             strict_responses_input: false,
             supports_search_tool: false,
+            tool_search: ToolSearchMode::Off,
+            tool_search_variants: None,
             deferred_tools: Vec::new(),
             use_responses_lite: false,
             model: model_id.to_owned(),

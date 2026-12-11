@@ -35,4 +35,12 @@ pub enum ChatStateEvent {
         /// Estimated body size after eviction (== `body_bytes` when none).
         body_bytes_after: usize,
     },
+
+    /// An MCP member was dropped from an eligible hosted-search namespace.
+    /// Emitted once per catalog generation, not once per request.
+    McpToolRegistrationFailed {
+        server_name: String,
+        tool_name: String,
+        error: String,
+    },
 }

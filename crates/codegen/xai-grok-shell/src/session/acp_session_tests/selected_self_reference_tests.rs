@@ -1684,6 +1684,7 @@ fn selected_wire_control_bodies() -> std::collections::BTreeMap<String, String> 
         .iter()
         .chain(deferred)
         .map(|name| ToolSpec {
+            namespace: None,
             name: name.as_str().unwrap().into(),
             description: Some("Synthetic wire control".into()),
             parameters: json!({"type":"object","properties":{},"additionalProperties":false}),

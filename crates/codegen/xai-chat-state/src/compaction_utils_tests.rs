@@ -3637,14 +3637,7 @@ fn fit_counts_encrypted_reasoning_against_budget() {
 
 /// apex-ayl.89 (RED 2): the producer's pinned 5-item shape (checkpoint
 /// 01a0b095: System 5,888 / CM 3,981 / REAL 104 / CM 18,940 / SR 23,376).
-///
-/// PRE-CUT: the projection is ONE coalesced user message whose compact
-/// JSON estimates over the then-current `MAX_MODEL_CONTEXT_ITEM_TOKENS`
-/// (the .89 brick) — the failing assertion below is the SHAPE predicate
-/// (4 vs 1 user messages); the N3 assertion carries the red edge.
-///
-/// POST-CUT: the shape projects as 4 separate user messages and the full
-/// gate is Ok (every piece sub-cap).
+/// The projection keeps four separate user messages and passes request count/body limits.
 #[tokio::test]
 async fn compactn3_pinned_producer_shape_red_edge() {
     use xai_grok_sampling_types::messages::MessageRole;
@@ -3706,13 +3699,10 @@ async fn compactn3_pinned_producer_shape_red_edge() {
         "pre-cut: R1 coalesces the pinned 4-user run into ONE message (the .89 brick shape); C3c must project 4 (apex-ayl.89)"
     );
 
-    // Red edge at the then-current constant: pre-cut the coalesced item
-    // is over the per-item cap (ItemTokenLimitExceeded — the brick);
-    // post-cut every piece is sub-cap and the full gate is Ok.
     let gate = request_validation::validate_and_encode_messages_request(&projected);
     assert!(
         gate.is_ok(),
-        "post-cut: every pinned piece is sub-cap, so the full gate must be Ok; pre-cut this is the ItemTokenLimitExceeded brick"
+        "the pinned producer shape must encode within the request count/body limits"
     );
 }
 
@@ -3780,6 +3770,52 @@ fn disc(raw: serde_json::Value) -> ConversationItem {
     ConversationItem::Discovery {
         item: ToolSearchItem::from_wire(raw).expect("fixture is a tool_search item"),
     }
+}
+
+/// Codex remote v2 installs the user tail plus one compaction item. Hosted
+/// search from before that item does not come back raw. The compaction request
+/// itself still carries the pair; this is only the history installed after it.
+#[test]
+fn remote_compaction_v2_installs_no_hosted_search_after_the_compaction_item() {
+    let input = vec![
+        ConversationItem::user("when does order 7 ship?"),
+        disc(sol_hosted_call()),
+        disc(sol_hosted_output()),
+        disc(serde_json::json!({
+            "type": "server_tool_use",
+            "id": "srvtoolu_u4",
+            "name": "tool_search_tool_regex",
+            "input": {"query": "eta"}
+        })),
+        disc(serde_json::json!({
+            "type": "tool_search_tool_result",
+            "tool_use_id": "srvtoolu_u4",
+            "content": {
+                "type": "tool_search_tool_search_result",
+                "tool_references": [{"tool_name": "lookup_shipping_eta"}]
+            }
+        })),
+        ConversationItem::assistant("ships Friday"),
+        ConversationItem::user("and the next question"),
+    ];
+    let history =
+        build_codex_remote_compaction_v2_history(&input, raw_compaction_item("opaque-v2-summary"));
+    assert!(
+        history.iter().all(|item| item.discovery().is_none()),
+        "hosted search must not reappear raw after remote compaction: {history:?}"
+    );
+    assert!(
+        history.iter().any(|item| item.text_content().contains("when does order 7 ship?")),
+        "the user tail stays"
+    );
+    let last = history.last().expect("history");
+    let ConversationItem::BackendToolCall(call) = last else {
+        panic!("compaction item is last, got {last:?}");
+    };
+    let BackendToolKind::CodexRawInput(raw) = &call.kind else {
+        panic!("compaction item is a Codex raw input");
+    };
+    assert_eq!(raw.raw["type"], "compaction");
 }
 
 /// The provider-minted (hosted) quadrant: `call_id: null` on BOTH halves, from

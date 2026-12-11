@@ -141,6 +141,8 @@ pub struct ChatStateActor {
     cancellation_token: tokio_util::sync::CancellationToken,
     /// Monotonic per-build sequence for bound builds; issuance evidence only.
     native_build_sequence: u64,
+    /// One notice per `(server, tool)` per MCP catalog generation.
+    hosted_mcp_drop_ledger: crate::HostedMcpDropLedger,
     /// Per-actor-instance nonce, minted once at spawn.
     actor_nonce: u64,
     /// Limits on native-history persistence waits. Test builds only: production reads
@@ -199,9 +201,19 @@ impl ChatStateActor {
             config: self.state.sampling_config.clone(),
             credentials: self.state.credentials.clone(),
         };
-        let (specs, native_eligible_inputs, entry) = tool_candidates
+        let (specs, native_eligible_inputs, entry, generation, drops) = tool_candidates
             .select_for_bound_build(&binding.config)
             .ok()?;
+        for notice in self
+            .hosted_mcp_drop_ledger
+            .observe(generation, &drops)
+        {
+            self.send_event(ChatStateEvent::McpToolRegistrationFailed {
+                server_name: notice.server_name,
+                tool_name: notice.tool_name,
+                error: notice.reason,
+            });
+        }
         self.native_build_sequence = self.native_build_sequence.checked_add(1)?;
         let build_sequence = self.native_build_sequence;
         // The Selected preparation is captured from the one build's own output:
@@ -436,6 +448,7 @@ impl ChatStateActor {
             event_tx,
             cancellation_token,
             native_build_sequence: 0,
+            hosted_mcp_drop_ledger: crate::HostedMcpDropLedger::default(),
             actor_nonce,
             #[cfg(test)]
             native_timeouts: NativeTimeouts::PRODUCTION,
@@ -886,7 +899,9 @@ impl ChatStateActor {
                     && (fields.ultra_wire_effort.is_none()
                         || config.ultra_wire_effort == expected.config.ultra_wire_effort)
                     && (fields.supports_search_tool.is_none()
-                        || config.supports_search_tool == expected.config.supports_search_tool);
+                        || config.supports_search_tool == expected.config.supports_search_tool)
+                    && (fields.tool_search_variants.is_none()
+                        || config.tool_search_variants == expected.config.tool_search_variants);
                 if applied {
                     if let Some(value) = fields.context_window {
                         config.context_window = value;
@@ -905,6 +920,12 @@ impl ChatStateActor {
                     }
                     if let Some(value) = fields.supports_search_tool {
                         config.supports_search_tool = value;
+                    }
+                    if let Some(value) = fields.responses_dialect {
+                        config.responses_dialect = value;
+                    }
+                    if let Some(value) = fields.tool_search_variants {
+                        config.tool_search_variants = value;
                     }
                 }
                 let _ = reply.send(applied);
@@ -1964,8 +1985,15 @@ impl ChatStateActor {
         {
             return Err(NativeUnavailable::StaleHistory);
         }
-        let (tools, native_eligible_inputs, _) =
+        let (tools, native_eligible_inputs, _, generation, drops) =
             candidates.select_for_bound_build(&self.state.sampling_config)?;
+        for notice in self.hosted_mcp_drop_ledger.observe(generation, &drops) {
+            self.send_event(ChatStateEvent::McpToolRegistrationFailed {
+                server_name: notice.server_name,
+                tool_name: notice.tool_name,
+                error: notice.reason,
+            });
+        }
         let admission = xai_grok_sampling_types::SearchAdmission::for_row(
             self.state.sampling_config.supports_search_tool,
             &tools,
@@ -2084,6 +2112,9 @@ impl ChatStateActor {
             items: self.state.conversation.clone(),
             tools,
             search_admission: Some(admission),
+            tool_search: self.state.sampling_config.tool_search,
+            tool_search_variants: self.state.sampling_config.tool_search_variants.clone(),
+            responses_dialect: self.state.sampling_config.responses_dialect,
             native_eligible_inputs,
             model: Some(target_model),
             native_bound_preparation: Some(preparation.clone()),

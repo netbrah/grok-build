@@ -623,12 +623,16 @@ async fn bound_submit_and_paced_resubmit_stay_on_built_row() {
                                 "city": {"type": "string"}
                             }, "required": ["city"]}),
                             exposure: ToolExposure::Deferred,
+
+                            namespace: None,
                         },
                         ToolSpec {
                             name: "read_file".into(),
                             description: Some("prepared reader".into()),
                             parameters: serde_json::json!({"type": "object"}),
                             exposure: ToolExposure::Immediate,
+
+                            namespace: None,
                         },
                     ];
                     let (request, binding) = actor

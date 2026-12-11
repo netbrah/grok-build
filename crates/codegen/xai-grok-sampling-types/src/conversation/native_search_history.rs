@@ -3944,6 +3944,14 @@ impl NativeFinalizationEvidence {
             Value::Array(crate::extra_tool_entries_for_route(
                 &request.hosted_tools,
                 request.search_admission,
+                // Messages has its own search wire. A Responses `server` row must
+                // not put the OpenAI bare declaration on a Messages digest.
+                if matches!(backend, crate::ApiBackend::Responses) {
+                    request.tool_search
+                } else {
+                    crate::ToolSearchMode::Off
+                },
+                &request.tools,
             )),
         ];
         let mut digests = Vec::with_capacity(values.len());
@@ -4013,7 +4021,12 @@ impl NativeFinalizationEvidence {
         )
         .map_err(|_| NativePlanRefusal::InvalidHistory)?;
         let extras =
-            crate::extra_tool_entries_for_route(&request.hosted_tools, request.search_admission);
+            crate::extra_tool_entries_for_route(
+                &request.hosted_tools,
+                request.search_admission,
+                request.tool_search,
+                &request.tools,
+            );
         if !extras.is_empty() {
             let (declarations, hosted): (Vec<_>, Vec<_>) = extras.into_iter().partition(|entry| {
                 entry.get("type").and_then(Value::as_str)
@@ -10259,6 +10272,8 @@ mod tests {
                 let extras = crate::extra_tool_entries_for_route(
                     &request.hosted_tools,
                     request.search_admission,
+                    request.tool_search,
+                    &request.tools,
                 );
                 if !extras.is_empty() {
                     let tools = expected

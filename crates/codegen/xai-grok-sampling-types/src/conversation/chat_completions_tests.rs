@@ -8,6 +8,7 @@ fn make_test_tool() -> ToolSpec {
         description: Some("A test tool".to_string()),
         parameters: serde_json::json!({}),
         exposure: ToolExposure::default(),
+        namespace: None,
     }
 }
 
@@ -259,6 +260,8 @@ fn test_conversation_request_with_tools_to_chat_completion() {
                 "required": ["path"]
             }),
             exposure: ToolExposure::default(),
+
+            namespace: None,
         },
         ToolSpec {
             name: "bash".to_string(),
@@ -271,6 +274,8 @@ fn test_conversation_request_with_tools_to_chat_completion() {
                 "required": ["command"]
             }),
             exposure: ToolExposure::default(),
+
+            namespace: None,
         },
     ];
 

@@ -1283,6 +1283,145 @@ fn sampling_config_validates_cache_ttl() {
     }
 }
 #[test]
+fn tool_search_variants_config_preserves_each_ordered_selection() {
+    for variants in [
+        serde_json::json!(["bm25"]),
+        serde_json::json!(["regex"]),
+        serde_json::json!(["bm25", "regex"]),
+        serde_json::json!(["regex", "bm25"]),
+    ] {
+        let raw: toml::Value = toml::from_str(&format!(
+            "[model.\"variant-row\"]\nmodel = \"claude-test\"\napi_backend = \"messages\"\nsupports_search_tool = true\ntool_search_variants = {variants}\n"
+        )).unwrap();
+        let config = Config::new_from_toml_cfg(&raw).unwrap();
+        let model = serde_json::to_value(&config.config_models["variant-row"]).unwrap();
+        assert_eq!(model["tool_search_variants"], variants);
+    }
+}
+
+#[test]
+fn tool_search_variants_config_rejects_invalid_lists_with_row_name() {
+    for invalid in ["[]", "[\"approximate\"]", "[\"bm25\", \"bm25\"]", "[\"regex\", \"regex\"]", "\"regex\"", "[1]"] {
+        let raw: toml::Value = toml::from_str(&format!(
+            "[model.\"invalid-variant-row\"]\nmodel = \"claude-test\"\ntool_search_variants = {invalid}\n"
+        )).unwrap();
+        let result = Config::new_from_toml_cfg(&raw);
+        assert!(result.is_err(), "invalid tool_search_variants accepted: {invalid}");
+        let error = result.err().unwrap();
+        assert!(error.contains("invalid-variant-row") && error.contains("tool_search_variants"), "{error}");
+    }
+}
+
+/// Variants select the declarations of a Messages `tool_search = "server"` row.
+/// Any other row, including `server` on Responses, fails config load, naming the row.
+#[test]
+fn tool_search_variants_require_a_server_search_row() {
+    let load = |body: &str| {
+        let raw: toml::Value =
+            toml::from_str(&format!("[model.\"variant-row\"]\nmodel = \"claude-test\"\n{body}\n"))
+                .unwrap();
+        Config::new_from_toml_cfg(&raw)
+    };
+    let variants = "tool_search_variants = [\"regex\", \"bm25\"]";
+    for rejected in [
+        // off, spelled and by absence
+        format!("api_backend = \"messages\"\ntool_search = \"off\"\n{variants}"),
+        format!("api_backend = \"messages\"\n{variants}"),
+        format!("api_backend = \"messages\"\nsupports_search_tool = false\n{variants}"),
+        // the legacy flag maps to client on Responses
+        format!("api_backend = \"responses\"\nsupports_search_tool = true\n{variants}"),
+        format!("api_backend = \"responses\"\ntool_search = \"client\"\n{variants}"),
+        // server on another wire: only the Messages encoder reads variants
+        format!("api_backend = \"responses\"\ntool_search = \"server\"\n{variants}"),
+        // the legacy flag maps to off on Chat Completions
+        format!("api_backend = \"chat_completions\"\nsupports_search_tool = true\n{variants}"),
+    ] {
+        let error = load(&rejected).err().unwrap_or_else(|| {
+            panic!("variants accepted on a non-server row:\n{rejected}")
+        });
+        assert!(
+            error.contains("variant-row") && error.contains("tool_search_variants"),
+            "{error}\n{rejected}"
+        );
+    }
+    for accepted in [
+        format!("api_backend = \"messages\"\ntool_search = \"server\"\n{variants}"),
+        format!("api_backend = \"messages\"\nsupports_search_tool = true\n{variants}"),
+        // an explicit server mode wins over a false legacy flag
+        format!("api_backend = \"messages\"\nsupports_search_tool = false\ntool_search = \"server\"\n{variants}"),
+    ] {
+        let config = load(&accepted).unwrap_or_else(|e| panic!("{e}\n{accepted}"));
+        let model = serde_json::to_value(&config.config_models["variant-row"]).unwrap();
+        assert_eq!(model["tool_search_variants"], serde_json::json!(["regex", "bm25"]));
+    }
+}
+
+/// The baked-row check fires: a catalogue row with variants must be a Messages
+/// `server` row, and the shipped catalogue passes.
+#[test]
+fn tool_search_variants_baked_rows_require_messages_server() {
+    let row = |value: serde_json::Value| -> crate::models::DefaultModelEntry {
+        serde_json::from_value(value).unwrap()
+    };
+    for (rejected, wire, mode) in [
+        (
+            serde_json::json!({"model": "baked-responses-server", "api_backend": "responses",
+                "tool_search": "server", "tool_search_variants": ["regex"]}),
+            "responses",
+            "server",
+        ),
+        (
+            serde_json::json!({"model": "baked-responses-legacy", "api_backend": "responses",
+                "supports_search_tool": true, "tool_search_variants": ["bm25"]}),
+            "responses",
+            "client",
+        ),
+        (
+            serde_json::json!({"model": "baked-messages-off", "api_backend": "messages",
+                "tool_search": "off", "tool_search_variants": ["regex", "bm25"]}),
+            "messages",
+            "off",
+        ),
+        (
+            serde_json::json!({"model": "baked-no-backend", "tool_search_variants": ["regex"]}),
+            "chat_completions",
+            "off",
+        ),
+    ] {
+        let id = rejected["model"].as_str().unwrap().to_owned();
+        let error = validate_baked_rows_tool_search(&[row(rejected)])
+            .expect_err("baked variants on a non Messages-server row must fail");
+        assert!(
+            error.contains(&format!("model.{id}.tool_search_variants"))
+                && error.contains(&format!("api_backend = \"{wire}\""))
+                && error.contains(&format!("tool_search = \"{mode}\"")),
+            "{error}"
+        );
+    }
+    for accepted in [
+        serde_json::json!({"model": "baked-messages-server", "api_backend": "messages",
+            "tool_search": "server", "tool_search_variants": ["regex", "bm25"]}),
+        serde_json::json!({"model": "baked-messages-legacy", "api_backend": "messages",
+            "supports_search_tool": true, "tool_search_variants": ["bm25"]}),
+    ] {
+        validate_baked_rows_tool_search(&[row(accepted)]).unwrap();
+    }
+    validate_baked_rows_tool_search(crate::models::default_model_rows()).unwrap();
+}
+
+#[test]
+fn tool_search_variants_baked_row_survives_the_config_fold() {
+    let row: crate::models::DefaultModelEntry = serde_json::from_value(serde_json::json!({
+        "model": "claude-baked-test", "api_backend": "messages",
+        "supports_search_tool": true, "tool_search_variants": ["regex", "bm25"]
+    })).unwrap();
+    let config = entry_config_from_default_row(&row, &EndpointsConfig::default());
+    let info = ModelInfo::from_config(&config);
+    let encoded = serde_json::to_value(info).unwrap();
+    assert_eq!(encoded["tool_search_variants"], serde_json::json!(["regex", "bm25"]));
+}
+
+#[test]
 fn gemini_code_execution_row_resolves_by_backend() {
     for (backend, expected) in [
         (ApiBackend::GenerateContent, "code_execution"),
@@ -12993,4 +13132,144 @@ mod strict_infer {
             );
         }
     }
+}
+
+/// hs-u1-enum: TOML path. A base_url override does not change grok-4.7's
+/// baked `api_backend` or its shipped `tool_search = off`.
+#[test]
+fn toml_grok_4_7_stays_tool_search_off() {
+    let raw: toml::Value = toml::from_str(
+        r#"
+            [model."grok-4.7"]
+            base_url = "https://api.x.ai/v1"
+        "#,
+    )
+    .unwrap();
+    let cfg = Config::new_from_toml_cfg(&raw).expect("base_url override loads");
+    assert_eq!(
+        cfg.config_models
+            .get("grok-4.7")
+            .and_then(|model| model.base_url.as_deref()),
+        Some("https://api.x.ai/v1"),
+        "dotted catalogue id must be a quoted TOML key"
+    );
+    let resolved = resolve_model_list(&cfg, None);
+    let row = resolved.get("grok-4.7").expect("grok-4.7");
+    assert_eq!(row.info.tool_search, ToolSearchMode::Off);
+    assert_eq!(row.info.api_backend, ApiBackend::Responses);
+    assert!(!row.info.supports_search_tool);
+    assert_eq!(row.info.base_url, "https://api.x.ai/v1");
+}
+
+/// `supports_search_tool = true` maps per wire on the TOML path, and an
+/// explicit enum replaces the flag. Messages `client` is a load error.
+#[test]
+fn toml_tool_search_maps_and_rejects_messages_client() {
+    let messages_server: toml::Value = toml::from_str(
+        r#"
+            [model."claude-opus-5.5"]
+            supports_search_tool = true
+        "#,
+    )
+    .unwrap();
+    let cfg = Config::new_from_toml_cfg(&messages_server).expect("unset enum does not error");
+    let resolved = resolve_model_list(&cfg, None);
+    assert_eq!(
+        resolved["claude-opus-5.5"].info.tool_search,
+        ToolSearchMode::Server
+    );
+    assert!(resolved["claude-opus-5.5"].info.supports_search_tool);
+    assert_eq!(
+        resolved["claude-opus-5.5"].info.api_backend,
+        ApiBackend::Messages
+    );
+
+    let responses_client: toml::Value = toml::from_str(
+        r#"
+            [model."grok-4.7"]
+            supports_search_tool = true
+        "#,
+    )
+    .unwrap();
+    let cfg = Config::new_from_toml_cfg(&responses_client).expect("responses legacy flag loads");
+    let resolved = resolve_model_list(&cfg, None);
+    assert_eq!(
+        resolved["grok-4.7"].info.tool_search,
+        ToolSearchMode::Client,
+        "supports_search_tool = true on Responses maps to client"
+    );
+    assert_eq!(resolved["grok-4.7"].info.api_backend, ApiBackend::Responses);
+
+    let explicit_off: toml::Value = toml::from_str(
+        r#"
+            [model."gpt-5.6-terra"]
+            tool_search = "off"
+        "#,
+    )
+    .unwrap();
+    let cfg = Config::new_from_toml_cfg(&explicit_off).expect("explicit off loads");
+    let resolved = resolve_model_list(&cfg, None);
+    assert_eq!(
+        resolved["gpt-5.6-terra"].info.tool_search,
+        ToolSearchMode::Off
+    );
+    assert!(!resolved["gpt-5.6-terra"].info.supports_search_tool);
+
+    let messages_client: toml::Value = toml::from_str(
+        r#"
+            [model."claude-opus-5.5"]
+            tool_search = "client"
+        "#,
+    )
+    .unwrap();
+    let err = Config::new_from_toml_cfg(&messages_client).expect_err("messages client is rejected");
+    assert!(err.contains("claude-opus-5.5"), "{err}");
+    assert!(err.contains("\"client\""), "{err}");
+    assert!(err.contains("Messages"), "{err}");
+
+    let explicit_messages_client: toml::Value = toml::from_str(
+        r#"
+            [model.custom-messages]
+            api_backend = "messages"
+            tool_search = "client"
+        "#,
+    )
+    .unwrap();
+    let err = Config::new_from_toml_cfg(&explicit_messages_client)
+        .expect_err("explicit messages client is rejected");
+    assert!(err.contains("custom-messages"), "{err}");
+    assert!(err.contains("Messages"), "{err}");
+
+    let chat_server: toml::Value = toml::from_str(
+        r#"
+            [model.custom-chat]
+            api_backend = "chat_completions"
+            tool_search = "server"
+        "#,
+    )
+    .unwrap();
+    let err =
+        Config::new_from_toml_cfg(&chat_server).expect_err("chat completions server is rejected");
+    assert!(err.contains("custom-chat"), "{err}");
+    assert!(err.contains("\"server\""), "{err}");
+    assert!(err.contains("Chat Completions"), "{err}");
+
+    let chat_flag: toml::Value = toml::from_str(
+        r#"
+            [model.custom-chat]
+            api_backend = "chat_completions"
+            supports_search_tool = true
+        "#,
+    )
+    .unwrap();
+    let cfg = Config::new_from_toml_cfg(&chat_flag).expect("unset enum does not error");
+    let resolved = resolve_model_list(&cfg, None);
+    assert_eq!(
+        resolved["custom-chat"].info.tool_search,
+        ToolSearchMode::Off
+    );
+    assert_eq!(
+        resolved["custom-chat"].info.api_backend,
+        ApiBackend::ChatCompletions
+    );
 }

@@ -6481,6 +6481,7 @@ pub mod native {
             let mut entries = Vec::new();
             let tools: Vec<_> = names.iter().enumerate().map(|(position, name)| {
                 let spec = xai_grok_sampling_types::ToolSpec {
+                    namespace: None,
                     name: (*name).into(), description: Some("Synthetic fixture client".into()),
                     parameters: json!({"type":"object","properties":{},"additionalProperties":false}),
                     exposure: xai_grok_sampling_types::ToolExposure::Deferred,
