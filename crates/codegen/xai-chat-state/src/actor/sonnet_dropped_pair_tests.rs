@@ -224,9 +224,20 @@ async fn sonnet_self_reference_keeps_both_pairs() {
 async fn haiku_immediate_reference_keeps_both_pairs() {
     let request = appended_request(HAIKU_NAMES, "fleet__storage_volume_size").await;
     assert_pairs(&wire(&request));
+    let expected_user_id =
+        super::super::request_builder::tests::mgw_f2_expected_user_id_hash();
+    let mut oracle: Value =
+        serde_json::from_slice(include_bytes!("haiku_messages_oracle.json")).unwrap();
+    match expected_user_id.as_deref() {
+        Some(h) => oracle["metadata"]["user_id"] = json!(h),
+        None => {
+            oracle.as_object_mut().unwrap().remove("metadata");
+        }
+    }
+    assert_eq!(encoded(&request), serde_json::to_vec(&oracle).unwrap());
     assert_eq!(
-        encoded(&request),
-        include_bytes!("haiku_messages_oracle.json")
+        wire(&request)["metadata"]["user_id"].as_str(),
+        expected_user_id.as_deref()
     );
 }
 
