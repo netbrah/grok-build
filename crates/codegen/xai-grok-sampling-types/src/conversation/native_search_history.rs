@@ -8162,6 +8162,11 @@ mod tests {
         );
     }
 
+    // R-kih-q1: Messages continuation keeps a `ContinueOriginal` `server_tool_use`
+    // followed by a client `tool_use` and a matching `tool_result`-only user turn
+    // (case a), while F3 locally drops a trailing block for which
+    // `repair_trailing_assistant` would otherwise produce a lone `server_tool_use`
+    // followed by user text on the wire (case d).
     #[test]
     fn checked_native_messages_emits_keep_and_continue_original() {
         let (context, plan) = passive_plan_candidate_for(PassiveMembers::MessagesKeep).unwrap();
@@ -8180,35 +8185,83 @@ mod tests {
             loaded: core.loaded.clone(),
             accounting: core.accounting.clone(),
         });
-        let mut items: Vec<ConversationItem> =
+        let mut base_items: Vec<ConversationItem> =
             serde_json::from_slice(plan.post_history_bytes()).unwrap();
-        items.push(ConversationItem::Discovery {
-            item: super::super::tool_search::ToolSearchItem::from_wire(continuation).unwrap(),
+        base_items.push(ConversationItem::Discovery {
+            item: super::super::tool_search::ToolSearchItem::from_wire(continuation.clone())
+                .unwrap(),
         });
-        let mut request = crate::ConversationRequest {
-            items,
+
+        // (a) q1 shape returns Ok: `ContinueOriginal` raw `server_tool_use` followed by
+        // a client `tool_use`, then a user turn holding only the matching `tool_result`.
+        let mut q1_items = base_items.clone();
+        q1_items.push(ConversationItem::assistant_tool_calls(vec![
+            crate::ToolCall {
+                namespace: None,
+                id: std::sync::Arc::from("toolu_q1_client"),
+                name: "read_file".into(),
+                arguments: std::sync::Arc::from("{}"),
+            },
+        ]));
+        q1_items.push(ConversationItem::tool_result("toolu_q1_client", "ok"));
+        let mut q1_request = crate::ConversationRequest {
+            items: q1_items,
             model: Some(context.capture.target.model.clone()),
             search_admission: Some(context.capture.original_admission),
             max_output_tokens: Some(4096),
             ..Default::default()
         };
-        request.native_history = Some(crate::request_validation::NativeHistoryRequest::new(
+        q1_request.native_history = Some(crate::request_validation::NativeHistoryRequest::new(
             context.clone(),
             None,
         ));
-        let carrier = NativeFinalCarrier::capture(
-            serde_json::to_vec(&passive_lower(&request, crate::ApiBackend::Messages))
+        let q1_carrier = NativeFinalCarrier::capture(
+            serde_json::to_vec(&passive_lower(&q1_request, crate::ApiBackend::Messages))
                 .unwrap()
                 .into(),
         )
         .unwrap();
         let emitted =
-            NativeFinalizationEvidence::checked_native_messages(&request, &core, carrier);
+            NativeFinalizationEvidence::checked_native_messages(&q1_request, &core, q1_carrier);
         assert!(
             emitted.is_ok(),
-            "Keep and ContinueOriginal raw members are both emitted: {emitted:?}"
+            "Keep and q1 ContinueOriginal continuation are both emitted: {emitted:?}"
         );
-        let mut keep_only = request.clone();
+        let evidence = emitted.unwrap();
+        let q1_body: Value = serde_json::from_slice(evidence.carrier.bytes()).unwrap();
+        let matching_blocks: Vec<&Value> = q1_body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|message| message["content"].as_array().into_iter().flatten())
+            .filter(|block| {
+                *block == &continuation
+                    || (block.get("type").and_then(Value::as_str) == Some("server_tool_use")
+                        && block.get("id").and_then(Value::as_str) == Some("srvtoolu_continue"))
+            })
+            .collect();
+        assert_eq!(
+            matching_blocks.len(),
+            1,
+            "q1 carrier must hold srvtoolu_continue raw exactly once"
+        );
+        assert_eq!(matching_blocks[0], &continuation);
+
+        // Build the original trailing-lone shape (`base_items` with nothing after
+        // `ContinueOriginal`) for cases (b), (c), and (d).
+        let mut trailing_request = crate::ConversationRequest {
+            items: base_items,
+            model: Some(context.capture.target.model.clone()),
+            search_admission: Some(context.capture.original_admission),
+            max_output_tokens: Some(4096),
+            ..Default::default()
+        };
+        trailing_request.native_history = Some(
+            crate::request_validation::NativeHistoryRequest::new(context.clone(), None),
+        );
+
+        // (b) keep_only assert (unchanged): popping ContinueOriginal gives InvalidHistory.
+        let mut keep_only = trailing_request.clone();
         keep_only.items.pop();
         let keep_carrier = NativeFinalCarrier::capture(
             serde_json::to_vec(&passive_lower(&keep_only, crate::ApiBackend::Messages))
@@ -8221,8 +8274,10 @@ mod tests {
             Err(NativePlanRefusal::InvalidHistory),
             "dropping ContinueOriginal from the body is not a Keep-only send"
         );
+
+        // (c) extra-discovery assert (unchanged): an extra discovery gives InvalidHistory.
         let await_raw = json!({"type":"server_tool_use","id":"srvtoolu_await","name":"tool_search_tool_regex","input":{"query":"await"}});
-        let mut awaiting = request.clone();
+        let mut awaiting = trailing_request.clone();
         awaiting.items.push(ConversationItem::Discovery {
             item: super::super::tool_search::ToolSearchItem::from_wire(await_raw).unwrap(),
         });
@@ -8236,6 +8291,33 @@ mod tests {
             NativeFinalizationEvidence::checked_native_messages(&awaiting, &core, await_carrier),
             Err(NativePlanRefusal::InvalidHistory),
             "an extra discovery is not emitted"
+        );
+
+        // (d) old trailing-lone shape refused: F3 drops the trailing block locally
+        // (for which `repair_trailing_assistant` would yield a lone `server_tool_use`
+        // followed by user text), so `checked_native_messages` returns
+        // `FinalCarrierChanged` while `trailing_request.items` keeps the item.
+        let trailing_carrier = NativeFinalCarrier::capture(
+            serde_json::to_vec(&passive_lower(&trailing_request, crate::ApiBackend::Messages))
+                .unwrap()
+                .into(),
+        )
+        .unwrap();
+        assert_eq!(
+            NativeFinalizationEvidence::checked_native_messages(
+                &trailing_request,
+                &core,
+                trailing_carrier,
+            ),
+            Err(NativePlanRefusal::FinalCarrierChanged),
+            "trailing ContinueOriginal (which would become a lone server_tool_use followed by user text via repair_trailing_assistant) is locally dropped by F3"
+        );
+        assert!(
+            matches!(
+                trailing_request.items.last(),
+                Some(ConversationItem::Discovery { item }) if item.raw() == &continuation
+            ),
+            "trailing_request.items must still end with ContinueOriginal (F3 drops only from the encoder's local copy)"
         );
     }
 
