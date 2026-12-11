@@ -1,0 +1,1263 @@
+{
+"source_sha256": "58366d011dbfb654352aad87a1854c943fa20974b82fc0a021a2894759c41f83",
+"model": "claude-opus-5.5",
+"frames": [
+  {
+    "type": "message_start",
+    "message": {
+      "model": "claude-opus-5.5",
+      "id": "msg_vrtx_011ChYSEnXQ3ZpoGrCQQFYfK",
+      "type": "message",
+      "role": "assistant",
+      "content": [],
+      "container": null,
+      "stop_reason": null,
+      "stop_sequence": null,
+      "stop_details": null,
+      "usage": {
+        "input_tokens": 4,
+        "cache_creation_input_tokens": 18800,
+        "cache_read_input_tokens": 0,
+        "cache_creation": {
+          "ephemeral_5m_input_tokens": 691,
+          "ephemeral_1h_input_tokens": 18109
+        },
+        "output_tokens": 6,
+        "speed": "standard"
+      },
+      "context_management": null
+    }
+  },
+  {
+    "type": "ping"
+  },
+  {
+    "type": "content_block_start",
+    "index": 0,
+    "content_block": {
+      "type": "thinking",
+      "thinking": "",
+      "signature": ""
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 0,
+    "delta": {
+      "type": "thinking_delta",
+      "thinking": "I'm going",
+      "estimated_tokens": null
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 0,
+    "delta": {
+      "type": "thinking_delta",
+      "thinking": " to issue two native",
+      "estimated_tokens": null
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 0,
+    "delta": {
+      "type": "thinking_delta",
+      "thinking": " tool searches together",
+      "estimated_tokens": null
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 0,
+    "delta": {
+      "type": "thinking_delta",
+      "thinking": " in one",
+      "estimated_tokens": null
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 0,
+    "delta": {
+      "type": "thinking_delta",
+      "thinking": " call block",
+      "estimated_tokens": null
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 0,
+    "delta": {
+      "type": "thinking_delta",
+      "thinking": ": one for the n",
+      "estimated_tokens": null
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 0,
+    "delta": {
+      "type": "thinking_delta",
+      "thinking": "ightly-storage CI fail",
+      "estimated_tokens": null
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 0,
+    "delta": {
+      "type": "thinking_delta",
+      "thinking": "ure and one for monitoring",
+      "estimated_tokens": null
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 0,
+    "delta": {
+      "type": "thinking_delta",
+      "thinking": " alert A17,",
+      "estimated_tokens": null
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 0,
+    "delta": {
+      "type": "thinking_delta",
+      "thinking": " both",
+      "estimated_tokens": null
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 0,
+    "delta": {
+      "type": "thinking_delta",
+      "thinking": " through",
+      "estimated_tokens": null
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 0,
+    "delta": {
+      "type": "thinking_delta",
+      "thinking": " the",
+      "estimated_tokens": null
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 0,
+    "delta": {
+      "type": "thinking_delta",
+      "thinking": " B",
+      "estimated_tokens": null
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 0,
+    "delta": {
+      "type": "thinking_delta",
+      "thinking": "M25 search tool.",
+      "estimated_tokens": null
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 0,
+    "delta": {
+      "type": "thinking_delta",
+      "thinking": "\n\n",
+      "estimated_tokens": null
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 0,
+    "delta": {
+      "type": "signature_delta",
+      "signature": "CAQSlwYKEggUEAIYAjgBQgh0aGlua2luZxIM0TLL+WQ5E8GizXCVGgyjD3qT9ocrXyLKvmAiMH2uhL5HoaLVrlPg6TTa9KfBInZC92TL8ewojsqKT84sS/QsVePTy2Ya+wqst4bjMyqyBTGDNlBEONbJgqZKKjm5fR8bP6EQ2r7F5akZ/5UizZJBKEHerG0xdXrKpsR9HC9GauP44zwvtlC1E+mIhyDqZBK6Mss9tM+4C0IMSAAdJzEMSQEdkyo+FBTxVf4N4np8pJNBuwsTNVVkmBOH1SUO9O+7zJVfOOZAITE7MTynVnsHQ6ZjQMMdi1/IKHnuHhDQi9qXADIWfqp0rvENwghvgassaoXpydJruyqcc6RREVyqmMqKhklz6tc2+XJNdkLyR8buyRsOyHjbM9sejFfW3qx9oXty/kQ0Q89GoZYsI1rFjxMH8q7WCFSOZgP+iavPEtBsxQrwacAh6qChvJhk6IGJC5hBvM4QXsBnGpKNxqD/XgGdpeL66cF66QvlzPkfL+LYc20bbWVPiMysHtmOux3ai3Fgcca+ZIMMSACPQrNx8wBgYqTInrVFh3hvYZ4uRRcwbDY0LebCV9C6NYRQGYdgJldo4ObGPg7HIe6a6F9UC4k8GWDkjbXsegSvsNZnWsXK/a4Ke/2Auuejcl9lKruaWPtCaYA4LbhT0r9hQwDUQz4iuon76XZpqwSmAlTBSOdLCjQsadb8SqGD7tkWWjzay1lgCCydxa0eOEr5PnXO4g4TrgcSjCbkO68NIF5EVdS99UbqawFyQR2awI5TOFfpenN57/VFhzLa/KYo2BWFfDIYTonkR7adjTXbQ5BreTC/pBWBceAGVStg+MtSciustd6KBTgEYQEhiNmJccE46w87mlWFCrtphOLvW0ZWw4VOy2+fQ7HsPDsfP6jdigvsUfppjpBX6kaJimycbYNn1dhmaocpccBO2YbhHvo0Wsi2JBohLO+qn4RT8rHfWa+DJ7UJki/kKoLjhzuS+BC3Fg6y22+MaOARRhBMLedWimTOVKB3jJufDGRn406VL6Y9BBgB"
+    }
+  },
+  {
+    "type": "content_block_stop",
+    "index": 0
+  },
+  {
+    "type": "content_block_start",
+    "index": 1,
+    "content_block": {
+      "type": "text",
+      "text": ""
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 1,
+    "delta": {
+      "type": "text_delta",
+      "text": "I'll run"
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 1,
+    "delta": {
+      "type": "text_delta",
+      "text": " both t"
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 1,
+    "delta": {
+      "type": "text_delta",
+      "text": "ool searches in parallel now"
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 1,
+    "delta": {
+      "type": "text_delta",
+      "text": "."
+    }
+  },
+  {
+    "type": "content_block_stop",
+    "index": 1
+  },
+  {
+    "type": "content_block_start",
+    "index": 2,
+    "content_block": {
+      "type": "server_tool_use",
+      "id": "srvtoolu_vrtx_01RGQwVqMBPKZv12Umjy6WpF",
+      "name": "tool_search_tool_bm25",
+      "input": {}
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 2,
+    "delta": {
+      "type": "input_json_delta",
+      "partial_json": ""
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 2,
+    "delta": {
+      "type": "input_json_delta",
+      "partial_json": "{\"query"
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 2,
+    "delta": {
+      "type": "input_json_delta",
+      "partial_json": "\": \"las"
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 2,
+    "delta": {
+      "type": "input_json_delta",
+      "partial_json": "t CI fa"
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 2,
+    "delta": {
+      "type": "input_json_delta",
+      "partial_json": "ilure n"
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 2,
+    "delta": {
+      "type": "input_json_delta",
+      "partial_json": "ightly-"
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 2,
+    "delta": {
+      "type": "input_json_delta",
+      "partial_json": "storage"
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 2,
+    "delta": {
+      "type": "input_json_delta",
+      "partial_json": "\"}"
+    }
+  },
+  {
+    "type": "content_block_stop",
+    "index": 2
+  },
+  {
+    "type": "content_block_start",
+    "index": 3,
+    "content_block": {
+      "type": "server_tool_use",
+      "id": "srvtoolu_vrtx_01DQSXfHK1UZYR1hv6ph9qy7",
+      "name": "tool_search_tool_bm25",
+      "input": {}
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 3,
+    "delta": {
+      "type": "input_json_delta",
+      "partial_json": ""
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 3,
+    "delta": {
+      "type": "input_json_delta",
+      "partial_json": "{\"query"
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 3,
+    "delta": {
+      "type": "input_json_delta",
+      "partial_json": "\": \"mon"
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 3,
+    "delta": {
+      "type": "input_json_delta",
+      "partial_json": "itoring"
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 3,
+    "delta": {
+      "type": "input_json_delta",
+      "partial_json": " alert "
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 3,
+    "delta": {
+      "type": "input_json_delta",
+      "partial_json": "A17\"}"
+    }
+  },
+  {
+    "type": "content_block_stop",
+    "index": 3
+  },
+  {
+    "type": "content_block_start",
+    "index": 4,
+    "content_block": {
+      "type": "tool_search_tool_result",
+      "tool_use_id": "srvtoolu_vrtx_01RGQwVqMBPKZv12Umjy6WpF",
+      "content": {
+        "type": "tool_search_tool_search_result",
+        "tool_references": [
+          {
+            "type": "tool_reference",
+            "tool_name": "fleet__ci_job_last_failure"
+          },
+          {
+            "type": "tool_reference",
+            "tool_name": "fleet__ticket_create"
+          },
+          {
+            "type": "tool_reference",
+            "tool_name": "monitor"
+          },
+          {
+            "type": "tool_reference",
+            "tool_name": "fleet__ci_artifact_dependencies"
+          },
+          {
+            "type": "tool_reference",
+            "tool_name": "fleet__ci_artifact_export"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "type": "content_block_stop",
+    "index": 4
+  },
+  {
+    "type": "content_block_start",
+    "index": 5,
+    "content_block": {
+      "type": "tool_search_tool_result",
+      "tool_use_id": "srvtoolu_vrtx_01DQSXfHK1UZYR1hv6ph9qy7",
+      "content": {
+        "type": "tool_search_tool_search_result",
+        "tool_references": [
+          {
+            "type": "tool_reference",
+            "tool_name": "fleet__monitor_alert_lookup"
+          },
+          {
+            "type": "tool_reference",
+            "tool_name": "fleet__monitoring_alert_dependencies"
+          },
+          {
+            "type": "tool_reference",
+            "tool_name": "fleet__monitoring_alert_export"
+          },
+          {
+            "type": "tool_reference",
+            "tool_name": "fleet__monitoring_alert_history"
+          },
+          {
+            "type": "tool_reference",
+            "tool_name": "fleet__monitoring_alert_inspect"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "type": "content_block_stop",
+    "index": 5
+  },
+  {
+    "type": "content_block_start",
+    "index": 6,
+    "content_block": {
+      "type": "thinking",
+      "thinking": "",
+      "signature": ""
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 6,
+    "delta": {
+      "type": "thinking_delta",
+      "thinking": "I've",
+      "estimated_tokens": null
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 6,
+    "delta": {
+      "type": "thinking_delta",
+      "thinking": " got",
+      "estimated_tokens": null
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 6,
+    "delta": {
+      "type": "thinking_delta",
+      "thinking": " two mat",
+      "estimated_tokens": null
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 6,
+    "delta": {
+      "type": "thinking_delta",
+      "thinking": "ches now",
+      "estimated_tokens": null
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 6,
+    "delta": {
+      "type": "thinking_delta",
+      "thinking": ": the CI search tur",
+      "estimated_tokens": null
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 6,
+    "delta": {
+      "type": "thinking_delta",
+      "thinking": "ned up a",
+      "estimated_tokens": null
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 6,
+    "delta": {
+      "type": "thinking_delta",
+      "thinking": " last",
+      "estimated_tokens": null
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 6,
+    "delta": {
+      "type": "thinking_delta",
+      "thinking": "-failure l",
+      "estimated_tokens": null
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 6,
+    "delta": {
+      "type": "thinking_delta",
+      "thinking": "ookup ke",
+      "estimated_tokens": null
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 6,
+    "delta": {
+      "type": "thinking_delta",
+      "thinking": "yed on",
+      "estimated_tokens": null
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 6,
+    "delta": {
+      "type": "thinking_delta",
+      "thinking": " the job name",
+      "estimated_tokens": null
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 6,
+    "delta": {
+      "type": "thinking_delta",
+      "thinking": ", and the monitoring search",
+      "estimated_tokens": null
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 6,
+    "delta": {
+      "type": "thinking_delta",
+      "thinking": " tur",
+      "estimated_tokens": null
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 6,
+    "delta": {
+      "type": "thinking_delta",
+      "thinking": "ned up an",
+      "estimated_tokens": null
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 6,
+    "delta": {
+      "type": "thinking_delta",
+      "thinking": " alert lookup keyed",
+      "estimated_tokens": null
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 6,
+    "delta": {
+      "type": "thinking_delta",
+      "thinking": " on the alert ID.",
+      "estimated_tokens": null
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 6,
+    "delta": {
+      "type": "thinking_delta",
+      "thinking": " Both look",
+      "estimated_tokens": null
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 6,
+    "delta": {
+      "type": "thinking_delta",
+      "thinking": " like the right",
+      "estimated_tokens": null
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 6,
+    "delta": {
+      "type": "thinking_delta",
+      "thinking": " tools, so I'll call",
+      "estimated_tokens": null
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 6,
+    "delta": {
+      "type": "thinking_delta",
+      "thinking": " them at",
+      "estimated_tokens": null
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 6,
+    "delta": {
+      "type": "thinking_delta",
+      "thinking": " the same time.",
+      "estimated_tokens": null
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 6,
+    "delta": {
+      "type": "thinking_delta",
+      "thinking": "\n\n",
+      "estimated_tokens": null
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 6,
+    "delta": {
+      "type": "signature_delta",
+      "signature": "CAQS/gUKEggUEAIYAjgBQgh0aGlua2luZxIMxZCGaudyHD4oE94+GgzslNhvVqTu67MYnlkiMEmbjX0rbRCyr61PPLevNetRcYzZ8XbqYXfHG1OdL9ZxjwcKfr/OU0nOs8cO9umI5CqZBWhX15ZWvfDvTNsonFN6UB3frY+9xg8c3w3uQvjsl9e4RrPsHPXNT5W9HU5UJVzbol0RXjvMqnx6rQUT143DkTnHS95/MEFJWJiKxJ6uSCgADG9oeenAKgYYF1/lFWyDs30w1VjBBOdD8HLkhkUmSiI8KldalVkT4m5Wqifn4LiiRXJgPKDKKoJ5U285x5JKGs2IJ2Rr83BPFkl0RfFHbahR/C6ZiTB6sQPQm9Z1LO92soT7XO3DgLa9tb0oib9AxklvqowzROZkdhWQn4yG5l3c5Ec54tdilcBsi2lKg+5QzIqnwtqdb8QcpFeV3dmxQ3NMsCUcCP2i1rggs5U1vjkMtinqJmzweOBglcOn+u/M9tBkKKdHnwSkZHRakELD57v6P9oIzstRcO0d0q1LPhOJTq5o5W4LQuxvWlFqp8cs+AWjCC+e2E9tJSvMlW5EXUYq+ej4OYgrPx8xndVrPc5/Cpynsi70RvQuXYCSwsM5Qyaf75X9jkq485sAM3925qWEUgAinXW2FOArlNQgncs59S19nbHcL/RMeYwfgaidPEHjgHI880fNmzGF2uTURr/RTkaokxGoHg0KYQirxIAXb44JNSUyzLU0xFqRBI6+GCxNiBAXBGuusnJEX/6NkoAGTAP+LNV20K+zHboFvC++Si/ftk2nwotHcwdHkGoLIM0Ty6HdLEPbd9UFcYz5O8OGGVVtfFE2/09p0gENNog6US0Ac1vA/VXKiSJl+6rQ8CvygEKSMmDv9g4TuE4SX9XH65wHCJ0gYiKhz83c+Ev12eEE1SpoAlxkvyKKT/8IFPwhjp1TSulzd532ycgjokUaCFRnE60ICxfXISRmG7BRXzrX13OGzyqSJAgnsvC/f1yKX27WiEOLGAE="
+    }
+  },
+  {
+    "type": "content_block_stop",
+    "index": 6
+  },
+  {
+    "type": "content_block_start",
+    "index": 7,
+    "content_block": {
+      "type": "text",
+      "text": ""
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 7,
+    "delta": {
+      "type": "text_delta",
+      "text": "The"
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 7,
+    "delta": {
+      "type": "text_delta",
+      "text": " C"
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 7,
+    "delta": {
+      "type": "text_delta",
+      "text": "I search returned `fleet"
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 7,
+    "delta": {
+      "type": "text_delta",
+      "text": "__ci_job_last_"
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 7,
+    "delta": {
+      "type": "text_delta",
+      "text": "failure`, and the monit"
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 7,
+    "delta": {
+      "type": "text_delta",
+      "text": "oring search returned `fle"
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 7,
+    "delta": {
+      "type": "text_delta",
+      "text": "et__monitor_alert"
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 7,
+    "delta": {
+      "type": "text_delta",
+      "text": "_lookup`. I'"
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 7,
+    "delta": {
+      "type": "text_delta",
+      "text": "ll call both now."
+    }
+  },
+  {
+    "type": "content_block_stop",
+    "index": 7
+  },
+  {
+    "type": "content_block_start",
+    "index": 8,
+    "content_block": {
+      "type": "tool_use",
+      "id": "toolu_vrtx_013YVZYapN8vayjpmLYGQqGN",
+      "name": "fleet__ci_job_last_failure",
+      "input": {}
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 8,
+    "delta": {
+      "type": "input_json_delta",
+      "partial_json": ""
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 8,
+    "delta": {
+      "type": "input_json_delta",
+      "partial_json": "{\"job\":"
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 8,
+    "delta": {
+      "type": "input_json_delta",
+      "partial_json": " \"night"
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 8,
+    "delta": {
+      "type": "input_json_delta",
+      "partial_json": "ly-stor"
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 8,
+    "delta": {
+      "type": "input_json_delta",
+      "partial_json": "age\"}"
+    }
+  },
+  {
+    "type": "content_block_stop",
+    "index": 8
+  },
+  {
+    "type": "content_block_start",
+    "index": 9,
+    "content_block": {
+      "type": "tool_use",
+      "id": "toolu_vrtx_01SSSfrFqNHziXY1Qg28psZi",
+      "name": "fleet__monitor_alert_lookup",
+      "input": {}
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 9,
+    "delta": {
+      "type": "input_json_delta",
+      "partial_json": ""
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 9,
+    "delta": {
+      "type": "input_json_delta",
+      "partial_json": "{\"alert"
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 9,
+    "delta": {
+      "type": "input_json_delta",
+      "partial_json": "_id\": \""
+    }
+  },
+  {
+    "type": "content_block_delta",
+    "index": 9,
+    "delta": {
+      "type": "input_json_delta",
+      "partial_json": "A17\"}"
+    }
+  },
+  {
+    "type": "content_block_stop",
+    "index": 9
+  },
+  {
+    "type": "message_delta",
+    "delta": {
+      "stop_reason": "tool_use",
+      "stop_sequence": null,
+      "stop_details": null,
+      "container": null
+    },
+    "usage": {
+      "input_tokens": 6,
+      "cache_creation_input_tokens": 21097,
+      "cache_read_input_tokens": 18800,
+      "output_tokens": 484,
+      "output_tokens_details": {
+        "thinking_tokens": 167
+      },
+      "server_tool_use": {
+        "web_search_requests": 0
+      }
+    },
+    "context_management": {
+      "applied_edits": []
+    }
+  },
+  {
+    "type": "message_stop"
+  }
+],
+"content": [
+  {
+    "type": "thinking",
+    "thinking": "I'm going to issue two native tool searches together in one call block: one for the nightly-storage CI failure and one for monitoring alert A17, both through the BM25 search tool.\n\n",
+    "signature": "CAQSlwYKEggUEAIYAjgBQgh0aGlua2luZxIM0TLL+WQ5E8GizXCVGgyjD3qT9ocrXyLKvmAiMH2uhL5HoaLVrlPg6TTa9KfBInZC92TL8ewojsqKT84sS/QsVePTy2Ya+wqst4bjMyqyBTGDNlBEONbJgqZKKjm5fR8bP6EQ2r7F5akZ/5UizZJBKEHerG0xdXrKpsR9HC9GauP44zwvtlC1E+mIhyDqZBK6Mss9tM+4C0IMSAAdJzEMSQEdkyo+FBTxVf4N4np8pJNBuwsTNVVkmBOH1SUO9O+7zJVfOOZAITE7MTynVnsHQ6ZjQMMdi1/IKHnuHhDQi9qXADIWfqp0rvENwghvgassaoXpydJruyqcc6RREVyqmMqKhklz6tc2+XJNdkLyR8buyRsOyHjbM9sejFfW3qx9oXty/kQ0Q89GoZYsI1rFjxMH8q7WCFSOZgP+iavPEtBsxQrwacAh6qChvJhk6IGJC5hBvM4QXsBnGpKNxqD/XgGdpeL66cF66QvlzPkfL+LYc20bbWVPiMysHtmOux3ai3Fgcca+ZIMMSACPQrNx8wBgYqTInrVFh3hvYZ4uRRcwbDY0LebCV9C6NYRQGYdgJldo4ObGPg7HIe6a6F9UC4k8GWDkjbXsegSvsNZnWsXK/a4Ke/2Auuejcl9lKruaWPtCaYA4LbhT0r9hQwDUQz4iuon76XZpqwSmAlTBSOdLCjQsadb8SqGD7tkWWjzay1lgCCydxa0eOEr5PnXO4g4TrgcSjCbkO68NIF5EVdS99UbqawFyQR2awI5TOFfpenN57/VFhzLa/KYo2BWFfDIYTonkR7adjTXbQ5BreTC/pBWBceAGVStg+MtSciustd6KBTgEYQEhiNmJccE46w87mlWFCrtphOLvW0ZWw4VOy2+fQ7HsPDsfP6jdigvsUfppjpBX6kaJimycbYNn1dhmaocpccBO2YbhHvo0Wsi2JBohLO+qn4RT8rHfWa+DJ7UJki/kKoLjhzuS+BC3Fg6y22+MaOARRhBMLedWimTOVKB3jJufDGRn406VL6Y9BBgB"
+  },
+  {
+    "type": "text",
+    "text": "I'll run both tool searches in parallel now."
+  },
+  {
+    "type": "server_tool_use",
+    "id": "srvtoolu_vrtx_01RGQwVqMBPKZv12Umjy6WpF",
+    "name": "tool_search_tool_bm25",
+    "input": {
+      "query": "last CI failure nightly-storage"
+    }
+  },
+  {
+    "type": "server_tool_use",
+    "id": "srvtoolu_vrtx_01DQSXfHK1UZYR1hv6ph9qy7",
+    "name": "tool_search_tool_bm25",
+    "input": {
+      "query": "monitoring alert A17"
+    }
+  },
+  {
+    "type": "tool_search_tool_result",
+    "tool_use_id": "srvtoolu_vrtx_01RGQwVqMBPKZv12Umjy6WpF",
+    "content": {
+      "type": "tool_search_tool_search_result",
+      "tool_references": [
+        {
+          "type": "tool_reference",
+          "tool_name": "fleet__ci_job_last_failure"
+        },
+        {
+          "type": "tool_reference",
+          "tool_name": "fleet__ticket_create"
+        },
+        {
+          "type": "tool_reference",
+          "tool_name": "monitor"
+        },
+        {
+          "type": "tool_reference",
+          "tool_name": "fleet__ci_artifact_dependencies"
+        },
+        {
+          "type": "tool_reference",
+          "tool_name": "fleet__ci_artifact_export"
+        }
+      ]
+    }
+  },
+  {
+    "type": "tool_search_tool_result",
+    "tool_use_id": "srvtoolu_vrtx_01DQSXfHK1UZYR1hv6ph9qy7",
+    "content": {
+      "type": "tool_search_tool_search_result",
+      "tool_references": [
+        {
+          "type": "tool_reference",
+          "tool_name": "fleet__monitor_alert_lookup"
+        },
+        {
+          "type": "tool_reference",
+          "tool_name": "fleet__monitoring_alert_dependencies"
+        },
+        {
+          "type": "tool_reference",
+          "tool_name": "fleet__monitoring_alert_export"
+        },
+        {
+          "type": "tool_reference",
+          "tool_name": "fleet__monitoring_alert_history"
+        },
+        {
+          "type": "tool_reference",
+          "tool_name": "fleet__monitoring_alert_inspect"
+        }
+      ]
+    }
+  },
+  {
+    "type": "thinking",
+    "thinking": "I've got two matches now: the CI search turned up a last-failure lookup keyed on the job name, and the monitoring search turned up an alert lookup keyed on the alert ID. Both look like the right tools, so I'll call them at the same time.\n\n",
+    "signature": "CAQS/gUKEggUEAIYAjgBQgh0aGlua2luZxIMxZCGaudyHD4oE94+GgzslNhvVqTu67MYnlkiMEmbjX0rbRCyr61PPLevNetRcYzZ8XbqYXfHG1OdL9ZxjwcKfr/OU0nOs8cO9umI5CqZBWhX15ZWvfDvTNsonFN6UB3frY+9xg8c3w3uQvjsl9e4RrPsHPXNT5W9HU5UJVzbol0RXjvMqnx6rQUT143DkTnHS95/MEFJWJiKxJ6uSCgADG9oeenAKgYYF1/lFWyDs30w1VjBBOdD8HLkhkUmSiI8KldalVkT4m5Wqifn4LiiRXJgPKDKKoJ5U285x5JKGs2IJ2Rr83BPFkl0RfFHbahR/C6ZiTB6sQPQm9Z1LO92soT7XO3DgLa9tb0oib9AxklvqowzROZkdhWQn4yG5l3c5Ec54tdilcBsi2lKg+5QzIqnwtqdb8QcpFeV3dmxQ3NMsCUcCP2i1rggs5U1vjkMtinqJmzweOBglcOn+u/M9tBkKKdHnwSkZHRakELD57v6P9oIzstRcO0d0q1LPhOJTq5o5W4LQuxvWlFqp8cs+AWjCC+e2E9tJSvMlW5EXUYq+ej4OYgrPx8xndVrPc5/Cpynsi70RvQuXYCSwsM5Qyaf75X9jkq485sAM3925qWEUgAinXW2FOArlNQgncs59S19nbHcL/RMeYwfgaidPEHjgHI880fNmzGF2uTURr/RTkaokxGoHg0KYQirxIAXb44JNSUyzLU0xFqRBI6+GCxNiBAXBGuusnJEX/6NkoAGTAP+LNV20K+zHboFvC++Si/ftk2nwotHcwdHkGoLIM0Ty6HdLEPbd9UFcYz5O8OGGVVtfFE2/09p0gENNog6US0Ac1vA/VXKiSJl+6rQ8CvygEKSMmDv9g4TuE4SX9XH65wHCJ0gYiKhz83c+Ev12eEE1SpoAlxkvyKKT/8IFPwhjp1TSulzd532ycgjokUaCFRnE60ICxfXISRmG7BRXzrX13OGzyqSJAgnsvC/f1yKX27WiEOLGAE="
+  },
+  {
+    "type": "text",
+    "text": "The CI search returned `fleet__ci_job_last_failure`, and the monitoring search returned `fleet__monitor_alert_lookup`. I'll call both now."
+  },
+  {
+    "type": "tool_use",
+    "id": "toolu_vrtx_013YVZYapN8vayjpmLYGQqGN",
+    "name": "fleet__ci_job_last_failure",
+    "input": {
+      "job": "nightly-storage"
+    }
+  },
+  {
+    "type": "tool_use",
+    "id": "toolu_vrtx_01SSSfrFqNHziXY1Qg28psZi",
+    "name": "fleet__monitor_alert_lookup",
+    "input": {
+      "alert_id": "A17"
+    }
+  }
+],
+"tools": [
+  {
+    "name": "monitor",
+    "description": "Start a background monitor that streams events from a long-running script. Each stdout line is an event - you can keep working and notifications arrive in the chat. Exit ends the watch.\n\n**Output volume**: Every stdout line is a main-agent wake. Print only `DONE`/`FAILED`/`CANCELLED`. No progress or CHANGE lines. Use `grep --line-buffered` in pipes (plain `grep` buffers and delays events by minutes).\n\n**Responsiveness**: Emit `FAILED` to notify immediately when any required item fails; never wait for unrelated work to finish. Include every tracked failure signal in this immediate failure condition.\n\nSet `persistent: true` for session-length watches (PR monitoring, log tails) -- the monitor runs until you call kill_command_or_subagent or until the session ends. Otherwise it stops at `timeout_ms` (default 10h).",
+    "input_schema": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "required": [
+        "command",
+        "description"
+      ],
+      "type": "object",
+      "properties": {
+        "command": {
+          "description": "Shell command or script. Each stdout line is an event; exit ends the watch.",
+          "type": "string"
+        },
+        "description": {
+          "description": "Short human-readable description of what you are monitoring (shown in every notification).",
+          "type": "string"
+        },
+        "timeout_ms": {
+          "description": "Kill the monitor after this deadline (ms). Default: 36000000 (10 hr). Max: 36000000 (10 hr).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0,
+          "default": 36000000
+        },
+        "persistent": {
+          "description": "Run for the lifetime of the session (no timeout). Stop with kill_command_or_subagent.",
+          "type": "boolean",
+          "default": false
+        }
+      }
+    }
+  },
+  {
+    "name": "fleet__ci_artifact_dependencies",
+    "description": "Dependencies artifact records in the ci fleet domain; filter by identifier and environment.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "identifier": {
+          "type": "string"
+        },
+        "environment": {
+          "type": "string",
+          "enum": [
+            "dev",
+            "test",
+            "production"
+          ]
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        }
+      },
+      "required": [
+        "identifier"
+      ],
+      "additionalProperties": false
+    },
+    "defer_loading": true
+  },
+  {
+    "name": "fleet__ci_artifact_export",
+    "description": "Export artifact records in the ci fleet domain; filter by identifier and environment.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "identifier": {
+          "type": "string"
+        },
+        "environment": {
+          "type": "string",
+          "enum": [
+            "dev",
+            "test",
+            "production"
+          ]
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        }
+      },
+      "required": [
+        "identifier"
+      ],
+      "additionalProperties": false
+    },
+    "defer_loading": true
+  },
+  {
+    "name": "fleet__ci_job_last_failure",
+    "description": "Find the most recent failed CI build and its exact failure signature by job.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "job": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "job"
+      ],
+      "additionalProperties": false
+    },
+    "defer_loading": true
+  },
+  {
+    "name": "fleet__monitor_alert_lookup",
+    "description": "Look up a monitoring alert by alert ID and return the affected service.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "alert_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "alert_id"
+      ],
+      "additionalProperties": false
+    },
+    "defer_loading": true
+  },
+  {
+    "name": "fleet__monitoring_alert_dependencies",
+    "description": "Dependencies alert records in the monitoring fleet domain; filter by identifier and environment.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "identifier": {
+          "type": "string"
+        },
+        "environment": {
+          "type": "string",
+          "enum": [
+            "dev",
+            "test",
+            "production"
+          ]
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        }
+      },
+      "required": [
+        "identifier"
+      ],
+      "additionalProperties": false
+    },
+    "defer_loading": true
+  },
+  {
+    "name": "fleet__monitoring_alert_export",
+    "description": "Export alert records in the monitoring fleet domain; filter by identifier and environment.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "identifier": {
+          "type": "string"
+        },
+        "environment": {
+          "type": "string",
+          "enum": [
+            "dev",
+            "test",
+            "production"
+          ]
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        }
+      },
+      "required": [
+        "identifier"
+      ],
+      "additionalProperties": false
+    },
+    "defer_loading": true
+  },
+  {
+    "name": "fleet__monitoring_alert_history",
+    "description": "History alert records in the monitoring fleet domain; filter by identifier and environment.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "identifier": {
+          "type": "string"
+        },
+        "environment": {
+          "type": "string",
+          "enum": [
+            "dev",
+            "test",
+            "production"
+          ]
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        }
+      },
+      "required": [
+        "identifier"
+      ],
+      "additionalProperties": false
+    },
+    "defer_loading": true
+  },
+  {
+    "name": "fleet__monitoring_alert_inspect",
+    "description": "Inspect alert records in the monitoring fleet domain; filter by identifier and environment.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "identifier": {
+          "type": "string"
+        },
+        "environment": {
+          "type": "string",
+          "enum": [
+            "dev",
+            "test",
+            "production"
+          ]
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        }
+      },
+      "required": [
+        "identifier"
+      ],
+      "additionalProperties": false
+    },
+    "defer_loading": true
+  },
+  {
+    "name": "fleet__ticket_create",
+    "description": "Open a ticket quoting an exact CI failure signature in the summary.",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "project",
+        "summary"
+      ],
+      "additionalProperties": false
+    },
+    "defer_loading": true
+  }
+]
+}

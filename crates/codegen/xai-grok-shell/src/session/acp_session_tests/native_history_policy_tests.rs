@@ -8960,6 +8960,8 @@ async fn native_history_pin_and_selected_all_kinds() {
             description: Some("candidate under transform".into()),
             parameters: json!({"type":"object","properties":{},"additionalProperties":false}),
             exposure: xai_grok_sampling_types::ToolExposure::Immediate,
+
+            namespace: None,
         }];
         let captured = xai_chat_state::NativeToolCandidates::builtins_only(specs.clone())
             .with_history_entry(inactive_entry.clone())
@@ -8988,7 +8990,7 @@ async fn native_history_pin_and_selected_all_kinds() {
                 "{shape} must retain the captured entry byte-for-byte"
             );
         }
-        let (empty_specs, _identity, _entry) = captured
+        let (empty_specs, _identity, _entry, _generation, _drops) = captured
             .clone()
             .replace_specs_without_identity(Vec::new())
             .select_for_bound_build(
@@ -11853,6 +11855,8 @@ async fn owning_primary_tool_bearing_plan_derives_declaration_identities() {
             name: "S3F_UNTYPED_LATE".into(), description: None,
             parameters: json!({"type":"object","properties":{}}),
             exposure: xai_grok_sampling_types::ToolExposure::default(),
+
+            namespace: None,
         });
         late.native_eligible_inputs = Some(Arc::new(current.with_appended(&late.tools).unwrap()));
         late.invalidate_encoded();
@@ -15435,12 +15439,14 @@ async fn auxiliary_neutral_f_body() {
             hosted_tools: Vec::new(),
             model: "offline".into(),
             supports_search_tool: false,
+            tool_search_variants: None,
             reasoning_effort: None,
             ultra_wire_effort: None,
             backend: crate::sampling::ApiBackend::Messages,
             conv_id: "aux".into(),
             req_id: "aux-1".into(),
             pending_switch: None,
+            responses_dialect: None,
         };
         let selected = xai_chat_state::NativeHistoryEntry::send_only(
             xai_grok_sampling_types::conversation::native_search_history::NativeHistoryRequirement::Selected,
@@ -17999,12 +18005,14 @@ fn kpn9_mode_parity(shape: Kpn9History) {
                     hosted_tools: Vec::new(),
                     model: setup.binding.config.model.clone(),
                     supports_search_tool: setup.binding.config.supports_search_tool,
+                    tool_search_variants: None,
                     reasoning_effort: setup.binding.config.reasoning_effort,
                     ultra_wire_effort: setup.binding.config.ultra_wire_effort,
                     backend: setup.binding.config.api_backend.clone(),
                     conv_id: "kpn9-aux".into(),
                     req_id: "kpn9-aux-request".into(),
                     pending_switch: None,
+                    responses_dialect: None,
                 });
                 let side_call = super::switch_projection::SITE3_MODE_PAIRS
                     .with(|pairs| pairs.borrow().last().map(|(stored, _)| *stored));

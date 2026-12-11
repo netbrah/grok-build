@@ -25,9 +25,10 @@ pub use messages::{
     messages_server_discovery_raw_round_trips,
 };
 pub use responses::{
-    DeclaredToolSurface, SearchAdmission, TOOL_SEARCH_DECLARATION_TYPE, extra_tool_entries,
-    extra_tool_entries_for_route, patch_reasoning_empty_ids, patch_reasoning_text_types,
-    response_to_conversation_items,
+    DeclaredToolSurface, SearchAdmission, TOOL_SEARCH_DECLARATION_TYPE,
+    debug_assert_namespaced_tools_are_codex, extra_tool_entries, extra_tool_entries_for_route,
+    patch_reasoning_empty_ids, patch_reasoning_text_types, response_to_conversation_items,
+    splice_responses_extra_tools,
 };
 // Not in the crate's public API: nothing outside this crate calls it (AGENTS §7, keep crate
 // API surfaces small). The surface half of an admission is meant to come from
@@ -38,7 +39,11 @@ pub use responses::{
 pub(crate) use responses::has_searchable_tools;
 pub use tool_name::{
     FLAT_TOOL_NAME_DELIMITER, MCP_NAMESPACE_PREFIX, NameResolutionError, Resolution, ToolName,
-    ToolResolutionMap, WireToolName, flat_tool_name, parse_flat_tool_name,
+    ToolResolutionMap, WireToolName, catalog_key_from_mcp_namespace, executed_catalog_key,
+    flat_tool_name,
+    hosted_mcp_combined_len, hosted_mcp_name_within_budget, mcp_namespace_for_server,
+    namespace_tools_description, parse_flat_tool_name, project_stored_tool_call_name,
+    split_mcp_catalog_key,
 };
 
 use std::sync::Arc;
@@ -1031,6 +1036,11 @@ pub struct ToolSpec {
     /// Exposure mode (additive; serde default Immediate — old JSONL unaffected).
     #[serde(default)]
     pub exposure: ToolExposure,
+    /// Eligible Codex Responses Server rows set this to `mcp__<server>` for an
+    /// admitted MCP member. Every other row leaves it `None`, which serializes
+    /// absent. `name` stays the catalog key `<server>__<tool>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1088,6 +1098,7 @@ impl From<ToolDefinition> for ToolSpec {
             description: td.function.description,
             parameters: td.function.parameters,
             exposure: ToolExposure::default(),
+            namespace: None,
         }
     }
 }
@@ -1215,6 +1226,21 @@ pub struct ConversationRequest {
     /// field alone on a path `prompt_cache_key` makes cache-aligned (`session/compaction.rs:1045-1046`)
     /// and whose body builder already reads it (`xai-grok-sampler/src/client.rs:2736`).
     pub search_admission: Option<SearchAdmission>,
+    /// Per-row tool search mode. `Off` (default) leaves the admission bit in
+    /// charge, so `client` and `off` rows keep today's bytes. `Server` on
+    /// Responses emits exactly `{"type":"tool_search"}` and lowers
+    /// `defer_loading` even when [`SearchAdmission::admitted`] is false.
+    /// Responses `server` keeps [`crate::ToolSearchMode::legacy_admission_bit`]
+    /// closed so the client-shaped declaration is not what this mode emits.
+    pub tool_search: crate::ToolSearchMode,
+    /// Replay dialect of the row that built this request. `ConversationRequest`
+    /// does not implement `Serialize`, so this field cannot persist. `None` is
+    /// ineligible for MCP namespace deferral. Copied from
+    /// [`crate::SamplingConfig::responses_dialect`] at the request writers;
+    /// body sites read this field and never `ClientDefaults.model_family`.
+    pub responses_dialect: Option<ResponsesReplayDialect>,
+    /// Messages native search selection; absent preserves the BM25 admission default.
+    pub tool_search_variants: Option<crate::ToolSearchVariants>,
     /// Host provenance only; absence grants no native identity or replay authority.
     pub native_eligible_inputs: Option<std::sync::Arc<native_search_history::NativeEligibleInputs>>,
     /// Config-selected server-tool union members (canonical dated type
@@ -1327,6 +1353,15 @@ pub struct ConversationRequest {
 }
 
 impl ConversationRequest {
+    /// Eligible when this Responses request is a Codex `server` row.
+    /// Body sites are already on the Responses wire, so the backend term of
+    /// [`crate::SamplingConfig::mcp_namespace_defer_eligible`] is the caller's.
+    #[must_use]
+    pub fn mcp_namespace_defer_eligible(&self) -> bool {
+        self.tool_search == crate::ToolSearchMode::Server
+            && self.responses_dialect == Some(ResponsesReplayDialect::Codex)
+    }
+
     /// Strip every image; returns the stripped URLs.
     pub fn strip_images(&mut self) -> Vec<Arc<str>> {
         strip_images_where(&mut self.items, |_| true)
@@ -1404,6 +1439,32 @@ pub enum ResponsesReplayDialect {
     /// Every other Responses endpoint (the Strict family and
     /// user-supplied vanilla endpoints): no provider-native restore.
     Other,
+}
+
+impl ResponsesReplayDialect {
+    /// Catalog `model_family` → replay dialect. Uncatalogued rows (`None`) are
+    /// xAI-native. Anything other than `codex` or `xai` is [`Self::Other`],
+    /// which the sampler replays as Strict. Never inspect the model slug.
+    #[must_use]
+    pub fn for_model_family(model_family: Option<&str>) -> Self {
+        match model_family {
+            Some(family) if family.eq_ignore_ascii_case("codex") => Self::Codex,
+            Some(family) if family.eq_ignore_ascii_case("xai") => Self::Xai,
+            None => Self::Xai,
+            Some(_) => Self::Other,
+        }
+    }
+
+    /// Trace tag for the formal u2 receipt. `None` on a row is omitted, never
+    /// written as a blanket `"codex"`.
+    #[must_use]
+    pub fn trace_tag(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Xai => "xai",
+            Self::Other => "other",
+        }
+    }
 }
 
 /// Reconstruct xAI's current provider-native hosted X-search item for
@@ -2854,7 +2915,21 @@ impl ConversationRequest {
                     (
                         ResponsesReplayDialect::Codex,
                         BackendToolKind::CodexRawInput(raw),
-                    ) => Some(raw.raw.clone()),
+                    ) => {
+                        // Output `CompactionBody` stores `created_by`; the
+                        // compaction input schema does not. First-party 400s
+                        // `unknown_parameter` if a replayed compaction item
+                        // carries it. Strip it on this splice only, and only
+                        // when `type` is `compaction`. Storage is unchanged.
+                        let mut value = raw.raw.clone();
+                        if value.get("type").and_then(serde_json::Value::as_str)
+                            == Some("compaction")
+                            && let Some(fields) = value.as_object_mut()
+                        {
+                            fields.remove("created_by");
+                        }
+                        Some(value)
+                    }
                     (ResponsesReplayDialect::Xai, BackendToolKind::XSearch(call)) => {
                         Some(x_search_call_wire_value(call))
                     }
@@ -2871,13 +2946,11 @@ impl ConversationRequest {
                     _ => None,
                 },
                 // Native tool-discovery replay (apex-waj.21; U17-adjudicated form).
-                // async-openai 0.42.1 models both `tool_search_call` and
-                // `tool_search_output` (the 0.33.1 claim in `conversation/responses.rs`'s
-                // `Discovery` arm is false since seq 1), so the flattened typed item is
-                // a bounded placeholder; verbatim `raw()` bytes are spliced only where
-                // the row and the pair share a mint domain (Codex arm below). Legacy
-                // client-answer drop telemetry is omitted only from the outgoing copy.
-                // The `created_by` allow-list remains owned by T15.
+                // The flattened typed item is a bounded placeholder. The Codex arm
+                // splices [`tool_search::ToolSearchItem::responses_replay_value`],
+                // not `raw()`: storage keeps response-only keys such as
+                // `created_by`, and the wire must not. `Other` and `Xai` splice
+                // nothing.
                 ConversationItem::Discovery { item: discovery } => match dialect {
                     // U17 (coordinator ruling, ADJUDICATION round 3, 2026-10-01T19:55Z; bead apex-lkqs 2026-10-01T21:05Z): the
                     // splice as written (`Some(discovery.raw().clone())`) is REFUSED
@@ -2890,20 +2963,36 @@ impl ConversationRequest {
                     // row pinned to `gemini-3.8-flash` is CONDITIONAL on that row
                     // declaring `supports_search_tool` (an unowned config change, N2).
                     ResponsesReplayDialect::Other => None,
-                    // Donor parity: codex replays its own pairs on this wire
+                    // Donor parity: codex replays its own Responses pairs on this wire
                     // (`fixtures/codex/CX1-toolsearch-mcp-dryrun/next-turn.json`
                     // `input[3]`/`input[4]`, `CX3-toolsearch-5.5-LIVE/next-turn.json`
-                    // `input[11]`/`input[12]`).
-                    ResponsesReplayDialect::Codex => {
-                        let mut raw = discovery.raw().clone();
-                        if discovery.kind() == tool_search::ToolSearchKind::Output
-                            && discovery.is_client_executed()
-                            && let Some(fields) = raw.as_object_mut()
-                        {
-                            fields.remove("tools_dropped");
+                    // `input[11]`/`input[12]`). Messages kinds are not Responses input.
+                    // Splicing them is the M→R leak (`server_tool_use` /
+                    // `tool_search_tool_result` on a Codex body). The placeholder stays,
+                    // which covers a resumed session and a family switch whose
+                    // compaction was skipped while a turn was in flight.
+                    ResponsesReplayDialect::Codex => match discovery.kind() {
+                        tool_search::ToolSearchKind::Call | tool_search::ToolSearchKind::Output => {
+                            // A Server row with no deferred tool omits the declaration.
+                            // Whether Responses accepts tool_search_call / tool_search_output
+                            // in input with no tool_search declared is unknown, so this arm
+                            // keeps the text placeholder, the same as Other.
+                            let undeclared_server = self.tool_search == crate::ToolSearchMode::Server
+                                && !responses::server_declares_hosted_tool_search(
+                                    &self.tools,
+                                    &self.hosted_tools,
+                                    self.search_admission,
+                                    self.tool_search,
+                                );
+                            if undeclared_server {
+                                None
+                            } else {
+                                Some(discovery.responses_replay_value())
+                            }
                         }
-                        Some(raw)
-                    }
+                        tool_search::ToolSearchKind::ServerToolUse
+                        | tool_search::ToolSearchKind::ToolSearchToolResult => None,
+                    },
                     // No captured grok row models either item type; splicing an
                     // un-modelled input type is a hard 400 (the `compaction`
                     // precedent, `xai-grok-sampler/src/client.rs:2812-2820`), so keep
@@ -3445,6 +3534,101 @@ pub fn dangling_tool_call_ids(conversation: &[ConversationItem]) -> Vec<String> 
     ids
 }
 
+/// Indices of every `server_tool_use` discovery item that would reach the
+/// Messages wire as a LONE half: no `tool_search_tool_result` answers its id, and
+/// the user turn that follows its assistant turn is not made of tool_results only.
+///
+/// Wire basis (ant-harness probes, harness-lab
+/// `swarm/kp-port-b/HANDOFF-ant-harness-r2.md` @49fa775a):
+/// - q4 (400): `[.., server_tool_use]` (no result) then plain user text, both
+///   hand-built and after a real `max_tokens` cut whose content was exactly
+///   `[server_tool_use input {}]`.
+/// - q1 (200): the same pending block next to a client `tool_use`, then a user
+///   turn holding ONLY the client `tool_result` — kept here.
+///
+/// "The following user turn" is the run of user-side items (`ToolResult`,
+/// `User`, `System`) after the block's assistant turn (`Assistant`, `Reasoning`,
+/// `Discovery`, `BackendToolCall`), because the Messages encoder merges that run
+/// into ONE user message (R1 same-role merge). The run is not tool_result-only
+/// when it holds a `User`/`System` item, when it is empty (the history ends on
+/// the assistant turn, so the encoder closes it with a `[Continue]` user
+/// sentinel, `messages::repair_trailing_assistant`), or when it reaches the end
+/// and `user_text_follows` says the caller is about to append user text.
+pub fn lone_server_tool_use_indices(
+    conversation: &[ConversationItem],
+    user_text_follows: bool,
+) -> Vec<usize> {
+    use tool_search::ToolSearchKind;
+
+    let is_assistant_side = |item: &ConversationItem| {
+        matches!(
+            item,
+            ConversationItem::Assistant(_)
+                | ConversationItem::Reasoning(_)
+                | ConversationItem::Discovery { .. }
+                | ConversationItem::BackendToolCall(_)
+        )
+    };
+    let answered: std::collections::HashSet<&str> = conversation
+        .iter()
+        .filter_map(ConversationItem::discovery)
+        .filter(|item| item.kind() == ToolSearchKind::ToolSearchToolResult)
+        .filter_map(tool_search::ToolSearchItem::call_id)
+        .collect();
+
+    let mut lone = Vec::new();
+    for (index, item) in conversation.iter().enumerate() {
+        let Some(discovery) = item.discovery() else {
+            continue;
+        };
+        if discovery.kind() != ToolSearchKind::ServerToolUse
+            || discovery.call_id().is_some_and(|id| answered.contains(id))
+        {
+            continue;
+        }
+        let run_start = index
+            + 1
+            + conversation[index + 1..]
+                .iter()
+                .take_while(|next| is_assistant_side(next))
+                .count();
+        let run = conversation[run_start..]
+            .iter()
+            .take_while(|next| !is_assistant_side(next));
+        let mut run_len = 0;
+        let mut run_has_text = false;
+        for next in run {
+            run_len += 1;
+            run_has_text |= !matches!(next, ConversationItem::ToolResult(_));
+        }
+        let reaches_end = run_start + run_len == conversation.len();
+        if run_has_text || run_len == 0 || (reaches_end && user_text_follows) {
+            lone.push(index);
+        }
+    }
+    lone
+}
+
+/// Drop every lone `server_tool_use` ([`lone_server_tool_use_indices`]).
+///
+/// A-26 (never drop a discovery item) protects the loaded tool set, which lives
+/// in the RESULT half. A `server_tool_use` nothing answered loaded nothing, and
+/// sending it ahead of user text is the proven q4 400 that wedges the session,
+/// so this discard is the deliberate exception: the Selected Messages encoder
+/// (messages.rs) for guard finding F3 (W01). It is not run on stored history.
+/// Answered pairs and the q1 pending shape are never touched. Returns the
+/// number of items removed.
+pub fn drop_lone_server_tool_uses(
+    conversation: &mut Vec<ConversationItem>,
+    user_text_follows: bool,
+) -> usize {
+    let lone = lone_server_tool_use_indices(conversation, user_text_follows);
+    for &index in lone.iter().rev() {
+        conversation.remove(index);
+    }
+    lone.len()
+}
+
 pub fn synthetic_dangling_result_text(name: &str, reason: DanglingToolCallReason) -> String {
     // Exhaustive match (no `_ =>` guard) so adding a new variant is a compile-time error at every call site that renders these messages
     match reason {
@@ -3458,7 +3642,11 @@ pub fn synthetic_dangling_result_text(name: &str, reason: DanglingToolCallReason
 }
 
 /// Remove duplicate `ToolResult` entries for the same `tool_call_id`.
-/// The LLM API rejects this with "each tool_use must have a single result".
+/// The Messages API rejects a second result for one call with a 400: in the
+/// same user message ("each tool_use must have a single result") and in a
+/// later user message ("unexpected `tool_use_id` found in `tool_result`
+/// blocks"). Probed first-party as q2a/q2b in harness-lab
+/// `swarm/kp-port-b/HANDOFF-ant-harness-r2.md`.
 ///
 /// Two passes, both run at load, in the integrity pass before every request
 /// build and in `repair_history`:
@@ -3466,8 +3654,14 @@ pub fn synthetic_dangling_result_text(name: &str, reason: DanglingToolCallReason
 ///   **last** occurrence of an id is kept (unchanged legacy behaviour).
 /// - A result **outside** its declaring assistant's run is dropped when its id
 ///   already has an earlier result (keep-first). That is a late result landing
-///   after a cancel or halt was already answered; the first answer is the one the
-///   model saw.
+///   after a cancel or halt was already answered: the R1 same-role merge folds
+///   user text and later results into the same user message, so such a copy is
+///   a q2a duplicate; after another assistant it is a q2b orphan. The first
+///   answer is the one the model saw.
+///
+/// Scope is per declaration: an assistant that declares the same id again is a
+/// new call, and its own result is kept. Dropping it would leave that
+/// `tool_use` without a result, which is a 400 of its own.
 pub fn dedup_duplicate_tool_results(conversation: &mut Vec<ConversationItem>) -> usize {
     dedup_in_run_keep_last(conversation) + dedup_out_of_run_keep_first(conversation)
 }
@@ -3737,6 +3931,26 @@ mod chat_completions_tests;
 #[cfg(test)]
 #[path = "conversation/responses_tests.rs"]
 mod responses_tests;
+
+#[cfg(test)]
+#[path = "conversation/hosted_search_u2.rs"]
+mod hosted_search_u2;
+
+#[cfg(test)]
+#[path = "conversation/f2_ineligible_goldens.rs"]
+mod f2_ineligible_goldens;
+
+#[cfg(test)]
+#[path = "conversation/f2_mcp_deferred.rs"]
+mod f2_mcp_deferred;
+
+#[cfg(test)]
+#[path = "conversation/hosted_search_u3.rs"]
+mod hosted_search_u3;
+
+#[cfg(test)]
+#[path = "conversation/hosted_search_u4.rs"]
+mod hosted_search_u4;
 
 #[cfg(test)]
 #[path = "conversation/messages_tests.rs"]
@@ -5886,6 +6100,203 @@ mod tests {
         );
     }
 
+    // ====================================================================
+    // F1: duplicate tool_result outside the declaring run (wire 400s q2a/q2b)
+    // ====================================================================
+
+    fn f1_results_for<'a>(conv: &'a [ConversationItem], id: &str) -> Vec<&'a str> {
+        conv.iter()
+            .filter_map(|item| match item {
+                ConversationItem::ToolResult(tr) if tr.tool_call_id == id => {
+                    Some(tr.content.as_ref())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Encodes `items` for the Anthropic Messages wire and lists the two
+    /// tool_result violations the API rejects with a 400:
+    /// - `dup <id> in messages.N`: one user message carries two tool_result
+    ///   blocks for one id (q2a, "each tool_use must have a single result");
+    /// - `orphan <id> in messages.N`: a tool_result whose id the previous
+    ///   assistant message does not declare (q2b, "unexpected `tool_use_id`").
+    fn f1_messages_wire_violations(items: &[ConversationItem]) -> Vec<String> {
+        let mut req = ConversationRequest::default();
+        req.model = Some("claude-opus-5-test".to_owned());
+        req.items = items.to_vec();
+        let body = serde_json::to_value(build_messages_request(&req)).expect("encodes");
+        let empty = Vec::new();
+        let messages = body["messages"].as_array().unwrap_or(&empty);
+        let blocks = |m: &serde_json::Value| m["content"].as_array().cloned().unwrap_or_default();
+        let mut violations = Vec::new();
+        for (n, msg) in messages.iter().enumerate() {
+            if msg["role"] != "user" {
+                continue;
+            }
+            let declared: std::collections::HashSet<String> = n
+                .checked_sub(1)
+                .and_then(|p| messages.get(p))
+                .filter(|prev| prev["role"] == "assistant")
+                .map(|prev| {
+                    blocks(prev)
+                        .iter()
+                        .filter(|b| b["type"] == "tool_use")
+                        .filter_map(|b| b["id"].as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut seen = std::collections::HashSet::new();
+            for b in blocks(msg).iter().filter(|b| b["type"] == "tool_result") {
+                let id = b["tool_use_id"].as_str().unwrap_or_default().to_owned();
+                if !declared.contains(&id) {
+                    violations.push(format!("orphan {id} in messages.{n}"));
+                }
+                if !seen.insert(id.clone()) {
+                    violations.push(format!("dup {id} in messages.{n}"));
+                }
+            }
+        }
+        violations
+    }
+
+    #[test]
+    fn f1_dedup_same_message_split_by_user_text_keeps_first() {
+        // q2a: R1 same-role merge folds [result, user text, result] into ONE
+        // user message, so the second copy is a same-message duplicate on the
+        // wire even though the in-run pass never sees it.
+        let mut conv = vec![
+            assistant_with_calls(&[("c1", "run_terminal_cmd")]),
+            ConversationItem::tool_result_error("c1", "cancelled synthetic"),
+            ConversationItem::system_reminder("reminder between the copies"),
+            ConversationItem::tool_result("c1", "late real output"),
+        ];
+        let before = f1_messages_wire_violations(&conv);
+        assert!(
+            before.len() == 1 && before.iter().all(|v| v.starts_with("dup c1 ")),
+            "precondition: without dedup the q2a shape reaches the Messages wire: {before:?}"
+        );
+        assert_eq!(dedup_duplicate_tool_results(&mut conv), 1);
+        assert_eq!(f1_results_for(&conv, "c1"), vec!["cancelled synthetic"]);
+        assert!(f1_messages_wire_violations(&conv).is_empty());
+        assert_eq!(dedup_duplicate_tool_results(&mut conv), 0, "idempotent");
+    }
+
+    #[test]
+    fn f1_dedup_across_user_messages_keeps_the_adjacent_copy() {
+        // q2b: [tool_use A], [tool_result A], assistant [text], [tool_result A].
+        // The second copy is in another user message whose previous assistant
+        // does not declare A. Keeping it (keep-last) would keep the orphan.
+        let mut conv = vec![
+            ConversationItem::user("go"),
+            assistant_with_calls(&[("c1", "read_file")]),
+            ConversationItem::tool_result("c1", "first"),
+            ConversationItem::assistant("text only"),
+            ConversationItem::tool_result("c1", "second"),
+        ];
+        assert_eq!(dedup_duplicate_tool_results(&mut conv), 1);
+        assert_eq!(f1_results_for(&conv, "c1"), vec!["first"]);
+        assert_matches!(conv.get(2), Some(ConversationItem::ToolResult(tr)) => {
+            assert_eq!(tr.content.as_ref(), "first");
+        });
+        assert!(f1_messages_wire_violations(&conv).is_empty());
+        assert_eq!(dedup_duplicate_tool_results(&mut conv), 0, "idempotent");
+    }
+
+    #[test]
+    fn f1_dedup_across_user_messages_in_another_assistants_run() {
+        // The late copy lands in the run of a later assistant that declares a
+        // different id: same message as c2's result, previous assistant has no c1.
+        let mut conv = vec![
+            assistant_with_calls(&[("c1", "run_terminal_cmd")]),
+            ConversationItem::tool_result_error("c1", "cancelled synthetic"),
+            ConversationItem::user("next prompt"),
+            assistant_with_calls(&[("c2", "grep")]),
+            ConversationItem::tool_result("c1", "late real output"),
+            ConversationItem::tool_result("c2", "found"),
+        ];
+        assert_eq!(dedup_duplicate_tool_results(&mut conv), 1);
+        assert_eq!(f1_results_for(&conv, "c1"), vec!["cancelled synthetic"]);
+        assert_eq!(f1_results_for(&conv, "c2"), vec!["found"]);
+        assert!(f1_messages_wire_violations(&conv).is_empty());
+    }
+
+    #[test]
+    fn f1_dedup_redeclared_id_keeps_one_result_per_declaration() {
+        // A provider (or the length-salvage mock, toolu_u5a_0) re-declares c1.
+        // Each declaration must keep exactly one result: dropping either
+        // in-run result would leave that tool_use unanswered, itself a 400.
+        // The out-of-run copies after each declaration are duplicates.
+        let mut conv = vec![
+            assistant_with_calls(&[("c1", "read_file")]),
+            ConversationItem::tool_result("c1", "a1"),
+            ConversationItem::system_reminder("continue"),
+            ConversationItem::tool_result("c1", "a1 late"),
+            assistant_with_calls(&[("c1", "read_file")]),
+            ConversationItem::tool_result("c1", "a2"),
+            ConversationItem::assistant("text only"),
+            ConversationItem::tool_result("c1", "a2 late"),
+        ];
+        let before = f1_messages_wire_violations(&conv);
+        assert!(
+            before.iter().any(|v| v.starts_with("dup c1 ")),
+            "precondition: the first declaration's user message carries two c1 results: {before:?}"
+        );
+        assert_eq!(dedup_duplicate_tool_results(&mut conv), 2);
+        assert_eq!(f1_results_for(&conv, "c1"), vec!["a1", "a2"]);
+        assert!(f1_messages_wire_violations(&conv).is_empty());
+        assert_eq!(dedup_duplicate_tool_results(&mut conv), 0, "idempotent");
+    }
+
+    #[test]
+    fn f1_dedup_in_run_keep_last_then_out_of_run_dropped() {
+        // The in-run pass is unchanged (keep-last picks "real"); the out-of-run
+        // pass then drops the copy after the prompt.
+        let mut conv = vec![
+            assistant_with_calls(&[("c1", "run_terminal_cmd")]),
+            ConversationItem::tool_result_error("c1", "cancelled synthetic"),
+            ConversationItem::tool_result("c1", "real"),
+            ConversationItem::user("next prompt"),
+            ConversationItem::tool_result("c1", "late copy"),
+        ];
+        assert_eq!(dedup_duplicate_tool_results(&mut conv), 2);
+        assert_eq!(f1_results_for(&conv, "c1"), vec!["real"]);
+        assert!(f1_messages_wire_violations(&conv).is_empty());
+    }
+
+    #[test]
+    fn f1_dedup_lone_displaced_result_is_not_a_duplicate() {
+        // No earlier result for the id: not dedup's case
+        // (strip_displaced_tool_results / repair own it).
+        let mut conv = vec![
+            assistant_with_calls(&[("c1", "run_terminal_cmd")]),
+            ConversationItem::user("next prompt"),
+            ConversationItem::tool_result("c1", "only result"),
+        ];
+        assert_eq!(dedup_duplicate_tool_results(&mut conv), 0);
+        assert_eq!(f1_results_for(&conv, "c1"), vec!["only result"]);
+    }
+
+    #[test]
+    fn f1_length_salvage_redeclared_shape_is_left_paired() {
+        // Pin, passes before and after: the kp-port-b length-salvage resubmit
+        // shape (A[toolu_u5a_0], R, reminder, A[toolu_u5a_0], R). Each result is
+        // adjacent to its own declaration, so result dedup has nothing to drop.
+        // Whether the wire accepts a re-declared tool_use id is a separate,
+        // unprobed question, not a tool_result duplicate.
+        let mut conv = vec![
+            ConversationItem::user("go"),
+            assistant_with_calls(&[("toolu_u5a_0", "alpha__lookup")]),
+            ConversationItem::tool_result("toolu_u5a_0", "r1"),
+            ConversationItem::system_reminder("continue"),
+            assistant_with_calls(&[("toolu_u5a_0", "alpha__lookup")]),
+            ConversationItem::tool_result("toolu_u5a_0", "r2"),
+        ];
+        assert_eq!(dedup_duplicate_tool_results(&mut conv), 0);
+        assert_eq!(f1_results_for(&conv, "toolu_u5a_0"), vec!["r1", "r2"]);
+        assert!(f1_messages_wire_violations(&conv).is_empty());
+    }
+
     // ========== strip_images tests ==========
 
     #[test]
@@ -7143,6 +7554,131 @@ mod tests {
         let replay = request.raw_responses_input_replacements(ResponsesReplayDialect::Codex);
         assert_eq!(replay.len(), 1);
         assert!(replay[0].value.get("id").is_none());
+    }
+
+    /// A decoded compaction output item stores `created_by` (`CompactionBody`
+    /// has the field) and must omit it from the Codex replay splice.
+    /// `CompactionSummaryItemParam` has no `created_by`, and first-party
+    /// returns 400 `unknown_parameter` when a replayed compaction item
+    /// carries it. Upstream codex's `Compaction` variant never emits the
+    /// field. Storage keeps the decoded copy.
+    #[test]
+    fn typed_compaction_output_replays_without_created_by() {
+        let response = rs::Response {
+            background: None,
+            billing: None,
+            conversation: None,
+            created_at: 0,
+            completed_at: None,
+            error: None,
+            id: "resp_compact".into(),
+            incomplete_details: None,
+            instructions: None,
+            max_output_tokens: None,
+            metadata: None,
+            model: "gpt-5.6-sol".into(),
+            object: "response".into(),
+            output: vec![rs::OutputItem::Compaction(rs::CompactionBody {
+                id: String::new(),
+                encrypted_content: "opaque-v2-summary".into(),
+                created_by: Some("server".into()),
+            })],
+            parallel_tool_calls: None,
+            previous_response_id: None,
+            prompt: None,
+            prompt_cache_key: None,
+            prompt_cache_retention: None,
+            reasoning: None,
+            safety_identifier: None,
+            service_tier: None,
+            status: rs::Status::Completed,
+            temperature: None,
+            text: None,
+            tool_choice: None,
+            tools: None,
+            top_logprobs: None,
+            top_p: None,
+            truncation: None,
+            usage: None,
+            prompt_cache_options: None,
+            prompt_cache_diagnostics: None,
+            moderation: None,
+        };
+
+        let items = response_to_conversation_items(response).expect("the projection succeeds for this response");
+        let ConversationItem::BackendToolCall(compaction) = &items[0] else {
+            panic!("compaction output must remain a raw provider item");
+        };
+        let BackendToolKind::CodexRawInput(raw) = &compaction.kind else {
+            panic!("compaction output must remain a Codex raw input");
+        };
+        assert_eq!(raw.raw["type"], "compaction");
+        assert_eq!(raw.raw["encrypted_content"], "opaque-v2-summary");
+        assert_eq!(raw.raw["created_by"], "server");
+
+        let request = ConversationRequest::from_items(items);
+        let replay = request.raw_responses_input_replacements(ResponsesReplayDialect::Codex);
+        assert_eq!(replay.len(), 1);
+        assert_eq!(replay[0].value["type"], "compaction");
+        assert_eq!(replay[0].value["encrypted_content"], "opaque-v2-summary");
+        assert!(
+            replay[0].value.get("created_by").is_none(),
+            "codex replay of a compaction item must omit created_by, got {}",
+            replay[0].value
+        );
+
+        let ConversationItem::BackendToolCall(stored) = &request.items[0] else {
+            panic!("stored compaction must remain a raw provider item");
+        };
+        let BackendToolKind::CodexRawInput(stored_raw) = &stored.kind else {
+            panic!("stored compaction must remain a Codex raw input");
+        };
+        assert_eq!(
+            stored_raw.raw["created_by"], "server",
+            "storage keeps the decoded created_by"
+        );
+    }
+
+    /// A non-compaction `CodexRawInput` keeps `created_by` on Codex replay.
+    /// The compaction strip is type-gated (`type == "compaction"`). Removing
+    /// that gate would strip this key too.
+    ///
+    /// The only request splice of `CodexRawInput.raw` is
+    /// [`ConversationRequest::raw_responses_input_replacements`]. Remote
+    /// `/responses/compact` builds its body through that function
+    /// (`client.rs` `codex_compaction_request_body`). `repair_output_item`
+    /// only fills a missing compaction `id` on response items.
+    /// `install_codex_remote_compacted_history` reads `raw.raw` `type` to set
+    /// `cross_provider_fallback` and does not encode a request. No second
+    /// encode path, so the compaction strip itself is unchanged.
+    #[test]
+    fn non_compaction_codex_raw_input_keeps_created_by() {
+        let raw = serde_json::json!({
+            "type": "message",
+            "role": "user",
+            "content": "kept",
+            "created_by": "server"
+        });
+        let item = ConversationItem::BackendToolCall(BackendToolCallItem {
+            kind: BackendToolKind::CodexRawInput(CodexRawInputItem {
+                id: "raw_message_0".to_string(),
+                raw: raw.clone(),
+                cross_provider_fallback: None,
+                mint_tag: None,
+            }),
+        });
+        let request = ConversationRequest::from_items(vec![item]);
+        let replay = request.raw_responses_input_replacements(ResponsesReplayDialect::Codex);
+        assert_eq!(replay.len(), 1);
+        assert_eq!(replay[0].value, raw);
+        assert_eq!(replay[0].value["created_by"], "server");
+        let ConversationItem::BackendToolCall(stored) = &request.items[0] else {
+            panic!("stored raw item");
+        };
+        let BackendToolKind::CodexRawInput(stored_raw) = &stored.kind else {
+            panic!("stored codex raw");
+        };
+        assert_eq!(stored_raw.raw["created_by"], "server");
     }
 
     /// Provenance: open-grok@240c99c9 xai-grok-sampling-types/src/conversation.rs:14195 :: codex_raw_replacement_indexes_follow_flattened_assistant_items (verbatim)

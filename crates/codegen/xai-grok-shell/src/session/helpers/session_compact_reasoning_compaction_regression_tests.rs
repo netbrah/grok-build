@@ -297,6 +297,8 @@ async fn chat_completions_below_trigger_preserves_images_and_tools() {
         description: Some("Reads a file".to_string()),
         parameters: json!({"type": "object", "properties": {}}),
         exposure: ToolExposure::default(),
+
+        namespace: None,
     }];
     let client = Client::new(config.clone()).unwrap();
     generate_session_compact(
@@ -462,6 +464,8 @@ async fn responses_below_trigger_preserves_images_and_tools() {
         description: Some("Reads a file".to_string()),
         parameters: json!({"type": "object", "properties": {}}),
         exposure: ToolExposure::default(),
+
+        namespace: None,
     }];
     let hosted = vec![HostedTool::WebSearch { options: None }];
     let client = Client::new(config.clone()).unwrap();
@@ -472,6 +476,8 @@ async fn responses_below_trigger_preserves_images_and_tools() {
             tools,
             hosted_tools: hosted,
             search_admission: None,
+            tool_search: Default::default(),
+            responses_dialect: None,
         },
         client,
         acp::SessionId::new("test-session"),

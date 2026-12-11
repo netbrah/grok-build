@@ -90,6 +90,21 @@ fn qualify_rejects_provider_invalid_segments_not_qualified_length() {
 }
 
 #[test]
+fn qualify_rejects_a_delimiter_in_either_segment() {
+    // Same gate as the launch base: `parse_mcp_qualified_name` rejects a
+    // second `__`, whether it came from the server or the tool segment.
+    assert!(
+        qualify_mcp_tool_name("foo__bar", "baz").is_err(),
+        "server segment containing `__` must be rejected"
+    );
+    assert!(
+        qualify_mcp_tool_name("foo", "bar__baz").is_err(),
+        "tool segment containing `__` must be rejected"
+    );
+    assert_eq!(qualify_mcp_tool_name("foo", "bar").as_deref(), Ok("foo__bar"));
+}
+
+#[test]
 fn qualify_admits_digit_leading_tool_when_qualified_key_is_valid() {
     assert!(parse_mcp_qualified_name("auth__2fa_enable").is_some());
     assert!(xai_tool_protocol::ToolId::new("auth__2fa_enable").is_ok());

@@ -1369,6 +1369,7 @@ pub(crate) fn declared_tool_spec(name: &str) -> xai_grok_sampling_types::ToolSpe
         description: Some("a tool".to_owned()),
         parameters: serde_json::json!({ "type": "object" }),
         exposure: xai_grok_sampling_types::ToolExposure::default(),
+        namespace: None,
     }
 }
 pub(crate) fn test_model_switch(

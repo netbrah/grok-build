@@ -161,6 +161,7 @@ fn replay_request(items: Vec<ConversationItem>, selected: bool) -> ConversationR
     request.max_output_tokens = Some(512);
     request.search_admission = Some(admission);
     request.tools = vec![ToolSpec {
+        namespace: None,
         name: TOOL_NAME.into(),
         description: Some("Probe the cluster".into()),
         parameters: json!({

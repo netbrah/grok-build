@@ -585,12 +585,16 @@ fn subagent_tool_filter_removes_ask_user_question() {
                 description: None,
                 parameters: serde_json::json!({}),
                 exposure: ToolExposure::default(),
+
+                namespace: None,
             },
             xai_grok_sampling_types::ToolSpec {
                 name: "ask_user_question".to_owned(),
                 description: None,
                 parameters: serde_json::json!({}),
                 exposure: ToolExposure::default(),
+
+                namespace: None,
             },
         ];
     strip_ask_user_question_tool(&mut tools);
@@ -605,24 +609,32 @@ fn inherited_child_toolset_cannot_reintroduce_workflow() {
                 description: None,
                 parameters: serde_json::json!({}),
                 exposure: ToolExposure::default(),
+
+                namespace: None,
             },
             xai_grok_sampling_types::ToolSpec {
                 name: "workflow".to_owned(),
                 description: None,
                 parameters: serde_json::json!({}),
                 exposure: ToolExposure::default(),
+
+                namespace: None,
             },
             xai_grok_sampling_types::ToolSpec {
                 name: "GrokBuild:workflow".to_owned(),
                 description: None,
                 parameters: serde_json::json!({}),
                 exposure: ToolExposure::default(),
+
+                namespace: None,
             },
             xai_grok_sampling_types::ToolSpec {
                 name: "run_terminal_cmd".to_owned(),
                 description: None,
                 parameters: serde_json::json!({}),
                 exposure: ToolExposure::default(),
+
+                namespace: None,
             },
         ];
     strip_workflow_tool(&mut tools);

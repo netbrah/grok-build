@@ -20,6 +20,16 @@ const MAX_DISCOVERY_FOLLOWUPS_WITHOUT_PROGRESS: u32 = 4;
 /// declaration's documented default `limit`. Both the call's own `limit` and this
 /// constant cap the number of tool definitions the answer carries.
 pub(crate) const DISCOVERY_ANSWER_TOOL_CEILING: u64 = 8;
+
+/// Catalog key executed for a stored call, applied before `execute_tool_calls`.
+///
+/// A `mcp__<server>` namespace becomes `<server>__<tool>`. An unknown namespace
+/// or a key that fails admission becomes an error name, not the bare tool and
+/// not a panic. The stored `ToolCall` is left as received.
+pub(super) fn execution_tool_name(namespace: Option<&str>, name: &str) -> String {
+    xai_grok_sampling_types::executed_catalog_key(namespace, name)
+        .unwrap_or_else(|| format!("mcp-namespace-unresolved:{name}"))
+}
 /// Synthetic tool for schema-constrained final answers on backends without native
 /// output constraints (Messages API); intercepted in the loop, never really executed.
 const STRUCTURED_OUTPUT_TOOL: &str = "StructuredOutput";
@@ -3436,7 +3446,10 @@ impl SessionActor {
                 .map_err(crate::sampling::error::map_sampling_err_to_acp)?;
                 // After the identity check: an admitted Responses row declares
                 // its MCP tools deferred so tool_search can name a callable tool.
+                // Eligible Codex+Server rows emit typed `namespace` params instead,
+                // so never re-insert dropped MCP members there.
                 if binding.config.api_backend == xai_grok_sampling_types::ApiBackend::Responses
+                    && !binding.config.mcp_namespace_defer_eligible()
                     && request
                         .search_admission
                         .is_some_and(xai_grok_sampling_types::SearchAdmission::admitted)
@@ -4736,7 +4749,7 @@ impl SessionActor {
                     id: tc.id.as_ref().to_owned(),
                     kind: "function".to_string(),
                     function: crate::sampling::types::ToolCallFunction {
-                        name: tc.name,
+                        name: execution_tool_name(tc.namespace.as_deref(), &tc.name),
                         arguments: tc.arguments.as_ref().to_owned(),
                     },
                 })
@@ -5466,6 +5479,8 @@ impl SessionActor {
                     ),
                     parameters: schema,
                     exposure: ToolExposure::default(),
+
+                    namespace: None,
                 });
             }
             tools
@@ -5508,7 +5523,12 @@ impl SessionActor {
         if let Some(schema) = structured_output_schema {
             projection.append_structured_output(schema);
         }
-        Some(projection)
+        let generation = self
+            .mcp_state
+            .try_lock()
+            .map(|state| state.tool_catalog_generation())
+            .unwrap_or(0);
+        Some(projection.with_catalog_generation(generation))
     }
 }
 

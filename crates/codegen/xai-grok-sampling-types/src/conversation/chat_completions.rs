@@ -123,7 +123,10 @@ pub fn conversation_item_to_chat_message(item: ConversationItem) -> ChatRequestM
                 .into_iter()
                 .map(|tc| {
                     let arguments = sanitize_tool_arguments(&tc.id, &tc.name, tc.arguments.clone());
-                    ToolCallRequest::function(tc.name, arguments.as_ref().to_owned())
+                    ToolCallRequest::function(
+                        crate::project_stored_tool_call_name(tc.namespace.as_deref(), &tc.name),
+                        arguments.as_ref().to_owned(),
+                    )
                         .with_id(tc.id.as_ref().to_owned())
                 })
                 .collect();
